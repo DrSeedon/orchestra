@@ -34,7 +34,7 @@
     └── Stats: turns, tokens, tool_calls
 ```
 
-Deployed: localhost:8888 (dev) + REDACTED (VPS клиента, auth enabled)
+Deployed: localhost:8888 (dev) + VPS клиента (auth enabled)
 
 ## Dev Commands
 ```bash
