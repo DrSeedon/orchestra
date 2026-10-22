@@ -11,6 +11,7 @@
 - **Delegate prompts to hub Hub through official MCP** (`app/hub_client.py`, `app/mcp_stdio.py`; V-1006). `hub_run` creates a scratch thread with `approval-required`, retries timed-out waits, returns the last assistant message and archives the completed thread. The MCP HTTP base and bearer come from `hub_MCP_BASE` and `hub_MCP_TOKEN`; no token is logged or returned. Trigger: Orchestra orchestrators need to run a task in a hub Hub thread and receive its answer without routing it through a token-stream model backend.
 
 ### Fixed
+- **Renew the hub Hub OAuth session headlessly** (`scripts/hub_oauth_renew.py`; V-1006). The script registers a PKCE client, approves it with a short-lived pairing code, verifies a full-access Haiku thread, atomically replaces the local bearer at mode `0600`, and only then revokes the prior Hub session. `--if-expiring-within-days N` skips Hub access when more than `N` days remain; cron output ends in `RENEW_SKIPPED`, `RENEWED`, or `RENEW_FAILED`. Trigger: Hub MCP bearer sessions expire after 30 days and have no refresh token.
 - **Read the agent reply from hub thread `items`** (`app/hub_client.py`; V-1006). `t3_thread_read` identifies authors with `createdBy` and returns messages in `items`; the client now selects the latest non-user text, while retaining older `messages` and text-block content fallbacks. Trigger: a live `t3_thread_read` response returned a PONG in `items`/`createdBy`, which the old `messages`/`role` parser treated as no assistant reply.
 
 ### Added
