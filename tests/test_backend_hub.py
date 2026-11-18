@@ -13,7 +13,7 @@ from app.hub_client import hubClient, hubError
 
 
 def _backend():
-    return hub.HubBackend("hub-gpt-6.1-sol", ".")
+    return hub.HubBackend("hub-gpt-6.2-sol", ".")
 
 
 def _stream():
