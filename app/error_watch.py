@@ -294,9 +294,14 @@ def collect_journal_events(
     for line in result.stdout.splitlines():
         try:
             row = json.loads(line)
-            message = row.get("MESSAGE", "")
+            if not isinstance(row, dict):
+                continue
+            message = row.get("MESSAGE")
             if isinstance(message, list):
                 message = bytes(message).decode("utf-8", errors="replace")
+            # journalctl JSON can emit null for fields larger than its output limit.
+            if not isinstance(message, str):
+                continue
             stamp = datetime.fromtimestamp(int(row["__REALTIME_TIMESTAMP"]) / 1_000_000, timezone.utc)
         except (ValueError, TypeError, KeyError, json.JSONDecodeError):
             continue

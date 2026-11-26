@@ -183,6 +183,29 @@ def test_v1189_journal_collection_keeps_real_connector_failure():
     assert [item["noise"] for item in noise] == ["traceback chaining line"]
 
 
+def test_journal_collection_skips_nontext_messages_and_continues():
+    timestamp = datetime(2026, 11, 26, 7, 0, tzinfo=timezone.utc)
+    stamp = {"__REALTIME_TIMESTAMP": int(timestamp.timestamp() * 1_000_000)}
+    messages = [
+        {**stamp, "MESSAGE": "ERROR: before invalid records"},
+        {**stamp, "MESSAGE": None},
+        {**stamp, "MESSAGE": 23},
+        stamp,
+        ["not a journal record"],
+        {**stamp, "MESSAGE": list(b"ERROR: binary message")},
+        {**stamp, "MESSAGE": "ERROR: after invalid records"},
+    ]
+    runner = Mock(return_value=SimpleNamespace(stdout="\n".join(map(json.dumps, messages))))
+
+    events = watch.collect_journal_events(timestamp, runner=runner)
+
+    assert [event["message"] for event in events] == [
+        "ERROR: before invalid records",
+        "ERROR: binary message",
+        "ERROR: after invalid records",
+    ]
+
+
 def test_v1189_real_aiohttp_exception_format_and_python_chain_without_io():
     from aiohttp import ClientConnectorError
 
