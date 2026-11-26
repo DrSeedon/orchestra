@@ -40,10 +40,20 @@ The owner and configured participants can use:
 - `/project recovered stand` to report that operation has resumed.
 - `/project status` to read the latest explicitly shared status.
 
-The bound orchestrator uses `publish_project_status(status="checking", incident=422, address="Оператор")` to publish a configured status. The event number and mention are optional. Use only public project labels and status text in the local configuration. This route does not relay native logs, old messages, quotations or files, and neither its Telegram commands nor tool authorize deployments, restarts, or changes to equipment or access.
+The bound orchestrator uses `publish_project_status(status="checking", incident=422, address="Оператор")` to publish a configured status. The event number and mention are optional. Use only public project labels and status text in the local configuration. The Telegram commands and status tool authorize no deployments, restarts or changes to equipment or access.
 
 With `"access_mode": "members"`, the `operators` map may be empty. A plain
 text message creates a request with its Telegram event number. The
 orchestrator receives the structured request and can reply to that event
 number with a configured status. Keep personal conversations in a separate
 group. Raw chat history and file payloads stay in their originating chat.
+
+Set `mirror_from_log_id` to the bound session's current maximum log ID
+to opt in to the future text transcript. The relay copies the user's new
+text prompts and the agent's new user-facing text replies, using the same
+formatting as the regular Orchestra Telegram log view. The confirmed
+group owner can talk to the orchestrator directly in the project topic.
+Participants continue to send structured project requests. Their own
+messages are already visible in the Telegram topic and are not echoed
+by the relay. The relay omits internal events, tool output and the archive,
+and redacts attachment references, private links and recognized secrets.

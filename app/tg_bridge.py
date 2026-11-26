@@ -4972,6 +4972,7 @@ async def start_bridge(manager):
     _tasks.append(asyncio.create_task(_safe_polling()))
     _tasks.append(asyncio.create_task(_deferred_startup()))
     _tasks.append(asyncio.create_task(_live_limits_loop()))
+    _tasks.append(asyncio.create_task(tg_project_channels.relay_loop(bot, config, _formatted_chunks)))
     if local_api:
         _tasks.append(asyncio.create_task(_bot_api_health_loop(local_api)))
     logger.info(f"TG Bridge started (polling immediate, topics deferred) | group={group}")
