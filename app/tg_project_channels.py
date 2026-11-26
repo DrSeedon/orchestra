@@ -1,6 +1,6 @@
 """Allowlisted project topics on the existing Telegram bot.
 
-A project topic is a command/status surface, separate from log mirroring.
+A project topic supports delegated requests and an optional text relay.
 Telegram group membership is the visibility boundary. Topic IDs route events
 inside an already private project group.
 """
@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import uuid
 from pathlib import Path
 from typing import Annotated, Literal
@@ -19,10 +20,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app import db, message_deliveries
 from app.events import MessageProvenance
+from app.publication_secrets import HUB_SECRET_SHAPES, literal_rules, safe_text
+from app.secret_mask import mask_secrets
+from app.turn_markers import is_silent_turn_text
+from app.user_message_display import user_message_display_content
 
 logger = logging.getLogger(__name__)
 BINDINGS_PATH = Path(__file__).resolve().parents[1] / "data" / "tg-project-channels.json"
 PROVENANCE = "telegram_project_channel"
+OWNER_PROVENANCE = "telegram_project_owner"
+_PROJECT_INGRESS = frozenset({PROVENANCE, OWNER_PROVENANCE})
 Slug = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
 Label = Annotated[str, Field(min_length=1, max_length=120, pattern=r"^[^\r\n]+$")]
 PositiveId = Annotated[int, Field(strict=True, gt=0)]
@@ -43,10 +50,11 @@ class Binding(BaseModel):
     targets: dict[Slug, Label] = Field(min_length=1, max_length=20)
     symptoms: dict[Slug, Label] = Field(min_length=1, max_length=20)
     statuses: dict[Slug, Label] = Field(min_length=1, max_length=20)
+    mirror_from_log_id: Annotated[int, Field(strict=True, ge=0)] | None = None
 
     @property
     def revision(self) -> str:
-        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+        return hashlib.sha256(self.model_dump_json(exclude={"mirror_from_log_id"}).encode()).hexdigest()
 
     @property
     def principal(self) -> str:
@@ -157,8 +165,10 @@ def _actor_label(binding: Binding, actor_id: int) -> str:
                 f"Участник Telegram {actor_id}")
 
 
-async def _accept(binding: Binding, target: dict, actor: str, message_id: int, action: str):
-    body = (
+async def _accept(
+    binding: Binding, target: dict, actor: str, message_id: int, action: str, *, owner_text: bool = False,
+):
+    body = action if owner_text else (
         f"[Проектный Telegram «{binding.label}», событие #{message_id}] {actor}: {action}.\n"
         "Используй только разрешённую проектом диагностику без изменений оборудования, "
         "публикаций, доступа или настроек. Событие передаёт наблюдение или запрос проверки "
@@ -176,7 +186,11 @@ async def _accept(binding: Binding, target: dict, actor: str, message_id: int, a
         source_name=actor, source_scope=binding.scope, target_session_id=target["id"],
         target_name=target["name"], target_scope=target["scope"], target_task_id=task,
         target_generation=generation, message=body, rendered_message=body,
-        provenance=MessageProvenance(origin="platform", senders=(actor,), subtype=PROVENANCE, ref=binding.revision),
+        provenance=MessageProvenance(
+            origin="user" if owner_text else "platform",
+            senders=("user",) if owner_text else (actor,),
+            subtype=OWNER_PROVENANCE if owner_text else PROVENANCE, ref=binding.revision,
+        ),
     )
 
 
@@ -230,10 +244,21 @@ async def _send(bot, binding: Binding, text: str, entities=None, reply_to: int |
 async def handle_message(message, binding: Binding, bot, bridge_config: dict) -> None:
     if bot is None or not protected_destination(binding, bridge_config) or not allowed_message(message, binding):
         return
-    command = _command(binding, message.text)
-    if command is None:
-        return
     try:
+        text = message.text.strip()
+        first, _, rest = text.partition(" ")
+        if first.startswith("/project@"):
+            username = (await bot.me()).username or ""
+            if first.partition("@")[2].casefold() != username.casefold():
+                return
+            text = "/project" + (f" {rest}" if rest else "")
+        owner_text = (
+            binding.mirror_from_log_id is not None and message.from_user.id == binding.owner_id
+            and bool(text) and not text.startswith("/")
+        )
+        command = ("event", text) if owner_text else _command(binding, text)
+        if command is None:
+            return
         if not await _verified_group(bot, binding) or session_binding(str(binding.session_id), binding.scope) != binding:
             return
         if binding.access_mode == "members":
@@ -250,10 +275,14 @@ async def handle_message(message, binding: Binding, bot, bridge_config: dict) ->
                 text = "Оркестратор проекта недоступен. Событие не принято."
             else:
                 actor = _actor_label(binding, message.from_user.id)
-                receipt, status = await _accept(binding, target, actor, message.message_id, text)
+                receipt, status = await _accept(
+                    binding, target, actor, message.message_id, text, owner_text=owner_text,
+                )
                 if status == 202 and receipt.get("delivery_state") not in {
                     "FAILED_BEFORE_SUBMIT", "DELIVERY_UNKNOWN_ORPHANED", "CANCELLED",
                 }:
+                    if owner_text or (binding.mirror_from_log_id is not None and not message.text.lstrip().startswith("/")):
+                        return
                     text = f"Событие #{message.message_id} · {actor}: {text}."
                 else:
                     text = "Доставка события оркестратору не подтверждена."
@@ -285,3 +314,87 @@ async def publish_status(
                                   url=f"tg://user?id={binding.operators[address]}")]
     await _send(bot, binding, text, entities=entities, reply_to=incident)
     await asyncio.to_thread(db.kv_set, binding.principal, text)
+
+
+# The topic gets the user-facing transcript. Platform notices, files, tool
+# output and project-side inputs already printed by Telegram have no relay.
+_ATTACHMENT = re.compile(r"\[(?:voice|photo|video|video_note|document|audio|file|image):[^\]]*\]", re.I)
+_PRIVATE_LINK = re.compile(
+    r"(?:sandbox:|file:|tg://)[^\s<>]+|"
+    r"https?://t\.me/(?:c/|\+)[^\s<>]+|"
+    r"(?:https?://[^\s/<>]+)?/(?:api/(?:files?|uploads|artifacts)|data/uploads)/[^\s<>]+",
+    re.I,
+)
+_SECRET_MARKER = re.compile(r"\[secret [^\]]*\]")
+
+
+def _relay_text(row: dict, rules: list[tuple[str, str]]) -> str | None:
+    kind, origin = row["type"], row["origin"]
+    subtype = row["origin_detail"].get("subtype")
+    if subtype in _PROJECT_INGRESS:
+        return None
+    if kind == "user_message" and origin == "user":
+        prefix = "👤"
+        body = user_message_display_content(row)
+    elif kind == "text" and origin in {"unknown", "user"}:
+        prefix = "💬"
+        body = row["content"] or ""
+    else:
+        return None
+    if not body.strip() or is_silent_turn_text(body):
+        return None
+    body = _ATTACHMENT.sub("[Вложение в личной переписке]", body)
+    body = _PRIVATE_LINK.sub("[Приватная ссылка скрыта]", body)
+    body = safe_text(body, rules)
+    for _, pattern in HUB_SECRET_SHAPES:
+        body = pattern.sub("[redacted]", body)
+    body = _SECRET_MARKER.sub("[redacted]", mask_secrets(body))
+    return f"{prefix}\n{body}"
+
+
+def _mirror_cursor_key(binding: Binding) -> str:
+    identity = f"{binding.session_id}|{binding.scope}|{binding.chat_id}|{binding.thread_id}"
+    return "telegram:project:mirror:" + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _relay_batch(binding: Binding) -> list[tuple[int, str | None]]:
+    cursor = max(binding.mirror_from_log_id or 0, int(db.kv_get(_mirror_cursor_key(binding), "0")))
+    with db._conn() as conn:
+        rows = conn.execute(
+            """SELECT id, ts, type, content, origin, origin_detail FROM logs
+               WHERE session_id=? AND id>? AND type IN ('text', 'user_message')
+               ORDER BY id LIMIT 40""",
+            (str(binding.session_id), cursor),
+        ).fetchall()
+    if not rows:
+        return []
+    rules = literal_rules(binding.scope)
+    return [(row["id"], _relay_text(db._decode_log_provenance(dict(row)), rules)) for row in rows]
+
+
+async def relay_project_text(bot, binding: Binding, bridge_config: dict, format_chunks) -> None:
+    if binding.mirror_from_log_id is None or not protected_destination(binding, bridge_config):
+        return
+    if not await asyncio.to_thread(project_target, binding):
+        return
+    rows = await asyncio.to_thread(_relay_batch, binding)
+    if any(text is not None for _, text in rows) and not await _verified_group(bot, binding):
+        return
+    for log_id, text in rows:
+        if text is not None:
+            for chunk, entities in format_chunks(text):
+                await _send(bot, binding, chunk, entities=entities)
+        await asyncio.to_thread(db.kv_set, _mirror_cursor_key(binding), str(log_id))
+
+
+async def relay_loop(bot, bridge_config: dict, format_chunks) -> None:
+    while True:
+        for binding in load_bindings():
+            if binding.mirror_from_log_id is None:
+                continue
+            try:
+                async with asyncio.timeout(30):
+                    await relay_project_text(bot, binding, bridge_config, format_chunks)
+            except Exception as error:
+                logger.warning("Project Telegram transcript relay failed: %s", type(error).__name__)
+        await asyncio.sleep(2)
