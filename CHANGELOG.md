@@ -7,8 +7,8 @@
 ## Unreleased
 
 - **Projects can use an isolated Telegram topic for incident reports.** An
-  owner-configured participant list and an exact topic route allow diagnostics
-  and structured status updates with the existing project orchestrator.
+  exact topic route accepts a configured participant list or the private group's
+  current members, with diagnostics and structured replies from the project orchestrator.
 
 - **Recurring error scans continue past non-text journal messages.** The scanner
   skips JSON placeholders and still checks subsequent text and binary messages.
