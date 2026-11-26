@@ -201,3 +201,61 @@ async def test_any_current_group_member_can_report_and_receive_an_addressed_repl
     assert bot.send_message.await_args.args[0] == binding.chat_id
     assert bot.send_message.await_args.kwargs["message_thread_id"] == binding.thread_id
     assert bot.send_message.await_args.kwargs["reply_parameters"].message_id == 12
+
+
+@pytest.mark.asyncio
+async def test_owner_message_enters_same_session_as_normal_text_without_ticket_ack(project):
+    original, bot, path = project
+    binding = original.model_copy(update={"mirror_from_log_id": 0})
+    path.write_text(json.dumps([binding.model_dump(mode="json")]))
+    owner = {"id": binding.owner_id, "first_name": "owner", "is_bot": False}
+    await tg_bridge.route_project_channel_message(
+        AsyncMock(), _message(original, text="ау", **{"from": owner}), {},
+    )
+    with db._conn() as conn:
+        row = conn.execute("SELECT * FROM message_deliveries").fetchone()
+    assert row["target_session_id"] == str(binding.session_id)
+    assert row["origin"] == "user"
+    assert row["message"] == "ау"
+    assert json.loads(row["origin_detail"])["subtype"] == channels.OWNER_PROVENANCE
+    bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_text_relay_starts_at_opt_in_and_is_scoped_and_redacted(project, monkeypatch):
+    original, bot, path = project
+    sid = str(original.session_id)
+    now = datetime.now(timezone.utc)
+    db.add_log(sid, now, "text", "старый личный текст")
+    with db._conn() as conn:
+        floor = conn.execute("SELECT MAX(id) FROM logs WHERE session_id=?", (sid,)).fetchone()[0]
+    binding = original.model_copy(update={"mirror_from_log_id": floor})
+    path.write_text(json.dumps([binding.model_dump(mode="json")]))
+    secret = uuid.uuid4().hex
+    monkeypatch.setattr(channels, "literal_rules", lambda scope: [("test", secret)])
+    db.add_log(sid, now, "user_message", "Проверим площадку",
+               provenance=channels.MessageProvenance(origin="user", senders=("user",)))
+    db.add_log(sid, now, "user_message", "уже видно в проектной группе",
+               provenance=channels.MessageProvenance(origin="user", senders=("user",),
+                                                     subtype=channels.OWNER_PROVENANCE))
+    db.add_log(sid, now, "tool_result", "вывод команды")
+    db.add_log(sid, now, "text", f"Ответ {secret} и [photo: /data/uploads/image.png]")
+    db.add_log(sid, now, "text", "сводка из соседнего проекта",
+               provenance=channels.MessageProvenance(origin="agent", senders=("another-agent",), subtype="http_send"))
+    another = AgentSession(id=str(uuid.uuid4()), name="another", scope=original.scope,
+                           cwd=original.scope, is_orchestrator=True)
+    db.save_session(another._to_db_dict())
+    db.add_log(another.id, now, "text", "сообщение другого оркестратора")
+
+    def formatter(text):
+        return [(text, None)]
+
+    await channels.relay_project_text(bot, binding, tg_bridge.config, formatter)
+    await channels.relay_project_text(bot, binding, tg_bridge.config, formatter)
+    calls = bot.send_message.await_args_list
+    assert [call.args[1] for call in calls] == [
+        "👤\nПроверим площадку",
+        "💬\nОтвет [redacted] и [Вложение в личной переписке]",
+    ]
+    assert all(call.args[0] == binding.chat_id and call.kwargs["message_thread_id"] == binding.thread_id
+               and call.kwargs["protect_content"] is True for call in calls)

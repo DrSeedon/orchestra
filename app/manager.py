@@ -1238,7 +1238,7 @@ class SessionManager:
                 from app.session import _refuse_if_draining
 
                 _refuse_if_draining(session)
-                if provenance.subtype == "telegram_project_channel":
+                if provenance.subtype in {"telegram_project_channel", "telegram_project_owner"}:
                     from app.tg_project_channels import session_binding
                     from app.message_deliveries import TargetTaskChangedError
 

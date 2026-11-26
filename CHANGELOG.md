@@ -9,6 +9,7 @@
 - **Projects can use an isolated Telegram topic for incident reports.** An
   exact topic route accepts a configured participant list or the private group's
   current members, with diagnostics and structured replies from the project orchestrator.
+  A project can opt in to a new text transcript with the usual Telegram formatting.
 
 - **Recurring error scans continue past non-text journal messages.** The scanner
   skips JSON placeholders and still checks subsequent text and binary messages.
