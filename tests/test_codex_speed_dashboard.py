@@ -79,6 +79,12 @@ def test_codex_speed_control_changes_only_the_selected_chat(width):
             }""")
             assert bounds["gap"] >= 0
             assert bounds["offset"] == pytest.approx(0, abs=1)
+            page.evaluate("""
+                currentSessions.find(session => session.name === 'sol').status = 'running';
+                showTestChat('sol');
+            """)
+            expect(change_model).to_be_visible()
+            expect(change_model).to_be_disabled()
 
             expect(control).to_have_attribute("aria-pressed", "false")
             control.click()
