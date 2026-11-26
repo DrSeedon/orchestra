@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Recurring error scans continue past non-text journal messages.** The scanner
+  skips JSON placeholders and still checks subsequent text and binary messages.
+
 - **Codex chats can switch between Standard and Fast.** The selected speed is
   saved per chat and applies from the next native turn. Usage records retain
   the speed, and Fast turns use Fast API-equivalent rates in cost totals.
