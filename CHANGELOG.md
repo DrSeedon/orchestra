@@ -9,8 +9,9 @@
 - **Recurring error scans continue past non-text journal messages.** The scanner
   skips JSON placeholders and still checks subsequent text and binary messages.
 
-- **Codex chats can switch between Standard and Fast.** The selected speed is
-  saved per chat and applies from the next native turn. Usage records retain
+- **Codex chats can switch between Standard and Fast.** The Fast button sits
+  beside the model picker. The selected speed is saved per chat and applies
+  from the next native turn. Usage records retain
   the speed, and Fast turns use Fast API-equivalent rates in cost totals.
 
 - **Hourly laptop backup catch-up resumes after an interrupted manifest upload**

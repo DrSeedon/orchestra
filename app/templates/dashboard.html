@@ -214,6 +214,7 @@
                 <button id="open-folder-btn" title="Open in file manager" data-i18n-title style="background:none;border:none;cursor:pointer;font-size:14px;opacity:0.5;padding:2px;transition:opacity 0.15s" onmouseenter="this.style.opacity='0.9'" onmouseleave="this.style.opacity='0.5'">📂</button>
                 <button id="mobile-info-close" class="hidden ml-auto px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300" type="button" aria-label="Close info panel" data-i18n-aria-label>✕</button>
             </div>
+            <div id="mobile-agent-model"></div>
             <div id="info-panel" class="flex-1 overflow-y-auto text-xs p-1"></div>
             <div id="file-tree" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
             <div id="tasks-panel" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
@@ -237,14 +238,6 @@
             </div>
             <div class="p-3 border-t border-slate-800/50">
                 <div id="compaction-indicator" class="hidden mb-2 px-3 py-2 rounded-lg text-xs text-amber-200 bg-slate-900 border border-amber-500/40" role="status" aria-live="polite" data-i18n-skip></div>
-                <div id="codex-speed-control" hidden>
-                    <label for="codex-speed-select" data-i18n>Codex speed</label>
-                    <select id="codex-speed-select" aria-describedby="codex-speed-hint">
-                        <option value="standard">Standard</option>
-                        <option value="fast">Fast</option>
-                    </select>
-                    <small id="codex-speed-hint"></small>
-                </div>
                 <div id="input-resize-handle" style="height:6px;cursor:row-resize;margin:0 auto 4px;width:40px;border-radius:3px;background:rgba(51,65,85,0.3)"></div>
                 <div class="flex gap-2">
                     <textarea id="chat-input" rows="2" placeholder="Message..." data-i18n-placeholder
@@ -277,7 +270,15 @@
                     </div>
                 </div>
                 <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-                    <span class="text-slate-500" data-i18n>Model</span><span id="ai-model" class="text-slate-300 break-all"></span>
+                    <span class="text-slate-500" data-i18n>Model</span>
+                    <div id="agent-model-home">
+                        <div id="agent-model" class="agent-model">
+                            <span id="ai-model" class="text-slate-300 break-all"></span>
+                            <span class="agent-model-controls">
+                                <button id="codex-speed-toggle" type="button" aria-label="Codex Fast" aria-pressed="false" hidden>Fast</button>
+                            </span>
+                        </div>
+                    </div>
                     <span class="text-slate-500" data-i18n>Role</span><span id="ai-role" class="text-purple-400 break-all"></span>
                     <span class="text-slate-500" data-i18n>Cost</span><span id="ai-cost" class="text-green-400"></span>
                     <span class="text-slate-500" data-i18n>Branch</span><span id="ai-branch" class="text-indigo-400 break-all font-mono"></span>
