@@ -3203,7 +3203,9 @@ function updateAgentInfo(session) {
     }
     // Model can only be changed when the CLI is not actively processing — changing mid-turn would be ignored by the SDK
     const isIdle = session.status === 'idle' || session.status === 'stopped' || session.status === 'waiting';
-    changeBtn.hidden = !isIdle;
+    changeBtn.hidden = ['archived', 'quarantined'].includes(session.status);
+    changeBtn.disabled = !isIdle;
+    changeBtn.title = isIdle ? T('Change model') : T('Wait for idle');
     changeBtn.onclick = () => _showModelPicker(session.name, session.model, changeBtn);
     $('#ai-role').textContent = T(session.role || 'worker');
     // Cost is virtual (API-equivalent), not real spend — subscription model
