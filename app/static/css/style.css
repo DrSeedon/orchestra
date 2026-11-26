@@ -1567,7 +1567,11 @@ body.panel-resizing, body.panel-resizing * { user-select: none !important; -webk
     color: var(--ink-soft);
 }
 
-.agent-model-controls > button:hover {
+.agent-model-controls > button:disabled {
+    opacity: 0.55;
+}
+
+.agent-model-controls > button:not(:disabled):hover {
     color: var(--ink);
     background-color: var(--surface-2);
 }
