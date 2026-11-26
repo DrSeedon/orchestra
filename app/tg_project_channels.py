@@ -12,9 +12,9 @@ import json
 import logging
 import uuid
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-from aiogram.types import LinkPreviewOptions, MessageEntity
+from aiogram.types import LinkPreviewOptions, MessageEntity, ReplyParameters
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app import db, message_deliveries
@@ -36,7 +36,8 @@ class Binding(BaseModel):
     chat_id: Annotated[int, Field(strict=True, lt=0)]
     thread_id: Annotated[int, Field(strict=True, gt=1)]
     owner_id: PositiveId
-    operators: dict[Label, PositiveId] = Field(min_length=1, max_length=10)
+    access_mode: Literal["allowlist", "members"] = "allowlist"
+    operators: dict[Label, PositiveId] = Field(default_factory=dict, max_length=10)
     label: Label
     enabled_after: PositiveId
     targets: dict[Slug, Label] = Field(min_length=1, max_length=20)
@@ -63,7 +64,8 @@ def load_bindings() -> tuple[Binding, ...]:
             raise ValueError("duplicate destination or session")
         for binding in bindings:
             operator_ids = set(binding.operators.values())
-            if len(operator_ids) != len(binding.operators) or binding.owner_id in operator_ids:
+            if (len(operator_ids) != len(binding.operators) or binding.owner_id in operator_ids
+                    or (binding.access_mode == "allowlist" and not operator_ids)):
                 raise ValueError("ambiguous participant")
         return bindings
     except FileNotFoundError:
@@ -102,29 +104,46 @@ def allowed_message(message, binding: Binding) -> bool:
         message.chat.id == binding.chat_id and message.chat.type == "supergroup"
         and message.message_thread_id == binding.thread_id and message.is_topic_message
         and actor and not actor.is_bot and not message.sender_chat and not message.forward_origin
-        and not message.is_automatic_forward and not message.reply_to_message
+        and not message.is_automatic_forward
         and message.text and int(message.date.timestamp()) >= binding.enabled_after
-        and (actor.id == binding.owner_id or actor.id in binding.operators.values())
+        and (binding.access_mode == "members" or actor.id == binding.owner_id
+             or actor.id in binding.operators.values())
+    )
+
+
+def _current_member(member, user_id: int) -> bool:
+    return member.user.id == user_id and not member.user.is_bot and (
+        member.status in {"creator", "administrator", "member"}
+        or (member.status == "restricted" and member.is_member)
     )
 
 
 async def _verified_group(bot, binding: Binding) -> bool:
-    allowed = [binding.owner_id, *binding.operators.values()]
-    chat, count, me, *members = await asyncio.gather(
-        bot.get_chat(binding.chat_id), bot.get_chat_member_count(binding.chat_id), bot.me(),
-        *(bot.get_chat_member(binding.chat_id, user_id) for user_id in allowed),
+    chat, owner, me = await asyncio.gather(
+        bot.get_chat(binding.chat_id),
+        bot.get_chat_member(binding.chat_id, binding.owner_id),
+        bot.me(),
     )
     if (chat.id != binding.chat_id or chat.type != "supergroup" or not chat.is_forum
             or chat.username or chat.active_usernames or chat.linked_chat_id
-            or count != len(allowed) + 1 or not me.is_bot or me.id in allowed):
-        return False
-    owner, *operators = members
-    if owner.status not in {"creator", "administrator"} or any(
-        m.user.id != user_id or m.user.is_bot for m, user_id in zip(members, allowed)
-    ) or any(m.status != "member" for m in operators):
+            or not me.is_bot or me.id in {binding.owner_id, *binding.operators.values()}
+            or not _current_member(owner, binding.owner_id)
+            or owner.status not in {"creator", "administrator"}):
         return False
     bot_member = await bot.get_chat_member(binding.chat_id, me.id)
-    return bot_member.user.id == me.id and bot_member.status == "administrator"
+    if bot_member.user.id != me.id or bot_member.status != "administrator":
+        return False
+    if binding.access_mode == "members":
+        return True
+    operators = list(binding.operators.values())
+    count, *members = await asyncio.gather(
+        bot.get_chat_member_count(binding.chat_id),
+        *(bot.get_chat_member(binding.chat_id, user_id) for user_id in operators),
+    )
+    return count == len(operators) + 2 and all(
+        _current_member(member, user_id) and member.status == "member"
+        for member, user_id in zip(members, operators, strict=True)
+    )
 
 
 def _delivery_id(binding: Binding, incident: int) -> str:
@@ -134,7 +153,8 @@ def _delivery_id(binding: Binding, incident: int) -> str:
 def _actor_label(binding: Binding, actor_id: int) -> str:
     if actor_id == binding.owner_id:
         return "Владелец проекта"
-    return next(alias for alias, user_id in binding.operators.items() if user_id == actor_id)
+    return next((alias for alias, user_id in binding.operators.items() if user_id == actor_id),
+                f"Участник Telegram {actor_id}")
 
 
 async def _accept(binding: Binding, target: dict, actor: str, message_id: int, action: str):
@@ -162,7 +182,11 @@ async def _accept(binding: Binding, target: dict, actor: str, message_id: int, a
 
 def _command(binding: Binding, text: str) -> tuple[str, str] | None:
     parts = text.split(maxsplit=4)
-    if not parts or parts[0] != "/project":
+    if not parts:
+        return None
+    if parts[0] != "/project":
+        if binding.access_mode == "members" and not parts[0].startswith("/"):
+            return "event", "новое обращение в проектном топике; для выбора диагностики предложи /project"
         return None
     if len(parts) == 1:
         targets = ", ".join(binding.targets)
@@ -193,12 +217,13 @@ def _command(binding: Binding, text: str) -> tuple[str, str] | None:
     return ("event", actions[verb]) if verb in actions else None
 
 
-async def _send(bot, binding: Binding, text: str, entities=None) -> None:
+async def _send(bot, binding: Binding, text: str, entities=None, reply_to: int | None = None) -> None:
     if session_binding(str(binding.session_id), binding.scope) != binding:
         raise ValueError("project Telegram binding changed")
     await bot.send_message(
         binding.chat_id, text, message_thread_id=binding.thread_id,
         entities=entities, protect_content=True, link_preview_options=LinkPreviewOptions(is_disabled=True),
+        reply_parameters=ReplyParameters(message_id=reply_to) if reply_to is not None else None,
     )
 
 
@@ -211,6 +236,11 @@ async def handle_message(message, binding: Binding, bot, bridge_config: dict) ->
     try:
         if not await _verified_group(bot, binding) or session_binding(str(binding.session_id), binding.scope) != binding:
             return
+        if binding.access_mode == "members":
+            actor_id = message.from_user.id
+            member = await bot.get_chat_member(binding.chat_id, actor_id)
+            if not _current_member(member, actor_id):
+                return
         kind, text = command
         if kind == "status":
             text = await asyncio.to_thread(db.kv_get, binding.principal, "Статус пока не опубликован.")
@@ -227,7 +257,7 @@ async def handle_message(message, binding: Binding, bot, bridge_config: dict) ->
                     text = f"Событие #{message.message_id} · {actor}: {text}."
                 else:
                     text = "Доставка события оркестратору не подтверждена."
-        await _send(bot, binding, text)
+        await _send(bot, binding, text, reply_to=message.message_id)
     except Exception as error:
         logger.warning("Project Telegram message failed: %s", type(error).__name__)
 
@@ -253,5 +283,5 @@ async def publish_status(
         text = f"{address},\n{text}"
         entities = [MessageEntity(type="text_link", offset=0, length=len(address.encode("utf-16-le")) // 2,
                                   url=f"tg://user?id={binding.operators[address]}")]
-    await _send(bot, binding, text, entities=entities)
+    await _send(bot, binding, text, entities=entities, reply_to=incident)
     await asyncio.to_thread(db.kv_set, binding.principal, text)
