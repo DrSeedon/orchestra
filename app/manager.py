@@ -1238,6 +1238,14 @@ class SessionManager:
                 from app.session import _refuse_if_draining
 
                 _refuse_if_draining(session)
+                if provenance.subtype == "telegram_project_channel":
+                    from app.tg_project_channels import session_binding
+                    from app.message_deliveries import TargetTaskChangedError
+
+                    binding = session_binding(session.id, session.scope)
+                    if binding is None or binding.revision != provenance.ref or not session.is_orchestrator:
+                        raise TargetTaskChangedError("project Telegram binding revoked")
+
                 from app.limit_wake import is_codex_wake_ref, validate_codex_wake
 
                 if provenance.subtype == "limit_wake" and is_codex_wake_ref(provenance.ref):

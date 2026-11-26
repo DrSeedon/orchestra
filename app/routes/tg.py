@@ -11,8 +11,10 @@ from pathlib import Path
 
 from fastapi import APIRouter, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.events import MessageProvenance
+from app.tg_project_channels import Label, Slug
 from app.models import supports_native_audio_input
 from app.native_voice import convert_to_ogg_opus, format_native_voice_tag
 from app.charts import CHART_DIR
@@ -570,6 +572,38 @@ async def tg_send_file(req: dict, request: Request):
     except (OSError, ValueError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     return JSONResponse(result, status_code=status, headers=headers)
+
+
+class ProjectStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Slug
+    incident: int | None = Field(default=None, strict=True, gt=0)
+    address: Label | None = None
+
+
+@router.post("/api/tg/project-status")
+async def tg_project_status(req: ProjectStatusRequest, request: Request):
+    from app import tg_bridge, tg_project_channels
+    from app.auth import check_internal_token
+    from app.db import get_session
+    from app.mcp_proof import PROOF_HEADER, check_mcp_proof
+
+    source = request.headers.get("x-orchestra-session-id", "")
+    if (not check_internal_token(request.headers.get("authorization", ""))
+            or not check_mcp_proof(source, request.headers.get(PROOF_HEADER, ""))):
+        return keyed_auth_required()
+    row = await asyncio.to_thread(get_session, source)
+    binding = tg_project_channels.session_binding(source, row["scope"]) if row else None
+    if binding is None or not row.get("is_orchestrator") or row["status"] == "archived":
+        return keyed_auth_required()
+    try:
+        await tg_project_channels.publish_status(
+            binding, tg_bridge.bot, tg_bridge.config, req.status, req.incident, req.address,
+        )
+    except Exception as error:
+        logger.warning("Project Telegram status failed: %s", type(error).__name__)
+        return JSONResponse({"error": "project Telegram status delivery not confirmed"}, status_code=409)
+    return {"ok": True}
 
 
 @router.get("/api/tg/file-deliveries/{event_id}")
