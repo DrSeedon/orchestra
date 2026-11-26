@@ -43,43 +43,62 @@ def test_codex_speed_control_changes_only_the_selected_chat(width):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            page = browser.new_page(viewport={"width": width, "height": 800})
+            page = browser.new_page(viewport={"width": width, "height": 800}, reduced_motion="reduce")
             page.add_init_script("localStorage.setItem('orch_lang', 'en')")
             page.route("**/*", route_dashboard)
             page.goto("http://orchestra.test/")
             for stylesheet in ("design-system.css", "style.css", "vendor/tailwind.css"):
                 page.add_style_tag(path=str(root / "css" / stylesheet))
-            for script in ("i18n.js", "utils.js", "connection.js", "chat.js", "app.js"):
+            for script in ("i18n.js", "theme.js", "utils.js", "connection.js", "chat.js", "app.js"):
                 page.add_script_tag(path=str(root / "js" / script))
             page.evaluate("""sessions => {
                 currentScope = '/speed-demo';
-                selectedAgent = 'sol';
                 currentSessions = sessions;
-                $('#codex-speed-select').addEventListener('change', changeCodexSpeed);
-                renderCodexSpeed();
+                $('#codex-speed-toggle').addEventListener('click', changeCodexSpeed);
+                window.showTestChat = name => {
+                    selectedAgent = name;
+                    contextCache[`${currentScope}:${name}`] = '-';
+                    updateAgentInfo(currentSessions.find(session => session.name === name));
+                    renderCodexSpeed();
+                };
+                placeAgentModel(window.matchMedia('(max-width: 540px)'));
+                if (window.matchMedia('(max-width: 540px)').matches) toggleMobileInfoPanel(true);
+                showTestChat('sol');
             }""", client.get("/api/sessions", params={"scope": scope}).json())
 
-            control = page.get_by_label("Codex speed", exact=True)
+            change_model = page.get_by_role("button", name="Change model", exact=True)
+            panel = "#mobile-agent-model" if width <= 540 else "#agent-info"
+            control = page.locator(f"{panel} #ai-model-change + #codex-speed-toggle")
+            expect(change_model).to_be_visible()
             expect(control).to_be_visible()
-            expect(control).to_have_value("standard")
-            control.select_option("fast")
+            expect(page.locator("#codex-speed-select")).to_have_count(0)
+            bounds = control.evaluate("""button => {
+                const fast = button.getBoundingClientRect();
+                const model = button.previousElementSibling.getBoundingClientRect();
+                return {gap: fast.left - model.right, offset: fast.top - model.top};
+            }""")
+            assert bounds["gap"] >= 0
+            assert bounds["offset"] == pytest.approx(0, abs=1)
+
+            expect(control).to_have_attribute("aria-pressed", "false")
+            control.click()
             expect(control).to_be_enabled()
-            expect(control).to_have_value("fast")
-            expect(page.locator("#codex-speed-hint")).to_contain_text("2×")
+            expect(control).to_have_attribute("aria-pressed", "true")
+            expect(control).to_have_attribute("title", re.compile("2×"))
             assert requests == [("/api/sessions/sol/codex-speed", {"scope": scope, "speed": "fast"})]
 
-            page.evaluate("selectedAgent = 'other'; renderCodexSpeed();")
-            expect(control).to_have_value("standard")
-            page.evaluate("selectedAgent = 'hub'; renderCodexSpeed();")
+            page.evaluate("showTestChat('other')")
+            expect(control).to_have_attribute("aria-pressed", "false")
+            page.evaluate("showTestChat('hub')")
             expect(control).to_be_hidden()
             page.evaluate("""sessions => {
                 currentSessions = sessions;
-                selectedAgent = 'sol';
-                renderCodexSpeed();
+                showTestChat('sol');
             }""", client.get("/api/sessions", params={"scope": scope}).json())
-            expect(control).to_have_value("fast")
-            control.select_option("standard")
+            expect(control).to_have_attribute("aria-pressed", "true")
+            control.click()
             expect(control).to_be_enabled()
+            expect(control).to_have_attribute("aria-pressed", "false")
             assert db.get_session("sol")["codex_speed"] == "standard"
         finally:
             browser.close()

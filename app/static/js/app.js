@@ -945,7 +945,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     window.OrchestraOwnerActivity?.init();
     $('#send-btn').addEventListener('click', sendChat);
-    $('#codex-speed-select')?.addEventListener('change', changeCodexSpeed);
+    $('#codex-speed-toggle')?.addEventListener('click', changeCodexSpeed);
+    const mobileModel = window.matchMedia('(max-width: 540px)');
+    placeAgentModel(mobileModel);
+    mobileModel.addEventListener('change', placeAgentModel);
     $('#send-after-turn-btn').addEventListener('click', () => sendChat({afterTurn: true}));
     $('#stop-btn').addEventListener('click', stopAgent);
     $('#chat-input').addEventListener('keydown', (e) => {
@@ -2760,28 +2763,31 @@ function isCodexSpeedPending() {
     return codexSpeedPending.has(selectedCodexSpeedSession()?.id);
 }
 
-function renderCodexSpeed() {
-    const control = $('#codex-speed-control');
-    if (!control) return;
-    const session = selectedCodexSpeedSession();
-    const factor = session?.codex_fast_allowance_multiplier;
-    control.hidden = !factor || session.status === 'archived' || session.status === 'quarantined';
-    if (control.hidden) return;
-
-    const select = $('#codex-speed-select');
-    select.value = codexSpeedPending.get(session.id) || session.codex_speed || 'standard';
-    select.disabled = isCodexSpeedPending();
-    control.dataset.fast = String(select.value === 'fast');
-    const multiplier = new Intl.NumberFormat(orchLocale()).format(factor);
-    const hint = $('#codex-speed-hint');
-    hint.textContent = T('From next turn · Fast uses {factor}× allowance', {factor: multiplier});
-    hint.title = T('Applies to new turns. USD shows the estimated API cost. Fast API rates are 2× Standard.');
+function placeAgentModel(media) {
+    const model = $('#agent-model');
+    const target = $(media.matches ? '#mobile-agent-model' : '#agent-model-home');
+    if (model && target && model.parentElement !== target) target.appendChild(model);
 }
 
-async function changeCodexSpeed(event) {
+function renderCodexSpeed() {
+    const button = $('#codex-speed-toggle');
+    if (!button) return;
+    const session = selectedCodexSpeedSession();
+    const factor = session?.codex_fast_allowance_multiplier;
+    button.hidden = !factor || session.status === 'archived' || session.status === 'quarantined';
+    if (button.hidden) return;
+
+    const speed = codexSpeedPending.get(session.id) || session.codex_speed;
+    button.disabled = isCodexSpeedPending();
+    button.setAttribute('aria-pressed', String(speed === 'fast'));
+    const multiplier = new Intl.NumberFormat(orchLocale()).format(factor);
+    button.title = T('From next turn · Fast uses {factor}× allowance', {factor: multiplier});
+}
+
+async function changeCodexSpeed() {
     const session = selectedCodexSpeedSession();
     if (!session?.codex_fast_allowance_multiplier || isCodexSpeedPending()) return;
-    const speed = event.target.value;
+    const speed = session.codex_speed === 'fast' ? 'standard' : 'fast';
     const {id, name, scope} = session;
     const stillSelected = () => selectedCodexSpeedSession()?.id === id;
     codexSpeedPending.set(id, speed);
@@ -3142,6 +3148,7 @@ async function _showModelPicker(agentName, currentModel, anchor) {
 
 function updateAgentInfo(session) {
     if (!session) {
+        $('#ai-model-change')?.setAttribute('hidden', '');
         $('#ai-name').textContent = '-';
         $('#ai-status').textContent = '';
         $('#ai-model').textContent = '-';
@@ -3185,24 +3192,18 @@ function updateAgentInfo(session) {
     }
     let changeBtn = $('#ai-model-change');
     if (!changeBtn) {
-        changeBtn = document.createElement('span');
+        changeBtn = document.createElement('button');
         changeBtn.id = 'ai-model-change';
-        changeBtn.style.cssText = 'cursor:pointer;font-size:10px;margin-left:4px;color:var(--ink-ghost);transition:color 0.15s';
+        changeBtn.type = 'button';
         changeBtn.textContent = '⇄';
-        changeBtn.addEventListener('mouseenter', () => changeBtn.style.color = '#94a3b8');
-        changeBtn.addEventListener('mouseleave', () => changeBtn.style.color = '#475569');
-        changeBtn.tabIndex = 0;
-        changeBtn.setAttribute('role', 'button');
+        changeBtn.title = T('Change model');
+        changeBtn.setAttribute('aria-label', changeBtn.title);
         changeBtn.setAttribute('aria-haspopup', 'dialog');
-        changeBtn.setAttribute('aria-label', T('Change model'));
-        changeBtn.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); changeBtn.click(); }
-        });
-        modelEl.parentElement.appendChild(changeBtn);
+        $('#codex-speed-toggle').before(changeBtn);
     }
     // Model can only be changed when the CLI is not actively processing — changing mid-turn would be ignored by the SDK
     const isIdle = session.status === 'idle' || session.status === 'stopped' || session.status === 'waiting';
-    changeBtn.style.display = isIdle ? 'inline' : 'none';
+    changeBtn.hidden = !isIdle;
     changeBtn.onclick = () => _showModelPicker(session.name, session.model, changeBtn);
     $('#ai-role').textContent = T(session.role || 'worker');
     // Cost is virtual (API-equivalent), not real spend — subscription model
