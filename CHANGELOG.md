@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Projects can use an isolated Telegram topic for incident reports.** An
+  owner-configured participant list and an exact topic route allow diagnostics
+  and structured status updates with the existing project orchestrator.
+
 - **Recurring error scans continue past non-text journal messages.** The scanner
   skips JSON placeholders and still checks subsequent text and binary messages.
 

@@ -1,0 +1,257 @@
+"""Allowlisted project topics on the existing Telegram bot.
+
+A project topic is a command/status surface, separate from log mirroring.
+Telegram group membership is the visibility boundary. Topic IDs route events
+inside an already private project group.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import uuid
+from pathlib import Path
+from typing import Annotated
+
+from aiogram.types import LinkPreviewOptions, MessageEntity
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app import db, message_deliveries
+from app.events import MessageProvenance
+
+logger = logging.getLogger(__name__)
+BINDINGS_PATH = Path(__file__).resolve().parents[1] / "data" / "tg-project-channels.json"
+PROVENANCE = "telegram_project_channel"
+Slug = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
+Label = Annotated[str, Field(min_length=1, max_length=120, pattern=r"^[^\r\n]+$")]
+PositiveId = Annotated[int, Field(strict=True, gt=0)]
+
+
+class Binding(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: uuid.UUID
+    scope: Annotated[str, Field(pattern=r"^/\S")]
+    chat_id: Annotated[int, Field(strict=True, lt=0)]
+    thread_id: Annotated[int, Field(strict=True, gt=1)]
+    owner_id: PositiveId
+    operators: dict[Label, PositiveId] = Field(min_length=1, max_length=10)
+    label: Label
+    enabled_after: PositiveId
+    targets: dict[Slug, Label] = Field(min_length=1, max_length=20)
+    symptoms: dict[Slug, Label] = Field(min_length=1, max_length=20)
+    statuses: dict[Slug, Label] = Field(min_length=1, max_length=20)
+
+    @property
+    def revision(self) -> str:
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
+    @property
+    def principal(self) -> str:
+        return f"telegram:project:{self.revision}"
+
+
+def load_bindings() -> tuple[Binding, ...]:
+    try:
+        rows = json.loads(BINDINGS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(rows, list):
+            raise ValueError("bindings array required")
+        bindings = tuple(Binding.model_validate(item) for item in rows)
+        if (len({(b.chat_id, b.thread_id) for b in bindings}) != len(bindings)
+                or len({b.session_id for b in bindings}) != len(bindings)):
+            raise ValueError("duplicate destination or session")
+        for binding in bindings:
+            operator_ids = set(binding.operators.values())
+            if len(operator_ids) != len(binding.operators) or binding.owner_id in operator_ids:
+                raise ValueError("ambiguous participant")
+        return bindings
+    except FileNotFoundError:
+        return ()
+    except (OSError, ValueError, ValidationError):
+        logger.warning("Project Telegram configuration rejected")
+        return ()
+
+
+def session_binding(session_id: str, scope: str) -> Binding | None:
+    return next((b for b in load_bindings() if str(b.session_id) == session_id and b.scope == scope), None)
+
+
+def project_target(binding: Binding) -> dict | None:
+    row = db.get_session(str(binding.session_id))
+    if (row and row["scope"] == binding.scope and row.get("is_orchestrator")
+            and row["status"] != "archived"):
+        return row
+    return None
+
+
+def protected_destination(binding: Binding, bridge_config: dict) -> bool:
+    return binding.chat_id != bridge_config.get("group_id") and all(
+        binding.chat_id != mirror.get("chat_id")
+        for mirror in bridge_config.get("mirrors", {}).values()
+    )
+
+
+def claim_event(bindings: tuple[Binding, ...], chat_id: int | None, actor_id: int | None) -> bool:
+    return any(chat_id == b.chat_id or actor_id in b.operators.values() for b in bindings)
+
+
+def allowed_message(message, binding: Binding) -> bool:
+    actor = message.from_user
+    return bool(
+        message.chat.id == binding.chat_id and message.chat.type == "supergroup"
+        and message.message_thread_id == binding.thread_id and message.is_topic_message
+        and actor and not actor.is_bot and not message.sender_chat and not message.forward_origin
+        and not message.is_automatic_forward and not message.reply_to_message
+        and message.text and int(message.date.timestamp()) >= binding.enabled_after
+        and (actor.id == binding.owner_id or actor.id in binding.operators.values())
+    )
+
+
+async def _verified_group(bot, binding: Binding) -> bool:
+    allowed = [binding.owner_id, *binding.operators.values()]
+    chat, count, me, *members = await asyncio.gather(
+        bot.get_chat(binding.chat_id), bot.get_chat_member_count(binding.chat_id), bot.me(),
+        *(bot.get_chat_member(binding.chat_id, user_id) for user_id in allowed),
+    )
+    if (chat.id != binding.chat_id or chat.type != "supergroup" or not chat.is_forum
+            or chat.username or chat.active_usernames or chat.linked_chat_id
+            or count != len(allowed) + 1 or not me.is_bot or me.id in allowed):
+        return False
+    owner, *operators = members
+    if owner.status not in {"creator", "administrator"} or any(
+        m.user.id != user_id or m.user.is_bot for m, user_id in zip(members, allowed)
+    ) or any(m.status != "member" for m in operators):
+        return False
+    bot_member = await bot.get_chat_member(binding.chat_id, me.id)
+    return bot_member.user.id == me.id and bot_member.status == "administrator"
+
+
+def _delivery_id(binding: Binding, incident: int) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{binding.principal}:{incident}"))
+
+
+def _actor_label(binding: Binding, actor_id: int) -> str:
+    if actor_id == binding.owner_id:
+        return "Владелец проекта"
+    return next(alias for alias, user_id in binding.operators.items() if user_id == actor_id)
+
+
+async def _accept(binding: Binding, target: dict, actor: str, message_id: int, action: str):
+    body = (
+        f"[Проектный Telegram «{binding.label}», событие #{message_id}] {actor}: {action}.\n"
+        "Используй только разрешённую проектом диагностику без изменений оборудования, "
+        "публикаций, доступа или настроек. Событие передаёт наблюдение или запрос проверки "
+        "и не заменяет разрешение владельца на изменения. "
+        "Для ответа в проектную тему вызови publish_project_status. "
+        f"Доступные коды статусов: {', '.join(binding.statuses)}."
+    )
+    task = target.get("task_id") or ""
+    generation = (
+        f"session={target['id']}|task={task}|branch={target.get('branch') or ''}|"
+        f"needs_switch={int(bool(target.get('needs_switch')))}"
+    )
+    return await message_deliveries.accept_message_delivery(
+        delivery_id=_delivery_id(binding, message_id), source_principal=binding.principal,
+        source_name=actor, source_scope=binding.scope, target_session_id=target["id"],
+        target_name=target["name"], target_scope=target["scope"], target_task_id=task,
+        target_generation=generation, message=body, rendered_message=body,
+        provenance=MessageProvenance(origin="platform", senders=(actor,), subtype=PROVENANCE, ref=binding.revision),
+    )
+
+
+def _command(binding: Binding, text: str) -> tuple[str, str] | None:
+    parts = text.split(maxsplit=4)
+    if not parts or parts[0] != "/project":
+        return None
+    if len(parts) == 1:
+        targets = ", ".join(binding.targets)
+        symptoms = ", ".join(binding.symptoms)
+        return "help", (
+            "/project report <объект> <симптом> — сообщить о сбое\n"
+            "/project check <объект> — запустить диагностику\n"
+            "/project window <объект> — подтвердить доступность объекта для проверки\n"
+            "/project recovered <объект> — сообщить, что работа восстановилась\n"
+            "/project status — последний опубликованный статус\n"
+            f"Объекты: {targets}\nСимптомы: {symptoms}"
+        )
+    if parts == ["/project", "status"]:
+        return "status", ""
+    if len(parts) < 3 or parts[2] not in binding.targets:
+        return None
+    target = binding.targets[parts[2]]
+    verb = parts[1]
+    if len(parts) == 4 and verb == "report" and parts[3] in binding.symptoms:
+        return "event", f"сбой на объекте «{target}», {binding.symptoms[parts[3]]}"
+    if len(parts) != 3:
+        return None
+    actions = {
+        "check": f"запрошена диагностика объекта «{target}»",
+        "window": f"участник подтверждает рабочее окно для проверки объекта «{target}»",
+        "recovered": f"участник сообщает, что объект «{target}» снова работает; проверь результат",
+    }
+    return ("event", actions[verb]) if verb in actions else None
+
+
+async def _send(bot, binding: Binding, text: str, entities=None) -> None:
+    if session_binding(str(binding.session_id), binding.scope) != binding:
+        raise ValueError("project Telegram binding changed")
+    await bot.send_message(
+        binding.chat_id, text, message_thread_id=binding.thread_id,
+        entities=entities, protect_content=True, link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def handle_message(message, binding: Binding, bot, bridge_config: dict) -> None:
+    if bot is None or not protected_destination(binding, bridge_config) or not allowed_message(message, binding):
+        return
+    command = _command(binding, message.text)
+    if command is None:
+        return
+    try:
+        if not await _verified_group(bot, binding) or session_binding(str(binding.session_id), binding.scope) != binding:
+            return
+        kind, text = command
+        if kind == "status":
+            text = await asyncio.to_thread(db.kv_get, binding.principal, "Статус пока не опубликован.")
+        elif kind == "event":
+            target = await asyncio.to_thread(project_target, binding)
+            if target is None:
+                text = "Оркестратор проекта недоступен. Событие не принято."
+            else:
+                actor = _actor_label(binding, message.from_user.id)
+                receipt, status = await _accept(binding, target, actor, message.message_id, text)
+                if status == 202 and receipt.get("delivery_state") not in {
+                    "FAILED_BEFORE_SUBMIT", "DELIVERY_UNKNOWN_ORPHANED", "CANCELLED",
+                }:
+                    text = f"Событие #{message.message_id} · {actor}: {text}."
+                else:
+                    text = "Доставка события оркестратору не подтверждена."
+        await _send(bot, binding, text)
+    except Exception as error:
+        logger.warning("Project Telegram message failed: %s", type(error).__name__)
+
+
+async def publish_status(
+    binding: Binding, bot, bridge_config: dict, status: str,
+    incident: int | None, address: str | None,
+) -> None:
+    if status not in binding.statuses or (address is not None and address not in binding.operators):
+        raise ValueError("unknown project status or recipient")
+    if bot is None or not protected_destination(binding, bridge_config) or not await _verified_group(bot, binding):
+        raise ValueError("project group is unavailable")
+    if incident is not None:
+        row = await asyncio.to_thread(message_deliveries._row, _delivery_id(binding, incident))
+        if not row or row["source_principal"] != binding.principal or row["target_session_id"] != str(binding.session_id):
+            raise ValueError("incident not found")
+    prefix = f"Оркестратор · {binding.label}"
+    if incident is not None:
+        prefix += f" · событие #{incident}"
+    text = f"{prefix}\n{binding.statuses[status]}"
+    entities = None
+    if address is not None:
+        text = f"{address},\n{text}"
+        entities = [MessageEntity(type="text_link", offset=0, length=len(address.encode("utf-16-le")) // 2,
+                                  url=f"tg://user?id={binding.operators[address]}")]
+    await _send(bot, binding, text, entities=entities)
+    await asyncio.to_thread(db.kv_set, binding.principal, text)
