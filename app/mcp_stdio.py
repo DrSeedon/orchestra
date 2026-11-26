@@ -238,6 +238,11 @@ class OrchestraMCP(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         offered = role_tool_names({tool.name for tool in tools}, ROLE)
+        if "publish_project_status" in offered:
+            from app.tg_project_channels import session_binding
+
+            if session_binding(SESSION_ID, SCOPE) is None:
+                offered = offered - {"publish_project_status"}
         return [tool for tool in tools if tool.name in offered]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
@@ -2425,6 +2430,17 @@ async def send_files(
             },
         )
     return _file_batch_receipt_text(result)
+
+
+@mcp.tool()
+async def publish_project_status(status: str, incident: int | None = None, address: str | None = None) -> str:
+    """Post a configured status code to your isolated project Telegram topic. Use the Telegram event number as incident and the configured participant label as address to mention them. This tool carries no free-form text, files, history or destination parameters."""
+    result = await _api("POST", "/api/tg/project-status", json={
+        "status": status, "incident": incident, "address": address,
+    })
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise ApiToolError(code="project_status_failed", message="Project status delivery not confirmed")
+    return "Статус доставлен в проектный топик."
 
 
 @mcp.tool()

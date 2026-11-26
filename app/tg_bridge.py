@@ -35,6 +35,7 @@ from app.errtext import err_text
 from app.events import MessageProvenance
 from app.status_policy import is_internal_telemetry_status
 from app.tasks import spawn_supervised
+from app import tg_project_channels
 from app.turn_markers import (
     SILENT_TURN_MARKER as TG_SILENT_TURN_MARKER,
     is_silent_turn_text,
@@ -4527,6 +4528,36 @@ async def _live_limits_loop():
                 await asyncio.wait_for(wake.wait(), timeout=_LIVE_LIMITS_RETRY_SECONDS)
             except asyncio.TimeoutError:
                 pass
+
+
+@dp.message.outer_middleware()
+async def route_project_channel_message(handler, event, data):
+    bindings = tg_project_channels.load_bindings()
+    actor_id = getattr(event.from_user, "id", None)
+    if tg_project_channels.claim_event(bindings, event.chat.id, actor_id):
+        for binding in bindings:
+            if (binding.chat_id, binding.thread_id) == (event.chat.id, event.message_thread_id):
+                await tg_project_channels.handle_message(event, binding, bot, config)
+                break
+        return None
+    return await handler(event, data)
+
+
+@dp.callback_query.outer_middleware()
+async def isolate_project_channel_callbacks(handler, event, data):
+    chat_id = getattr(getattr(event.message, "chat", None), "id", None)
+    if tg_project_channels.claim_event(tg_project_channels.load_bindings(), chat_id, event.from_user.id):
+        return None
+    return await handler(event, data)
+
+
+@dp.message(F.chat.type == "private", F.text == "/project_id")
+async def handle_project_id(msg: types.Message):
+    """Let an unbound participant obtain their own numeric ID for owner verification."""
+    actor = msg.from_user
+    if (actor and not actor.is_bot and actor.id == msg.chat.id
+            and not msg.sender_chat and not msg.forward_origin):
+        await _tg_send_safe(msg.chat.id, f"Твой Telegram ID — {actor.id}")
 
 
 @dp.message(F.chat.type == "private", F.text, lambda msg: msg.text and msg.text.strip() == "/limits")
