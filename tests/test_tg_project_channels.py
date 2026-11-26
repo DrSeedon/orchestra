@@ -170,3 +170,34 @@ def test_only_exact_session_can_publish_and_it_cannot_override_destination(proje
     assert call.kwargs["message_thread_id"] == binding.thread_id
     assert call.kwargs["entities"][0].url == f"tg://user?id={binding.operators['Оператор']}"
     assert db.kv_get(binding.principal).endswith("Идёт проверка.")
+
+
+@pytest.mark.asyncio
+async def test_any_current_group_member_can_report_and_receive_an_addressed_reply(project):
+    original, bot, path = project
+    binding = original.model_copy(update={"access_mode": "members", "operators": {}})
+    path.write_text(json.dumps([binding.model_dump(mode="json")]))
+    enrolled, departed = 10003, 10004
+    roles = {99: "administrator", binding.owner_id: "creator", enrolled: "member", departed: "left"}
+    bot.get_chat_member.side_effect = lambda chat, user: NS(
+        status=roles[user], user=NS(id=user, is_bot=(user == 99)),
+    )
+    bot.get_chat_member_count.return_value = 4
+    legacy = AsyncMock()
+    for actor in (enrolled, departed):
+        await tg_bridge.route_project_channel_message(legacy, _message(
+            original, text="An ordinary message that must stay in Telegram",
+            **{"from": {"id": actor, "first_name": "Unverified label", "is_bot": False}},
+        ), {})
+    legacy.assert_not_awaited()
+    with db._conn() as conn:
+        rows = conn.execute("SELECT * FROM message_deliveries").fetchall()
+    assert len(rows) == 1
+    assert str(enrolled) in rows[0]["source_name"]
+    assert "An ordinary message" not in rows[0]["message"]
+    assert bot.send_message.await_count == 1
+    assert bot.send_message.await_args.kwargs["reply_parameters"].message_id == 12
+    await channels.publish_status(binding, bot, tg_bridge.config, "checking", 12, None)
+    assert bot.send_message.await_args.args[0] == binding.chat_id
+    assert bot.send_message.await_args.kwargs["message_thread_id"] == binding.thread_id
+    assert bot.send_message.await_args.kwargs["reply_parameters"].message_id == 12
