@@ -898,7 +898,7 @@ class TestOrchestrators:
     def test_list_orchestrators_exposes_runtime_cache_policy(self, client):
         for name, model in (
             ("claude-orch", "claude-opus-5-5[1m]"),
-            ("codex-orch", "gpt-6.1-sol"),
+            ("codex-orch", "gpt-6.2-sol"),
         ):
             response = client.post("/api/sessions", json={
                 "name": name,
@@ -1823,7 +1823,7 @@ async def test_kill_allows_squash_merged_content_after_base_advances(
     result = await sessmod.delete_session("w", scope="/s")
 
     assert result == {"ok": True}
-    remove.assert_awaited_once_with("sid")
+    remove.assert_awaited_once_with("sid", force=False)
 
 
 @pytest.mark.asyncio
@@ -3247,6 +3247,7 @@ async def test_compact_quota_refusal_is_canonical_429(monkeypatch):
     from app.routes import sessions as routes
 
     found = SimpleNamespace(
+        backend_type="codex",
         status=SimpleNamespace(value="idle"),
         compact=AsyncMock(side_effect=_quota_block_error()),
     )
