@@ -2091,6 +2091,7 @@ async def clear_session(name: str, req: ScopeRequest):
     session._prompt_injected = False
     session.status = AgentStatus.IDLE
     session._persist()
+    session._log("status", "Conversation context cleared. The next turn starts fresh.")
     return {"ok": True, "cleared": old_sid}
 
 
