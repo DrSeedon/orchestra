@@ -3274,6 +3274,7 @@ async def test_clear_session_drops_auto_restorable_conversation_state(monkeypatc
         _cancel_precompact_timer=MagicMock(),
         _disconnect_backend=AsyncMock(),
         _persist=MagicMock(),
+        _log=MagicMock(),
     )
     monkeypatch.setattr(routes.manager, "ensure_loaded", AsyncMock(return_value=found))
 
@@ -3296,3 +3297,62 @@ async def test_clear_session_drops_auto_restorable_conversation_state(monkeypatc
     found._cancel_precompact_timer.assert_called_once_with("session_clear")
     assert found.status.value == "idle"
     found._persist.assert_called_once()
+    found._log.assert_called_once_with("status", "Conversation context cleared. The next turn starts fresh.")
+
+
+@pytest.mark.asyncio
+async def test_clear_session_status_reaches_open_stream_and_history(db, monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.db import get_logs, save_session
+    from app.routes import sessions as routes
+    from app.session import AgentSession
+
+    session = AgentSession(
+        id="clear-session-test",
+        name="worker",
+        scope=str(tmp_path),
+        cwd=str(tmp_path),
+        session_id="native-thread",
+    )
+    save_session(session._to_db_dict())
+    monkeypatch.setitem(routes.manager.sessions, session.id, session)
+    monkeypatch.setattr(routes.manager, "ensure_loaded", AsyncMock(return_value=session))
+
+    api = FastAPI()
+    api.include_router(routes.router)
+    stream = await routes.stream_session_logs(
+        session.name, session.scope, SimpleNamespace(is_disconnected=AsyncMock(return_value=False)),
+    )
+    events = stream.body_iterator
+    try:
+        opened = json.loads((await anext(events)).removeprefix("data: "))
+        assert opened["type"] == "__session"
+        assert opened["session_id"] == session.id
+        async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
+            response = await client.post(
+                "/api/sessions/worker/clear-session", json={"scope": session.scope},
+            )
+            assert response.status_code == 200
+            assert response.json() == {"ok": True, "cleared": "native-thread"}
+
+            frame = await asyncio.wait_for(anext(events), timeout=2)
+            event = json.loads(frame.removeprefix("data: "))
+            assert event["type"] == "status"
+            assert event["content"] == "Conversation context cleared. The next turn starts fresh."
+            assert event["status_hidden"] is False
+            assert event["session_id"] == session.id
+
+            [row] = get_logs(session.id)
+            assert (row["id"], row["type"], row["content"]) == (
+                event["id"], event["type"], event["content"],
+            )
+            history = await client.get("/api/sessions/worker/logs", params={"scope": session.scope})
+            assert history.status_code == 200
+            assert [(item["id"], item["status_hidden"]) for item in history.json()] == [
+                (row["id"], False),
+            ]
+    finally:
+        await events.aclose()
+        await session._drain_persist()
