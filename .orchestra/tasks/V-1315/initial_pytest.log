@@ -1,0 +1,919 @@
+..........F..F..FF........................F.FF.F.....F.................. [ 55%]
+...F........................F...................FFF...F..F               [100%]
+=================================== FAILURES ===================================
+__________________________ TestCreateSession.test_201 __________________________
+tests/test_api.py:372: in test_201
+    assert r.status_code == 201
+E   assert 500 == 201
+E    +  where 500 = <Response [500 Internal Server Error]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_2010/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_2010/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+_____________________ TestCreateSession.test_409_duplicate _____________________
+tests/test_api.py:398: in test_409_duplicate
+    assert r1.status_code == 201
+E   assert 500 == 201
+E    +  where 500 = <Response [500 Internal Server Error]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_409_duplicate0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_409_duplicate0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+_____________________ TestGetSessions.test_list_with_scope _____________________
+tests/test_api.py:425: in test_list_with_scope
+    assert len(data) == 1
+E   assert 0 == 1
+E    +  where 0 = len([])
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_list_with_scope0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_list_with_scope0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+_______________________ TestGetSessions.test_get_by_name _______________________
+tests/test_api.py:431: in test_get_by_name
+    assert r.status_code == 200
+E   assert 404 == 200
+E    +  where 404 = <Response [404 Not Found]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_get_by_name0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_get_by_name0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+__________________________ TestSendMessage.test_send ___________________________
+tests/test_api.py:810: in test_send
+    assert r.status_code == 200
+E   assert 404 == 200
+E    +  where 404 = <Response [404 Not Found]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_send0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_send0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+_________________________ TestInterrupt.test_interrupt _________________________
+tests/test_api.py:822: in test_interrupt
+    assert r.status_code == 200
+E   assert 404 == 200
+E    +  where 404 = <Response [404 Not Found]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_interrupt0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_interrupt0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+________________________ TestDeleteSession.test_delete _________________________
+tests/test_api.py:829: in test_delete
+    assert r.status_code == 200
+E   assert 404 == 200
+E    +  where 404 = <Response [404 Not Found]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_delete0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_delete0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+___________________________ TestLogs.test_logs_empty ___________________________
+tests/test_api.py:842: in test_logs_empty
+    assert r.status_code == 200
+E   assert 404 == 200
+E    +  where 404 = <Response [404 Not Found]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_logs_empty0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_logs_empty0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+____ TestOrchestrators.test_list_orchestrators_exposes_runtime_cache_policy ____
+tests/test_api.py:911: in test_list_orchestrators_exposes_runtime_cache_policy
+    assert response.status_code == 201
+E   assert 500 == 201
+E    +  where 500 = <Response [500 Internal Server Error]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_list_orchestrators_expose0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_list_orchestrators_expose0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+__________ test_kill_allows_squash_merged_content_after_base_advances __________
+tests/test_api.py:1826: in test_kill_allows_squash_merged_content_after_base_advances
+    remove.assert_awaited_once_with("sid")
+/usr/lib/python3.12/unittest/mock.py:2334: in assert_awaited_once_with
+    return self.assert_awaited_with(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.12/unittest/mock.py:2323: in assert_awaited_with
+    raise AssertionError(_error_message()) from cause
+E   AssertionError: expected await not found.
+E   Expected: mock('sid')
+E     Actual: mock('sid', force=False)
+----------------------------- Captured stdout call -----------------------------
+[master (root-commit) d9fe92d] base
+ 1 file changed, 1 insertion(+)
+ create mode 100644 base.txt
+HEAD is now at d9fe92d base
+[squash-delete-worker 4ea8f57] worker one
+ 1 file changed, 1 insertion(+)
+ create mode 100644 one.txt
+[squash-delete-worker ad6305f] worker two
+ 1 file changed, 1 insertion(+)
+ create mode 100644 two.txt
+Updating d9fe92d..ad6305f
+Fast-forward
+Squash commit -- not updating HEAD
+ one.txt | 1 +
+ two.txt | 1 +
+ 2 files changed, 2 insertions(+)
+ create mode 100644 one.txt
+ create mode 100644 two.txt
+[main 700a9a9] squash worker
+ 2 files changed, 2 insertions(+)
+ create mode 100644 one.txt
+ create mode 100644 two.txt
+[main 2b02105] advance base
+ 1 file changed, 1 insertion(+)
+ create mode 100644 base-only.txt
+----------------------------- Captured stderr call -----------------------------
+Preparing worktree (new branch 'squash-delete-worker')
+______________________ TestPipelines.test_list_valid_only ______________________
+tests/test_api.py:2848: in test_list_valid_only
+    assert "default" in names
+E   AssertionError: assert 'default' in []
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_list_valid_only0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_list_valid_only0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+____________ TestDeleteOrphanGuard.test_blocks_kill_with_live_child ____________
+tests/test_api.py:3112: in test_blocks_kill_with_live_child
+    self._mk(client, "par")
+tests/test_api.py:3109: in _mk
+    assert r.status_code == 201, r.text
+E   AssertionError: {"error":"pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml"}
+E   assert 500 == 201
+E    +  where 500 = <Response [500 Internal Server Error]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_blocks_kill_with_live_chi0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_blocks_kill_with_live_chi0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+__________________ TestDeleteOrphanGuard.test_force_overrides __________________
+tests/test_api.py:3120: in test_force_overrides
+    self._mk(client, "par2")
+tests/test_api.py:3109: in _mk
+    assert r.status_code == 201, r.text
+E   AssertionError: {"error":"pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml"}
+E   assert 500 == 201
+E    +  where 500 = <Response [500 Internal Server Error]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_force_overrides0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_force_overrides0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+______________ TestDeleteOrphanGuard.test_no_children_not_blocked ______________
+tests/test_api.py:3126: in test_no_children_not_blocked
+    self._mk(client, "lonely")
+tests/test_api.py:3109: in _mk
+    assert r.status_code == 201, r.text
+E   AssertionError: {"error":"pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml"}
+E   assert 500 == 201
+E    +  where 500 = <Response [500 Internal Server Error]>.status_code
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_no_children_not_blocked0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-2/test_no_children_not_blocked0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:623 spawn failed: Traceback (most recent call last):
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/routes/sessions.py", line 554, in create_session
+    session = await manager.create_session(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 676, in create_session
+    return await self._create_session_locked(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/manager.py", line 817, in _create_session_locked
+    validate_spawn(pipeline, parent_role, role if explicit_role else "")
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 723, in validate_spawn
+    cfg = load_pipeline(pipeline_name)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/pipeline.py", line 475, in load_pipeline
+    raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+FileNotFoundError: pipeline 'default' not found at /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/.orchestra/pipelines/default/pipeline.yaml
+_________________ test_compact_quota_refusal_is_canonical_429 __________________
+tests/test_api.py:3255: in test_compact_quota_refusal_is_canonical_429
+    response = await routes.compact_session("worker", routes.ScopeRequest(scope="/s"))
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/routes/sessions.py:1975: in compact_session
+    if session.backend_type == "antigravity":
+       ^^^^^^^^^^^^^^^^^^^^
+E   AttributeError: 'types.SimpleNamespace' object has no attribute 'backend_type'
+_________________________ test_route_surface_snapshot __________________________
+tests/test_routes_surface.py:66: in test_route_surface_snapshot
+    assert surface == expected, (
+E   AssertionError: HTTP-поверхность разошлась со снапшотом.
+E       добавлено: [('/api/antigravity/mcp-turn', ('GET',)), ('/api/approvals', ('GET',)), ('/api/approvals', ('POST',)), ('/api/approvals/{approval_id}/cancel', ('POST',)), ('/api/approvals/{approval_id}/resolve', ('POST',)), ('/api/dreaming/run', ('POST',)), ('/api/dreaming/runs', ('GET',)), ('/api/inbox/events', ('POST',)), ('/api/native-requests', ('GET',)), ('/api/native-requests/capabilities', ('GET',)), ('/api/native-requests/csrf', ('GET',)), ('/api/native-requests/{request_id}/respond', ('POST',)), ('/api/outbox', ('GET',)), ('/api/outbox', ('POST',)), ('/api/sessions/{name}/codex-speed', ('POST',)), ('/api/skillcache/capsule-run', ('POST',)), ('/api/tg/project-status', ('POST',)), ('/api/timers', ('GET',)), ('/api/timers', ('POST',)), ('/api/timers/{timer_id}/cancel', ('POST',)), ('/api/usage/antigravity/refresh', ('POST',))]
+E       удалено:   —
+E     Если изменение намеренное — обнови tests/route_surface_snapshot.json тем же коммитом.
+E   assert [('/', ('GET'...POST',)), ...] == [('/', ('GET'...POST',)), ...]
+E     
+E     At index 1 diff: ('/api/antigravity/mcp-turn', ('GET',)) != ('/api/artifacts/open/{locator}', ('GET', 'HEAD'))
+E     Left contains 21 more items, first extra item: ('/api/usage', ('GET',))
+E     Use -v to get more diff
+=========================== short test summary info ============================
+FAILED tests/test_api.py::TestCreateSession::test_201 - assert 500 == 201
+FAILED tests/test_api.py::TestCreateSession::test_409_duplicate - assert 500 ...
+FAILED tests/test_api.py::TestGetSessions::test_list_with_scope - assert 0 == 1
+FAILED tests/test_api.py::TestGetSessions::test_get_by_name - assert 404 == 200
+FAILED tests/test_api.py::TestSendMessage::test_send - assert 404 == 200
+FAILED tests/test_api.py::TestInterrupt::test_interrupt - assert 404 == 200
+FAILED tests/test_api.py::TestDeleteSession::test_delete - assert 404 == 200
+FAILED tests/test_api.py::TestLogs::test_logs_empty - assert 404 == 200
+FAILED tests/test_api.py::TestOrchestrators::test_list_orchestrators_exposes_runtime_cache_policy
+FAILED tests/test_api.py::test_kill_allows_squash_merged_content_after_base_advances
+FAILED tests/test_api.py::TestPipelines::test_list_valid_only - AssertionErro...
+FAILED tests/test_api.py::TestDeleteOrphanGuard::test_blocks_kill_with_live_child
+FAILED tests/test_api.py::TestDeleteOrphanGuard::test_force_overrides - Asser...
+FAILED tests/test_api.py::TestDeleteOrphanGuard::test_no_children_not_blocked
+FAILED tests/test_api.py::test_compact_quota_refusal_is_canonical_429 - Attri...
+FAILED tests/test_routes_surface.py::test_route_surface_snapshot - AssertionE...
+16 failed, 114 passed in 84.39s (0:01:24)

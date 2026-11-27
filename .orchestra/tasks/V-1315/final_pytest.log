@@ -1,0 +1,192 @@
+APP_FILE= /home/<hub-user>/orchestra-ws/vmi3407579/hub-6d987adebe524293/app/__init__.py
+........................................................................ [ 55%]
+................................................FFF.......               [100%]
+=================================== FAILURES ===================================
+____________ TestDeleteOrphanGuard.test_blocks_kill_with_live_child ____________
+
+self = <tests.test_api.TestDeleteOrphanGuard object at 0x7b3658ff4f50>
+client = <starlette.testclient.TestClient object at 0x7b365599f140>
+
+    def test_blocks_kill_with_live_child(self, client):
+>       self._mk(client, "par")
+
+tests/test_api.py:3112: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tests.test_api.TestDeleteOrphanGuard object at 0x7b3658ff4f50>
+client = <starlette.testclient.TestClient object at 0x7b365599f140>
+name = 'par', parent_name = '', role = 'full-cycle'
+
+    def _mk(self, client, name, parent_name="", role="full-cycle"):
+        body = {"name": name, "scope": "/tmp", "cwd": "/tmp",
+                "model": "claude-sonnet-5-5[1m]", "role": role}
+        if parent_name:
+            # `worker` is terminal (can_spawn: []), so the parent must be a
+            # fan-out role; the orphan guard itself is role-agnostic.
+            body["model"] = "hubsol"
+            body["parent_name"] = parent_name
+            body["role"] = "worker"
+        r = client.post("/api/sessions", json=body)
+>       assert r.status_code == 201, r.text
+E       AssertionError: {"error":"role 'full-cycle' not resolvable in pipeline 'default': KeyError('full-cycle'). Define it in .orchestra/pipelines/default/pipeline.yaml + prompts/roles/full-cycle.md"}
+E       assert 409 == 201
+E        +  where 409 = <Response [409 Conflict]>.status_code
+
+tests/test_api.py:3109: AssertionError
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-7/test_blocks_kill_with_live_chi0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-7/test_blocks_kill_with_live_chi0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+Could not prepare shared private folder for /tmp: git-common-dir failed in /tmp: fatal: not a git repository (or any of the parent directories): .git
+------------------------------ Captured log call -------------------------------
+WARNING  app.private_folder:private_folder.py:168 Could not prepare shared private folder for /tmp: git-common-dir failed in /tmp: fatal: not a git repository (or any of the parent directories): .git
+__________________ TestDeleteOrphanGuard.test_force_overrides __________________
+
+self = <tests.test_api.TestDeleteOrphanGuard object at 0x7b3658feb1d0>
+client = <starlette.testclient.TestClient object at 0x7b36558ab170>
+
+    def test_force_overrides(self, client):
+>       self._mk(client, "par2")
+
+tests/test_api.py:3120: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tests.test_api.TestDeleteOrphanGuard object at 0x7b3658feb1d0>
+client = <starlette.testclient.TestClient object at 0x7b36558ab170>
+name = 'par2', parent_name = '', role = 'full-cycle'
+
+    def _mk(self, client, name, parent_name="", role="full-cycle"):
+        body = {"name": name, "scope": "/tmp", "cwd": "/tmp",
+                "model": "claude-sonnet-5-5[1m]", "role": role}
+        if parent_name:
+            # `worker` is terminal (can_spawn: []), so the parent must be a
+            # fan-out role; the orphan guard itself is role-agnostic.
+            body["model"] = "hubsol"
+            body["parent_name"] = parent_name
+            body["role"] = "worker"
+        r = client.post("/api/sessions", json=body)
+>       assert r.status_code == 201, r.text
+E       AssertionError: {"error":"role 'full-cycle' not resolvable in pipeline 'default': KeyError('full-cycle'). Define it in .orchestra/pipelines/default/pipeline.yaml + prompts/roles/full-cycle.md"}
+E       assert 409 == 201
+E        +  where 409 = <Response [409 Conflict]>.status_code
+
+tests/test_api.py:3109: AssertionError
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-7/test_force_overrides0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-7/test_force_overrides0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+Could not prepare shared private folder for /tmp: git-common-dir failed in /tmp: fatal: not a git repository (or any of the parent directories): .git
+------------------------------ Captured log call -------------------------------
+WARNING  app.private_folder:private_folder.py:168 Could not prepare shared private folder for /tmp: git-common-dir failed in /tmp: fatal: not a git repository (or any of the parent directories): .git
+______________ TestDeleteOrphanGuard.test_no_children_not_blocked ______________
+
+self = <tests.test_api.TestDeleteOrphanGuard object at 0x7b3658fe8ef0>
+client = <starlette.testclient.TestClient object at 0x7b365586c770>
+
+    def test_no_children_not_blocked(self, client):
+>       self._mk(client, "lonely")
+
+tests/test_api.py:3126: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tests.test_api.TestDeleteOrphanGuard object at 0x7b3658fe8ef0>
+client = <starlette.testclient.TestClient object at 0x7b365586c770>
+name = 'lonely', parent_name = '', role = 'full-cycle'
+
+    def _mk(self, client, name, parent_name="", role="full-cycle"):
+        body = {"name": name, "scope": "/tmp", "cwd": "/tmp",
+                "model": "claude-sonnet-5-5[1m]", "role": role}
+        if parent_name:
+            # `worker` is terminal (can_spawn: []), so the parent must be a
+            # fan-out role; the orphan guard itself is role-agnostic.
+            body["model"] = "hubsol"
+            body["parent_name"] = parent_name
+            body["role"] = "worker"
+        r = client.post("/api/sessions", json=body)
+>       assert r.status_code == 201, r.text
+E       AssertionError: {"error":"role 'full-cycle' not resolvable in pipeline 'default': KeyError('full-cycle'). Define it in .orchestra/pipelines/default/pipeline.yaml + prompts/roles/full-cycle.md"}
+E       assert 409 == 201
+E        +  where 409 = <Response [409 Conflict]>.status_code
+
+tests/test_api.py:3109: AssertionError
+---------------------------- Captured stderr setup -----------------------------
+load_dotenv skipped: running under pytest
+V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-7/test_no_children_not_blocked0/projects.yaml
+fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+Proxy unreachable, using 77 hardcoded models
+Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+worktree cleanup task not started: running under pytest
+bg_jobs: restored 0 jobs, expired 0
+TG bridge: starting in background (HTTP is already serving)
+TG bridge: ready
+runaway guard armed: limit=2.0GiB interval=20s strikes=2
+------------------------------ Captured log setup ------------------------------
+WARNING  orchestra:main.py:459 load_dotenv skipped: running under pytest
+WARNING  app.catalog_migration_v621:catalog_migration_v621.py:148 V-621: migration skipped: домашний каталог не принадлежит основному checkout: /home/<hub-user>/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-p4162p/pytest-of-<hub-user>/pytest-7/test_no_children_not_blocked0/projects.yaml
+WARNING  app.models:models.py:1585 fetch_models_from_proxy failed: Client error '400 Bad Request' for url 'http://127.0.0.1:8080/v1/models'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/400
+WARNING  app.models:models.py:1684 Proxy unreachable, using 77 hardcoded models
+WARNING  app.bootstrap:bootstrap.py:68 Bootstrap: cannot create workspace /workspace/project: Command '['mkdir', '-p', '/workspace/project']' returned non-zero exit status 1.
+INFO     app.bootstrap:bootstrap.py:134 Bootstrap: created default orchestrator 'orchestrator' (model=claude-sonnet-5-5[1m])
+WARNING  app.manager:manager.py:599 worktree cleanup task not started: running under pytest
+INFO     app.bg_jobs:bg_jobs.py:774 bg_jobs: restored 0 jobs, expired 0
+INFO     orchestra:main.py:53 TG bridge: starting in background (HTTP is already serving)
+INFO     orchestra:main.py:60 TG bridge: ready
+INFO     orchestra.runaway_guard:runaway_guard.py:125 runaway guard armed: limit=2.0GiB interval=20s strikes=2
+----------------------------- Captured stderr call -----------------------------
+Could not prepare shared private folder for /tmp: git-common-dir failed in /tmp: fatal: not a git repository (or any of the parent directories): .git
+------------------------------ Captured log call -------------------------------
+WARNING  app.private_folder:private_folder.py:168 Could not prepare shared private folder for /tmp: git-common-dir failed in /tmp: fatal: not a git repository (or any of the parent directories): .git
+=========================== short test summary info ============================
+FAILED tests/test_api.py::TestDeleteOrphanGuard::test_blocks_kill_with_live_child
+FAILED tests/test_api.py::TestDeleteOrphanGuard::test_force_overrides - Asser...
+FAILED tests/test_api.py::TestDeleteOrphanGuard::test_no_children_not_blocked
+3 failed, 127 passed in 85.15s (0:01:25)
