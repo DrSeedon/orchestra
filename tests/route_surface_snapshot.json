@@ -6,6 +6,36 @@
   ]
  ],
  [
+  "/api/antigravity/mcp-turn",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/approvals",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/approvals",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/approvals/{approval_id}/cancel",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/approvals/{approval_id}/resolve",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/artifacts/open/{locator}",
   [
    "GET",
@@ -115,6 +145,18 @@
   ]
  ],
  [
+  "/api/dreaming/run",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/dreaming/runs",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/fan/member/terminal",
   [
    "POST"
@@ -142,6 +184,12 @@
   "/api/files/raw",
   [
    "GET"
+  ]
+ ],
+ [
+  "/api/inbox/events",
+  [
+   "POST"
   ]
  ],
  [
@@ -253,6 +301,30 @@
   ]
  ],
  [
+  "/api/native-requests",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/native-requests/capabilities",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/native-requests/csrf",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/native-requests/{request_id}/respond",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/open-folder",
   [
    "POST"
@@ -272,6 +344,18 @@
  ],
  [
   "/api/orchestrators/{name}/change-scope",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/outbox",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/outbox",
   [
    "POST"
   ]
@@ -404,6 +488,12 @@
  ],
  [
   "/api/sessions/{name}/clear-session",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/sessions/{name}/codex-speed",
   [
    "POST"
   ]
@@ -571,6 +661,12 @@
   ]
  ],
  [
+  "/api/skillcache/capsule-run",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/stats",
   [
    "GET"
@@ -649,7 +745,31 @@
   ]
  ],
  [
+  "/api/tg/project-status",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/tg/send_file",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/timers",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/timers",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/timers/{timer_id}/cancel",
   [
    "POST"
   ]
@@ -712,6 +832,12 @@
   "/api/usage/analytics",
   [
    "GET"
+  ]
+ ],
+ [
+  "/api/usage/antigravity/refresh",
+  [
+   "POST"
   ]
  ],
  [
