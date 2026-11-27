@@ -1320,6 +1320,7 @@ def ensure_spawn_allowed(
     elif (
         spec.runtime != "hub"
         and model_id not in FREE_POOL_MODEL_IDS
+        and model_id not in PAID_HARNESS_ROUTES
         and model_id not in ANTIGRAVITY_G1_AGENT_MODELS
         and model_id not in NATIVE_CODEX_AGENT_MODELS
         and not (
@@ -1337,7 +1338,7 @@ def ensure_spawn_allowed(
             "blocker; do not retry the spawn, run the work yourself or fall back to "
             "another native subscription."
         )
-    if model_id in FREE_POOL_MODEL_IDS:
+    if model_id in FREE_POOL_MODEL_IDS or model_id in PAID_HARNESS_ROUTES:
         validate_harness_model_spec(spec)
     if spec.runtime == "hub":
         from app.backend_hub import hub_configured
