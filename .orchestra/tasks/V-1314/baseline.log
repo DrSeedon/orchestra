@@ -1,0 +1,167 @@
+Using CPython 3.12.3 interpreter at: /usr/bin/python3
+Creating virtual environment at: .venv
+Installed 76 packages in 124ms
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________ test_clear_session_status_reaches_open_stream_and_history ___________
+
+fut = <async_generator_asend object at 0x772b1b908640>, timeout = 2
+
+    async def wait_for(fut, timeout):
+        """Wait for the single Future or coroutine to complete, with timeout.
+    
+        Coroutine will be wrapped in Task.
+    
+        Returns result of the Future or coroutine.  When a timeout occurs,
+        it cancels the task and raises TimeoutError.  To avoid the task
+        cancellation, wrap it in shield().
+    
+        If the wait is cancelled, the task is also cancelled.
+    
+        If the task suppresses the cancellation and returns a value instead,
+        that value is returned.
+    
+        This function is a coroutine.
+        """
+        # The special case for timeout <= 0 is for the following case:
+        #
+        # async def test_waitfor():
+        #     func_started = False
+        #
+        #     async def func():
+        #         nonlocal func_started
+        #         func_started = True
+        #
+        #     try:
+        #         await asyncio.wait_for(func(), 0)
+        #     except asyncio.TimeoutError:
+        #         assert not func_started
+        #     else:
+        #         assert False
+        #
+        # asyncio.run(test_waitfor())
+    
+    
+        if timeout is not None and timeout <= 0:
+            fut = ensure_future(fut)
+    
+            if fut.done():
+                return fut.result()
+    
+            await _cancel_and_wait(fut)
+            try:
+                return fut.result()
+            except exceptions.CancelledError as exc:
+                raise TimeoutError from exc
+    
+        async with timeouts.timeout(timeout):
+>           return await fut
+                   ^^^^^^^^^
+
+/usr/lib/python3.12/asyncio/tasks.py:520: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+app/routes/sessions.py:974: in event_generator
+    await asyncio.sleep(0.1 if (logs or drained) else 0.5)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+delay = 0.5, result = None
+
+    async def sleep(delay, result=None):
+        """Coroutine that completes after a given time (in seconds)."""
+        if delay <= 0:
+            await __sleep0()
+            return result
+    
+        loop = events.get_running_loop()
+        future = loop.create_future()
+        h = loop.call_later(delay,
+                            futures._set_result_unless_cancelled,
+                            future, result)
+        try:
+>           return await future
+                   ^^^^^^^^^^^^
+E           asyncio.exceptions.CancelledError
+
+/usr/lib/python3.12/asyncio/tasks.py:665: CancelledError
+
+The above exception was the direct cause of the following exception:
+
+db = None
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x772b1cb44f20>
+tmp_path = PosixPath('/tmp/pytest-of-<hub-user>/pytest-3/test_clear_session_status_reac0')
+
+    @pytest.mark.asyncio
+    async def test_clear_session_status_reaches_open_stream_and_history(db, monkeypatch, tmp_path):
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+    
+        from app.db import get_logs, save_session
+        from app.routes import sessions as routes
+        from app.session import AgentSession
+    
+        session = AgentSession(
+            id="clear-session-test",
+            name="worker",
+            scope=str(tmp_path),
+            cwd=str(tmp_path),
+            session_id="native-thread",
+        )
+        save_session(session._to_db_dict())
+        monkeypatch.setitem(routes.manager.sessions, session.id, session)
+        monkeypatch.setattr(routes.manager, "ensure_loaded", AsyncMock(return_value=session))
+    
+        api = FastAPI()
+        api.include_router(routes.router)
+        stream = await routes.stream_session_logs(
+            session.name, session.scope, SimpleNamespace(is_disconnected=AsyncMock(return_value=False)),
+        )
+        events = stream.body_iterator
+        try:
+            opened = json.loads((await anext(events)).removeprefix("data: "))
+            assert opened["type"] == "__session"
+            assert opened["session_id"] == session.id
+            async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
+                response = await client.post(
+                    "/api/sessions/worker/clear-session", json={"scope": session.scope},
+                )
+                assert response.status_code == 200
+                assert response.json() == {"ok": True, "cleared": "native-thread"}
+    
+>               frame = await asyncio.wait_for(anext(events), timeout=2)
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_api.py:3337: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/lib/python3.12/asyncio/tasks.py:519: in wait_for
+    async with timeouts.timeout(timeout):
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Timeout [expired]>
+exc_type = <class 'asyncio.exceptions.CancelledError'>
+exc_val = CancelledError(), exc_tb = <traceback object at 0x772b1c169e80>
+
+    async def __aexit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> Optional[bool]:
+        assert self._state in (_State.ENTERED, _State.EXPIRING)
+    
+        if self._timeout_handler is not None:
+            self._timeout_handler.cancel()
+            self._timeout_handler = None
+    
+        if self._state is _State.EXPIRING:
+            self._state = _State.EXPIRED
+    
+            if self._task.uncancel() <= self._cancelling and exc_type is exceptions.CancelledError:
+                # Since there are no new cancel requests, we're
+                # handling this.
+>               raise TimeoutError from exc_val
+E               TimeoutError
+
+/usr/lib/python3.12/asyncio/timeouts.py:115: TimeoutError
+=========================== short test summary info ============================
+FAILED tests/test_api.py::test_clear_session_status_reaches_open_stream_and_history
+1 failed in 12.31s
