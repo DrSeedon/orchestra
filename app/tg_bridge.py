@@ -4624,6 +4624,264 @@ async def handle_restart(msg: types.Message):
     await system.restart_server()
 
 
+_TG_MODEL_SWITCH_COMMANDS: dict[str, str] = {
+    "gemini": "antigravity/gemini-4-neon-medium",
+    "codex": "gpt-6.2-sol",
+}
+_TG_MODEL_SWITCH_RE = re.compile(
+    r"^/(gemini|codex)(?:@([A-Za-z0-9_]+))?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_model_switch_command(text: str | None) -> tuple[str, str | None] | None:
+    """Parse `/gemini` or `/codex` with optional `@botname` (case-insensitive)."""
+    if not isinstance(text, str):
+        return None
+    match = _TG_MODEL_SWITCH_RE.match(text.strip())
+    if not match:
+        return None
+    return match.group(1).lower(), match.group(2)
+
+
+async def _is_addressed_to_other_bot(mention: str | None) -> bool:
+    if not mention or not bot:
+        return False
+    me_fn = getattr(bot, "me", None)
+    if not callable(me_fn):
+        return False
+    try:
+        me = await me_fn()
+    except Exception as exc:
+        logger.debug("TG bot.me() check skipped: %s: %s", type(exc).__name__, exc)
+        return False
+    username = getattr(me, "username", None)
+    if isinstance(username, str) and username.strip():
+        return mention.casefold() != username.strip().casefold()
+    return False
+
+
+async def _is_primary_group_owner(msg: types.Message) -> bool:
+    """True only for the Telegram creator posting inside the primary Orchestra group."""
+    group_id = config.get("group_id")
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    actor = getattr(msg, "from_user", None)
+    user_id = getattr(actor, "id", None)
+    if (
+        not bot
+        or not group_id
+        or chat_id != group_id
+        or not user_id
+        or getattr(actor, "is_bot", False)
+        or getattr(msg, "sender_chat", None)
+    ):
+        return False
+    try:
+        member = await bot.get_chat_member(group_id, user_id)
+    except Exception as exc:
+        logger.warning("TG owner lookup failed: %s: %s", type(exc).__name__, exc)
+        return False
+    return getattr(member, "status", None) == "creator"
+
+
+async def _reply_command_safe(msg: types.Message, text: str) -> None:
+    try:
+        reply_fn = getattr(msg, "reply", None)
+        if callable(reply_fn):
+            await reply_fn(text)
+            return
+    except Exception as exc:
+        logger.warning(
+            "TG command reply failed, falling back to send: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+    if bot is None or getattr(msg, "chat", None) is None:
+        return
+    try:
+        await _tg_send_safe(
+            msg.chat.id,
+            text,
+            thread_id=getattr(msg, "message_thread_id", None),
+            important=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "TG command fallback send failed: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+
+
+def _format_model_switch_error(error: str) -> str:
+    text = str(error or "").strip() or "неизвестная ошибка смены модели"
+    if text == "cannot change model while running":
+        return "агент сейчас работает — дождись завершения хода (cannot change model while running)"
+    if text == "cannot change model while compacting":
+        return "агент сейчас сжимает контекст — повтори позже (cannot change model while compacting)"
+    return text
+
+
+@dp.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    F.text,
+    lambda msg: _parse_model_switch_command(msg.text) is not None,
+)
+async def handle_model_switch(msg: types.Message):
+    parsed = _parse_model_switch_command(getattr(msg, "text", None))
+    if parsed is None:
+        return
+    cmd_name, mention = parsed
+    if await _is_addressed_to_other_bot(mention):
+        return
+
+    if not await _is_primary_group_owner(msg):
+        await _reply_command_safe(
+            msg,
+            "⛔ Нет доступа: переключение модели доступно только владельцу в основной группе.",
+        )
+        return
+
+    from app.main import mutating_admission_open
+
+    if not mutating_admission_open():
+        await _reply_command_safe(
+            msg,
+            "⏳ Orchestra сейчас перезапускается — повтори команду после запуска.",
+        )
+        return
+
+    if not _manager:
+        await _reply_command_safe(msg, "❌ Orchestra manager не инициализирован.")
+        return
+    if not getattr(msg, "message_thread_id", None):
+        await _reply_command_safe(msg, "⚠️ Отправь команду внутри топика нужного агента.")
+        return
+
+    target_raw = _TG_MODEL_SWITCH_COMMANDS[cmd_name]
+    try:
+        orch_name, session = await _resolve_orch(msg)
+    except Exception as exc:
+        detail = err_text(exc)
+        logger.warning("TG /%s session lookup failed: %s", cmd_name, detail)
+        await _reply_command_safe(
+            msg,
+            f"❌ Не удалось загрузить сессию топика для /{cmd_name}: {detail}",
+        )
+        return
+
+    if not session:
+        if orch_name is None:
+            await _reply_command_safe(msg, "⚠️ Этот топик не привязан к агенту Orchestra.")
+        return
+
+    scope = getattr(session, "scope", "") or ""
+    try:
+        from app.models import (
+            MODELS,
+            ensure_dashboard_visible,
+            ensure_hub_worker_allowed,
+            resolve_model,
+        )
+
+        new_model = resolve_model(target_raw)
+        if new_model not in MODELS:
+            raise ValueError(f"unknown model: {new_model}")
+        display = MODELS.get(new_model, new_model)
+        current_model = str(getattr(session, "model", "") or "")
+        if current_model == new_model:
+            await _reply_command_safe(
+                msg,
+                f"ℹ️ {orch_name} уже на модели {display} ({new_model}).",
+            )
+            return
+        ensure_hub_worker_allowed(new_model, scope=scope)
+        ensure_dashboard_visible(new_model)
+        result = await session.change_model(new_model)
+    except Exception as exc:
+        detail = err_text(exc)
+        logger.warning(
+            "TG /%s model switch failed for %s: %s",
+            cmd_name,
+            orch_name,
+            detail,
+        )
+        await _reply_command_safe(
+            msg,
+            f"❌ Не удалось переключить {orch_name} на {target_raw}: {detail}",
+        )
+        return
+
+    if not isinstance(result, dict) or not result.get("ok"):
+        raw_error = result.get("error") if isinstance(result, dict) else ""
+        detail = _format_model_switch_error(raw_error)
+        logger.warning(
+            "TG /%s model switch refused for %s: %s",
+            cmd_name,
+            orch_name,
+            raw_error or detail,
+        )
+        await _reply_command_safe(
+            msg,
+            f"❌ Не удалось переключить {orch_name} на {new_model}: {detail}",
+        )
+        return
+
+    if not result.get("changed", True):
+        await _reply_command_safe(
+            msg,
+            f"ℹ️ {orch_name} уже на модели {display} ({new_model}).",
+        )
+        return
+
+    if (
+        not getattr(session, "tg_topic", False)
+        and not getattr(session, "is_orchestrator", False)
+        and "argon" in current_model.lower()
+        and callable(getattr(_manager, "update_session_fields", None))
+    ):
+        try:
+            _manager.update_session_fields(orch_name, scope, tg_topic=True)
+        except Exception as exc:
+            logger.warning(
+                "TG /%s failed to preserve tg_topic for %s: %s",
+                cmd_name,
+                orch_name,
+                err_text(exc),
+            )
+
+    topic_updater = getattr(_manager, "tg_topic_updater", None)
+    if callable(topic_updater):
+        try:
+            await topic_updater(orch_name)
+        except Exception as exc:
+            logger.warning(
+                "TG /%s topic update failed for %s: %s",
+                cmd_name,
+                orch_name,
+                err_text(exc),
+            )
+
+    from app import quota_queue
+
+    try:
+        await quota_queue.release_waiting()
+    except Exception:
+        logger.exception("quota release after TG model change failed")
+
+    old_model = str(result.get("old_model") or current_model or "")
+    if old_model and old_model != new_model:
+        await _reply_command_safe(
+            msg,
+            f"✅ Модель {orch_name} переключена: {old_model} → {display} ({new_model}).",
+        )
+    else:
+        await _reply_command_safe(
+            msg,
+            f"✅ Модель {orch_name} переключена на {display} ({new_model}).",
+        )
+
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.voice)
 async def handle_voice(msg: types.Message):
     orch_name, session = await _resolve_orch(msg)
