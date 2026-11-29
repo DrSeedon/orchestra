@@ -802,6 +802,14 @@ class AntigravityBackend:
             if fut is not None and not fut.done():
                 fut.set_exception(error)
 
+    async def send_turn_guard_hint(self, message: str) -> None:
+        # A platform hint may only join an admitted active turn; it cannot start one.
+        if (self._task is None or self._task.done() or self._interrupted
+                or not self._accepting_steer or self._steer_event is None):
+            return
+        self._steer_queue.append({"text": message})
+        self._steer_event.set()
+
     async def send(self, message, *, before_submit=None):
         from app.antigravity_acp import AcpSessionError, ensure_interactive_input
         from app.provider_safety import get_antigravity_cooldown
@@ -939,6 +947,10 @@ class AntigravityBackend:
                 meta["native_tool_call_id"]=meta["tool_use_id"]
                 meta["tool_use_id"]="acp:"+str(self.session_id)+":"+self._turn_id+":"+meta["tool_use_id"]
                 meta["item_id"]="acp:"+str(self.session_id)+":"+self._turn_id+":tool:"+str(meta["tool_use_id"])+":"+str(meta["acp_revision"])+":"+event
+                if event == "tool_result" and not meta.get("guard_output_truncated"):
+                    from app.harness_guards import result_fingerprint
+
+                    meta["guard_result_hash"] = result_fingerprint(body, is_error=meta["is_error"])
                 meta["raw_input"] = json.loads(self._redact(json.dumps(meta["raw_input"],ensure_ascii=False)))
                 self._queue.put_nowait(AgentEvent(event,self._redact(body),metadata=meta))
             if getattr(self, "_tool_idle_event", None) is not None:

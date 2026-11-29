@@ -1573,9 +1573,14 @@ class ClaudeBackend:
                 elif isinstance(block, ThinkingBlock) and block.thinking:
                     events.append(self._tag_sub(AgentEvent("thinking", block.thinking), sub_id))
                 elif isinstance(block, ToolUseBlock):
+                    from app.harness_guards import fingerprint
+
+                    args_hash = None
                     try:
                         inp = _json.dumps(block.input, ensure_ascii=False, indent=2)
-                    except Exception:
+                        if isinstance(block.input, dict):
+                            args_hash = fingerprint(block.input)
+                    except (TypeError, ValueError):
                         inp = str(block.input)
                     for field, big in _oversized_ints(block.input):
                         logger.warning(
@@ -1589,6 +1594,7 @@ class ClaudeBackend:
                                                  "tool_name": block.name,
                                                  "short_name": short_name,
                                                  "tool_use_id": block.id,
+                                                 "guard_args_hash": args_hash,
                                              }), sub_id))
                 elif isinstance(block, (ToolResultBlock, ServerToolResultBlock)):
                     events.append(self._tag_sub(AgentEvent(
