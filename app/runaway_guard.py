@@ -31,13 +31,40 @@ _CGROUP = "/sys/fs/cgroup/system.slice/orchestra.service/cgroup.procs"
 MAX_TOOLS_PER_TURN = int(os.getenv("ORCHESTRA_MAX_TOOLS_PER_TURN", "250"))
 MAX_ORCHESTRATOR_TOOLS_PER_TURN = int(os.getenv("ORCHESTRA_MAX_ORCHESTRATOR_TOOLS_PER_TURN", "250"))
 MAX_TURN_WALL_SECONDS = float(os.getenv("ORCHESTRA_MAX_TURN_WALL_SECONDS", "3600"))
+WRAPUP_RATIO = float(os.getenv("ORCHESTRA_TURN_WRAPUP_RATIO", "0.85"))
+
+
+class WrapUpAtLimits:
+    def __init__(self, ratio: float = WRAPUP_RATIO):
+        self.ratio = ratio
+        self.warned = False
+
+    def threshold(self, limit: float) -> float:
+        return limit * self.ratio if 0 < self.ratio < 1 else float("inf")
+
+    def check(self, *budgets: tuple[float, float]) -> bool:
+        if self.warned or not any(used >= self.threshold(limit) for used, limit in budgets):
+            return False
+        self.warned = True
+        return True
+
+    def reminder(self) -> str:
+        return (f"Достигнуто {self.ratio:.0%} лимита хода. Прекрати новые правки и верни "
+                "структурированный итог: сделано / проверено / осталось.")
+
+
+def turn_tool_limit(*, orchestrator: bool) -> int:
+    return max(1, MAX_ORCHESTRATOR_TOOLS_PER_TURN if orchestrator else MAX_TOOLS_PER_TURN)
+
+
+def turn_wall_limit() -> float:
+    return max(1, MAX_TURN_WALL_SECONDS)
 
 
 def turn_limit_reason(tools: int, elapsed: float, *, orchestrator: bool) -> str:
-    limit = MAX_ORCHESTRATOR_TOOLS_PER_TURN if orchestrator else MAX_TOOLS_PER_TURN
-    if tools >= max(1, limit):
+    if tools >= turn_tool_limit(orchestrator=orchestrator):
         return "tool_limit"
-    if elapsed >= max(1, MAX_TURN_WALL_SECONDS):
+    if elapsed >= turn_wall_limit():
         return "wall_limit"
     return ""
 

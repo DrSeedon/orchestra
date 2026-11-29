@@ -3,6 +3,8 @@ import hashlib
 import json
 from copy import deepcopy
 
+from app.harness_guards import fingerprint
+
 
 def bounded(value, depth=0):
     if depth > 10: return "[depth limit]"
@@ -111,16 +113,39 @@ def display_content(state):
 
 
 class ToolReducer:
-    def __init__(self):self.states={};self.started=set();self.emitted={};self.revisions={};self.inputs={}
+    def __init__(self):
+        self.states = {}
+        self.started = set()
+        self.emitted = {}
+        self.revisions = {}
+        self.inputs = {}
+        self.args_hashes = {}
+        self.truncated_output = {}
 
     def apply(self,patch):
         tid=patch.get("toolCallId")
         if not isinstance(tid,str) or not tid or len(tid)>256:raise ValueError("Invalid ACP tool ID")
         state=deepcopy(self.states.get(tid,{"toolCallId":tid,"status":"pending"}))
         for key in ("name","title","kind","status","rawInput","rawOutput","content","locations","_meta"):
-            if key in patch and patch[key] is not None:state[key]=bounded(patch[key])
+            if key in patch and patch[key] is not None:
+                state[key] = bounded(patch[key])
+                if key in {"rawOutput", "content"}:
+                    self.truncated_output[(tid, key)] = state[key] != patch[key]
+        raw_patch = patch.get("rawInput")
+        if raw_patch is not None:
+            wire_name = canonical_name({"name": state.get("name"), "rawInput": raw_patch})
+            is_mcp = wire_name.startswith("mcp__") and isinstance(raw_patch, dict)
+            args = raw_patch.get("Arguments", raw_patch) if is_mcp else raw_patch
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            self.args_hashes[tid] = fingerprint(args)
         self.states[tid]=state
         digest=hashlib.sha256(json.dumps(state,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+        output_truncated = any(self.truncated_output.get((tid, key)) for key in ("rawOutput", "content"))
+        digest += self.args_hashes.get(tid, "") + str(output_truncated)
         if self.emitted.get(tid)==digest:return []
         self.emitted[tid]=digest;self.revisions[tid]=self.revisions.get(tid,0)+1
         name=canonical_name(state);raw=state.get("rawInput",{})
@@ -142,7 +167,10 @@ class ToolReducer:
         if raw_diffs:
             meta["raw_diffs"] = raw_diffs
         result=[]
-        input_key = (name, body)
+        meta["guard_args_hash"] = self.args_hashes.get(tid)
+        if output_truncated:
+            meta["guard_output_truncated"] = True
+        input_key = (name, body, meta["guard_args_hash"])
         if tid not in self.started:
             self.started.add(tid);result.append(("tool_use",name+": "+body,dict(meta)))
         elif self.inputs.get(tid) != input_key:

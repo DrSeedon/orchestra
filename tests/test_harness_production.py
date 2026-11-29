@@ -364,15 +364,15 @@ async def test_verbatim_repeated_call_is_flagged_to_the_model():
                      max_context=100000)
     events = [ev async for ev in loop.run("go")]
     results = [m["content"] for m in llm.requests[-1] if m["role"] == "tool"]
-    assert results[0] == "orchestrator | idle"
-    assert all(r.startswith("orchestrator | idle\n[harness]") for r in results[1:])
+    assert results[:2] == ["orchestrator | idle"] * 2
+    assert "Повторяющийся идентичный вызов #3" in results[2]
+    assert results[3] == "orchestrator | idle"
     shown = [ev.content for ev in events if ev.type == "tool_result"]
-    assert shown == ["orchestrator | idle"] * 3
+    assert shown == ["orchestrator | idle"] * 5
     # The dashboard renders Orchestra tool cards by the Claude-style name.
     assert {ev.content for ev in events if ev.type == "tool_use"} == {"mcp__orchestra__list_agents: {}"}
-    # A note did not stop GigaChat; after the third verbatim repeat the turn loses its tools.
-    assert [bool(t) for t in llm.tools] == [True, True, True, False]
-    assert loop.ok
+    assert len(llm.requests) == 5
+    assert not loop.ok and loop.stop_reason == "loop_limit"
 
 
 class _VaryingBashLLM(_RepeatingLLM):
@@ -394,11 +394,11 @@ class _VaryingBashLLM(_RepeatingLLM):
 
 
 @pytest.mark.asyncio
-async def test_same_result_with_changing_arguments_is_a_loop(tmp_path):
+async def test_same_result_with_changing_arguments_reaches_round_cap(tmp_path):
     llm = _VaryingBashLLM()
     schemas = [{"type": "function", "function": {"name": "bash", "parameters": {}}}]
     loop = AgentLoop(llm, _NoMCP(), str(tmp_path), [{"role": "system", "content": "s"}], schemas,
-                     max_context=100000)
+                     max_context=100000, max_rounds=8)
     from app.harness import tools as builtin
 
     async def fake_dispatch(name, args, cwd):
@@ -411,10 +411,10 @@ async def test_same_result_with_changing_arguments_is_a_loop(tmp_path):
     finally:
         builtin.dispatch = orig
     results = [m["content"] for m in llm.requests[-1] if m["role"] == "tool"]
-    assert "[harness]" not in results[1]
-    assert "write to save it to a file" in results[2]
-    assert [bool(t) for t in llm.tools][:6] == [True] * 6 and not llm.tools[6]
-    assert loop.ok and events[-1].content == "failed, telling the user"
+    assert all("[harness]" not in result for result in results)
+    assert len(llm.tools) == 8 and all(llm.tools)
+    assert not any(ev.metadata.get("guard_event") == "loop_detected" for ev in events)
+    assert not loop.ok and loop.stop_reason == "max_turns"
 
 
 @pytest.mark.asyncio
@@ -467,7 +467,7 @@ async def test_identical_creating_call_in_one_turn_creates_once():
                      max_context=100000)
     [ev async for ev in loop.run("go")]
     assert mcp.created == 1
-    assert loop.ok
+    assert not loop.ok and loop.stop_reason == "loop_limit"
 
 
 class _SelfMessagingLLM(_RepeatingLLM):
@@ -598,13 +598,13 @@ class _RereadLLM(_RepeatingLLM):
 
 
 @pytest.mark.asyncio
-async def test_rereading_one_file_is_stopped(tmp_path):
+async def test_distinct_file_ranges_do_not_trigger_loop_limit(tmp_path):
     from app.harness import tools as builtin
 
     llm = _RereadLLM()
     schemas = [{"type": "function", "function": {"name": "bash", "parameters": {}}}]
     loop = AgentLoop(llm, _NoMCP(), str(tmp_path), [{"role": "system", "content": "s"}], schemas,
-                     max_context=100000)
+                     max_context=100000, max_rounds=9)
 
     async def fake_dispatch(name, args, cwd):
         return "exit_code=0", False
@@ -616,8 +616,8 @@ async def test_rereading_one_file_is_stopped(tmp_path):
     finally:
         builtin.dispatch = orig
     results = [m["content"] for m in loop.history if m["role"] == "tool"]
-    assert "[harness]" not in results[2] and "Stop re-reading" in results[3]
-    assert len(results) == 8 and loop.ok
+    assert results == ["exit_code=0"] * 9
+    assert not loop.ok and loop.stop_reason == "max_turns"
 
 
 def test_edit_escapes_line_breaks_that_break_a_python_string(tmp_path):
