@@ -36,6 +36,7 @@ from mcp.types import CallToolResult, TextContent
 # и ничего больше из app/ не тянет.
 from app import bg_progress
 from app.errtext import err_text
+from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.tool_scoping import parse_disabled_tools, role_tool_names
 from app.tool_output_compactor import TOOL_RESULTS
 
@@ -245,7 +246,59 @@ class OrchestraMCP(FastMCP):
                 offered = offered - {"publish_project_status"}
         return [tool for tool in tools if tool.name in offered]
 
+    _guard_turn = ""
+    _guard_call = 0
+    _guard_inflight = 0
+
     async def call_tool(self, name: str, arguments: dict[str, Any]):
+        turn = ""
+        warn_streak = LOOP_WARN_STREAK
+        if LOOP_DETECT_ENABLED and SESSION_ID and _MCP_PROOF:
+            try:
+                binding = await _api("GET", "/api/mcp/guard-turn", timeout=0.5)
+                if isinstance(binding, dict):
+                    turn = binding.get("turn", "")
+                    warn_streak = binding.get("warn_streak", warn_streak)
+            except ApiToolError:
+                pass  # Optional diagnostic; ordinary admission still applies below.
+        if turn != self._guard_turn:
+            self._guard_turn = turn
+            self._loop_detector = LoopDetector(warn_streak=warn_streak, stop_streak=0)
+        self._guard_call += 1
+        call = self._guard_call
+        serial = self._guard_inflight == 0
+        self._guard_inflight += 1
+        try:
+            result = await self._call_tool(name, arguments)
+        finally:
+            self._guard_inflight -= 1
+            if turn == self._guard_turn and turn and (not serial or call != self._guard_call):
+                self._loop_detector.observe("", None)
+        if turn and serial and call == self._guard_call:
+            structured = result.structuredContent
+            error = structured["error"]
+            # Request IDs are unique transport bookkeeping, not different failures.
+            stable_error = ({key: value for key, value in error.items() if key != "request_id"}
+                            if error is not None else None)
+            try:
+                args_hash = fingerprint(arguments)
+                result_hash = fingerprint((structured["result"], stable_error, result.isError))
+            except (TypeError, ValueError):
+                self._loop_detector.observe("", None)
+                return result
+            observation = self._loop_detector.observe(name, args_hash, result_hash)
+            if observation.warn:
+                logger.warning("loop_detected tool=%s streak=%s", name, observation.streak)
+                hint = mcp_guard_hint(observation.reminder())
+                content = list(result.content)
+                if content and isinstance(content[-1], TextContent):
+                    content[-1] = content[-1].model_copy(update={"text": content[-1].text + hint})
+                else:
+                    content.append(TextContent(type="text", text=hint.lstrip()))
+                result = result.model_copy(update={"content": content})
+        return result
+
+    async def _call_tool(self, name: str, arguments: dict[str, Any]):
         try:
             if _ACP_MCP_GUARD:
                 admission = await _api("GET", "/api/antigravity/mcp-turn", timeout=5)

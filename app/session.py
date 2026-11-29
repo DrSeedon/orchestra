@@ -2887,8 +2887,45 @@ class AgentSession:
         continuing = False
         my_gen = self._turn_gen
         from app import runaway_guard
-        started = self._turn_start or asyncio.get_running_loop().time()
+        from app.harness_guards import LoopDetector, fingerprint, result_fingerprint
+
+        clock = asyncio.get_running_loop().time
+        started = self._turn_start or clock()
+        tool_limit = runaway_guard.turn_tool_limit(orchestrator=self.is_orchestrator)
+        wall_limit = runaway_guard.turn_wall_limit()
+        detector = LoopDetector()
+        shared_wrap_up = getattr(backend, "turn_wrap_up", None)
+        wrap_up = (shared_wrap_up if isinstance(shared_wrap_up, runaway_guard.WrapUpAtLimits)
+                   else runaway_guard.WrapUpAtLimits())
+        pending = {}
         tools = 0
+
+        def guard_notice(kind, message, **fields):
+            logger.warning("[%s] %s %s", self.name, kind, fields)
+            self._log(kind, json.dumps({"message": message, **fields}, ensure_ascii=False))
+            send_hint = getattr(backend, "send_turn_guard_hint", None)
+            if send_hint is not None:
+                self._spawn_bg(self._send_turn_guard_hint(send_hint, message, backend, my_gen))
+
+        def warn_budget():
+            if self.status != AgentStatus.RUNNING:
+                return
+            elapsed = clock() - started
+            if wrap_up.check((tools, tool_limit), (elapsed, wall_limit)):
+                guard_notice("turn_wrap_up_warned", wrap_up.reminder(),
+                             calls_remaining=max(0, tool_limit - tools),
+                             seconds_remaining=round(max(0, wall_limit - elapsed), 3))
+
+        def wall_warning():
+            if (self._turn_gen == my_gen and self.status == AgentStatus.RUNNING
+                    and self._backend is backend and clock() - started < wall_limit):
+                warn_budget()
+
+        event_loop = asyncio.get_running_loop()
+        warning_at = started + wrap_up.threshold(wall_limit)
+        warning_timer = (event_loop.call_at(warning_at + 0.000001, wall_warning)
+                         if warning_at < started + wall_limit else None)
+        native_loop_guard = detector.enabled and self.backend_type != "harness"
         iterator = backend.events().__aiter__()
         try:
             while True:
@@ -2899,7 +2936,8 @@ class AgentSession:
                 if reason:
                     await self._checkpoint_runaway_turn(backend, reason, tools, elapsed, turn_gen=my_gen)
                     break
-                remaining = max(0.001, runaway_guard.MAX_TURN_WALL_SECONDS - elapsed)
+                warn_budget()
+                remaining = max(0.001, wall_limit - elapsed)
                 try:
                     event = await asyncio.wait_for(anext(iterator), timeout=remaining)
                 except StopAsyncIteration:
@@ -2929,6 +2967,42 @@ class AgentSession:
                     async with asyncio.timeout(5):
                         await asyncio.shield(self._acp_log_tail)
                 self._handle_event(event)
+                if native_loop_guard:
+                    meta = event.metadata
+                    call_id = meta.get("tool_use_id")
+                    if event.type in {"tool_use", "tool_update"}:
+                        name = meta.get("tool_name") or ""
+                        args = meta.get("raw_input")
+                        args_hash = meta.get("guard_args_hash")
+                        if "guard_args_hash" not in meta and isinstance(args, dict):
+                            args_hash = fingerprint(args)
+                        if event.type == "tool_use" and (pending or not call_id):
+                            # Overlapping calls or missing IDs cannot establish a serial streak.
+                            detector.observe("", None)
+                            pending.clear()
+                        if call_id and (event.type == "tool_use" or call_id in pending):
+                            pending[call_id] = (name, args_hash)
+                    elif event.type == "tool_result" and call_id in pending:
+                        name, args_hash = pending.pop(call_id)
+                        name = meta.get("tool_name") or name
+                        args_hash = meta.get("guard_args_hash", args_hash)
+                        result = meta.get("guard_result_hash")
+                        if not result:
+                            if meta.get("trunc") or meta.get("guard_output_truncated"):
+                                args_hash = None  # Equality of previews does not establish equality.
+                            else:
+                                result = result_fingerprint(event.content, is_error=bool(meta.get("is_error")))
+                        if name == "tool":
+                            args_hash = None  # Display category; no canonical tool name.
+                        observation = detector.observe(name, args_hash, result)
+                        if observation.warn:
+                            guard_notice("loop_detected", observation.reminder(same_result=result is not None),
+                                         tool_name=name, streak=observation.streak)
+                        if observation.stop:
+                            await self._checkpoint_runaway_turn(
+                                backend, "loop_limit", tools, clock() - started, turn_gen=my_gen,
+                            )
+                            break
                 if event.type == "turn_end":
                     continuing = (
                         event.metadata.get("ok", True)
@@ -2942,6 +3016,8 @@ class AgentSession:
             logger.error(f"[{self.name}] {self.backend_type} turn error: {e}")
             self._log("error", f"{self.backend_type} turn error: {e}")
         finally:
+            if warning_timer is not None:
+                warning_timer.cancel()
             close = getattr(iterator, "aclose", None)
             if close is not None:
                 await close()
@@ -2975,6 +3051,16 @@ class AgentSession:
             if not self._compacting:
                 self._wake_durable_message_deliveries()
 
+    async def _send_turn_guard_hint(self, send_hint, message: str, backend, turn_gen: int) -> None:
+        if (self._turn_gen != turn_gen or self.status != AgentStatus.RUNNING
+                or self._backend is not backend or self._manually_interrupted):
+            return
+        try:
+            async with asyncio.timeout(5):
+                await send_hint(message)
+        except Exception as error:
+            logger.warning("[%s] turn guard hint delivery failed: %s", self.name, type(error).__name__)
+
     async def _checkpoint_runaway_turn(
         self, backend, reason: str, tools: int, elapsed: float, *, turn_gen: int,
     ) -> None:
@@ -3003,9 +3089,11 @@ class AgentSession:
                 await backend.disconnect()
             except Exception as error:
                 if current():
-                    self._finish_failed_running_turn(
+                    self._log("warning", f"runaway provider disconnect failed: {type(error).__name__}")
+                    detail = reason if reason == "loop_limit" else (
                         f"{reason}: provider disconnect failed ({type(error).__name__})"
                     )
+                    self._finish_failed_running_turn(detail)
                 return
             if not current():
                 return
@@ -3015,6 +3103,9 @@ class AgentSession:
             self._turn_start = 0
             self._last_stop_reason = reason
             self._active_delivery_context = None
+            if reason == "loop_limit":
+                self._finish_failed_running_turn(reason)
+                return
             if self._auto_continue_count >= self.AUTO_CONTINUE_MAX:
                 self._finish_failed_running_turn(
                     f"{reason}: auto-continue cap reached ({self.AUTO_CONTINUE_MAX})"
@@ -3236,7 +3327,13 @@ class AgentSession:
             self._log("tool", f"file: {event.content}")
             self._turn_logs.append(f"[tool] file: {event.content[:60]}")
         elif event.type in ("plan", "warning", "review"):
-            self._log(event.type, event.content)
+            guard_event = event.metadata.get("guard_event")
+            if guard_event in {"loop_detected", "turn_wrap_up_warned"}:
+                self._log(guard_event, json.dumps(
+                    {"message": event.content, **event.metadata}, ensure_ascii=False,
+                ))
+            else:
+                self._log(event.type, event.content)
         elif event.type == "turn_end":
             if self.backend_type == "antigravity" and "assistant_text" in event.metadata:
                 self._last_text_output = event.metadata["assistant_text"]

@@ -30,6 +30,8 @@ from typing import AsyncIterator, Callable
 import httpx
 
 from app.events import AgentEvent
+from app.harness_guards import LoopDetector, fingerprint
+from app.runaway_guard import WrapUpAtLimits
 from app.runtime_history import PrefixCacheTracker
 from app.tool_output_compactor import tool_result_preview
 from app.harness import tools as builtin
@@ -45,26 +47,11 @@ ONCE_PER_TURN_TOOLS = frozenset({"task_create", "spawn_worker", "send_message", 
 # was refused, so the verbatim-repeat guard never fired and the turn was lost. An Orchestra
 # tool refused this many times in one turn is withdrawn for the rest of that turn.
 MCP_ERRORS_OFF = 2
-REPEAT_TOOLS_OFF = 3            # verbatim repeats of one call before a turn loses its tools
-# V-637: GigaChat-3-Ultra retried one broken `bash -lc 'python3 - << "PY" ...'` 16 times, nudging
-# a character each time, so no call was verbatim and the guard above never fired. The same
-# tool returning the same substantial result again and again is a loop whatever the arguments.
-SAME_RESULT_HINT = 3
-SAME_RESULT_OFF = 6
-SAME_RESULT_MIN_LEN = 60
-# V-637: an audit worker re-read its own 178-line report with 25 `sed -n 'A,Bp'` calls, most of
-# them past the end (empty results, so the same-result guard never counted them): 430k tokens.
-REREAD_HINT = 4
-REREAD_OFF = 8
-_INSPECT = re.compile(r"^\s*(?:sed\s+-n|head|tail|cat|wc|awk|less|more)\b[^|;&>]*?(\S+)\s*$")
 MAX_TOOL_ROUNDS = 100         # ceiling on tool-call rounds in a single turn (#367):
                               # 2× the highest observed demand (>50, censored) on the OLD
                               # lying tools; measured defect-fixes cut rounds up to 4×;
                               # worst case = 10% of the daily OpenRouter budget per turn.
-                              # Exhaustion is graceful: two wind-down warnings precede it.
 REVIEW_MAX_ROUNDS = 15        # tighter ceiling for a reviewer sub-loop (#126)
-WIND_DOWN_AT = (10, 3)        # warn the agent N rounds before the cap so it can finish
-                              # with a report instead of dying silently (#367)
 CONTEXT_GUARD_RATIO = 0.85    # compact when estimated tokens exceed this × max_context
 CARRIED_OVER_PREFIX = "[carried over from the previous turn — not the latest instruction] "
 BYTES_PER_TOKEN = 3.5         # conservative across ASCII/Cyrillic; no tokenizer dependency
@@ -85,31 +72,6 @@ def _is_context_overflow(error: Exception) -> bool:
         r"maximum context(?: length)?.{0,200}requested",
         detail,
     ))
-
-
-def _normalized(path: str, cwd: str = "") -> str:
-    path = path.strip().strip("'\"")
-    if not path:
-        return ""
-    path = os.path.expanduser(path)
-    if cwd and not os.path.isabs(path):
-        path = os.path.join(cwd, path)
-    return os.path.normpath(path)
-
-
-def _inspected_path(name: str, args: dict, cwd: str = "") -> str:
-    """The file a call reads or changes, as one normalized key.
-
-    The key used to be `basename`: eight different `pkg*/__init__.py` (or `index.html`)
-    read once each counted as eight re-reads of one file and switched every tool off.
-    """
-    if name in ("read", "write", "edit"):
-        return _normalized(str(args.get("path", "")), cwd)
-    if name == "bash":
-        m = _INSPECT.match(str(args.get("command", "")))
-        if m and not m.group(1).startswith("-"):
-            return _normalized(m.group(1), cwd)
-    return ""
 
 
 _TEMPLATE_EXTS = (".md", ".txt", ".html", ".json", ".csv", ".yaml", ".yml")
@@ -153,19 +115,20 @@ class AgentLoop:
                  readonly_mode: bool = False, max_rounds: int = MAX_TOOL_ROUNDS,
                  drain_injected: Callable[[], list[str]] | None = None,
                  carried_over: list[str] | None = None,
-                 prefix_tracker: PrefixCacheTracker | None = None):
+                 prefix_tracker: PrefixCacheTracker | None = None,
+                 wrap_up: WrapUpAtLimits | None = None,
+                 take_guard_hint: Callable[[], str] | None = None):
         self.llm = llm
         self.mcp = mcp
         self.cwd = cwd
         self.history = history            # full OpenAI-format message list (shared, mutated)
         self.tool_schemas = tool_schemas
         self.prefix_tracker = prefix_tracker or PrefixCacheTracker()
-        self._seen_calls: dict[tuple[str, str, str], int] = {}
-        self._same_result: dict[tuple[str, str], int] = {}
+        self.prefix_cache_changes: set[str] = set()
+        self.wrap_up = wrap_up or WrapUpAtLimits()
+        self._take_guard_hint = take_guard_hint or (lambda: "")
         self._unrun_code: list[str] = []
-        self._reads: dict[str, int] = {}
         self._unrun_nudged = False
-        self._tools_off = False
         self._created: dict[tuple[str, str], str] = {}
         self._mcp_errors: dict[str, int] = {}
         self._withdrawn: set[str] = set()
@@ -202,6 +165,7 @@ class AgentLoop:
 
     async def run(self, user_msg: str) -> AsyncIterator[AgentEvent]:
         context_retried = False
+        detector = LoopDetector()
         for stale in self.carried_over:
             entry = {"role": "user", "content": CARRIED_OVER_PREFIX + stale}
             self.history.append(entry)
@@ -216,16 +180,20 @@ class AgentLoop:
             for round_no in range(self.max_rounds):
                 self._round_hint = None
                 remaining = self.max_rounds - round_no
-                if remaining in WIND_DOWN_AT and self.max_rounds > max(WIND_DOWN_AT):
-                    msg = (f"[round guard] {remaining} tool rounds remain THIS TURN — "
-                           f"wrap up and report your findings now.")
-                    self._round_hint = {"role": "user", "content": msg}
-                    logger.warning(f"round guard: {remaining} rounds left (cap {self.max_rounds})")
-                    yield AgentEvent("warning", msg)
-
                 if self._abort():
                     self._terminal("aborted", ok=False, detail="aborted by interrupt")
                     return
+
+                external_hint = self._take_guard_hint()
+                if external_hint:
+                    self._round_hint = {"role": "user", "content": external_hint}
+                elif self.wrap_up.check((round_no, self.max_rounds)):
+                    msg = f"[round guard] {remaining} rounds remain. {self.wrap_up.reminder()}"
+                    self._round_hint = {"role": "user", "content": msg}
+                    logger.warning("turn_wrap_up_warned rounds_remaining=%s", remaining)
+                    yield AgentEvent("warning", msg, metadata={
+                        "guard_event": "turn_wrap_up_warned", "rounds_remaining": remaining,
+                    })
 
                 for _ in self._absorb_injected():
                     yield AgentEvent("status", "message steered into active turn")
@@ -301,7 +269,7 @@ class AgentLoop:
                     # V-637: a GigaChat worker wrote tests calling functions that do not exist,
                     # never ran them and reported "all tests pass"; the orchestrator then
                     # rewrote the user's script to fit them. One reminder per turn.
-                    if self._unrun_code and not self._unrun_nudged and not self._tools_off:
+                    if self._unrun_code and not self._unrun_nudged:
                         self._unrun_nudged = True
                         entry = {"role": "user", "content": (
                             "[harness] You wrote " + ", ".join(self._unrun_code) + " in this turn "
@@ -329,9 +297,35 @@ class AgentLoop:
                     return
 
                 # Dispatch tools sequentially, preserving tool_call ids.
-                for tc in tool_calls:
+                for index, tc in enumerate(tool_calls):
+                    output = None
                     async for ev in self._dispatch_tool(tc):
+                        if ev.type == "tool_result" and ev.metadata.get("tool_use_id") == tc.get("id", ""):
+                            output = fingerprint((ev.content, bool(ev.metadata.get("is_error"))))
                         yield ev
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args)
+                    except (TypeError, ValueError):
+                        args = raw_args
+                    observation = detector.observe(fn.get("name", ""), fingerprint(args), output)
+                    if observation.warn:
+                        msg = observation.reminder(same_result=output is not None)
+                        entry = self.new_messages[-1]
+                        entry["content"] += "\n[harness] " + msg
+                        logger.warning("loop_detected tool=%s streak=%s", fn.get("name"), observation.streak)
+                        yield AgentEvent("warning", msg, metadata={
+                            "guard_event": "loop_detected", "tool_name": fn.get("name"),
+                            "streak": observation.streak,
+                        })
+                    if observation.stop:
+                        for skipped in tool_calls[index + 1:]:
+                            self._append_tool_result(skipped.get("id", ""), "[loop_limit] skipped")
+                        _sanitize_tool_args(tool_calls)
+                        self._terminal("loop_limit", ok=False,
+                                       detail=f"{observation.streak} identical calls to {fn.get('name')}")
+                        return
                 # Дальше этот же assistant-месседж уезжает в КАЖДЫЙ следующий запрос.
                 # Строгий провайдер (Cohere) отвергает весь запрос, если аргументы хоть
                 # одного вызова — не объект JSON: «invalid tool call provided in
@@ -369,16 +363,16 @@ class AgentLoop:
         messages = self.history + ([self._round_hint] if self._round_hint else [])
         # Pass effort only when set — keeps the call signature-compatible with stream() stubs
         # that don't accept the kwarg (real backwards compatibility, not just body-identical).
-        tools = [] if self._tools_off else [
+        tools = [
             schema for schema in self.tool_schemas
             if schema.get("function", {}).get("name") not in self._withdrawn
         ]
-        self.prefix_tracker.observe(
-            system_prompt='\n'.join(str(message.get('content') or '') for message in messages
+        self.prefix_cache_changes.update(self.prefix_tracker.observe(
+            system_prompt='\n'.join(str(message.get('content') or '') for message in self.history
                                     if message.get('role') in {'system', 'developer'}),
             tool_schemas=tools,
-            history=[message for message in messages if message.get('role') not in {'system', 'developer'}],
-        )
+            history=[message for message in self.history if message.get('role') not in {'system', 'developer'}],
+        ))
         if self.effort is None:
             gen = self.llm.stream(messages, tools, abort=self._abort)
         else:
@@ -500,10 +494,6 @@ class AgentLoop:
                 self._unrun_code.append(path)
         elif name == "bash":
             self._unrun_code.clear()
-        if name in ("write", "edit"):
-            # The file changed (or a change was attempted): reading it again is fresh work.
-            self._reads.pop(_inspected_path(name, args, self.cwd), None)
-        reread = self._reread_note(name, args)
         if name == "write" and is_file_change and not result.startswith("[") and _has_shell_template(args):
             result += ("\n[harness] This file contains $(...) command substitutions. write stores "
                        "text as is and runs nothing, so they stay unexpanded. Run the commands with "
@@ -516,8 +506,7 @@ class AgentLoop:
             failed = status_result.splitlines()[0] != "exit_code=0"
         yield AgentEvent("tool_result", result, metadata={**metadata, "is_error": failed})
         self._append_tool_result(
-            call_id, result + self._repeat_note(name, args, result) + self._refusal_note(name, result)
-            + reread)
+            call_id, result + self._refusal_note(name, result))
 
     def _refusal_note(self, name: str, result: str) -> str:
         if not result.startswith("[mcp error]"):
@@ -529,63 +518,6 @@ class AgentLoop:
         return (f"\n[harness] {name} was refused {self._mcp_errors[name]} times in this turn and is "
                 "withdrawn for the rest of this turn. Do the task with other tools "
                 "(write, read, edit, glob, bash) or answer the user.")
-
-    def _repeat_note(self, name: str, args: dict, result: str) -> str:
-        """Model-only note when a call repeats itself verbatim within one turn.
-
-        V-636: GigaChat-2-Max re-sent the same call with the same arguments dozens of
-        times (list_agents ×40, a write rejected ×12) until the round cap ended the turn.
-        """
-        key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False), result)
-        count = self._seen_calls.get(key, 0) + 1
-        self._seen_calls[key] = count
-        if count == 1:
-            return self._same_result_note(name, result)
-        if count >= REPEAT_TOOLS_OFF:
-            # A note alone did not stop GigaChat (178 more identical spawn_worker calls):
-            # the next request goes without tools, so the model has to answer in text.
-            self._tools_off = True
-            return ("\n[harness] This call has now repeated verbatim several times. "
-                    "Tools are switched off for the rest of this turn: answer the user with "
-                    "what you have, including what failed.")
-        return ("\n[harness] This exact call already returned this exact result in this turn. "
-                "Do not repeat it: change the arguments, use another tool, or answer the user.")
-
-    def _reread_note(self, name: str, args: dict) -> str:
-        if name in ("write", "edit"):
-            return ""
-        path = _inspected_path(name, args, self.cwd)
-        if not path:
-            return ""
-        count = self._reads.get(path, 0) + 1
-        self._reads[path] = count
-        if count >= REREAD_OFF:
-            self._tools_off = True
-            return (f"\n[harness] {path} was read {count} times in this turn. Tools are switched off: "
-                    "finish with what you already have.")
-        if count >= REREAD_HINT:
-            return (f"\n[harness] You have read {path} {count} times in this turn and it has not "
-                    "changed. Use what you already got; `wc -l` gives its length, ranges past the end "
-                    "are empty. Stop re-reading and finish the task.")
-        return ""
-
-    def _same_result_note(self, name: str, result: str) -> str:
-        if len(result.strip()) < SAME_RESULT_MIN_LEN:
-            return ""
-        key = (name, result)
-        count = self._same_result.get(key, 0) + 1
-        self._same_result[key] = count
-        if count >= SAME_RESULT_OFF:
-            self._tools_off = True
-            return ("\n[harness] The same result came back again and again. Tools are switched off "
-                    "for the rest of this turn: tell the user plainly what you tried and what failed.")
-        if count >= SAME_RESULT_HINT:
-            return (f"\n[harness] {name} has returned this same result {count} times although the "
-                    "arguments changed: the approach does not work, stop retrying variants. For a "
-                    "multi-line script use write to save it to a file, then run it with bash "
-                    "(python3 file.py) — no heredocs inside quoted bash -c strings. If it still "
-                    "fails, tell the user what failed.")
-        return ""
 
     def _append_tool_result(self, call_id: str, content: str) -> None:
         entry = {"role": "tool", "tool_call_id": call_id, "content": content}

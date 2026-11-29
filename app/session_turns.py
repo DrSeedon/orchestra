@@ -1,7 +1,6 @@
 """TurnManager — turn lifecycle system over AgentSession state.
 
-Stateless method-holder: turn generation, auto-report, turn-end processing.
-All state stays on the session (persistence and event loop read it directly).
+Turn generation, auto-report, and turn-end processing.
 """
 
 import asyncio
@@ -13,6 +12,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from app.db import turn_usage_add
+from app.harness_guards import CacheBustDetector
 from app.usage_contract import DeferredContext
 from app.events import AgentEvent, MessageProvenance
 from app.session_state import AgentStatus, DeliveryDeferred
@@ -313,6 +313,7 @@ def _cached_quota_state(
 class TurnManager:
     def __init__(self, s: "AgentSession") -> None:
         self.s = s
+        self._cache_bust = CacheBustDetector()
 
     def cancel_auto_report(self) -> None:
         s = self.s
@@ -500,14 +501,41 @@ class TurnManager:
         """Ход закончился не событием turn_end (умер слушатель, оборван поток): родитель
         всё равно должен узнать, как и после обычного неуспешного хода."""
         s = self.s
+        self._cache_bust = CacheBustDetector()
         s._last_turn_ok = False
         s._last_stop_reason = reason
         self.fire_auto_report(include_owner_initiated=True)
+
+    def _observe_prefix_cache(self, event: AgentEvent) -> None:
+        from app.backend_antigravity import ANTIGRAVITY_CACHE_TTL_SEC
+
+        s = self.s
+        meta = event.metadata
+        normalized = meta.get("normalized_usage") or {}
+        cached = meta.get("cache_read")
+        input_tokens = meta.get("input_tokens")
+        end = time.monotonic()
+        result = self._cache_bust.observe(
+            runtime=s.backend_type,
+            model=s.model,
+            start=s._turn_start or end,
+            end=end,
+            input_tokens=input_tokens if type(input_tokens) is int else 0,
+            cache_read=(cached if type(cached) is int and normalized.get("accuracy") == "reported"
+                        else None),
+            ttl=ANTIGRAVITY_CACHE_TTL_SEC if s.backend_type == "antigravity" else 300,
+            prefix_changes=meta.get("prefix_cache_changes") or (),
+        )
+        if result:
+            payload = json.dumps(result, ensure_ascii=False)
+            logger.warning("[%s] cache_bust_detected %s", s.name, payload)
+            s._log("cache_bust_detected", payload)
 
     def handle_turn_end(self, event: AgentEvent) -> None:
         s = self.s
         s._cancel_checklist_reminder()
         meta = event.metadata
+        self._observe_prefix_cache(event)
         invocation_id = getattr(s, "_skillcache_invocation_id", None)
         lineage = {}
         if invocation_id:

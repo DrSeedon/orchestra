@@ -78,26 +78,22 @@ async def test_round_guard_quote_preserved_and_runtime_hint_ephemeral(tmp_path):
     llm = LLM()
     history = [{'role': 'user', 'content': '[round guard] saved user quote'}]
     loop = AgentLoop(llm, MCPClient(), str(tmp_path), history, [], max_context=100_000, max_rounds=12)
-    # Exercise the warning round directly with a short-lived initial cap.
-    import app.harness.loop as mod
-    old = mod.WIND_DOWN_AT
-    try:
-        mod.WIND_DOWN_AT = (12, 3)
-        loop.max_rounds = 13
-        # First round must request a tool to reach the warning at 12.
-        original = llm.stream
-        async def stream(history, schemas, **kwargs):
-            if not llm.seen:
-                llm.seen.append(list(history))
-                yield type('E', (), {'kind': 'tool_call_done', 'tool_id': 'one',
-                    'tool_name': 'read', 'arguments': '{"path":"missing"}'})()
-            else:
-                async for event in original(history, schemas, **kwargs):
-                    yield event
-        llm.stream = stream
-        _ = [e async for e in loop.run('go')]
-    finally:
-        mod.WIND_DOWN_AT = old
+    from app.runaway_guard import WrapUpAtLimits
+    loop.wrap_up = WrapUpAtLimits(ratio=0.08)
+    # First round must request a tool to reach the configured warning threshold.
+    original = llm.stream
+
+    async def stream(history, schemas, **kwargs):
+        if not llm.seen:
+            llm.seen.append(list(history))
+            yield type('E', (), {'kind': 'tool_call_done', 'tool_id': 'one',
+                'tool_name': 'read', 'arguments': '{"path":"missing"}'})()
+        else:
+            async for event in original(history, schemas, **kwargs):
+                yield event
+
+    llm.stream = stream
+    _ = [e async for e in loop.run('go')]
     assert any('rounds remain' in str(m.get('content')) for m in llm.seen[-1])
     assert not any('rounds remain' in str(m.get('content')) for m in loop.history + loop.new_messages)
     assert history[0]['content'] == '[round guard] saved user quote'
