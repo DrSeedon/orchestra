@@ -1062,6 +1062,15 @@ class CodexBackend(JsonRpcStdioTransport):
             await self.disconnect()
             raise
 
+    async def send_turn_guard_hint(self, message: str) -> None:
+        turn_id = self._active_turn_id
+        if turn_id and self.is_alive and self._thread_id:
+            await self._request("turn/steer", {
+                "threadId": self._thread_id,
+                "expectedTurnId": turn_id,
+                "input": [{"type": "text", "text": message}],
+            })
+
     async def send(self, message: str) -> None:
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
@@ -2177,13 +2186,14 @@ class CodexBackend(JsonRpcStdioTransport):
                 name,
                 _tool_arguments_json(item.get("arguments")),
                 item_id,
-                short_name=tool,
+                short_name=tool, guard_args=item.get("arguments"),
             )]
         if item_type == "dynamicToolCall":
             return [self._tool_use(
                 item.get("tool", "tool"),
                 _tool_arguments_json(item.get("arguments")),
                 item_id,
+                guard_args=item.get("arguments"),
             )]
         if item_type == "webSearch":
             return [self._tool_use(
@@ -2277,13 +2287,19 @@ class CodexBackend(JsonRpcStdioTransport):
         elif item_type == "fileChange":
             if unseen:
                 events.extend(self._item_started(item))
+            from app.harness_guards import fingerprint
+
+            changes = item.get("changes")
             events.append(AgentEvent(
                 "tool_result",
                 json.dumps({
                     "status": item.get("status", ""),
                     "files": len(item.get("changes") or []),
                 }, ensure_ascii=False),
-                metadata={"tool_use_id": item_id},
+                metadata={
+                    "tool_use_id": item_id,
+                    "guard_args_hash": fingerprint(changes) if changes else None,
+                },
             ))
         elif item_type == "mcpToolCall":
             server, tool = item.get("server", ""), item.get("tool", "")
@@ -2293,7 +2309,7 @@ class CodexBackend(JsonRpcStdioTransport):
                     name,
                     _tool_arguments_json(item.get("arguments")),
                     item_id,
-                    short_name=tool,
+                    short_name=tool, guard_args=item.get("arguments"),
                 ))
             if item.get("result") is not None:
                 events.append(AgentEvent(
@@ -2749,23 +2765,26 @@ class CodexBackend(JsonRpcStdioTransport):
 
     @staticmethod
     def _tool_use(name: str, summary: str, item_id: str,
-                  short_name: str | None = None) -> AgentEvent:
-        if item_id:
-            try:
-                payload = json.loads(summary)
-            except (json.JSONDecodeError, TypeError):
-                payload = None
-            if isinstance(payload, dict):
-                payload["_codex_item_id"] = item_id
-                summary = json.dumps(payload, ensure_ascii=False)
-        short = short_name or name
+                  short_name: str | None = None, *, guard_args=None) -> AgentEvent:
+        from app.harness_guards import fingerprint
+
+        try:
+            payload = json.loads(summary)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        args = guard_args if isinstance(guard_args, dict) else payload
+        args_hash = fingerprint(args) if isinstance(args, dict) else None
+        if item_id and isinstance(payload, dict):
+            payload["_codex_item_id"] = item_id
+            summary = json.dumps(payload, ensure_ascii=False)
         return AgentEvent(
             "tool_use",
             f"{name}: {summary}",
             metadata={
                 "tool_name": name,
-                "short_name": short,
+                "short_name": short_name or name,
                 "tool_use_id": item_id,
+                "guard_args_hash": args_hash,
             },
         )
 

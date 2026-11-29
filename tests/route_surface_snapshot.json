@@ -223,6 +223,12 @@
   ]
  ],
  [
+  "/api/mcp/guard-turn",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/merge-operations",
   [
    "POST"

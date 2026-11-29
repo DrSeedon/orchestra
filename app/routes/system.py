@@ -3303,6 +3303,27 @@ async def read_bug_reports():
     )
 
 
+_MCP_GUARD_EPOCH = uuid.uuid4().hex
+
+
+@router.get("/api/mcp/guard-turn")
+async def mcp_guard_turn(request: Request):
+    from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK
+    from app.mcp_proof import PROOF_HEADER, check_mcp_proof
+
+    session_id = request.headers.get("x-orchestra-session-id", "").strip()
+    if not check_mcp_proof(session_id, request.headers.get(PROOF_HEADER, "")):
+        return JSONResponse({"error": {"code": "mcp_proof_required"}}, status_code=403)
+    session = manager.sessions.get(session_id)
+    if (LOOP_DETECT_ENABLED and session and session.status.value == "running"
+            and session.backend_type != "harness"):
+        return {
+            "turn": f"{_MCP_GUARD_EPOCH}:{session._turn_gen}:{session._turn_start}",
+            "warn_streak": LOOP_WARN_STREAK,
+        }
+    return {"turn": ""}
+
+
 @router.get("/api/antigravity/mcp-turn")
 async def antigravity_mcp_turn(request: Request):
     from app.antigravity_acp import orchestra_mcp_turn_active

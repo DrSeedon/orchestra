@@ -1,4 +1,7 @@
-# Orchestra — Wave 4, 2026-11-18
+# Orchestra — current state
+- Wave 34: identical tool calls warn on #3 and end the turn on #5 with loop_limit. Wrap-up warns once at 85% of a turn budget. Cache busts use reported counters and the provider TTL (Antigravity 3300s, others 300s); warnings stay in session logs. Activation requires a clean restart at zero active turns.
+
+## Earlier milestones
 - Isolated worktree gemini-quotas-and-hub62-20261118 from main 9834244a4.
 - Hub Sol/Astra moved to 6.2. Old IDs preserved for history and rejected for new selection.
 - Three g1-pro groups / five windows integrated in wire normalization, history, gates and dashboard.
