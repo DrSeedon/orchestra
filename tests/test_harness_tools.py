@@ -250,22 +250,25 @@ class _FakeLLM:
 
 
 @pytest.mark.asyncio
-async def test_t6_winddown_warnings_before_cap(tmp_path):
+async def test_t6_wrap_up_warning_once_before_cap(tmp_path, monkeypatch):
     from app.harness.loop import AgentLoop
     (tmp_path / "f.txt").write_text("data\n")
     schemas = [s for s in tools.tool_schemas() if s["function"]["name"] == "read"]
     loop = AgentLoop(_FakeLLM(), _NoMCP(), str(tmp_path), [], schemas, max_context=100_000,
                      max_rounds=12)
+    # Isolate the round limit from this fixture's intentionally repeating reads.
+    from app.harness_guards import LoopDetector
+    monkeypatch.setattr("app.harness.loop.LoopDetector", lambda: LoopDetector(enabled=False))
     warnings, during_turn_counts = [], []
     async for ev in loop.run("go"):
         if ev.type == "warning":
             warnings.append(ev.content)
             during_turn_counts.append(sum(
                 1 for m in loop.history if str(m.get("content", "")).startswith("[round guard]")))
-    assert len(warnings) == 2, f"expected wind-down warnings at remaining 10 and 3, got {warnings}"
-    assert all("rounds remain" in w and "wrap up" in w.lower() for w in warnings)
+    assert len(warnings) == 1
+    assert "1 rounds remain" in warnings[0] and "85%" in warnings[0]
     # Request-only hints never enter persistence, including mid-turn snapshots.
-    assert during_turn_counts == [0, 0]
+    assert during_turn_counts == [0]
     assert loop.stop_reason == "max_turns" and loop.ok is False
     # B3: the guard must be turn-scoped — after run() returns, the shared session history
     # must NOT retain stale "N rounds remain" messages (standing false signal).

@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from app.events import AgentEvent
 from app.runtime_history import PrefixCacheTracker
+from app.runaway_guard import WrapUpAtLimits
 from app.usage_contract import AggregateUsage, TurnUsage, current_context
 from app.harness import prompts, tools as builtin
 from app.harness.llm import GigaChatClient, OpenRouterClient
@@ -134,6 +135,8 @@ class HarnessBackend:
         self._full_system_prompt: str = ""
         self._single_call = False
         self._prefix_tracker = PrefixCacheTracker()
+        self.turn_wrap_up = WrapUpAtLimits()
+        self._turn_guard_hint = ""
 
         self._pending_msg: Optional[str] = None
         self._turn_active = False
@@ -388,9 +391,19 @@ class HarnessBackend:
             # up to MAX_TOOL_ROUNDS rounds of work done against stale instructions.
             self._injected.append(message)
             return
+        self.turn_wrap_up = WrapUpAtLimits()
+        self._turn_guard_hint = ""
         self._pending_msg = message
         self._abort_flag = False
         self._turn_active = True
+
+    async def send_turn_guard_hint(self, message: str) -> None:
+        if self._turn_active:
+            self._turn_guard_hint = message
+
+    def _take_turn_guard_hint(self) -> str:
+        hint, self._turn_guard_hint = self._turn_guard_hint, ""
+        return hint
 
     async def events(self) -> AsyncIterator[AgentEvent]:
         if self._llm is None or self._mcp is None or self._store is None:
@@ -418,7 +431,8 @@ class HarnessBackend:
             abort=lambda: self._abort_flag, effort=effort, todo_store=self._todos,
             allow_review=True, review_ctx=self._review_ctx(),
             drain_injected=self._drain_injected, carried_over=carried_over,
-            prefix_tracker=self._prefix_tracker,
+            prefix_tracker=self._prefix_tracker, wrap_up=self.turn_wrap_up,
+            take_guard_hint=self._take_turn_guard_hint,
         )
 
         error_out: str | None = None
@@ -552,7 +566,7 @@ class HarnessBackend:
             "cost_unaccounted": cost_unaccounted,
             "provider_source_records": source_records,
             "prefix_cache_shape": prefix_tracker.shape.as_dict() if prefix_tracker and prefix_tracker.shape else None,
-            "prefix_cache_changes": prefix_tracker.reasons if prefix_tracker else [],
+            "prefix_cache_changes": sorted(getattr(loop, "prefix_cache_changes", ())),
             "turn_duration_ms": _elapsed_ms(self._turn_started_at),
             "api_duration_ms": sum(api_durations) if api_durations else None,
             "reasoning_tokens": reasoning_tokens,
