@@ -12,6 +12,7 @@ import json
 from typing import Any
 
 from app.events import AgentEvent
+from app.harness_guards import fingerprint, result_fingerprint
 
 DONE = {"completed", "failed", "cancelled", "declined", "interrupted", "rolled_back"}
 FAILED = {"failed", "cancelled", "declined", "interrupted", "rolled_back"}
@@ -97,7 +98,7 @@ class HubActivityStream:
             path = lines[0].strip()
             hunk = item.get("diff") or (lines[1].strip() if len(lines) > 1 else "")
             fc_output = str(hunk) if hunk else "изменён файл"
-            events = self._tool(item_id, stage, done, failed, "Edit", path, fc_output, raw_input={"file_path": path})
+            events = self._tool(item_id, stage, done, failed, "Edit", path, fc_output, raw_input={"file_path": path}, exact_args=False)
             if done and not failed and stage < 2:
                 events.insert(len(events) - 1, AgentEvent("file_change", f"update {path}"))
             return events
@@ -136,10 +137,12 @@ class HubActivityStream:
         return summary[:limit], src_len
 
     def _tool(self, item_id: str, stage: int, done: bool, failed: bool, name: str,
-              summary: str, output: str, *, raw_input: dict | None = None) -> list[AgentEvent]:
+              summary: str, output: str, *, raw_input: dict | None = None,
+              exact_args: bool = True) -> list[AgentEvent]:
         events: list[AgentEvent] = []
         bounded_summary, src_bytes = self._safe_summary(summary, 300)
-        call_meta = _meta(name, item_id)
+        args_hash = fingerprint(raw_input) if exact_args and raw_input is not None else None
+        call_meta = _meta(name, item_id, guard_args_hash=args_hash)
         if raw_input is not None:
             call_meta["raw_input"] = raw_input
         if src_bytes is not None:
@@ -154,7 +157,10 @@ class HubActivityStream:
             if failed and (not output.strip() or output.strip() == "applied"):
                 output = f"{name} completion failed; no successful result"
             res_text = output or "(no output)"
-            res_meta = _meta(name, item_id, is_error=failed)
+            res_meta = _meta(name, item_id, is_error=failed,
+                             guard_result_hash=result_fingerprint(res_text, is_error=failed))
+            if raw_input is not None:
+                res_meta["guard_args_hash"] = args_hash
             if len(res_text) > RESULT_LIMIT:
                 res_meta["trunc"] = len(res_text.encode())
                 res_text = res_text[:RESULT_LIMIT]
