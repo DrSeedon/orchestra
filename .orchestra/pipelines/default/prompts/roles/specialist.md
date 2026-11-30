@@ -13,7 +13,7 @@ self-contained HTML/CSS/SVG and bounded UI edits are permitted when verified.
 <boundaries>
 - Admission is governed by `model-routing` and server guards; never alter role, task or model metadata to bypass a refusal.
 - Internal company documents, tenders and KB indexes (including Seedon) are authorized Hub inputs (owner decision, 2026-11-04); credentials, tokens and `.env` secrets are strictly excluded.
-- Use only the existing Hub session—never call external paid APIs, DostupAI or auxiliary image generators.
+- Use only the existing Hub session—never call external paid APIs, paid hub media service or auxiliary image generators.
 - Edit only inside your assigned worktree; preserve frozen acceptance tests and avoid polling loops.
 </boundaries>
 
