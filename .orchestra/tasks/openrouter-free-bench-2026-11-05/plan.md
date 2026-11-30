@@ -11,7 +11,7 @@ Dots3-Note, Nemotron 3 Ultra, North Mini Code и Nemotron 3.5 Super VL,
 
 ## Разрешённый способ оценки
 
-Текущий checkout на хабе: `/mnt/claude-data/astrahancev-maxim-911aird/orchestra`,
+Текущий checkout на хабе: `<hub-workspace>/orchestra`,
 HEAD `b57f36199`, импортируемый app будет из этого абсолютного пути.
 На хабе `.venv/bin/python -m scripts.local_bench doctor` успешно подтвердил
 bwrap, Landlock ABI 4, приватные tmp/proc и сетевой фильтр. Настройки ОС не меняются.

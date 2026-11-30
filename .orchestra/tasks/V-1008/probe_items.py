@@ -3,7 +3,7 @@ sys.path.insert(0, ".")
 from app.multicode_client import MultiCodeClient
 async def main():
     tok = open("/home/kesha/orchestra/data/secrets/multicode-oauth.token").read().strip()
-    async with MultiCodeClient("http://127.0.0.1:14606", tok) as c:
+    async with MultiCodeClient("http://127.0.0.1:<hub-serve-port>", tok) as c:
         t = await c.tool_call("t3_thread_launch", {"title":"v1008 probe","scratch":True,"runtimeMode":"full-access","modelSelection":{"instanceId":"claudeAgent","model":"claude-haiku-5-5"},"message":"Reply with the word one."})
         tid = t["threadId"]
         await c.tool_call("t3_thread_wait", {"threadId":tid,"runId":t["runId"],"timeoutMs":60000})

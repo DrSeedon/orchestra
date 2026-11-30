@@ -1,4 +1,4 @@
-Imported app: /mnt/claude-data/astrahancev-maxim-911aird/orchestra/app/__init__.py
+Imported app: <hub-workspace>/orchestra/app/__init__.py
 Existing modified files preserved byte-for-byte: 5
 Source benchmark table preserved: 33/33 rows; KB lines: 455
 KB topic indexed and injected by app.kb_index: OK

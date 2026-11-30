@@ -91,7 +91,7 @@ Flash-Lite-прогона. Обнаруженный таймаут не дока
 Подрезка истории не добавлялась: оба больших запроса прошли целиком.
 
 Проверенные импорты:
-- hub: `/mnt/claude-data/astrahancev-maxim-911aird/orchestra/app/__init__.py`;
+- hub: `<hub-workspace>/orchestra/app/__init__.py`;
 - VPS: `/home/kesha/orchestra/app/__init__.py`.
 
 Код синхронизирован и активирован; четыре Web-модели видны в живом `/api/models`.
