@@ -36,6 +36,6 @@
 - Все 15 test-процессов завершены; relay закрывались в finally.
 - Негативные проверки: платный маршрут и другой free-маршрут вне списка отклонены до model requests.
 - Production DB, catalog, provider flags, службы и настройки T3 не менялись; новые worker routes не разрешались.
-Абсолютный импорт app: /mnt/claude-data/astrahancev-maxim-911aird/orchestra/app; исходный Git HEAD b57f361995c2ff6722d6238e3c5aa802a96f5b39.
-Исходный прогон: /mnt/claude-data/astrahancev-maxim-911aird/orchestra/.orchestra/tasks/openrouter-free-bench-2026-11-05/runs/20261105T11342396429; raw stdout/stderr закрыты .gitignore.
+Абсолютный импорт app: <hub-workspace>/orchestra/app; исходный Git HEAD b57f361995c2ff6722d6238e3c5aa802a96f5b39.
+Исходный прогон: <hub-workspace>/orchestra/.orchestra/tasks/openrouter-free-bench-2026-11-05/runs/20261105T11342396429; raw stdout/stderr закрыты .gitignore.
 Агрегат: summary.json. Полный app pytest не запускался: production app не менялся; проверялись скрипты оценки, frozen controls, негативные route guards и реальные ответы.

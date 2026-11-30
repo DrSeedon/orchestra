@@ -12,6 +12,6 @@ instruction. Preserve JSON serialization, refusal filtering and input messages.
 
 Validation: `.venv/bin/pytest tests/test_gemini_web_harness.py -q`:
 124 passed in 4.99s. `git diff --check` passed.
-Imported app: `/mnt/claude-data/astrahancev-maxim-911aird/orchestra/app/__init__.py`.
+Imported app: `<hub-workspace>/orchestra/app/__init__.py`.
 Coverage includes refresh deduplication, truncation at 12000/12001/37000 characters
 for system/user/tool/assistant, input immutability and trailing tool definitions.

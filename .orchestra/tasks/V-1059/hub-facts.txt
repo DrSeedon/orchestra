@@ -25,4 +25,4 @@ size, count, model, or completion-status argument. Destination selection require
 moving/copying the result after generation. Size/aspect are prompt instructions;
 multiple images require repeated built-in calls. The tool exposes no model identity
 in its result; gpt-image-2 is the requested built-in route, not independently attested
-by the response. No paid API fallback or DostupAI was used.
+by the response. No paid API fallback or paid hub media service was used.

@@ -8,7 +8,7 @@
 
 Канонический guard повторно проверяет идентичность при create/change/send/connect/start/recovery; backend читает её заново. Reason/name/tag и поля запроса не дают допуска. Та же specialist-инструкция доставляется на первом и последующих сокращённых Hub-ходах. Нет нового grant store, public permission schema, переноса старых работников/очередей или расширения до иных моделей. Сохранены privacy/file policy, ownership, история/recovery, shared Hub slots и provider-capacity admission. Unknown quota остаётся явно unknown по существующей политике, не означает доказанную ёмкость. Window=0 — unknown; модальности/цены не выдуманы; используется каталоговый effort high без неподтверждённого runtimeMode.
 
-Funding разрешён владельцем на уровне задачи: существующий платный Hub pool без наших дополнительных списаний. Нет Google API/DostupAI/Carbon/overage/auxiliary image-model fallback. Видео/media/PDF ingestion, большой контекст, long-decode и Google-app integration не проверены в Hub и не объявлены поддерживаемыми. Публичная транскрипция — только текстовый вход. Model-review не тронут.
+Funding разрешён владельцем на уровне задачи: существующий платный Hub pool без наших дополнительных списаний. Нет Google API/paid hub media service/Carbon/overage/auxiliary image-model fallback. Видео/media/PDF ingestion, большой контекст, long-decode и Google-app integration не проверены в Hub и не объявлены поддерживаемыми. Публичная транскрипция — только текстовый вход. Model-review не тронут.
 
 ## Восстановление после частичного импорта
 

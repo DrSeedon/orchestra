@@ -6,7 +6,7 @@ async def main():
     ws = sys.argv[1]
     st = hw.WorkspaceState.load(ws)
     tok = open("/home/kesha/orchestra/data/secrets/multicode-oauth.token").read().strip()
-    async with MultiCodeClient("http://127.0.0.1:14606", tok) as c:
+    async with MultiCodeClient("http://127.0.0.1:<hub-serve-port>", tok) as c:
         async def probe(label):
             pl = await c.tool_call("t3_project_list", {"limit": 100})
             print(label, "project listed:", st.project_id in [p["id"] for p in pl["projects"]],

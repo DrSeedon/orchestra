@@ -26,7 +26,7 @@ app/harness/gemini_web.py and tests/test_gemini_web_harness.py:
 
 Validation: `.venv/bin/pytest tests/test_gemini_web_harness.py -q` (under nice=10 and
 oom_score_adj=1000) exited 0: **114 passed in 5.52s**. `git diff --check` passed.
-Checked app import: `/mnt/claude-data/astrahancev-maxim-911aird/orchestra/app/__init__.py`.
+Checked app import: `<hub-workspace>/orchestra/app/__init__.py`.
 All vendor behavior was mocked; the post-stream regression test mirrors 2.1.1's
 generator/TimeoutError handler. No live Gemini request or deployment was performed.
 Existing unrelated changes were preserved. No commit, push or branch switch.

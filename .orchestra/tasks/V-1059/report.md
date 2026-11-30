@@ -2,7 +2,7 @@
 
 DONE: CLI and a separate one-tool stdio MCP server are implemented. Live VPS-to-hub
 validation and Kesha registration remain with the orchestrator/next team, as assigned.
-No deployment, restart, paid provider API, DostupAI call, or manual git operation was made.
+No deployment, restart, paid provider API, paid hub media service call, or manual git operation was made.
 The platform commits this copy to `task-V-1059/feat-hub-image` when the worker finishes.
 
 ## CLI and registration

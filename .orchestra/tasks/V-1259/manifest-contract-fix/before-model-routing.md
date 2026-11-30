@@ -47,7 +47,7 @@ A separate `specialist` role in the `default` pipeline may use exact Orchestra m
 `hub-gemini-4-argon`, mapped only to Hub provider `antigravity` and model
 `gemini-4-argon` (Gemini 4 Argon). Use the existing paid Hub pool with no extra
 charges to us. All other roles stay on Sol; this is not permission for Google
-APIs, DostupAI, Carbon, purchased overages, auxiliary image models (including Nano Banana),
+APIs, paid hub media service, Carbon, purchased overages, auxiliary image models (including Nano Banana),
 other paid tools or a model/API fallback.
 
 - The specialist does bounded design, long-document synthesis/comparison, and

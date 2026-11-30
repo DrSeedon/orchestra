@@ -123,7 +123,6 @@ exists; the snapshot does not promise it is unchanged.
 | `Bashilov Story` | not found |
 | `Birusa2026` | directory |
 | `DefaultProjectUnity` | directory |
-| `POLUS` | not found |
 | `Test` | not found |
 | `WinterGame` | directory |
 

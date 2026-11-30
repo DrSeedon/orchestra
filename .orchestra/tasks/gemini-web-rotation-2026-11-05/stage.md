@@ -59,7 +59,7 @@ browser suite passed on VPS using its already installed binary. No downloads and
 no acceptance tests weakened. `pytest-local.log` preserves the original failure.
 
 Checked imports:
-- `/mnt/claude-data/astrahancev-maxim-911aird/orchestra/app/__init__.py`
+- `<hub-workspace>/orchestra/app/__init__.py`
 - `/home/kesha/orchestra/app/__init__.py`
 
 ## Operations / ownership

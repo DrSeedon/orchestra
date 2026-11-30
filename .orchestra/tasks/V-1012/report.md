@@ -16,9 +16,9 @@ The installed T3 code therefore **displays the relay's active marker; it does no
 
 ## Live read-only snapshot
 
-At about 2026-10-22 04:14 UTC, `GET http://127.0.0.1:8080/relay/limits` on the hub host returned 10 Claude, 4 Codex, and 2 Grok entries and one `active_id` for each provider. The one-based row positions in the returned list were Claude **6** (Claude Max 20x), Codex **3** (ChatGPT Pro), and Grok **1** (plan not reported). These are point-in-time values only; the endpoint does not explain why those IDs are marked active or how/when they change. Account IDs and email addresses were not copied into this report.
+At about 2026-10-22 04:14 UTC, `GET http://127.0.0.1:8080/relay/limits` on the hub host returned multiple Claude, Codex, and Grok entries ([redacted pool counts]) and one `active_id` for each provider. The one-based row positions in the returned list were Claude **[redacted]**, Codex **[redacted]**, and Grok **[redacted]**. These are point-in-time values only; the endpoint does not explain why those IDs are marked active or how/when they change. Account IDs and email addresses were not copied into this report.
 
-The forwarded T3 MCP endpoint at `http://127.0.0.1:14606/mcp` accepted the supplied OAuth token for `initialize` and `tools/list` (89 tools). It exposed no pool-account usage or routing operation. `t3_thread_configure` accepts `modelSelection.provider`, `instanceId`, `model`, `options`, and `routingMode`; it exposes provider/model configuration, not an account ID from the relay's pool.
+The forwarded T3 MCP endpoint at `http://127.0.0.1:<hub-serve-port>/mcp` accepted the supplied OAuth token for `initialize` and `tools/list` (89 tools). It exposed no pool-account usage or routing operation. `t3_thread_configure` accepts `modelSelection.provider`, `instanceId`, `model`, `options`, and `routingMode`; it exposes provider/model configuration, not an account ID from the relay's pool.
 
 ## Selection, switching, and stickiness
 
