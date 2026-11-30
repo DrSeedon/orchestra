@@ -1237,7 +1237,7 @@ def hub_worker_context(worker) -> dict:
     return {key: getattr(worker, key, "") for key in keys}
 
 
-MULTICAST_PATH_TOKENS = frozenset({"multicode", "multicast", "obelisk", "polus", "empire-front"})
+MULTICAST_PATH_TOKENS = frozenset({"multicode", "multicast"})
 
 
 def ensure_project_model_allowed(model: str, scope: str) -> None:

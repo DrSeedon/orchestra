@@ -53,7 +53,7 @@ def generation_prompt(prompt: str, count: int, size: str) -> str:
     # makes the session's generated directory discoverable even if generation times out.
     return f"""Generate {count} image(s) using ONLY the built-in image_gen__imagegen
 tool (gpt-image-2). This is explicit authorization to generate and delete these temporary
-images. Never use DostupAI, hub services, a paid API/CLI fallback, or delegate work.
+images. Never use paid hub media service, hub services, a paid API/CLI fallback, or delegate work.
 Before the first image call, write {SESSION_FILE} in your current workspace, using Python:
 {{"codex_thread_id": os.environ["CODEX_THREAD_ID"],
  "generated_root": str((Path(os.environ.get("CODEX_HOME", str(Path.home()/".codex")))/"generated_images").resolve())}}
