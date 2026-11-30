@@ -35,7 +35,7 @@ def test_claude_project_gate(scope, model, monkeypatch):
     models.ensure_project_model_allowed("hubsol", "/home/kesha/" + scope)
 
 
-@pytest.mark.parametrize("project", ["multicode", "multicast", "obelisk", "polus", "empire-front"])
+@pytest.mark.parametrize("project", ["multicode", "multicast"])
 def test_multicast_allowed(project, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
     models.ensure_project_model_allowed("hubopus", "/projects/" + project)

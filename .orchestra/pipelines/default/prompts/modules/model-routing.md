@@ -12,7 +12,7 @@ Select worker models by task fit, subject to live admission in `app/models.py`, 
 | `hubcarbon` | Rare reserve for `1M`-context audits and exceptional cross-domain synthesis (default Hub Gemini worker is `hubneon`) | Reserve Hub Gemini worker route (`1M` context) |
 | `hubhydrogen` | High-speed agentic coding, large-context review, scripting and tests | Admitted Hub worker route |
 | `hubargon` | **REMOVED by Google (25.11.2026)** — do not assign `Gemini 4 Argon` to new workers; use `Neon` / `Hydrogen` / `Carbon` instead | Retired from new spawns |
-| `hubopus` | Complex architecture, multi-file coding and deep debugging | **Multicast projects only** (`multicode`, `multicast`, `obelisk`, `polus`, `empire-front`) |
+| `hubopus` | Complex architecture, multi-file coding and deep debugging | **Multicast projects only** (`multicode`, `multicast`, configured studio scopes) |
 | `hubsonnet` | Routine coding, scripting and bounded collection | **Multicast projects only** |
 | `free` | Zero-cost cloud pool for bounded extraction, parsing and checks | Admitted zero-cost cloud route (`openrouter` free pool) |
 | `hubluna` / `luna` | **MANDATORY** for all watchdogs, cron duties (`*-cron`, `*-watch*`), periodic digests, alerts, triage and small routine tasks not covered by `SkillCache` (`hubluna` on Hub / `luna` locally) | Never spend `sol` / `hubsol` / `astra` / `hubastra` on cron/watchdog duties; local `luna` uses `model_reason` naming cron/watchdog/local contour |
