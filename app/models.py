@@ -1237,7 +1237,7 @@ def hub_worker_context(worker) -> dict:
     return {key: getattr(worker, key, "") for key in keys}
 
 
-studio_PATH_TOKENS = frozenset({"hub", "studio", "obelisk", "polus", "empire-front"})
+studio_PATH_TOKENS = frozenset({"hub", "studio"})
 
 
 def ensure_project_model_allowed(model: str, scope: str) -> None:
