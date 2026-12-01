@@ -719,3 +719,43 @@ def test_antigravity_remaining_fraction_format_and_prolite_codex_with_claude_dis
     assert "Antigravity Gemini 5h" in msg and "Antigravity Gemini 7d" in msg
     assert "Codex 7d —" in msg and "Codex 5h" not in msg and "Spark 5h" not in msg
     assert "allowed(+18п)" in msg
+
+
+def test_antigravity_sparse_history_connects_points_without_dots():
+    import re
+    import xml.etree.ElementTree as ET
+    from app.limits_card import build_html, collect, collect_history
+
+    rows = [
+        _history_row(300, antigravity_gemini=[
+            _history_window("gemini-5h", 10, 300, _iso(0)),
+            _history_window("gemini-weekly", 20, 10080, _iso(9780)),
+        ]),
+        _history_row(240, codex=[_history_window("secondary", 30, 10080, _iso(9700))]),
+        _history_row(120, antigravity_gemini=[
+            _history_window("gemini-5h", 40, 300, _iso(180)),
+            _history_window("gemini-weekly", 55, 10080, _iso(9780)),
+        ]),
+        _history_row(60, codex=[_history_window("secondary", 32, 10080, _iso(9700))]),
+        _history_row(5, antigravity_gemini=[
+            _history_window("gemini-5h", 60, 300, _iso(295)),
+            _history_window("gemini-weekly", 75, 10080, _iso(9780)),
+        ]),
+    ]
+    res = collect_history(_history(*rows), NOW)
+    for wid in ("gemini-5h", "gemini-weekly"):
+        entry = res[("antigravity_gemini", wid)]
+        assert [len(s) for s in entry["segments"]] == [3]
+        assert entry["continuous"] is True
+
+    usage = _usage(
+        disabled_providers=["anthropic", "codex", "grok"],
+        antigravity={"gemini-weekly": {"utilization": 75, "resets_at": _iso(9780)}},
+        antigravity_5h={"gemini-5h": {"utilization": 60, "resets_at": _iso(295)}},
+    )
+    html_out = build_html(collect(usage, now=NOW, history=_history(*rows)))
+    charts = [ET.fromstring(svg) for svg in re.findall(r"<svg\b.*?</svg>", html_out)]
+    assert len(charts) == 2
+    for chart in charts:
+        assert len(chart.findall("circle")) == 0
+        assert len(chart.findall("polyline")) >= 1

@@ -240,15 +240,15 @@ def collect_history(history: dict, now: dt.datetime) -> dict:
         ts = to_utc(row.get("sample_ts") or row.get("ts"))
         if ts is None or not now - dt.timedelta(hours=HISTORY_HOURS) <= ts <= now:
             continue
-        present = observed.setdefault(ts, set())
         for provider_id, provider in providers.items():
+            present = observed.setdefault(provider_id, {}).setdefault(ts, set())
             for window in provider.get("windows") or []:
                 used = _finite_number(window.get("utilization"))
                 minutes = _finite_number(window.get("window_minutes"))
                 if used is None or not 0 <= used <= 100 or minutes is None or minutes <= 0:
                     continue
                 key = (provider_id, window.get("id"))
-                present.add(key)
+                present.add(window.get("id"))
                 series.setdefault(key, {})[ts] = dict(
                     ts=ts, used=used, minutes=minutes, reset=to_utc(window.get("resets_at")),
                 )
@@ -282,19 +282,25 @@ def collect_history(history: dict, now: dt.datetime) -> dict:
         if bounds is None:
             continue
         selected = [p for p in points if bounds[0] <= p["ts"] <= bounds[1]]
-        missing = sorted(ts for ts, keys in observed.items() if key not in keys)
+        provider_obs = observed.get(key[0]) or {}
+        missing = sorted(ts for ts, wids in provider_obs.items() if key[1] not in wids)
+        continuous = key[0].startswith("antigravity_")
         segments = []
         for point in selected:
             previous = segments[-1][-1] if segments else None
             absent = (previous is not None
                       and bisect_right(missing, previous["ts"]) < bisect_right(missing, point["ts"]))
-            if (previous is None or point["ts"] - previous["ts"] > gap
+            if continuous:
+                if previous is None or absent:
+                    segments.append([])
+            elif (previous is None or point["ts"] - previous["ts"] > gap
                     or absent or _new_period(previous, point)):
                 segments.append([])
             segments[-1].append(point)
         if selected:
             result[key] = dict(start=bounds[0], end=bounds[1], segments=segments,
-                               last=selected[-1], stale=now - selected[-1]["ts"] > gap)
+                               last=selected[-1], stale=now - selected[-1]["ts"] > gap,
+                               continuous=continuous)
     return result
 
 
@@ -512,19 +518,28 @@ def _history_html(pool: dict) -> str:
                          'stroke-width="3" stroke-linejoin="round"/>')
         # Ideal pace needs real reset metadata; its absence is not 0% elapsed.
         ideal = []
+        prev_reset = None
         for point in segment:
             if point["reset"] is None:
                 if len(ideal) >= 2:
                     parts.append(_ideal_line(ideal))
                 ideal = []
+                prev_reset = None
                 continue
+            if (prev_reset is not None
+                    and abs((point["reset"] - prev_reset).total_seconds()) > 600):
+                if len(ideal) >= 2:
+                    parts.append(_ideal_line(ideal))
+                ideal = []
+            prev_reset = point["reset"]
             elapsed = 100 - (point["reset"] - point["ts"]).total_seconds() / (point["minutes"] * 60) * 100
             ideal.append(f'{x(point):.1f},{y(max(0, min(100, elapsed))):.1f}')
         if len(ideal) >= 2:
             parts.append(_ideal_line(ideal))
-        for point in segment:
-            parts.append(f'<circle cx="{x(point):.1f}" cy="{y(point["used"]):.1f}" '
-                         f'r="3" fill="{P["alt"]}"/>')
+        if not data.get("continuous") or len(segment) < 2:
+            for point in segment:
+                parts.append(f'<circle cx="{x(point):.1f}" cy="{y(point["used"]):.1f}" '
+                             f'r="3" fill="{P["alt"]}"/>')
     for when, at, align in ((start, left, "start"), (end, right, "end")):
         label = when.astimezone(LOCAL_TZ).strftime("%d.%m %H:%M")
         parts.append(f'<text x="{at}" y="140" text-anchor="{align}" '

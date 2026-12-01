@@ -405,3 +405,72 @@ def test_history_timeout_survives_a_caller_signal(browser):
     assert result["name"] == "TimeoutError", (
         f"свой signal вызывающего отменил таймаут: {result}"
     )
+
+
+def test_antigravity_sparse_history_draws_continuous_line(browser):
+    page = browser.new_page()
+    page.set_content('<body><div id="usage-bar"></div></body>')
+    page.add_style_tag(path=str(ROOT / "app/static/css/design-system.css"))
+    page.add_script_tag(content='''
+        window.T = (key, values = {}) => Object.entries(values).reduce(
+            (text, [name, value]) => text.replaceAll(`{${name}}`, value), key,
+        );
+    ''')
+    page.add_script_tag(path=str(UTILS_JS.with_name("theme.js")))
+    page.add_script_tag(path=str(UTILS_JS))
+    page.add_script_tag(path=str(CONNECTION_JS))
+    page.add_script_tag(path=str(USAGE_JS))
+    out = page.evaluate('''() => {
+        const r7 = new Date(Date.now() + 5 * 86400000).toISOString();
+        const r5a = new Date(Date.now() - 4 * 3600000).toISOString();
+        const r5b = new Date(Date.now() + 4 * 3600000).toISOString();
+        window.api = async () => ({
+            step_minutes: 30,
+            rows: [
+                {
+                    ts: new Date(Date.now() - 10 * 3600000).toISOString(),
+                    providers: {
+                        antigravity_gemini: {
+                            label: "Gemini",
+                            windows: [
+                                {id: "gemini-5h", label: "5h", utilization: 10, window_minutes: 300, resets_at: r5a},
+                                {id: "gemini-weekly", label: "7d", utilization: 20, window_minutes: 10080, resets_at: r7},
+                            ],
+                        },
+                    },
+                },
+                {
+                    ts: new Date(Date.now() - 6 * 3600000).toISOString(),
+                    providers: {
+                        antigravity_gemini: {
+                            label: "Gemini",
+                            windows: [
+                                {id: "gemini-5h", label: "5h", utilization: 45, window_minutes: 300, resets_at: r5b},
+                                {id: "gemini-weekly", label: "7d", utilization: 50, window_minutes: 10080, resets_at: r7},
+                            ],
+                        },
+                    },
+                },
+                {
+                    ts: new Date(Date.now() - 1 * 3600000).toISOString(),
+                    providers: {
+                        antigravity_gemini: {
+                            label: "Gemini",
+                            windows: [
+                                {id: "gemini-5h", label: "5h", utilization: 70, window_minutes: 300, resets_at: r5b},
+                                {id: "gemini-weekly", label: "7d", utilization: 80, window_minutes: 10080, resets_at: r7},
+                            ],
+                        },
+                    },
+                },
+            ],
+        });
+        _sparkData = null; _sparkDataTs = 0; _sparkError = '';
+        const tip = document.createElement('div');
+        tip.innerHTML = '<div data-usage-history="antigravity_gemini"></div>';
+        document.body.appendChild(tip);
+        return _loadSparkline(tip).then(() => tip.children[0].innerHTML);
+    }''')
+    page.close()
+    assert "<circle" not in out, out
+    assert out.count("<polyline") >= 3, out
