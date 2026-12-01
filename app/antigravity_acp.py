@@ -851,6 +851,8 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                "timer", "dreaming", "scheduler", "limit_wake", "rate_limit_retry", "server_error_retry"}
     if origin == "user" and subtype not in blocked:
         return
+    if origin == "platform" and subtype in {"bug_report", "undelivered"}:
+        return
     def field(value, name):
         return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
     if allow_child_agent and origin in {"agent", "background_task"} and subtype not in blocked:
@@ -914,6 +916,13 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                                 row = connection.execute(
                                     "SELECT * FROM sessions WHERE name=? AND scope=? "
                                     "ORDER BY created_at DESC, rowid DESC LIMIT 1", (sender, parent["scope"])).fetchone()
+                                if row is None and subtype in {"direct_message", "http_send", "direct_message_recovery", "codex_turn_end_hold"}:
+                                    row = connection.execute(
+                                        "SELECT * FROM sessions WHERE name=? AND (is_orchestrator=1 OR role='orchestrator') "
+                                        "AND status NOT IN ('archived', 'closed') "
+                                        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                                        (sender,),
+                                    ).fetchone()
                             child = dict(row) if row else {}
                             direct_child = child and (child["parent_id"] == parent["id"] or child["parent_name"] == parent["name"])
                             peer = (child and (child.get("is_orchestrator") or child.get("role") == "orchestrator")

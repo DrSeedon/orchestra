@@ -290,5 +290,62 @@ def test_acp_tools_orchestra_wire_normalization():
     assert acp_tools.canonical_name({"name": "mcp_unknown_custom"}) == "mcp_unknown_custom"
 
 
+def test_antigravity_admits_bug_report_undelivered_and_cross_project_peer():
+    from app.db import init_db, save_session
+    from app.events import MessageProvenance
+
+    init_db()
+
+    def _orch_row(sid, name, scope):
+        return {
+            "id": sid, "name": name, "scope": scope, "cwd": scope,
+            "model": "antigravity/gemini-4-neon-medium", "system_prompt": "",
+            "status": "idle", "session_id": "", "cost_usd": 0.0,
+            "worktree_path": None, "branch": None, "is_orchestrator": 1,
+            "role": "orchestrator", "color": "#fff",
+            "created_at": "2026-12-01T00:00:00+00:00", "finished_at": None,
+        }
+
+    orch_a = _orch_row("orch-a", "Orchestra-orchestrator", "/proj/orchestra")
+    orch_b = _orch_row("orch-b", "seedon-orchestrator", "/proj/seedon")
+    save_session(orch_a)
+    save_session(orch_b)
+
+    ensure_interactive_input(
+        orch_a["model"],
+        MessageProvenance("platform", ("Orchestra",), "bug_report", "rec-1"),
+        target_session=orch_a,
+    )
+    ensure_interactive_input(
+        orch_a["model"],
+        MessageProvenance("platform", ("Orchestra",), "undelivered", "dedupe-1"),
+        target_session=orch_a,
+    )
+    ensure_interactive_input(
+        orch_a["model"],
+        MessageProvenance("agent", ("seedon-orchestrator",), "http_send"),
+        target_session=orch_a,
+    )
+    for bad in ("cron", "cron_command", "timer", "dreaming"):
+        with pytest.raises(ValueError, match="antigravity_interactive_only"):
+            ensure_interactive_input(
+                orch_a["model"],
+                MessageProvenance("platform", ("Orchestra",), bad),
+                target_session=orch_a,
+            )
+
+
+def test_antigravity_mcp_server_name_is_stable_across_token_rotation():
+    from app.backend_antigravity import AntigravityBackend
+
+    b1 = object.__new__(AntigravityBackend)
+    b1.app_session_id = "sess-1"
+    b2 = object.__new__(AntigravityBackend)
+    b2.app_session_id = "sess-2"
+
+    assert b1._orchestra_mcp_name("tok-before-restart") == b1._orchestra_mcp_name("tok-after-restart")
+    assert b1._orchestra_mcp_name("tok-1") != b2._orchestra_mcp_name("tok-1")
+
+
 async def _noop_async():
     return None

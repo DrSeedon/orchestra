@@ -1377,9 +1377,9 @@ class AntigravityBackend:
         self._secrets.append(token)
         return token
 
-    @staticmethod
-    def _orchestra_mcp_name(token):
-        suffix = hashlib.sha256(token.encode()).hexdigest()[:16]
+    def _orchestra_mcp_name(self, token):
+        seed = getattr(self, "app_session_id", "") or token
+        suffix = hashlib.sha256(seed.encode()).hexdigest()[:16]
         return f"orchestra_{suffix}"
 
     def _acp_mcp_servers(self, mcp_token=""):
