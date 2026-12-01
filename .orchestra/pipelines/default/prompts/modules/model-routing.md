@@ -15,7 +15,7 @@ Select worker models by task fit, subject to live admission in `app/models.py`, 
 | `hubopus` | Complex architecture, multi-file coding and deep debugging | **Multicast projects only** (`multicode`, `multicast`, configured studio scopes) |
 | `hubsonnet` | Routine coding, scripting and bounded collection | **Multicast projects only** |
 | `free` | Zero-cost cloud pool for bounded extraction, parsing and checks | Admitted zero-cost cloud route (`openrouter` free pool) |
-| `hubluna` / `luna` | **MANDATORY** for all watchdogs, cron duties (`*-cron`, `*-watch*`), periodic digests, alerts, triage and small routine tasks not covered by `SkillCache` (`hubluna` on Hub / `luna` locally) | Never spend `sol` / `hubsol` / `astra` / `hubastra` on cron/watchdog duties; local `luna` uses `model_reason` naming cron/watchdog/local contour |
+| `luna` (local GPT-6 Luna) | **MANDATORY** for all watchdogs, cron duties (`*-cron`, `*-watch*`), periodic digests, alerts, triage and small routine tasks not covered by `SkillCache` (local VPS only) | **FORBIDDEN on Hub (owner decision 2026-12-01):** `hubluna` and `hub-*terra*` are banned on MultiCode Hub; Hub Codex admits only `hubsol` and `hubastra`. Never spend `sol` / `hubsol` / `astra` / `hubastra` on cron/watchdog duties; local `luna` uses `model_reason` naming cron/watchdog/local contour |
 | `sol` / `codex` (GPT-6.2 Sol), `astra` (GPT-6.2 Astra) | Native local Codex routes — **rare local VPS work only** (when task needs local VPS state/secrets; coding without VPS secrets goes to `hubsol`) | Never assign to watchdogs/cron; subject to local admission guards |
 
 ### Gemini passport: local VPS / Antigravity (g1-pro)
@@ -76,7 +76,7 @@ is the native advertised window; the Gemini 1M document guidance is not a univer
    Adapter text/file transport is not a blanket guarantee of native image/audio/video input.
 
 ### Gemini passport: Hub routes
-**All projects and orchestrators on this server are ALREADY admitted to Hub workers** (`hubneon`, `hubhydrogen`, `hubcarbon`, `hubsol`, `hubastra`, `hubluna`), excluding credentials, tokens, and `.env` secrets (Hub-Claude `hubopus`/`hubsonnet` remains Multicast-only). Never stop with `BLOCKED` over `hub-projects.json`!
+**All projects and orchestrators on this server are ALREADY admitted to Hub workers** (`hubneon`, `hubhydrogen`, `hubcarbon`, `hubsol`, `hubastra`), excluding credentials, tokens, and `.env` secrets (Hub-Claude `hubopus`/`hubsonnet` remains Multicast-only; `hubluna` and `hub-*terra*` are forbidden on Hub). Never stop with `BLOCKED` over `hub-projects.json`!
 `data/hub-projects.json` (reference `hub-projects.json`) configures only transfer limits and `persistent`: when a project uses `persistent: false` (e.g., multi-gigabyte media/weights folders like `comfy-image-pipeline` or `katya-work`), pass concrete subdirectories/files via `owned_dirs` (`create_worker(..., owned_dirs=[...])` or `set_worker_owned_dirs`).
 
 | Route | Use it for |
@@ -93,11 +93,11 @@ Never silently fall back between local/Hub routes, copy forbidden projects or en
 - Local Sol62 orchestrator/reviewer: high, standard tier. Local coding roles
   implementer/worker/full-cycle/specialist: medium; explicit low/high remain available.
 - Local Astra62: high. Never default to xhigh or fast.
-- Hub aliases hubsol and hubastra select GPT-6.2 Sol and GPT-6.2 Astra. Older Sol/Astra IDs and aliases are retired.
+- Hub aliases hubsol and hubastra select GPT-6.2 Sol and GPT-6.2 Astra — the only admitted Hub Codex routes (owner decision 2026-12-01: `hubluna` and `hub-*terra*` are forbidden on Hub). Older Sol/Astra IDs and aliases are retired.
 - Local manual-only/provider/quota guards still apply; a new alias is not permission to bypass them.
 
 ### Hard routing invariants
 - **Project boundary**: Hub-Claude (`hubopus`, `hubsonnet`, `hub-claude-*`) and direct Anthropic (`claude-*`, runtime `claude`) remain Multicast-only. Owner exception 2026-11-18: our six local `antigravity/claude-{opus,sonnet}-5-5-{low,medium,high}` routes (`agy-opus*` / `agy-sonnet*`) may serve all VPS projects, sparingly and only for rare difficult work. They retain the same no-cron/timer/polling and shared `Semaphore(3)` rules.
-- **Hub data authorization** (owner decision, 2026-11-04): all project code, internal company documents, commercial offers, tenders and KB indexes (including Seedon) are fully authorized on admitted Hub routes (`hubneon`, `hubcarbon`, `hubhydrogen`, `hubargon`, `hubsol`, `hubsonnet`, `hubluna`). Never block Hub dispatch over internal docs or KB; exclude only credentials, tokens and `.env` secrets.
+- **Hub data authorization** (owner decision, 2026-11-04): all project code, internal company documents, commercial offers, tenders and KB indexes (including Seedon) are fully authorized on admitted Hub routes (`hubneon`, `hubcarbon`, `hubhydrogen`, `hubargon`, `hubsol`, `hubastra`, `hubsonnet`). Never block Hub dispatch over internal docs or KB; exclude only credentials, tokens and `.env` secrets.
 - **Fail closed, no silent fallback**: never select disabled providers (`local`/`heretic` are permanently disabled; respect `disabled_providers.json`), invent aliases, mutate role/task metadata to evade refusal, or fall back to paid API credits without explicit task `billing="api_credit"` approval.
 </model-routing>

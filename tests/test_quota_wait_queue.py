@@ -368,7 +368,7 @@ async def test_initial_task_waits_for_the_gate_and_precedes_direct_messages(env)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["initial", "direct"])
 @pytest.mark.parametrize("new_model,admitted", [
-    ("hubsol", True), ("hubluna", True), ("hubargon", True),
+    ("hubsol", True), ("hubastra", True), ("hubargon", True),
     ("hubsonnet", False), ("hubopus", False),
 ])
 async def test_model_change_rechecks_held_delivery_with_new_route_policy(
@@ -387,7 +387,7 @@ async def test_model_change_rechecks_held_delivery_with_new_route_policy(
 
     worker = AgentSession(
         id=TARGET_ID, name=TARGET_NAME, scope=SCOPE, cwd="/tmp",
-        model=resolve_model("hubsol" if new_model == "hubluna" else "hubluna"),
+        model=resolve_model("hubsol" if new_model == "hubastra" else "hubastra"),
         backend_type="hub", task_id="678",
         branch="task-678/w", worktree_path="/tmp",
     )

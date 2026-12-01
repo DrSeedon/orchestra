@@ -191,7 +191,7 @@ def test_tracked_ignore_that_already_excludes_private_is_preserved(tmp_path):
 TRANSITIONS = [
     ("gpt-6-luna", "hub-gpt-6.1-sol"),
     ("hub-gpt-6.1-sol", "gpt-6-luna"),
-    ("hub-gpt-6.1-sol", "hub-gpt-6-luna"),
+    ("hub-gpt-6.1-sol", "hub-gpt-6.2-astra"),
     ("hub-gpt-6.1-sol", "hub-claude-haiku-5-5"),
 ]
 
@@ -388,13 +388,13 @@ def test_seedon_kb_remains_in_role_prompt_with_owner_hub_permission(tmp_path, ro
     assert "](.orchestra/kb/company.md)" in prompt
     if role in {"orchestrator", "sub-orchestrator"}:
         assert "fully authorized by the owner" in prompt
-        assert all(alias in prompt for alias in ("hubargon", "hubsol", "hubsonnet", "hubluna"))
+        assert all(alias in prompt for alias in ("hubargon", "hubsol", "hubastra", "hubsonnet"))
         assert "Hub receives safe source bundles only" not in prompt
         assert "do not submit that work; keep it local" not in prompt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["hubargon", "hubsol", "hubsonnet", "hubluna"])
+@pytest.mark.parametrize("alias", ["hubargon", "hubsol", "hubastra", "hubsonnet"])
 async def test_seedon_kb_company_records_reach_hub_and_resume_old_blocked_record(tmp_path, monkeypatch, alias):
     from app import hub_pool, hub_workspace as hw
     from app.manager import ROLE_SYSTEM_PROMPT

@@ -15,10 +15,11 @@ def test_hub_alternative_hint_is_available_for_native_subscription_routes(model,
 
     hint = hub_alternative_hint(model)
 
-    # Owner stack 09.11.2026: each admitted Hub route is named with its manifest effort.
+    # Owner stack: each admitted Hub route is named; hubluna is forbidden on Hub (V-1318).
     for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "hubargon' (medium)",
-                  "model='hubsol'", "model='hubluna'"):
+                  "model='hubsol'", "model='hubastra'"):
         assert route in hint
+    assert "hubluna" not in hint
 
 
 @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.1-sol"])
@@ -186,3 +187,37 @@ def test_retired_sol_astra_cannot_be_selected_even_with_enabled_flags(model, mon
                   models.ensure_dashboard_visible, models.validate_model_reason):
         with pytest.raises(ValueError, match="retired"):
             guard(model)
+
+
+def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_local_luna_pass(monkeypatch):
+    from app import models
+
+    monkeypatch.setattr(models, "_load_model_flags", lambda: {
+        mid: {"agents": True, "dashboard": True} for mid in models.MODELS
+    })
+    monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+
+    assert models.HUB_LUNA_MODEL not in models.ALLOWED_HUB_WORKER_MODELS
+    assert not any("terra" in mid for mid in models.ALLOWED_HUB_WORKER_MODELS)
+
+    for forbidden in ("hubluna", "hub-gpt-6-luna", "hub-gpt-6.1-terra", "hub-gpt-6.2-terra"):
+        with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE) as exc_info:
+            models.ensure_hub_worker_allowed(forbidden)
+        assert "hubluna" not in str(exc_info.value).split("; use ", 1)[1]
+        with pytest.raises(ValueError):
+            models.ensure_spawn_allowed(forbidden)
+
+    with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
+        models.ensure_spawn_allowed(models.resolve_model("hubluna"))
+
+    for allowed in (
+        "hubsol", "hub-gpt-6.2-sol", "hubastra", "hub-gpt-6.2-astra",
+        "hubneon", "hubcarbon", "hubhydrogen", "hubopus", "hubsonnet", "hubhaiku",
+    ):
+        resolved = models.resolve_model(allowed)
+        models.ensure_hub_worker_allowed(allowed)
+        models.ensure_hub_worker_allowed(resolved)
+        models.ensure_spawn_allowed(resolved)
+
+    models.ensure_hub_worker_allowed("luna")
+    models.ensure_spawn_allowed(models.resolve_model("luna"), model_reason="local cron watchdog")
