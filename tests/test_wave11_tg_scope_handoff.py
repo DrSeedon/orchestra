@@ -207,7 +207,10 @@ def test_parallel_acp_sessions_register_distinct_orchestra_mcp_names(tmp_path):
     resumed = server_for("first-app-session", "first-project", "first-agent", resume_session_id="native-id")
 
     assert first["name"] != second["name"]
-    assert resumed["name"] != first["name"]
+    assert resumed["name"] == first["name"]
+    first_env = {item["name"]: item["value"] for item in first["env"]}
+    resumed_env = {item["name"]: item["value"] for item in resumed["env"]}
+    assert first_env["ORCHESTRA_ACP_MCP_TOKEN"] != resumed_env["ORCHESTRA_ACP_MCP_TOKEN"]
     for server, session_id in ((first, "first-app-session"), (second, "second-app-session")):
         assert "--require-active-acp-turn" in server["args"]
         assert server["args"][-2:] == ["--session-id", session_id]
