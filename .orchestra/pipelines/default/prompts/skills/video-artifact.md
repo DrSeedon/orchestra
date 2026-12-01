@@ -1,9 +1,14 @@
 ---
 name: video-artifact
-description: "Create and deliver a 30–90 s MP4 explainer in the light paper style (painted opening/closing pictures, large real numbers on flat diagrams, a quiet music bed), using an animated HTML scene or Manim with local Russian or English voice-over, phrase synchronization, and checks."
+description: "Create and deliver a 30–90 s MP4 explainer in the light paper style (painted opening/closing pictures, large real numbers on flat diagrams, a quiet music bed), using an animated HTML scene or Manim with local Russian or English voice-over, phrase synchronization, and checks. Когда использовать: при запросе на описанную здесь процедуру."
 ---
 
 # Explainer Video
+
+## Gotchas
+
+- Picture-only preview uses no speech credits. Check the generation cache and outstanding request markers before retry.
+- Check the exact spoken text, timing and full render after a voice or engine change.
 
 A video is a scene voiced step by step: load `html-artifacts` and read its
 `references/animation.md` for HTML diagrams, or use Manim for charts and mathematics in motion.
@@ -78,6 +83,11 @@ when chosen with `--tts-engine` (see "Local engines" below), and their stress ru
   with `language=en`. English `say` may contain digits and names; the same reading check applies.
   `--rate` is passed to ElevenLabs as speed and accepts 0.7–1.2 (also `--tts-stability` and
   `--tts-similarity`, 0–1); the default stays 1.0 (owner decision, 16.10.2026).
+
+## Execution environment
+
+- On Orchestra VPS use the repository build procedure below.
+- For a Hub production context consult [the Hub production notes](references/hub-production.md) before choosing an engine. Resource limits take precedence over historical benchmark job counts in examples.
 
 ## Paper style (default)
 

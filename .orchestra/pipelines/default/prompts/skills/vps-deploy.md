@@ -1,6 +1,6 @@
 ---
 name: vps-deploy
-description: Deploy or restart the Orchestra service on its VPS, or update the owner's laptop checkout. Use only after the owner explicitly authorizes that exact deployment or restart.
+description: "Deploy or restart the Orchestra service on its VPS, or update the owner's laptop checkout. Use only after the owner explicitly authorizes that exact deployment or restart."
 ---
 
 # Orchestra deployment
@@ -53,3 +53,9 @@ If a check fails, report the concrete result. Do not issue another restart unles
 ## Owner's laptop
 
 Use this route only when the owner explicitly authorizes updating the laptop checkout. Identify the exact local Orchestra process and checkout from current state; do not use a broad `pkill` or a saved PID. Send `kill -TERM <verified-pid>` first. If that exact process remains, use the owner's polkit-authorized `kill -INT <verified-pid>` escalation. Do not use `sudo` or target another process. Update the intended checkout only from its configured `origin` with `git fetch origin` followed by `git merge --ff-only origin/main`; preserve dirty changes and stop if fast-forward is unavailable.
+
+## Gotchas
+
+- Check all active turns before a controlled restart. Restart only `orchestra.service`; never restart `telegram-bot-api.service`.
+- From the VPS control shell an explicitly authorized local-only deployment can use the tested local commit without fetching. Check effective service PID, HTTP and restart recovery.
+- If shutdown or readiness fails, inspect the journal and the known recovery path. Preserve the current commit and ask before any rollback requiring another restart.

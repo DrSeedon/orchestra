@@ -5,6 +5,11 @@ description: "Create visual HTML artifacts, diagrams, animated explanations, and
 
 # HTML Artifacts
 
+## Gotchas
+
+- When polishing preserve actions and data. Verify keyboard focus and reduced motion in the real render.
+- For a new standalone visual use the current token set. A hosted preview follows the host theme contract.
+
 The unified visual-artifact skill for Orchestra, Claude Code, and Codex. The goal is to
 understand the subject and causal relationships at a glance. Text arranged in cards is not by
 itself a visualization. An explicit request for another format takes priority; preserve the
@@ -29,22 +34,30 @@ request; a report does not need one.
 
 ## Established appearance
 
-- Light theme by default regardless of OS. Background `#f5f5f7`, panels `#ffffff`, text
-  `#1d1d1f`, accent `#007aff`. Series and state colors are stable: green means processed,
-  amber means waiting/limited. Color supplements a label; it does not replace one.
+- Keep the approved light standalone profile when an existing artifact uses it or the task is for
+  Orchestra’s default artifact surface. Background `#f5f5f7`, panels `#ffffff`, text `#1d1d1f`,
+  accent `#007aff`. Green means verified or processed, and amber means waiting or limited.
+- For a new flow or animation surface that calls for the Gemma profile, use its blue-tinted
+  background `#f7f9fc`, white panels `#ffffff`, wells `#eef1f6`, hairlines `#e4e9f0`,
+  ink `#202124`, brand accent `#0B57D0`, and the five semantic palettes in
+  [the motion and token reference](references/gemma-motion-design.md). Pair state color with a label.
 - System sans: `-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif`. Prefer
-  one family for the working interface; use monospace for code. No second family, forced serif,
-  or web font is required.
+  one family for the working interface; use monospace for code, IDs, and stage tags. No second
+  family, forced serif, or external web font is required.
 - Aim for body text 14–15 px, page heading 21–24 px, panel headings 14–17 px, chart labels
   11–12 px, and prominent values 24–30 px. Check readability at normal zoom; do not shrink
   labels to fit a large diagram.
-- Dense layout, small gaps, thin dividers, and radii around 8–14 px. Give the main screen to
-  data and visualization. Show the main information immediately; do not hide the result behind
-  "Show" or a mandatory click. Tabs are allowed for different views.
-- A "Tony Stark" tool means relationships, precise feedback, path highlighting, semantic labels,
-  and a short mechanism explanation. Decorative telemetry and neon for its own sake interfere.
+- Dense layout, small gaps, thin hairlines, subtle elevation (`rgb(32 33 36 / 8–12%)`), and
+  radii `4 / 8 / 12 / 16 px` + pill controls (`999px`). Give the main screen to data and
+  visualization. Show the main information immediately; do not hide the result behind "Show" or
+  a mandatory click. Structured split toolbars, scenario preset pills, segmented switchers, and
+  stage cards are encouraged when exploring modes or steps.
+- A "Tony Stark" tool means relationships, precise feedback, animated dual-stroke wires, sonar
+  pulses on active nodes, staggered chip reveals, phase pipelines, semantic labels, and a short
+  mechanism explanation. Decorative telemetry and neon for its own sake interfere.
 - Keep the chosen style across artifacts. Do not change palette/fonts for variety or automatically
   carry covers and effects over from third-party design skills.
+
 - When polishing an existing artifact, keep its functions, actions, data, and meaning. Keep a
   screen that already works; do not restyle it for a trend. Keep the established light default,
   design system, user-chosen palette, density, and emoji. Removing a button or control is not a
@@ -140,9 +153,7 @@ file is not needed for small fixes, and the authorized task needs no extra appro
 Open the file in a headless browser: no JS errors, mandatory network requests, overlapping
 labels, or unintended page overflow. Check real hover, shared X, units, and the calculation at
 the selected moment; when present, check drag/zoom and save/export. Inspect an enlarged diagram
-area, narrow screen, and reduced motion, and check text contrast and visible keyboard focus in
-the real render. After the render, recheck the same audit list item by item and name anything
-left unfixed or untested. Checking the skill does not replace checking the artifact.
+area, narrow screen, and reduced motion. Check contrast and visible keyboard focus. Recheck each audit item and report gaps. Checking the skill does not replace checking the artifact.
 
 On the owner's laptop, open finished HTML immediately in Opera with:
 `opera /absolute/path/to/file.html`. This is a standing preference; do not ask for each opening.
@@ -159,12 +170,16 @@ file is self-contained; external skills are not required to run it.
 
 BASIS: the owner's choice across two galleries and a dynamics clarification. Technique sources:
 local visual-artifact examples and diagrams from cathrynlavery/diagram-design (MIT). Their effect
-on speed/quality was not measured. The audit → scope → render recheck steps and the
+on speed/quality was not measured.
+The audit → scope → render recheck steps and the
 preservation rule are adapted, in our own words, from heydamir/unslop by Damir Sokolovsky
 (https://github.com/heydamir/unslop, commit a6f121eee5f29c2f74976b75456feae8b66afb3a, CC BY 4.0,
 https://creativecommons.org/licenses/by/4.0/); changes: condensed, no fixed pass count or
 approval pause, bound to the checks above. Owner decision 2026-11-02: adopt these steps to make
 polish of existing visuals targeted and verifiable without losing function.
+
 ## Animation and step-by-step playback
 
-When order or change over time carries meaning, use animation to explain the causal sequence rather than decorate it. Read [`references/animation.md`](references/animation.md) inside this skill for the complete step format, player scaffold, motion rules, frame capture, and checks. The visual, data-honesty, standalone-file, and accessibility rules above still apply.
+When order, routing, or change over time carries meaning, use animation to explain the causal sequence rather than decorate it.
+- Read [`references/gemma-motion-design.md`](references/gemma-motion-design.md) for the default visual tokens, dual-stroke flowing wires, staggered chip reveals, scanner sweeps, sonar/arc choreography, multi-phase pipeline pills, and interactive widget chrome.
+- Read [`references/animation.md`](references/animation.md) inside this skill for the scrubbable timeline player scaffold (`window.P`), pure-`t` step format, frame capture, and checks. The visual, data-honesty, standalone-file, and accessibility rules above still apply.

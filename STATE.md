@@ -1,4 +1,5 @@
 # Orchestra — current state
+- Wave 35: 11 VPS skill canons, 8 byte-identical tracked pipeline mirrors and 7 progressive-disclosure splits. Local-only commits. VPS validation and activation evidence: /home/kesha/.claude/skills-archive-20261201/.
 - Wave 34: identical tool calls warn on #3 and end the turn on #5 with loop_limit. Wrap-up warns once at 85% of a turn budget. Cache busts use reported counters and the provider TTL (Antigravity 3300s, others 300s); warnings stay in session logs. Activation requires a clean restart at zero active turns.
 
 ## Earlier milestones
