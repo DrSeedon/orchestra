@@ -7,6 +7,11 @@ integrations: [web-search]
 
 # Grill Me — stress-test a plan, business, or product
 
+## Gotchas
+
+- Ground each question in a specific assertion and show both sources when they disagree.
+- Record evidence and unresolved assumptions after each round.
+
 ## Purpose
 
 Relentlessly stress-test a plan, business model, or product through evidence-based question

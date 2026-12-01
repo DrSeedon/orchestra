@@ -5,6 +5,13 @@ description: "Script, storyboard and pre-build check for an explainer video so t
 
 # Explainer video: script → storyboard → check
 
+## Gotchas
+
+- Use the horizontal default and vertical rate in their respective formats.
+- Check numbers and pronunciation in the exact voice. Explicit pauses belong to the script.
+
+> **В контуре Hub:** сборка и окружение — раздел «На этом хабе» в скилле `video-artifact`. `pace.py` запускается через `uv`, которого на хабе нет: темп оценивай по `<name>.timing.json`.
+
 The build technique (voice, `STEPS`, `VoiceScene`, `make.py`, sound checks) is in `video-artifact`;
 read it for anything about the tool. This skill answers a different question: **what** to show and
 say, in what order and at what pace, so that the viewer understands. The rules come from
@@ -111,17 +118,17 @@ Target numbers (medians of 127 3B1B videos):
 | Motion on screen during long pauses | in about half of them |
 
 How to get this in the current tool (the specifics are in `video-artifact`):
-- `--rate 1.0` is the default and stays (owner decision, 16.10.2026); check by ear before changing it.
-- The default voice is ElevenLabs Flash (Sergey): the model intonates commas, colons and dashes
-  itself, and its own pause after a sentence is not under our control. Do not try to force a pause
-  with punctuation. A pause the meaning needs is an explicit `[0.6]` in `say` (literal silence, 0.05–10 s,
+- For horizontal explainers, `--rate 1.0` is the default and stays (owner decision, 16.10.2026); check by ear before changing it.
+- The default voice is ElevenLabs (`eleven_v4_turbo` for RU Reels / Shorts, `rate 1.12`): the model intonates commas, colons and dashes
+  itself, and its own pause after a sentence is not under our control. Do not try to force a pause with
+  punctuation. A pause the meaning needs is an explicit `[0.6]` in `say` (literal silence, 0.05–10 s,
   not scaled by `--rate`), a step boundary, or `hold`. The same holds for an explicitly chosen local Tera.
 - **One sentence, one step** when the pause after it must be longer than the default end pause.
 - **`hold` on any step**: after a question, before the answer, after a formula appears. Use
   `hold: 1.2–2.0` and have something happen on screen meanwhile (a symbol flies, a formula assembles,
   an object is recoloured). A silent beat is `say: ""` with a positive `hold`.
 - Reading: ElevenLabs needs no stress marks, but numbers, dates, units, abbreviations and Latin names
-  must be checked (and written out in `say` where the reading matters), since normalization is not
+  must be checked (and written out in Russian phonetics in `say` where the reading matters, e.g. `Джемини четыре Аргон`, `Кодекс Сол`, `Полюс`), since normalization is not
   guaranteed. Stress marks (`+`) exist only for the local Tera/Vosk engines. Details in
   `references/voice-checks.md`.
 
@@ -135,17 +142,17 @@ compare it with the table above.
 Go through `STEPS` before `--timing-only`; each item is yes/no.
 
 **Selection**
-- [ ] The central question is written in one sentence and is voiced in the first 30–60 s.
+- [ ] The central question is written in one sentence and is voiced in the first 30–60 s (or first 3 s for Reels).
 - [ ] New terms ≤ 1 per 1.5–2 min of length; the extra ones are moved out.
 
 **Script**
 - [ ] The first phrase of every block is a question or a defect, not "Now X".
 - [ ] Every formula is preceded by a concrete example with numbers.
 - [ ] The simplest case comes before the general one.
-- [ ] One through example; a new example only with an explanation of why.
+- [ ] One through example; a new example only with an explanation of why; **zero numbers out of thin air**.
 - [ ] No `say` has three or more numbers in a row.
 - [ ] The main conclusion is voiced ≥ 2 times; there is a "why so and not otherwise".
-- [ ] At least one voiced misconception per video.
+- [ ] At least one voiced misconception per video (via the Skeptic character).
 - [ ] Walked "from the viewer's seat": every phrase and every object is clear from what the video
       has already shown and said by that second.
 
@@ -161,7 +168,7 @@ Go through `STEPS` before `--timing-only`; each item is yes/no.
       phrases with a manual `+` the automatic stresses of the other words are checked too.
 - [ ] After questions, before answers and after formulas there is a `hold` ≥ 1 s with animation in it.
 - [ ] Pauses the meaning needs are explicit (`[sec]`, a step boundary or `hold`), not punctuation hopes.
-- [ ] Rate: `--rate 1.0` or a deliberately different value.
+- [ ] Rate: `--rate 1.0` (for long horizontal explainers) or `--rate 1.12` (for dynamic vertical Reels/Shorts).
 
 **After the build** (in addition to the `video-artifact` checks): watch the video with sound from
 start to end and answer: which question does each block answer? A block with no answer is superfluous.
@@ -170,3 +177,9 @@ Run `pace.py` and compare with the table in section 4.
 The agent chain "author → tester → proofreader" does not catch the error "knowledge the viewer has
 not yet received": all of them know the material in advance. A final viewing through the viewer's
 eyes is mandatory.
+
+---
+
+## Vertical Reels / Shorts
+
+Read [the vertical storyboard canon](references/vertical-reels.md) for the six acts, the hook, unique visuals and approval order.

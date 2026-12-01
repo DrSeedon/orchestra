@@ -1,6 +1,6 @@
 ---
 name: orchestra-agents
-description: "Create an Orchestra orchestrator or permanent specialist, or move an agent between environments. Not for one-shot workers."
+description: "Create an Orchestra orchestrator or permanent specialist, or move an agent between environments. Not for one-shot workers. Когда использовать: при запросе на описанную здесь процедуру."
 ---
 
 # Creating and moving Orchestra agents
@@ -151,3 +151,8 @@ After creation, report one line: name, role, model, and environment. For a move,
 - **Write a detailed `system_prompt`** — it conflicts with the role, so the agent follows the
   copy instead of the source.
 - **Move the whole session** — stale beliefs move with it and sound as confident as correct ones.
+
+## Gotchas
+
+- Reserve `full-cycle` for prompt work and measurement when `research-method` is needed. Inspect the resolved pipeline before assigning the role.
+- Prompt overlays may add a narrow constraint missing from the role, task and `owned_dirs`function raw() { [native code] }`. Preserve session identity and written handoff. Clearing history requires explicit authorization and a stopped server.
