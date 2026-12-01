@@ -11,7 +11,7 @@
   lock и `TMPDIR` в `multicode/.cache/`. Полную сборку запускай в фоне (`run_in_background`).
 - **Голос — СТРОГО дикторский `Sergey` (`XuEV9VY3VUASYgJVNBh0`, `Sergey - Rich, Engaging and Captivating`) на ElevenLabs `eleven_v4_turbo`** (новое ядро v4 за 0.5× цены: 1 кредит за 2 символа, 104 мс задержка, 94 языка, полная поддержка актёрских тегов `[sighs]`, `[laughs]`, `[whispers]`). Для полной не-турбо версии доступна `ELEVENLABS_MODEL_ID=eleven_v4` (1.0×).
   - **⛔ КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать личный голосовой клон Максима (`Maxim Astrakhantsev (Studio Mic)`, `fhH7GjX0LC92bpqLcdfe`, `2ff19877355d47f789ac9fbabdc898da`) — во всех роликах Контент-Завода используется ТОЛЬКО профессиональный дикторский голос `Sergey` (`XuEV9VY3VUASYgJVNBh0`)!**
-  - DostupAI/SuperLeo для озвучки и видео не использовать — решение пользователя 26.10.2026 / 08.11.2026.
+  - paid hub media services для озвучки и видео не использовать — решение пользователя 26.10.2026 / 08.11.2026.
 - **Ключ** `ELEVENLABS_API_KEY` лежит на ноуте в `/mnt/data/Projects/Python/Claude-Code-Game-Master/.env`.
   `hub-make.sh` сам берёт его через `on-remote --pc-home`, когда нужен синтез, и держит только в окружении
   процесса. Не печатать, не копировать в файлы, сцены, кеш и отчёты. Ноут недоступен — остановиться и сказать.

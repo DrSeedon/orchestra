@@ -38,7 +38,7 @@ Every vertical Reel / Short in `content-factory` MUST strictly follow the `expla
    - **NEVER reuse generated illustrations (`assets/*.png`) from previous Reels!** Reusing the same 4 robot cards across different videos looks cheap and breaks visual storytelling. Every new Reel must generate its own dedicated set of illustrations tailored to its specific metaphors and steps.
 2. **Game Reels (`Поляна POLUS`, etc.) = ONLY REAL 3D Gameplay from Godot 4.7.2:**
    - **NEVER build fake Three.js / Canvas / WebGL "simulations" pretending to be the game!**
-   - Always capture and embed **real 3D gameplay videos and screenshots directly from the Godot 4.7.2 game** (`/home/kesha/hub-projects/polus`, captured headlessly or with a hidden no-focus window per `polus/AGENTS.md`) combined with clean `explainer-craft` overlays (like the canonical reference `/home/kesha/hub-projects/polus/.orchestra/tasks/57/video/scene.mp4`).
+   - Always capture and embed **real 3D gameplay videos and screenshots directly from the Godot 4.7.2 game** (`<game-project>`, captured headlessly or with a hidden no-focus window per project `AGENTS.md`) combined with clean `explainer-craft` overlays (like the canonical reference `<game-project>/.orchestra/tasks/<id>/video/scene.mp4`).
 3. **Word-by-Word Running Karaoke Highlight (`#facc15`):**
    - Bottom subtitle bar must synchronize word highlights (`<span class="w" data-w="i">`) to the real spoken duration in `out/<name>.timing.json`, with no orphan punctuation marks wrapped on a new line.
 4. **Strict 3-Stage Pipeline (`AGENTS.md` §5):**
