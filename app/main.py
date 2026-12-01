@@ -708,15 +708,16 @@ class AuthMiddleware(BaseHTTPMiddleware):
         proof = request.headers.get("x-orchestra-mcp-proof", "")
         if path.startswith("/api/") and internal_request and sid:
             from app.db import get_session
-            from app.mcp_proof import check_mcp_proof
+            from app.mcp_proof import ACP_MCP_TOKEN_HEADER, check_mcp_proof
 
+            acp_token = request.headers.get(ACP_MCP_TOKEN_HEADER, "")
             source = get_session(sid)
-            if source and str(source.get("model") or "").startswith("antigravity/"):
+            if acp_token or (source and str(source.get("model") or "").startswith("antigravity/")):
                 from app.antigravity_acp import orchestra_mcp_turn_active
 
                 if not check_mcp_proof(sid, proof):
                     return JSONResponse({"error": {"code": "mcp_proof_required"}}, status_code=403)
-                if not orchestra_mcp_turn_active(sid):
+                if not orchestra_mcp_turn_active(sid, acp_token):
                     return JSONResponse({"error": {"code": "acp_mcp_turn_refused"}}, status_code=403)
         parts = path.split("/")
         if (
