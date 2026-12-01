@@ -162,14 +162,20 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
         ensure_dashboard_visible(mid)
         ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/orchestra")
 
-    # Hub models open across non-Multicast projects
+    # Hub models open across non-Multicast projects (hub-gpt-6-luna & hub-*terra* banned by V-1318)
     for mid in (
         "hub-claude-haiku-5-5", "hub-claude-sonnet-5-5", "hub-claude-opus-5-5",
-        "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6-luna",
+        "hub-gpt-6.2-sol", "hub-gpt-6.2-astra",
         "hub-gemini-4-neon", "hub-gemini-4-argon", "hub-gemini-4-carbon", "hub-gemini-4-hydrogen",
     ):
         ensure_dashboard_visible(mid)
         ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/seedon")
+
+    for banned_hub in ("hubluna", "hub-gpt-6-luna", "hub-gpt-6.1-terra"):
+        with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
+            models.ensure_hub_worker_allowed(banned_hub)
+        with pytest.raises(ValueError):
+            ensure_spawn_allowed(banned_hub, role="worker", scope="/home/kesha/projects/seedon")
 
     # Native audio support strictly Gemini only
     assert supports_native_audio_input("antigravity/gemini-4-neon-medium")

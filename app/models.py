@@ -158,7 +158,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         id="hub-gpt-6-luna", name="Hub: GPT-6 Luna",
-        runtime="hub", provider="multicode", default_agents=True,
+        runtime="hub", provider="multicode", default_agents=False,
     ),
     # Sol on the hub pool is not our Codex pool: the owner allowed it for agents (22.10.2026).
     # The native Sol 6.2 subscription is still manual-only.
@@ -1198,7 +1198,7 @@ def hub_alternative_hint(model_id: str | None = None) -> str:
             "model='hubopus' (xhigh effort), model='hubsonnet' (high), "
             "model='hubneon' (high), model='hubcarbon' (high; 1M reserve), "
             "model='hubhydrogen' (high), model='hubargon' (medium), "
-            "model='hubsol' or model='hubluna'. "
+            "model='hubsol' or model='hubastra'. "
             "Select the route explicitly; if unavailable, report the blocker or wait; "
             "no automatic model or API fallback.")
 
@@ -1224,7 +1224,7 @@ NATIVE_CODEX_AGENT_MODELS = frozenset({
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
     HUB_HAIKU_MODEL, HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_CARBON_MODEL,
-    HUB_HYDROGEN_MODEL, HUB_ARGON_MODEL, HUB_SOL_MODEL, HUB_LUNA_MODEL, HUB_ASTRA_MODEL,
+    HUB_HYDROGEN_MODEL, HUB_ARGON_MODEL, HUB_SOL_MODEL, HUB_ASTRA_MODEL,
 })
 HUB_SPECIALIST_ROLE = "specialist"
 
@@ -1250,11 +1250,11 @@ def ensure_hub_worker_allowed(
 ) -> None:
     """Canonical hub routing admission, including old rows and backend recovery.
 
-    Owner decision 2026-11-04 admits Sol, Argon, Sonnet and Luna for Hub workers, and
-    the 09.11.2026 stack adds Opus 5.5,
-    in every role, pipeline, scope and task. Other Hub routes stay closed regardless
-    of catalog flags or reasons. Native routing, manual native orchestrators and
-    explicitly local Luna keep their own guards.
+    Owner decision 2026-12-01 forbids Hub Luna and any Hub Terra routes: among Codex
+    models on MultiCode Hub, only Sol and Astra are admitted alongside Hub Gemini and
+    Hub Claude routes in ALLOWED_HUB_WORKER_MODELS. Other Hub routes stay closed
+    regardless of catalog flags or reasons. Native routing, manual native orchestrators
+    and explicitly local Luna keep their own guards.
     This pure check never rewrites a model, thread, queue or recovery latch.
     """
     ensure_project_model_allowed(model, scope)
@@ -1274,7 +1274,7 @@ def ensure_hub_worker_allowed(
     if is_hub and model_id not in ALLOWED_HUB_WORKER_MODELS:
         raise ValueError(
             f"{HUB_SOL_ONLY_RULE}: hub worker model '{model}' is forbidden in every scope; "
-            "use hubopus, hubsonnet, hubneon, hubcarbon, hubhydrogen, hubargon, hubsol, hubastra or hubluna. "
+            "use hubopus, hubsonnet, hubneon, hubcarbon, hubhydrogen, hubargon, hubsol or hubastra. "
             "model_reason and catalog flags do not grant an exception. If the selected "
             "route is at capacity or unavailable, report the blocker or wait; do not "
             "automatically fall back to another model, native workers or API credits. "
@@ -1329,7 +1329,7 @@ def ensure_spawn_allowed(
     ):
         raise ValueError(
             f"{AGENT_HUB_ROUTE_RULE}: model '{model_id}' is disabled for agents on "
-            "subscription routes; use hubsol, hubneon, hubargon, hubsonnet or hubluna for Hub work. "
+            "subscription routes; use hubsol, hubastra, hubneon, hubargon or hubsonnet for Hub work. "
             "Native exceptions are the exact g1-pro Gemini worker allowlist "
             "(agy-neon, agy-hydrogen, agy-argon, agy-flash and our local Claude 5.5 routes) and model='luna' for explicitly local "
             "work with a non-empty model_reason "
@@ -1727,7 +1727,7 @@ def recommend_task_route(task_text: str, role: str, current_model: str, *,
         runtime = get_model_spec(current).runtime
     except ValueError:
         return result
-    aliases = ("hubluna", "hubsonnet") if runtime == "hub" else ("luna",) if runtime == "codex" else ()
+    aliases = ("hubsonnet",) if runtime == "hub" else ("luna",) if runtime == "codex" else ()
     for alias in aliases:
         try:
             candidate = resolve_model(alias)

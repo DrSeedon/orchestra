@@ -7,7 +7,7 @@ from app import models
 from scripts import wf_adapters
 
 NATIVE = [spec.id for spec in models.SELECTABLE_MODEL_SPECS if spec.runtime not in ('hub', 'codex', 'antigravity') or spec.id in models.MANUAL_ONLY_MODEL_IDS or (spec.runtime == 'antigravity' and spec.id not in models.ANTIGRAVITY_G1_AGENT_MODELS)]
-HUB = ['hubsol', 'hubargon', 'hubsonnet', 'hubluna']
+HUB = ['hubsol', 'hubastra', 'hubargon', 'hubsonnet']
 
 
 @pytest.fixture
