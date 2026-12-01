@@ -26,6 +26,7 @@ from app.antigravity_auth import (
     private_directory,
 )
 from app.events import AgentEvent, InjectedMessage
+from app.mcp_proof import ACP_MCP_TOKEN_ENV
 from app.models import ANTIGRAVITY_NEON_RAW_MODELS, ANTIGRAVITY_NEON_TOKEN_PRICES
 from app.usage_contract import (
     AggregateUsage, KnownContext, TurnUsage, UnknownContext, current_context,
@@ -1030,7 +1031,10 @@ class AntigravityBackend:
                     # sibling runs. Retire that transport on the next idle explicit turn.
                     if not self._owner.active_turn_count and not self._owner.failure:
                         await self._owner.close("recovering uncertain ACP session")
-            async with self._owner.turn_slot(self):
+            has_orchestra_mcp = bool(self.app_session_id and "orchestra" in self.mcp_servers)
+            mcp_token = ""
+            registered_mcp = False
+            async with self._owner.turn_slot(self) as authorize_mcp:
                 async with self._owner._setup_lock:
                     if self._owner.epoch!=profile_epoch(self.home):
                         raise AcpSessionError("ACP profile epoch changed; explicit recovery required")
@@ -1040,9 +1044,19 @@ class AntigravityBackend:
                     await self._owner.start()
                     record_provider_activity("antigravity")
                     replace_session = recovering and self.session_id in self._owner.uncertain_sessions
-                    if replace_session or self.session_id not in self._owner.sessions:
+                    if has_orchestra_mcp:
+                        registration = self._owner.orchestra_mcp_registrations.get(self.session_id)
+                        if registration and registration[0] == self.app_session_id:
+                            mcp_token = registration[1]
+                            if mcp_token not in self._secrets:
+                                self._secrets.append(mcp_token)
+                    if (replace_session or self.session_id not in self._owner.sessions
+                            or (has_orchestra_mcp and not mcp_token)):
+                        if has_orchestra_mcp:
+                            mcp_token = self._new_orchestra_mcp_token()
+                            registered_mcp = True
                         params = {"cwd": str(Path(self.cwd).resolve()),
-                                  "mcpServers": self._acp_mcp_servers()}
+                                  "mcpServers": self._acp_mcp_servers(mcp_token)}
                         method = "session/new"
                         if self.session_id and not replace_session:
                             caps = self._owner.capabilities.get("sessionCapabilities", {})
@@ -1064,6 +1078,9 @@ class AntigravityBackend:
                                 replace_session = True
                                 method = "session/new"
                                 params.pop("sessionId")
+                                if has_orchestra_mcp:
+                                    mcp_token = self._new_orchestra_mcp_token()
+                                    params["mcpServers"] = self._acp_mcp_servers(mcp_token)
                         if method == "session/new":
                             if replace_session:
                                 fresh_context = self._recovery_context(message, event_id)
@@ -1092,11 +1109,15 @@ class AntigravityBackend:
                         self.session_id = session_id
                         bind_session(self._owner,session_id,self.app_session_id,resume=(method!="session/new"))
                         self._owner.sessions.add(session_id)
+                        if has_orchestra_mcp:
+                            self._owner.orchestra_mcp_registrations[session_id] = (self.app_session_id, mcp_token)
                         self._owner.remember_model_state(session_id, result)
                         if method == "session/new":
                             self._owner.cost_totals[session_id] = 0.0
                             self._owner.usage_totals[session_id] = {}
                     await self._select_model()
+                    if has_orchestra_mcp:
+                        authorize_mcp()
                     self._cost_baseline = self._owner.cost_totals.get(self.session_id)
                     self._owner.listeners[self.session_id] = self._update
                     self._owner.permission_handlers[self.session_id] = self
@@ -1134,8 +1155,8 @@ class AntigravityBackend:
                         if step_index == 0:
                             if fresh_context:
                                 blocks.insert(0, {"type": "text", "text": fresh_context})
-                            if not self._instructions_sent and self.app_session_id and "orchestra" in self.mcp_servers:
-                                server_name = self._orchestra_mcp_name()
+                            if has_orchestra_mcp and (registered_mcp or not self._instructions_sent):
+                                server_name = self._orchestra_mcp_name(mcp_token)
                                 blocks.insert(0, {"type": "text", "text": (
                                     f"Your Orchestra MCP server is {server_name}. "
                                     "For tools listed under Lazy (including merge_worker when listed there), "
@@ -1207,7 +1228,7 @@ class AntigravityBackend:
                                         result = await asyncio.shield(prompt_task)
                                 except Exception:
                                     if not prompt_task.done():
-                                        self._owner.uncertain_sessions.add(self.session_id)
+                                        self._owner.quarantine_session(self.session_id)
                                     raise
                             else:
                                 result = await asyncio.shield(prompt_task)
@@ -1233,7 +1254,7 @@ class AntigravityBackend:
                                             # An unconfirmed pipe write can block all sessions.
                                             await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
                                         else:
-                                            self._owner.uncertain_sessions.add(self.session_id)
+                                            self._owner.quarantine_session(self.session_id)
                             for item in batch_ref:
                                 fut = item.get("future")
                                 if fut is not None and not fut.done():
@@ -1351,11 +1372,17 @@ class AntigravityBackend:
             self._stream_finished = True
             self._queue.put_nowait(None)
 
-    def _orchestra_mcp_name(self):
-        suffix = hashlib.sha256(self.app_session_id.encode()).hexdigest()[:12]
+    def _new_orchestra_mcp_token(self):
+        token = uuid.uuid4().hex
+        self._secrets.append(token)
+        return token
+
+    @staticmethod
+    def _orchestra_mcp_name(token):
+        suffix = hashlib.sha256(token.encode()).hexdigest()[:16]
         return f"orchestra_{suffix}"
 
-    def _acp_mcp_servers(self):
+    def _acp_mcp_servers(self, mcp_token=""):
         servers = []
         for name, config in self.mcp_servers.items():
             if "command" not in config:
@@ -1369,7 +1396,10 @@ class AntigravityBackend:
                 # The ACP daemon is shared. A provider-side lookup by server name
                 # must never select a sibling session's authenticated MCP process.
                 if getattr(self, "app_session_id", ""):
-                    name = self._orchestra_mcp_name()
+                    if not mcp_token:
+                        raise ValueError("ACP MCP registration requires an instance token")
+                    name = self._orchestra_mcp_name(mcp_token)
+                    env_dict = {**env_dict, ACP_MCP_TOKEN_ENV: mcp_token}
                     args_in.append("--require-active-acp-turn")
                 _scope = str(env_dict.get("ORCHESTRA_SCOPE") or "").strip()
                 _sender = str(env_dict.get("WORKER_NAME") or "").strip()

@@ -200,14 +200,14 @@ def test_parallel_acp_sessions_register_distinct_orchestra_mcp_names(tmp_path):
             }},
         ))
         backend.app_session_id = session_id
-        return backend._acp_mcp_servers()[0]
+        return backend._acp_mcp_servers(session_id + (resume_session_id or ""))[0]
 
     first = server_for("first-app-session", "first-project", "first-agent")
     second = server_for("second-app-session", "second-project", "second-agent")
     resumed = server_for("first-app-session", "first-project", "first-agent", resume_session_id="native-id")
 
     assert first["name"] != second["name"]
-    assert resumed == first
+    assert resumed["name"] != first["name"]
     for server, session_id in ((first, "first-app-session"), (second, "second-app-session")):
         assert "--require-active-acp-turn" in server["args"]
         assert server["args"][-2:] == ["--session-id", session_id]
@@ -220,7 +220,7 @@ def test_parallel_acp_sessions_register_distinct_orchestra_mcp_names(tmp_path):
 async def test_shared_acp_guard_blocks_foreign_tools_before_dispatch(monkeypatch, tmp_path):
     from app import antigravity_acp, mcp_stdio
     from app.main import AuthMiddleware
-    from app.mcp_proof import issue_mcp_proof
+    from app.mcp_proof import ACP_MCP_TOKEN_HEADER, issue_mcp_proof
     from app.routes.system import antigravity_mcp_turn
 
     token = "synthetic-acp-guard-token"
@@ -230,75 +230,78 @@ async def test_shared_acp_guard_blocks_foreign_tools_before_dispatch(monkeypatch
     profile = antigravity_acp.AcpProfile(tmp_path)
     monkeypatch.setitem(antigravity_acp._owners, tmp_path, profile)
     first = SimpleNamespace(app_session_id="app-a", session_id="native-a")
-    second = SimpleNamespace(app_session_id="app-b", session_id="native-b")
+    restored = SimpleNamespace(app_session_id="app-a", session_id="native-restored")
+    sibling = SimpleNamespace(app_session_id="app-b", session_id="native-b")
     external = SimpleNamespace(owner_id="mux-owner", session_id="native-mux")
+    profile.orchestra_mcp_registrations.update({
+        first.session_id: ("app-a", "old-instance"),
+        sibling.session_id: ("app-b", "sibling-instance"),
+    })
     app = FastAPI()
     app.add_api_route("/api/antigravity/mcp-turn", antigravity_mcp_turn)
     app.add_middleware(AuthMiddleware)
     monkeypatch.setattr(db, "get_session", lambda sid: {
         "model": "codex/test" if sid == "codex" else "antigravity/test",
     })
+    monkeypatch.setattr(mcp_stdio, "_INTERNAL_TOKEN", token)
     monkeypatch.setattr(mcp_stdio, "_ACP_MCP_GUARD", True)
     server = mcp_stdio.OrchestraMCP("stand")
     dispatched = []
-    principal = "app-a"
-    proof = None
 
     @server.tool()
     def observe() -> str:
-        dispatched.append(principal)
+        dispatched.append(mcp_stdio.SESSION_ID)
         return "ok"
 
     @app.get("/api/stand-function")
     async def older_tool_request():
         return {"dispatched": True}
 
-    async def guard_api(method, path, **kwargs):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            response = await client.request(method, path, headers={
-                "authorization": f"Bearer {token}",
-                "x-orchestra-session-id": principal,
-                "x-orchestra-mcp-proof": issue_mcp_proof(principal) if proof is None else proof,
-            })
-            return response.json()
+    def configure(session_id, instance_token, proof_for=None):
+        monkeypatch.setattr(mcp_stdio, "SESSION_ID", session_id)
+        monkeypatch.setattr(mcp_stdio, "_MCP_PROOF", issue_mcp_proof(proof_for or session_id))
+        monkeypatch.setattr(mcp_stdio, "_ACP_MCP_TOKEN", instance_token)
+        headers = mcp_stdio._auth_headers()
+        assert headers.get(ACP_MCP_TOKEN_HEADER, "") == instance_token
+        return headers
 
-    monkeypatch.setattr(mcp_stdio, "_api", guard_api)
-    try:
-        assert (await server.call_tool("observe", {})).isError
-        async with profile.turn_slot(first):
-            assert not (await server.call_tool("observe", {})).isError
-            proof = issue_mcp_proof("app-b")
-            assert (await server.call_tool("observe", {})).isError
-            proof = None
-            principal = "app-b"
-            assert (await server.call_tool("observe", {})).isError
-            assert (await guard_api("GET", "/api/stand-function"))["error"]["code"] == "acp_mcp_turn_refused"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async def guard_api(method, path, **kwargs):
+            return (await client.request(method, path, headers=mcp_stdio._auth_headers())).json()
 
-            async with profile.turn_slot(second):
-                assert not (await server.call_tool("observe", {})).isError
-                principal = "app-a"
-                proof = issue_mcp_proof("app-b")
-                assert (await server.call_tool("observe", {})).isError
-                proof = None
-                assert not (await server.call_tool("observe", {})).isError
+        async def check(session_id, instance_token, status, *, proof_for=None):
+            headers = configure(session_id, instance_token, proof_for)
+            for path in ("/api/antigravity/mcp-turn", "/api/stand-function"):
+                assert (await client.get(path, headers=headers)).status_code == status, path
+            assert (await server.call_tool("observe", {})).isError == (status == 403)
 
-        async with profile.turn_slot(external):
-            assert (await server.call_tool("observe", {})).isError
-        assert dispatched == ["app-a", "app-b", "app-a"]
-        principal = "codex"
-        assert await guard_api("GET", "/api/stand-function") == {"dispatched": True}
-
-        async with profile.turn_slot(second):
-            async with profile.turn_slot(first):
-                profile.uncertain_sessions.add(first.session_id)
-            principal = "app-a"
-            assert (await server.call_tool("observe", {})).isError
-            principal = "app-b"
-            assert not (await server.call_tool("observe", {})).isError
-            assert not profile.failure
-        assert not antigravity_acp.orchestra_mcp_turn_active(second.app_session_id)
-    finally:
-        await profile.close("test complete")
+        monkeypatch.setattr(mcp_stdio, "_api", guard_api)
+        try:
+            await check("app-a", "old-instance", 403)
+            async with profile.turn_slot(sibling) as grant_sibling:
+                grant_sibling()
+                async with profile.turn_slot(first) as grant_first:
+                    await check("app-a", "old-instance", 403)
+                    grant_first()
+                    await check("app-a", "old-instance", 200)
+                    await check("app-a", "old-instance", 403, proof_for="app-b")
+                    profile.quarantine_session(first.session_id)
+                    await check("app-a", "old-instance", 403)
+                profile.orchestra_mcp_registrations[restored.session_id] = ("app-a", "new-instance")
+                async with profile.turn_slot(restored) as grant_restored:
+                    grant_restored()
+                    await check("app-a", "new-instance", 200)
+                    await check("app-b", "sibling-instance", 200)
+                    await check("app-a", "old-instance", 403)
+                    await check("app-a", "", 403)
+                assert not profile.failure
+            async with profile.turn_slot(external):
+                await check("app-b", "sibling-instance", 403)
+            assert dispatched == ["app-a", "app-a", "app-b"]
+            configure("codex", "")
+            assert (await client.get("/api/stand-function", headers=mcp_stdio._auth_headers())).status_code == 200
+        finally:
+            await profile.close("test complete")
 
 
 def test_acp_mcp_servers_injects_cli_flags_and_mcp_stdio_parses_them(monkeypatch, tmp_path):

@@ -12,6 +12,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager, nullcontext
 import fcntl
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -64,9 +65,11 @@ def cached_profile(home: Path):
     return _owners.get(Path(home).resolve())
 
 
-def orchestra_mcp_turn_active(session_id: str) -> bool:
-    return bool(session_id) and any(
-        session_id in owner.active_orchestra_mcp_sessions and not owner.failure
+def orchestra_mcp_turn_active(session_id: str, token: str) -> bool:
+    return bool(session_id and token) and any(
+        not owner.failure and hmac.compare_digest(
+            owner.active_orchestra_mcp_sessions.get(session_id, "").encode(), token.encode(),
+        )
         for owner in _owners.values()
     )
 
@@ -125,7 +128,8 @@ class AcpProfile:
         self.max_concurrent_turns = max_turns
         self.turn_semaphore = asyncio.Semaphore(max_turns) if max_turns else None
         self.active_turn_count = 0
-        self.active_orchestra_mcp_sessions: set[str] = set()
+        self.active_orchestra_mcp_sessions: dict[str, str] = {}
+        self.orchestra_mcp_registrations: dict[str, tuple[str, str]] = {}
         self._prompt_start_lock = asyncio.Lock()
         self._next_prompt_start = 0.0
         interval = os.environ.get("ANTIGRAVITY_PROMPT_START_INTERVAL")
@@ -172,13 +176,21 @@ class AcpProfile:
             self._release_turn_slot()
             raise AcpSessionError("ACP application session already has an active turn")
         if app_session_id:
-            grants.add(app_session_id)
+            grants[app_session_id] = ""
+
+        def authorize_mcp():
+            registration = self.orchestra_mcp_registrations.get(backend.session_id)
+            if (registration is None or registration[0] != app_session_id
+                    or self.failure or grants is not self.active_orchestra_mcp_sessions):
+                raise AcpSessionError("ACP MCP registration unavailable")
+            grants[app_session_id] = registration[1]
+
         self.active_turn_count += 1
         try:
-            yield
+            yield authorize_mcp
         finally:
             self.active_turn_count -= 1
-            grants.discard(app_session_id)
+            grants.pop(app_session_id, None)
             sid = backend.session_id
             # Keep the capacity reservation until a terminal reply or transport exit.
             if sid in self.uncertain_sessions and sid not in self._quarantined_slots and not self.failure:
@@ -188,6 +200,15 @@ class AcpProfile:
             if (not self.active_turn_count and not self.failure and self.max_concurrent_turns
                     and len(self._quarantined_slots) == self.max_concurrent_turns):
                 await self.close("ACP profile idle with all slots quarantined")
+
+    def quarantine_session(self, sid):
+        self.uncertain_sessions.add(sid)
+        registration = self.orchestra_mcp_registrations.pop(sid, None)
+        if registration is not None:
+            app_id, token = registration
+            if self.active_orchestra_mcp_sessions.get(app_id) == token:
+                # Reserve the slot until the turn exits, while denying HTTP.
+                self.active_orchestra_mcp_sessions[app_id] = ""
 
     def _release_turn_slot(self):
         if self.turn_semaphore is not None:
@@ -436,12 +457,12 @@ class AcpProfile:
             raise
         except AcpError:
             if prompt and started and not self._permanent_failure:
-                self.uncertain_sessions.add(sid)
+                self.quarantine_session(sid)
             raise
         except asyncio.CancelledError:
             # A cancelled request future does not terminate an already written prompt.
             if prompt and started and not future.done() and generation == self.transport_generation:
-                self.uncertain_sessions.add(sid)
+                self.quarantine_session(sid)
                 if not self.failure:
                     self._late_prompts[request_id] = sid
             raise
@@ -460,14 +481,14 @@ class AcpProfile:
             except AcpRPCRejected:
                 pass
             except (TimeoutError, AcpError, OSError):
-                self.uncertain_sessions.add(sid)
+                self.quarantine_session(sid)
                 if not future.done() and not self.failure:
                     self._late_prompts[request_id] = sid
                 raise AcpSessionError("ACP prompt timed out; cancellation unconfirmed") from None
             raise AcpSessionError("ACP prompt timed out; terminal response received after deadline") from None
         except (BrokenPipeError, ConnectionResetError, OSError):
             if prompt and started:
-                self.uncertain_sessions.add(sid)
+                self.quarantine_session(sid)
             await self.close("ACP transport write failed; outcome unknown, no replay")
             raise AcpError(self.failure) from None
         finally:
@@ -700,6 +721,7 @@ class AcpProfile:
             pass
         finally:
             self.sessions.discard(sid)
+            self.orchestra_mcp_registrations.pop(sid, None)
             self.listeners.pop(sid, None)
             self.permission_handlers.pop(sid, None)
             self.model_states.pop(sid, None)
@@ -723,7 +745,8 @@ class AcpProfile:
         if not self.failure:
             self.failure = reason
             # A late exit from the dead transport may only revoke its own grants.
-            self.active_orchestra_mcp_sessions = set()
+            self.active_orchestra_mcp_sessions = {}
+            self.orchestra_mcp_registrations.clear()
         for task in tuple(self.mux_idle_tasks.values()):
             if task is not asyncio.current_task():
                 task.cancel()
