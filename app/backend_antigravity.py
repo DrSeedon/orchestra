@@ -1378,8 +1378,12 @@ class AntigravityBackend:
         return token
 
     def _orchestra_mcp_name(self, token):
+        # Keep the 12-hex suffix derived from app_session_id so resumed ACP
+        # conversations match their original session/new server entry instead of
+        # mounting a duplicate orchestra_<hash> server and overflowing the Eager
+        # MCP tool schema budget.
         seed = getattr(self, "app_session_id", "") or token
-        suffix = hashlib.sha256(seed.encode()).hexdigest()[:16]
+        suffix = hashlib.sha256(seed.encode()).hexdigest()[:12]
         return f"orchestra_{suffix}"
 
     def _acp_mcp_servers(self, mcp_token=""):
