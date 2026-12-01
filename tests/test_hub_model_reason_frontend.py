@@ -32,13 +32,15 @@ assert.equal(_modelReasonForSelection('hub-gpt-6.2-sol'), '');
 assert.equal(_modelReasonForSelection('claude-sonnet-5-5[1m]'), '');
 for (const model of [
     'hub-claude-sonnet-5-5', 'hub-claude-opus-5-5', 'hub-claude-haiku-5-5',
-    'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra', 'hub-gpt-6-luna',
+    'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra',
     'hub-gemini-4-neon', 'hub-gemini-4-argon', 'hub-gemini-4-carbon', 'hub-gemini-4-hydrogen',
 ]) {
     assert.equal(_modelReasonForSelection(model), '');
 }
 assert.equal(_modelReasonForSelection('hub-grok-4.7'), null);
-assert.equal(alerts.length, 1);
+assert.equal(_modelReasonForSelection('hub-gpt-6-luna'), null);
+assert.equal(_modelReasonForSelection('hub-gpt-6.1-terra'), null);
+assert.equal(alerts.length, 3);
 const reason = '<img src=x onerror=alert(1)> creative direction';
 const badge = _modelReasonBadge(reason);
 assert.equal(badge.textContent, reason);

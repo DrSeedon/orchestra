@@ -280,10 +280,10 @@ def test_route_recommendation_is_advisory_and_rejects_disabled_candidates(monkey
     from app import models
     monkeypatch.setattr(models, 'ensure_spawn_allowed', lambda *args, **kwargs: None)
     result = models.recommend_task_route('Sort these paths alphabetically', 'worker', 'hubsol')
-    assert result['recommended_model'] == models.resolve_model('hubluna')
+    assert result['recommended_model'] == models.resolve_model('hubsonnet')
     assert result['selected_model'] == 'hubsol' and result['advisory_only']
     assert result['quota_check_required']
-    assert models.recommend_task_route('Count paths', 'worker', 'hubluna')['recommended_model'] == 'hubluna'
+    assert models.recommend_task_route('Count paths', 'worker', 'hubsonnet')['recommended_model'] == 'hubsonnet'
     for task in ('Fix bug in Python', 'List architecture risks', 'Отладь код', 'Format SQL code'):
         assert models.recommend_task_route(task, 'worker', 'hubsol')['recommended_model'] == 'hubsol'
     def refuse(*args, **kwargs):

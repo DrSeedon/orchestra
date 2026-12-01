@@ -23,7 +23,7 @@ def test_claude_reason_cannot_authorize_a_forbidden_model(model):
         validate_model_reason(model, '  ' + REASON + '  ')
 
 
-@pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubargon', 'hubsonnet', 'hubluna', 'hub-gpt-6.1-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
+@pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubastra', 'hubargon', 'hubsonnet', 'hub-gpt-6.1-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
 def test_default_hub_and_own_models_need_no_reason(model):
     assert validate_model_reason(model) == ''
 
@@ -48,7 +48,7 @@ async def test_tools_refuse_missing_reason_before_any_api_call(monkeypatch, tool
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('tool', ['spawn', 'change'])
-@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubargon', ''), ('hubsonnet', ''), ('hubluna', ''), ('sonnet', '')])
+@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubastra', ''), ('hubargon', ''), ('hubsonnet', ''), ('sonnet', '')])
 async def test_tools_forward_named_reason_and_allow_other_models_without_one(monkeypatch, tool, model, reason):
     from app import mcp_stdio as mcp
 
@@ -93,7 +93,7 @@ async def test_direct_spawn_cannot_bypass_the_reason_rule(manager, tmp_path, mod
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubargon', ''), ('hubsonnet', ''), ('hubluna', ''), ('sonnet', '')])
+@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubastra', ''), ('hubargon', ''), ('hubsonnet', ''), ('sonnet', '')])
 async def test_spawn_reason_survives_database_reload_and_both_dashboard_lists(
     manager, tmp_path, model, reason,
 ):

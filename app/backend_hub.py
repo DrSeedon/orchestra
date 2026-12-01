@@ -117,10 +117,11 @@ ORCHESTRATOR_OUTBOX_SECTION = (
     "one JSON object per line to `./{outbox}` in the workspace root (not inside `.orchestra/`); "
     "Orchestra executes them in order as soon as your turn ends:\n"
     '- `{{"tool":"spawn_worker","args":{{"name":"worker-slug","task":"clear self-contained brief",'
-    '"model":"hub-gpt-6-luna","role":"worker","base_branch":"main",'
+    '"model":"hub-gpt-6.2-sol","role":"worker","base_branch":"main",'
     '"description":"lifecycle=one-shot; short summary","model_reason":""}}}}` '
-    "(allowed worker models: `hub-gpt-6-luna` for fast tasks/tests, `hub-gpt-6.2-sol` for complex code, "
-    "or `gpt-6-luna` with a non-empty `model_reason` for strictly local VPS tasks)\n"
+    "(allowed worker models: `hub-gpt-6.2-sol` / `hub-gpt-6.2-astra` for Hub Codex, "
+    "`hub-gemini-4-neon` / `hub-gemini-4-hydrogen` / `hub-gemini-4-carbon` for Hub Gemini, "
+    "or local `gpt-6-luna` with a non-empty `model_reason` for strictly local VPS tasks)\n"
     '- `{{"tool":"send_to_worker","args":{{"worker":"worker-slug","message":"follow-up instructions"}}}}`\n'
     '- `{{"tool":"merge_worker","args":{{"worker":"worker-slug","target_branch":"main"}}}}` '
     "(optional: `expected_head` 40-char SHA, `acceptance_note`)\n"

@@ -218,7 +218,7 @@ async def test_orchestrator_outbox_spawn_send_merge_close_and_scope_isolation(is
             "args": {
                 "name": "kid",
                 "task": "Create hello_hydrogen.py and run unittest",
-                "model": "hub-gpt-6-luna",
+                "model": "hub-gpt-6.2-sol",
                 "role": "worker",
                 "base_branch": "main",
                 "description": "lifecycle=one-shot; test worker",

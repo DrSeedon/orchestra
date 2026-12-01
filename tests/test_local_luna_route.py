@@ -64,7 +64,7 @@ def test_reason_metadata_is_kept_for_luna_and_optional_for_manual_selection(admi
     assert models.validate_model_reason('luna', f' {REASON} ') == REASON
     assert models.validate_model_reason('luna') == ''
     assert models.validate_model_reason('sol', REASON) == ''
-    for alias in ('hubsol', 'hubargon', 'hubsonnet', 'hubluna'):
+    for alias in ('hubsol', 'hubastra', 'hubargon', 'hubsonnet'):
         assert models.validate_model_reason(alias) == ''
 
 

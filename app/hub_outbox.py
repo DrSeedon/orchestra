@@ -263,7 +263,7 @@ async def _execute_orchestrator_tool(
         if not isinstance(task, str) or not task.strip():
             _reject(report, entry, "spawn_worker: task must be non-empty text")
             return
-        raw_model = args.get("model", "hub-gpt-6-luna")
+        raw_model = args.get("model", "hub-gpt-6.2-sol")
         if not isinstance(raw_model, str) or not raw_model.strip():
             _reject(report, entry, "spawn_worker: model must be a non-empty string")
             return

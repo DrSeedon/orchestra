@@ -64,7 +64,7 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
 
 
 @pytest.mark.parametrize('model_request', [
-    'hubopus', 'hubsol', 'hubargon', 'hubsonnet', 'hubluna', *sorted(models.ALLOWED_HUB_WORKER_MODELS),
+    'hubopus', 'hubsol', 'hubastra', 'hubargon', 'hubsonnet', *sorted(models.ALLOWED_HUB_WORKER_MODELS),
 ])
 @pytest.mark.parametrize('context', [
     {},
@@ -285,5 +285,5 @@ def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(monkeypatch):
     assert enabled == models.ALLOWED_HUB_WORKER_MODELS == {
         'hub-claude-haiku-5-5', 'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5',
         'hub-gemini-4-neon', 'hub-gemini-4-argon', 'hub-gemini-4-carbon', 'hub-gemini-4-hydrogen',
-        'hub-gpt-6.2-sol', 'hub-gpt-6-luna', 'hub-gpt-6.2-astra',
+        'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra',
     }

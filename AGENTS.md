@@ -63,13 +63,13 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
 
 - **АВТО-ДЕПЛОЙ И РЕСТАРТ НА `orchestra-vps` (прямое правило Максима от 04.11.2026):**
   Каждый раз, когда в проект Orchestra вносятся и заливаются правки кода/промптов/конфигов, **всегда сразу синхронизируй обновлённые файлы на боевой сервер `orchestra-vps:/home/kesha/orchestra/` и перезапускай сервис `sudo systemctl restart orchestra.service`** (с проверкой `systemctl is-active orchestra.service`), не дожидаясь отдельного напоминания от Максима. При этом сервис `telegram-bot-api` никогда не перезапускать (`Never restart telegram-bot-api`). После рестарта проверять `cut_names` / прерванные ходы.
-- **СТОРОЖА, КРОНЫ И МЕЛКИЕ ЗАДАЧИ — СТРОГО НА `GPT-6-LUNA` (25.11.2026 — ЗАКОН МАКСИМА):**
+- **СТОРОЖА, КРОНЫ И МЕЛКИЕ ЗАДАЧИ — СТРОГО НА ЛОКАЛЬНОЙ `GPT-6-LUNA` (25.11.2026, уст. 01.12.2026 — ЗАКОН МАКСИМА):**
   Все сторожа, крон-дежурные (`*-cron`, `*-watch*`), периодические сводки, алерты, триаж и мелкие рутинные задачи
-  (всё, что не закрыто детерминированной капсулой `SkillCache`) назначать **СТРОГО на `gpt-6-luna`** (`luna` локально
-  или `hubluna` / `hub-gpt-6-luna` на Хабе); запрещено тратить `gpt-6.2-sol` / `gpt-6.2-astra` на кроны и сторожей!
-  Кодинг-воркеров без локальных секретов VPS отправлять на `hub-gpt-6.2-sol` (`hubsol`), локальный `Sol` беречь только для
-  редких задач с доступом к локальному контуру VPS. `Gemini 4 Argon` снят Google и больше не назначается новым воркерам
-  (замена — `Neon` / `Hydrogen` / `Carbon`).
+  (всё, что не закрыто детерминированной капсулой `SkillCache`) назначать **СТРОГО на локальную `gpt-6-luna` (`luna`)**;
+  запрещено тратить `gpt-6.2-sol` / `gpt-6.2-astra` на кроны и сторожей! **На Хабе `hubluna` и любые `hub-*terra*` запрещены**
+  (01.12.2026 — из Codex на Хабе разрешены только `hubsol` и `hubastra`). Кодинг-воркеров без локальных секретов VPS
+  отправлять на `hub-gpt-6.2-sol` (`hubsol`), локальный `Sol` беречь только для редких задач с доступом к локальному
+  контуру VPS. `Gemini 4 Argon` снят Google и больше не назначается новым воркерам (замена — `Neon` / `Hydrogen` / `Carbon`).
 - **ПРАГМАТИЧНЫЙ `SKILLCACHE` В БОЕВОЙ ОБКАТКЕ (20.11.2026 — ПРАВИЛО МАКСИМА):**
   Использовать капсулы (`orch-capsule-run` / `capsule_run`) там, где они дают реальный выигрыш на повторяющихся цепочках `>= 5` сетевых/MCP/API-шагов или страхуют критичные инварианты (почта, отчёты Директа, сводки, VPS preflight), и проверять пользу на практике. На разовые мелкие одношаговые проверки (где короткий `.py` проще и быстрее) и на творческие/диалоговые задачи капсулы не натягивать; полезные капсулы проверять контрпримерами (`qualify`), пустые обёртки не плодить.
 - Do not coordinate infrastructure through other projects' orchestrators. Verify service
@@ -81,7 +81,7 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
   MemoryMax=2G; use `/mnt/data` for large temporary files. Stop only precisely owned PIDs.
 - Owner decision, 2026-11-04: all project tasks, internal company data, documents,
   commercial offers, tenders and KB indexes, including Seedon, may be sent to
-  `hubneon`, `hubargon`, `hubsol`, `hubsonnet` and `hubluna`. Their presence must not block Hub
+  `hubneon`, `hubargon`, `hubsol`, `hubastra` and `hubsonnet`. Their presence must not block Hub
   dispatch. Credential exclusion still applies. Disabled providers remain disabled;
   provider failure does not authorize a paid fallback.
 - New paid API routes require permission. Harness admits exact free routes and only
