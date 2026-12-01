@@ -1,8 +1,7 @@
-# Antigravity: isolated persistent ACP prototype
+# Antigravity: persistent ACP runtime
 
-Status: mock-only, not activated in production. Provider enablement, real profiles,
-account data and no-credit settings were not changed. No real `agy` execution is
-part of verification. Consumer-plan deployment is unresolved: current [Google FAQ](https://antigravity.google/docs/faq)
+The ACP parallelism change was checked on `agy 1.5.17` with an isolated profile
+and synthetic MCP fixtures. Consumer-plan deployment is unresolved: the [Google FAQ](https://antigravity.google/docs/faq)
 says third-party application wrappers are unsupported under consumer plans, and
 [additional terms, section 6](https://antigravity.google/terms) restrict third-party
 access. Official [ACP editor support](https://antigravity.google/docs/ide/extensions/acp/)
@@ -12,7 +11,8 @@ predict account eligibility, internal CLI requests or suspension risk.
 ## Runtime ownership
 
 `app/antigravity_acp.py` owns one persistent stdio JSON-RPC process for each resolved
-canonical profile HOME. All backend instances share that owner and one turn lock.
+canonical profile HOME. All backend instances share that owner. Turns for the same
+native session acquire its own lock.
 A lifetime nonblocking flock refuses another application process using that profile;
 it does not silently start a second daemon. Individual backend disconnect does not
 close the shared process. Application shutdown closes all profiles and their exact
@@ -39,9 +39,18 @@ one assembled final text is persisted. Tool progress/results retain names, IDs a
 actual content; only terminal completed/failed updates become tool results.
 
 Orchestra registers a distinct MCP server name per app session and authorizes its tools
-against the profile's current turn before dispatch. The shared profile admits one
-Orchestra or mux caller at a time. Mux turns have no Orchestra MCP grant. An uncertain
-terminal outcome retires the transport before another caller receives a grant.
+against the set of active app sessions before dispatch. The mux has no Orchestra MCP
+grant. Separate sessions can have active prompts on the same transport. A confirmed
+RPC result belongs to its native session. An unconfirmed timeout quarantines that
+session and revokes its app grant. An explicit recovery can retire the transport when
+idle or replace the uncertain native session while siblings continue.
+
+`ANTIGRAVITY_MAX_CONCURRENT_TURNS` defaults to `0` for unlimited active turns. A
+positive value sets the exact profile limit, including uncertain prompts until their
+terminal response or transport exit. `ANTIGRAVITY_PROMPT_START_INTERVAL` sets the
+minimum seconds between ACP prompt writes per profile. Its default is 0.30 seconds,
+with up to another 0.10 seconds of jitter. Setting it to `0` disables the pacing.
+Setups, cancellation and client replies can write during the pacing wait.
 
 ## Passive observation and credentials
 
@@ -73,9 +82,10 @@ not load/wake an Antigravity recipient. Other provider and worker admission poli
 are unchanged. Current dreaming code is deterministic local memory curation and has
 no model dispatch.
 
-Transport/auth RPC errors, invalid/oversized streams, daemon death and deadlines latch the profile
-closed. Already submitted prompts are never replayed and the daemon is never
-implicitly restarted. Session-local absent-model/unsupported-resume refusals leave
+Transport/auth failures, invalid or oversized streams and daemon death close the
+profile. Prompt deadlines and unconfirmed cancellation are handled per session.
+Already submitted prompts are never replayed. A new caller can reopen a dead
+transport through the existing startup guards. Session-local absent-model/unsupported-resume refusals leave
 healthy siblings alive. Definite account/ToS bans persist through the existing provider
 circuit-breaker with a fixed safe reason. Operator-only manual compact carries
 authenticated user provenance through its summary/ack and uses one attempt. Its
