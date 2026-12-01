@@ -1214,6 +1214,24 @@ class AgentSession:
 
         return codex_writer_conflict(self.id, self.session_id)
 
+    def _check_delivery_preflight(self) -> None:
+        ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
+        writer_error = self.codex_writer_error()
+        if writer_error is not None:
+            raise writer_error
+        if self._handoff_recovery_required:
+            raise RuntimeError(
+                "handoff_recovery_required: operator recovery is required before sends"
+            )
+
+    def accepts_delivery_during_acp_submission(self) -> bool:
+        if (self.backend_type != "antigravity" or self.status != AgentStatus.RUNNING
+                or not self.loaded or self.needs_switch):
+            return False
+        # The durable runner checks target generation and new-turn admission again.
+        self._check_delivery_preflight()
+        return True
+
     async def preflight_delivery_admission(self) -> None:
         """Check a new direct delivery before its durable receipt is accepted."""
         ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
@@ -1223,19 +1241,10 @@ class AgentSession:
         while True:
             await self._lifecycle_lock.acquire()
             try:
-                ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
+                self._check_delivery_preflight()
             except BaseException:
                 self._lifecycle_lock.release()
                 raise
-            writer_error = self.codex_writer_error()
-            if writer_error is not None:
-                self._lifecycle_lock.release()
-                raise writer_error
-            if self._handoff_recovery_required:
-                self._lifecycle_lock.release()
-                raise RuntimeError(
-                    "handoff_recovery_required: operator recovery is required before sends"
-                )
             # Direct delivery can be injected into an existing turn.  In that case
             # the normal send path intentionally does not consume a new-turn quota.
             if (self._compacting or self.status == AgentStatus.RUNNING

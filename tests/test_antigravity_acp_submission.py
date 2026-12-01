@@ -235,3 +235,61 @@ async def test_initial_receipt_uses_same_actual_transport_boundary(stand,http_st
     receipt=initial_deliveries.get_initial_delivery(delivery_id,s.scope)
     assert receipt["delivery_state"]==("FAILED_BEFORE_SUBMIT" if refused else "SUBMITTED")
     assert Counter(r["method"] for r in stand.trace())["session/prompt"]==int(not refused)
+
+@pytest.mark.asyncio
+async def test_mcp_send_accepts_while_recipient_awaits_profile_slot(stand, http_stand, monkeypatch):
+    from app import db, mcp_stdio, message_deliveries
+    from app.mcp_proof import issue_mcp_proof
+    from app.session import AgentStatus
+
+    monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "1")
+    recipient, client, manager = http_stand
+    worker = stand.backend()
+    await worker.send(InjectedMessage("BLOCK", USER, "worker"))
+    try:
+        await wait_prompt(stand)
+        url = f"/api/sessions/{recipient.name}/send"
+        first = payload(recipient, "recipient is waiting for its provider slot")
+        assert (await client.post(url, json=first)).status_code == 202
+        async with asyncio.timeout(3):
+            while recipient.status != AgentStatus.RUNNING:
+                await asyncio.sleep(.01)
+        assert manager.get_session_lock(recipient.id).locked()
+        assert message_deliveries._row(first["delivery_id"])["state"] == "PREPARING"
+
+        worker_id, worker_name = "mcp-worker", "mcp-worker"
+        db.save_session({
+            **db.get_session(recipient.id), "id": worker_id, "name": worker_name,
+            "is_orchestrator": False, "role": "worker", "status": "running",
+            "parent_id": recipient.id, "parent_name": recipient.name,
+        })
+        client.cookies.clear()
+        monkeypatch.setattr(mcp_stdio, "WORKER_NAME", worker_name)
+        monkeypatch.setattr(mcp_stdio, "SCOPE", recipient.scope)
+        headers = {
+            "x-orchestra-session-id": worker_id,
+            "x-orchestra-mcp-proof": issue_mcp_proof(worker_id),
+        }
+
+        async def post(method, path, *, json):
+            response = await client.request(method, path, json=json, headers=headers, timeout=.5)
+            assert response.status_code == 202, response.text
+            return response.json()
+
+        monkeypatch.setattr(mcp_stdio, "_api", post)
+        delivery_id = str(uuid.uuid4())
+        for _ in range(2):
+            receipt = await mcp_stdio.send_message(recipient.name, "worker report", delivery_id)
+            assert "QUEUED" in receipt and delivery_id in receipt
+        row = message_deliveries._row(delivery_id)
+        assert row["source_session_id"] == worker_id and row["state"] == "QUEUED"
+        assert not worker._task.done()
+        assert Counter(r["method"] for r in stand.trace())["session/prompt"] == 1
+    finally:
+        await worker.interrupt()
+        [event async for event in worker.events()]
+
+    assert (await wait_receipt(first["delivery_id"], {"SUBMITTED"}))["state"] == "SUBMITTED"
+    assert (await settle(delivery_id, recipient))["state"] == "SUBMITTED"
+    starts = [r["text"] for r in stand.trace() if r["method"] == "prompt_start"]
+    assert sum("worker report" in text for text in starts) == 1

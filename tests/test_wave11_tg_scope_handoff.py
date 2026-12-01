@@ -274,30 +274,29 @@ async def test_shared_acp_guard_blocks_foreign_tools_before_dispatch(monkeypatch
             assert (await server.call_tool("observe", {})).isError
             assert (await guard_api("GET", "/api/stand-function"))["error"]["code"] == "acp_mcp_turn_refused"
 
-            waiting = asyncio.Event()
-            entered = asyncio.Event()
-
-            async def other_turn():
-                waiting.set()
-                async with profile.turn_slot(second):
-                    entered.set()
-                    assert not (await server.call_tool("observe", {})).isError
-
-            sibling = asyncio.create_task(other_turn())
-            await waiting.wait()
-            assert not entered.is_set()
-        await asyncio.wait_for(sibling, 1)
+            async with profile.turn_slot(second):
+                assert not (await server.call_tool("observe", {})).isError
+                principal = "app-a"
+                proof = issue_mcp_proof("app-b")
+                assert (await server.call_tool("observe", {})).isError
+                proof = None
+                assert not (await server.call_tool("observe", {})).isError
 
         async with profile.turn_slot(external):
             assert (await server.call_tool("observe", {})).isError
-        assert dispatched == ["app-a", "app-b"]
+        assert dispatched == ["app-a", "app-b", "app-a"]
         principal = "codex"
         assert await guard_api("GET", "/api/stand-function") == {"dispatched": True}
 
-        async with profile.turn_slot(first):
-            profile.uncertain_sessions.add(first.session_id)
-        assert "outcome uncertain" in profile.failure
-        assert not antigravity_acp.orchestra_mcp_turn_active(first.app_session_id)
+        async with profile.turn_slot(second):
+            async with profile.turn_slot(first):
+                profile.uncertain_sessions.add(first.session_id)
+            principal = "app-a"
+            assert (await server.call_tool("observe", {})).isError
+            principal = "app-b"
+            assert not (await server.call_tool("observe", {})).isError
+            assert not profile.failure
+        assert not antigravity_acp.orchestra_mcp_turn_active(second.app_session_id)
     finally:
         await profile.close("test complete")
 

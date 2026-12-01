@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from app.task_refs import task_ref as public_task_ref
 
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Optional, Literal
 
@@ -1119,6 +1119,20 @@ async def _preflight_or_quota_wait(session_id: str):
     return None
 
 
+@asynccontextmanager
+async def _keyed_delivery_preflight(session_id: str):
+    lock = manager.get_session_lock(session_id)
+    if lock.locked():
+        target = manager.sessions.get(session_id)
+        if target is not None and target.accepts_delivery_during_acp_submission():
+            # The runner can hold this lock while ACP waits for the caller's slot.
+            # Receipt acceptance is synchronous through the SQLite commit.
+            yield None
+            return
+    async with lock:
+        yield await _preflight_or_quota_wait(session_id)
+
+
 @router.post("/api/sessions/{name}/send")
 async def send_message(name: str, req: SendRequest, request: Request = None):
     try:
@@ -1208,10 +1222,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     conflict, conflict_status = message_deliveries._conflict(delivery_id)
                     return JSONResponse(conflict, status_code=conflict_status)
                 if existing["state"] == "FAILED_BEFORE_SUBMIT":
-                    async with manager.get_session_lock(existing["target_session_id"]):
-                        quota_wait = await _preflight_or_quota_wait(
-                            existing["target_session_id"],
-                        )
+                    async with _keyed_delivery_preflight(existing["target_session_id"]) as quota_wait:
                         resource, status_code = (
                             await message_deliveries.accept_message_delivery(
                                 delivery_id=delivery_id,
@@ -1314,8 +1325,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     },
                     status_code=404,
                 )
-            async with manager.get_session_lock(target.id):
-                quota_wait = await _preflight_or_quota_wait(target.id)
+            async with _keyed_delivery_preflight(target.id) as quota_wait:
                 target_generation = (
                     f"session={target.id}|task={getattr(target, 'task_id', '')}|"
                     f"branch={getattr(target, 'branch', '')}|"

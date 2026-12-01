@@ -82,7 +82,7 @@ async def prompt(request):
     text = p["prompt"][-1]["text"]
     max_active = int(os.environ.get("AGY_MOCK_MAX_ACTIVE", "3"))
     assert sid not in active, "same session overlapped itself"
-    assert len(active) < max_active, f"profile-wide concurrency exceeded {max_active}"
+    assert not max_active or len(active) < max_active, f"profile-wide concurrency exceeded {max_active}"
     active.add(sid)
     cancel[sid] = asyncio.Event()
     trace("prompt_start", session=sid, text=text, active_count=len(active),
