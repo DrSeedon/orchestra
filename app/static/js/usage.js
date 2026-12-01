@@ -1047,22 +1047,29 @@ function _renderSparklines(slot, providerFilter = null) {
     // не было. Значит соседи дальше шага = провал в данных, а не редкая выборка.
     const gapMs = _sparkStepMin * 1.5 * 60000;
 
-    const mkPts = (slice) => {
+    const mkPts = (slice, providerId = '') => {
         if (!slice.length) return { pts: [], ideal: [] };
         const t0 = new Date(slice[0].ts).getTime(), tN = new Date(slice[slice.length-1].ts).getTime();
         const range = tN - t0 || 1;
+        const continuous = String(providerId || '').startsWith('antigravity_');
         const pts = [], ideal = [];
         let prevMs = null;
+        let prevResetMs = null;
         for (const point of slice) {
             const ms = new Date(point.ts).getTime();
             const t = (ms - t0) / range;
-            const gap = prevMs !== null && ms - prevMs > gapMs;
+            const timeGap = prevMs !== null && ms - prevMs > gapMs;
+            const resetMs = point.resets_at ? new Date(point.resets_at).getTime() : null;
+            const resetChanged = prevResetMs !== null && resetMs !== null && Math.abs(resetMs - prevResetMs) > 600000;
             prevMs = ms;
+            prevResetMs = resetMs;
+            const gap = continuous ? false : timeGap;
+            const idealGap = continuous ? resetChanged : timeGap;
             pts.push({t, v:point.utilization, gap});
-            if (!point.resets_at) { ideal.push({t, v:0, gap}); continue; }
+            if (!point.resets_at) { ideal.push({t, v:0, gap: idealGap}); continue; }
             const windowMs = point.window_minutes * 60000;
-            const remain = new Date(point.resets_at) - new Date(point.ts);
-            ideal.push({t, v:Math.max(0, Math.min(100, (windowMs - remain) / windowMs * 100)), gap});
+            const remain = resetMs - ms;
+            ideal.push({t, v:Math.max(0, Math.min(100, (windowMs - remain) / windowMs * 100)), gap: idealGap});
         }
         return { pts, ideal };
     };
@@ -1111,7 +1118,7 @@ function _renderSparklines(slot, providerFilter = null) {
             const isAnchor = series.key === anchorSeries.key;
             const color = palette[index % palette.length];
             const current = period[period.length - 1].utilization;
-            const points = mkPts(period);
+            const points = mkPts(period, providerId);
             const older = isAnchor && hasOlder
                 ? `<span data-spark-nav="older" data-spark-key="${series.key}" data-spark-periods="${periods.length}" style="cursor:pointer;color:var(--ink-dim)">◀</span>`
                 : isAnchor ? '<span style="color:var(--surface-2)">◀</span>' : '';
