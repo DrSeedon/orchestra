@@ -53,6 +53,7 @@ async def test_mux_is_passive_and_never_attaches_an_orchestra_session(home, monk
 
 @pytest.mark.asyncio
 async def test_mux_audio_shared_slot_updates_cancel_and_reconnect(home, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "3")
     owner = AcpProfile(home)
     monkeypatch.setattr(acp_mux, "get_profile", lambda _: owner)
 

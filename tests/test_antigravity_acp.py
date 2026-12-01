@@ -53,7 +53,7 @@ async def stand(tmp_path, monkeypatch, request):
     monkeypatch.setattr(agy, "cli_environment", lambda path: {
         "HOME": str(path), "PATH": "/usr/bin:/bin", "AGY_MOCK_TRACE": str(trace_file),
         "AGY_MOCK_MODE": os.environ.get("AGY_MOCK_MODE", "normal"),
-        "AGY_MOCK_MAX_ACTIVE": os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "3"),
+        "AGY_MOCK_MAX_ACTIVE": os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "0"),
     })
     from app import provider_safety, models
     egress = AsyncMock()
@@ -124,8 +124,8 @@ async def test_one_daemon_multiple_turns_and_instances(stand):
 
 @pytest.mark.asyncio
 async def test_profile_concurrency_and_event_isolation(stand, monkeypatch, tmp_path):
-    # Four distinct project sessions share one AcpProfile daemon (--process-per-session)
-    # with default Semaphore(3): up to 3 run concurrently while the 4th waits for a slot.
+    # Explicit profile cap: up to 3 run while the 4th waits.
+    monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "3")
     sessions = []
     for idx, model in enumerate(("gemini-4-carbon-medium", "gemini-4-argon-medium", "gemini-4-carbon-medium", "gemini-4-argon-medium")):
         cwd_i = tmp_path / f"proj-{idx}"; cwd_i.mkdir()
@@ -698,3 +698,115 @@ async def test_other_session_updates_cannot_extend_idle_watchdog(stand):
     assert not end(await turn(b, "WATCHDOG_OTHER_SESSION")).metadata["ok"]
     assert sum(row["method"] == "session/cancel" for row in stand.trace()) == 1
     assert not b._owner.uncertain_sessions
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,count", [(None, 4), ("5", 5), ("1", 1)])
+async def test_managed_profile_capacity_and_active_mcp_grants(stand, monkeypatch, configured, count):
+    from app import db
+
+    db.init_db()
+    if configured is None:
+        monkeypatch.delenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", raising=False)
+    else:
+        monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", configured)
+    managed = [stand.backend() for _ in range(max(count, 2))]
+    for i, backend in enumerate(managed):
+        backend.app_session_id = f"managed-{i}"
+        await backend.send(owner_message("BLOCK"))
+    await wait_prompt(stand, count)
+    assert max(r["active_count"] for r in stand.trace() if r["method"] == "prompt_start") == count
+    assert all(acp.orchestra_mcp_turn_active(b.app_session_id) for b in managed[:count])
+    assert not acp.orchestra_mcp_turn_active("inactive")
+    assert all(not acp.orchestra_mcp_turn_active(b.app_session_id) for b in managed[count:])
+
+    if configured == "1":
+        await managed[0].interrupt()
+        await wait_prompt(stand, 2)
+        assert not acp.orchestra_mcp_turn_active(managed[0].app_session_id)
+        assert acp.orchestra_mcp_turn_active(managed[1].app_session_id)
+    for backend in managed:
+        await backend.interrupt()
+        assert not acp.orchestra_mcp_turn_active(backend.app_session_id)
+    if configured == "1":
+        order = [r["method"] for r in stand.trace() if r["method"] in {"prompt_start", "prompt_end"}]
+        assert order == ["prompt_start", "prompt_end"] * 2
+    assert sum(r["method"] == "spawn" for r in stand.trace()) == 1
+
+
+@pytest.mark.asyncio
+async def test_managed_timeout_revokes_only_its_mcp_grant(stand):
+    from app import db
+
+    db.init_db()
+    first, sibling = stand.backend(), stand.backend()
+    first.app_session_id, sibling.app_session_id = "timed-out-app", "healthy-app"
+    await first.connect()
+    owner = first._owner
+    owner.prompt_idle_timeout, owner.prompt_cancel_timeout = .3, .04
+    await first.send(owner_message("IGNORE_CANCEL"))
+    await wait_prompt(stand)
+    owner.prompt_idle_timeout = 4
+    await sibling.send(owner_message("BLOCK"))
+    await wait_prompt(stand, 2)
+    pid = owner.process.pid
+    assert not end([event async for event in first.events()]).metadata["ok"]
+    assert first.session_id in owner.uncertain_sessions
+    assert not acp.orchestra_mcp_turn_active(first.app_session_id)
+    assert acp.orchestra_mcp_turn_active(sibling.app_session_id)
+    assert not owner.failure and owner.process.pid == pid and not sibling._task.done()
+    await sibling.interrupt()
+    assert end(await turn(sibling, "sibling still healthy")).metadata["ok"]
+    assert owner.process.pid == pid
+
+
+@pytest.mark.asyncio
+async def test_prompt_pacing_is_per_profile_and_cancel_bypasses_it(stand, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_PROMPT_START_INTERVAL", "0.12")
+    first, second = stand.backend(), stand.backend()
+    starts = []
+    original = acp.AcpProfile._write
+
+    async def stamp(owner, frame, **kwargs):
+        if frame.get("method") == "session/prompt":
+            on_started = kwargs["on_started"]
+
+            def started():
+                starts.append(owner.loop.time())
+                on_started()
+
+            kwargs["on_started"] = started
+        return await original(owner, frame, **kwargs)
+
+    monkeypatch.setattr(acp.AcpProfile, "_write", stamp)
+    await first.send(owner_message("BLOCK"))
+    await wait_prompt(stand)
+    await second.send(owner_message("second"))
+    await first.interrupt()
+    assert end([event async for event in second.events()]).metadata["ok"]
+    assert len(starts) == 2 and starts[1] - starts[0] >= .12
+    order = [r["method"] for r in stand.trace() if r["method"] in {"session/prompt", "session/cancel"}]
+    assert order == ["session/prompt", "session/cancel", "session/prompt"]
+
+
+@pytest.mark.asyncio
+async def test_cooldown_during_prompt_pacing_refuses_before_write(stand, monkeypatch):
+    from app import provider_safety
+
+    first, queued = stand.backend(), stand.backend()
+    monkeypatch.setenv("ANTIGRAVITY_PROMPT_START_INTERVAL", "0.30")
+    await first.send(owner_message("BLOCK"))
+    await wait_prompt(stand)
+    owner = first._owner
+    async with owner._prompt_start_lock:
+        await queued.send(owner_message("no provider write in cooldown"))
+        async with asyncio.timeout(3):
+            while queued.session_id not in owner.listeners:
+                await asyncio.sleep(.01)
+        monkeypatch.setattr(provider_safety, "get_antigravity_cooldown", lambda: {
+            "message": "Antigravity synthetic cooldown", "until": 123.0,
+        })
+    events = [event async for event in queued.events()]
+    assert end(events).metadata["stop_reason"] == "antigravity_cooldown"
+    assert sum(r["method"] == "session/prompt" for r in stand.trace()) == 1
+    assert not owner.failure
+    await first.interrupt()

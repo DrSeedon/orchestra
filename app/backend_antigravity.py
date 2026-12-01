@@ -1028,7 +1028,7 @@ class AntigravityBackend:
                         bind_session(self._owner, self.session_id, self.app_session_id, resume=True)
                     # A fallback can leave an old native request quarantined while a
                     # sibling runs. Retire that transport on the next idle explicit turn.
-                    if not self._owner.listeners and not self._owner.failure:
+                    if not self._owner.active_turn_count and not self._owner.failure:
                         await self._owner.close("recovering uncertain ACP session")
             async with self._owner.turn_slot(self):
                 async with self._owner._setup_lock:
@@ -1150,14 +1150,19 @@ class AntigravityBackend:
 
                         self._reported_usage = None
                         batch_ref = current_batch
+                        batch_started = False
+                        batch_written = asyncio.get_running_loop().create_future()
 
                         async def _batch_before_write(items=batch_ref):
+                            nonlocal batch_started
                             for item in items:
                                 cb = item.get("before_submit")
                                 if cb is not None:
                                     await cb()
+                            batch_started = True
 
                         def _batch_on_written(items=batch_ref):
+                            batch_written.set_result(None)
                             self._instructions_sent = True
                             for item in items:
                                 fut = item.get("future")
@@ -1176,6 +1181,9 @@ class AntigravityBackend:
                                     if not steer_waiter.done():
                                         steer_waiter.cancel()
                                     await asyncio.gather(steer_waiter, return_exceptions=True)
+
+                            if self._steer_queue and not prompt_task.done() and not batch_written.done():
+                                await asyncio.wait({prompt_task, batch_written}, return_when=asyncio.FIRST_COMPLETED)
 
                             if self._steer_queue and not prompt_task.done():
                                 # Brief grace for an open tool call to finish before issuing session/cancel.
@@ -1198,9 +1206,7 @@ class AntigravityBackend:
                                         await self._owner.notify("session/cancel", {"sessionId": self.session_id})
                                         result = await asyncio.shield(prompt_task)
                                 except Exception:
-                                    if self._owner._write_lock.locked():
-                                        await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
-                                    else:
+                                    if not prompt_task.done():
                                         self._owner.uncertain_sessions.add(self.session_id)
                                     raise
                             else:
@@ -1211,7 +1217,10 @@ class AntigravityBackend:
                             from app.native_requests import cancel_turn
                             cancel_turn(self._owner, self._turn_id)
                             await asyncio.sleep(0)
-                            if not prompt_task.done():
+                            if not prompt_task.done() and not batch_started:
+                                prompt_task.cancel()
+                                await asyncio.gather(prompt_task, return_exceptions=True)
+                            elif not prompt_task.done():
                                 try:
                                     # Cancellation must also bound a write-lock/backpressure
                                     # wait; a queued cancel notification cannot hang forever.
@@ -1219,12 +1228,12 @@ class AntigravityBackend:
                                         await self._owner.notify("session/cancel", {"sessionId": self.session_id})
                                         await asyncio.shield(prompt_task)
                                 except (Exception, asyncio.CancelledError):
-                                    if self._owner._write_lock.locked():
-                                        # Partial framed transport write blocks ALL sessions.
-                                        await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
-                                    else:
-                                        self._owner.uncertain_sessions.add(self.session_id)
-                                        # A slow model cancel alone must not kill siblings.
+                                    if not prompt_task.done():
+                                        if not batch_written.done():
+                                            # An unconfirmed pipe write can block all sessions.
+                                            await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
+                                        else:
+                                            self._owner.uncertain_sessions.add(self.session_id)
                             for item in batch_ref:
                                 fut = item.get("future")
                                 if fut is not None and not fut.done():

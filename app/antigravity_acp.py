@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import fcntl
 import hashlib
 import json
 import math
 import os
+import random
 import re
 import signal
 import sqlite3
@@ -65,7 +66,7 @@ def cached_profile(home: Path):
 
 def orchestra_mcp_turn_active(session_id: str) -> bool:
     return bool(session_id) and any(
-        owner.active_orchestra_mcp_session == session_id and not owner.failure
+        session_id in owner.active_orchestra_mcp_sessions and not owner.failure
         for owner in _owners.values()
     )
 
@@ -118,14 +119,22 @@ class AcpProfile:
         self.prompt_max_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_MAX_TIMEOUT", 3600)
         self._prompt_deadlines: dict[str, tuple[asyncio.Timeout, float]] = {}
         try:
-            max_turns = min(3, max(1, int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "3"))))
+            max_turns = max(0, int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "0")))
         except ValueError:
-            max_turns = 3
+            max_turns = 0
         self.max_concurrent_turns = max_turns
-        self.turn_semaphore = asyncio.Semaphore(max_turns)
-        self.turn_lock = self.turn_semaphore
-        self._mcp_turn_lock = asyncio.Lock()
-        self.active_orchestra_mcp_session = ""
+        self.turn_semaphore = asyncio.Semaphore(max_turns) if max_turns else None
+        self.active_turn_count = 0
+        self.active_orchestra_mcp_sessions: set[str] = set()
+        self._prompt_start_lock = asyncio.Lock()
+        self._next_prompt_start = 0.0
+        interval = os.environ.get("ANTIGRAVITY_PROMPT_START_INTERVAL")
+        default_interval = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else 0.30
+        try:
+            seconds = float(interval) if interval is not None else default_interval
+        except ValueError:
+            seconds = default_interval
+        self._prompt_start_interval = seconds if math.isfinite(seconds) and seconds >= 0 else default_interval
         self._setup_lock = asyncio.Lock()
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._start_lock = asyncio.Lock()
@@ -149,46 +158,40 @@ class AcpProfile:
 
     @asynccontextmanager
     async def turn_slot(self, backend):
-        # A timed-out native prompt may still run. Retain its slot until actual
-        # close/transport death, rather than over-admitting three more prompts.
         app_session_id = getattr(backend, "app_session_id", "")
-        # The provider's MCP registry can expose a sibling's server. One
-        # authenticated caller per profile makes the tool-side check decisive.
-        # Mux turns share the profile but must never hold an Orchestra MCP grant.
-        scoped = bool(app_session_id or getattr(backend, "owner_id", ""))
-        held = False
+        if self.turn_semaphore is not None:
+            scoped = bool(app_session_id or getattr(backend, "owner_id", ""))
+            try:
+                async with asyncio.timeout(self.prompt_max_timeout if scoped else self.request_timeout):
+                    await self.turn_semaphore.acquire()
+            except TimeoutError:
+                raise AcpSessionError("ACP prompt capacity busy/uncertain; no submission") from None
+
+        grants = self.active_orchestra_mcp_sessions
+        if app_session_id in grants:
+            self._release_turn_slot()
+            raise AcpSessionError("ACP application session already has an active turn")
+        if app_session_id:
+            grants.add(app_session_id)
+        self.active_turn_count += 1
         try:
-            async with asyncio.timeout(self.prompt_max_timeout if scoped else self.request_timeout):
-                if scoped:
-                    await self._mcp_turn_lock.acquire()
-                    held = True
-                await self.turn_semaphore.acquire()
-        except TimeoutError:
-            if held:
-                self._mcp_turn_lock.release()
-            raise AcpSessionError("ACP prompt capacity busy/uncertain; no submission") from None
-        except BaseException:
-            if held:
-                self._mcp_turn_lock.release()
-            raise
-        try:
-            if scoped:
-                self.active_orchestra_mcp_session = app_session_id
             yield
         finally:
-            try:
-                if scoped:
-                    self.active_orchestra_mcp_session = ""
-                    if self.uncertain_sessions and not self.failure:
-                        await self.close("ACP prompt outcome uncertain; retire MCP transport before next caller")
-            finally:
-                sid = backend.session_id
-                if not scoped and sid in self.uncertain_sessions and sid not in self._quarantined_slots and not self.failure:
-                    self._quarantined_slots.add(sid)
-                else:
-                    self.turn_semaphore.release()
-                if held:
-                    self._mcp_turn_lock.release()
+            self.active_turn_count -= 1
+            grants.discard(app_session_id)
+            sid = backend.session_id
+            # Keep the capacity reservation until a terminal reply or transport exit.
+            if sid in self.uncertain_sessions and sid not in self._quarantined_slots and not self.failure:
+                self._quarantined_slots.add(sid)
+            else:
+                self._release_turn_slot()
+            if (not self.active_turn_count and not self.failure and self.max_concurrent_turns
+                    and len(self._quarantined_slots) == self.max_concurrent_turns):
+                await self.close("ACP profile idle with all slots quarantined")
+
+    def _release_turn_slot(self):
+        if self.turn_semaphore is not None:
+            self.turn_semaphore.release()
 
     def session_lock(self, session_id: str) -> asyncio.Lock:
         lock = self.session_locks.get(session_id)
@@ -348,7 +351,8 @@ class AcpProfile:
                 raise AcpError(reason) from None
 
     async def _write(self, message, *, before_write=None, on_written=None, on_started=None):
-        if self.failure or self.process is None or self.process.returncode is not None:
+        process = self.process
+        if self.failure or process is None or process.returncode is not None:
             raise AcpError(self.failure or "ACP daemon unavailable")
         ceiling = 1024 * 1024
         if (self.capabilities.get("promptCapabilities", {}).get("audio") is True
@@ -361,12 +365,16 @@ class AcpProfile:
         if len(payload) > ceiling:
             raise AcpSessionError("ACP message exceeds frame limit")
         async with self._write_lock:
+            if self.failure or process is not self.process or process.returncode is not None:
+                raise AcpError(self.failure or "ACP daemon unavailable")
             if before_write is not None:
                 await before_write()
+            if self.failure or process is not self.process or process.returncode is not None:
+                raise AcpError(self.failure or "ACP daemon unavailable")
             if on_started is not None:
                 on_started()
-            self.process.stdin.write(payload)
-            await self.process.stdin.drain()
+            process.stdin.write(payload)
+            await process.stdin.drain()
             if on_written is not None:
                 on_written()
 
@@ -381,21 +389,46 @@ class AcpProfile:
         self._pending[request_id] = future
         sid = params.get("sessionId")
         prompt = method == "session/prompt" and isinstance(sid, str)
-        hard_deadline = (prompt_deadline if prompt_deadline is not None
-                         else self.loop.time() + self.prompt_max_timeout)
+        generation = self.transport_generation
+        start_interval = self._prompt_start_interval if prompt else 0.0
         started = False
 
         def mark_started():
             nonlocal started
             started = True
+            if start_interval:
+                self._next_prompt_start = self.loop.time() + start_interval + random.uniform(0, start_interval / 3)
+
+        async def prepare_prompt():
+            from app.models import is_provider_disabled
+            from app.provider_safety import get_antigravity_cooldown
+
+            if (self.failure or generation != self.transport_generation
+                    or sid in self.uncertain_sessions or is_provider_disabled("antigravity")):
+                raise AcpSessionError("ACP session unavailable; no prompt submission")
+            if (cooldown := get_antigravity_cooldown()) is not None:
+                raise AcpQuotaCooldownError(message=cooldown["message"], until_ts=cooldown["until"])
+            if before_write is not None:
+                await before_write()
 
         try:
-            duration = self.request_timeout if timeout is None else timeout
-            async with asyncio.timeout(duration):
-                await self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
-                                  before_write=before_write, on_written=on_written, on_started=mark_started)
-                if not prompt:
-                    return await asyncio.shield(future)
+            # Pace only prompt writes. Cancellation, client responses and setup RPCs
+            # can still write while a prompt waits for its start time.
+            async with (self._prompt_start_lock if start_interval else nullcontext()):
+                delay = self._next_prompt_start - self.loop.time() if start_interval else 0
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                duration = self.request_timeout if timeout is None else timeout
+                async with asyncio.timeout(duration):
+                    await self._write(
+                        {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+                        before_write=prepare_prompt if prompt else before_write,
+                        on_written=on_written, on_started=mark_started,
+                    )
+                    if not prompt:
+                        return await asyncio.shield(future)
+            hard_deadline = (prompt_deadline if prompt_deadline is not None
+                             else self.loop.time() + self.prompt_max_timeout)
             async with asyncio.timeout_at(min(hard_deadline, self.loop.time() + self.prompt_idle_timeout)) as watchdog:
                 self._prompt_deadlines[sid] = (watchdog, hard_deadline)
                 return await asyncio.shield(future)
@@ -407,8 +440,10 @@ class AcpProfile:
             raise
         except asyncio.CancelledError:
             # A cancelled request future does not terminate an already written prompt.
-            if prompt and started and not future.done():
+            if prompt and started and not future.done() and generation == self.transport_generation:
                 self.uncertain_sessions.add(sid)
+                if not self.failure:
+                    self._late_prompts[request_id] = sid
             raise
         except TimeoutError:
             if not prompt or not started:
@@ -533,7 +568,7 @@ class AcpProfile:
                         self.uncertain_sessions.discard(late)
                         if late in self._quarantined_slots:
                             self._quarantined_slots.remove(late)
-                            self.turn_semaphore.release()
+                            self._release_turn_slot()
                         continue
                     future = self._pending.get(message.get("id"))
                     if future is None or future.done():
@@ -658,7 +693,7 @@ class AcpProfile:
                 await self.request("session/close", {"sessionId": sid}, timeout=2)
                 if sid in self._quarantined_slots:
                     self._quarantined_slots.remove(sid)
-                    self.turn_semaphore.release()
+                    self._release_turn_slot()
         except AcpError:
             # Optional close refusal cannot resurrect an already archived app
             # session. Remaining native memory is bounded by profile exit.
@@ -675,7 +710,7 @@ class AcpProfile:
             if sid not in self._quarantined_slots:
                 self.uncertain_sessions.discard(sid)
             self.models = set().union(*(self.published_models(v) for v in self.model_states.values()))
-            if close_idle_profile and not self.sessions and self.process is not None:
+            if close_idle_profile and not self.sessions and not self.active_turn_count and self.process is not None:
                 await self.close("ACP last owned session released")
 
     async def _drain_stderr(self):
@@ -685,7 +720,10 @@ class AcpProfile:
             pass
 
     async def close(self, reason):
-        self.failure = self.failure or reason
+        if not self.failure:
+            self.failure = reason
+            # A late exit from the dead transport may only revoke its own grants.
+            self.active_orchestra_mcp_sessions = set()
         for task in tuple(self.mux_idle_tasks.values()):
             if task is not asyncio.current_task():
                 task.cancel()
@@ -723,7 +761,7 @@ class AcpProfile:
                 os.close(self._lock_fd)
                 self._lock_fd = None
             for _ in self._quarantined_slots:
-                self.turn_semaphore.release()
+                self._release_turn_slot()
             self._quarantined_slots.clear()
 
 
