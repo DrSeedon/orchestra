@@ -1,9 +1,17 @@
 ---
 name: laptop-access
-description: Check the owner's laptop or its projects from the VPS through the reverse SSH tunnel.
+description: "Check the owner's laptop or its projects from the VPS through the reverse SSH tunnel. Когда использовать: при запросе на описанную здесь процедуру."
 ---
 
+> Контур Second Brain: Локальные адреса, переменные `CDP_HOST`/`CDP_TAB_FILE` и проверенный маршрут ноутбук↔VPS: `/opt/cog-second-brain/tools/browser-agent/README.md`. Сначала прочитать этот README; старые даты и пути задач ниже — контекст исходного проекта.
+
+
 # Laptop access
+
+## Gotchas
+
+- Read the active tunnel procedure. A missing reverse SSH listener is an access blocker.
+- Use only headless browser access. Keep the desktop and input devices untouched.
 
 The only route for platform agents is SSH through the reverse tunnel. The laptop maintains the
 connection to the VPS; its system-level `ssh-tunnel-vps.service` was checked active/running on
@@ -123,6 +131,7 @@ exists; the snapshot does not promise it is unchanged.
 | `Bashilov Story` | not found |
 | `Birusa2026` | directory |
 | `DefaultProjectUnity` | directory |
+| `POLUS` | not found |
 | `Test` | not found |
 | `WinterGame` | directory |
 

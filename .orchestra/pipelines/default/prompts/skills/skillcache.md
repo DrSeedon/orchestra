@@ -1,43 +1,46 @@
 ---
 name: skillcache
-description: "Self-learning SkillCache v1 protocol: capsule-first execution for Tier A/B read-only collectors (>= 5 deterministic steps), trace extraction, 2-gate counterexample qualification, and stale/deopt vN -> v(N+1) repair."
+description: "Самообучающийся SkillCache v1: сначала активная read-only капсула (capsule_run / orch-capsule-run exec) для Tier A/B рутин >=5 шагов, describe/list для схем, самосоздание по invocation_id, 2-гейтовая проверка (replay + secret_mask + контрпример) и саморемонт stale/deopt (vN -> v(N+1)). Когда использовать: при запросе на описанную здесь процедуру."
 ---
 
-# SkillCache v1 — Self-Learning Capsule Protocol
+# SkillCache v1 — самообучающийся протокол капсул
 
-## 4 Iron Laws
-1. **Capsule First (Tier A/B >= 5 steps):** Before executing a repetitive read-only skill with `>= 5` deterministic read/API/MCP/CLI calls, check `capsule_run` / `orch-capsule-run list` and run the active capsule (`orch-capsule-run exec <skill>`).
-2. **Self-Authoring from `invocation_id` Traces:** After cleanly executing a new `>= 5`-step deterministic read-only sequence manually, distill its fixed read plan + verification step into a SkillCache capsule manifest and read-only host source adapter. Never accept raw commands, URLs, paths, or credentials from model inputs.
-3. **Mandatory 2-Gate Qualification before `active`:**
-   - **Gate A (Replay + Redaction):** seccomp-jailed deterministic fixture replay (`app/skillcache/replay.py`) + `secret_mask` redaction check.
-   - **Gate B (Counterexample Mutation):** mutate dates, mailboxes, IDs, batches, or date windows; frozen prior outputs MUST fail verification (`verification_failed`) and live runs MUST recompute dynamic totals/checksums.
-4. **Self-Repair (`stale` / `deopt`) & Tier C Boundary:** When `status=stale` (`SKILL.md`/dependency `SHA-256` drift or MCP schema digest drift) or `deopt` occurs at step `k`, patch only step `k`, re-run 2-gate qualification, and bump `vN -> v(N+1)`.
-   - **Tier C Exclusion:** Pure creative, editorial, interview, or debate skills (`explainer-craft`, `grill-me`, `game-ui-design`, `codex-debate`, `teach-me`) MUST NEVER be baked into capsules.
+## Готовые команды из любого шелла (`$PATH`)
 
-## Ready-to-Use Shell CLI (`orch-capsule-run` in `$PATH`)
 ```sh
 orch-capsule-run list
 orch-capsule-run describe vps-health-preflight
 orch-capsule-run exec vps-health-preflight
 orch-capsule-run exec vps-health-preflight --in '{"query":{"units":["orchestra.service","kesha-bot-vps.service"],"include_sessions":true}}'
 ```
-- `list` and `describe` auto-discover `/home/kesha/orchestra/data/skillcache.json` and `data/orchestra.db` from any shell.
-- `exec <skill> [--in JSON]` runs any active `vps` capsule with smart defaults or validated `--in` arguments (`describe <skill>` shows exact schema & copy-paste MCP/CLI payloads).
-- MCP/proof-gated calls (`capsule_run` / `orch-capsule-run run|continue`) still require cryptographic session proof (`ORCHESTRA_SESSION_ID` + `ORCHESTRA_MCP_PROOF` or HMAC headers). Fallback cleanly to the raw `SKILL.md` whenever status is `unavailable`, `revoked`, `stale`, or `deopt`.
+- `list` и `describe` автоматически подхватывают `/home/kesha/orchestra/data/skillcache.json` и `data/orchestra.db`.
+- `describe <skill>` выводит полную схему `bindings` и готовые копипаст-примеры для CLI (`exec`) и MCP (`run`/`continue`).
+- `exec <skill> [--in JSON]` запускает любую активную read-only `vps`-капсулу; крипто-чек `run`/`continue` для MCP остаётся без изменений.
 
-## Active Capsule Pool (10 Read-Only Collectors)
-- `kesha-mail` (`inbox_digest`) — Mail.ru IMAP + Gmail read-only unread collection & verification
-- `direct-reports` (`reconcile_report`) — Yandex Direct daily vs period total reconciliation
-- `xiaomi-sleep` (`sleep_window`) — Xiaomi sleep-log & activity-log RHR median collector
-- `browser-control` (`inspect_page`) — Origin-pinned headless Chromium DOM structure check
-- `morning-digest` (`morning_collect`) — Mail, sleep, wellness courses & reminders morning collector
-- `wellness-dashboard` (`wellness_summary`) — Supplements, courses, low stock & sleep/RHR trends
-- `edo-1c-status` (`edo_readonly_status`) — Read-only 1C EDO DB, CryptoPro license, XML inbox & deadlines
-- `youtube-reader` (`youtube_metadata`) — oEmbed metadata & cached transcript/chapters collector
-- `vps-health-preflight` (`vps_preflight`) — Systemd units, RAM/RSS, disk, sessions & cut-risk preflight
-- `avito-stats` (`avito_inventory`) — Read-only Avito batch inventory, status counts & missing photos
+## 4 железных закона
 
-## Operator Qualification Command
-```sh
-orch-capsule-run qualify --scope vps --skill <skill>
-```
+1. **Сначала капсула (Tier A/B >= 5 шагов):** перед выполнением повторяющегося скилла из `>= 5` детерминированных чтений/API/MCP/CLI вызовов проверь `capsule_run` (у Кеши) или `orch-capsule-run list` / `orch-capsule-run exec <skill>` (в шелле).
+2. **Само-создание:** если прошёл новый повторяющийся read-only маршрут из `>= 5` детерминированных шагов вручную (`invocation_id`), оформи его в капсулу (`app/skillcache/pilots.py` + read-only `sources.py` + `fixtures.py`). Запрещено принимать команды, URL, пути и токены от модели.
+3. **Обязательный 2-гейтовый тест перед `active`:**
+   - **Гейт A (Replay + Redaction):** seccomp-песочница (`app/skillcache/replay.py`) + `secret_mask` без утечек ключей/токенов.
+   - **Гейт B (Контрпример с мутацией):** подмена даты/ящика/ID/батча/окна — замороженный ответ обязан упасть (`verification_failed`), динамический прогон обязан пересчитать итог и контрольную сумму SHA-256.
+4. **Само-ремонт (`stale` / `deopt`) и граница Tier C:** при `status=stale` (изменился `SHA-256` файла скилла или схем тулов) либо `deopt` на шаге `k` — почини только шаг `k`, перепрогони контрпример (`orch-capsule-run qualify --scope vps --skill <name>`) и подними версию `vN -> v(N+1)`. На `unavailable`/`revoked`/`stale`/`deopt` — откатывайся к обычному скиллу.
+   - **Граница Tier C:** чисто творческие, диалоговые и редакционные скиллы (`explainer-craft`, `grill-me`, `game-ui-design`, `codex-debate`, `teach-me`) в капсулы НЕ запекать!
+
+## Пул 10 квалифицированных капсул (`status=active`)
+
+- `kesha-mail` (`inbox_digest`) — Mail.ru IMAP + Gmail read-only сбор и проверка непрочитанных
+- `direct-reports` (`reconcile_report`) — Яндекс Директ: сверка дневных строк и общих итогов
+- `xiaomi-sleep` (`sleep_window`) — Xiaomi `sleep-log` и RHR медиана за окно дат
+- `browser-control` (`inspect_page`) — origin-pinned headless DOM-снимок без редиректов
+- `morning-digest` (`morning_collect`) — почта, сон, wellness-курсы и напоминания одним вызовом
+- `wellness-dashboard` (`wellness_summary`) — курсы БАД, остатки и тренды сна/пульса
+- `edo-1c-status` (`edo_readonly_status`) — строго read-only статус базы ЭДО/1С, лицензии, входящих XML и дедлайнов
+- `youtube-reader` (`youtube_metadata`) — oEmbed-метаданные и кешированный транскрипт/таймкоды
+- `vps-health-preflight` (`vps_preflight`) — сервисы systemd, RSS/RAM, диск, сессии и риск обрыва ходов
+- `avito-stats` (`avito_inventory`) — read-only опись лотов Авито, статусы и предупреждения без фото
+
+## Gotchas
+
+- `run`/`continue`/MCP require cryptographic session proof. The shell `exec` path takes validated schema inputs.
+- Freeze the old output in the mutation test and require `verification_failed` before confirming live recomputation. Manifest and capsule dependencies must match their digests.
