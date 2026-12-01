@@ -336,6 +336,7 @@ def test_antigravity_admits_bug_report_undelivered_and_cross_project_peer():
 
 
 def test_antigravity_mcp_server_name_is_stable_across_token_rotation():
+    import hashlib
     from app.backend_antigravity import AntigravityBackend
 
     b1 = object.__new__(AntigravityBackend)
@@ -344,6 +345,7 @@ def test_antigravity_mcp_server_name_is_stable_across_token_rotation():
     b2.app_session_id = "sess-2"
 
     assert b1._orchestra_mcp_name("tok-before-restart") == b1._orchestra_mcp_name("tok-after-restart")
+    assert b1._orchestra_mcp_name("tok-before-restart") == f"orchestra_{hashlib.sha256(b'sess-1').hexdigest()[:12]}"
     assert b1._orchestra_mcp_name("tok-1") != b2._orchestra_mcp_name("tok-1")
 
 
