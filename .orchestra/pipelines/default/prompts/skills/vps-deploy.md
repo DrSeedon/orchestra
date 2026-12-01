@@ -1,6 +1,6 @@
 ---
 name: vps-deploy
-description: "Deploy or restart the Orchestra service on its VPS, or update the owner's laptop checkout. Use only after the owner explicitly authorizes that exact deployment or restart."
+description: "Deploy or restart Orchestra on VPS or sync the laptop checkout. Use when asked to deploy, restart orchestra.service, or sync code."
 ---
 
 # Orchestra deployment
