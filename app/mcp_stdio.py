@@ -37,6 +37,7 @@ from mcp.types import CallToolResult, TextContent
 from app import bg_progress
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
+from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
 from app.tool_scoping import parse_disabled_tools, role_tool_names
 from app.tool_output_compactor import TOOL_RESULTS
 
@@ -68,6 +69,7 @@ PARENT_NAME = os.environ.get("PARENT_NAME", "")
 _INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "")
 _MCP_PROOF = os.environ.get("ORCHESTRA_MCP_PROOF", "")
 _ACP_MCP_GUARD = _cli_args.require_active_acp_turn
+_ACP_MCP_TOKEN = os.environ.get(ACP_MCP_TOKEN_ENV, "")
 ACCESS_MODE = os.environ.get("ORCHESTRA_ACCESS_MODE", "full").strip().lower()
 # Backend plants this nonce in our env. We write a proof file so Grok's same-name
 # MCP merge cannot pass off a foreign `orchestra` server as ours.
@@ -467,6 +469,8 @@ def _auth_headers() -> dict:
         headers["X-Orchestra-Session-Id"] = SESSION_ID
     if _MCP_PROOF:
         headers["X-Orchestra-Mcp-Proof"] = _MCP_PROOF
+    if _ACP_MCP_GUARD and _ACP_MCP_TOKEN:
+        headers[ACP_MCP_TOKEN_HEADER] = _ACP_MCP_TOKEN
     return headers
 
 

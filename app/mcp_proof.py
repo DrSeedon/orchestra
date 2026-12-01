@@ -27,6 +27,8 @@ from fastapi import Request
 
 PROOF_ENV = "ORCHESTRA_MCP_PROOF"
 PROOF_HEADER = "x-orchestra-mcp-proof"
+ACP_MCP_TOKEN_HEADER = "x-orchestra-acp-mcp-token"
+ACP_MCP_TOKEN_ENV = "ORCHESTRA_ACP_MCP_TOKEN"
 
 
 def issue_mcp_proof(session_id: str) -> str:

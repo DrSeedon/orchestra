@@ -699,6 +699,11 @@ async def test_other_session_updates_cannot_extend_idle_watchdog(stand):
     assert sum(row["method"] == "session/cancel" for row in stand.trace()) == 1
     assert not b._owner.uncertain_sessions
 
+def active_mcp_grant(backend):
+    registration = backend._owner.orchestra_mcp_registrations.get(backend.session_id)
+    return bool(registration and acp.orchestra_mcp_turn_active(*registration))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured,count", [(None, 4), ("5", 5), ("1", 1)])
 async def test_managed_profile_capacity_and_active_mcp_grants(stand, monkeypatch, configured, count):
@@ -715,18 +720,18 @@ async def test_managed_profile_capacity_and_active_mcp_grants(stand, monkeypatch
         await backend.send(owner_message("BLOCK"))
     await wait_prompt(stand, count)
     assert max(r["active_count"] for r in stand.trace() if r["method"] == "prompt_start") == count
-    assert all(acp.orchestra_mcp_turn_active(b.app_session_id) for b in managed[:count])
-    assert not acp.orchestra_mcp_turn_active("inactive")
-    assert all(not acp.orchestra_mcp_turn_active(b.app_session_id) for b in managed[count:])
+    assert all(active_mcp_grant(b) for b in managed[:count])
+    assert not acp.orchestra_mcp_turn_active("inactive", "unknown")
+    assert all(not active_mcp_grant(b) for b in managed[count:])
 
     if configured == "1":
         await managed[0].interrupt()
         await wait_prompt(stand, 2)
-        assert not acp.orchestra_mcp_turn_active(managed[0].app_session_id)
-        assert acp.orchestra_mcp_turn_active(managed[1].app_session_id)
+        assert not active_mcp_grant(managed[0])
+        assert active_mcp_grant(managed[1])
     for backend in managed:
         await backend.interrupt()
-        assert not acp.orchestra_mcp_turn_active(backend.app_session_id)
+        assert not active_mcp_grant(backend)
     if configured == "1":
         order = [r["method"] for r in stand.trace() if r["method"] in {"prompt_start", "prompt_end"}]
         assert order == ["prompt_start", "prompt_end"] * 2
@@ -734,10 +739,41 @@ async def test_managed_profile_capacity_and_active_mcp_grants(stand, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_managed_timeout_revokes_only_its_mcp_grant(stand):
+async def test_managed_timeout_revokes_only_its_mcp_grant(stand, monkeypatch):
+    from fastapi import FastAPI
+
     from app import db
+    from app.main import AuthMiddleware
+    from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER, issue_mcp_proof
+    from app.routes.system import antigravity_mcp_turn
 
     db.init_db()
+    monkeypatch.setattr(db, "get_session", lambda _: {"model": "antigravity/test"})
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.add_api_route("/api/antigravity/mcp-turn", antigravity_mcp_turn)
+
+    @app.get("/api/test-guarded")
+    async def guarded():
+        return {"ok": True}
+
+    def registrations():
+        return [r["params"]["mcpServers"][0] for r in stand.trace() if r["method"] == "session/new"]
+
+    def instance_token(server):
+        return next(e["value"] for e in server["env"] if e["name"] == ACP_MCP_TOKEN_ENV)
+
+    async def check(client, backend, instance, status):
+        headers = {
+            "Authorization": "Bearer " + os.environ["INTERNAL_TOKEN"],
+            "x-orchestra-session-id": backend.app_session_id,
+            "x-orchestra-mcp-proof": issue_mcp_proof(backend.app_session_id),
+            ACP_MCP_TOKEN_HEADER: instance,
+        }
+        for path in ("/api/antigravity/mcp-turn", "/api/test-guarded"):
+            response = await client.get(path, headers=headers)
+            assert response.status_code == status, (path, response.text)
+
     first, sibling = stand.backend(), stand.backend()
     first.app_session_id, sibling.app_session_id = "timed-out-app", "healthy-app"
     await first.connect()
@@ -751,12 +787,30 @@ async def test_managed_timeout_revokes_only_its_mcp_grant(stand):
     pid = owner.process.pid
     assert not end([event async for event in first.events()]).metadata["ok"]
     assert first.session_id in owner.uncertain_sessions
-    assert not acp.orchestra_mcp_turn_active(first.app_session_id)
-    assert acp.orchestra_mcp_turn_active(sibling.app_session_id)
+    assert not active_mcp_grant(first)
+    assert active_mcp_grant(sibling)
     assert not owner.failure and owner.process.pid == pid and not sibling._task.done()
+
+    old_native = first.session_id
+    original_server, sibling_server = registrations()
+    old_token = instance_token(original_server)
+    await first.send(owner_message("BLOCK"))
+    await wait_prompt(stand, 3)
+    new_server = registrations()[-1]
+    new_token = instance_token(new_server)
+    assert first.session_id != old_native and owner.process.pid == pid
+    assert old_native in owner.uncertain_sessions
+    assert new_server["name"] != original_server["name"] and new_token != old_token
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await check(client, first, new_token, 200)
+        await check(client, sibling, instance_token(sibling_server), 200)
+        await check(client, first, old_token, 403)
+        await check(client, first, "", 403)
+
+    await first.interrupt()
+    assert owner.process.pid == pid and active_mcp_grant(sibling)
     await sibling.interrupt()
     assert end(await turn(sibling, "sibling still healthy")).metadata["ok"]
-    assert owner.process.pid == pid
 
 
 @pytest.mark.asyncio
