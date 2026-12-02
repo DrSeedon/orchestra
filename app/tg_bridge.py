@@ -1153,6 +1153,19 @@ def _expandable_message(header: str, body: str) -> tuple[str, list]:
     return text, entities
 
 
+def _is_internal_chatter(log: dict, header: str | None) -> bool:
+    """Агентская/платформенная переписка (отчёты воркеров, [auto-report], broker,
+    [system]) — не речь оркестратора юзеру. Живой ответ юзеру (header None) и
+    передачи Кеши остаются отдельными сообщениями; остальное сворачивается в ⚙️."""
+    if header is None:
+        return False
+    return not header.startswith("🦜")
+
+
+def _chatter_line(header: str) -> str:
+    return _shorten(header, _ACTION_LINE_MAX)
+
+
 def _is_platform_text_message(log: dict) -> bool:
     detail = log.get("origin_detail")
     return (
@@ -3858,6 +3871,12 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 logger.warning(f"TG send photo failed: {e}")
                             continue
                         incoming_header, incoming_body = _incoming_message_parts(log, orch_name)
+                        if _is_internal_chatter(log, incoming_header):
+                            # V-1323: переписка агентов не раздувает топик — одна
+                            # компактная строка в живом ⚙️ вместо сообщения.
+                            turn.add(log["id"], _chatter_line(incoming_header))
+                            await _update_progress(turn, thread_id, orch_name)
+                            continue
                         if incoming_header is not None:
                             expanded_text, expanded_entities = _expandable_message(
                                 incoming_header, incoming_body,
@@ -3875,6 +3894,10 @@ async def stream_logs(orch_name: str, thread_id: int):
                         text = f"👤\n{incoming_body}"
                     elif t == "text" and _is_platform_text_message(log):
                         incoming_header, incoming_body = _incoming_message_parts(log, orch_name)
+                        if _is_internal_chatter(log, incoming_header):
+                            turn.add(log["id"], _chatter_line(incoming_header))
+                            await _update_progress(turn, thread_id, orch_name)
+                            continue
                         expanded_text, expanded_entities = _expandable_message(
                             incoming_header, incoming_body,
                         )
@@ -3912,24 +3935,12 @@ async def stream_logs(orch_name: str, thread_id: int):
                                  log.get("tool_use_id") or "")
                         turn.raw[log["id"]] = tool_body
                         turn.names[log["id"]] = tool_name
-                        parts = _send_message_parts(tool_name, tool_body)
-                        if parts is not None:
-                            # Что и кому написал агент — отдельным раскрываемым
-                            # сообщением; ⚙️ закрывается, чтобы порядок ленты не путался.
-                            await _update_progress(turn, thread_id, orch_name, force=True)
-                            dm_text, dm_ents = _expandable_message(*parts)
-                            if log["id"] not in _sent_messages:
-                                await _tg_send_safe(
-                                    config["group_id"], dm_text, thread_id,
-                                    entities=dm_ents, important=True,
-                                    telemetry_key=("stream", thread_id, log["id"], 0),
-                                )
-                                _sent_messages.add(log["id"])
-                            turn.new_block()
-                            await _mirror_send(
-                                orch_name, dm_text, entities=dm_ents, important=True,
-                            )
-                            continue
+                        # V-1323: send_message агента (оркестратор↔воркер) — строка
+                        # «✉️ → кому» в ⚙️, без отдельного сообщения со стеной текста.
+                        _sm = _send_message_parts(tool_name, tool_body)
+                        if _sm is not None:
+                            turn.add(log["id"], _chatter_line(_sm[0]),
+                                     log.get("tool_use_id") or "")
                         await _update_progress(turn, thread_id, orch_name)
                         continue
                     elif t == "tool_update":

@@ -5494,9 +5494,10 @@ class TestTurnFoldStream:
             },
         ]])
 
-        assert len(sent) == 1
-        assert not expandables
-        assert sent[0]["text"].startswith("📨")
+        # V-1323: отчёт воркера не шлёт отдельное сообщение — строка в ⚙️.
+        assert not sent
+        # единственное, что ушло, — компактная строка в ⚙️
+        assert len(expandables) == 1 and expandables[0].startswith("⚙️ 1 действие")
 
     @pytest.mark.asyncio
     async def test_compact_summary_text_uses_one_collapsed_message(self, tb, monkeypatch):
@@ -5513,9 +5514,9 @@ class TestTurnFoldStream:
             },
         ]])
 
-        assert len(sent) == 1
-        assert not expandables
-        assert sent[0]["text"].startswith("⚙ platform")
+        assert not sent
+        # единственное, что ушло, — компактная строка в ⚙️
+        assert len(expandables) == 1 and expandables[0].startswith("⚙️ 1 действие")
 
     @pytest.mark.asyncio
     async def test_owner_message_is_not_collapsed(self, tb, monkeypatch):
@@ -5823,20 +5824,18 @@ class TestSendMessageOwnBubble:
         return {"id": log_id, "type": "tool", "content": self._CALL + body}
 
     @pytest.mark.asyncio
-    async def test_full_text_and_addressee_in_own_expandable_message(self, tb, monkeypatch):
+    async def test_send_message_is_folded_into_progress_not_own_message(self, tb, monkeypatch):
         text = "решение владельца по развилке — " + "слово " * 40
         sent = await self._stream(tb, monkeypatch, [self._row(1, "agentic-compact", text)])
-        own = [m for m in sent if "agentic-compact" in m["text"].splitlines()[0]]
-        assert len(own) == 1
-        assert text.strip() in own[0]["text"]
-        assert any(e.type == "expandable_blockquote" for e in own[0]["entities"])
+        assert not [m for m in sent if text.strip() in m["text"]]
+        assert not [m for m in sent if m["text"].startswith("✉️")]
 
     @pytest.mark.asyncio
     async def test_replayed_log_row_does_not_duplicate_the_message(self, tb, monkeypatch):
         sent = await self._stream(
             tb, monkeypatch, [self._row(1, "w", "привет")], overload_mirror_once=True,
         )
-        assert len([m for m in sent if m["text"].startswith("✉️")]) == 1
+        assert not [m for m in sent if m["text"].startswith("✉️")]
 
     @pytest.mark.asyncio
     async def test_counter_equals_lines_of_the_current_block(self, tb, monkeypatch):
@@ -6018,3 +6017,12 @@ async def test_v681_rejected_video_album_is_resent_as_documents(tb, mp4_file):
         ["InputMediaVideo", "InputMediaVideo"],
         ["InputMediaDocument", "InputMediaDocument"],
     ]
+
+
+def test_internal_chatter_classification_v1323():
+    from app import tg_bridge as tb
+    assert not tb._is_internal_chatter({}, None)
+    assert not tb._is_internal_chatter({}, "🦜 kesha → orch")
+    assert tb._is_internal_chatter({}, "📨 worker → orch")
+    assert tb._is_internal_chatter({}, "⚙ platform · сводка: Orchestra")
+    assert len(tb._chatter_line("📨 " + "x" * 500)) <= tb._ACTION_LINE_MAX

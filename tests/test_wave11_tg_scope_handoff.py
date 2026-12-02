@@ -128,7 +128,9 @@ async def test_antigravity_stream_logs_uses_turnstate_and_drops_spam(monkeypatch
     joined = "\n".join(m["text"] for m in sent_messages)
     assert "🦜 kesha → seedon" in joined
     assert "Сводка почты" in joined
-    assert "✉️ → codex-worker" in joined
+    # V-1323: send_message воркеру свёрнут в ⚙️.
+    assert "✉️ → codex-worker" not in joined
+    assert "Проверь билд" not in joined
     assert "💬\nГотово, сводка обработана." in joined
     # Zero spam:
     assert "Let me inspect the repository carefully" not in joined
