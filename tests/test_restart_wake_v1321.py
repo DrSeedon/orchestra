@@ -285,6 +285,7 @@ async def test_restart_route_authorizes_orchestra_orchestrator_and_persists_wake
     monkeypatch.setattr(system_routes, "_signal_restart_and_disarm_on_failure", AsyncMock(return_value={"ok": True}))
     monkeypatch.setattr(system_routes, "_reopen_admission_if_still_alive", AsyncMock())
 
+    monkeypatch.setattr(system_routes, "RESTART_WAKE_DELAY_S", 60.0)
     app = FastAPI()
     app.include_router(system_routes.router)
     transport = httpx.ASGITransport(app=app)
@@ -330,6 +331,8 @@ async def test_restart_route_authorizes_orchestra_orchestrator_and_persists_wake
             assert plain.status_code == 200
             assert db.get_restart_orchestra_wake() is None
     finally:
+        for task in list(system_routes._restart_tasks):
+            task.cancel()
         await system_routes._abort_restart("test cleanup")
 
 
@@ -449,3 +452,63 @@ async def test_restart_orchestra_wake_survives_startup_cancellation(tmp_path, mo
     finally:
         for s in list(mgr.sessions.values()):
             await s.abort_unpublished()
+
+
+@pytest.mark.asyncio
+async def test_restart_orchestra_returns_promptly_without_waiting_on_callers_turn(tmp_path, monkeypatch):
+    """V-1324: the caller is the active turn; the HTTP answer must not wait for drain/flush."""
+    import time
+
+    db.init_db()
+    orch_scope = Path(temp_rules.ORCHESTRA_SCOPE)
+    _save_agy_session(orch_scope, sid="root-orch-id", name="Orchestra-orchestrator",
+                      status="running", is_orchestrator=True)
+    gate = asyncio.Event()
+    started = []
+
+    async def slow_restart(*args, **kwargs):
+        started.append(True)
+        await gate.wait()  # models a drain that never finishes while the caller's turn is open
+        return {"ok": True}
+
+    monkeypatch.setattr(system_routes, "restart_server", slow_restart)
+    monkeypatch.setattr(system_routes, "RESTART_WAKE_DELAY_S", 0.05)
+    app = FastAPI()
+    app.include_router(system_routes.router)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            t0 = time.monotonic()
+            resp = await client.post(
+                "/api/restart",
+                json={"wake_caller": True, "reason": "prompt"},
+                headers={"x-orchestra-session-id": "root-orch-id",
+                         "x-orchestra-mcp-proof": issue_mcp_proof("root-orch-id")},
+            )
+            assert time.monotonic() - t0 < 1.0
+            data = resp.json()
+            assert resp.status_code == 200 and data["scheduled"] is True and data["wake_scheduled"] is True
+            wake = db.get_restart_orchestra_wake()
+            assert wake and wake["wake_id"] == data["wake_id"] and wake["reason"] == "prompt"
+            await asyncio.sleep(0.2)
+            assert started  # restart proceeds detached after the response
+    finally:
+        gate.set()
+        for task in list(system_routes._restart_tasks):
+            task.cancel()
+        await system_routes._abort_restart("test cleanup")
+
+
+@pytest.mark.asyncio
+async def test_detached_restart_failure_clears_wake_marker(tmp_path, monkeypatch):
+    db.init_db()
+    orch_scope = Path(temp_rules.ORCHESTRA_SCOPE)
+    _save_agy_session(orch_scope, sid="root-orch-id", name="Orchestra-orchestrator",
+                      status="running", is_orchestrator=True)
+    monkeypatch.setattr(system_routes, "restart_server", AsyncMock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(system_routes, "RESTART_WAKE_DELAY_S", 0.01)
+    data = await system_routes._schedule_wake_restart(
+        {"session_id": "root-orch-id", "session_name": "Orchestra-orchestrator",
+         "scope": str(orch_scope), "reason": "x"})
+    assert db.get_restart_orchestra_wake()["wake_id"] == data["wake_id"]
+    await asyncio.sleep(0.2)
+    assert db.get_restart_orchestra_wake() is None

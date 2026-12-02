@@ -602,6 +602,13 @@ async def antigravity_readiness(context):
         ("" if available and credentials else "Antigravity cached credentials/catalog unknown; no probe performed"))
 
 
+def _steer_cancel_settle_s() -> float:
+    try:
+        return float(os.environ.get("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "20"))
+    except ValueError:
+        return 20.0
+
+
 class AntigravityBackend:
     foreground_capabilities = {
         "wire_version":1,"permissions":"native offered options","questions":"interaction_* single choice only",
@@ -1021,8 +1028,10 @@ class AntigravityBackend:
                 owns_session_lock = True
             recovering = self.session_id in self._owner.uncertain_sessions
             fresh_context = ""
-            if recovering and not explicit:
-                raise AcpSessionError("ACP recovery requires a new explicit user message")
+            # V-1324: every input here already passed ensure_interactive_input (user, verified
+            # child/peer/bg/restart), so any of them may recover a quarantined session.
+            if recovering:
+                explicit = True
             if explicit and (recovering or self._owner.recovery_cleanup_needed):
                 async with self._owner._setup_lock:
                     if self.session_id:
@@ -1223,7 +1232,7 @@ class AntigravityBackend:
                                 cancel_turn(self._owner, self._turn_id)
                                 await asyncio.sleep(0)
                                 try:
-                                    async with asyncio.timeout(5):
+                                    async with asyncio.timeout(_steer_cancel_settle_s()):
                                         await self._owner.notify("session/cancel", {"sessionId": self.session_id})
                                         result = await asyncio.shield(prompt_task)
                                 except Exception:
