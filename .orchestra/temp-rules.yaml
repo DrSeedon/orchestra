@@ -15,8 +15,8 @@ rules:
     ask for one sheet per set in one request, then cut it up if needed. Paid generators (OpenRouter via
     the websearch MCP `generate_image`, any API key of ours) are only a fallback: use them when the hub
     is unavailable, for a live chat reply that cannot wait about 40 seconds, or when the task data must
-    not leave our machines. Do not use the hub''s paid hub media service credits until the owner clarifies whose they
-    are.'
+    not leave our machines. Do not use the hub''s paid hub media service credits until the owner clarifies
+    whose they are.'
   reason: 'Owner decision 2026-10-22 23:51 KRS: katya-work showed that a hub Sol worker drew a 9-image
     sheet in 40 s with Codex''s built-in gpt-image-2 without our money; the owner ordered using it as
     much as possible instead of our paid generator, for any images and designs, as a permanent rule for
@@ -53,3 +53,22 @@ rules:
     the normal idlewatch-only policy then resumes.'
   reason: The owner explicitly allowed autonomous Orchestra restarts for this night only at 01:52 KRS.
     Apply a narrow morning expiry and preserve active work.
+- id: rule-709883f954
+  project: '*'
+  mode: review
+  expires_at: '2026-12-09T12:00:00+00:00'
+  targets:
+  - all
+  author: Orchestra-orchestrator
+  created_at: '2026-12-02T11:04:57.600594+00:00'
+  text: '1-week own-subscriptions-first trial (2026-12-02 to 2026-12-09, owner decision): Avoid spawning
+    MultiCode Hub workers (hubsol/hubastra/hubneon/hubhydrogen) for normal work — use Hub ONLY for genuinely
+    urgent tasks or when local pools are blocked. Run all regular workers on our own subscriptions first:
+    local Antigravity Gemini ($100 5x, unlimited concurrency: agy-hydrogen / agy-hydrogen-med / agy-flash),
+    local Antigravity 3P Claude 5.5 pool (agy-sonnet / agy-opus while 3p-weekly < 70% for complex texts,
+    UI/UX, architecture and tough bugs), and local Codex Plus ($20: gpt-6-luna for all crons/watchdogs/routine;
+    gpt-6.2-sol medium sparingly for local coding).'
+  reason: 'Owner decision 2026-12-02 18:04 KRS: run a 1-week trial living primarily on our own $100 5x
+    Antigravity (Gemini + 3P Claude 5.5) and $20 Codex Plus subscriptions; reserve MultiCode Hub workers
+    strictly for urgent tasks.'
+  failure_bucket: model
