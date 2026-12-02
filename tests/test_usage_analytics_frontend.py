@@ -917,7 +917,7 @@ def test_hub_pool_card_and_worker_badge_code_exist():
     assert "if (isHubModel(s.model)) meta.appendChild(hubBadge());" in APP_JS.read_text()
 
 
-def test_gemini_web_pool_compact_and_details(browser):
+def test_gemini_web_is_removed_from_usage_bar_and_details(browser):
     page = _page(browser, width=390)
     page.evaluate("document.body.insertAdjacentHTML('afterbegin', '<div id=usage-bar></div>'); window.Connection={ownsErrors:()=>false}; window._o={}; window._showCost=true;")
     page.add_script_tag(path=str(USAGE_JS))
@@ -929,15 +929,9 @@ def test_gemini_web_pool_compact_and_details(browser):
         ]}};
         renderUsageBar();
     }""")
-    compact = page.locator('[data-usage-compact-provider="gemini-web"]')
-    expect(compact).to_contain_text('2/3')
-    expect(compact.locator('.usage-gemini-account')).to_have_count(3)
-    expect(compact).to_contain_text('#1 the…ool')
+    expect(page.locator('[data-usage-compact-provider="gemini-web"]')).to_have_count(0)
+    expect(page.locator('#usage-bar')).not_to_contain_text('Gemini Web')
     page.locator('#usage-info-btn').click()
-    details = page.locator('[data-usage-provider="gemini-web"]')
-    expect(details).to_contain_text('chat-one')
-    expect(details).to_contain_text('gemini-flash')
-    expect(details).to_contain_text('OK/Err: 4/0')
-    expect(details).to_contain_text('cookies_expired')
+    expect(page.locator('[data-usage-provider="gemini-web"]')).to_have_count(0)
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.close()

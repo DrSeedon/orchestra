@@ -33,18 +33,20 @@ function _antigravityUsageBuckets() {
     const quota = _usageData?.antigravity || {};
     const quota5h = _usageData?.antigravity_5h || {};
     return [
-        ['gemini-weekly', 'gemini-5h', 'Gemini', 'antigravity_gemini'],
-        ['gemini-argon-wtu-weekly', 'gemini-argon-wtu-5h', 'Argon', 'antigravity_argon'],
-        ['3p-weekly', '3p-5h', 'Claude/3P', 'antigravity_3p'],
-    ].map(([id, id5h, label, provider]) => ({
-        id, label, provider,
+        ['gemini-weekly', 'gemini-5h', 'Gemini', 'antigravity_gemini', 'gemini'],
+        ['3p-weekly', '3p-5h', 'Claude/3P', 'antigravity_3p', '3p'],
+    ].map(([id, id5h, label, provider, tone]) => ({
+        id, label, provider, tone,
         windows: [
-            ...(provider !== 'antigravity_argon' || quota5h[id5h] ? [{
-                key: id5h, period: '5h', sample: _antigravityWindow(quota5h[id5h], 300),
-            }] : []),
+            {key: id5h, period: '5h', sample: _antigravityWindow(quota5h[id5h], 300)},
             {key: id, period: '7d', sample: _antigravityWindow(quota[id], 10080)},
         ],
     }));
+}
+function _hasAntigravityUsage() {
+    return Boolean(_usageData) && !_isProviderDisabled('antigravity')
+        && (Object.prototype.hasOwnProperty.call(_usageData, 'antigravity')
+            || Object.prototype.hasOwnProperty.call(_usageData, 'antigravity_5h'));
 }
 function _formatShortCountdown(isoStr) {
     const raw = _resetCountdown(isoStr);
@@ -92,17 +94,17 @@ function _antigravityReset(sample) {
         : '';
 }
 
-function _antigravityCompactWindow(key, period, sample, sample5h = null) {
-    if (!sample) return `<span>${T('no data')}</span>`;
+function _antigravityCompactWindow(key, period, sample) {
     const gate = _usageData?.antigravity_gate?.[key];
-    const windowMs = 7 * 86400000;
+    const windowMs = period === '5h' ? 5 * 3600000 : 7 * 86400000;
     const normNum = sample.resets_at ? _resetPctNum(sample.resets_at, windowMs) : null;
     const normPct = normNum != null ? Math.round(normNum) : null;
     const utilPct = Math.round(Number(sample.utilization) || 0);
     const shortReset = _formatShortCountdown(sample.resets_at);
     const isBlocked = gate?.state === 'blocked';
     const barColor = isBlocked ? '#f87171' : _usageColor(sample.utilization, normNum);
-    const normHtml = (utilPct > 5 || isBlocked) && normPct != null
+    const showNorm = period === '7d' && (utilPct > 5 || isBlocked) && normPct != null;
+    const normHtml = showNorm
         ? `<span class="usage-norm">(${T('norm {pct}%', {pct: normPct})})</span>`
         : '';
     const resetHtml = shortReset
@@ -119,17 +121,28 @@ function _antigravityCompactWindow(key, period, sample, sample5h = null) {
             norm: normPct != null ? normPct : '—',
         }));
     } else if (normPct != null) {
-        tipParts.push(T('Weekly pace OK ({util}% vs norm {norm}%).', {util: utilPct, norm: normPct}));
+        tipParts.push(`${period}: ${utilPct}% (${T('norm {pct}%', {pct: normPct})})`);
     }
     if (shortReset) tipParts.push(`${T('Reset in')}: ${shortReset}`);
-    if (sample5h) {
-        const u5 = Math.round(Number(sample5h.utilization) || 0);
-        const r5 = _formatShortCountdown(sample5h.resets_at);
-        tipParts.push(`5h: ${u5}%${r5 ? ` (${r5})` : ''}`);
+    return `<span class="usage-agy-win" data-agy-window="${key}" title="${escHtml(tipParts.join(' · '))}">`
+        + `<span class="usage-win-label">${period}</span>`
+        + `${_miniBar(sample.utilization, barColor, 0, 44)}${normHtml}${resetHtml}${stopHtml}</span>`;
+}
+
+function _antigravityCompactBucket(bucket) {
+    const w5h = bucket.windows.find(w => w.period === '5h');
+    const w7d = bucket.windows.find(w => w.period === '7d');
+    const chunks = [];
+    if (w5h?.sample) chunks.push(_antigravityCompactWindow(w5h.key, '5h', w5h.sample));
+    if (w7d?.sample) chunks.push(_antigravityCompactWindow(w7d.key, '7d', w7d.sample));
+    else if (w5h?.sample) {
+        chunks.push(`<span class="usage-agy-win" data-agy-window="${w7d.key}"><span class="usage-win-label">7d</span><span class="usage-no-data">${T('no data')}</span></span>`);
     }
-    return `<span data-agy-window="${key}" title="${escHtml(tipParts.join(' · '))}">${_miniBar(
-        sample.utilization, barColor, 0, 23,
-    )}${normHtml}${resetHtml}${stopHtml}</span>`;
+    const body = chunks.length
+        ? chunks.join('<span class="usage-win-sep" aria-hidden="true"></span>')
+        : `<span class="usage-no-data">${T('no data')}</span>`;
+    return `<span class="usage-agy-bucket usage-agy-bucket-${bucket.tone}" data-antigravity-bucket="${bucket.id}">`
+        + `<span class="usage-agy-bucket-name">${bucket.label}</span>${body}</span>`;
 }
 
 let _usageFetchPromise = null;
@@ -333,13 +346,13 @@ function _etaToLimit(currentPct, isoStr, windowMs) {
     return `<span style="color:${color}">${T('⏳{label}', {label})}</span>`;
 }
 
-function _miniBar(pct, color, lockedPct = 0, width = 80) {
+function _miniBar(pct, color, lockedPct = 0, width = 64) {
     const formatted = _formatPercent(pct);
     const locked = Math.min(Math.max(Number(lockedPct) || 0, 0), Math.max(0, 100 - Number(formatted)));
     const lock = locked > 0.05
         ? `<span data-week-lock-segment="true" style="position:absolute;right:0;top:0;width:${locked}%;height:100%;background:repeating-linear-gradient(135deg,#475569 0 2px,#1e293b 2px 4px)"></span>`
         : '';
-    return `<span style="display:inline-flex;align-items:center;gap:4px"><span style="position:relative;display:inline-block;width:${width}px;height:6px;border-radius:3px;background:rgba(51,65,85,0.5);overflow:hidden;vertical-align:middle"><span style="display:block;width:${Math.min(Number(formatted), 100)}%;height:100%;border-radius:3px;background:${color}"></span>${lock}</span><span style="color:var(--ink);font-weight:600">${formatted}%</span></span>`;
+    return `<span class="usage-minibar" style="display:inline-flex;align-items:center;gap:5px"><span style="position:relative;display:inline-block;width:${width}px;height:6px;border-radius:999px;background:rgba(51,65,85,0.68);box-shadow:inset 0 1px 2px rgba(0,0,0,0.35);overflow:hidden;vertical-align:middle"><span style="display:block;width:${Math.min(Number(formatted), 100)}%;height:100%;border-radius:999px;background:${color};transition:width 0.25s ease"></span>${lock}</span><span class="usage-pct" style="color:var(--ink-strong);font-weight:700;font-variant-numeric:tabular-nums">${formatted}%</span></span>`;
 }
 
 // One source with the Telegram card: `quota_headroom` from /api/usage (_quota_headroom).
@@ -391,36 +404,17 @@ function _usageFreshnessHtml() {
 }
 
 function _renderUsageBarShell(bar, groups) {
+    const warnHtml = (_usageError && !Connection.ownsErrors())
+        ? `<span style="color:var(--warn)" title="${T('Using cached data')}">⚠️</span>`
+        : '';
     bar.innerHTML = `<div class="usage-limits">${groups.join('')}</div>`
-        + `<div class="usage-actions">${_usageFreshnessHtml()}`
+        + `<div class="usage-actions">${warnHtml}${_usageFreshnessHtml()}`
         + `<span id="usage-info-btn" title="${T('Usage details and history')}">ⓘ</span></div>`;
 }
 
 function _isProviderDisabled(p) {
     return Array.isArray(_usageData && _usageData.disabled_providers)
         && _usageData.disabled_providers.includes(p);
-}
-
-function _geminiWebStatus(account) {
-    return {ok: T('OK'), ready: T('Ready'), error: T('Error')}[account.status] || T('Ready');
-}
-
-function _geminiWebDot(account) {
-    const color = {ok: 'var(--ok)', ready: 'var(--ink-dim)', error: 'var(--danger)'}[account.status] || 'var(--ink-dim)';
-    return `<span style="color:${color}" title="${escHtml(_geminiWebStatus(account))}">●</span>`;
-}
-
-function _geminiWebDetails(pool) {
-    if (!pool) return '';
-    return '<section data-usage-provider="gemini-web" style="min-width:0">'
-        + '<div style="color:var(--provider-gemini-web);font-weight:700">Gemini Web '
-        + `${Number(pool.usable) || 0}/${Number(pool.total) || 0}</div>`
-        + (pool.accounts || []).map(a => '<div class="usage-gemini-detail">'
-            + `<b>#${Number(a.slot)} ${escHtml(a.label)}</b> ${_geminiWebDot(a)} ${escHtml(_geminiWebStatus(a))}`
-            + `<div>${T('Bound sessions')}: ${escHtml((a.sessions || []).join(', ') || '—')}</div>`
-            + `<div>${T('Last model')}: ${escHtml(a.last_model || '—')}</div>`
-            + `<div>OK/Err: ${Number(a.requests_ok) || 0}/${Number(a.requests_failed) || 0}</div>`
-            + (a.last_error ? `<div>${escHtml(a.last_error)}</div>` : '') + '</div>').join('') + '</section>';
 }
 
 function renderUsageBar() {
@@ -435,7 +429,7 @@ function renderUsageBar() {
                 bar.style.display = 'none';
                 return;
             }
-            bar.style.cssText = 'display:flex;align-items:center;padding:0 12px;height:28px;background:var(--surface);border-bottom:1px solid rgba(30,41,59,0.5);font-size:11px;color:var(--warn);flex-shrink:0';
+            bar.style.cssText = 'display:flex;align-items:center;padding:0 12px;height:28px;background:var(--surface);border-bottom:1px solid rgba(51,65,85,0.55);font-size:11px;color:var(--warn);flex-shrink:0';
             bar.textContent = T('⚠ Usage unavailable');
         } else {
             bar.innerHTML = '';
@@ -443,58 +437,112 @@ function renderUsageBar() {
         }
         return;
     }
-    bar.style.cssText = 'display:flex;align-items:flex-start;gap:10px;padding:4px 12px;min-height:28px;height:auto;background:var(--surface);border-bottom:1px solid rgba(30,41,59,0.5);font-size:11px;color:var(--ink-muted);flex-shrink:0;overflow:visible;white-space:nowrap;cursor:pointer';
+    bar.style.cssText = 'display:flex;align-items:flex-start;gap:8px;padding:5px 12px;min-height:32px;height:auto;background:var(--surface);border-bottom:1px solid rgba(51,65,85,0.55);font-size:11px;color:var(--ink-muted);flex-shrink:0;overflow:visible;white-space:nowrap;cursor:pointer';
     bar.title = T('Click to refresh usage data');
 
     const a = _usageData.anthropic || {};
     const cx = _usageData.codex || {};
     const gx = _usageData.grok || null;
+    const or = _usageData.openrouter || null;
     const groups = [];
-    const claudeParts = [];
 
-    if (_usageError && !Connection.ownsErrors()) {
-        claudeParts.push(`<span style="color:var(--warn)" title="${T('Using cached data')}">⚠️</span>`);
-    }
-
-    const fh = a.five_hour;
-    if (fh) {
-        const rpNum = _resetPctNum(fh.resets_at, 5 * 3600000);
-        const c = _usageColor(fh.utilization, rpNum);
-        const rp = rpNum != null ? ` <span style="color:var(--ink-dim)">(${_resetPctText(rpNum)}%)</span>` : '';
-        const cd = _resetCountdown(fh.resets_at);
-        const release = '';
-        const lock = _weekLockInfo();
-        claudeParts.push(`<span style="display:inline-flex;align-items:center;gap:3px">${T('5h')}: ${_miniBar(fh.utilization, c, lock ? lock.locked : 0)}${lock ? _weekLockLabel(lock) : ''}${rp}${cd ? ` <span style="color:var(--ink-dim)">${cd}</span>` : ''}${release ? ` <span style="font-size:10px">·</span> ${release}` : ''}</span>`);
-    }
-    const sd = a.seven_day;
-    if (sd) {
-        const rpNum = _resetPctNum(sd.resets_at, 7 * 86400000);
-        const c = _usageColor(sd.utilization, rpNum);
-        const rp = rpNum != null ? ` <span style="color:var(--ink-dim)">(${_resetPctText(rpNum)}%)</span>` : '';
-        const cd = _resetCountdown(sd.resets_at);
-        const release = _quotaMapLaneStatusText(sd, 'anthropic');
-        const headroom = _quotaMapLaneHeadroomText(sd, 'anthropic');
-        claudeParts.push(`<span style="display:inline-flex;align-items:center;gap:3px">${T('7d')}: ${_miniBar(sd.utilization, c)}${rp}${cd ? ` <span style="color:var(--ink-dim)">${cd}</span>` : ''}${headroom ? ` <span style="font-size:10px">·</span> <span data-quota-headroom="true">${headroom}</span>` : release ? ` <span style="font-size:10px">·</span> ${release}` : ''}</span>`);
-    }
-    if (!_isProviderDisabled('claude') && claudeParts.length) {
+    const _renderCompactProvider = (provider) => {
+        const meta = _PROVIDER_META[provider.id];
+        const color = _usageProviderAccent(provider.id);
+        const title = T(provider.compactTitle || meta.compactTitle || meta.title);
+        const titleHtml = `<span class="usage-provider-title" style="color:${color}">`
+            + `<span class="usage-provider-dot" style="background:${color}" aria-hidden="true"></span>${title}</span>`;
+        if (!provider.windows.length) {
+            groups.push(
+                `<span class="usage-provider-group" data-usage-compact-provider="${provider.id}">`
+                + titleHtml
+                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
+                + '</span>',
+            );
+            return;
+        }
+        const providerParts = [];
+        for (const item of provider.windows) {
+            const window = item.window;
+            const windowMs = window.window_minutes * 60000;
+            const rpNum = _resetPctNum(window.resets_at, windowMs);
+            const c = _usageColor(window.utilization, rpNum);
+            const utilRounded = Math.round(Number(window.utilization) || 0);
+            if (provider.id === 'codex') {
+                const showPrefix = provider.windows.length > 1 || Number(window.window_minutes) === 300;
+                const prefixHtml = showPrefix
+                    ? `<span class="usage-win-label">${windowLabel(window.window_minutes)}</span>`
+                    : '';
+                const normPct = rpNum != null ? Math.round(rpNum) : null;
+                const normHtml = normPct != null && (utilRounded > 5 || showPrefix)
+                    ? `<span class="usage-norm">(${T('norm {pct}%', {pct: normPct})})</span>`
+                    : '';
+                const shortCd = _formatShortCountdown(window.resets_at);
+                const release = _quotaMapLaneRelease(window, provider.bucketId);
+                const isBlocked = release.status === 'opens_in' || release.status === 'at_reset';
+                const stopHtml = isBlocked
+                    ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-workers-stop" data-quota-blocked="true">${T('workers paused')}</span>`
+                    : '';
+                const tip = isBlocked
+                    ? T('Over weekly pace ({util}% vs norm {norm}%). Ordinary workers wait for pace to cool down; orchestrators & Kesha work normally.', {
+                        util: utilRounded, norm: normPct != null ? normPct : '—',
+                    })
+                    : (normPct != null ? T('Weekly pace OK ({util}% vs norm {norm}%).', {util: utilRounded, norm: normPct}) : '');
+                providerParts.push(
+                    `<span class="usage-win-item" title="${escHtml(tip)}">${prefixHtml}${_miniBar(window.utilization, isBlocked ? '#f87171' : c, 0, 56)}${normHtml}`
+                    + `${shortCd ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-reset-time">${shortCd}</span>` : ''}${stopHtml}</span>`,
+                );
+                continue;
+            }
+            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+            const cd = _resetCountdown(window.resets_at);
+            const release = _quotaMapLaneStatusText(window, provider.bucketId);
+            const headroom = _quotaMapLaneHeadroomText(window, provider.bucketId);
+            const label = windowLabel(window.window_minutes);
+            providerParts.push(
+                `<span class="usage-win-item"><span class="usage-win-label">${label}</span>${_miniBar(window.utilization, c, 0, 56)}${rp}`
+                + `${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}`
+                + `${headroom ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span data-quota-headroom="true">${headroom}</span>` : release ? `<span class="usage-agy-sep" aria-hidden="true">·</span>${release}` : ''}</span>`,
+            );
+        }
         groups.push(
-            '<span class="usage-provider-group" data-usage-compact-provider="claude">'
-            + `<span class="usage-provider-title" style="color:${_usageProviderAccent('claude')};font-weight:600">Claude</span>`
-            + `<span class="usage-provider-values">${claudeParts.join('')}</span>`
+            `<span class="usage-provider-group" data-usage-compact-provider="${provider.id}">`
+            + titleHtml
+            + `<span class="usage-provider-values">${providerParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
             + '</span>',
+        );
+    };
+
+    // 1st: Antigravity (Gemini + visually distinct Claude/3P)
+    if (_hasAntigravityUsage()) {
+        const parts = _antigravityUsageBuckets().map(_antigravityCompactBucket);
+        groups.push(
+            '<span class="usage-provider-group" data-usage-compact-provider="antigravity">'
+            + '<span class="usage-provider-title" style="color:var(--provider-google-antigravity)">'
+            + '<span class="usage-provider-dot" style="background:var(--provider-google-antigravity)" aria-hidden="true"></span>Antigravity</span>'
+            + `<span class="usage-provider-values">${parts.join('')}</span></span>`,
         );
     }
 
-    const or = _usageData.openrouter || null;
+    // 2nd: Codex (and Codex Spark when present)
+    const codexProviders = [
+        {id:'codex', bucketId:'codex', windows:_usageProviderWindows('codex', cx)},
+        {id:'codex-spark', bucketId:'codex_spark', windows:_usageProviderWindows('codex', cx.spark), compactTitle:'Codex Spark'},
+    ].filter(provider => !_isProviderDisabled('codex') && provider.windows.length);
+    for (const provider of codexProviders) _renderCompactProvider(provider);
+
+    // 3rd: OpenRouter
     if (or && !_isProviderDisabled('harness')) {
         const accent = 'var(--provider-openrouter)';
+        const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
+            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${T('OpenRouter')}</span>`;
         if (!or.available) {
             // #368: недоступный счётчик — явное «нет данных», не ноль: ноль
             // читается как «квота свободна».
             groups.push(
-                `<span class="usage-provider-group" data-usage-compact-provider="openrouter">`
-                + `<span class="usage-provider-title" style="color:${accent};font-weight:600">OpenRouter</span>`
-                + `<span class="usage-provider-values"><span style="color:var(--ink-dim)">${_usageNoDataLabel()}</span></span>`
+                '<span class="usage-provider-group" data-usage-compact-provider="openrouter">'
+                + titleHtml
+                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
                 + '</span>',
             );
         } else {
@@ -506,99 +554,52 @@ function renderUsageBar() {
             const util = Math.round(used / dailyLimit * 1000) / 10;
             const c = _usageColor(util, null);
             const resetIso = new Date(Date.now() + 86400000).toISOString().slice(0, 13) + ':00:00Z';
-            const cd = _resetCountdown(resetIso);
+            const cd = _formatShortCountdown(resetIso);
             groups.push(
-                `<span class="usage-provider-group" data-usage-compact-provider="openrouter">`
-                + `<span class="usage-provider-title" style="color:${accent};font-weight:600">${T('OpenRouter')}</span>`
-                + `<span class="usage-provider-values"><span style="display:inline-flex;align-items:center;gap:3px">${T('daily')}: ${_miniBar(util, c)} <span style="color:var(--ink-dim)">${used}/${dailyLimit}</span>${cd ? ` <span style="color:var(--ink-dim)">${cd}</span>` : ''}</span> <span style="display:inline-flex;align-items:center;gap:3px">${T('minute')}: <span style="color:${(m.count || 0) >= minuteLimit ? '#f87171' : '#94a3b8'}">${m.count || 0}/${minuteLimit}</span></span></span>`
-                + '</span>',
+                '<span class="usage-provider-group" data-usage-compact-provider="openrouter">'
+                + titleHtml
+                + '<span class="usage-provider-values">'
+                + `<span class="usage-win-item"><span class="usage-win-label">${T('daily')}</span>${_miniBar(util, c, 0, 48)}<span class="usage-or-count">${used}/${dailyLimit}</span>${cd ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-reset-time">${cd}</span>` : ''}</span>`
+                + '<span class="usage-win-sep" aria-hidden="true"></span>'
+                + `<span class="usage-win-item"><span class="usage-win-label">${T('minute')}</span><span class="usage-or-minute" style="color:${(m.count || 0) >= minuteLimit ? 'var(--danger-soft)' : 'var(--ink-body)'}">${m.count || 0}/${minuteLimit}</span></span>`
+                + '</span></span>',
             );
         }
     }
 
-    const compactProviders = [
-        {id:'codex', bucketId:'codex', windows:_usageProviderWindows('codex', cx)},
-        {id:'codex-spark', bucketId:'codex_spark', windows:_usageProviderWindows('codex', cx.spark), compactTitle:'Codex Spark'},
-        {id:'grok', bucketId:'grok', windows:_usageProviderWindows('grok', gx), showUnavailable:true},
-    ].filter(provider => !_isProviderDisabled(provider.id === 'codex-spark' ? 'codex' : provider.id)
-        && (provider.windows.length || provider.showUnavailable));
-    if (compactProviders.length) {
-        for (const provider of compactProviders) {
-            const meta = _PROVIDER_META[provider.id];
-            const color = _usageProviderAccent(provider.id);
-            const providerParts = [];
-            if (!provider.windows.length) {
-                groups.push(
-                    `<span class="usage-provider-group" data-usage-compact-provider="${provider.id}">`
-                    + `<span class="usage-provider-title" style="color:${color};font-weight:600">${T(provider.compactTitle || meta.compactTitle || meta.title)}</span>`
-                    + `<span class="usage-provider-values"><span style="color:var(--ink-dim)">${_usageNoDataLabel()}</span></span>`
-                    + '</span>'
-                );
-                continue;
-            }
-            for (const item of provider.windows) {
-                const window = item.window;
-                const windowMs = window.window_minutes * 60000;
-                const rpNum = _resetPctNum(window.resets_at, windowMs);
-                const c = _usageColor(window.utilization, rpNum);
-                const utilRounded = Math.round(Number(window.utilization) || 0);
-                if (provider.id === 'codex') {
-                    const showPrefix = provider.windows.length > 1 || Number(window.window_minutes) === 300;
-                    const prefix = showPrefix ? `${windowLabel(window.window_minutes)}: ` : '';
-                    const normPct = rpNum != null ? Math.round(rpNum) : null;
-                    const normHtml = normPct != null && (utilRounded > 5 || showPrefix)
-                        ? ` <span class="usage-norm">(${T('norm {pct}%', {pct: normPct})})</span>`
-                        : '';
-                    const shortCd = _formatShortCountdown(window.resets_at);
-                    const release = _quotaMapLaneRelease(window, provider.bucketId);
-                    const isBlocked = release.status === 'opens_in' || release.status === 'at_reset';
-                    const stopHtml = isBlocked
-                        ? ` <span style="font-size:10px">·</span> <span class="usage-workers-stop" data-quota-blocked="true">${T('workers paused')}</span>`
-                        : '';
-                    const tip = isBlocked
-                        ? T('Over weekly pace ({util}% vs norm {norm}%). Ordinary workers wait for pace to cool down; orchestrators & Kesha work normally.', {
-                            util: utilRounded, norm: normPct != null ? normPct : '—',
-                        })
-                        : (normPct != null ? T('Weekly pace OK ({util}% vs norm {norm}%).', {util: utilRounded, norm: normPct}) : '');
-                    providerParts.push(`<span style="display:inline-flex;align-items:center;gap:4px" title="${escHtml(tip)}">${prefix}${_miniBar(window.utilization, isBlocked ? '#f87171' : c)}${normHtml}${shortCd ? ` <span style="font-size:10px">·</span> <span style="color:var(--ink-dim)">${shortCd}</span>` : ''}${stopHtml}</span>`);
-                    continue;
-                }
-                const rp = rpNum != null ? ` <span style="color:var(--ink-dim)">(${_resetPctText(rpNum)}%)</span>` : '';
-                const cd = _resetCountdown(window.resets_at);
-                const release = _quotaMapLaneStatusText(window, provider.bucketId);
-                const headroom = _quotaMapLaneHeadroomText(window, provider.bucketId);
-                const label = windowLabel(window.window_minutes);
-                providerParts.push(`<span style="display:inline-flex;align-items:center;gap:3px">${label}: ${_miniBar(window.utilization, c)}${rp}${cd ? ` <span style="color:var(--ink-dim)">${cd}</span>` : ''}${headroom ? ` <span style="font-size:10px">·</span> <span data-quota-headroom="true">${headroom}</span>` : release ? ` <span style="font-size:10px">·</span> ${release}` : ''}</span>`);
-            }
-            groups.push(
-                `<span class="usage-provider-group" data-usage-compact-provider="${provider.id}">`
-                + `<span class="usage-provider-title" style="color:${color};font-weight:600">${T(provider.compactTitle || meta.compactTitle || meta.title)}</span>`
-                + `<span class="usage-provider-values">${providerParts.join('')}</span>`
-                + '</span>',
-            );
-        }
+    // Secondary / optional providers (shown only when enabled)
+    const claudeParts = [];
+    const fh = a.five_hour;
+    if (fh) {
+        const rpNum = _resetPctNum(fh.resets_at, 5 * 3600000);
+        const c = _usageColor(fh.utilization, rpNum);
+        const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+        const cd = _resetCountdown(fh.resets_at);
+        const lock = _weekLockInfo();
+        claudeParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('5h')}</span>${_miniBar(fh.utilization, c, lock ? lock.locked : 0, 56)}${lock ? _weekLockLabel(lock) : ''}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+    }
+    const sd = a.seven_day;
+    if (sd) {
+        const rpNum = _resetPctNum(sd.resets_at, 7 * 86400000);
+        const c = _usageColor(sd.utilization, rpNum);
+        const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+        const cd = _resetCountdown(sd.resets_at);
+        const release = _quotaMapLaneStatusText(sd, 'anthropic');
+        const headroom = _quotaMapLaneHeadroomText(sd, 'anthropic');
+        claudeParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('7d')}</span>${_miniBar(sd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}${headroom ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span data-quota-headroom="true">${headroom}</span>` : release ? `<span class="usage-agy-sep" aria-hidden="true">·</span>${release}` : ''}</span>`);
+    }
+    if (!_isProviderDisabled('claude') && claudeParts.length) {
+        const claudeColor = _usageProviderAccent('claude');
+        groups.push(
+            '<span class="usage-provider-group" data-usage-compact-provider="claude">'
+            + `<span class="usage-provider-title" style="color:${claudeColor}"><span class="usage-provider-dot" style="background:${claudeColor}" aria-hidden="true"></span>Claude</span>`
+            + `<span class="usage-provider-values">${claudeParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
+            + '</span>',
+        );
     }
 
-    if (!_isProviderDisabled('antigravity')) {
-        const parts = _antigravityUsageBuckets().map(({id, label, windows}) => {
-            const w7d = windows.find(w => w.period === '7d') || windows[windows.length - 1];
-            const w5h = windows.find(w => w.period === '5h');
-            const compact = _antigravityCompactWindow(w7d.key, w7d.period, w7d.sample, w5h?.sample);
-            return `<span class="usage-agy-bucket" data-antigravity-bucket="${id}"><b>${label}</b>${compact}</span>`;
-        });
-        groups.push('<span class="usage-provider-group" data-usage-compact-provider="antigravity">'
-            + '<span class="usage-provider-title">Antigravity</span>'
-            + `<span class="usage-provider-values">${parts.join('')}</span></span>`);
-    }
-
-    const gw = _usageData.gemini_web;
-    if (gw && !_isProviderDisabled('gemini-web')) {
-        groups.push('<span class="usage-provider-group" data-usage-compact-provider="gemini-web">'
-            + '<span class="usage-provider-title" style="color:var(--provider-gemini-web)">Gemini Web</span>'
-            + `<span class="usage-provider-values">${Number(gw.usable) || 0}/${Number(gw.total) || 0} `
-            + (gw.accounts || []).map(a => `<span class="usage-gemini-account" title="${escHtml(_geminiWebStatus(a))}">`
-                + `#${Number(a.slot)} ${escHtml((a.label || '').split('@')[0])} ${_geminiWebDot(a)}`
-                + ` <span title="${T('Bound sessions')}">(${(a.sessions || []).length})</span></span>`).join(' ') + '</span></span>');
+    if (!_isProviderDisabled('grok')) {
+        _renderCompactProvider({id:'grok', bucketId:'grok', windows:_usageProviderWindows('grok', gx), showUnavailable:true});
     }
 
     _renderUsageBarShell(bar, groups);
@@ -650,7 +651,7 @@ function renderUsageBar() {
                 const claudeMeta = _PROVIDER_META.claude;
                 let claudeHtml = '';
                 if (!_isProviderDisabled('claude')) {
-                    claudeHtml = '<section data-usage-provider="claude" style="min-width:0;padding-right:2px">';
+                    claudeHtml = '<section data-usage-provider="claude" style="min-width:0">';
                     claudeHtml += `<div style="color:${_usageProviderAccent('claude')};font-weight:700;margin-bottom:7px">${T(claudeMeta.usageTitle)}</div>`;
                     for (const item of _usageProviderWindows('claude', _a)) {
                         claudeHtml += _windowBlock(item.window, T(item.label), claudeMeta.windowAccent);
@@ -663,7 +664,7 @@ function renderUsageBar() {
                     {title:codexMeta.usageTitle, accent:_usageProviderAccent('codex'), windowAccent:codexMeta.windowAccent, windows:_usageProviderWindows('codex', _c).map(item => item.window)},
                     {title:'⚡ GPT-5.3-Codex-Spark', accent:'var(--model-spark)', windowAccent:'var(--model-spark-soft)', windows:_usageProviderWindows('codex', _c.spark).map(item => item.window)},
                 ].filter(provider => provider.windows.length);
-                let codexHtml = '<section data-usage-provider="codex" style="min-width:0;border-left:1px solid rgba(51,65,85,0.65);padding-left:14px">';
+                let codexHtml = '<section data-usage-provider="codex" style="min-width:0">';
                 for (const provider of codexProviders) {
                     codexHtml += '<div style="border-bottom:1px solid rgba(51,65,85,0.45);padding-bottom:4px;margin-bottom:7px">';
                     codexHtml += `<div style="color:${provider.accent};font-weight:700;margin-bottom:5px">${T(provider.title)}</div>`;
@@ -676,7 +677,7 @@ function renderUsageBar() {
 
                 const grokMeta = _PROVIDER_META.grok;
                 const grokWindows = _usageProviderWindows('grok', _g);
-                let grokHtml = '<section data-usage-provider="grok" style="min-width:0;border-left:1px solid rgba(51,65,85,0.65);padding-left:14px">';
+                let grokHtml = '<section data-usage-provider="grok" style="min-width:0">';
                 grokHtml += `<div style="color:${_usageProviderAccent('grok')};font-weight:700;margin-bottom:7px">${T(grokMeta.usageTitle)}</div>`;
                 if (grokWindows.length) {
                     for (const item of grokWindows) {
@@ -689,29 +690,29 @@ function renderUsageBar() {
                 grokHtml += '</section>';
 
                 let antigravityHtml = '';
-                if (!_isProviderDisabled('antigravity')) {
+                if (_hasAntigravityUsage()) {
                     antigravityHtml = '<section data-usage-provider="antigravity" style="min-width:0">'
-                        + '<div style="font-weight:700;margin-bottom:7px">Antigravity</div>';
-                    for (const {id, label, provider, windows} of _antigravityUsageBuckets()) {
-                        antigravityHtml += `<div class="usage-agy-details" data-antigravity-bucket="${id}"><b>${label}</b>`;
+                        + '<div style="color:var(--provider-google-antigravity);font-weight:700;margin-bottom:7px">Antigravity</div>';
+                    for (const {id, label, provider, tone, windows} of _antigravityUsageBuckets()) {
+                        const bucketColor = `var(--quota-${provider.replaceAll('_', '-')})`;
+                        antigravityHtml += `<div class="usage-agy-details usage-agy-details-${tone}" data-antigravity-bucket="${id}"><b style="color:${bucketColor}">${label}</b>`;
                         for (const {key, period, sample} of windows) {
                             const reading = sample
-                                ? _windowBlock(sample, period, `var(--quota-${provider.replaceAll('_', '-')})`)
+                                ? _windowBlock(sample, period, bucketColor)
                                     + _antigravityReset(sample) + _antigravityGateLabel(key)
                                 : `<div>${period} · ${T('Данные лимита недоступны')}</div>`;
                             antigravityHtml += `<div data-agy-window="${key}">${reading}</div>`;
                         }
                         antigravityHtml += `</div>`;
                     }
-                    antigravityHtml += '<div data-usage-history="antigravity_gemini,antigravity_argon,antigravity_3p"></div></section>';
-
+                    antigravityHtml += '<div data-usage-history="antigravity_gemini,antigravity_3p"></div></section>';
                 }
 
                 const orMeta = _usageData?.openrouter || null;
                 let orHtml = '';
                 if (orMeta && !_isProviderDisabled('harness')) {
-                    orHtml = '<section data-usage-provider="openrouter" style="min-width:0;border-left:1px solid rgba(51,65,85,0.65);padding-left:14px">';
-                    orHtml += `<div style="color:var(--accent-violet);font-weight:700;margin-bottom:7px">${T('OpenRouter (free)')}</div>`;
+                    orHtml = '<section data-usage-provider="openrouter" style="min-width:0">';
+                    orHtml += `<div style="color:var(--provider-openrouter);font-weight:700;margin-bottom:7px">${T('OpenRouter (free)')}</div>`;
                     if (!orMeta.available) {
                         orHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(orMeta.reason || T('Data unavailable'))}</div>`;
                     } else {
@@ -730,15 +731,17 @@ function renderUsageBar() {
                     orHtml += '</section>';
                 }
 
-                h += '<div id="usage-sparkline-slot" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">';
+                h += '<div id="usage-sparkline-slot" class="usage-tip-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">';
                 const hubMeta = _PROVIDER_META.hub;
-                const hubHtml = '<section data-usage-provider="hub" style="min-width:0;border-left:1px solid rgba(51,65,85,0.65);padding-left:14px">'
+                const hubHtml = '<section data-usage-provider="hub" style="min-width:0">'
                     + `<div style="color:${_usageProviderAccent('hub')};font-weight:700;margin-bottom:7px">${T(hubMeta.usageTitle)}</div>`
                     + `<div data-usage-hub-pool style="color:var(--ink-dim);font-style:italic">${T('Loading…')}</div></section>`;
-                h += claudeHtml
+                h += antigravityHtml
                     + (_isProviderDisabled('codex') ? '' : codexHtml)
+                    + orHtml
+                    + claudeHtml
                     + (_isProviderDisabled('grok') ? '' : grokHtml)
-                    + antigravityHtml + orHtml + (_isProviderDisabled('gemini-web') ? '' : _geminiWebDetails(_usageData.gemini_web)) + (_isProviderDisabled('hub') ? '' : hubHtml) + '</div>';
+                    + (_isProviderDisabled('hub') ? '' : hubHtml) + '</div>';
                 if (typeof _o.total_cost_usd === 'number') {
                     h += '<div style="border-top:1px solid rgba(51,65,85,0.5);padding-top:6px;margin-top:4px">';
                     h += _row(T('💰 Cost'), `${MODEL_COST_CURRENCY}${_o.total_cost_usd.toLocaleString(orchLocale(), {minimumFractionDigits: 0, maximumFractionDigits: 0})}`, '#22c55e');
@@ -985,7 +988,6 @@ function _renderSparklines(slot, providerFilter = null) {
         codex: [cssToken('--provider-openai', '#94a3b8'), cssToken('--provider-openai-soft', '#94a3b8')],
         codex_spark: [cssToken('--model-spark', '#94a3b8'), cssToken('--model-spark-soft', '#94a3b8')],
         antigravity_gemini: [cssToken('--quota-antigravity-gemini'), cssToken('--quota-antigravity-gemini-5h')],
-        antigravity_argon: [cssToken('--quota-antigravity-argon'), cssToken('--quota-antigravity-argon-5h')],
         antigravity_3p: [cssToken('--quota-antigravity-3p'), cssToken('--quota-antigravity-3p-5h')],
         grok: [cssToken('--provider-x-ai', '#94a3b8'), cssToken('--ink-muted', '#94a3b8')],
     };

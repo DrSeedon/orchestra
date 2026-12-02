@@ -51,6 +51,8 @@ function _qlPoolEntries(panel) {
             const hasActivePeer = panel.buckets.some(otherId => otherId !== 'anthropic' && _qlBucket(otherId)?.data_available);
             if (hasActivePeer) continue;
         }
+        // Skip retired Argon when it has no live telemetry.
+        if (id === 'antigravity_argon' && !bucket.data_available) continue;
         const meta = _qlPoolMeta(id);
         const lanes = Array.isArray(bucket.lanes) ? bucket.lanes : [];
         const primaryLane = lanes.find(l => l.gated) || lanes[0] || {

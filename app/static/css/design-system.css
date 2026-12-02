@@ -56,13 +56,13 @@
   --model-argon: #60a5fa;    /* небесно-синий — Gemini 4 Argon */
 
   /* Поставщики и пулы квот = цвет их флагманской модели */
-  --provider-google-antigravity: #a78bfa;
-  --quota-antigravity-gemini: #5eead4;
-  --quota-antigravity-gemini-5h: #99f6e4;
+  --provider-google-antigravity: #38bdf8;
+  --quota-antigravity-gemini: #38bdf8;
+  --quota-antigravity-gemini-5h: #7dd3fc;
   --quota-antigravity-argon: #a78bfa;
   --quota-antigravity-argon-5h: #c4b5fd;
-  --quota-antigravity-3p: #f0abfc;
-  --quota-antigravity-3p-5h: #f5d0fe;
+  --quota-antigravity-3p: #fb923c;
+  --quota-antigravity-3p-5h: #fdba74;
   --provider-gemini-web: #60a5fa;
   --provider-anthropic: var(--model-opus);
   --provider-openai: var(--model-luna);
@@ -158,9 +158,3 @@
 }
 .ds-card-title { color: var(--ink); font-weight: 700; font-size: 12px; }
 .ds-card-meta { color: var(--ink-dim); font-size: 10px; }
-
-/* Gemini Web: extend the existing provider bar and session metadata. */
-.gemini-web-account-pill { color: var(--provider-gemini-web); border: 1px solid currentColor;
-    border-radius: 4px; padding: 0 4px; font-size: 10px; white-space: nowrap; }
-.usage-gemini-account { display: inline-flex; align-items: center; gap: 3px; }
-.usage-gemini-detail { padding: 6px 0; overflow-wrap: anywhere; }
