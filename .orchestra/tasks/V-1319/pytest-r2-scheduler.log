@@ -1,0 +1,310 @@
+........................................................................ [ 63%]
+....FFFF....FFFFFFF.....FFFFFF...FF..F..F                                [100%]
+=================================== FAILURES ===================================
+__ test_actual_drain_keeps_accepted_fire_through_cancel_restore_restart[cron] __
+tests/test_cron_drain_delivery_v1074.py:141: in test_actual_drain_keeps_accepted_fire_through_cancel_restore_restart
+    assert final["state"] == "SUBMITTED"
+E   AssertionError: assert 'FAILED_BEFORE_SUBMIT' == 'SUBMITTED'
+E     
+E     - SUBMITTED
+E     + FAILED_BEFORE_SUBMIT
+----------------------------- Captured stderr call -----------------------------
+cron fixture-cron: accepted → fixture-worker
+bg_jobs: restored 0 jobs, expired 0
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1148 cron fixture-cron: accepted → fixture-worker
+INFO     app.bg_jobs:bg_jobs.py:777 bg_jobs: restored 0 jobs, expired 0
+_ test_actual_drain_keeps_accepted_fire_through_cancel_restore_restart[cron_command] _
+tests/test_cron_drain_delivery_v1074.py:141: in test_actual_drain_keeps_accepted_fire_through_cancel_restore_restart
+    assert final["state"] == "SUBMITTED"
+E   AssertionError: assert 'FAILED_BEFORE_SUBMIT' == 'SUBMITTED'
+E     
+E     - SUBMITTED
+E     + FAILED_BEFORE_SUBMIT
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+bg_jobs: restored 0 jobs, expired 0
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+INFO     app.bg_jobs:bg_jobs.py:777 bg_jobs: restored 0 jobs, expired 0
+________ test_nonmatch_cannot_overwrite_full_accepted_source_or_display ________
+tests/test_cron_drain_delivery_v1074.py:167: in test_nonmatch_cannot_overwrite_full_accepted_source_or_display
+    assert cron.started[0][0] == accepted["rendered_message"]
+           ^^^^^^^^^^^^^^^
+E   IndexError: list index out of range
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_________ test_double_observer_reuses_fire_but_next_occurrence_is_new __________
+tests/test_cron_drain_delivery_v1074.py:180: in test_double_observer_reuses_fire_but_next_occurrence_is_new
+    assert len(cron.started) == 2
+E   AssertionError: assert 0 == 2
+E    +  where 0 = len([])
+E    +    where [] = namespace(bg=<app.bg_jobs.BgJobManager object at 0x72d562f0c800>, manager=<app.manager.SessionManager object at 0x72d5...ommunicate=<AsyncMock id='126260813551408'>, slot=datetime.datetime(2026, 12, 2, 10, 59, tzinfo=datetime.timezone.utc)).started
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_________________ test_rename_cannot_redirect_receipt_by_name __________________
+tests/test_cron_drain_delivery_v1074.py:223: in test_rename_cannot_redirect_receipt_by_name
+    assert len(cron.started) == 1
+E   AssertionError: assert 0 == 1
+E    +  where 0 = len([])
+E    +    where [] = namespace(bg=<app.bg_jobs.BgJobManager object at 0x72d562f27650>, manager=<app.manager.SessionManager object at 0x72d5...ommunicate=<AsyncMock id='126260813203072'>, slot=datetime.datetime(2026, 12, 2, 10, 59, tzinfo=datetime.timezone.utc)).started
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_____ test_lifecycle_switch_during_delivery_cannot_execute_old_instruction _____
+tests/test_cron_drain_delivery_v1074.py:238: in test_lifecycle_switch_during_delivery_cannot_execute_old_instruction
+    assert json.loads(row["error_json"])["code"] == "TARGET_TASK_CHANGED"
+E   AssertionError: assert 'DELIVERY_NOT_SUBMITTED' == 'TARGET_TASK_CHANGED'
+E     
+E     - TARGET_TASK_CHANGED
+E     + DELIVERY_NOT_SUBMITTED
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_ test_other_admission_errors_remain_visible_terminal_failures[PermissionError] _
+tests/test_cron_drain_delivery_v1074.py:252: in test_other_admission_errors_remain_visible_terminal_failures
+    assert "fixture authority refused" in resource["error"]["message"]
+E   assert 'fixture authority refused' in "Provider submission did not begin: ValueError: model 'hub-gpt-6.1-sol' is retired; select Sol 6.2 or Astra 6.2"
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+__ test_other_admission_errors_remain_visible_terminal_failures[RuntimeError] __
+tests/test_cron_drain_delivery_v1074.py:252: in test_other_admission_errors_remain_visible_terminal_failures
+    assert "fixture authority refused" in resource["error"]["message"]
+E   assert 'fixture authority refused' in "Provider submission did not begin: ValueError: model 'hub-gpt-6.1-sol' is retired; select Sol 6.2 or Astra 6.2"
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+______ test_ambiguous_provider_ack_is_never_automatically_replayed[False] ______
+tests/test_cron_drain_delivery_v1074.py:272: in test_ambiguous_provider_ack_is_never_automatically_replayed
+    with pytest.raises(RuntimeError, match="lost acknowledgement"):
+E   Failed: DID NOT RAISE <class 'RuntimeError'>
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+______ test_ambiguous_provider_ack_is_never_automatically_replayed[True] _______
+tests/test_cron_drain_delivery_v1074.py:277: in test_ambiguous_provider_ack_is_never_automatically_replayed
+    assert len(cron.started) == 1
+E   AssertionError: assert 0 == 1
+E    +  where 0 = len([])
+E    +    where [] = namespace(bg=<app.bg_jobs.BgJobManager object at 0x72d562fb2ed0>, manager=<app.manager.SessionManager object at 0x72d5...ommunicate=<AsyncMock id='126261059282768'>, slot=datetime.datetime(2026, 12, 2, 10, 59, tzinfo=datetime.timezone.utc)).started
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_______________ test_quota_hold_uses_existing_queue_and_release ________________
+tests/test_cron_drain_delivery_v1074.py:291: in test_quota_hold_uses_existing_queue_and_release
+    assert not await dispatch(cron)
+E   assert not True
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+__________________ test_lost_commit_ack_keeps_one_atomic_fire __________________
+tests/test_cron_drain_delivery_v1074.py:388: in test_lost_commit_ack_keeps_one_atomic_fire
+    assert len(cron.started) == 1
+E   AssertionError: assert 0 == 1
+E    +  where 0 = len([])
+E    +    where [] = namespace(bg=<app.bg_jobs.BgJobManager object at 0x72d562f7ce30>, manager=<app.manager.SessionManager object at 0x72d5...ommunicate=<AsyncMock id='126260813567504'>, slot=datetime.datetime(2026, 12, 2, 10, 59, tzinfo=datetime.timezone.utc)).started
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+____________ test_runner_cancel_before_submit_retains_accepted_cron ____________
+tests/test_cron_drain_delivery_v1074.py:398: in test_runner_cancel_before_submit_retains_accepted_cron
+    with pytest.raises(asyncio.CancelledError):
+E   Failed: DID NOT RAISE <class 'asyncio.exceptions.CancelledError'>
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_________ test_restore_active_schedule_does_not_rerun_accepted_command _________
+tests/test_cron_drain_delivery_v1074.py:424: in test_restore_active_schedule_does_not_rerun_accepted_command
+    assert len(cron.started) == 1
+E   AssertionError: assert 0 == 1
+E    +  where 0 = len([])
+E    +    where [] = namespace(bg=<app.bg_jobs.BgJobManager object at 0x72d562f2f920>, manager=<app.manager.SessionManager object at 0x72d5...ommunicate=<AsyncMock id='126260810123360'>, slot=datetime.datetime(2026, 12, 2, 10, 59, tzinfo=datetime.timezone.utc)).started
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+bg_jobs: restored 1 jobs, expired 0
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+INFO     app.bg_jobs:bg_jobs.py:777 bg_jobs: restored 1 jobs, expired 0
+_ test_failed_steer_recovery_keeps_body_and_generation_in_durable_owner[False] _
+tests/test_cron_drain_delivery_v1074.py:440: in test_failed_steer_recovery_keeps_body_and_generation_in_durable_owner
+    assert deliveries.requeue_failed_turn(cron.session.id, "fixture-turn") == 1
+E   AssertionError: assert 0 == 1
+E    +  where 0 = <function requeue_failed_turn at 0x72d57530f740>('fixture-recipient', 'fixture-turn')
+E    +    where <function requeue_failed_turn at 0x72d57530f740> = deliveries.requeue_failed_turn
+E    +    and   'fixture-recipient' = namespace(id='fixture-recipient', name='fixture-worker', scope='/home/<REDACTED>/orchestra-ws/vm...eeds_switch=False, parent_name='', last_task_sender='', model='hub-gpt-6.1-sol', send=<AsyncMock id='126260810198208'>).id
+E    +      where namespace(id='fixture-recipient', name='fixture-worker', scope='/home/<REDACTED>/orchestra-ws/vm...eeds_switch=False, parent_name='', last_task_sender='', model='hub-gpt-6.1-sol', send=<AsyncMock id='126260810198208'>) = namespace(bg=<app.bg_jobs.BgJobManager object at 0x72d562b850a0>, manager=<app.manager.SessionManager object at 0x72d5...ommunicate=<AsyncMock id='126260809850784'>, slot=datetime.datetime(2026, 12, 2, 10, 59, tzinfo=datetime.timezone.utc)).session
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_ test_failed_steer_recovery_keeps_body_and_generation_in_durable_owner[True] __
+tests/test_cron_drain_delivery_v1074.py:440: in test_failed_steer_recovery_keeps_body_and_generation_in_durable_owner
+    assert deliveries.requeue_failed_turn(cron.session.id, "fixture-turn") == 1
+E   AssertionError: assert 0 == 1
+E    +  where 0 = <function requeue_failed_turn at 0x72d57530f740>('fixture-recipient', 'fixture-turn')
+E    +    where <function requeue_failed_turn at 0x72d57530f740> = deliveries.requeue_failed_turn
+E    +    and   'fixture-recipient' = namespace(id='fixture-recipient', name='fixture-worker', scope='/home/<REDACTED>/orchestra-ws/vm...eeds_switch=False, parent_name='', last_task_sender='', model='hub-gpt-6.1-sol', send=<AsyncMock id='126260809923760'>).id
+E    +      where namespace(id='fixture-recipient', name='fixture-worker', scope='/home/<REDACTED>/orchestra-ws/vm...eeds_switch=False, parent_name='', last_task_sender='', model='hub-gpt-6.1-sol', send=<AsyncMock id='126260809923760'>) = namespace(bg=<app.bg_jobs.BgJobManager object at 0x72d562c268a0>, manager=<app.manager.SessionManager object at 0x72d5...ommunicate=<AsyncMock id='126260809911568'>, slot=datetime.datetime(2026, 12, 2, 10, 59, tzinfo=datetime.timezone.utc)).session
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_____ test_recovered_pending_text_does_not_attach_referenced_private_file ______
+tests/test_cron_drain_delivery_v1074.py:477: in test_recovered_pending_text_does_not_attach_referenced_private_file
+    backend = HubBackend("hub-gpt-6.1-sol", str(tmp_path))
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/backend_hub.py:368: in __init__
+    raise ValueError(f"unknown hub model '{model}'")
+E   ValueError: unknown hub model 'hub-gpt-6.1-sol'
+_ test_actual_abort_resumes_cron_once_after_nonmatch_without_command_replay[False] _
+/usr/lib/python3.12/asyncio/tasks.py:520: in wait_for
+    return await fut
+           ^^^^^^^^^
+/usr/lib/python3.12/asyncio/locks.py:212: in wait
+    await fut
+E   asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+tests/test_cron_drain_abort_v1074.py:100: in test_actual_abort_resumes_cron_once_after_nonmatch_without_command_replay
+    await asyncio.wait_for(submitted.wait(), timeout=2)
+/usr/lib/python3.12/asyncio/tasks.py:519: in wait_for
+    async with timeouts.timeout(timeout):
+/usr/lib/python3.12/asyncio/timeouts.py:115: in __aexit__
+    raise TimeoutError from exc_val
+E   TimeoutError
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+restart aborted (fixture failed restart without process replacement): no signal sent
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+WARNING  orchestra.system:system.py:3716 restart aborted (fixture failed restart without process replacement): no signal sent
+_ test_actual_abort_resumes_cron_once_after_nonmatch_without_command_replay[True] _
+/usr/lib/python3.12/asyncio/tasks.py:520: in wait_for
+    return await fut
+           ^^^^^^^^^
+/usr/lib/python3.12/asyncio/locks.py:212: in wait
+    await fut
+E   asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+tests/test_cron_drain_abort_v1074.py:100: in test_actual_abort_resumes_cron_once_after_nonmatch_without_command_replay
+    await asyncio.wait_for(submitted.wait(), timeout=2)
+/usr/lib/python3.12/asyncio/tasks.py:519: in wait_for
+    async with timeouts.timeout(timeout):
+/usr/lib/python3.12/asyncio/timeouts.py:115: in __aexit__
+    raise TimeoutError from exc_val
+E   TimeoutError
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+restart aborted (fixture failed restart without process replacement): no signal sent
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+WARNING  orchestra.system:system.py:3716 restart aborted (fixture failed restart without process replacement): no signal sent
+_______ test_abort_does_not_orphan_or_duplicate_a_live_provider_dispatch _______
+/usr/lib/python3.12/asyncio/tasks.py:520: in wait_for
+    return await fut
+           ^^^^^^^^^
+/usr/lib/python3.12/asyncio/locks.py:212: in wait
+    await fut
+E   asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+tests/test_cron_drain_abort_v1074.py:147: in test_abort_does_not_orphan_or_duplicate_a_live_provider_dispatch
+    await asyncio.wait_for(started.wait(), timeout=2)
+/usr/lib/python3.12/asyncio/tasks.py:519: in wait_for
+    async with timeouts.timeout(timeout):
+/usr/lib/python3.12/asyncio/timeouts.py:115: in __aexit__
+    raise TimeoutError from exc_val
+E   TimeoutError
+----------------------------- Captured stderr call -----------------------------
+cron_command fixture-cron: match accepted → fixture-worker
+------------------------------ Captured log call -------------------------------
+INFO     app.bg_jobs:bg_jobs.py:1236 cron_command fixture-cron: match accepted → fixture-worker
+_ test_canonical_direct_preflight_switches_before_generation_capture_and_dispatches _
+tests/test_cron_drain_abort_v1074.py:219: in test_canonical_direct_preflight_switches_before_generation_capture_and_dispatches
+    assert response.status_code == 202
+E   assert 500 == 202
+E    +  where 500 = <starlette.responses.JSONResponse object at 0x72d563000890>.status_code
+----------------------------- Captured stderr call -----------------------------
+send_message failed for fixture-worker: model 'hub-gpt-6.1-sol' is retired; select Sol 6.2 or Astra 6.2
+Traceback (most recent call last):
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/routes/sessions.py", line 1328, in send_message
+    async with _keyed_delivery_preflight(target.id) as quota_wait:
+  File "/usr/lib/python3.12/contextlib.py", line 210, in __aenter__
+    return await anext(self.gen)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/routes/sessions.py", line 1133, in _keyed_delivery_preflight
+    yield await _preflight_or_quota_wait(session_id)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/routes/sessions.py", line 1116, in _preflight_or_quota_wait
+    await manager.preflight_message_delivery(session_id)
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/manager.py", line 1272, in preflight_message_delivery
+    ensure_hub_worker_allowed(session.model, **hub_worker_context(session))
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/models.py", line 1257, in ensure_hub_worker_allowed
+    ensure_project_model_allowed(model, scope)
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/models.py", line 1242, in ensure_project_model_allowed
+    _ensure_model_not_retired(model)
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/models.py", line 1779, in _ensure_model_not_retired
+    raise ValueError(f"model {model!r} is retired; select Sol 6.2 or Astra 6.2")
+ValueError: model 'hub-gpt-6.1-sol' is retired; select Sol 6.2 or Astra 6.2
+------------------------------ Captured log call -------------------------------
+ERROR    orchestra.sessions:sessions.py:1819 send_message failed for fixture-worker: model 'hub-gpt-6.1-sol' is retired; select Sol 6.2 or Astra 6.2
+Traceback (most recent call last):
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/routes/sessions.py", line 1328, in send_message
+    async with _keyed_delivery_preflight(target.id) as quota_wait:
+  File "/usr/lib/python3.12/contextlib.py", line 210, in __aenter__
+    return await anext(self.gen)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/routes/sessions.py", line 1133, in _keyed_delivery_preflight
+    yield await _preflight_or_quota_wait(session_id)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/routes/sessions.py", line 1116, in _preflight_or_quota_wait
+    await manager.preflight_message_delivery(session_id)
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/manager.py", line 1272, in preflight_message_delivery
+    ensure_hub_worker_allowed(session.model, **hub_worker_context(session))
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/models.py", line 1257, in ensure_hub_worker_allowed
+    ensure_project_model_allowed(model, scope)
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/models.py", line 1242, in ensure_project_model_allowed
+    _ensure_model_not_retired(model)
+  File "/home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987/app/models.py", line 1779, in _ensure_model_not_retired
+    raise ValueError(f"model {model!r} is retired; select Sol 6.2 or Astra 6.2")
+ValueError: model 'hub-gpt-6.1-sol' is retired; select Sol 6.2 or Astra 6.2
+=========================== short test summary info ============================
+FAILED tests/test_cron_drain_delivery_v1074.py::test_actual_drain_keeps_accepted_fire_through_cancel_restore_restart[cron]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_actual_drain_keeps_accepted_fire_through_cancel_restore_restart[cron_command]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_nonmatch_cannot_overwrite_full_accepted_source_or_display
+FAILED tests/test_cron_drain_delivery_v1074.py::test_double_observer_reuses_fire_but_next_occurrence_is_new
+FAILED tests/test_cron_drain_delivery_v1074.py::test_rename_cannot_redirect_receipt_by_name
+FAILED tests/test_cron_drain_delivery_v1074.py::test_lifecycle_switch_during_delivery_cannot_execute_old_instruction
+FAILED tests/test_cron_drain_delivery_v1074.py::test_other_admission_errors_remain_visible_terminal_failures[PermissionError]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_other_admission_errors_remain_visible_terminal_failures[RuntimeError]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_ambiguous_provider_ack_is_never_automatically_replayed[False]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_ambiguous_provider_ack_is_never_automatically_replayed[True]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_quota_hold_uses_existing_queue_and_release
+FAILED tests/test_cron_drain_delivery_v1074.py::test_lost_commit_ack_keeps_one_atomic_fire
+FAILED tests/test_cron_drain_delivery_v1074.py::test_runner_cancel_before_submit_retains_accepted_cron
+FAILED tests/test_cron_drain_delivery_v1074.py::test_restore_active_schedule_does_not_rerun_accepted_command
+FAILED tests/test_cron_drain_delivery_v1074.py::test_failed_steer_recovery_keeps_body_and_generation_in_durable_owner[False]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_failed_steer_recovery_keeps_body_and_generation_in_durable_owner[True]
+FAILED tests/test_cron_drain_delivery_v1074.py::test_recovered_pending_text_does_not_attach_referenced_private_file
+FAILED tests/test_cron_drain_abort_v1074.py::test_actual_abort_resumes_cron_once_after_nonmatch_without_command_replay[False]
+FAILED tests/test_cron_drain_abort_v1074.py::test_actual_abort_resumes_cron_once_after_nonmatch_without_command_replay[True]
+FAILED tests/test_cron_drain_abort_v1074.py::test_abort_does_not_orphan_or_duplicate_a_live_provider_dispatch
+FAILED tests/test_cron_drain_abort_v1074.py::test_canonical_direct_preflight_switches_before_generation_capture_and_dispatches
+21 failed, 92 passed in 17.79s

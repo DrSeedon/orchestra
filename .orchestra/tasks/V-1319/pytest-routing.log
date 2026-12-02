@@ -1,0 +1,183 @@
+FFFFF................................................................... [ 11%]
+........................................................................ [ 23%]
+........................................................................ [ 35%]
+........................................................................ [ 46%]
+....................FF.................................................. [ 58%]
+........................................................................ [ 70%]
+........................................................................ [ 82%]
+.....................................................................F.. [ 93%]
+...................................F..                                   [100%]
+=================================== FAILURES ===================================
+_ test_hub_alternative_hint_is_available_for_native_subscription_routes[None] __
+
+model = None
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75249d0cac60>
+
+    @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.2-sol", "sonnet", "sol"])
+    def test_hub_alternative_hint_is_available_for_native_subscription_routes(model, monkeypatch):
+        monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+    
+        hint = hub_alternative_hint(model)
+    
+        # Owner stack: each admitted Hub route is named; hubluna is forbidden on Hub (V-1318).
+        for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "hubargon' (medium)",
+                      "model='hubsol'", "model='hubastra'"):
+>           assert route in hint
+E           assert "hubargon' (medium)" in "The MultiCode hub pool has its own quota: ordinary workers may use model='hubneon', model='hubhydrogen', model='hubso...' (high). Select the route explicitly; if unavailable, report the blocker or wait; no automatic model or API fallback."
+
+tests/test_models.py:21: AssertionError
+_ test_hub_alternative_hint_is_available_for_native_subscription_routes[claude-opus-5-5[1m]] _
+
+model = 'claude-opus-5-5[1m]'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75249d0ca3f0>
+
+    @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.2-sol", "sonnet", "sol"])
+    def test_hub_alternative_hint_is_available_for_native_subscription_routes(model, monkeypatch):
+        monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+    
+        hint = hub_alternative_hint(model)
+    
+        # Owner stack: each admitted Hub route is named; hubluna is forbidden on Hub (V-1318).
+        for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "hubargon' (medium)",
+                      "model='hubsol'", "model='hubastra'"):
+>           assert route in hint
+E           assert "hubargon' (medium)" in "The MultiCode hub pool has its own quota: ordinary workers may use model='hubneon', model='hubhydrogen', model='hubso...' (high). Select the route explicitly; if unavailable, report the blocker or wait; no automatic model or API fallback."
+
+tests/test_models.py:21: AssertionError
+_ test_hub_alternative_hint_is_available_for_native_subscription_routes[gpt-6.2-sol] _
+
+model = 'gpt-6.2-sol'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75249a5de180>
+
+    @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.2-sol", "sonnet", "sol"])
+    def test_hub_alternative_hint_is_available_for_native_subscription_routes(model, monkeypatch):
+        monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+    
+        hint = hub_alternative_hint(model)
+    
+        # Owner stack: each admitted Hub route is named; hubluna is forbidden on Hub (V-1318).
+        for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "hubargon' (medium)",
+                      "model='hubsol'", "model='hubastra'"):
+>           assert route in hint
+E           assert "hubargon' (medium)" in "The MultiCode hub pool has its own quota: ordinary workers may use model='hubneon', model='hubhydrogen', model='hubso...' (high). Select the route explicitly; if unavailable, report the blocker or wait; no automatic model or API fallback."
+
+tests/test_models.py:21: AssertionError
+_ test_hub_alternative_hint_is_available_for_native_subscription_routes[sonnet] _
+
+model = 'sonnet'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75249a5de150>
+
+    @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.2-sol", "sonnet", "sol"])
+    def test_hub_alternative_hint_is_available_for_native_subscription_routes(model, monkeypatch):
+        monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+    
+        hint = hub_alternative_hint(model)
+    
+        # Owner stack: each admitted Hub route is named; hubluna is forbidden on Hub (V-1318).
+        for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "hubargon' (medium)",
+                      "model='hubsol'", "model='hubastra'"):
+>           assert route in hint
+E           assert "hubargon' (medium)" in "The MultiCode hub pool has its own quota: ordinary workers may use model='hubneon', model='hubhydrogen', model='hubso...' (high). Select the route explicitly; if unavailable, report the blocker or wait; no automatic model or API fallback."
+
+tests/test_models.py:21: AssertionError
+__ test_hub_alternative_hint_is_available_for_native_subscription_routes[sol] __
+
+model = 'sol'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75249906bfb0>
+
+    @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.2-sol", "sonnet", "sol"])
+    def test_hub_alternative_hint_is_available_for_native_subscription_routes(model, monkeypatch):
+        monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+    
+        hint = hub_alternative_hint(model)
+    
+        # Owner stack: each admitted Hub route is named; hubluna is forbidden on Hub (V-1318).
+        for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "hubargon' (medium)",
+                      "model='hubsol'", "model='hubastra'"):
+>           assert route in hint
+E           assert "hubargon' (medium)" in "The MultiCode hub pool has its own quota: ordinary workers may use model='hubneon', model='hubhydrogen', model='hubso...' (high). Select the route explicitly; if unavailable, report the blocker or wait; no automatic model or API fallback."
+
+tests/test_models.py:21: AssertionError
+_ test_sol_metadata_follows_case_insensitive_canonical_resolution[ HUB-GPT-6.1-SOL ] _
+
+admission = None, model = ' HUB-GPT-6.1-SOL '
+
+    @pytest.mark.parametrize('model', [' HUB-GPT-6.1-SOL ', 'HUBSOL'])
+    def test_sol_metadata_follows_case_insensitive_canonical_resolution(admission, model):
+>       assert models.resolve_model(model) == SOL
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_hub_sol_only_v1240.py:80: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+app/models.py:1689: in resolve_model
+    _ensure_model_not_retired(m)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+model = 'hub-gpt-6.1-sol'
+
+    def _ensure_model_not_retired(model: str) -> None:
+        normalized = model.lower().strip()
+        resolved = ALIASES.get(normalized, normalized)
+        if resolved in RETIRED_SOL_ASTRA_IDS:
+>           raise ValueError(f"model {model!r} is retired; select Sol 6.2 or Astra 6.2")
+E           ValueError: model 'hub-gpt-6.1-sol' is retired; select Sol 6.2 or Astra 6.2
+
+app/models.py:1780: ValueError
+___ test_sol_metadata_follows_case_insensitive_canonical_resolution[HUBSOL] ____
+
+admission = None, model = 'HUBSOL'
+
+    @pytest.mark.parametrize('model', [' HUB-GPT-6.1-SOL ', 'HUBSOL'])
+    def test_sol_metadata_follows_case_insensitive_canonical_resolution(admission, model):
+>       assert models.resolve_model(model) == SOL
+E       AssertionError: assert 'hub-gpt-6.2-sol' == 'hub-gpt-6.1-sol'
+E         
+E         - hub-gpt-6.1-sol
+E         ?           ^
+E         + hub-gpt-6.2-sol
+E         ?           ^
+
+tests/test_hub_sol_only_v1240.py:80: AssertionError
+___________ test_two_workers_share_everything_before_their_identity ____________
+
+    def test_two_workers_share_everything_before_their_identity():
+        first = _worker_prompt("alpha", "task-1/alpha")
+        second = _worker_prompt("beta", "task-2/beta")
+        shared = os.path.commonprefix([first, second])
+    
+>       assert shared.endswith("<identity>\n- Worker name: ")
+E       AssertionError: assert False
+E        +  where False = <built-in method endswith of str object at 0x10e64d30>('<identity>\n- Worker name: ')
+E        +    where <built-in method endswith of str object at 0x10e64d30> = '<platform>\nYou are an AI agent running inside Orchestra, a platform for persistent multi-agent teams.\n\nSessions ke...awn or manage other agents.\n</role>\n\n<boundaries>\nEdit repository files only inside your assigned worktree (`task-'.endswith
+
+tests/test_prompt_prefix_and_stack_v1110.py:32: AssertionError
+_____________ test_mcp_and_harness_pagination_tools_do_not_collide _____________
+
+    @pytest.mark.asyncio
+    async def test_mcp_and_harness_pagination_tools_do_not_collide():
+        from app import mcp_stdio
+        from app.harness import prompts, tools
+        mcp_schemas = [
+            {'type': 'function', 'function': {'name': tool.name, 'parameters': tool.inputSchema}}
+            for tool in await mcp_stdio.mcp.list_tools()
+        ]
+        merged = prompts.merge_tool_schemas(tools.tool_schemas(), mcp_schemas)
+        names = {schema['function']['name'] for schema in merged}
+>       assert {'read_tool_result_page', 'read_log_result_page'} <= names
+E       AssertionError: assert {'read_log_re..._result_page'} <= {'bash', 'bg_...context', ...}
+E         
+E         Extra items in the left set:
+E         'read_log_result_page'
+
+tests/test_context_optimizations_v1104.py:276: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_models.py::test_hub_alternative_hint_is_available_for_native_subscription_routes[None]
+FAILED tests/test_models.py::test_hub_alternative_hint_is_available_for_native_subscription_routes[claude-opus-5-5[1m]]
+FAILED tests/test_models.py::test_hub_alternative_hint_is_available_for_native_subscription_routes[gpt-6.2-sol]
+FAILED tests/test_models.py::test_hub_alternative_hint_is_available_for_native_subscription_routes[sonnet]
+FAILED tests/test_models.py::test_hub_alternative_hint_is_available_for_native_subscription_routes[sol]
+FAILED tests/test_hub_sol_only_v1240.py::test_sol_metadata_follows_case_insensitive_canonical_resolution[ HUB-GPT-6.1-SOL ]
+FAILED tests/test_hub_sol_only_v1240.py::test_sol_metadata_follows_case_insensitive_canonical_resolution[HUBSOL]
+FAILED tests/test_prompt_prefix_and_stack_v1110.py::test_two_workers_share_everything_before_their_identity
+FAILED tests/test_context_optimizations_v1104.py::test_mcp_and_harness_pagination_tools_do_not_collide
+9 failed, 605 passed in 16.99s

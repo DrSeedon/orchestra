@@ -10,7 +10,7 @@ from app.backend_hub import HUB_MODELS, HubBackend
 from app.events import MessageProvenance
 from app.session import AgentSession
 
-ARGON = models.HUB_ARGON_MODEL
+NEON = models.HUB_NEON_MODEL
 SOL = models.HUB_SOL_MODEL
 PROVENANCE = MessageProvenance(origin="user", senders=("user",), subtype="dashboard")
 
@@ -41,22 +41,22 @@ def admission(monkeypatch):
     ("scope", ""), ("scope", "relative"), ("scope", "/"),
     ("task_id", ""), ("task_id", "design"), ("task_id", "0"), ("task_id", None),
 ])
-def test_argon_admitted_independently_of_role_pipeline_task_and_scope(admission, field, value):
+def test_neon_admitted_independently_of_role_pipeline_task_and_scope(admission, field, value):
     context = identity()
-    models.ensure_spawn_allowed(ARGON, **context)
+    models.ensure_spawn_allowed(NEON, **context)
     context[field] = value
-    models.ensure_spawn_allowed(ARGON, model_reason="owner design request", **context)
+    models.ensure_spawn_allowed(NEON, model_reason="owner design request", **context)
     models.ensure_spawn_allowed(SOL, **context)
 
 
 def test_registry_mapping_and_unknown_metadata_are_honest():
-    assert HUB_MODELS[ARGON] == ("antigravity", "gemini-4-argon")
-    spec = models.get_model_spec(ARGON)
+    assert HUB_MODELS[NEON] == ("antigravity", "gemini-4-neon")
+    spec = models.get_model_spec(NEON)
     assert (spec.runtime, spec.provider) == ("hub", "multicode")
     assert spec.context_length == 0 and spec.input_modalities == ()
     assert spec.price_input is None and spec.price_output is None
-    assert models.resolve_model("hubargon") == ARGON
-    assert spec.name == "Hub: Gemini 4 Argon"
+    assert models.resolve_model("hubneon") == NEON
+    assert spec.name == "Hub: Gemini 4 Neon"
     models.validate_model_registry()
 
 
@@ -66,34 +66,34 @@ def test_specialist_does_not_restore_other_models_or_credit_routes(admission):
             with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
                 models.ensure_spawn_allowed(spec.id, **identity())
     with pytest.raises(ValueError, match="billing"):
-        models.ensure_spawn_allowed(ARGON, billing="api_credit", **identity())
-    assert models.validate_model_reason(ARGON, "optional metadata") == ""
-    assert models.validate_model_reason(ARGON, "not a permission", **identity()) == ""
+        models.ensure_spawn_allowed(NEON, billing="api_credit", **identity())
+    assert models.validate_model_reason(NEON, "optional metadata") == ""
+    assert models.validate_model_reason(NEON, "not a permission", **identity()) == ""
 
 
 def test_catalog_and_configuration_remain_required(admission, monkeypatch):
     monkeypatch.setattr("app.backend_hub.hub_configured", lambda: "synthetic unconfigured hub")
     with pytest.raises(ValueError, match="unconfigured"):
-        models.ensure_spawn_allowed(ARGON, **identity())
+        models.ensure_spawn_allowed(NEON, **identity())
     monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
-    monkeypatch.setattr(models, "_load_model_flags", lambda: {ARGON: {"agents": False}})
+    monkeypatch.setattr(models, "_load_model_flags", lambda: {NEON: {"agents": False}})
     with pytest.raises(ValueError, match="disabled for agents"):
-        models.ensure_spawn_allowed(ARGON, **identity())
+        models.ensure_spawn_allowed(NEON, **identity())
 
 
-def test_real_pipeline_assembles_terminal_argon_specialist():
+def test_real_pipeline_assembles_terminal_neon_specialist():
     from app import pipeline
     from app.manager import ROLE_SYSTEM_PROMPT
 
     pipeline.load_pipeline.cache_clear()
     cfg = pipeline.load_pipeline("default")
     role = pipeline.get_role("default", "specialist")
-    assert cfg.roles["specialist"].model == ARGON
+    assert cfg.roles["specialist"].model == NEON
     assert role.model == cfg.roles["specialist"].model
     assert role.can_spawn == []
     assert set(role.skills) == set(cfg.defaults.skills)
     assert "hub_generate_image" in role.disabled_tools
-    assert pipeline.resolve_effort(role.effort, ARGON, "hub") == "medium"
+    assert pipeline.resolve_effort(role.effort, NEON, "hub") == "high"
     assembled = ROLE_SYSTEM_PROMPT("default", "specialist")
     for rel in ("base.md", "roles/specialist.md", "modules/model-routing.md"):
         assert pipeline.prompt_path("default", rel).read_text().strip() in assembled
@@ -113,7 +113,7 @@ class CatalogHub:
         self.calls.append((name, args))
         if name == "orchestrator_capabilities":
             return {"providers": [{"providerInstanceId": "antigravity", "models": [{
-                "id": "gemini-4-argon", "options": [{
+                "id": "gemini-4-neon", "options": [{
                     "id": "reasoningEffort", "type": "select",
                     "options": [{"id": v} for v in ("low", "medium", "high")],
                 }],
@@ -123,7 +123,7 @@ class CatalogHub:
 
 def backend_fixture(context=None, effort="high"):
     context = identity() if context is None else context
-    backend = HubBackend(ARGON, ".", scope=context["scope"], effort=effort,
+    backend = HubBackend(NEON, ".", scope=context["scope"], effort=effort,
                          context_source=lambda: context)
     hub = CatalogHub()
     backend._mc = hub
@@ -150,12 +150,12 @@ def test_specialist_role_reaches_trimmed_hub_prompt_and_resumed_turn(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
-async def test_argon_selection_and_resume_use_exact_catalog_effort(admission, effort):
+async def test_neon_selection_and_resume_use_exact_catalog_effort(admission, effort):
     backend, hub, state, _ = backend_fixture(effort=effort)
     assert await backend._start(hub, state, "safe design source") == "synthetic-run"
     launch = hub.calls[-1][1]
     assert launch["modelSelection"] == {
-        "instanceId": "antigravity", "model": "gemini-4-argon",
+        "instanceId": "antigravity", "model": "gemini-4-neon",
         "options": {"reasoningEffort": effort},
     }
     assert "runtimeMode" not in launch
@@ -204,8 +204,8 @@ async def test_backend_refuses_forbidden_route_in_every_live_context(admission, 
     assert hub.calls == []
 
 
-def test_factory_admits_argon_after_task_role_and_scope_change(admission):
-    worker = AgentSession(id="specialist", name="specialist", cwd="/synthetic/design", model=ARGON,
+def test_factory_admits_neon_after_task_role_and_scope_change(admission):
+    worker = AgentSession(id="specialist", name="specialist", cwd="/synthetic/design", model=NEON,
                           backend_type="hub", **identity())
     backend = worker._make_backend()
     backend._ensure_model_allowed()
@@ -259,7 +259,7 @@ async def test_persisted_specialist_reloads_and_passes_normal_preflight(admissio
     from app.manager import SessionManager
 
     db.init_db()
-    worker = AgentSession(id="persisted", name="specialist", cwd=str(tmp_path), model=ARGON,
+    worker = AgentSession(id="persisted", name="specialist", cwd=str(tmp_path), model=NEON,
                           backend_type="hub", **identity(str(tmp_path)))
     worker.session_id = "retained-workspace"
     worker.session_id_history = [{"session_id": "prior-history"}]
@@ -281,7 +281,7 @@ async def test_forbidden_queued_delivery_refuses_before_submit_and_keeps_payload
     db.init_db()
     context = identity(str(tmp_path))
     context["role"] = "worker"
-    worker = AgentSession(id="old-argon", name="specialist-by-name", cwd=str(tmp_path),
+    worker = AgentSession(id="old-neon", name="specialist-by-name", cwd=str(tmp_path),
                           model="hub-grok-4.7", backend_type="hub", session_id="retained-workspace", **context)
     worker.session_id_history = [{"session_id": "retained-history"}]
     db.save_session(worker._to_db_dict())
@@ -329,11 +329,11 @@ async def test_spawn_resolves_task_and_publishes_dedicated_role(admission, monke
     monkeypatch.setattr(module, "_scaffold_role_docs", Mock())
     manager = module.SessionManager()
     worker = await manager.create_session(
-        "specialist", str(tmp_path), str(tmp_path), ARGON, parent_name="root",
+        "specialist", str(tmp_path), str(tmp_path), NEON, parent_name="root",
         role="specialist", pipeline="default", task_id="V-1257", owned_dirs=["design"],
     )
     assert models.hub_worker_context(worker) == identity(str(tmp_path))
-    assert worker.model == ARGON and worker.effort == "medium"
+    assert worker.model == NEON and worker.effort == "high"
     resolve.assert_called_once_with(str(tmp_path), "V-1257")
     assert publish.call_args.args[1] == task
     start.assert_awaited_once_with(persist=False)
@@ -351,7 +351,7 @@ async def test_spawn_keeps_task_ownership_refusal_before_backend(admission, monk
     monkeypatch.setattr(tm, "resolve_scoped_task_identity", Mock(side_effect=ValueError("task belongs to another scope")))
     manager = module.SessionManager()
     with pytest.raises(ValueError, match="another scope"):
-        await manager.create_session("specialist", str(tmp_path), str(tmp_path), ARGON,
+        await manager.create_session("specialist", str(tmp_path), str(tmp_path), NEON,
                                      parent_name="root", role="specialist", task_id="V-1257")
     assert not manager.sessions
     start.assert_not_awaited()
@@ -368,15 +368,15 @@ async def test_direct_model_change_checks_current_session(admission, monkeypatch
     change = AsyncMock(return_value={"ok": True, "changed": False})
     monkeypatch.setattr(worker, "_change_model_locked", change)
     monkeypatch.setattr(worker, "_persist", Mock())
-    result = await worker.change_model(ARGON, "design name and tag")
+    result = await worker.change_model(NEON, "design name and tag")
     assert result["ok"]
-    change.assert_awaited_once_with(ARGON)
+    change.assert_awaited_once_with(NEON)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("via", ["mcp", "dashboard"])
 @pytest.mark.parametrize("role", ["specialist", "worker"])
-async def test_change_route_accepts_argon_for_worker_and_specialist(admission, monkeypatch, via, role):
+async def test_change_route_accepts_neon_for_worker_and_specialist(admission, monkeypatch, via, role):
     from app import db
     from app.routes import sessions
 
@@ -389,12 +389,12 @@ async def test_change_route_accepts_argon_for_worker_and_specialist(admission, m
     loaded = AsyncMock(return_value=target)
     monkeypatch.setattr(sessions.manager, "ensure_loaded", loaded)
     result = await sessions.change_model("target", {
-        "model": ARGON, "scope": context["scope"], "via": via,
+        "model": NEON, "scope": context["scope"], "via": via,
         "role": "specialist", "pipeline": "default", "task_id": "V-1257",
         "model_reason": "owner says design", "tags": ["design"],
     })
     assert result["ok"]
-    target.change_model.assert_awaited_once_with(ARGON, model_reason="owner says design")
+    target.change_model.assert_awaited_once_with(NEON, model_reason="owner says design")
     loaded.assert_awaited_once_with("target", context["scope"])
 
 
@@ -406,7 +406,7 @@ async def test_change_route_keeps_scoped_session_lookup(admission, monkeypatch):
     db.init_db()
     loaded = AsyncMock(return_value=None)
     monkeypatch.setattr(sessions.manager, "ensure_loaded", loaded)
-    result = await sessions.change_model("target", {"model": "hubargon", "scope": "/synthetic/design"})
+    result = await sessions.change_model("target", {"model": "hubneon", "scope": "/synthetic/design"})
     assert result.status_code == 404
     loaded.assert_awaited_once_with("target", "/synthetic/design")
 
@@ -416,7 +416,7 @@ async def test_change_route_keeps_scoped_session_lookup(admission, monkeypatch):
 async def test_antigravity_capacity_is_checked_not_skipped(monkeypatch, state):
     from app.quota_gate import get_worker_admission, require_worker_admission, QuotaGateError
 
-    assert hub_pool.provider_for_model(ARGON) == "antigravity"
+    assert hub_pool.provider_for_model(NEON) == "antigravity"
     summary = {"available": state != "unknown", "cached_age_s": 0, "providers": {}}
     if state != "unknown":
         summary["providers"]["antigravity"] = {
@@ -424,7 +424,7 @@ async def test_antigravity_capacity_is_checked_not_skipped(monkeypatch, state):
         }
     fetch = AsyncMock(return_value=summary)
     monkeypatch.setattr(hub_pool, "get_hub_pool", fetch)
-    decision = await get_worker_admission(ARGON)
+    decision = await get_worker_admission(NEON)
     assert decision.state == state
     if state == "blocked":
         with pytest.raises(QuotaGateError):

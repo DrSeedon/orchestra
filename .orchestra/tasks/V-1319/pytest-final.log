@@ -1,0 +1,63 @@
+........................................................................ [ 11%]
+........................................................................ [ 22%]
+........................................................................ [ 33%]
+........................................................................ [ 44%]
+........................................................................ [ 55%]
+........................................................................ [ 66%]
+........................................................................ [ 77%]
+........................................................................ [ 88%]
+FF...................................................................... [ 99%]
+.....                                                                    [100%]
+=================================== FAILURES ===================================
+___ test_dynamic_workflow_rejects_platform_blocked_models[astra-not allowed] ___
+
+model = 'astra', expected_error = 'not allowed'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7dd747785d60>
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('model', 'expected_error'),
+        [('astra', 'not allowed'), ('sol', 'not allowed'), ('gpt-5.6-sol', 'unknown model')],
+    )
+    async def test_dynamic_workflow_rejects_platform_blocked_models(model, expected_error, monkeypatch):
+        async def unexpected_api(*_args, **_kwargs):
+            pytest.fail('blocked models must not create a background job')
+    
+        monkeypatch.setattr(mcp_stdio, '_api', unexpected_api)
+        response = await mcp_stdio.dynamic_workflow(
+            tasks=[{'prompt': 'work', 'model': model}], mode='parallel',
+            budget_usd=1, max_calls=1, max_concurrency=1,
+            task_id='V-720', repo=str(Path.cwd()),
+        )
+>       assert expected_error in response
+E       AssertionError: assert 'not allowed' in 'Error: invalid workflow repository: git cannot read repo_path /home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987: fatal: not a git repository (or any of the parent directories): .git'
+
+tests/test_dynamic_workflows.py:287: AssertionError
+____ test_dynamic_workflow_rejects_platform_blocked_models[sol-not allowed] ____
+
+model = 'sol', expected_error = 'not allowed'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7dd747682870>
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('model', 'expected_error'),
+        [('astra', 'not allowed'), ('sol', 'not allowed'), ('gpt-5.6-sol', 'unknown model')],
+    )
+    async def test_dynamic_workflow_rejects_platform_blocked_models(model, expected_error, monkeypatch):
+        async def unexpected_api(*_args, **_kwargs):
+            pytest.fail('blocked models must not create a background job')
+    
+        monkeypatch.setattr(mcp_stdio, '_api', unexpected_api)
+        response = await mcp_stdio.dynamic_workflow(
+            tasks=[{'prompt': 'work', 'model': model}], mode='parallel',
+            budget_usd=1, max_calls=1, max_concurrency=1,
+            task_id='V-720', repo=str(Path.cwd()),
+        )
+>       assert expected_error in response
+E       AssertionError: assert 'not allowed' in 'Error: invalid workflow repository: git cannot read repo_path /home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987: fatal: not a git repository (or any of the parent directories): .git'
+
+tests/test_dynamic_workflows.py:287: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_dynamic_workflows.py::test_dynamic_workflow_rejects_platform_blocked_models[astra-not allowed]
+FAILED tests/test_dynamic_workflows.py::test_dynamic_workflow_rejects_platform_blocked_models[sol-not allowed]
+2 failed, 651 passed in 29.03s

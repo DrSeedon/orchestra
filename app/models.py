@@ -65,7 +65,10 @@ RETIRED_SOL_ASTRA_IDS = frozenset({
     "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "hub-gpt-6.1-sol", "hub-gpt-6-astra",
 })
 
-MANUAL_ONLY_MODEL_IDS = frozenset({"gpt-6.1-terra"})
+MANUAL_ONLY_MODEL_IDS = frozenset({
+    "gpt-6.1-terra", "claude-haiku-5-5", "hub-claude-haiku-5-5",
+    "hub-gemini-4-carbon", "hub-gemini-4-argon",
+})
 RETIRED_SELECTABLE_MODEL_IDS = frozenset({
     "gpt-5.6-luna", "gpt-5.6-sol", "gpt-6-sol", "gpt-5.6-terra", "gpt-5.5",
     "grok-4.5", "claude-opus-5[1m]", "claude-sonnet-5[1m]", "claude-opus-4-6",
@@ -101,6 +104,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         context_length=1000000, price_input=0.10, price_output=0.50,
         prompt_price_threshold=100000,
         prompt_over_threshold_multiplier=5.0,
+        default_agents=False,
     ),
     # The plain id is retained for persisted-session recovery; only the [1m] id
     # remains in the selectable catalog.
@@ -140,14 +144,13 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     # and back through the platform broker; nothing is billed to our subscriptions.
     ModelSpec(
         id="hub-claude-haiku-5-5", name="Hub: Haiku 5.5",
-        runtime="hub", provider="multicode", default_agents=True,
+        runtime="hub", provider="multicode", default_agents=False,
     ),
     ModelSpec(
         id="hub-claude-sonnet-5-5", name="Hub: Sonnet 5.5",
         runtime="hub", provider="multicode", default_agents=True,
     ),
-    # Owner 2026-11-09: Hub Opus 5.5 (xhigh) joins Sonnet 5.5 (high) and Argon (medium)
-    # as the main Hub worker stack.
+    # Hub Opus uses xhigh; Hub Sonnet uses high.
     ModelSpec(
         id="hub-claude-opus-5-5", name="Hub: Opus 5.5",
         runtime="hub", provider="multicode", default_agents=True,
@@ -166,11 +169,10 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         id="hub-gpt-6.2-sol", name="Hub: GPT-6.2 Sol",
         runtime="hub", provider="multicode", default_agents=True,
     ),
-    # Owner 2026-11-04: Hub Argon is also admitted for ordinary workers. The live
-    # catalog supplies no context window, modality or token-price metadata.
+    # Hub Argon is retained for persisted records.
     ModelSpec(
         id="hub-gemini-4-argon", name="Hub: Gemini 4 Argon",
-        runtime="hub", provider="multicode", context_length=0, default_agents=True,
+        runtime="hub", provider="multicode", context_length=0, default_agents=False,
         input_modalities=(),
     ),
     ModelSpec(
@@ -180,7 +182,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         id="hub-gemini-4-carbon", name="Hub: Gemini 4 Carbon",
-        runtime="hub", provider="multicode", context_length=0, default_agents=True,
+        runtime="hub", provider="multicode", context_length=0, default_agents=False,
         input_modalities=(),
     ),
     ModelSpec(
@@ -1195,10 +1197,8 @@ def hub_alternative_hint(model_id: str | None = None) -> str:
         if runtime not in ("claude", "codex"):
             return ""
     return ("The MultiCode hub pool has its own quota: ordinary workers may use "
-            "model='hubopus' (xhigh effort), model='hubsonnet' (high), "
-            "model='hubneon' (high), model='hubcarbon' (high; 1M reserve), "
-            "model='hubhydrogen' (high), model='hubargon' (medium), "
-            "model='hubsol' or model='hubastra'. "
+            "model='hubneon', model='hubhydrogen', model='hubsol' or model='hubastra' (high). "
+            "Multicast projects may also use model='hubopus' (xhigh effort) or model='hubsonnet' (high). "
             "Select the route explicitly; if unavailable, report the blocker or wait; "
             "no automatic model or API fallback.")
 
@@ -1207,11 +1207,8 @@ AGENT_HUB_ROUTE_RULE = "agent_workers_require_hub"
 LOCAL_LUNA_MODEL = "gpt-6-luna"
 HUB_SOL_ONLY_RULE = "hub_workers_require_sol"
 HUB_SOL_MODEL = "hub-gpt-6.2-sol"
-HUB_ARGON_MODEL = "hub-gemini-4-argon"
 HUB_NEON_MODEL = "hub-gemini-4-neon"
-HUB_CARBON_MODEL = "hub-gemini-4-carbon"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
-HUB_HAIKU_MODEL = "hub-claude-haiku-5-5"
 HUB_SONNET_MODEL = "hub-claude-sonnet-5-5"
 HUB_OPUS_MODEL = "hub-claude-opus-5-5"
 HUB_ASTRA_MODEL = "hub-gpt-6.2-astra"
@@ -1223,8 +1220,8 @@ NATIVE_CODEX_AGENT_MODELS = frozenset({
     "gpt-5.3-codex-spark",
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
-    HUB_HAIKU_MODEL, HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_CARBON_MODEL,
-    HUB_HYDROGEN_MODEL, HUB_ARGON_MODEL, HUB_SOL_MODEL, HUB_ASTRA_MODEL,
+    HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL,
+    HUB_SOL_MODEL, HUB_ASTRA_MODEL,
 })
 HUB_SPECIALIST_ROLE = "specialist"
 
@@ -1274,7 +1271,7 @@ def ensure_hub_worker_allowed(
     if is_hub and model_id not in ALLOWED_HUB_WORKER_MODELS:
         raise ValueError(
             f"{HUB_SOL_ONLY_RULE}: hub worker model '{model}' is forbidden in every scope; "
-            "use hubopus, hubsonnet, hubneon, hubcarbon, hubhydrogen, hubargon, hubsol or hubastra. "
+            "use hubneon, hubhydrogen, hubsol or hubastra. Multicast projects may also use hubopus or hubsonnet. "
             "model_reason and catalog flags do not grant an exception. If the selected "
             "route is at capacity or unavailable, report the blocker or wait; do not "
             "automatically fall back to another model, native workers or API credits. "
@@ -1329,9 +1326,9 @@ def ensure_spawn_allowed(
     ):
         raise ValueError(
             f"{AGENT_HUB_ROUTE_RULE}: model '{model_id}' is disabled for agents on "
-            "subscription routes; use hubsol, hubastra, hubneon, hubargon or hubsonnet for Hub work. "
+            "subscription routes; use hubsol, hubastra, hubneon or hubhydrogen for Hub work. "
             "Native exceptions are the exact g1-pro Gemini worker allowlist "
-            "(agy-neon, agy-hydrogen, agy-argon, agy-flash and our local Claude 5.5 routes) and model='luna' for explicitly local "
+            "(agy-hydrogen, agy-flash and our local Claude 5.5 routes) and model='luna' for explicitly local "
             "work with a non-empty model_reason "
             "naming the local-processing constraint. If neither is possible (or this process "
             "predates the route and needs the owner's idle restart), report the "
@@ -1720,12 +1717,20 @@ def recommend_task_route(task_text: str, role: str, current_model: str, *,
               "recommended_model": current_model, "classification": "simple" if simple else "complex",
               "reason": "retain_selected_route", "advisory_only": True,
               "quota_check_required": True}
-    if not simple or role in {"orchestrator", "sub-orchestrator"}:
-        return result
     try:
         current = resolve_model(current_model)
         runtime = get_model_spec(current).runtime
     except ValueError:
+        return result
+    try:
+        ensure_hub_worker_allowed(current)
+    except ValueError:
+        result.update(recommended_model=None, reason="route_not_admitted")
+        return result
+    if current in MANUAL_ONLY_MODEL_IDS:
+        result.update(recommended_model=None, reason="route_not_admitted")
+        return result
+    if not simple or role in {"orchestrator", "sub-orchestrator"}:
         return result
     aliases = ("hubsonnet",) if runtime == "hub" else ("luna",) if runtime == "codex" else ()
     for alias in aliases:

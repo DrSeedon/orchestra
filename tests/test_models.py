@@ -16,10 +16,10 @@ def test_hub_alternative_hint_is_available_for_native_subscription_routes(model,
     hint = hub_alternative_hint(model)
 
     # Owner stack: each admitted Hub route is named; hubluna is forbidden on Hub (V-1318).
-    for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "hubargon' (medium)",
-                  "model='hubsol'", "model='hubastra'"):
+    for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "model='hubneon'",
+                  "model='hubhydrogen'", "model='hubsol'", "model='hubastra'"):
         assert route in hint
-    assert "hubluna" not in hint
+    assert all(route not in hint for route in ("hubluna", "hubargon", "hubcarbon", "hubhaiku"))
 
 
 @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.1-sol"])
@@ -212,7 +212,7 @@ def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_loca
 
     for allowed in (
         "hubsol", "hub-gpt-6.2-sol", "hubastra", "hub-gpt-6.2-astra",
-        "hubneon", "hubcarbon", "hubhydrogen", "hubopus", "hubsonnet", "hubhaiku",
+        "hubneon", "hubhydrogen", "hubopus", "hubsonnet",
     ):
         resolved = models.resolve_model(allowed)
         models.ensure_hub_worker_allowed(allowed)
@@ -221,3 +221,30 @@ def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_loca
 
     models.ensure_hub_worker_allowed("luna")
     models.ensure_spawn_allowed(models.resolve_model("luna"), model_reason="local cron watchdog")
+
+
+@pytest.mark.parametrize("alias,model", [
+    ("hubcarbon", "hub-gemini-4-carbon"),
+    ("hubhaiku", "hub-claude-haiku-5-5"),
+    ("hubargon", "hub-gemini-4-argon"),
+    ("haiku", "claude-haiku-5-5"),
+])
+def test_v1319_historical_models_are_not_admitted_or_recommended(alias, model, monkeypatch):
+    from app import models
+
+    monkeypatch.setattr(models, "_load_model_flags", lambda: {model: {"agents": True}})
+    assert models.resolve_model(alias) == model
+    assert not models.get_model_spec(model).default_agents
+    assert not models.get_model_flags(model)["agents"]
+    if model.startswith("hub-"):
+        for route in (alias, model):
+            with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
+                models.ensure_hub_worker_allowed(route, scope="/mnt/multicast/game", role="specialist")
+        with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
+            models.ensure_spawn_allowed(model)
+    else:
+        with pytest.raises(ValueError, match="disabled for agents"):
+            models.ensure_spawn_allowed(model, billing="api_credit")
+    advice = models.recommend_task_route("Count files", "worker", alias)
+    assert advice["selected_model"] == alias
+    assert advice["recommended_model"] is None

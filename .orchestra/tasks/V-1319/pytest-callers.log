@@ -1,0 +1,671 @@
+...............FF.............................FFFFFF.................... [ 57%]
+.........F............................................                   [100%]
+=================================== FAILURES ===================================
+___ test_dynamic_workflow_rejects_platform_blocked_models[astra-not allowed] ___
+
+model = 'astra', expected_error = 'not allowed'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0f043a120>
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('model', 'expected_error'),
+        [('astra', 'not allowed'), ('sol', 'not allowed'), ('gpt-5.6-sol', 'unknown model')],
+    )
+    async def test_dynamic_workflow_rejects_platform_blocked_models(model, expected_error, monkeypatch):
+        async def unexpected_api(*_args, **_kwargs):
+            pytest.fail('blocked models must not create a background job')
+    
+        monkeypatch.setattr(mcp_stdio, '_api', unexpected_api)
+        response = await mcp_stdio.dynamic_workflow(
+            tasks=[{'prompt': 'work', 'model': model}], mode='parallel',
+            budget_usd=1, max_calls=1, max_concurrency=1,
+            task_id='V-720', repo=str(Path.cwd()),
+        )
+>       assert expected_error in response
+E       AssertionError: assert 'not allowed' in 'Error: invalid workflow repository: git cannot read repo_path /home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987: fatal: not a git repository (or any of the parent directories): .git'
+
+tests/test_dynamic_workflows.py:287: AssertionError
+____ test_dynamic_workflow_rejects_platform_blocked_models[sol-not allowed] ____
+
+model = 'sol', expected_error = 'not allowed'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0f0171b50>
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('model', 'expected_error'),
+        [('astra', 'not allowed'), ('sol', 'not allowed'), ('gpt-5.6-sol', 'unknown model')],
+    )
+    async def test_dynamic_workflow_rejects_platform_blocked_models(model, expected_error, monkeypatch):
+        async def unexpected_api(*_args, **_kwargs):
+            pytest.fail('blocked models must not create a background job')
+    
+        monkeypatch.setattr(mcp_stdio, '_api', unexpected_api)
+        response = await mcp_stdio.dynamic_workflow(
+            tasks=[{'prompt': 'work', 'model': model}], mode='parallel',
+            budget_usd=1, max_calls=1, max_concurrency=1,
+            task_id='V-720', repo=str(Path.cwd()),
+        )
+>       assert expected_error in response
+E       AssertionError: assert 'not allowed' in 'Error: invalid workflow repository: git cannot read repo_path /home/<REDACTED>/orchestra-ws/vmi3407579/hub-e156b872c6db4987: fatal: not a git repository (or any of the parent directories): .git'
+
+tests/test_dynamic_workflows.py:287: AssertionError
+_ test_explicit_thread_refusal_launches_replacement[t3_thread_send-400-thread is in error state] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0f1341700>
+refused_tool = 't3_thread_send', status = 400
+detail = 'thread is in error state'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused_tool,status,detail", [
+        ("t3_thread_send", 400, "thread is in error state"),
+        ("t3_thread_send", 403, "thread is archived"),
+        ("t3_thread_send", 409, "thread cannot accept messages"),
+        ("t3_thread_send", 422, "thread rejected this turn"),
+        ("t3_thread_configure", 400, "configuration rejected"),
+        ("t3_thread_configure", 409, "thread is archived"),
+    ])
+    async def test_explicit_thread_refusal_launches_replacement(monkeypatch, refused_tool, status, detail):
+        calls = []
+        backend = _backend()
+        monkeypatch.setattr(backend, "_preamble", lambda: "preamble: ")
+        monkeypatch.setattr(backend, "_model_selection", AsyncMock(return_value={"model": "test-model"}))
+        if refused_tool == "t3_thread_configure":
+            backend._effort = "high"
+    
+        async def handler(request):
+            body = json.loads(request.content)
+            params = body["params"]
+            calls.append(params)
+            if params["name"] == refused_tool:
+                return httpx.Response(status, text=detail)
+            assert params["name"] == "t3_thread_launch"
+            return _result(body, {"threadId": "replacement", "runId": "new-run"})
+    
+        state = SimpleNamespace(thread_id="old-thread", ws_id="ws", project_id="project", save=Mock())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+>           assert await backend._start(_ready_client(transport), state, "prompt") == "new-run"
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_backend_hub.py:240: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <app.backend_hub.HubBackend object at 0x7da0f0e2f350>
+mc = <app.multicode_client.MultiCodeClient object at 0x7da0f0fe6990>
+state = namespace(thread_id='old-thread', ws_id='ws', project_id='project', save=<Mock id='138130191086896'>)
+prompt = 'preamble: prompt'
+
+    async def _start(self, mc: MultiCodeClient, state: hw.WorkspaceState, prompt: str) -> str:
+        self._ensure_model_allowed()
+        # A reconstructed backend can resume a thread created with an older effort.
+        selection = await self._model_selection(mc, self.model, self._effort)
+        if state.thread_id:
+            try:
+                wire = await self._wire_message(mc, state, prompt)
+                if self._effort is not None:
+                    await mc.tool_call("t3_thread_configure", {
+                        "threadId": state.thread_id, "modelSelection": selection})
+                sent = await mc.tool_call("t3_thread_send", {
+                    "threadId": state.thread_id, "message": wire, "mode": "auto"})
+            except MultiCodeError as exc:
+                # Delivery is uncertain on transport errors. Launching again can duplicate work.
+                if exc.retryable or exc.invalid_params:
+                    raise
+                logger.warning("hub thread %s unusable (%s); starting a new one", state.thread_id, exc)
+                preamble = self._preamble()
+                if not prompt.startswith(preamble):
+                    prompt = preamble + prompt
+            else:
+                if not isinstance(sent, dict) or not sent.get("runId"):
+                    raise MultiCodeError("MultiCode send returned no runId")
+                return sent["runId"]
+        wire = await self._wire_message(mc, state, prompt)
+        launch_args = {
+            "title": self._worker_title() or state.ws_id, "projectId": state.project_id, "message": wire,
+            "modelSelection": selection,
+        }
+        # Antigravity advertises no runtimeModes. Let Hub select a supported
+        # inherited mode; never force the other providers' full-access contract.
+>       if selection["instanceId"] != "antigravity":
+           ^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'instanceId'
+
+app/backend_hub.py:957: KeyError
+----------------------------- Captured stderr call -----------------------------
+hub thread old-thread unusable (MultiCode MCP returned HTTP 400: thread is in error state); starting a new one
+------------------------------ Captured log call -------------------------------
+WARNING  app.backend_hub:backend_hub.py:942 hub thread old-thread unusable (MultiCode MCP returned HTTP 400: thread is in error state); starting a new one
+_ test_explicit_thread_refusal_launches_replacement[t3_thread_send-403-thread is archived] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0f1342150>
+refused_tool = 't3_thread_send', status = 403, detail = 'thread is archived'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused_tool,status,detail", [
+        ("t3_thread_send", 400, "thread is in error state"),
+        ("t3_thread_send", 403, "thread is archived"),
+        ("t3_thread_send", 409, "thread cannot accept messages"),
+        ("t3_thread_send", 422, "thread rejected this turn"),
+        ("t3_thread_configure", 400, "configuration rejected"),
+        ("t3_thread_configure", 409, "thread is archived"),
+    ])
+    async def test_explicit_thread_refusal_launches_replacement(monkeypatch, refused_tool, status, detail):
+        calls = []
+        backend = _backend()
+        monkeypatch.setattr(backend, "_preamble", lambda: "preamble: ")
+        monkeypatch.setattr(backend, "_model_selection", AsyncMock(return_value={"model": "test-model"}))
+        if refused_tool == "t3_thread_configure":
+            backend._effort = "high"
+    
+        async def handler(request):
+            body = json.loads(request.content)
+            params = body["params"]
+            calls.append(params)
+            if params["name"] == refused_tool:
+                return httpx.Response(status, text=detail)
+            assert params["name"] == "t3_thread_launch"
+            return _result(body, {"threadId": "replacement", "runId": "new-run"})
+    
+        state = SimpleNamespace(thread_id="old-thread", ws_id="ws", project_id="project", save=Mock())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+>           assert await backend._start(_ready_client(transport), state, "prompt") == "new-run"
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_backend_hub.py:240: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <app.backend_hub.HubBackend object at 0x7da0f124a270>
+mc = <app.multicode_client.MultiCodeClient object at 0x7da0ee8a8890>
+state = namespace(thread_id='old-thread', ws_id='ws', project_id='project', save=<Mock id='138130150293680'>)
+prompt = 'preamble: prompt'
+
+    async def _start(self, mc: MultiCodeClient, state: hw.WorkspaceState, prompt: str) -> str:
+        self._ensure_model_allowed()
+        # A reconstructed backend can resume a thread created with an older effort.
+        selection = await self._model_selection(mc, self.model, self._effort)
+        if state.thread_id:
+            try:
+                wire = await self._wire_message(mc, state, prompt)
+                if self._effort is not None:
+                    await mc.tool_call("t3_thread_configure", {
+                        "threadId": state.thread_id, "modelSelection": selection})
+                sent = await mc.tool_call("t3_thread_send", {
+                    "threadId": state.thread_id, "message": wire, "mode": "auto"})
+            except MultiCodeError as exc:
+                # Delivery is uncertain on transport errors. Launching again can duplicate work.
+                if exc.retryable or exc.invalid_params:
+                    raise
+                logger.warning("hub thread %s unusable (%s); starting a new one", state.thread_id, exc)
+                preamble = self._preamble()
+                if not prompt.startswith(preamble):
+                    prompt = preamble + prompt
+            else:
+                if not isinstance(sent, dict) or not sent.get("runId"):
+                    raise MultiCodeError("MultiCode send returned no runId")
+                return sent["runId"]
+        wire = await self._wire_message(mc, state, prompt)
+        launch_args = {
+            "title": self._worker_title() or state.ws_id, "projectId": state.project_id, "message": wire,
+            "modelSelection": selection,
+        }
+        # Antigravity advertises no runtimeModes. Let Hub select a supported
+        # inherited mode; never force the other providers' full-access contract.
+>       if selection["instanceId"] != "antigravity":
+           ^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'instanceId'
+
+app/backend_hub.py:957: KeyError
+----------------------------- Captured stderr call -----------------------------
+hub thread old-thread unusable (MultiCode MCP returned HTTP 403: thread is archived); starting a new one
+------------------------------ Captured log call -------------------------------
+WARNING  app.backend_hub:backend_hub.py:942 hub thread old-thread unusable (MultiCode MCP returned HTTP 403: thread is archived); starting a new one
+_ test_explicit_thread_refusal_launches_replacement[t3_thread_send-409-thread cannot accept messages] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0f1341be0>
+refused_tool = 't3_thread_send', status = 409
+detail = 'thread cannot accept messages'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused_tool,status,detail", [
+        ("t3_thread_send", 400, "thread is in error state"),
+        ("t3_thread_send", 403, "thread is archived"),
+        ("t3_thread_send", 409, "thread cannot accept messages"),
+        ("t3_thread_send", 422, "thread rejected this turn"),
+        ("t3_thread_configure", 400, "configuration rejected"),
+        ("t3_thread_configure", 409, "thread is archived"),
+    ])
+    async def test_explicit_thread_refusal_launches_replacement(monkeypatch, refused_tool, status, detail):
+        calls = []
+        backend = _backend()
+        monkeypatch.setattr(backend, "_preamble", lambda: "preamble: ")
+        monkeypatch.setattr(backend, "_model_selection", AsyncMock(return_value={"model": "test-model"}))
+        if refused_tool == "t3_thread_configure":
+            backend._effort = "high"
+    
+        async def handler(request):
+            body = json.loads(request.content)
+            params = body["params"]
+            calls.append(params)
+            if params["name"] == refused_tool:
+                return httpx.Response(status, text=detail)
+            assert params["name"] == "t3_thread_launch"
+            return _result(body, {"threadId": "replacement", "runId": "new-run"})
+    
+        state = SimpleNamespace(thread_id="old-thread", ws_id="ws", project_id="project", save=Mock())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+>           assert await backend._start(_ready_client(transport), state, "prompt") == "new-run"
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_backend_hub.py:240: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <app.backend_hub.HubBackend object at 0x7da0ee8a41a0>
+mc = <app.multicode_client.MultiCodeClient object at 0x7da0ee8a79b0>
+state = namespace(thread_id='old-thread', ws_id='ws', project_id='project', save=<Mock id='138130150290448'>)
+prompt = 'preamble: prompt'
+
+    async def _start(self, mc: MultiCodeClient, state: hw.WorkspaceState, prompt: str) -> str:
+        self._ensure_model_allowed()
+        # A reconstructed backend can resume a thread created with an older effort.
+        selection = await self._model_selection(mc, self.model, self._effort)
+        if state.thread_id:
+            try:
+                wire = await self._wire_message(mc, state, prompt)
+                if self._effort is not None:
+                    await mc.tool_call("t3_thread_configure", {
+                        "threadId": state.thread_id, "modelSelection": selection})
+                sent = await mc.tool_call("t3_thread_send", {
+                    "threadId": state.thread_id, "message": wire, "mode": "auto"})
+            except MultiCodeError as exc:
+                # Delivery is uncertain on transport errors. Launching again can duplicate work.
+                if exc.retryable or exc.invalid_params:
+                    raise
+                logger.warning("hub thread %s unusable (%s); starting a new one", state.thread_id, exc)
+                preamble = self._preamble()
+                if not prompt.startswith(preamble):
+                    prompt = preamble + prompt
+            else:
+                if not isinstance(sent, dict) or not sent.get("runId"):
+                    raise MultiCodeError("MultiCode send returned no runId")
+                return sent["runId"]
+        wire = await self._wire_message(mc, state, prompt)
+        launch_args = {
+            "title": self._worker_title() or state.ws_id, "projectId": state.project_id, "message": wire,
+            "modelSelection": selection,
+        }
+        # Antigravity advertises no runtimeModes. Let Hub select a supported
+        # inherited mode; never force the other providers' full-access contract.
+>       if selection["instanceId"] != "antigravity":
+           ^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'instanceId'
+
+app/backend_hub.py:957: KeyError
+----------------------------- Captured stderr call -----------------------------
+hub thread old-thread unusable (MultiCode MCP returned HTTP 409: thread cannot accept messages); starting a new one
+------------------------------ Captured log call -------------------------------
+WARNING  app.backend_hub:backend_hub.py:942 hub thread old-thread unusable (MultiCode MCP returned HTTP 409: thread cannot accept messages); starting a new one
+_ test_explicit_thread_refusal_launches_replacement[t3_thread_send-422-thread rejected this turn] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0f1341d00>
+refused_tool = 't3_thread_send', status = 422
+detail = 'thread rejected this turn'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused_tool,status,detail", [
+        ("t3_thread_send", 400, "thread is in error state"),
+        ("t3_thread_send", 403, "thread is archived"),
+        ("t3_thread_send", 409, "thread cannot accept messages"),
+        ("t3_thread_send", 422, "thread rejected this turn"),
+        ("t3_thread_configure", 400, "configuration rejected"),
+        ("t3_thread_configure", 409, "thread is archived"),
+    ])
+    async def test_explicit_thread_refusal_launches_replacement(monkeypatch, refused_tool, status, detail):
+        calls = []
+        backend = _backend()
+        monkeypatch.setattr(backend, "_preamble", lambda: "preamble: ")
+        monkeypatch.setattr(backend, "_model_selection", AsyncMock(return_value={"model": "test-model"}))
+        if refused_tool == "t3_thread_configure":
+            backend._effort = "high"
+    
+        async def handler(request):
+            body = json.loads(request.content)
+            params = body["params"]
+            calls.append(params)
+            if params["name"] == refused_tool:
+                return httpx.Response(status, text=detail)
+            assert params["name"] == "t3_thread_launch"
+            return _result(body, {"threadId": "replacement", "runId": "new-run"})
+    
+        state = SimpleNamespace(thread_id="old-thread", ws_id="ws", project_id="project", save=Mock())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+>           assert await backend._start(_ready_client(transport), state, "prompt") == "new-run"
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_backend_hub.py:240: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <app.backend_hub.HubBackend object at 0x7da0ee89acf0>
+mc = <app.multicode_client.MultiCodeClient object at 0x7da0ee87f950>
+state = namespace(thread_id='old-thread', ws_id='ws', project_id='project', save=<Mock id='138130150118640'>)
+prompt = 'preamble: prompt'
+
+    async def _start(self, mc: MultiCodeClient, state: hw.WorkspaceState, prompt: str) -> str:
+        self._ensure_model_allowed()
+        # A reconstructed backend can resume a thread created with an older effort.
+        selection = await self._model_selection(mc, self.model, self._effort)
+        if state.thread_id:
+            try:
+                wire = await self._wire_message(mc, state, prompt)
+                if self._effort is not None:
+                    await mc.tool_call("t3_thread_configure", {
+                        "threadId": state.thread_id, "modelSelection": selection})
+                sent = await mc.tool_call("t3_thread_send", {
+                    "threadId": state.thread_id, "message": wire, "mode": "auto"})
+            except MultiCodeError as exc:
+                # Delivery is uncertain on transport errors. Launching again can duplicate work.
+                if exc.retryable or exc.invalid_params:
+                    raise
+                logger.warning("hub thread %s unusable (%s); starting a new one", state.thread_id, exc)
+                preamble = self._preamble()
+                if not prompt.startswith(preamble):
+                    prompt = preamble + prompt
+            else:
+                if not isinstance(sent, dict) or not sent.get("runId"):
+                    raise MultiCodeError("MultiCode send returned no runId")
+                return sent["runId"]
+        wire = await self._wire_message(mc, state, prompt)
+        launch_args = {
+            "title": self._worker_title() or state.ws_id, "projectId": state.project_id, "message": wire,
+            "modelSelection": selection,
+        }
+        # Antigravity advertises no runtimeModes. Let Hub select a supported
+        # inherited mode; never force the other providers' full-access contract.
+>       if selection["instanceId"] != "antigravity":
+           ^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'instanceId'
+
+app/backend_hub.py:957: KeyError
+----------------------------- Captured stderr call -----------------------------
+hub thread old-thread unusable (MultiCode MCP returned HTTP 422: thread rejected this turn); starting a new one
+------------------------------ Captured log call -------------------------------
+WARNING  app.backend_hub:backend_hub.py:942 hub thread old-thread unusable (MultiCode MCP returned HTTP 422: thread rejected this turn); starting a new one
+_ test_explicit_thread_refusal_launches_replacement[t3_thread_configure-400-configuration rejected] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0ee8a4950>
+refused_tool = 't3_thread_configure', status = 400
+detail = 'configuration rejected'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused_tool,status,detail", [
+        ("t3_thread_send", 400, "thread is in error state"),
+        ("t3_thread_send", 403, "thread is archived"),
+        ("t3_thread_send", 409, "thread cannot accept messages"),
+        ("t3_thread_send", 422, "thread rejected this turn"),
+        ("t3_thread_configure", 400, "configuration rejected"),
+        ("t3_thread_configure", 409, "thread is archived"),
+    ])
+    async def test_explicit_thread_refusal_launches_replacement(monkeypatch, refused_tool, status, detail):
+        calls = []
+        backend = _backend()
+        monkeypatch.setattr(backend, "_preamble", lambda: "preamble: ")
+        monkeypatch.setattr(backend, "_model_selection", AsyncMock(return_value={"model": "test-model"}))
+        if refused_tool == "t3_thread_configure":
+            backend._effort = "high"
+    
+        async def handler(request):
+            body = json.loads(request.content)
+            params = body["params"]
+            calls.append(params)
+            if params["name"] == refused_tool:
+                return httpx.Response(status, text=detail)
+            assert params["name"] == "t3_thread_launch"
+            return _result(body, {"threadId": "replacement", "runId": "new-run"})
+    
+        state = SimpleNamespace(thread_id="old-thread", ws_id="ws", project_id="project", save=Mock())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+>           assert await backend._start(_ready_client(transport), state, "prompt") == "new-run"
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_backend_hub.py:240: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <app.backend_hub.HubBackend object at 0x7da0ee8a9e50>
+mc = <app.multicode_client.MultiCodeClient object at 0x7da0ee8ab320>
+state = namespace(thread_id='old-thread', ws_id='ws', project_id='project', save=<Mock id='138130150309664'>)
+prompt = 'preamble: prompt'
+
+    async def _start(self, mc: MultiCodeClient, state: hw.WorkspaceState, prompt: str) -> str:
+        self._ensure_model_allowed()
+        # A reconstructed backend can resume a thread created with an older effort.
+        selection = await self._model_selection(mc, self.model, self._effort)
+        if state.thread_id:
+            try:
+                wire = await self._wire_message(mc, state, prompt)
+                if self._effort is not None:
+                    await mc.tool_call("t3_thread_configure", {
+                        "threadId": state.thread_id, "modelSelection": selection})
+                sent = await mc.tool_call("t3_thread_send", {
+                    "threadId": state.thread_id, "message": wire, "mode": "auto"})
+            except MultiCodeError as exc:
+                # Delivery is uncertain on transport errors. Launching again can duplicate work.
+                if exc.retryable or exc.invalid_params:
+                    raise
+                logger.warning("hub thread %s unusable (%s); starting a new one", state.thread_id, exc)
+                preamble = self._preamble()
+                if not prompt.startswith(preamble):
+                    prompt = preamble + prompt
+            else:
+                if not isinstance(sent, dict) or not sent.get("runId"):
+                    raise MultiCodeError("MultiCode send returned no runId")
+                return sent["runId"]
+        wire = await self._wire_message(mc, state, prompt)
+        launch_args = {
+            "title": self._worker_title() or state.ws_id, "projectId": state.project_id, "message": wire,
+            "modelSelection": selection,
+        }
+        # Antigravity advertises no runtimeModes. Let Hub select a supported
+        # inherited mode; never force the other providers' full-access contract.
+>       if selection["instanceId"] != "antigravity":
+           ^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'instanceId'
+
+app/backend_hub.py:957: KeyError
+----------------------------- Captured stderr call -----------------------------
+hub thread old-thread unusable (MultiCode MCP returned HTTP 400: configuration rejected); starting a new one
+------------------------------ Captured log call -------------------------------
+WARNING  app.backend_hub:backend_hub.py:942 hub thread old-thread unusable (MultiCode MCP returned HTTP 400: configuration rejected); starting a new one
+_ test_explicit_thread_refusal_launches_replacement[t3_thread_configure-409-thread is archived] _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7da0ee8a46b0>
+refused_tool = 't3_thread_configure', status = 409
+detail = 'thread is archived'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused_tool,status,detail", [
+        ("t3_thread_send", 400, "thread is in error state"),
+        ("t3_thread_send", 403, "thread is archived"),
+        ("t3_thread_send", 409, "thread cannot accept messages"),
+        ("t3_thread_send", 422, "thread rejected this turn"),
+        ("t3_thread_configure", 400, "configuration rejected"),
+        ("t3_thread_configure", 409, "thread is archived"),
+    ])
+    async def test_explicit_thread_refusal_launches_replacement(monkeypatch, refused_tool, status, detail):
+        calls = []
+        backend = _backend()
+        monkeypatch.setattr(backend, "_preamble", lambda: "preamble: ")
+        monkeypatch.setattr(backend, "_model_selection", AsyncMock(return_value={"model": "test-model"}))
+        if refused_tool == "t3_thread_configure":
+            backend._effort = "high"
+    
+        async def handler(request):
+            body = json.loads(request.content)
+            params = body["params"]
+            calls.append(params)
+            if params["name"] == refused_tool:
+                return httpx.Response(status, text=detail)
+            assert params["name"] == "t3_thread_launch"
+            return _result(body, {"threadId": "replacement", "runId": "new-run"})
+    
+        state = SimpleNamespace(thread_id="old-thread", ws_id="ws", project_id="project", save=Mock())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+>           assert await backend._start(_ready_client(transport), state, "prompt") == "new-run"
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_backend_hub.py:240: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <app.backend_hub.HubBackend object at 0x7da0f1270bc0>
+mc = <app.multicode_client.MultiCodeClient object at 0x7da0f0f8fbf0>
+state = namespace(thread_id='old-thread', ws_id='ws', project_id='project', save=<Mock id='138130191083536'>)
+prompt = 'preamble: prompt'
+
+    async def _start(self, mc: MultiCodeClient, state: hw.WorkspaceState, prompt: str) -> str:
+        self._ensure_model_allowed()
+        # A reconstructed backend can resume a thread created with an older effort.
+        selection = await self._model_selection(mc, self.model, self._effort)
+        if state.thread_id:
+            try:
+                wire = await self._wire_message(mc, state, prompt)
+                if self._effort is not None:
+                    await mc.tool_call("t3_thread_configure", {
+                        "threadId": state.thread_id, "modelSelection": selection})
+                sent = await mc.tool_call("t3_thread_send", {
+                    "threadId": state.thread_id, "message": wire, "mode": "auto"})
+            except MultiCodeError as exc:
+                # Delivery is uncertain on transport errors. Launching again can duplicate work.
+                if exc.retryable or exc.invalid_params:
+                    raise
+                logger.warning("hub thread %s unusable (%s); starting a new one", state.thread_id, exc)
+                preamble = self._preamble()
+                if not prompt.startswith(preamble):
+                    prompt = preamble + prompt
+            else:
+                if not isinstance(sent, dict) or not sent.get("runId"):
+                    raise MultiCodeError("MultiCode send returned no runId")
+                return sent["runId"]
+        wire = await self._wire_message(mc, state, prompt)
+        launch_args = {
+            "title": self._worker_title() or state.ws_id, "projectId": state.project_id, "message": wire,
+            "modelSelection": selection,
+        }
+        # Antigravity advertises no runtimeModes. Let Hub select a supported
+        # inherited mode; never force the other providers' full-access contract.
+>       if selection["instanceId"] != "antigravity":
+           ^^^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'instanceId'
+
+app/backend_hub.py:957: KeyError
+----------------------------- Captured stderr call -----------------------------
+hub thread old-thread unusable (MultiCode MCP returned HTTP 409: thread is archived); starting a new one
+------------------------------ Captured log call -------------------------------
+WARNING  app.backend_hub:backend_hub.py:942 hub thread old-thread unusable (MultiCode MCP returned HTTP 409: thread is archived); starting a new one
+_ test_change_model_is_control_action_even_when_target_bucket_blocked[hubargon] _
+
+name = 'w', model = 'hubargon', model_reason = '', clean_handoff = False
+
+    @mcp.tool()
+    async def change_worker_model(name: str, model: str, model_reason: str = "", clean_handoff: bool = False) -> str:
+        """Change an idle worker's model while preserving its dialog. Within one runtime the
+        native session continues. clean_handoff=True (automatic after a failed turn) starts fresh with task, git state and deterministic failure only. Otherwise, between runtimes recent chat history is handed off
+        (chat_history_v1); a refused transfer returns an error. Refused while the worker is
+        running or compacting. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. No native, model or API fallback."""
+        from app.models import validate_model_reason, HUB_SOL_ONLY_RULE, resolve_model
+    
+        try:
+            resolve_model(model)
+>           model_reason = validate_model_reason(model, model_reason)
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+app/mcp_stdio.py:2772: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+app/models.py:1786: in validate_model_reason
+    ensure_hub_worker_allowed(model, **context)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+model = 'hubargon'
+
+    def ensure_hub_worker_allowed(
+        model: str, *, role: str = "", pipeline: str = "", scope: str = "", task_id: str = "",
+    ) -> None:
+        """Canonical hub routing admission, including old rows and backend recovery.
+    
+        Owner decision 2026-12-01 forbids Hub Luna and any Hub Terra routes: among Codex
+        models on MultiCode Hub, only Sol and Astra are admitted alongside Hub Gemini and
+        Hub Claude routes in ALLOWED_HUB_WORKER_MODELS. Other Hub routes stay closed
+        regardless of catalog flags or reasons. Native routing, manual native orchestrators
+        and explicitly local Luna keep their own guards.
+        This pure check never rewrites a model, thread, queue or recovery latch.
+        """
+        ensure_project_model_allowed(model, scope)
+        normalized = model.lower().strip()
+        model_id = ALIASES.get(normalized, model.strip())
+        # Registry validity for native/opaque runtime identities belongs to their
+        # existing admission/runtime owners, not this Hub-only policy. Unknown Hub
+        # identities still fail closed; a future Hub spec need not use the prefix.
+        spec = MODEL_SPECS.get(model_id) or COMPAT_MODEL_SPECS.get(model_id)
+        if spec is None:
+            spec = MODEL_SPECS.get(normalized) or COMPAT_MODEL_SPECS.get(normalized)
+            if spec is not None:
+                model_id = spec.id
+        is_hub = normalized.startswith("hub-") or model_id.lower().startswith("hub-") or (
+            spec is not None and spec.runtime == "hub"
+        )
+        if is_hub and model_id not in ALLOWED_HUB_WORKER_MODELS:
+>           raise ValueError(
+                f"{HUB_SOL_ONLY_RULE}: hub worker model '{model}' is forbidden in every scope; "
+                "use hubneon, hubhydrogen, hubsol or hubastra. Multicast projects may also use hubopus or hubsonnet. "
+                "model_reason and catalog flags do not grant an exception. If the selected "
+                "route is at capacity or unavailable, report the blocker or wait; do not "
+                "automatically fall back to another model, native workers or API credits. "
+                "Existing work and history are retained; model changes require explicit action."
+            )
+E           ValueError: hub_workers_require_sol: hub worker model 'hubargon' is forbidden in every scope; use hubneon, hubhydrogen, hubsol or hubastra. Multicast projects may also use hubopus or hubsonnet. model_reason and catalog flags do not grant an exception. If the selected route is at capacity or unavailable, report the blocker or wait; do not automatically fall back to another model, native workers or API credits. Existing work and history are retained; model changes require explicit action.
+
+app/models.py:1272: ValueError
+
+The above exception was the direct cause of the following exception:
+
+api = <class 'tests.test_mcp_quota_gate.Api'>, model = 'hubargon'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", [HUB_SOL_MODEL, "hubsol", "hubastra", "hubargon", "hubsonnet"])
+    async def test_change_model_is_control_action_even_when_target_bucket_blocked(api, model):
+        # Historical readiness labels elsewhere are synthetic; this request must
+        # name a current model because change-model uses the real registry resolver.
+        api.state["readiness"] = {**_readiness("blocked"), "model": HUB_SOL_MODEL}
+    
+>       result = await mcp.change_worker_model(name="w", model=model)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_mcp_quota_gate.py:210: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+name = 'w', model = 'hubargon', model_reason = '', clean_handoff = False
+
+    @mcp.tool()
+    async def change_worker_model(name: str, model: str, model_reason: str = "", clean_handoff: bool = False) -> str:
+        """Change an idle worker's model while preserving its dialog. Within one runtime the
+        native session continues. clean_handoff=True (automatic after a failed turn) starts fresh with task, git state and deterministic failure only. Otherwise, between runtimes recent chat history is handed off
+        (chat_history_v1); a refused transfer returns an error. Refused while the worker is
+        running or compacting. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. No native, model or API fallback."""
+        from app.models import validate_model_reason, HUB_SOL_ONLY_RULE, resolve_model
+    
+        try:
+            resolve_model(model)
+            model_reason = validate_model_reason(model, model_reason)
+        except ValueError as exc:
+>           raise ApiToolError(code=HUB_SOL_ONLY_RULE, message=str(exc),
+                               details={"field": "model"}) from exc
+E           app.mcp_stdio.ApiToolError: hub_workers_require_sol: hub worker model 'hubargon' is forbidden in every scope; use hubneon, hubhydrogen, hubsol or hubastra. Multicast projects may also use hubopus or hubsonnet. model_reason and catalog flags do not grant an exception. If the selected route is at capacity or unavailable, report the blocker or wait; do not automatically fall back to another model, native workers or API credits. Existing work and history are retained; model changes require explicit action.
+
+app/mcp_stdio.py:2774: ApiToolError
+=========================== short test summary info ============================
+FAILED tests/test_dynamic_workflows.py::test_dynamic_workflow_rejects_platform_blocked_models[astra-not allowed]
+FAILED tests/test_dynamic_workflows.py::test_dynamic_workflow_rejects_platform_blocked_models[sol-not allowed]
+FAILED tests/test_backend_hub.py::test_explicit_thread_refusal_launches_replacement[t3_thread_send-400-thread is in error state]
+FAILED tests/test_backend_hub.py::test_explicit_thread_refusal_launches_replacement[t3_thread_send-403-thread is archived]
+FAILED tests/test_backend_hub.py::test_explicit_thread_refusal_launches_replacement[t3_thread_send-409-thread cannot accept messages]
+FAILED tests/test_backend_hub.py::test_explicit_thread_refusal_launches_replacement[t3_thread_send-422-thread rejected this turn]
+FAILED tests/test_backend_hub.py::test_explicit_thread_refusal_launches_replacement[t3_thread_configure-400-configuration rejected]
+FAILED tests/test_backend_hub.py::test_explicit_thread_refusal_launches_replacement[t3_thread_configure-409-thread is archived]
+FAILED tests/test_mcp_quota_gate.py::test_change_model_is_control_action_even_when_target_bucket_blocked[hubargon]
+9 failed, 117 passed in 10.56s

@@ -62,8 +62,8 @@ def test_owner_stack_efforts_resolve_in_every_spawning_and_working_role():
         assert resolve_effort(policy, "claude-opus-5-5[1m]", "claude") == "xhigh", role
         assert resolve_effort(policy, "hub-claude-sonnet-5-5", "hub") == "high", role
         assert resolve_effort(policy, "claude-sonnet-5-5[1m]", "claude") == "high", role
-        assert resolve_effort(policy, "hub-gemini-4-argon", "hub") == "medium", role
-    assert resolve_effort(get_role("default", "specialist").effort, "hub-gemini-4-argon", "hub") == "medium"
+        assert resolve_effort(policy, "hub-gemini-4-neon", "hub") == "high", role
+    assert resolve_effort(get_role("default", "specialist").effort, "hub-gemini-4-neon", "hub") == "high"
 
 
 def test_context_windows_follow_the_owner_decision():

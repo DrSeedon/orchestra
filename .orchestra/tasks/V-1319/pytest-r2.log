@@ -1,0 +1,10 @@
+Seven fixture errors: AssertionError: use the isolated runner (ORCHESTRA_ACP_OFFLINE unset)
+short test summary info ============================
+ERROR tests/test_gemini_g1_routing.py::test_fixed_g1_route_does_not_invent_high_variant_from_role_fallback
+ERROR tests/test_gemini_g1_routing.py::test_real_worker_initial_delivery_accepts_verified_parent_once
+ERROR tests/test_gemini_g1_routing.py::test_native_initial_ingress_rejects_foreign_or_unproved_assignment_before_rpc[missing-proof]
+ERROR tests/test_gemini_g1_routing.py::test_native_initial_ingress_rejects_foreign_or_unproved_assignment_before_rpc[wrong-proof]
+ERROR tests/test_gemini_g1_routing.py::test_native_initial_ingress_rejects_foreign_or_unproved_assignment_before_rpc[foreign-parent]
+ERROR tests/test_gemini_g1_routing.py::test_native_initial_ingress_rejects_foreign_or_unproved_assignment_before_rpc[wrong-scope]
+ERROR tests/test_gemini_g1_routing.py::test_native_initial_ingress_rejects_foreign_or_unproved_assignment_before_rpc[sender-spoof]
+213 passed, 7 errors in 28.22s

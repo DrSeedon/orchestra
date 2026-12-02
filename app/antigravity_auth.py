@@ -197,42 +197,6 @@ def _auth_sync_lock(auth_home: Path, *, timeout: float = DEFAULT_SYNC_LOCK_TIMEO
             os.close(fd)
 
 
-def acquire_turn_slot_fd(auth_home: Path, max_slots: int = 1, *, timeout: float = 600.0) -> int:
-    """Acquire a cross-process non-blocking flock slot enforcing ANTIGRAVITY_MAX_CONCURRENT_TURNS."""
-    auth_home = Path(auth_home)
-    private_directory(auth_home)
-    slots = max(1, int(max_slots))
-    deadline = time.monotonic() + max(0.1, float(timeout))
-    while True:
-        for idx in range(slots):
-            slot_path = auth_home / f".agy-turn-slot-{idx}.lock"
-            fd = os.open(slot_path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return fd
-            except BlockingIOError:
-                os.close(fd)
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Timed out after {timeout:.1f}s waiting for Antigravity execution slot (max={slots})"
-            )
-        time.sleep(0.02)
-
-
-def release_turn_slot_fd(fd: int | None) -> None:
-    if fd is None:
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
 def _sync_machine_identity_unlocked(auth_home: Path, session_home: Path) -> None:
     """Ensure canonical auth_home and every session_home share one installation_id & installation_uuid."""
     auth_inst = auth_home / INSTALLATION_ID_RELATIVE_PATH
