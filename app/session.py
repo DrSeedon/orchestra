@@ -6,6 +6,7 @@ import inspect
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -2094,6 +2095,13 @@ class AgentSession:
                 raise
             self._turns.complete_mailbox_held_after_stop(held, backend)
             self._ack_pending_facts(fact_keys)
+            if self.backend_type == "antigravity":
+                from app.db import clear_antigravity_quota_wake
+
+                if provenance.subtype == "limit_wake" and provenance.ref:
+                    clear_antigravity_quota_wake(self.id, expected_token=provenance.ref)
+                elif provenance.origin not in {"platform", "system"}:
+                    clear_antigravity_quota_wake(self.id)
             if pending_handoff and self.runtime_handoff == pending_handoff:
                 if capabilities.event_stream == "per_turn" and not self.session_id:
                     self._last_consumed_handoff = pending_handoff
@@ -3370,6 +3378,21 @@ class AgentSession:
                 self._session_limit_hit = True
                 self._rate_limit_retries = self.RATE_LIMIT_MAX_RETRIES
                 self._server_error_retries = self.SERVER_ERROR_MAX_RETRIES
+                reset_ts = event.metadata.get("cooldown_until")
+                if not isinstance(reset_ts, (int, float)) or isinstance(reset_ts, bool) or not math.isfinite(reset_ts) or reset_ts <= 0:
+                    from app.provider_safety import antigravity_bucket_reset_ts, get_antigravity_cooldown
+
+                    cd = get_antigravity_cooldown()
+                    reset_ts = cd["until"] if cd else antigravity_bucket_reset_ts(self.model)
+                limit_record = {
+                    "status": "rejected",
+                    "provider": "antigravity",
+                    "rate_limit_type": "subscription",
+                    "raw_error": str(event.metadata.get("raw_error") or event.content)[:300],
+                }
+                if isinstance(reset_ts, (int, float)) and not isinstance(reset_ts, bool) and math.isfinite(reset_ts) and reset_ts > 0:
+                    limit_record["resets_at"] = float(reset_ts)
+                self._log("provider_limit", json.dumps(limit_record, ensure_ascii=False))
                 self._log("error", event.content)
                 return
             if event.metadata.get("codex_quota_exhausted"):
@@ -3663,6 +3686,15 @@ class AgentSession:
                     for item in acp_inputs:
                         if getattr(item, "subtype", "") == "restart_wake" and getattr(item, "ref", ""):
                             clear_restart_orchestra_wake(expected_wake_id=item.ref)
+                if self.backend_type == "antigravity":
+                    from app.db import clear_antigravity_quota_wake
+
+                    if any(getattr(item, "origin", "") not in {"platform", "system"} for item in acp_inputs):
+                        clear_antigravity_quota_wake(self.id)
+                    else:
+                        for item in acp_inputs:
+                            if getattr(item, "subtype", "") == "limit_wake" and getattr(item, "ref", ""):
+                                clear_antigravity_quota_wake(self.id, expected_token=item.ref)
                 if get_runtime(self.backend_type).capabilities.event_stream == "per_turn":
                     self._listen_task = asyncio.create_task(self._turn_event_loop())
                     self._listen_task.add_done_callback(self._on_task_done)
@@ -3747,6 +3779,9 @@ class AgentSession:
                 from app.db import acknowledge_restart_cut_turns
                 acknowledge_restart_cut_turns([self.id])
                 self._restart_cut_pending = False
+            if self.backend_type == "antigravity":
+                from app.db import clear_antigravity_quota_wake
+                clear_antigravity_quota_wake(self.id)
             self._log("status", "interrupt requested")
             self._persist()
 
