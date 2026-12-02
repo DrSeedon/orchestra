@@ -503,8 +503,11 @@ class BgJobManager:
         from app.antigravity_acp import is_consumer_model
         target = get_session(target_session_id)
         if target and is_consumer_model(target.get("model")):
-            if job_type not in {"run", "file", "merge"} or creator_session_id != target_session_id:
-                return {"error": "antigravity_interactive_only: only own one-shot jobs permitted"}
+            ordinary_timer = job_type == "timer" and not config.get("action")
+            if creator_session_id != target_session_id or (
+                job_type not in {"run", "file", "merge", "cron", "cron_command"} and not ordinary_timer
+            ):
+                return {"error": "antigravity_interactive_only: only own one-shot or cron jobs permitted"}
         if creator_session_id:
             config["_creator_session_id"] = creator_session_id
         if job_type != "run" and "progress" in config:

@@ -33,7 +33,7 @@ async def test_durable_child_report_wakes_actual_parent_and_reuses_one_daemon(st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('origin,subtype', [('system',''),('platform','cron'),('background_task','timer'),('platform','dreaming'),('platform','limit_wake'),('platform','rate_limit_retry'),('platform','server_error_retry'),('unknown',''),('agent','cron'),('agent','scheduler')])
+@pytest.mark.parametrize('origin,subtype', [('system',''),('background_task','timer'),('platform','dreaming'),('platform','limit_wake'),('platform','rate_limit_retry'),('platform','server_error_retry'),('unknown',''),('agent','cron'),('agent','scheduler')])
 async def test_automated_origins_stay_rejected_before_transport(stand,real_session,origin,subtype):
     s=real_session;child(s)
     with pytest.raises(ValueError,match='antigravity_interactive_only'):

@@ -417,13 +417,13 @@ async def test_plain_backend_calls_cannot_bypass_user_provenance(stand):
 
 
 @pytest.mark.asyncio
-async def test_native_timer_keeps_mailbox_durable_without_loading_consumer(stand):
+async def test_recurring_timer_keeps_mailbox_durable_without_loading_consumer(stand):
     from app import db, mailbox, timers
     from app.session_state import AgentStatus
     db.init_db()
     session = SimpleNamespace(id="offline", model="antigravity/gemini-4-carbon-medium", status=AgentStatus.IDLE)
     manager = SimpleNamespace(get_by_name=lambda *args: session, ensure_loaded_by_id=AsyncMock())
-    timers.set_timer("offline", "/scope", "alarm", due_at=1)
+    timers.set_timer("offline", "/scope", "alarm", kind="schedule", interval_seconds=60, due_at=1)
     assert await timers.tick_timers(manager, now=2) == 1
     assert len(mailbox.pending("offline", "/scope")) == 1
     manager.ensure_loaded_by_id.assert_not_awaited()

@@ -46,7 +46,7 @@ def test_t1_kv_set_and_delete_roundtrip():
 
 
 def test_t1_manifest_models_default_to_visible_and_allowed():
-    assert registry.get_model_flags("claude-haiku-5-5") == {
+    assert registry.get_model_flags("claude-sonnet-5-5[1m]") == {
         "dashboard": True,
         "agents": True,
     }
@@ -73,13 +73,13 @@ def test_t1_registered_catalog_model_defaults_to_hidden_and_forbidden():
 def test_t1_set_flags_roundtrip_and_unknown_rejected():
     with pytest.raises(ValueError):
         registry.set_model_flags("no/such-model", agents=False)
-    out = registry.set_model_flags("claude-haiku-5-5", agents=False)
+    out = registry.set_model_flags("claude-sonnet-5-5[1m]", agents=False)
     assert out == {"dashboard": True, "agents": False}
-    assert registry.get_model_flags("claude-haiku-5-5") == {
+    assert registry.get_model_flags("claude-sonnet-5-5[1m]") == {
         "dashboard": True,
         "agents": False,
     }
-    out = registry.set_model_flags("claude-haiku-5-5", agents=True, dashboard=False)
+    out = registry.set_model_flags("claude-sonnet-5-5[1m]", agents=True, dashboard=False)
     assert out == {"dashboard": False, "agents": True}
 
 
@@ -149,7 +149,7 @@ def test_provider_block_overrides_model_flags_and_gates(models_client, monkeypat
     claude_ids = {
         mid for mid, spec in registry.MODEL_SPECS.items() if spec.runtime == "claude"
     }
-    assert "claude-haiku-5-5" in claude_ids
+    assert "claude-sonnet-5-5[1m]" in claude_ids
     for mid in claude_ids:
         assert registry.get_model_flags(mid) == {"dashboard": False, "agents": False}
         with pytest.raises(ValueError, match="locally disabled.*dashboard / agents"):
@@ -157,8 +157,8 @@ def test_provider_block_overrides_model_flags_and_gates(models_client, monkeypat
         # API credit cannot bypass a local block either.
         with pytest.raises(ValueError, match="locally disabled.*dashboard / agents"):
             registry.ensure_spawn_allowed(mid, billing="api_credit")
-    registry.set_model_flags("claude-haiku-5-5", dashboard=True, agents=True)
-    assert registry.get_model_flags("claude-haiku-5-5") == {"dashboard": False, "agents": False}
+    registry.set_model_flags("claude-sonnet-5-5[1m]", dashboard=True, agents=True)
+    assert registry.get_model_flags("claude-sonnet-5-5[1m]") == {"dashboard": False, "agents": False}
     response = models_client.get("/api/models").json()
     assert response["disabled_providers"] == ["claude"]
     ids = {model["id"] for model in response["models"]}
@@ -171,8 +171,8 @@ def test_provider_block_overrides_model_flags_and_gates(models_client, monkeypat
     registry.ensure_spawn_allowed(registry.resolve_model("hubsol"))
     registry.ensure_dashboard_visible("gpt-6.2-sol")
     registry.set_provider_disabled("claude", False)
-    registry.ensure_dashboard_visible("claude-haiku-5-5")
-    registry.ensure_spawn_allowed("claude-haiku-5-5", billing="api_credit")
+    registry.ensure_dashboard_visible("claude-sonnet-5-5[1m]")
+    registry.ensure_spawn_allowed("claude-sonnet-5-5[1m]", billing="api_credit")
 
 
 def test_provider_toggle_endpoint_and_catalog(models_client):
@@ -192,7 +192,7 @@ def test_provider_toggle_endpoint_and_catalog(models_client):
             assert model["provider_disabled"] == (disabled and model["runtime"] == "claude")
     # The existing per-model request shape still works.
     response = models_client.patch("/api/models/catalog/flags", json={
-        "id": "claude-haiku-5-5", "dashboard": False,
+        "id": "claude-sonnet-5-5[1m]", "dashboard": False,
     })
     assert response.status_code == 200
     assert response.json()["flags"] == {"dashboard": False, "agents": True}

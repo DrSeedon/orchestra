@@ -45,7 +45,7 @@ async def test_owned_run_completion_reaches_actual_parent_transport(stand,real_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind,owner,status",[
-    ("cron",None,"triggering"),("cron_command",None,"triggering"),("timer",None,"triggering"),
+    ("cron",None,"triggering"),("cron_command",None,"triggering"),("timer","foreign","triggering"),
     ("command",None,"triggering"),("run","foreign","triggering"),("run",None,"active")])
 async def test_bg_foreign_and_scheduled_remain_denied(stand,real_session,kind,owner,status):
     s = real_session
@@ -446,12 +446,12 @@ async def test_actual_archive_releases_front_and_keeps_durable_history(stand,rea
 
 
 @pytest.mark.asyncio
-async def test_bg_manager_persists_trusted_creator_and_denies_timer_even_with_forged_config(stand,real_session,monkeypatch):
+async def test_bg_manager_persists_trusted_creator_and_denies_timer_with_forged_config(stand,real_session,monkeypatch):
     from app.bg_jobs import BgJobManager
     s=real_session;manager=BgJobManager()
     monkeypatch.setattr(manager,"_start_task",lambda *a,**k:None)
     denied=await manager.create("timer",{"delay_seconds":1,"_creator_session_id":s.id},"wake",
-        s.id,s.name,s.scope,s.name,creator_session_id=s.id)
+        s.id,s.name,s.scope,s.name)
     assert "interactive_only" in denied["error"]
     result=await manager.create("run",{"command":"synthetic","_creator_session_id":"forged"},"done",
         s.id,s.name,s.scope,s.name,creator_session_id=s.id)

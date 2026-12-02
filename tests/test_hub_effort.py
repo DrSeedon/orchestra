@@ -117,19 +117,17 @@ async def test_retarget_refuses_claude_without_changing_effort():
     assert hub.calls == before
     assert backend._effort == "high"
     await backend.retarget_model("hub-gpt-6.2-sol")
-    assert hub.calls[-1][1]["modelSelection"]["options"] == {"reasoningEffort": "medium"}
+    assert hub.calls[-1][1]["modelSelection"]["options"] == {"reasoningEffort": "high"}
 
 
 @pytest.mark.parametrize("role", ["orchestrator", "worker"])
 def test_hub_policy_matches_native_claude(role):
-    # Owner stack 09.11.2026: Opus 5.5 xhigh, Sonnet 5.5 high, Argon medium in every role.
     policy = get_role("default", role).effort
-    assert resolve_effort(policy, "hub-gpt-6.2-sol", "hub") == ("high" if role == "orchestrator" else "medium")
-    assert resolve_effort(policy, "hub-gemini-4-argon", "hub") == "medium"
+    assert resolve_effort(policy, "hub-gpt-6.2-sol", "hub") == "high"
+    assert resolve_effort(policy, "hub-gemini-4-neon", "hub") == "high"
     for hub, native, expected in [
         ("hub-claude-opus-5-5", "claude-opus-5-5[1m]", "xhigh"),
-        ("hub-claude-sonnet-5-5", "claude-sonnet-5-5[1m]", "high"),
-        ("hub-claude-haiku-5-5", "claude-haiku-5-5", "low")]:
+        ("hub-claude-sonnet-5-5", "claude-sonnet-5-5[1m]", "high")]:
         assert resolve_effort(policy, hub, "hub") == resolve_effort(policy, native, "claude") == expected
 
 
@@ -163,20 +161,20 @@ def test_factory_keeps_effort_and_policy_context():
 
 @pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer"])
 @pytest.mark.parametrize("model,expected", [
-    ("hub-gemini-4-argon", "medium"), ("hub-gpt-6-luna", "high"),
+    ("hub-gemini-4-neon", "high"), ("hub-gemini-4-hydrogen", "high"),
 ])
-def test_argon_and_luna_resolve_default_effort(role, model, expected):
+def test_active_hub_gemini_routes_resolve_default_effort(role, model, expected):
     assert resolve_effort(get_role("default", role).effort, model, "hub") == expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configure_fails", [False, True])
 @pytest.mark.parametrize("initial_effort", ["low", "high"])
-async def test_retarget_argon_keeps_resolved_medium_effort_for_next_turn(configure_fails, initial_effort):
+async def test_retarget_neon_keeps_resolved_high_effort_for_next_turn(configure_fails, initial_effort):
     backend, hub, state = setup(initial_effort, pipeline="default", role="worker")
     state.thread_id = "thread"
     hub.catalog["providers"].append({"providerInstanceId": "antigravity", "models": [{
-        "id": "gemini-4-argon", "options": [{"id": "reasoningEffort", "type": "select",
+        "id": "gemini-4-neon", "options": [{"id": "reasoningEffort", "type": "select",
             "options": [{"id": value} for value in ("medium", "high")]}],
     }]})
     if configure_fails:
@@ -189,15 +187,15 @@ async def test_retarget_argon_keeps_resolved_medium_effort_for_next_turn(configu
 
         hub.tool_call = refuse_configure
         with pytest.raises(RuntimeError, match="synthetic configure failure"):
-            await backend.retarget_model("hub-gemini-4-argon")
+            await backend.retarget_model("hub-gemini-4-neon")
         assert backend.model == "hub-gpt-6.2-sol" and backend._effort == initial_effort
         return
-    await backend.retarget_model("hub-gemini-4-argon")
-    assert backend.model == "hub-gemini-4-argon" and backend._effort == "medium"
+    await backend.retarget_model("hub-gemini-4-neon")
+    assert backend.model == "hub-gemini-4-neon" and backend._effort == "high"
     await backend._start(hub, state, "next turn")
     configs = [args for name, args in hub.calls if name == "t3_thread_configure"]
     assert len(configs) == 2
     assert all(args["modelSelection"] == {
-        "instanceId": "antigravity", "model": "gemini-4-argon",
-        "options": {"reasoningEffort": "medium"},
+        "instanceId": "antigravity", "model": "gemini-4-neon",
+        "options": {"reasoningEffort": "high"},
     } for args in configs)
