@@ -1156,7 +1156,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     status_code=400,
                 )
             from app.mcp_proof import check_mcp_proof
-            from app.auth import validate_session
+            from app.auth import is_auth_enabled, validate_session
             import os
 
             source_id = (request.headers.get("x-orchestra-session-id", "")
