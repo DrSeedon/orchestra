@@ -17,13 +17,16 @@ _ORCHESTRATOR_ONLY_TOOLS = frozenset({
 })
 
 
+NARROW_TOOL_ROLES = frozenset({"reader", "reviewer"})
+
+
 def role_tool_names(names: set[str], role: str) -> set[str]:
     """Schema profiles reduce irrelevant management tools; policy still owns access.
 
     Unknown/custom roles keep their complete configured tools. Explicit disabled_tools
     and access_mode are applied independently and always take precedence.
     """
-    if role in {"reader", "reviewer"}:
+    if role in NARROW_TOOL_ROLES:
         return names & {"read", "read_image", "grep", "glob", "read_tool_result_page", "read_log_result_page",
                         "get_worker_logs", "search_logs", "get_log_context",
                         "get_worker_info", "task_get", "task_list", "send_message", "update_progress",

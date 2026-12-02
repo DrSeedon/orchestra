@@ -29,7 +29,8 @@ from urllib.parse import quote
 
 import httpx
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, Resource, TextContent
+from pydantic import AnyUrl
 
 # Единственный владелец правила «ошибка обязана назвать себя». Модуль на голой
 # stdlib — этот процесс запускается как СКРИПТ (runtime_env: python mcp_stdio.py)
@@ -38,7 +39,7 @@ from app import bg_progress, mcp_skills
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
-from app.tool_scoping import parse_disabled_tools, role_tool_names
+from app.tool_scoping import NARROW_TOOL_ROLES, parse_disabled_tools, role_tool_names
 from app.tool_output_compactor import TOOL_RESULTS
 
 # Logs go to stderr so they don't pollute the JSON-RPC stdout stream
@@ -296,7 +297,7 @@ class OrchestraMCP(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         offered = self._offered_names({tool.name for tool in tools}) - _META_ORCHESTRA_TOOLS
-        if os.environ.get("ORCHESTRA_MCP_COMPACT", "1") != "1":
+        if ROLE in NARROW_TOOL_ROLES or os.environ.get("ORCHESTRA_MCP_COMPACT", "1") != "1":
             return [tool for tool in tools if tool.name in offered]
 
         deferred = sorted(offered - EAGER_ORCHESTRA_TOOLS - set(DISABLED_TOOLS))
@@ -316,6 +317,22 @@ class OrchestraMCP(FastMCP):
             for tool in tools if tool.name in visible
         ]
 
+    async def list_resources(self):
+        resources = await super().list_resources()
+        if _skill_read_allowed():
+            resources.extend(
+                Resource(uri=AnyUrl(f"skill://{skill['name']}"), name=skill["name"],
+                         description=skill["description"], mimeType="text/markdown")
+                for skill in mcp_skills.search(SCOPE)
+            )
+        return resources
+
+    async def list_resource_templates(self):
+        templates = await super().list_resource_templates()
+        if _skill_read_allowed():
+            return templates
+        return [template for template in templates if template.uriTemplate != "skill://{name}"]
+
     def _meta_target(self, name: str):
         tool = self._tool_manager.get_tool(name)
         if tool is None:
@@ -334,7 +351,7 @@ class OrchestraMCP(FastMCP):
     async def orchestra_tool_call(self, tool: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
         """Call an Orchestra tool. Get its input schema with orchestra_tool_describe."""
         self._meta_target(tool)
-        return await self.call_tool(tool, arguments or {})
+        return await self._dispatch_tool(tool, arguments or {}, admitted=True)
 
     _guard_turn = ""
     _guard_call = 0
@@ -342,8 +359,11 @@ class OrchestraMCP(FastMCP):
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
         if name == "orchestra_tool_call":
-            # The target runs through this boundary under its own name, including loop tracking.
+            # Admit the wrapper before resolving its target. The target is tracked under its own name.
             return await self._call_tool(name, arguments)
+        return await self._dispatch_tool(name, arguments)
+
+    async def _dispatch_tool(self, name: str, arguments: dict[str, Any], *, admitted: bool = False):
         turn = ""
         warn_streak = LOOP_WARN_STREAK
         if LOOP_DETECT_ENABLED and SESSION_ID and _MCP_PROOF:
@@ -362,7 +382,7 @@ class OrchestraMCP(FastMCP):
         serial = self._guard_inflight == 0
         self._guard_inflight += 1
         try:
-            result = await self._call_tool(name, arguments)
+            result = await self._call_tool(name, arguments, admitted=admitted)
         finally:
             self._guard_inflight -= 1
             if turn == self._guard_turn and turn and (not serial or call != self._guard_call):
@@ -391,9 +411,9 @@ class OrchestraMCP(FastMCP):
                 result = result.model_copy(update={"content": content})
         return result
 
-    async def _call_tool(self, name: str, arguments: dict[str, Any]):
+    async def _call_tool(self, name: str, arguments: dict[str, Any], *, admitted: bool = False):
         try:
-            if name != "orchestra_tool_call":
+            if not admitted:
                 await _require_active_acp_turn()
             if name in DISABLED_TOOLS:
                 raise ApiToolError(
@@ -526,11 +546,15 @@ async def skill_get(name: str) -> dict:
     return {**skill.summary(), "text": skill.text, "files": skill.files()}
 
 
+def _skill_read_allowed() -> bool:
+    return "skill_get" not in DISABLED_TOOLS and "skill_get" in mcp._offered_names({"skill_get"})
+
+
 @mcp.resource("skill://{name}", mime_type="text/markdown")
 async def skill_resource(name: str) -> str:
     """Read the Markdown for an Orchestra skill."""
     await _require_active_acp_turn()
-    if "skill_get" in DISABLED_TOOLS or "skill_get" not in mcp._offered_names({"skill_get"}):
+    if not _skill_read_allowed():
         raise ApiToolError(code="tool_not_allowed", message="Reading Orchestra skills is not allowed")
     return _get_skill(name).text
 
