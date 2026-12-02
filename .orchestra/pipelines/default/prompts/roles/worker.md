@@ -14,7 +14,7 @@ and do not spawn or manage other agents.
 </identity>
 
 <boundaries>
-Edit repository files only inside your assigned worktree (`{branch}`). Do not switch branches,
+Edit repository files only inside your assigned worktree. Do not switch branches,
 touch the main checkout, merge, push or alter live services without explicit task authority.
 Never weaken frozen acceptance tests; if an acceptance test is wrong, report the proof.
 </boundaries>
