@@ -2639,3 +2639,41 @@ def test_t6_priced_turn_is_unchanged(tmp_path, monkeypatch):
     row = _persist_priced_turn(tmp_path, monkeypatch)
     assert row["cost_usd"] > 0
     assert row["cost_unaccounted"] == 0
+
+
+def test_managed_codex_home_symlinks_hooks_and_enables_hook_trust(tmp_path, monkeypatch):
+    import json
+    base_home = tmp_path / "base-codex"
+    base_home.mkdir()
+    hooks_file = base_home / "hooks.json"
+    hooks_file.write_text(json.dumps({"hooks": {"PreToolUse": []}}) + "\n", encoding="utf-8")
+    skills_dir = base_home / "skills"
+    skills_dir.mkdir()
+    monkeypatch.setattr("app.backend_codex._base_codex_home", lambda: base_home)
+    monkeypatch.setattr("app.backend_codex._CODEX_HOME_ROOT", tmp_path / "managed-homes")
+
+    ordinary = CodexBackend(
+        model="gpt-6-luna",
+        cwd=str(tmp_path),
+        mcp_servers={"orchestra": {"command": "python", "args": [], "env": {"ORCHESTRA_SESSION_ID": "sess-hooks-ord"}}},
+    )
+    home = ordinary._prepare_codex_home()
+    assert (home / "hooks.json").is_symlink() and (home / "hooks.json").resolve() == hooks_file.resolve()
+    assert (home / "skills").is_symlink() and (home / "skills").resolve() == skills_dir.resolve()
+    cmd = ordinary._codex_command()
+    assert "--dangerously-bypass-hook-trust" in cmd
+    assert cmd.index("--dangerously-bypass-hook-trust") < cmd.index("app-server")
+
+    eval_backend = CodexBackend(
+        model="gpt-6-luna",
+        cwd=str(tmp_path),
+        evaluation_actor_id="eval-1",
+    )
+    eval_home = eval_backend._prepare_codex_home()
+    assert not (eval_home / "hooks.json").exists() and not (eval_home / "hooks.json").is_symlink()
+    assert "--dangerously-bypass-hook-trust" not in eval_backend._codex_command()
+
+    hooks_file.unlink()
+    ordinary._prepare_codex_home()
+    assert not (home / "hooks.json").exists() and not (home / "hooks.json").is_symlink()
+    assert "--dangerously-bypass-hook-trust" not in ordinary._codex_command()
