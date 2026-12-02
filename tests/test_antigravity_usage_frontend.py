@@ -114,7 +114,7 @@ def test_five_distinct_antigravity_windows_render_in_contract_order(browser):
     assert "83%" in measured["buckets"][1]["text"]
     assert "Argon" not in page.locator("#usage-bar").inner_text()
 
-    page.locator("#usage-info-btn").hover()
+    page.evaluate("openUsageOverview()")
     detail = page.locator('[data-usage-provider="antigravity"]')
     expect(detail).to_be_visible()
     detail_buckets = detail.locator("[data-antigravity-bucket]")
@@ -158,7 +158,7 @@ def test_t4_null_or_missing_group_is_explicitly_unavailable_not_zero(
     expect(bucket).to_contain_text("no data")
     expect(bucket).not_to_contain_text("0%")
 
-    page.locator("#usage-info-btn").hover()
+    page.evaluate("openUsageOverview()")
     detail = page.locator(
         f'[data-usage-provider="antigravity"] '
         f'[data-antigravity-bucket="{missing_bucket}"]'
@@ -174,7 +174,7 @@ def test_t4_antigravity_does_not_regress_desktop_usage_bar_overflow(browser):
         measured = page.evaluate(
             """() => {
                 const bar = document.querySelector('#usage-bar');
-                const info = document.querySelector('#usage-info-btn').getBoundingClientRect();
+                const info = document.querySelector('.usage-limits').getBoundingClientRect();
                 const limits = document.querySelector('.usage-limits');
                 return {
                     providers: [...document.querySelectorAll('[data-usage-compact-provider]')]
@@ -224,7 +224,7 @@ def test_antigravity_desktop_renders_two_distinct_single_row_chips(browser):
     assert metrics[0]["labelColor"] != metrics[1]["labelColor"]
     title_color = compact.locator(".usage-provider-title").evaluate("el => getComputedStyle(el).color")
     assert title_color != "rgb(148, 163, 184)"
-    page.locator("#usage-info-btn").hover()
+    page.evaluate("openUsageOverview()")
     details = page.locator('[data-usage-provider="antigravity"]')
     expect(details).to_contain_text("headroom +95 pp")
     page.close()
@@ -279,6 +279,6 @@ def test_v1320_exact_provider_order_and_no_argon_or_gemini_web(browser):
         assert "0/20" in bar_text
         assert page.locator('[data-usage-compact-provider="gemini-web"]').count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        page.locator("#usage-info-btn").click()
+        page.evaluate("openUsageOverview()")
         assert page.locator('[data-usage-provider="gemini-web"]').count() == 0
         page.close()

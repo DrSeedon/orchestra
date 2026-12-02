@@ -939,7 +939,7 @@ function restoreDraft() {
 
 document.addEventListener('DOMContentLoaded', () => {
     initResizableFilePanel();
-    switchLeftTab('info');
+    switchLeftTab('projects');
     $('#mobile-info-open')?.addEventListener('click', () => toggleMobileInfoPanel(true));
     $('#mobile-info-close')?.addEventListener('click', () => toggleMobileInfoPanel(false));
     $('#mobile-info-backdrop')?.addEventListener('click', () => toggleMobileInfoPanel(false));
@@ -4193,7 +4193,7 @@ function _parseRateLimitStatus(content) {
 let _tasksTabActive = false;
 
 let _jobsTabActive = false;
-let _infoTabActive = true;
+let _infoTabActive = false;
 const _LEFT_PANEL_WIDTH_KEY = 'orchestra.filePanelWidth.v1';
 
 function initResizableFilePanel() {
@@ -4435,6 +4435,7 @@ function switchLeftTab(tab) {
     const infoPanel = document.getElementById('info-panel');
     const tasksPanel = document.getElementById('tasks-panel');
     const jobsPanel = document.getElementById('jobs-panel');
+    const projectsPanel = document.getElementById('projects-panel');
     document.querySelectorAll('.left-tab').forEach(btn => {
         const isActive = btn.dataset.leftTab === tab;
         btn.classList.toggle('text-white', isActive);
@@ -4442,6 +4443,7 @@ function switchLeftTab(tab) {
         btn.classList.toggle('text-slate-500', !isActive);
         btn.classList.toggle('border-transparent', !isActive);
     });
+    if (projectsPanel) projectsPanel.classList.toggle('hidden', tab !== 'projects');
     if (infoPanel) infoPanel.classList.toggle('hidden', tab !== 'info');
     if (fileTree) fileTree.classList.toggle('hidden', tab !== 'files');
     if (tasksPanel) tasksPanel.classList.toggle('hidden', tab !== 'tasks');

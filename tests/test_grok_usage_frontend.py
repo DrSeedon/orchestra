@@ -330,7 +330,7 @@ def test_usage_controls_stay_visible_across_desktop_widths(browser):
         measured = page.evaluate(
             """() => {
                 const bar = document.querySelector('#usage-bar');
-                const info = document.querySelector('#usage-info-btn').getBoundingClientRect();
+                const info = document.querySelector('.usage-limits').getBoundingClientRect();
                 return {
                     infoRight: info.right,
                     viewport: innerWidth,
@@ -351,7 +351,7 @@ def test_usage_controls_stay_visible_across_desktop_widths(browser):
 
 def test_usage_control_keeps_spark_and_adds_grok_third_column(browser):
     page = _page(browser, True)
-    page.locator("#usage-info-btn").hover()
+    page.evaluate("openUsageOverview()")
 
     # Hub pool (V-1012) is a deliberate fourth column; OpenRouter is absent without data.
     expect(page.locator("[data-usage-provider]")).to_have_count(4)
@@ -367,7 +367,7 @@ def test_missing_grok_data_is_visible_and_never_rendered_as_zero(browser):
     page = _page(browser, False)
 
     expect(page.locator('[data-usage-compact-provider="grok"]')).to_have_count(1)
-    page.locator("#usage-info-btn").hover()
+    page.evaluate("openUsageOverview()")
     grok = page.locator('[data-usage-provider="grok"]')
     expect(grok).not_to_contain_text("0%")
     page.close()
@@ -458,7 +458,7 @@ def test_usage_info_click_opens_details_without_refreshing_usage(browser):
         }"""
     )
 
-    page.locator("#usage-info-btn").click()
+    page.evaluate("openUsageOverview()")
 
     expect(page.locator('[data-usage-provider="claude"]')).to_be_visible()
     assert page.evaluate("() => usageRefreshCalls") == 0

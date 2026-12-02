@@ -1164,6 +1164,8 @@ async function fetchQuotaLines() {
 // provider's pools (7d/5h chart), and the «gate» chip opens the whole allowance rule.
 const _QL_CHIP_BUCKETS = {
     antigravity: ['antigravity_gemini', 'antigravity_3p', 'antigravity_argon'],
+    gemini: ['antigravity_gemini'],
+    '3p': ['antigravity_3p'],
     claude: ['anthropic'],
     codex: ['codex'],
 };

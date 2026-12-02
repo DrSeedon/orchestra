@@ -931,7 +931,7 @@ def test_gemini_web_is_removed_from_usage_bar_and_details(browser):
     }""")
     expect(page.locator('[data-usage-compact-provider="gemini-web"]')).to_have_count(0)
     expect(page.locator('#usage-bar')).not_to_contain_text('Gemini Web')
-    page.locator('#usage-info-btn').click()
+    page.evaluate("openUsageOverview()")
     expect(page.locator('[data-usage-provider="gemini-web"]')).to_have_count(0)
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.close()

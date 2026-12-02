@@ -2817,6 +2817,7 @@ def test_restart_button_shows_current_attempt_failure(dashboard_browser: Browser
     page.route("**/api/restart*", restart_route)
     page.wait_for_function("() => typeof restartServer === 'function'", timeout=8000)
 
+    page.click("#settings-btn")
     page.click("#restart-btn")
     page.wait_for_function(
         "() => (document.querySelector('#connection-banner .connection-detail')?.textContent || '')"
@@ -2861,6 +2862,7 @@ def test_restart_button_shows_journal_loss_before_reboot(dashboard_browser: Brow
     page.route("**/api/restart*", restart_route)
     page.wait_for_function("() => typeof restartServer === 'function'", timeout=8000)
 
+    page.click("#settings-btn")
     page.click("#restart-btn")
     try:
         page.wait_for_function(
@@ -4116,6 +4118,7 @@ def test_tool_view_mode_is_visible_without_desktop_header_overflow(
     expect(button).to_have_text("📄 Normal")
 
     measurements = []
+    page.click("#settings-btn")  # V-1326: view mode lives in the settings popover
     for width in (1280, 1440, 1680, 1920):
         page.set_viewport_size({"width": width, "height": 800})
         measurements.append(page.evaluate("""() => {
@@ -6788,7 +6791,7 @@ def test_v1322_sidebar_collapses_and_persists(dashboard_browser: Browser):
     _V1322_SHOTS.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(_V1322_SHOTS / "desktop-1440.png"))
     chat_before = page.locator("#chat").bounding_box()["width"]
-    page.click("#sidebar-collapse")
+    page.click("#sidebar-toggle")
     expect(page.locator("#orch-sidebar")).to_be_hidden()
     assert page.evaluate("localStorage.getItem('orchestra_sidebar_collapsed')") == "1"
     page.click("#inspector-toggle")

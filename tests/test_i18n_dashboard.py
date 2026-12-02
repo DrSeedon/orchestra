@@ -194,6 +194,7 @@ def test_language_choice_survives_reload(dashboard_browser):
         assert page.evaluate("() => orchLang()") == "ru"
         before = page.evaluate(_FIRST_MARKED_TEXT)
 
+        page.click('#settings-btn')
         with page.expect_navigation():
             page.click('#lang-switch button[data-lang="en"]')
         page.wait_for_selector("#agent-list")
@@ -206,6 +207,7 @@ def test_language_choice_survives_reload(dashboard_browser):
         assert page.evaluate("() => orchLang()") == "en"
         assert page.evaluate(_FIRST_MARKED_TEXT) == english
 
+        page.click('#settings-btn')
         with page.expect_navigation():
             page.click('#lang-switch button[data-lang="ru"]')
         page.wait_for_selector("#agent-list")

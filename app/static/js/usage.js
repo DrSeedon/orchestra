@@ -415,8 +415,7 @@ function _renderUsageBarShell(bar, groups) {
         chipGroups.splice(orIdx >= 0 ? orIdx + 1 : chipGroups.length, 0, gateChip);
     }
     bar.innerHTML = `<div class="usage-limits">${chipGroups.join('')}</div>`
-        + `<div class="usage-actions">${warnHtml}${_usageFreshnessHtml()}`
-        + `<span id="usage-info-btn" title="${T('Usage details and history')}">ⓘ</span></div>`;
+        + `<div class="usage-actions">${warnHtml}${_usageFreshnessHtml()}</div>`;
 }
 
 function _isProviderDisabled(p) {
@@ -611,25 +610,17 @@ function renderUsageBar() {
 
     _renderUsageBarShell(bar, groups);
 
-    const infoBtn = document.getElementById('usage-info-btn');
-    if (infoBtn) {
+    {
         let tip = null, showTimer = null, hideTimer = null;
         const hideTip = () => {
             clearTimeout(showTimer);
             clearTimeout(hideTimer);
             if (tip) { tip.remove(); tip = null; }
         };
-        const delayedHide = () => {
-            hideTimer = setTimeout(() => {
-                if (tip && tip.matches(':hover')) return;
-                hideTip();
-            }, 200);
-        };
         let focusProvider = '';
         const showTip = (anchor, delay = 200) => {
             clearTimeout(hideTimer);
-            infoBtn.style.color = '#94a3b8';
-            const anchorEl = anchor instanceof Element ? anchor : infoBtn;
+            const anchorEl = anchor instanceof Element ? anchor : bar;
             showTimer = setTimeout(async () => {
                 if (tip) return;
                 document.getElementById('usage-popover')?.remove();
@@ -676,7 +667,7 @@ function renderUsageBar() {
                 ].filter(provider => provider.windows.length);
                 let codexHtml = '<section data-usage-provider="codex" style="min-width:0">';
                 for (const provider of codexProviders) {
-                    codexHtml += '<div style="border-bottom:1px solid rgba(51,65,85,0.45);padding-bottom:4px;margin-bottom:7px">';
+                    codexHtml += `<div data-codex-block="${provider.accent === 'var(--model-spark)' ? 'spark' : 'main'}" style="border-bottom:1px solid rgba(51,65,85,0.45);padding-bottom:4px;margin-bottom:7px">`;
                     codexHtml += `<div style="color:${provider.accent};font-weight:700;margin-bottom:5px">${T(provider.title)}</div>`;
                     for (const window of provider.windows) {
                         codexHtml += _windowBlock(window, T(windowLabel(window.window_minutes)), provider.windowAccent);
@@ -741,7 +732,9 @@ function renderUsageBar() {
                     orHtml += '</section>';
                 }
 
-                h += '<div id="usage-sparkline-slot" class="usage-tip-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">';
+                h += focusProvider
+                    ? '<div id="usage-sparkline-slot" class="usage-tip-grid usage-tip-single" style="display:block">'
+                    : '<div id="usage-sparkline-slot" class="usage-tip-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">';
                 const hubMeta = _PROVIDER_META.hub;
                 const hubHtml = '<section data-usage-provider="hub" style="min-width:0">'
                     + `<div style="color:${_usageProviderAccent('hub')};font-weight:700;margin-bottom:7px">${T(hubMeta.usageTitle)}</div>`
@@ -770,20 +763,25 @@ function renderUsageBar() {
                     h += `<div style="border-top:1px solid rgba(51,65,85,0.5);padding-top:6px;margin-top:4px">📈 ${T('Agents')}: <span style="color:var(--ink-body)">${_o.agents_count}</span></div>`;
                 }
                 tip = document.createElement('div');
-                tip.style.cssText = 'position:fixed;z-index:9999;background:rgba(15,23,42,0.97);border:1px solid rgba(71,85,105,0.5);border-radius:12px;padding:16px;width:min(940px,calc(100vw - 24px));max-height:calc(100vh - 52px);overflow:auto;overscroll-behavior:contain;backdrop-filter:blur(12px);box-shadow:0 12px 36px rgba(0,0,0,0.5);font-size:12px;line-height:1.6;color:var(--ink-muted)';
+                tip.style.cssText = `position:fixed;z-index:9999;background:rgba(15,23,42,0.97);border:1px solid rgba(71,85,105,0.5);border-radius:12px;padding:16px;width:min(${focusProvider ? '520px' : '940px'},calc(100vw - 16px));max-height:calc(100vh - 52px);overflow:auto;overscroll-behavior:contain;backdrop-filter:blur(12px);box-shadow:0 12px 36px rgba(0,0,0,0.5);font-size:12px;line-height:1.6;color:var(--ink-muted)`;
                 tip.innerHTML = h;
+                if (focusProvider) _focusUsagePopover(tip, focusProvider);
                 tip.id = 'usage-popover';
                 tip.dataset.focus = focusProvider;
                 const rect = anchorEl.getBoundingClientRect();
-                tip.style.right = '12px';
                 tip.style.top = (rect.bottom + 6) + 'px';
-                tip.addEventListener('mouseenter', () => clearTimeout(hideTimer));
-                tip.addEventListener('mouseleave', () => { if (!tip?.dataset.focus) delayedHide(); });
+                tip.style.maxHeight = `calc(100vh - ${Math.round(rect.bottom) + 14}px)`;
+                if (focusProvider) tip.style.left = '8px'; else tip.style.right = '12px';
                 document.body.appendChild(tip);
+                if (focusProvider) {
+                    const width = tip.getBoundingClientRect().width;
+                    tip.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
+                }
                 _loadSparkline(tip);
                 _loadHubPool(tip);
+                const focusSection = {gemini: 'antigravity', '3p': 'antigravity', 'codex-spark': 'codex'}[focusProvider] || focusProvider;
                 const focused = focusProvider
-                    ? tip.querySelector(`[data-usage-provider="${focusProvider}"]`) : null;
+                    ? tip.querySelector(`[data-usage-provider="${focusSection}"]`) : null;
                 if (focused) {
                     focused.classList.add('usage-provider-focused');
                     const chart = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
@@ -792,13 +790,13 @@ function renderUsageBar() {
                 tip.addEventListener('click', (event) => event.stopPropagation());
             }, delay);
         };
-        infoBtn.addEventListener('mouseenter', () => { focusProvider = ''; showTip(infoBtn); });
-        infoBtn.addEventListener('click', (event) => {
-            event.preventDefault();
-            event.stopPropagation();
+        // Programmatic overview of every provider (no UI entry: chips own their popovers).
+        window.openUsageOverview = () => {
+            document.getElementById('usage-popover')?.remove();
+            tip = null;
             focusProvider = '';
-            if (!tip) showTip(infoBtn, 0);
-        });
+            showTip(bar, 0);
+        };
         // Every provider chip opens the same rich popover, focused on that provider.
         bar.querySelectorAll('[data-usage-compact-provider]').forEach((chip) => {
             chip.setAttribute('role', 'button');
@@ -829,7 +827,60 @@ function renderUsageBar() {
                 if (event.key === 'Enter' || event.key === ' ') open(event);
             });
         });
-        infoBtn.addEventListener('mouseleave', () => { infoBtn.style.color = '#475569'; delayedHide(); });
+        // Gemini and Claude/3P buckets inside the Antigravity chip each own a popover.
+        const bucketFocus = {'gemini-weekly': 'gemini', '3p-weekly': '3p'};
+        bar.querySelectorAll('.usage-agy-bucket[data-antigravity-bucket]').forEach((bucket) => {
+            const id = bucketFocus[bucket.dataset.antigravityBucket];
+            if (!id) return;
+            bucket.setAttribute('role', 'button');
+            bucket.setAttribute('tabindex', '0');
+            bucket.dataset.usageFocus = id;
+            const open = (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                window.QuotaPanel?.closePopover?.();
+                const existing = document.getElementById('usage-popover');
+                if (existing) {
+                    const same = existing.dataset.focus === id;
+                    existing.remove();
+                    tip = null;
+                    if (same) return;
+                }
+                focusProvider = id;
+                showTip(bucket, 0);
+            };
+            bucket.addEventListener('click', open);
+            bucket.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' || event.key === ' ') open(event);
+            });
+        });
+    }
+}
+
+// A chip popover shows exactly one provider: drop every other section, the cost footer
+// and (for Gemini / Claude/3P / Codex lanes) the sibling lane blocks.
+function _focusUsagePopover(tip, focus) {
+    const sectionId = {gemini: 'antigravity', '3p': 'antigravity', 'codex-spark': 'codex'}[focus] || focus;
+    tip.querySelectorAll('section[data-usage-provider]').forEach((node) => {
+        if (node.dataset.usageProvider !== sectionId) node.remove();
+    });
+    Array.from(tip.children).forEach((node) => {
+        if (node.id !== 'usage-sparkline-slot') node.remove();
+    });
+    const section = tip.querySelector(`section[data-usage-provider="${sectionId}"]`);
+    if (!section) return;
+    const agyBucket = {gemini: 'gemini-weekly', '3p': '3p-weekly'}[focus];
+    if (agyBucket) {
+        section.querySelectorAll('[data-antigravity-bucket]').forEach((node) => {
+            if (node.dataset.antigravityBucket !== agyBucket) node.remove();
+        });
+        section.querySelector('[data-usage-history]')?.setAttribute(
+            'data-usage-history', focus === 'gemini' ? 'antigravity_gemini' : 'antigravity_3p');
+    }
+    if (focus === 'codex' || focus === 'codex-spark') {
+        section.querySelectorAll('[data-codex-block]').forEach((node) => {
+            if ((node.dataset.codexBlock === 'spark') !== (focus === 'codex-spark')) node.remove();
+        });
     }
 }
 
@@ -1307,7 +1358,6 @@ function initUsageBar() {
     const bar = document.getElementById('usage-bar');
     if (bar) {
         bar.addEventListener('click', (event) => {
-            if (event.target.closest('#usage-info-btn')) return;
             if (event.target.closest('[data-usage-compact-provider]')) return;
             if (_usageFetchPromise) return;
             if (Date.now() - _usageLastFetchStartedAt < _USAGE_CLICK_DEBOUNCE_MS) return;
