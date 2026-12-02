@@ -3930,8 +3930,57 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
                 "reason": reason,
             }
     if wake_request is not None:
-        return await restart_server(background_tasks, wake_request=wake_request)
+        return await _schedule_wake_restart(wake_request)
     return await restart_server(background_tasks)
+
+
+#: V-1324: restart_orchestra's caller is itself an active turn blocked on this HTTP call, so
+#: the response must not wait for drain/flush. The wake marker is persisted first, the
+#: restart runs detached after this short delay, and the caller gets 200 at once.
+RESTART_WAKE_DELAY_S = 2.5
+
+
+async def _schedule_wake_restart(wake_request: dict) -> dict:
+    global _pending_restart_wake_id
+    from app.db import clear_restart_orchestra_wake, save_restart_orchestra_wake
+
+    cut = [s for s in _drain_sessions() if s.is_busy]
+    wake_payload = await asyncio.to_thread(
+        save_restart_orchestra_wake,
+        {
+            **wake_request,
+            "wake_id": uuid.uuid4().hex,
+            "cut_names": [s.name for s in cut],
+            "cut_ids": [s.id for s in cut],
+            "old_pid": os.getpid(),
+        },
+    )
+    wake_id = wake_payload["wake_id"]
+    _pending_restart_wake_id = wake_id
+
+    async def _run() -> None:
+        global _pending_restart_wake_id
+        try:
+            await asyncio.sleep(RESTART_WAKE_DELAY_S)
+            await restart_server(None)
+        except BaseException:
+            logger.exception("detached restart_orchestra failed; wake marker cleared")
+            if _pending_restart_wake_id == wake_id:
+                _pending_restart_wake_id = None
+            clear_restart_orchestra_wake(expected_wake_id=wake_id)
+
+    task = asyncio.create_task(_run())
+    _restart_tasks.add(task)
+    task.add_done_callback(_restart_tasks.discard)
+    return {
+        "ok": True,
+        "scheduled": True,
+        "wake_scheduled": True,
+        "wake_id": wake_id,
+        "delay_s": RESTART_WAKE_DELAY_S,
+        "cut_names": list(wake_payload["cut_names"]),
+        "cut_ids": list(wake_payload["cut_ids"]),
+    }
 
 
 # ── GitHub Webhook (CI failure routing) ──
