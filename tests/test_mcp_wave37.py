@@ -1,6 +1,7 @@
 """Wave 37 catalog, dispatch, skill resource and stdio startup contracts."""
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -105,15 +106,21 @@ async def test_deferred_dispatch_has_same_acp_admission_and_receipt(monkeypatch)
     assert "/api/mcp/guard-turn" in paths and paths.count("/api/sessions/peer") == 2
     assert paths.count("/api/antigravity/mcp-turn") == 2
 
+    monkeypatch.setattr(m, "ROLE", "worker")
     active = False
-    refused = await m.mcp.call_tool("orchestra_tool_call", wrapped_args)
-    assert refused.isError and refused.structuredContent["error"]["code"] == "acp_mcp_turn_refused"
-    assert paths.count("/api/sessions/peer") == 2
+    for target in (wrapped_args, {"tool": "unknown"}, {"tool": "kill_worker"}):
+        paths.clear()
+        refused = await m.mcp.call_tool("orchestra_tool_call", target)
+        assert refused.isError and refused.structuredContent["error"]["code"] == "acp_mcp_turn_refused"
+        assert paths == ["/api/antigravity/mcp-turn"]
 
+    active = True
     for name, code in (("orchestra_tool_call", "tool_not_allowed"),
                        ("orchestra_tool_describe", "tool_not_allowed"), ("unknown", "unknown_tool")):
+        paths.clear()
         result = await m.mcp.call_tool("orchestra_tool_call", {"tool": name})
         assert result.isError and result.structuredContent["error"]["code"] == code
+        assert paths == ["/api/antigravity/mcp-turn"]
 
 
 @pytest.mark.asyncio
@@ -150,6 +157,7 @@ async def test_skill_catalog_precedence_resource_telemetry_and_containment(tmp_p
     scope = tmp_path / "project"
     pipeline = tmp_path / "pipeline"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv(mcp_skills.SKILL_USAGE_LOG_ENV, raising=False)
     monkeypatch.setattr(mcp_skills, "_PIPELINE_SKILLS", pipeline)
     monkeypatch.setattr(m, "SCOPE", str(scope))
     monkeypatch.setattr(m, "ROLE", "worker")
@@ -188,7 +196,7 @@ async def test_skill_catalog_precedence_resource_telemetry_and_containment(tmp_p
     ]
     resource, = await m.mcp.read_resource(AnyUrl("skill://build"))
     assert resource.content == text and resource.mime_type == "text/markdown"
-    log = home / ".claude/hooks/skill-usage.jsonl"
+    log = home / ".claude/skill-usage.jsonl"
     event, = map(json.loads, log.read_text().splitlines())
     assert event.pop("ts")
     assert event == {"skill": "build", "provider": "orchestra-mcp", "worker": "test-worker",
@@ -196,11 +204,19 @@ async def test_skill_catalog_precedence_resource_telemetry_and_containment(tmp_p
     for name, code in (("../etc/passwd", "invalid_skill_name"), ("escaped", "unknown_skill")):
         rejected = await m.mcp.call_tool("skill_get", {"name": name})
         assert rejected.isError and rejected.structuredContent["error"]["code"] == code
+    assert {resource.name for resource in await m.mcp.list_resources()} == {"build", "check", "flat", "first", "second"}
     monkeypatch.setattr(m, "DISABLED_TOOLS", ["skill_get"])
+    assert await m.mcp.list_resources() == []
+    assert await m.mcp.list_resource_templates() == []
     with pytest.raises(Exception, match="Reading Orchestra skills is not allowed"):
         await m.mcp.read_resource(AnyUrl("skill://build"))
     monkeypatch.setattr(m, "DISABLED_TOOLS", [])
-    monkeypatch.setenv("HOME", str(outside))
+    override = tmp_path / "custom/usage.jsonl"
+    monkeypatch.setenv(mcp_skills.SKILL_USAGE_LOG_ENV, str(override))
+    assert not (await m.mcp.call_tool("skill_get", {"name": "build"})).isError
+    assert json.loads(override.read_text())["skill"] == "build"
+    assert len(log.read_text().splitlines()) == 1
+    monkeypatch.setenv(mcp_skills.SKILL_USAGE_LOG_ENV, str(outside / "usage.jsonl"))
     assert not (await m.mcp.call_tool("skill_get", {"name": "build"})).isError
 
 
@@ -208,7 +224,7 @@ async def test_skill_catalog_precedence_resource_telemetry_and_containment(tmp_p
 async def test_stdio_startup_is_light_and_within_budget(tmp_path):
     root = Path(__file__).resolve().parents[1]
     scope = tmp_path / "scope"
-    text = "# Wire skill"
+    text = "---\nname: wire\ndescription: Listed over stdio\n---\n# Wire skill"
     _put(scope / ".agents/skills/wire/SKILL.md", text)
     command = """
 import runpy
@@ -238,11 +254,94 @@ runpy.run_module("app.mcp_stdio", run_name="__main__")
                 before_list = time.monotonic()
                 tools = await client.list_tools()
                 ended = time.monotonic()
-                assert ended - started < 2.5
                 assert ended - before_list < 0.25
+                resources = (await client.list_resources()).resources
+                assert time.monotonic() - started < 2.5
                 assert "skill_get" in {tool.name for tool in tools.tools}
+                wire, = [resource for resource in resources if str(resource.uri) == "skill://wire"]
+                assert wire.description == "Listed over stdio" and wire.mimeType == "text/markdown"
             with anyio.fail_after(5):
                 templates = (await client.list_resource_templates()).resourceTemplates
                 assert [str(t.uriTemplate) for t in templates] == ["skill://{name}"]
                 contents, = (await client.read_resource(AnyUrl("skill://wire"))).contents
                 assert contents.text == text and contents.mimeType == "text/markdown"
+
+
+def test_skill_aliases_and_sidecars_use_anchored_descriptors(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    scope = tmp_path / "project"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(mcp_skills, "_PIPELINE_SKILLS", tmp_path / "missing")
+    project_skills = scope / ".claude/skills"
+    project_skills.mkdir(parents=True)
+    canonical = _put(home / ".claude/skills/canon/SKILL.md", "# Canonical")
+    local = _put(project_skills / "local/SKILL.md", "# Local")
+    reference = _put(canonical.parent / "references/guide.md", "guide")
+    outside = _put(tmp_path / ".env", "private")
+    (project_skills / "cross").symlink_to(canonical.parent, target_is_directory=True)
+    (project_skills / "same").symlink_to(local.parent, target_is_directory=True)
+    (project_skills / "escape").mkdir()
+    (project_skills / "escape/SKILL.md").symlink_to(outside)
+    (canonical.parent / "references/escape.md").symlink_to(outside)
+
+    real_open = os.open
+    real_stat = os.stat
+    checked = set()
+
+    def track_open(path, flags, *args, **kwargs):
+        if path == "SKILL.md":
+            assert flags & os.O_NOFOLLOW and kwargs["dir_fd"] is not None
+            checked.add("skill")
+        if path == "references":
+            assert flags & os.O_DIRECTORY and flags & os.O_NOFOLLOW
+            assert kwargs["dir_fd"] is not None
+            checked.add("references")
+        return real_open(path, flags, *args, **kwargs)
+
+    def track_stat(path, *args, **kwargs):
+        if path == "guide.md":
+            assert kwargs["dir_fd"] is not None and kwargs["follow_symlinks"] is False
+            checked.add("guide")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "stat", track_stat)
+    cross = mcp_skills.get(str(scope), "cross")
+    assert cross.text == "# Canonical" and cross.source == "scope/.claude/skills"
+    assert cross.files() == [{"relative_path": "references/guide.md", "absolute_path": str(reference)}]
+    assert mcp_skills.get(str(scope), "same").text == "# Local"
+    with pytest.raises(LookupError):
+        mcp_skills.get(str(scope), "escape")
+    assert checked == {"skill", "references", "guide"}
+
+
+@pytest.mark.parametrize("swap", ["directory", "file"])
+def test_skill_symlink_swap_after_validation_is_rejected(tmp_path, monkeypatch, swap):
+    scope = tmp_path / "project"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(mcp_skills, "_PIPELINE_SKILLS", tmp_path / "missing")
+    skill = _put(scope / ".agents/skills/race/SKILL.md", "trusted")
+    outside = _put(tmp_path / "outside/SKILL.md", "private")
+    real_target = mcp_skills._skill_target
+
+    def swap_after_validation(path, roots):
+        target = real_target(path, roots)
+        assert target is not None
+        victim, link = (skill.parent, outside.parent) if swap == "directory" else (skill, outside)
+        victim.rename(victim.with_name("old-" + victim.name))
+        victim.symlink_to(link)
+        return target
+
+    monkeypatch.setattr(mcp_skills, "_skill_target", swap_after_validation)
+    with pytest.raises(LookupError):
+        mcp_skills.get(str(scope), "race")
+
+
+def test_catalog_parses_header_without_decoding_skill_body(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(mcp_skills, "_PIPELINE_SKILLS", tmp_path / "missing")
+    skill = _put(tmp_path / ".claude/skills/header/SKILL.md", "---\ndescription: Catalog entry\n---\n")
+    with skill.open("ab") as stream:
+        stream.write(b"\xff")
+    summary, = mcp_skills.search(str(tmp_path))
+    assert summary["description"] == "Catalog entry"
