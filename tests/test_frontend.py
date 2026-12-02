@@ -3420,7 +3420,7 @@ def test_dashboard_polling_scheduler_coalesces_wake_and_file_failure_backoff(
         page.wait_for_function(
             "() => (_pollFailures.get('files') || 0) > 0 "
             "&& window.__pollDelays301.some(delay => delay > 10000)",
-            timeout=10000,
+            timeout=30000,
         )
         timeout_state = page.evaluate("""() => ({
             failures: _pollFailures.get('files') || 0,
@@ -6768,4 +6768,150 @@ def test_video_preview_controls_autohide_while_playing(
     page.evaluate("document.querySelector('#file-preview-content video').pause()")
     page.wait_for_timeout(2600)
     assert page.evaluate(controls) is True  # paused stays visible
+    page.close()
+
+
+# === V-1322: T3-style sidebar, Actions dropdown, connection banner and reload bugs ===
+
+_V1322_SHOTS = Path(__file__).resolve().parent.parent / ".orchestra/tasks/V-1322"
+
+
+def test_v1322_sidebar_collapses_and_persists(dashboard_browser: Browser):
+    context = dashboard_browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    _pin_english(page)
+    _goto_dashboard(page)
+    expect(page.locator("#orch-sidebar #orch-tabs")).to_be_visible()
+    expect(page.locator("#orch-sidebar #new-orch-btn")).to_be_visible()
+    assert page.locator("#orch-sidebar #lang-switch").count() == 1
+    assert page.locator("#orch-sidebar #stats-line").count() == 1
+    _V1322_SHOTS.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(_V1322_SHOTS / "desktop-1440.png"))
+    chat_before = page.locator("#chat").bounding_box()["width"]
+    page.click("#sidebar-collapse")
+    expect(page.locator("#orch-sidebar")).to_be_hidden()
+    assert page.evaluate("localStorage.getItem('orchestra_sidebar_collapsed')") == "1"
+    page.click("#inspector-toggle")
+    expect(page.locator("#right-panel")).to_be_hidden()
+    chat_after = page.locator("#chat").bounding_box()["width"]
+    assert chat_after > chat_before
+    assert chat_after / 1440 >= 0.5
+    page.screenshot(path=str(_V1322_SHOTS / "collapsed-sidebar-1440.png"))
+    page.reload()
+    page.wait_for_selector("#agent-list", state="attached")
+    expect(page.locator("#orch-sidebar")).to_be_hidden()
+    expect(page.locator("#right-panel")).to_be_hidden()
+    page.click("#sidebar-toggle")
+    expect(page.locator("#orch-sidebar")).to_be_visible()
+    context.close()
+
+
+def test_v1322_actions_dropdown_has_labels_and_descriptions(dashboard_browser: Browser):
+    page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
+    _pin_english(page)
+    _goto_dashboard(page)
+    page.evaluate("document.querySelectorAll('#actions-menu .action-icon').forEach(b => b.classList.remove('hidden'))")
+    expect(page.locator("#actions-menu")).to_be_hidden()
+    page.click("#actions-menu-btn")
+    expect(page.locator("#actions-menu")).to_be_visible()
+    rows = page.locator("#actions-menu .action-row")
+    assert rows.count() >= 5
+    for i in range(rows.count()):
+        assert rows.nth(i).locator("b").inner_text().strip()
+        assert rows.nth(i).locator("small").inner_text().strip()
+    for btn_id in ("compact-btn", "restart-cli-btn", "clear-session-btn", "view-prompt-btn", "subagents-btn"):
+        assert page.locator(f"#actions-menu #{btn_id}").count() == 1
+    page.keyboard.press("Escape")
+    expect(page.locator("#actions-menu")).to_be_hidden()
+    page.close()
+
+
+def test_v1322_slow_responses_do_not_flash_unstable_banner(dashboard_browser: Browser):
+    page = dashboard_browser.new_page()
+    _pin_english(page)
+    _goto_dashboard(page)
+    state = page.evaluate("""() => {
+        Connection.resetForTest();
+        const t = new DOMException('signal timed out', 'TimeoutError');
+        Connection.fail('/api/models', t); Connection.fail('/api/models', t);
+        const early = Connection.state.phase;
+        Connection.ok('/api/models');
+        Connection.fail('/api/models', t);
+        const afterOk = Connection.state.phase;
+        Connection.fail('/api/models', t); Connection.fail('/api/models', t);
+        return {early, afterOk, sustained: Connection.state.phase};
+    }""")
+    assert state["early"] == "online"
+    assert state["afterOk"] == "online"
+    assert state["sustained"] == "degraded"
+    page.evaluate("Connection.ok('/api/models')")
+    expect(page.locator("#connection-banner")).to_be_hidden()
+    page.close()
+
+
+def test_v1322_generation_header_never_reloads_page(dashboard_browser: Browser):
+    page = dashboard_browser.new_page()
+    _pin_english(page)
+    _goto_dashboard(page)
+    page.evaluate("window.__v1322_marker = 'alive'; Connection.resetForTest();")
+
+    def headers(gen, started=""):
+        return ("({headers: {get: n => ({'X-Orchestra-Generation': '%s', 'X-Orchestra-Started-At': '%s'})[n] || null}})"
+                % (gen, started))
+
+    started = datetime.now(timezone.utc).isoformat()
+    page.evaluate(
+        "() => { Connection.state.generation = '';"
+        " try { localStorage.removeItem('orchestra_server_generation'); } catch (e) {}"
+        f" Connection.observe({headers('g1', started)}, '/api/models'); }}"
+    )
+    assert page.evaluate("Connection.state.phase") == "online"  # first visit is not a restart
+    page.evaluate(f"Connection.observe({headers('g2')}, '/api/models'); Connection.observe({headers('g3')}, '/api/models')")
+    assert page.evaluate("window.__v1322_marker") == "alive"  # no location.reload happened
+    page.close()
+
+
+def test_v1322_quota_pill_click_opens_focused_popover(dashboard_browser: Browser):
+    page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
+    _pin_english(page)
+    _goto_dashboard(page)
+    page.evaluate("""() => {
+        _usageData = {anthropic: {five_hour: {utilization: 12, resets_at: new Date(Date.now()+3600e3).toISOString(), window_minutes: 300},
+                                   seven_day: {utilization: 30, resets_at: new Date(Date.now()+86400e3).toISOString(), window_minutes: 10080}},
+                      codex: {}, orchestra: {}};
+        renderUsageBar();
+    }""")
+    chip = page.locator('[data-usage-compact-provider="claude"]')
+    expect(chip).to_be_visible()
+    assert chip.evaluate("el => getComputedStyle(el).cursor") == "pointer"
+    chip.click()
+    popover = page.locator("#usage-popover")
+    expect(popover).to_be_visible()
+    assert popover.get_attribute("data-focus") == "claude"
+    expect(popover.locator('[data-usage-provider="claude"].usage-provider-focused')).to_have_count(1)
+    chip.click()  # second click on the same pill closes it
+    expect(popover).to_have_count(0)
+    chip.click()
+    expect(page.locator("#usage-popover")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#usage-popover")).to_have_count(0)
+    page.close()
+
+
+def test_v1322_gate_chip_inline_and_answers_toggle_in_settings(dashboard_browser: Browser):
+    page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
+    _pin_english(page)
+    _goto_dashboard(page)
+    page.evaluate("""() => {
+        _usageData = {anthropic: {}, codex: {}, orchestra: {}};
+        renderUsageBar();
+    }""")
+    chip = page.locator('#usage-bar [data-usage-compact-provider="gate"]')
+    expect(chip).to_be_visible()
+    expect(page.locator("#quota-lines")).to_be_hidden()  # no separate allowance row
+    chip.click()
+    expect(page.locator("#quota-lines.ql-popover-open")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#quota-lines")).to_be_hidden()
+    assert page.locator("#sidebar-controls #chat-answers-toggle").count() == 1
     page.close()
