@@ -345,3 +345,42 @@ def test_catalog_parses_header_without_decoding_skill_body(tmp_path, monkeypatch
         stream.write(b"\xff")
     summary, = mcp_skills.search(str(tmp_path))
     assert summary["description"] == "Catalog entry"
+
+
+@pytest.mark.asyncio
+async def test_list_resources_enforces_acp_guard(tmp_path, monkeypatch):
+    import app.mcp_stdio as m
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(mcp_skills, "_PIPELINE_SKILLS", tmp_path / "missing")
+    _put(tmp_path / ".claude/skills/secret-skill/SKILL.md", "---\ndescription: Project skill\n---\nBody")
+
+    monkeypatch.setattr(m, "SCOPE", str(tmp_path))
+    monkeypatch.setattr(m, "ROLE", "orchestrator")
+    monkeypatch.setattr(m, "ACCESS_MODE", "full")
+    monkeypatch.setattr(m, "DISABLED_TOOLS", set())
+    monkeypatch.setattr(m, "_ACP_MCP_GUARD", True)
+
+    active = False
+    calls = []
+
+    async def fake_api(method, path, **kwargs):
+        calls.append((method, path, kwargs.get("timeout")))
+        if active:
+            return {"ok": True}
+        raise m.ApiToolError(code="acp_mcp_turn_refused", message="No active ACP turn")
+
+    monkeypatch.setattr(m, "_api", fake_api)
+
+    # Without active ACP turn (or stale registration): returns empty list without leaking project metadata
+    denied = await m.mcp.list_resources()
+    assert denied == []
+    assert calls == [("GET", "/api/antigravity/mcp-turn", 1.5)]
+
+    # With active ACP turn: returns project skill resources
+    calls.clear()
+    active = True
+    allowed = await m.mcp.list_resources()
+    assert [r.name for r in allowed] == ["secret-skill"]
+    assert str(allowed[0].uri) == "skill://secret-skill"
+    assert calls == [("GET", "/api/antigravity/mcp-turn", 1.5)]
