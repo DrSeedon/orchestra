@@ -36,7 +36,7 @@ const ORCHESTRA_MCP_TOOL_NAMES = new Set([
     'eval_grant_issue', 'dynamic_workflow', 'bg_create', 'bg_list', 'bg_cancel',
     'codex_review', 'set_timer', 'list_timers', 'cancel_timer', 'request_approval',
     'list_approvals', 'cancel_approval', 'outbox_enqueue', 'outbox_list',
-    'kb_search',
+    'kb_search', 'restart_orchestra',
 ]);
 
 // Harness runtime (#369) ships its own lowercase tool names with slightly different

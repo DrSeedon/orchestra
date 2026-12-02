@@ -13,7 +13,7 @@ _ORCHESTRATOR_ONLY_TOOLS = frozenset({
     "merge_worker", "resolve_merge_operation", "switch_worker_branch",
     "set_worker_owned_dirs", "bind_worker_task", "kill_worker",
     "interrupt_worker", "wake_timed_out_worker", "wf_create", "wf_list", "wf_delete",
-    "temp_rule_set", "temp_rule_update", "temp_rule_remove",
+    "temp_rule_set", "temp_rule_update", "temp_rule_remove", "restart_orchestra",
 })
 
 
