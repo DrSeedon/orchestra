@@ -15,15 +15,10 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Literal
 
-from aiogram.types import LinkPreviewOptions, MessageEntity, ReplyParameters
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app import db, message_deliveries
 from app.events import MessageProvenance
 from app.publication_secrets import HUB_SECRET_SHAPES, literal_rules, safe_text
-from app.secret_mask import mask_secrets
-from app.turn_markers import is_silent_turn_text
-from app.user_message_display import user_message_display_content
 
 logger = logging.getLogger(__name__)
 BINDINGS_PATH = Path(__file__).resolve().parents[1] / "data" / "tg-project-channels.json"
@@ -88,6 +83,8 @@ def session_binding(session_id: str, scope: str) -> Binding | None:
 
 
 def project_target(binding: Binding) -> dict | None:
+    from app import db
+
     row = db.get_session(str(binding.session_id))
     if (row and row["scope"] == binding.scope and row.get("is_orchestrator")
             and row["status"] != "archived"):
@@ -181,6 +178,8 @@ async def _accept(
         f"session={target['id']}|task={task}|branch={target.get('branch') or ''}|"
         f"needs_switch={int(bool(target.get('needs_switch')))}"
     )
+    from app import message_deliveries
+
     return await message_deliveries.accept_message_delivery(
         delivery_id=_delivery_id(binding, message_id), source_principal=binding.principal,
         source_name=actor, source_scope=binding.scope, target_session_id=target["id"],
@@ -232,6 +231,8 @@ def _command(binding: Binding, text: str) -> tuple[str, str] | None:
 
 
 async def _send(bot, binding: Binding, text: str, entities=None, reply_to: int | None = None) -> None:
+    from aiogram.types import LinkPreviewOptions, ReplyParameters
+
     if session_binding(str(binding.session_id), binding.scope) != binding:
         raise ValueError("project Telegram binding changed")
     await bot.send_message(
@@ -268,6 +269,8 @@ async def handle_message(message, binding: Binding, bot, bridge_config: dict) ->
                 return
         kind, text = command
         if kind == "status":
+            from app import db
+
             text = await asyncio.to_thread(db.kv_get, binding.principal, "Статус пока не опубликован.")
         elif kind == "event":
             target = await asyncio.to_thread(project_target, binding)
@@ -300,6 +303,8 @@ async def publish_status(
     if bot is None or not protected_destination(binding, bridge_config) or not await _verified_group(bot, binding):
         raise ValueError("project group is unavailable")
     if incident is not None:
+        from app import message_deliveries
+
         row = await asyncio.to_thread(message_deliveries._row, _delivery_id(binding, incident))
         if not row or row["source_principal"] != binding.principal or row["target_session_id"] != str(binding.session_id):
             raise ValueError("incident not found")
@@ -310,8 +315,12 @@ async def publish_status(
     entities = None
     if address is not None:
         text = f"{address},\n{text}"
+        from aiogram.types import MessageEntity
+
         entities = [MessageEntity(type="text_link", offset=0, length=len(address.encode("utf-16-le")) // 2,
                                   url=f"tg://user?id={binding.operators[address]}")]
+    from app import db
+
     await _send(bot, binding, text, entities=entities, reply_to=incident)
     await asyncio.to_thread(db.kv_set, binding.principal, text)
 
@@ -329,6 +338,10 @@ _SECRET_MARKER = re.compile(r"\[secret [^\]]*\]")
 
 
 def _relay_text(row: dict, rules: list[tuple[str, str]]) -> str | None:
+    from app.secret_mask import mask_secrets
+    from app.turn_markers import is_silent_turn_text
+    from app.user_message_display import user_message_display_content
+
     kind, origin = row["type"], row["origin"]
     subtype = row["origin_detail"].get("subtype")
     if subtype in _PROJECT_INGRESS:
@@ -358,6 +371,8 @@ def _mirror_cursor_key(binding: Binding) -> str:
 
 
 def _relay_batch(binding: Binding) -> list[tuple[int, str | None]]:
+    from app import db
+
     cursor = max(binding.mirror_from_log_id or 0, int(db.kv_get(_mirror_cursor_key(binding), "0")))
     with db._conn() as conn:
         rows = conn.execute(
@@ -384,6 +399,8 @@ async def relay_project_text(bot, binding: Binding, bridge_config: dict, format_
         if text is not None:
             for chunk, entities in format_chunks(text):
                 await _send(bot, binding, chunk, entities=entities)
+        from app import db
+
         await asyncio.to_thread(db.kv_set, _mirror_cursor_key(binding), str(log_id))
 
 
