@@ -26,7 +26,8 @@ def role_tool_names(names: set[str], role: str) -> set[str]:
     if role in {"reader", "reviewer"}:
         return names & {"read", "read_image", "grep", "glob", "read_tool_result_page", "read_log_result_page",
                         "get_worker_logs", "search_logs", "get_log_context",
-                        "get_worker_info", "task_get", "task_list", "send_message", "update_progress"}
+                        "get_worker_info", "task_get", "task_list", "send_message", "update_progress",
+                        "skill_search", "skill_get"}
     if role == "worker":
         return names - _ORCHESTRATOR_ONLY_TOOLS
     return set(names)
