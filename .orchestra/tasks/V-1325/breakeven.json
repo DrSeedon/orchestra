@@ -1,0 +1,50 @@
+[
+ {
+  "basis": "v656_cost",
+  "low_over_high": 0.404,
+  "escalation_cost_frac": 1.0,
+  "max_low_fail_rate_for_25pct_saving": 0.346,
+  "savings_if_fail_rate_0.3": 0.296,
+  "savings_if_fail_rate_0.5": 0.096
+ },
+ {
+  "basis": "v656_cost",
+  "low_over_high": 0.404,
+  "escalation_cost_frac": 0.6,
+  "max_low_fail_rate_for_25pct_saving": 0.576,
+  "savings_if_fail_rate_0.3": 0.416,
+  "savings_if_fail_rate_0.5": 0.296
+ },
+ {
+  "basis": "aa_cost",
+  "low_over_high": 0.311,
+  "escalation_cost_frac": 1.0,
+  "max_low_fail_rate_for_25pct_saving": 0.439,
+  "savings_if_fail_rate_0.3": 0.389,
+  "savings_if_fail_rate_0.5": 0.189
+ },
+ {
+  "basis": "aa_cost",
+  "low_over_high": 0.311,
+  "escalation_cost_frac": 0.6,
+  "max_low_fail_rate_for_25pct_saving": 0.732,
+  "savings_if_fail_rate_0.3": 0.509,
+  "savings_if_fail_rate_0.5": 0.389
+ },
+ {
+  "basis": "v670_tokens_best",
+  "low_over_high": 0.707,
+  "escalation_cost_frac": 1.0,
+  "max_low_fail_rate_for_25pct_saving": 0.043,
+  "savings_if_fail_rate_0.3": -0.007,
+  "savings_if_fail_rate_0.5": -0.207
+ },
+ {
+  "basis": "v670_tokens_best",
+  "low_over_high": 0.707,
+  "escalation_cost_frac": 0.6,
+  "max_low_fail_rate_for_25pct_saving": 0.072,
+  "savings_if_fail_rate_0.3": 0.113,
+  "savings_if_fail_rate_0.5": -0.007
+ }
+]
