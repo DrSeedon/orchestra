@@ -1158,12 +1158,12 @@ def _exhausted_window_reset(provider: object, now: float) -> float | None:
 
 
 # Suggestions attached to a blocked Antigravity decision, never an automatic switch: the
-# other Antigravity bucket first, then the owner's 09.11.2026 Hub stack (separate pool).
+# other Antigravity bucket first, then the Hub Gemini stack (separate pool).
 ANTIGRAVITY_ALTERNATIVES: dict[str, tuple[str, ...]] = {
-    "antigravity_gemini": ("antigravity/claude-sonnet-5-5-medium", "hub-gemini-4-argon"),
-    "antigravity_argon": ("antigravity/gemini-4-hydrogen-high", "hub-gemini-4-argon"),
+    "antigravity_gemini": ("antigravity/claude-sonnet-5-5-medium", "hub-gemini-4-neon"),
+    "antigravity_argon": ("antigravity/gemini-4-hydrogen-high", "hub-gemini-4-neon"),
     "antigravity_3p": (
-        "antigravity/gemini-4-argon-medium", "hub-claude-opus-5-5", "hub-claude-sonnet-5-5",
+        "antigravity/gemini-4-hydrogen-medium", "hub-gemini-4-neon",
     ),
 }
 

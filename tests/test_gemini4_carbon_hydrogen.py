@@ -24,18 +24,17 @@ def test_carbon_and_hydrogen_aliases_and_context_limits():
 
 
 @pytest.mark.parametrize("scope", ["/home/kesha/orchestra", "/home/kesha/seedon", "/mnt/multicast/game"])
-@pytest.mark.parametrize("alias", ["hubneon", "hubcarbon", "hubhydrogen", "hub-gemini-4-neon", "hub-gemini-4-carbon", "hub-gemini-4-hydrogen"])
-def test_carbon_and_hydrogen_admitted_across_all_project_scopes(scope, alias, monkeypatch):
+@pytest.mark.parametrize("alias", ["hubneon", "hubhydrogen", "hub-gemini-4-neon", "hub-gemini-4-hydrogen"])
+def test_neon_and_hydrogen_admitted_across_all_project_scopes(scope, alias, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
     models.ensure_hub_worker_allowed(alias, role="worker", pipeline="default", scope=scope, task_id="t1")
 
 
-def test_default_pipeline_effort_for_carbon_and_hydrogen():
+def test_default_pipeline_effort_for_neon_and_hydrogen():
     load_pipeline.cache_clear()
     for role_name in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer", "specialist"):
         role = get_role("default", role_name)
         assert resolve_effort(role.effort, "hub-gemini-4-neon", "hub") == "high"
-        assert resolve_effort(role.effort, "hub-gemini-4-carbon", "hub") == "high"
         assert resolve_effort(role.effort, "hub-gemini-4-hydrogen", "hub") == "high"
 
 

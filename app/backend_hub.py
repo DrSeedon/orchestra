@@ -29,7 +29,7 @@ from app import hub_workspace as hw
 from app.hub_activity import HubActivityStream
 from app.hub_outbox import OUTBOX_NAME, OutboxReport, is_orchestrator_identity, parse_outbox, _request_for, _worktree_head_sha
 from app.events import AgentEvent
-from app.models import ensure_hub_worker_allowed, hub_worker_context, HUB_ARGON_MODEL, HUB_SPECIALIST_ROLE, get_model_spec
+from app.models import ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec
 from app.multicode_client import MultiCodeClient, MultiCodeError, _last_assistant_text
 from app.usage_contract import AggregateUsage, TurnUsage, current_context
 
@@ -120,7 +120,7 @@ ORCHESTRATOR_OUTBOX_SECTION = (
     '"model":"hub-gpt-6.2-sol","role":"worker","base_branch":"main",'
     '"description":"lifecycle=one-shot; short summary","model_reason":""}}}}` '
     "(allowed worker models: `hub-gpt-6.2-sol` / `hub-gpt-6.2-astra` for Hub Codex, "
-    "`hub-gemini-4-neon` / `hub-gemini-4-hydrogen` / `hub-gemini-4-carbon` for Hub Gemini, "
+    "`hub-gemini-4-neon` / `hub-gemini-4-hydrogen` for Hub Gemini, "
     "or local `gpt-6-luna` with a non-empty `model_reason` for strictly local VPS tasks)\n"
     '- `{{"tool":"send_to_worker","args":{{"worker":"worker-slug","message":"follow-up instructions"}}}}`\n'
     '- `{{"tool":"merge_worker","args":{{"worker":"worker-slug","target_branch":"main"}}}}` '
@@ -954,7 +954,7 @@ class HubBackend:
         }
         # Antigravity advertises no runtimeModes. Let Hub select a supported
         # inherited mode; never force the other providers' full-access contract.
-        if self.model != HUB_ARGON_MODEL:
+        if HUB_MODELS[self.model][0] != "antigravity":
             launch_args["runtimeMode"] = "full-access"
         launched = await mc.tool_call("t3_thread_launch", launch_args)
         if not isinstance(launched, dict) or not launched.get("threadId"):

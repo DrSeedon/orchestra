@@ -91,10 +91,10 @@ def provider_for_model(model: str) -> str | None:
 
 
 def alternative_model(model: str) -> str:
-    from app.models import HUB_ARGON_MODEL, resolve_model
+    from app.models import resolve_model
 
-    if resolve_model(model) == HUB_ARGON_MODEL:
-        return HUB_ARGON_MODEL  # Retain the selected design route; no Sol fallback.
+    if provider_for_model(model) == "antigravity":
+        return resolve_model(model)  # Keep the selected route when reporting quota exhaustion.
     return "hubsol"
 
 

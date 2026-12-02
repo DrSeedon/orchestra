@@ -1,18 +1,20 @@
 """Offline contract tests for Wave 7: Antigravity mid-turn steer, mailbox quarantine, provenance, and ACP MCP normalization."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 
 from app import acp_tools, backend_antigravity as agy, db, mailbox, runtime_registry
 from app.events import InjectedMessage, MessageProvenance
-from app.antigravity_acp import ensure_interactive_input
+from app.antigravity_acp import AcpProfile, AcpSessionError, ensure_interactive_input
 from app.session_state import DeliveryDeferred
 from app.session_turns import TurnManager
 
 USER = MessageProvenance("user", ("owner",))
-CRON = MessageProvenance("platform", ("cron",), subtype="cron")
+RETRY = MessageProvenance("platform", ("Orchestra",), subtype="rate_limit_retry")
 
 
 class _FakeSteerOwner:
@@ -107,15 +109,14 @@ def _make_backend(owner):
     return b
 
 
-def test_antigravity_capabilities_and_cron_guard_unchanged():
+def test_antigravity_capabilities_keep_generic_automation_disabled():
     rt = runtime_registry.get_runtime("antigravity")
     assert rt.capabilities.mid_turn_inject is True
     assert agy.AntigravityBackend.foreground_capabilities["mid_turn_injection"] is True
     assert agy.AntigravityBackend.foreground_capabilities["automated_prompts"] is False
-    # Antigravity cron/timer ban must stay 100% intact.
     with pytest.raises(ValueError, match="antigravity_interactive_only"):
-        ensure_interactive_input("antigravity/gemini-4-neon-high", CRON)
-    ensure_interactive_input("gpt-6.2-sol", CRON)
+        ensure_interactive_input("antigravity/gemini-4-neon-high", RETRY)
+    ensure_interactive_input("gpt-6.2-sol", RETRY)
 
 
 @pytest.mark.asyncio
@@ -210,7 +211,7 @@ async def test_mid_turn_steer_end_turn_race_executes_steer_before_exit(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_mid_turn_steer_rejects_non_interactive_cron(monkeypatch):
+async def test_mid_turn_steer_rejects_automatic_retry(monkeypatch):
     from app import provider_safety
     monkeypatch.setattr(provider_safety, "verify_provider_egress", lambda *_: _noop_async())
     monkeypatch.setattr(provider_safety, "record_provider_activity", lambda *_: None)
@@ -225,7 +226,7 @@ async def test_mid_turn_steer_rejects_non_interactive_cron(monkeypatch):
     await owner.step_started.setdefault(0, asyncio.Event()).wait()
 
     with pytest.raises(ValueError, match="antigravity_interactive_only"):
-        await backend.send(InjectedMessage("cron poke", CRON, "ev-cron"))
+        await backend.send(InjectedMessage("retry poke", RETRY, "ev-retry"))
 
     owner.step_futures[0].set_result({"stopReason": "end_turn"})
     [e async for e in backend.events()]
@@ -326,7 +327,14 @@ def test_antigravity_admits_bug_report_undelivered_and_cross_project_peer():
         MessageProvenance("agent", ("seedon-orchestrator",), "http_send"),
         target_session=orch_a,
     )
-    for bad in ("cron", "cron_command", "timer", "dreaming"):
+    for scheduled in ("timer", "cron", "cron_command", "cron_command_timeout"):
+        provenance = MessageProvenance("platform", ("Orchestra",), scheduled)
+        ensure_interactive_input(orch_a["model"], provenance, target_session=orch_a)
+        with pytest.raises(ValueError, match="antigravity_interactive_only"):
+            ensure_interactive_input(
+                orch_a["model"], provenance, target_session=orch_a, allow_child_agent=False,
+            )
+    for bad in ("dreaming", "limit_wake", "rate_limit_retry", "server_error_retry", "scheduler"):
         with pytest.raises(ValueError, match="antigravity_interactive_only"):
             ensure_interactive_input(
                 orch_a["model"],
@@ -351,3 +359,109 @@ def test_antigravity_mcp_server_name_is_stable_across_token_rotation():
 
 async def _noop_async():
     return None
+
+@pytest.mark.asyncio
+async def test_default_profile_admits_parallel_turns_without_a_capacity_limit(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", raising=False)
+    profile = AcpProfile(tmp_path)
+    assert profile.turn_semaphore is None
+
+    async with AsyncExitStack() as stack:
+        for index in range(8):
+            backend = SimpleNamespace(app_session_id=f"app-{index}", session_id=f"acp-{index}")
+            authorize = await stack.enter_async_context(profile.turn_slot(backend))
+            profile.orchestra_mcp_registrations[backend.session_id] = (backend.app_session_id, "synthetic")
+            authorize()
+
+        assert profile.active_turn_count == 8
+        assert len(profile.active_orchestra_mcp_sessions) == 8
+        with pytest.raises(AcpSessionError, match="already has an active turn"):
+            async with profile.turn_slot(backend):
+                pytest.fail("one application session cannot own two simultaneous turns")
+
+    assert profile.active_turn_count == 0
+    assert not profile.active_orchestra_mcp_sessions
+
+@pytest.mark.asyncio
+async def test_real_timer_scheduler_wakes_acp_only_for_a_durable_one_shot():
+    from app import timers
+    from app.session_state import AgentStatus
+
+    db.init_db()
+    session = SimpleNamespace(
+        id="timer-worker", name="worker", scope="/scope",
+        model="antigravity/gemini-4-neon-medium", status=AgentStatus.IDLE,
+        _turns=SimpleNamespace(_deliver_mailbox=AsyncMock()),
+    )
+    manager = SimpleNamespace(
+        get_by_name=lambda *_: session, ensure_loaded_by_id=AsyncMock(return_value=session),
+    )
+    recurring = timers.set_timer(
+        session.name, session.scope, "routine", kind="schedule", interval_seconds=60, due_at=1,
+    )
+    assert await timers.tick_timers(manager, now=2) == 1
+    manager.ensure_loaded_by_id.assert_not_awaited()
+    timer = timers.set_timer(session.name, session.scope, "one shot", due_at=3)
+    assert await timers.tick_timers(manager, now=4) == 1
+    manager.ensure_loaded_by_id.assert_awaited_once_with(session.id)
+    queued = session._turns._deliver_mailbox.await_args.args[0]
+    accepted, refused = [
+        next(item["provenance"] for item in queued if item["provenance"].ref == entry["id"])
+        for entry in (timer, recurring)
+    ]
+    ensure_interactive_input(session.model, accepted, target_session=session)
+    with pytest.raises(ValueError, match="antigravity_interactive_only"):
+        ensure_interactive_input(session.model, refused, target_session=session)
+    with pytest.raises(ValueError, match="antigravity_interactive_only"):
+        ensure_interactive_input(session.model, accepted, target_session={"name": "other", "scope": session.scope})
+
+
+@pytest.mark.parametrize(("subtype", "job_type"), [
+    ("cron", "cron"), ("cron_command", "cron_command"), ("cron_command_timeout", "cron_command"),
+])
+def test_scheduled_job_provenance_requires_active_job_bound_to_owner(monkeypatch, subtype, job_type):
+    target = {"id": "worker", "scope": "/scope"}
+    job = {
+        "type": job_type, "status": "active", "target_session_id": target["id"],
+        "target_scope": target["scope"], "config": json.dumps({"_creator_session_id": target["id"]}),
+    }
+    monkeypatch.setattr(db, "bg_get_job", lambda ref: job if ref == "bg-test" else None)
+    model = "antigravity/gemini-4-neon-medium"
+    provenance = MessageProvenance("background_task", ("bg-test",), subtype, "bg-test")
+    ensure_interactive_input(model, provenance, target_session=target)
+    with pytest.raises(ValueError, match="antigravity_interactive_only"):
+        ensure_interactive_input(model, provenance, target_session={**target, "scope": "/other"})
+    job["status"] = "cancelled"
+    with pytest.raises(ValueError, match="antigravity_interactive_only"):
+        ensure_interactive_input(model, provenance, target_session=target)
+
+@pytest.mark.asyncio
+async def test_job_creation_keeps_acp_timer_and_cron_bound_to_trusted_creator(monkeypatch):
+    from app.bg_jobs import BgJobManager
+    from tests.test_message_delivery_receipts_380 import _session_record
+
+    db.init_db()
+    session = _session_record(session_id="timer-owner", name="worker", scope="/scope")
+    session["model"] = "antigravity/gemini-4-neon-medium"
+    db.save_session(session)
+    manager = BgJobManager()
+    monkeypatch.setattr(manager, "_start_task", lambda *args: None)
+
+    async def create(kind, config, creator):
+        return await manager.create(
+            kind, config, "wake", session["id"], session["name"], session["scope"],
+            session["name"], creator_session_id=creator,
+        )
+
+    timer = await create("timer", {"delay_seconds": 60}, session["id"])
+    assert "id" in timer
+    assert db.bg_claim_trigger(timer["id"])
+    provenance = MessageProvenance("background_task", (timer["id"],), "completed", timer["id"])
+    ensure_interactive_input(session["model"], provenance, target_session=session)
+
+    cron = await create("cron", {"cron_expr": "0 9 * * 1"}, session["id"])
+    assert "id" in cron
+    assert "error" in await create("cron", {"cron_expr": "0 9 * * 1"}, "foreign")
+    assert "error" in await create(
+        "timer", {"delay_seconds": 60, "action": "wake_subscription_limited"}, session["id"],
+    )

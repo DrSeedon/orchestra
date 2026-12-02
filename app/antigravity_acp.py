@@ -841,6 +841,29 @@ async def select_model(owner, sid, model, effort=None):
     return requested
 
 
+_CRON_WAKE_JOB_TYPES = {
+    "cron": "cron",
+    "cron_command": "cron_command",
+    "cron_command_timeout": "cron_command",
+}
+
+
+def is_one_shot_timer_wake(provenance, target_name, target_scope):
+    """Recognize a durable one-shot timer and bind it to its original recipient."""
+    if (getattr(provenance, "origin", None), getattr(provenance, "subtype", "")) != (
+        "background_task", "timer",
+    ) or getattr(provenance, "senders", ()) != ("timer",) or not provenance.ref:
+        return False
+    from app import db
+
+    with db._conn() as connection:
+        return connection.execute(
+            "SELECT 1 FROM timers WHERE id=? AND recipient=? AND scope=? "
+            "AND kind='follow_up' AND state='completed' AND fire_count=1",
+            (provenance.ref, target_name, target_scope),
+        ).fetchone() is not None
+
+
 def ensure_interactive_input(model, provenance, *, target_session=None, allow_child_agent=True):
     """Admit durable event ownership; provenance labels alone are never authority."""
     if not is_consumer_model(model):
@@ -853,8 +876,29 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
         return
     if origin == "platform" and subtype in {"bug_report", "undelivered"}:
         return
+    scheduled_wake = subtype == "timer" or subtype in _CRON_WAKE_JOB_TYPES
+    if allow_child_agent and origin == "platform" and scheduled_wake:
+        return
     def field(value, name):
         return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+    if allow_child_agent and origin == "background_task" and scheduled_wake:
+        from app import db
+        try:
+            if subtype == "timer" and is_one_shot_timer_wake(
+                provenance, field(target_session, "name"), field(target_session, "scope"),
+            ):
+                return
+            if subtype in _CRON_WAKE_JOB_TYPES:
+                ref = getattr(provenance, "ref", "")
+                job = db.bg_get_job(ref) if ref and provenance.senders == (ref,) else None
+                if (job and job["type"] == _CRON_WAKE_JOB_TYPES[subtype]
+                        and job["status"] == "active"
+                        and job["target_session_id"] == field(target_session, "id")
+                        and job["target_scope"] == field(target_session, "scope")
+                        and json.loads(job["config"]).get("_creator_session_id") == job["target_session_id"]):
+                    return
+        except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+            pass
     if allow_child_agent and origin in {"agent", "background_task"} and subtype not in blocked:
         from app import db
         try:
@@ -866,7 +910,8 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                     ref = getattr(provenance, "ref", "")
                     job = db.bg_get_job(ref) if ref and senders == (ref,) else None
                     config = json.loads(job["config"]) if job else {}
-                    if (job and job["type"] in {"run", "file", "merge"}
+                    if (job and (job["type"] in {"run", "file", "merge"}
+                                 or (job["type"] == "timer" and not config.get("action")))
                             and job["target_session_id"] == parent["id"]
                             and job["target_scope"] == parent["scope"]
                             and config.get("_creator_session_id") == parent["id"]

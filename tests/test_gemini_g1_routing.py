@@ -100,8 +100,8 @@ def test_other_claude_routes_remain_multicast_only(catalog,model):
     models.ensure_project_model_allowed(model,"/home/kesha/projects/seedon")
     models.ensure_project_model_allowed(model,"/home/kesha/projects/multicode")
 
-@pytest.mark.parametrize("subtype",["cron","cron_command","timer","dreaming","scheduler","rate_limit_retry","server_error_retry"])
-def test_new_agent_flag_does_not_admit_scheduled_wakes(catalog,subtype):
+@pytest.mark.parametrize("subtype",["dreaming","scheduler","limit_wake","rate_limit_retry","server_error_retry"])
+def test_new_agent_flag_does_not_admit_automatic_retries_or_unclassified_wakes(catalog,subtype):
     from app.antigravity_acp import ensure_interactive_input
     mid=models.resolve_model("agy-hydrogen")
     models.ensure_spawn_allowed(mid,scope="/private/project")
@@ -131,15 +131,15 @@ async def test_actual_mcp_spawn_reaches_canonical_server_admission_before_mock_d
     result=await m.spawn_worker(name="child",task="synthetic task",repo_path=str(tmp_path),model=alias)
     assert captured==[models.resolve_model(alias)] and isinstance(result,str)
 
-def test_passport_lists_all_routes_and_actual_transport_limits():
+def test_passport_lists_active_routes_and_actual_transport_limits():
     root=Path(__file__).resolve().parents[1]
     text=(root/".orchestra/pipelines/default/prompts/modules/model-routing.md").read_text()
     kb=(root/".orchestra/kb/models-and-quotas.md").read_text()
-    for name in (*ALIASES,"gemini-pro-orchestrator-g1-pro","hubneon","hubcarbon","hubhydrogen","hubargon"):
+    for name in ("gemini-4-neon-medium", "agy-hydrogen", "agy-flash", "hubneon", "hubhydrogen", "3p-weekly"):
         assert name in text
-    assert "1,000,000" in text and "1 MiB" in text and "Semaphore(3)" in text
-    assert "1–2" in text and "hub-projects.json" in text and "Carbon" in text
-    assert "Google" in text and "Google" in kb
+    assert "1,000,000" in text and "1 MiB" in text and "Semaphore(3)" not in text
+    assert "1–2" not in text and "hub-projects.json" in text and "Carbon" in text
+    assert "Google" in text and "3p-weekly" in kb
 
 
 @pytest.mark.asyncio
@@ -234,7 +234,7 @@ def test_worker_parent_event_is_bound_and_scheduled_or_compact_input_stays_close
     provenance=MessageProvenance("agent",("p",),"http_send")
     ensure_interactive_input(row["model"],provenance,target_session=row)
     with pytest.raises(ValueError):ensure_interactive_input(row["model"],provenance,target_session=row,allow_child_agent=False)
-    for subtype in ("cron","cron_command","timer","scheduler","dreaming","limit_wake","rate_limit_retry","server_error_retry"):
+    for subtype in ("cron","cron_command","cron_command_timeout","timer","scheduler","dreaming","limit_wake","rate_limit_retry","server_error_retry"):
         with pytest.raises(ValueError):
             ensure_interactive_input(row["model"],MessageProvenance("agent",("p",),subtype),target_session=row)
     row["parent_id"]="foreign";db.save_session(row)

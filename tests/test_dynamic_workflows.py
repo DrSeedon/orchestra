@@ -112,7 +112,7 @@ async def test_dynamic_workflow_tool_builds_durable_run_and_manifest_delivery(tm
             'prompt': large_prompt + 'persona={item}',
             'items': [{'id': 1, 'profile': 'first'}, {'id': 2, 'profile': 'second'}],
             'schema': {'type': 'object'},
-            'model': 'claude-haiku-5-5',
+            'model': 'claude-sonnet-5-5[1m]',
             'billing': 'api_credit',
         }],
         mode='stages', budget_usd=1, max_calls=2, max_concurrency=2,
@@ -151,7 +151,7 @@ async def test_dynamic_workflow_tool_builds_durable_run_and_manifest_delivery(tm
         'api_credit', 'api_credit',
     ]
     assert [task['model'] for task in spec['stages'][0]['tasks']] == [
-        'claude-haiku-5-5', 'claude-haiku-5-5',
+        'claude-sonnet-5-5[1m]', 'claude-sonnet-5-5[1m]',
     ]
     assert all(task['schema'] == {'type': 'object'} for task in spec['stages'][0]['tasks'])
     assert spec['dashboard']['task_id'] == 'V-720'
@@ -161,12 +161,12 @@ async def test_dynamic_workflow_tool_builds_durable_run_and_manifest_delivery(tm
 
 
 @pytest.mark.asyncio
-async def test_dynamic_workflow_resolves_haiku_alias(tmp_path, monkeypatch):
+async def test_dynamic_workflow_resolves_sonnet_alias(tmp_path, monkeypatch):
     captured = {}
 
     async def fake_api(_method, _path, **kwargs):
         captured.update(kwargs['json'])
-        return {'id': 'bg-haiku'}
+        return {'id': 'bg-sonnet'}
 
     fake_install = tmp_path / 'install'
     (fake_install / 'app').mkdir(parents=True)
@@ -174,12 +174,12 @@ async def test_dynamic_workflow_resolves_haiku_alias(tmp_path, monkeypatch):
     monkeypatch.setattr(mcp_stdio, '_api', fake_api)
     response = await mcp_stdio.dynamic_workflow(
         budget_usd=1, max_calls=1, max_concurrency=1, task_id='V-766',
-        repo=str(_git_repo(tmp_path / 'repo')), tasks=[{'prompt': 'extract facts', 'model': 'haiku', 'billing': 'api_credit'}],
+        repo=str(_git_repo(tmp_path / 'repo')), tasks=[{'prompt': 'extract facts', 'model': 'sonnet', 'billing': 'api_credit'}],
     )
     assert 'queued' in response
     args = shlex.split(captured['config']['command'])
     spec = json.loads(Path(args[args.index('--spec') + 1]).read_text())
-    assert spec['tasks'][0]['model'] == 'claude-haiku-5-5'
+    assert spec['tasks'][0]['model'] == 'claude-sonnet-5-5[1m]'
 
 
 @pytest.mark.asyncio
@@ -213,7 +213,7 @@ async def test_dynamic_workflow_accepts_linked_worktree_and_pins_its_head(tmp_pa
 
     response = await mcp_stdio.dynamic_workflow(
         budget_usd=1, max_calls=1, max_concurrency=1, task_id='V-780',
-        repo=str(linked), tasks=[{'prompt': 'inspect current code', 'model': 'haiku', 'billing': 'api_credit'}],
+        repo=str(linked), tasks=[{'prompt': 'inspect current code', 'model': 'sonnet', 'billing': 'api_credit'}],
     )
 
     assert 'queued' in response
@@ -235,7 +235,7 @@ async def test_dynamic_workflow_rejects_external_git_dir_before_queueing(tmp_pat
     monkeypatch.setattr(mcp_stdio, '_api', unexpected_api)
     response = await mcp_stdio.dynamic_workflow(
         budget_usd=1, max_calls=1, max_concurrency=1, task_id='V-780',
-        repo=str(repo), tasks=[{'prompt': 'inspect', 'model': 'haiku', 'billing': 'api_credit'}],
+        repo=str(repo), tasks=[{'prompt': 'inspect', 'model': 'sonnet', 'billing': 'api_credit'}],
     )
     assert 'separate gitfile repositories' in response
 
@@ -255,13 +255,13 @@ async def test_dynamic_workflow_keeps_legacy_task_modes(mode, tmp_path, monkeypa
     monkeypatch.setattr(mcp_stdio, '_api', fake_api)
     response = await mcp_stdio.dynamic_workflow(
         budget_usd=1, max_calls=2, max_concurrency=2, task_id='V-738', repo=str(_git_repo(tmp_path / 'repo')),
-        tasks=[{'prompt': 'legacy task', 'model': 'haiku', 'billing': 'api_credit'}], mode=mode,
+        tasks=[{'prompt': 'legacy task', 'model': 'sonnet', 'billing': 'api_credit'}], mode=mode,
     )
     assert 'queued' in response
     args = shlex.split(captured['config']['command'])
     spec = json.loads(Path(args[args.index('--spec') + 1]).read_text())
     assert spec['tasks'] == [{
-        'prompt': 'legacy task', 'model': 'claude-haiku-5-5',
+        'prompt': 'legacy task', 'model': 'claude-sonnet-5-5[1m]',
         'billing': 'api_credit', 'label': 'Task 1',
         'task_id': 'task-1',
     }]
@@ -272,7 +272,7 @@ async def test_dynamic_workflow_keeps_legacy_task_modes(mode, tmp_path, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('model', 'expected_error'),
-    [('astra', 'not allowed'), ('sol', 'not allowed'), ('gpt-5.6-sol', 'unknown model')],
+    [('gpt-6.1-terra', 'not allowed'), ('hubcarbon', 'not allowed'), ('gpt-5.6-sol', 'unknown model')],
 )
 async def test_dynamic_workflow_rejects_platform_blocked_models(model, expected_error, monkeypatch):
     async def unexpected_api(*_args, **_kwargs):
