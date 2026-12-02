@@ -2385,6 +2385,7 @@ const ORCHESTRA_TOOL_TITLES = {
     request_approval: 'Request approval', list_approvals: 'List approvals',
     cancel_approval: 'Cancel approval', outbox_enqueue: 'Enqueue outbox message',
     outbox_list: 'Outbox queue', kb_search: 'Knowledge search',
+    restart_orchestra: 'Restart Orchestra',
 };
 
 const ORCHESTRA_FIELD_LABELS = {

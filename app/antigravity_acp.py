@@ -871,16 +871,66 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
     origin = getattr(provenance, "origin", None)
     subtype = getattr(provenance, "subtype", "")
     blocked = {"system", "platform", "unknown", "cron", "cron_command", "cron_command_timeout",
-               "timer", "dreaming", "scheduler", "limit_wake", "rate_limit_retry", "server_error_retry"}
+               "timer", "dreaming", "scheduler", "limit_wake", "rate_limit_retry", "server_error_retry",
+               "restart", "restart_wake"}
     if origin == "user" and subtype not in blocked:
         return
     if origin == "platform" and subtype in {"bug_report", "undelivered"}:
         return
+    def field(value, name):
+        return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+    if (
+        allow_child_agent
+        and origin == "system"
+        and getattr(provenance, "senders", ()) == ("system",)
+        and subtype == "restart"
+    ):
+        from app import db
+
+        session_id = field(target_session, "id")
+        if session_id:
+            try:
+                with db._conn() as connection:
+                    row = connection.execute(
+                        "SELECT 1 FROM restart_cut_turns r "
+                        "JOIN sessions s ON s.id = r.session_id "
+                        "WHERE r.session_id=? AND s.status != 'archived'",
+                        (session_id,),
+                    ).fetchone()
+                if row is not None:
+                    return
+            except (sqlite3.Error, ValueError, TypeError, AttributeError):
+                pass
+    if (
+        allow_child_agent
+        and origin == "platform"
+        and getattr(provenance, "senders", ()) == ("Orchestra",)
+        and subtype == "restart_wake"
+    ):
+        from app import db
+
+        session_id = field(target_session, "id")
+        ref = getattr(provenance, "ref", "")
+        if session_id and ref:
+            try:
+                wake = db.get_restart_orchestra_wake()
+                if (
+                    isinstance(wake, dict)
+                    and wake.get("wake_id") == ref
+                    and wake.get("session_id") == session_id
+                ):
+                    with db._conn() as connection:
+                        row = connection.execute(
+                            "SELECT 1 FROM sessions WHERE id=? AND status != 'archived'",
+                            (session_id,),
+                        ).fetchone()
+                    if row is not None:
+                        return
+            except (sqlite3.Error, ValueError, TypeError, AttributeError):
+                pass
     scheduled_wake = subtype == "timer" or subtype in _CRON_WAKE_JOB_TYPES
     if allow_child_agent and origin == "platform" and scheduled_wake:
         return
-    def field(value, name):
-        return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
     if allow_child_agent and origin == "background_task" and scheduled_wake:
         from app import db
         try:
@@ -918,7 +968,7 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                             and job["status"] in {"triggering", "triggered", "failed", "expired"}
                             and subtype in {"completed", "success", "failed", "timeout", "expired", "triggered"}):
                         return
-                elif not parent.get("is_orchestrator") and subtype in {"initial_delivery", "direct_message", "http_send"}:
+                elif not parent.get("is_orchestrator") and subtype in {"initial_delivery", "direct_message", "direct_message_recovery", "http_send"}:
                     # Foreground delegated worker input is not a scheduled wake.
                     # Bind it to the durable direct parent, never a sender label.
                     source = db.get_session(parent.get("parent_id")) if parent.get("parent_id") else None
@@ -930,7 +980,7 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                         ref = getattr(provenance, "ref", "")
                         if subtype == "http_send":
                             return  # HTTP ingress already requires the parent's MCP proof.
-                        if subtype == "direct_message" and ref:
+                        if subtype in {"direct_message", "direct_message_recovery"} and ref:
                             from app.message_deliveries import _row
                             receipt = _row(ref)
                             if (receipt and receipt["source_session_id"] == source["id"]

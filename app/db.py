@@ -142,6 +142,68 @@ def acknowledge_restart_cut_turns(session_ids: list[str]) -> None:
         )
 
 
+RESTART_ORCHESTRA_WAKE_KEY = "restart_orchestra_wake"
+
+
+def save_restart_orchestra_wake(payload: dict) -> dict:
+    """Persist the one-shot post-restart wake request for Orchestra-orchestrator."""
+    stored = {
+        "wake_id": str(payload.get("wake_id") or uuid4().hex),
+        "session_id": str(payload["session_id"]),
+        "session_name": str(payload.get("session_name") or ""),
+        "scope": str(payload.get("scope") or ""),
+        "reason": str(payload.get("reason") or ""),
+        "cut_names": list(payload.get("cut_names") or []),
+        "cut_ids": list(payload.get("cut_ids") or []),
+        "old_pid": payload.get("old_pid"),
+        "requested_at": str(payload.get("requested_at") or datetime.now(timezone.utc).isoformat()),
+    }
+    raw = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
+    with _conn() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO kv(key, value) VALUES (?, ?)",
+            (RESTART_ORCHESTRA_WAKE_KEY, raw),
+        )
+    return stored
+
+
+def get_restart_orchestra_wake() -> dict | None:
+    """Read the persisted post-restart wake request, if any."""
+    with _conn() as connection:
+        row = connection.execute(
+            "SELECT value FROM kv WHERE key=?",
+            (RESTART_ORCHESTRA_WAKE_KEY,),
+        ).fetchone()
+    if row is None or not row["value"]:
+        return None
+    try:
+        parsed = json.loads(row["value"])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def clear_restart_orchestra_wake(expected_wake_id: str | None = None) -> None:
+    """Delete the post-restart wake marker, optionally matching a specific wake_id."""
+    with _conn() as connection:
+        if expected_wake_id is None:
+            connection.execute("DELETE FROM kv WHERE key=?", (RESTART_ORCHESTRA_WAKE_KEY,))
+            return
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT value FROM kv WHERE key=?",
+            (RESTART_ORCHESTRA_WAKE_KEY,),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            parsed = json.loads(row["value"])
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("wake_id") == expected_wake_id:
+            connection.execute("DELETE FROM kv WHERE key=?", (RESTART_ORCHESTRA_WAKE_KEY,))
+
+
 _SESSION_SELECT = """SELECT sessions.*, COALESCE((
     SELECT reason FROM session_model_reasons
     WHERE session_id=sessions.id AND model=sessions.model
