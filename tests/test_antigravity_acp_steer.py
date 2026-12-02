@@ -465,3 +465,40 @@ async def test_job_creation_keeps_acp_timer_and_cron_bound_to_trusted_creator(mo
     assert "error" in await create(
         "timer", {"delay_seconds": 60, "action": "wake_subscription_limited"}, session["id"],
     )
+
+
+def test_steer_cancel_settle_timeout_defaults_to_20s_and_is_env_configurable(monkeypatch):
+    monkeypatch.delenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", raising=False)
+    assert agy._steer_cancel_settle_s() == 20.0
+    monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "0.5")
+    assert agy._steer_cancel_settle_s() == 0.5
+    monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "junk")
+    assert agy._steer_cancel_settle_s() == 20.0
+
+
+from tests.test_antigravity_acp import stand  # noqa: E402,F401
+
+
+@pytest.mark.asyncio
+async def test_quarantined_session_recovers_on_verified_child_report(stand, monkeypatch):
+    """V-1324: verified child/peer input recovers a quarantined session cleanly."""
+    from app import antigravity_acp
+    from tests.test_antigravity_acp import end, owner_message, wait_prompt
+
+    backend = stand.backend()
+    await backend.connect()
+    owner = backend._owner
+    owner.prompt_idle_timeout, owner.prompt_cancel_timeout = .3, .04
+    await backend.send(owner_message("IGNORE_CANCEL"))
+    await wait_prompt(stand)
+    assert not end([e async for e in backend.events()]).metadata["ok"]
+    assert backend.session_id in owner.uncertain_sessions
+    owner.prompt_idle_timeout = 4
+
+    # Input that already passed ensure_interactive_input (child worker DONE report).
+    monkeypatch.setattr(antigravity_acp, "ensure_interactive_input", lambda *a, **k: None)
+    child = InjectedMessage("DONE", MessageProvenance("agent", ("followups-3-luna",)), "child-evt")
+    await backend.send(child)
+    await wait_prompt(stand, 2)
+    assert backend._task is not None and not backend._task.done()  # prompt started, no recovery error
+    await backend.interrupt()

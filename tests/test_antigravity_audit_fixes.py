@@ -340,6 +340,7 @@ async def test_slow_cancel_quarantines_only_owned_session(stand,monkeypatch):
     pid=a._owner.process.pid
     async def slow_notify(*args):await asyncio.sleep(10)
     monkeypatch.setattr(a._owner,"notify",slow_notify)
+    monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S","0.3")
     await a.interrupt()
     assert a.session_id in a._owner.uncertain_sessions and not a._owner.failure
     assert end(await turn(b,"healthy after other cancellation")).metadata["ok"]
