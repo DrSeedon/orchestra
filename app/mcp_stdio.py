@@ -34,7 +34,7 @@ from mcp.types import CallToolResult, TextContent
 # Единственный владелец правила «ошибка обязана назвать себя». Модуль на голой
 # stdlib — этот процесс запускается как СКРИПТ (runtime_env: python mcp_stdio.py)
 # и ничего больше из app/ не тянет.
-from app import bg_progress
+from app import bg_progress, mcp_skills
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
@@ -101,6 +101,44 @@ def publish_mcp_identity_canary(environ: dict[str, str] | None = None) -> Path |
         tmp.unlink(missing_ok=True)
     return path
 
+_META_ORCHESTRA_TOOLS = frozenset({"orchestra_tool_describe", "orchestra_tool_call"})
+EAGER_ORCHESTRA_TOOLS = frozenset({
+    "send_message", "search_logs", "bg_create", "bg_list", "bg_cancel",
+    "worker_wip", "get_log_context", "list_agents", "send_file", "send_files",
+    "send_chart", "update_progress", "task_create", "task_update", "task_list",
+    "spawn_worker", "merge_worker", "kill_worker", "notify_user",
+    "skill_search", "skill_get", "publish_project_status",
+}) | _META_ORCHESTRA_TOOLS
+
+
+# Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
+_COMPACT_TOOL_DESCRIPTIONS = {
+    "spawn_worker": "Spawn an isolated worktree worker. Follow model routing, use an existing task_id, "
+                    "and reuse delivery_id and inputs after an ambiguous response. Quota may hold delivery.",
+    "send_message": "Trigger an agent turn. Retry ambiguous sends with the same delivery_id and inputs. "
+                    "Quota holds are durable. kind=blocked|out_of_scope|false_premise requests a decision.",
+    "search_logs": "Search project conversation by case-insensitive regex, dates (YYYY-MM-DD) and optional "
+                   "kinds. Use get_log_context on hits. Narrow dates if scan_truncated.",
+    "send_file": "Queue a local file for durable Telegram delivery. Retry ambiguous outcomes with the same "
+                 "event_id and inputs. as_document forces document delivery.",
+    "send_files": "Queue local files for durable Telegram album delivery. Retry ambiguous outcomes with the "
+                  "same event_id and inputs. Mixed or long albums split automatically.",
+    "send_chart": "Draw a Telegram chart. Describe this tool for the data shapes for bars, bars_log, "
+                  "series and cards. Returns a delivery receipt.",
+    "notify_user": "Orchestrators only. Tag the user once at turn end after a durable result, only for "
+                   "a decision, incident, reversal or plan change. Skip if the user wrote in the last 10 min.",
+    "merge_worker": "Squash a worker branch durably. Pass the exact expected_head from worker_wip and an "
+                    "acceptance_note. Resume with operation_id. Let STILL RUNNING wake you automatically.",
+    "task_create": "Create a task in the caller's project by default. Price uses exact currency units. "
+                   "Lifecycle status is platform-owned. Retry with the same request_key and inputs.",
+    "task_update": "Update supplied task fields. Tags replace the full list. Lifecycle status is platform-owned. "
+                   "Acceptance command changes are orchestrator-only.",
+    "task_list": "List project tasks and their source. Comma-separated project tags match any tag.",
+    "bg_create": "Create a durable run, timer, file, command, ssh, cron or cron_command job. "
+                 "Returns a receipt. The target wakes on trigger. Describe for progress and timeout options.",
+}
+
+
 READ_ONLY_MCP_TOOLS = frozenset({
     "read_log_result_page",
     "test_lock_status",
@@ -119,7 +157,9 @@ READ_ONLY_MCP_TOOLS = frozenset({
     "list_timers",
     "outbox_list",
     "list_approvals",
-})
+    "skill_search",
+    "skill_get",
+}) | _META_ORCHESTRA_TOOLS
 
 REDUCER_MCP_TOOLS = frozenset({
     "send_message",
@@ -238,21 +278,72 @@ def _result_from_content(content: list[Any]) -> Any:
 
 
 class OrchestraMCP(FastMCP):
-    async def list_tools(self):
-        tools = await super().list_tools()
-        offered = role_tool_names({tool.name for tool in tools}, ROLE)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tool()(self.orchestra_tool_describe)
+        self.tool()(self.orchestra_tool_call)
+
+    @staticmethod
+    def _offered_names(names: set[str]) -> set[str]:
+        offered = role_tool_names(_tool_names_for_access_mode(names, ACCESS_MODE), ROLE)
         if "publish_project_status" in offered:
             from app.tg_project_channels import session_binding
 
             if session_binding(SESSION_ID, SCOPE) is None:
-                offered = offered - {"publish_project_status"}
-        return [tool for tool in tools if tool.name in offered]
+                offered.discard("publish_project_status")
+        return offered
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        offered = self._offered_names({tool.name for tool in tools}) - _META_ORCHESTRA_TOOLS
+        if os.environ.get("ORCHESTRA_MCP_COMPACT", "1") != "1":
+            return [tool for tool in tools if tool.name in offered]
+
+        deferred = sorted(offered - EAGER_ORCHESTRA_TOOLS - set(DISABLED_TOOLS))
+        visible = offered & EAGER_ORCHESTRA_TOOLS
+        descriptions = {}
+        if deferred:
+            visible |= _META_ORCHESTRA_TOOLS
+            descriptions = {
+                **_COMPACT_TOOL_DESCRIPTIONS,
+                "orchestra_tool_call": "Call an Orchestra tool. Use orchestra_tool_describe for full "
+                                       "tool guidance and input schemas. Available deferred tools: "
+                                       + ", ".join(deferred) + ".",
+            }
+        return [
+            tool.model_copy(update={"description": descriptions[tool.name]})
+            if tool.name in descriptions else tool
+            for tool in tools if tool.name in visible
+        ]
+
+    def _meta_target(self, name: str):
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            code = ("tool_not_allowed" if name in _access_filtered_tools else "unknown_tool")
+            raise ApiToolError(code=code, message=f"Orchestra tool {name!r} is unavailable")
+        if (name in _META_ORCHESTRA_TOOLS or name in DISABLED_TOOLS
+                or name not in self._offered_names({name})):
+            raise ApiToolError(code="tool_not_allowed", message=f"Orchestra tool {name!r} is not allowed")
+        return tool
+
+    async def orchestra_tool_describe(self, tool: str) -> dict:
+        """Show the description and input schema of an available Orchestra tool."""
+        target = self._meta_target(tool)
+        return {"name": target.name, "description": target.description, "inputSchema": target.parameters}
+
+    async def orchestra_tool_call(self, tool: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
+        """Call an Orchestra tool. Get its input schema with orchestra_tool_describe."""
+        self._meta_target(tool)
+        return await self.call_tool(tool, arguments or {})
 
     _guard_turn = ""
     _guard_call = 0
     _guard_inflight = 0
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if name == "orchestra_tool_call":
+            # The target runs through this boundary under its own name, including loop tracking.
+            return await self._call_tool(name, arguments)
         turn = ""
         warn_streak = LOOP_WARN_STREAK
         if LOOP_DETECT_ENABLED and SESSION_ID and _MCP_PROOF:
@@ -302,10 +393,8 @@ class OrchestraMCP(FastMCP):
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]):
         try:
-            if _ACP_MCP_GUARD:
-                admission = await _api("GET", "/api/antigravity/mcp-turn", timeout=5)
-                if not isinstance(admission, dict) or admission.get("ok") is not True:
-                    raise ApiToolError(code="acp_mcp_turn_refused", message="No active ACP turn for this MCP session")
+            if name != "orchestra_tool_call":
+                await _require_active_acp_turn()
             if name in DISABLED_TOOLS:
                 raise ApiToolError(
                     code="tool_disabled",
@@ -314,6 +403,9 @@ class OrchestraMCP(FastMCP):
                             "Ask the owner to change the policy and reconnect the worker.",
                     details={"tool": name, "worker": WORKER_NAME, "role": ROLE},
                 )
+            if (name not in _META_ORCHESTRA_TOOLS and self._tool_manager.get_tool(name) is not None
+                    and name not in self._offered_names({name})):
+                raise ApiToolError(code="tool_not_allowed", message=f"Orchestra tool {name!r} is not allowed")
             converted = await super().call_tool(name, arguments)
         except Exception as exc:
             error = _find_api_tool_error(exc)
@@ -400,7 +492,47 @@ class OrchestraMCP(FastMCP):
         )
 
 
+_access_filtered_tools: set[str] = set()
 mcp = OrchestraMCP("orchestra")
+
+
+async def _require_active_acp_turn() -> None:
+    if _ACP_MCP_GUARD:
+        admission = await _api("GET", "/api/antigravity/mcp-turn", timeout=5)
+        if not isinstance(admission, dict) or admission.get("ok") is not True:
+            raise ApiToolError(code="acp_mcp_turn_refused", message="No active ACP turn for this MCP session")
+
+
+@mcp.tool()
+async def skill_search(query: str = "") -> list[dict[str, str]]:
+    """Find skills by name or description."""
+    return mcp_skills.search(SCOPE, query)
+
+
+def _get_skill(name: str) -> mcp_skills.Skill:
+    try:
+        return mcp_skills.get(SCOPE, name)
+    except ValueError as exc:
+        raise ApiToolError(code="invalid_skill_name", message=str(exc)) from exc
+    except LookupError as exc:
+        raise ApiToolError(code="unknown_skill", message=str(exc)) from exc
+
+
+@mcp.tool()
+async def skill_get(name: str) -> dict:
+    """Read a skill and list its reference and script paths."""
+    skill = _get_skill(name)
+    mcp_skills.record_usage(skill.name, worker=WORKER_NAME, role=ROLE, session_id=SESSION_ID, scope=SCOPE)
+    return {**skill.summary(), "text": skill.text, "files": skill.files()}
+
+
+@mcp.resource("skill://{name}", mime_type="text/markdown")
+async def skill_resource(name: str) -> str:
+    """Read the Markdown for an Orchestra skill."""
+    await _require_active_acp_turn()
+    if "skill_get" in DISABLED_TOOLS or "skill_get" not in mcp._offered_names({"skill_get"}):
+        raise ApiToolError(code="tool_not_allowed", message="Reading Orchestra skills is not allowed")
+    return _get_skill(name).text
 
 
 @mcp.tool()
@@ -451,6 +583,7 @@ def _tool_names_for_access_mode(names: set[str], mode: str) -> set[str]:
 def _apply_access_mode() -> None:
     registered = {tool.name for tool in mcp._tool_manager.list_tools()}
     visible = _tool_names_for_access_mode(registered, ACCESS_MODE)
+    _access_filtered_tools.update(registered - visible)
     for name in registered - visible:
         mcp.remove_tool(name)
     logger.info(
