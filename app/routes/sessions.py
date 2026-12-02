@@ -1168,6 +1168,22 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 request is not None
                 and validate_session(request.cookies.get("session", ""))
             )
+            if not operator and request is not None and not is_auth_enabled():
+                _client_host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
+                _is_local_browser = (
+                    _client_host in {"127.0.0.1", "::1", "localhost"}
+                    and not request.headers.get("x-forwarded-for")
+                    and not request.headers.get("x-real-ip")
+                    and not request.headers.get("authorization")
+                    and not request.headers.get("x-orchestra-session-id")
+                )
+                if _is_local_browser:
+                    from urllib.parse import urlparse
+                    _sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+                    _origin_ref = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
+                    _origin_host = (urlparse(_origin_ref).hostname or "").lower() if _origin_ref else ""
+                    if _sec_site == "same-origin" or _origin_host in {"127.0.0.1", "localhost", "::1"}:
+                        operator = True
             if operator:
                 source_id = ""
                 source = None
@@ -1391,6 +1407,22 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 request is not None
                 and validate_session(request.cookies.get("session", ""))
             )
+            if not operator and request is not None and not is_auth_enabled():
+                _client_host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
+                _is_local_browser = (
+                    _client_host in {"127.0.0.1", "::1", "localhost"}
+                    and not request.headers.get("x-forwarded-for")
+                    and not request.headers.get("x-real-ip")
+                    and not request.headers.get("authorization")
+                    and not request.headers.get("x-orchestra-session-id")
+                )
+                if _is_local_browser:
+                    from urllib.parse import urlparse
+                    _sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+                    _origin_ref = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
+                    _origin_host = (urlparse(_origin_ref).hostname or "").lower() if _origin_ref else ""
+                    if _sec_site == "same-origin" or _origin_host in {"127.0.0.1", "localhost", "::1"}:
+                        operator = True
             kesha_handoff = False
             if not operator and request is not None:
                 _client_host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
