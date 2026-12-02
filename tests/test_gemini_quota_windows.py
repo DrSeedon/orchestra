@@ -78,7 +78,15 @@ def test_argon_has_own_weekly_line_and_short_stops_do_not_gate_by_diagonal():
     assert decision("agy-argon").state == "blocked"
     assert decision("agy-hydrogen").reason_key == "hard_stop"
     assert decision("agy-opus").state == "available"
-    short["gemini-5h"]["remaining_fraction"] = 0.1
+    # At 65% of 5h window, local Gemini workers are blocked to reserve 40% for orchestrators/Kesha.
+    short["gemini-5h"]["remaining_fraction"] = 0.35
+    providers = system._provider_usage_snapshot(None, None, None, weekly, short)
+    blocked_65 = decision("agy-hydrogen")
+    assert blocked_65.state == "blocked" and blocked_65.reason_key == "hard_stop"
+    assert blocked_65.hard_limit_pct == pytest.approx(60.0)
+    assert quota_gate.session_requires_quota("antigravity", is_orchestrator=True) is False
+    # Below 60% (55% used), local Gemini workers remain available if weekly line permits.
+    short["gemini-5h"]["remaining_fraction"] = 0.45
     providers = system._provider_usage_snapshot(None, None, None, weekly, short)
     assert decision("agy-hydrogen").state == "available"
     timestamps["antigravity_gemini"] = now - agy.QUOTA_CACHE_TTL

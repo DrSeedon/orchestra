@@ -184,6 +184,7 @@ class QuotaPolicy:
     # Stored in the existing policy epochs so past Codex curves remain historical.
     codex_claude_pacing: bool = True
     antigravity_default_hard_stop_pct: float = 95.0
+    antigravity_gemini_worker_5h_cap_pct: float = 60.0
 
     def hard_stop_for(self, lane: str | None) -> float:
         """Жёсткий стоп конкретной полосы.
@@ -574,6 +575,7 @@ def _policy_from_snapshot(snapshot: Mapping) -> QuotaPolicy:
         claude_night_quota_share=snapshot.get("claude_night_quota_share"),
         codex_claude_pacing=bool(snapshot.get("codex_claude_pacing", False)),
         antigravity_default_hard_stop_pct=float(snapshot.get("antigravity_default_hard_stop_pct", 95.0)),
+        antigravity_gemini_worker_5h_cap_pct=float(snapshot.get("antigravity_gemini_worker_5h_cap_pct", 60.0)),
     )
 
 
@@ -1160,11 +1162,9 @@ def _exhausted_window_reset(provider: object, now: float) -> float | None:
 # Suggestions attached to a blocked Antigravity decision, never an automatic switch: the
 # other Antigravity bucket first, then the Hub Gemini stack (separate pool).
 ANTIGRAVITY_ALTERNATIVES: dict[str, tuple[str, ...]] = {
-    "antigravity_gemini": ("antigravity/claude-sonnet-5-5-medium", "hub-gemini-4-neon"),
+    "antigravity_gemini": ("hub-gemini-4-neon", "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna"),
     "antigravity_argon": ("antigravity/gemini-4-hydrogen-high", "hub-gemini-4-neon"),
-    "antigravity_3p": (
-        "antigravity/gemini-4-hydrogen-medium", "hub-gemini-4-neon",
-    ),
+    "antigravity_3p": ("hub-gemini-4-neon", "hub-gpt-6.2-sol", "gpt-6.2-sol"),
 }
 
 
@@ -1305,9 +1305,14 @@ def evaluate_worker_admission(
         short = next((item for item in provider.get("windows", [])
                       if isinstance(item, Mapping) and item.get("window_minutes") == 300
                       and _utilization(item.get("utilization")) is not None and active(item)), None)
+        short_hard_stop = hard_stop
+        if bucket == "antigravity_gemini" and not override_left:
+            # Reserve 40% of the local Gemini 5h window for orchestrators and Kesha.
+            short_hard_stop = min(hard_stop, policy.antigravity_gemini_worker_5h_cap_pct)
         if _window == "5h":
             window = short
-        elif _window is None and short is not None and short["utilization"] >= hard_stop:
+            hard_stop = short_hard_stop
+        elif _window is None and short is not None and short["utilization"] >= short_hard_stop:
             # An active 5h hard stop wins over a weekly line with an earlier release.
             weekly_util = _utilization(window.get("utilization")) if window else None
             weekly_reset = parse_quota_timestamp(window.get("resets_at")) if window else None
@@ -1315,7 +1320,7 @@ def evaluate_worker_admission(
             if weekly_util is None or weekly_util < hard_stop or (
                 weekly_reset is not None and (short_reset is None or short_reset > weekly_reset)
             ):
-                window, gated = short, False
+                window, gated, hard_stop = short, False, short_hard_stop
     if window is None:
         return unknown("deciding window is missing", resolved=resolved, bucket=bucket,
                        label=label, lane=lane, observed_at=observed_at,
