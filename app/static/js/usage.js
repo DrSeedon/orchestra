@@ -407,7 +407,14 @@ function _renderUsageBarShell(bar, groups) {
     const warnHtml = (_usageError && !Connection.ownsErrors())
         ? `<span style="color:var(--warn)" title="${T('Using cached data')}">⚠️</span>`
         : '';
-    bar.innerHTML = `<div class="usage-limits">${groups.join('')}</div>`
+    // Gate chip sits right after OpenRouter (or at the end when OpenRouter is hidden).
+    const gateChip = window.QuotaPanel?.gateChipHtml?.() || '';
+    const chipGroups = [...groups];
+    if (gateChip) {
+        const orIdx = chipGroups.map(g => String(g).includes('data-usage-compact-provider="openrouter"')).lastIndexOf(true);
+        chipGroups.splice(orIdx >= 0 ? orIdx + 1 : chipGroups.length, 0, gateChip);
+    }
+    bar.innerHTML = `<div class="usage-limits">${chipGroups.join('')}</div>`
         + `<div class="usage-actions">${warnHtml}${_usageFreshnessHtml()}`
         + `<span id="usage-info-btn" title="${T('Usage details and history')}">ⓘ</span></div>`;
 }
@@ -618,11 +625,14 @@ function renderUsageBar() {
                 hideTip();
             }, 200);
         };
-        const showTip = () => {
+        let focusProvider = '';
+        const showTip = (anchor, delay = 200) => {
             clearTimeout(hideTimer);
             infoBtn.style.color = '#94a3b8';
+            const anchorEl = anchor instanceof Element ? anchor : infoBtn;
             showTimer = setTimeout(async () => {
                 if (tip) return;
+                document.getElementById('usage-popover')?.remove();
                 const _a = _usageData?.anthropic || {};
                 const _c = _usageData?.codex || {};
                 const _g = _usageData?.grok || null;
@@ -762,21 +772,62 @@ function renderUsageBar() {
                 tip = document.createElement('div');
                 tip.style.cssText = 'position:fixed;z-index:9999;background:rgba(15,23,42,0.97);border:1px solid rgba(71,85,105,0.5);border-radius:12px;padding:16px;width:min(940px,calc(100vw - 24px));max-height:calc(100vh - 52px);overflow:auto;overscroll-behavior:contain;backdrop-filter:blur(12px);box-shadow:0 12px 36px rgba(0,0,0,0.5);font-size:12px;line-height:1.6;color:var(--ink-muted)';
                 tip.innerHTML = h;
-                const rect = infoBtn.getBoundingClientRect();
+                tip.id = 'usage-popover';
+                tip.dataset.focus = focusProvider;
+                const rect = anchorEl.getBoundingClientRect();
                 tip.style.right = '12px';
                 tip.style.top = (rect.bottom + 6) + 'px';
                 tip.addEventListener('mouseenter', () => clearTimeout(hideTimer));
-                tip.addEventListener('mouseleave', () => { delayedHide(); });
+                tip.addEventListener('mouseleave', () => { if (!tip?.dataset.focus) delayedHide(); });
                 document.body.appendChild(tip);
                 _loadSparkline(tip);
                 _loadHubPool(tip);
-            }, 200);
+                const focused = focusProvider
+                    ? tip.querySelector(`[data-usage-provider="${focusProvider}"]`) : null;
+                if (focused) {
+                    focused.classList.add('usage-provider-focused');
+                    const chart = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
+                    if (chart) focused.insertAdjacentHTML('beforeend', chart);
+                }
+                tip.addEventListener('click', (event) => event.stopPropagation());
+            }, delay);
         };
-        infoBtn.addEventListener('mouseenter', showTip);
+        infoBtn.addEventListener('mouseenter', () => { focusProvider = ''; showTip(infoBtn); });
         infoBtn.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopPropagation();
-            if (!tip) showTip();
+            focusProvider = '';
+            if (!tip) showTip(infoBtn, 0);
+        });
+        // Every provider chip opens the same rich popover, focused on that provider.
+        bar.querySelectorAll('[data-usage-compact-provider]').forEach((chip) => {
+            chip.setAttribute('role', 'button');
+            chip.setAttribute('tabindex', '0');
+            const open = (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const id = chip.dataset.usageCompactProvider;
+                if (id === 'gate') {
+                    document.getElementById('usage-popover')?.remove();
+                    window.QuotaPanel?.togglePopover?.(chip);
+                    return;
+                }
+                window.QuotaPanel?.closePopover?.();
+                const existing = document.getElementById('usage-popover');
+                if (existing) {
+                    const same = existing.dataset.focus === id;
+                    existing.remove();
+                    tip = null;
+                    if (same) return;
+                }
+                hideTip();
+                focusProvider = id;
+                showTip(chip, 0);
+            };
+            chip.addEventListener('click', open);
+            chip.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' || event.key === ' ') open(event);
+            });
         });
         infoBtn.addEventListener('mouseleave', () => { infoBtn.style.color = '#475569'; delayedHide(); });
     }
@@ -1257,11 +1308,16 @@ function initUsageBar() {
     if (bar) {
         bar.addEventListener('click', (event) => {
             if (event.target.closest('#usage-info-btn')) return;
+            if (event.target.closest('[data-usage-compact-provider]')) return;
             if (_usageFetchPromise) return;
             if (Date.now() - _usageLastFetchStartedAt < _USAGE_CLICK_DEBOUNCE_MS) return;
             fetchUsage();
         });
     }
+    document.addEventListener('click', () => document.getElementById('usage-popover')?.remove());
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') document.getElementById('usage-popover')?.remove();
+    });
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible') return;
         const lastRefresh = Math.max(_usageLastSuccessAt, _usageLastFetchStartedAt);

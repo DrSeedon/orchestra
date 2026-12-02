@@ -564,7 +564,12 @@ function _initChatAnswersToggle() {
         if (follow) _pinChatBottom($('#chat'));
         _syncChatJumpButton();
     });
-    chat.parentElement.before(button);
+    // Лежит вместе с остальными настройками чата (рядом с режимом отображения), а не отдельной полосой.
+    const settingsAnchor = $('#compact-toggle-btn');
+    if (settingsAnchor) {
+        button.classList.add('chat-answers-toggle-inline');
+        settingsAnchor.insertAdjacentElement('afterend', button);
+    } else chat.parentElement.before(button);
     sync();
 }
 
@@ -1200,6 +1205,7 @@ function _onForeignSession(agent, realId) {
 let _chatLoading = false;
 
 // SSE reconnects on error — server may restart mid-session, don't lose the log stream
+let _sseErrorCount = 0;
 function connectSSE(fromHistoryLoad) {
     if (_chatLoading && !fromHistoryLoad) return;
     if (eventSource) { eventSource.close(); eventSource = null; }
@@ -1272,13 +1278,18 @@ function connectSSE(fromHistoryLoad) {
             if (scrollAfterLoad) _scheduleChatInitialSettle();
         } catch (e) { console.warn('SSE parse:', e); }
     };
+    source.onopen = () => { _sseErrorCount = 0; };
     source.onerror = () => {
         source.close();
         // Закрытый старый EventSource иногда успевает прислать onerror уже после A→B.
         // Он не имеет права закрыть новый поток через глобальную переменную.
         if (eventSource !== source) return;
         eventSource = null;
-        Connection.fail(`/api/sessions/${encodeURIComponent(targetAgent)}/stream`, new TypeError('SSE disconnected'));
+        // Одиночный обрыв потока (сон вкладки, прокси) — тихий переподключ; баннер только после серии.
+        _sseErrorCount += 1;
+        if (_sseErrorCount >= 3 && !document.hidden) {
+            Connection.fail(`/api/sessions/${encodeURIComponent(targetAgent)}/stream`, new TypeError('SSE disconnected'));
+        }
         setTimeout(() => {
             if (selectedAgent === targetAgent
                 && currentScope === targetScope
@@ -3969,7 +3980,7 @@ function _restoreSessionsSnapshot(scope, error) {
 // ответы приходят за 0.2–0.5 с, поэтому больший бюджет не удлиняет обычную работу — он
 // выключает ложные срабатывания. Вернётся сценарий #197 (conn=0.000000s, code=000) — это
 // первый кандидат на откат.
-const _API_TIMEOUT_MS = 2000;
+const _API_TIMEOUT_MS = 5000;
 const _API_ATTEMPTS = 3;
 // #197: канал юзера рвёт не передачу, а УСТАНОВКУ соединения — `conn=0.000000s`, `code=000`,
 // висит 8-12 с. Замер: 12 попыток, 10 прошли, 2 умерли наглухо (~17%). Отсюда два следствия,

@@ -16,6 +16,10 @@ window.Connection = (() => {
     let restartPending = false;
     let restartPendingSince = 0;
     let consecutiveFailures = 0;
+    const slowCounts = new Map();
+    const SLOW_FAILS_TO_WARN = 3;
+    let lastGenerationRecoverAt = 0;
+    const GENERATION_RECOVER_COOLDOWN_MS = 30000;
     let wasDown = false;
     let reconnecting = false;
     let recovering = false;
@@ -133,6 +137,14 @@ window.Connection = (() => {
         }
         const hardDown = error?.name === 'TypeError'
             || Number(error?.status) >= 502 || navigator.onLine === false;
+        // Скрытая вкладка троттлится браузером: таймауты там — не сбой сервера.
+        if (document.hidden && !hardDown) return;
+        if (!hardDown && error?.name === 'TimeoutError' && attempts < 3) {
+            // Одиночный медленный ответ — не повод пугать баннером: ждём серию.
+            const count = (slowCounts.get(path) || 0) + 1;
+            slowCounts.set(path, count);
+            if (count < SLOW_FAILS_TO_WARN) return;
+        }
         if (hardDown) {
             wasDown = true;
             consecutiveFailures += 1;
@@ -145,6 +157,7 @@ window.Connection = (() => {
 
     function ok(url) {
         consecutiveFailures = 0;
+        slowCounts.delete(pathOf(url));
         state.lastOkAt = Date.now();
         state.failures.delete(pathOf(url));
         if (state.phase === 'degraded' && state.reason !== 'restart_failed'
@@ -177,8 +190,8 @@ window.Connection = (() => {
         const previous = state.generation || storageGet(GENERATION_KEY);
         const changed = Boolean(previous && generation && previous !== generation);
         const startedMs = Date.parse(startedAt);
-        const recentFirstStart = Boolean(!previous && generation && Number.isFinite(startedMs)
-            && Date.now() - startedMs >= 0 && Date.now() - startedMs < RESTART_MAX_MS);
+        // Первый визит без сохранённого поколения — не рестарт: ничего не перезагружаем.
+        const recentFirstStart = false;
         if (generation) {
             state.generation = generation;
             storageSet(GENERATION_KEY, generation);
@@ -186,7 +199,8 @@ window.Connection = (() => {
         if (startedAt) state.startedAt = startedAt;
         state.lastOkAt = Date.now();
         if (restarting === '1') return setRestarting(true);
-        if (changed || recentFirstStart) {
+        if ((changed || recentFirstStart) && Date.now() - lastGenerationRecoverAt > GENERATION_RECOVER_COOLDOWN_MS) {
+            lastGenerationRecoverAt = Date.now();
             wasDown = true;
             restartPending = false;
             set('recovering', {reason: 'restart', path: pathOf(url)});
@@ -288,7 +302,7 @@ window.Connection = (() => {
     async function heartbeat() {
         try {
             const response = await fetch('/api/models', {
-                cache: 'no-store', signal: AbortSignal.timeout(2000),
+                cache: 'no-store', signal: AbortSignal.timeout(8000),
             });
             observe(response, '/api/models');
             if (response.headers.get('X-Orchestra-Restarting') === null
@@ -341,6 +355,9 @@ window.Connection = (() => {
             wasDown = false;
             state.failures.clear();
             state.stale.clear();
+            slowCounts.clear();
+            consecutiveFailures = 0;
+            lastGenerationRecoverAt = 0;
         },
     };
 })();
