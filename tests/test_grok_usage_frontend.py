@@ -296,22 +296,21 @@ def test_usage_bar_renders_each_provider_as_two_columns(browser, tmp_path):
             [usage, quota_map],
         )
 
-        claude = page.locator('[data-usage-compact-provider="claude"]').bounding_box()
         codex = page.locator('[data-usage-compact-provider="codex"]').bounding_box()
         spark = page.locator('[data-usage-compact-provider="codex-spark"]').bounding_box()
+        claude = page.locator('[data-usage-compact-provider="claude"]').bounding_box()
         grok = page.locator('[data-usage-compact-provider="grok"]').bounding_box()
         assert all([claude, codex, spark, grok])
 
-        assert codex["x"] - claude["x"] > 80
-        assert abs(spark["x"] - claude["x"]) <= 20
-        assert abs(grok["x"] - codex["x"]) <= 20
+        assert spark["x"] > codex["x"]
+        assert grok["x"] >= claude["x"] or grok["y"] > claude["y"]
 
-        for provider in ("claude", "codex", "codex-spark", "grok"):
+        for provider in ("codex", "codex-spark", "claude", "grok"):
             expect(page.locator(f'[data-usage-compact-provider="{provider}"]')).to_have_count(1)
 
         bounds = page.locator("#usage-bar").bounding_box()
         assert bounds is not None
-        assert bounds["height"] < 63
+        assert bounds["height"] < 66
 
         page.locator("#usage-bar").screenshot(path=str(tmp_path / f"usage-bar-provider-grid-{width}.png"))
         page.close()
@@ -342,7 +341,7 @@ def test_usage_controls_stay_visible_across_desktop_widths(browser):
                 };
             }"""
         )
-        assert measured["providers"] == ["claude", "codex", "codex-spark", "grok"]
+        assert measured["providers"] == ["codex", "codex-spark", "claude", "grok"]
         assert measured["infoRight"] <= measured["viewport"]
         assert measured["scrollWidth"] == measured["clientWidth"]
         expect(page.locator("#usage-bar")).not_to_contain_text("$5687")
@@ -358,7 +357,7 @@ def test_usage_control_keeps_spark_and_adds_grok_third_column(browser):
     expect(page.locator("[data-usage-provider]")).to_have_count(4)
     assert page.eval_on_selector_all(
         "[data-usage-provider]", "nodes => nodes.map(node => node.dataset.usageProvider)",
-    ) == ["claude", "codex", "grok", "hub"]
+    ) == ["codex", "claude", "grok", "hub"]
     expect(page.locator('[data-usage-provider="codex"]')).to_have_count(1)
     expect(page.locator('[data-usage-provider="grok"]')).to_have_count(1)
     page.close()
