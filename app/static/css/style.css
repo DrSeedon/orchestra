@@ -291,7 +291,6 @@ code, pre, kbd, samp, .font-mono,
 .upload-file-card.is-error .upload-progress-text { display: block; overflow: hidden; color: var(--danger-ink); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .upload-file-list.has-more-below { border-bottom-color: rgba(165, 180, 252, .7); box-shadow: inset 0 -15px 14px -15px rgba(165, 180, 252, .95); }
 @media (max-width: 540px) {
-  #file-panel, #file-panel + div + div { display: none; }
   .upload-file-list { grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 124px; gap: 5px; }
   .upload-file-card { height: 52px; gap: 5px; padding-left: 5px; }
   .upload-file-icon { flex-basis: 26px; width: 26px; height: 26px; font-size: 16px; }
@@ -463,15 +462,6 @@ textarea:disabled, button:disabled { opacity: 0.4; cursor: not-allowed; }
     align-items: center;
     gap: 6px;
     min-height: 24px;
-}
-#usage-info-btn {
-    flex: 0 0 auto;
-    padding: 1px 4px;
-    color: var(--ink-dim);
-    font-size: 14px;
-    line-height: 18px;
-    cursor: help;
-    transition: color 0.15s;
 }
 .usage-tip-grid > section:not(:first-child) {
     border-left: 1px solid rgba(51, 65, 85, 0.65);
@@ -1371,11 +1361,6 @@ select { appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmln
 @media (prefers-reduced-motion: reduce) { .sa-clock { animation: none; } }
 
 /* The dashboard user resizes the left panel; tab changes do not own its width. */
-#file-panel {
-  position: relative; width: var(--file-panel-width, 380px);
-  flex: 0 0 var(--file-panel-width, 380px); min-width: 220px;
-  max-width: calc(100vw - 320px); transition: width .18s ease, flex-basis .18s ease;
-}
 .file-panel-resize {
   position: absolute; z-index: 8; top: 0; right: 0; bottom: 0; width: 8px;
   display: flex; align-items: center; justify-content: center; cursor: col-resize;
@@ -1429,25 +1414,6 @@ body.panel-resizing, body.panel-resizing * { user-select: none !important; -webk
 .checklist-reminder strong { display: block; color: #f2db8c; font-weight: 650; }
 .agent-checklist-summary { display: flex; align-items: center; gap: 5px; margin: 5px 0 0 27px; color: var(--accent-mute); font: 9px/1.2 var(--font-mono); }
 .agent-checklist-summary .info-check-track { flex: 1; margin-top: 0; }
-@media (max-width: 540px) {
-  #file-panel {
-    display: flex !important; position: fixed; z-index: 60; inset: 0 auto 0 0;
-    width: min(var(--file-panel-width, 380px), 90vw); max-width: 90vw;
-    min-width: min(82vw, 300px); flex-basis: auto; transform: translateX(-102%);
-    background: var(--bg); box-shadow: 14px 0 28px rgba(0,0,0,.36);
-    transition: transform .2s ease, width .15s ease;
-  }
-  #file-panel.mobile-open { transform: translateX(0); }
-  #mobile-info-open {
-    display: inline-flex !important; position: fixed; z-index: 55; top: 56px; right: 8px;
-    box-shadow: 0 2px 8px rgba(0,0,0,.3);
-  }
-  #mobile-info-close { display: inline-flex !important; position: static; margin-left: auto; }
-  .file-panel-open #mobile-info-open { visibility: hidden; }
-  #mobile-info-backdrop.is-open { display: block !important; position: fixed; z-index: 59; inset: 0; background: rgba(0,0,0,.48); }
-  .file-panel-resize { right: 0; width: 10px; background: linear-gradient(90deg,transparent,rgba(51,65,85,.26)); }
-  .panel-width-label { top: auto; bottom: 7px; right: 13px; }
-}
 @media (prefers-reduced-motion: reduce) { #file-panel, .file-panel-resize::after { transition: none !important; } }
 
 /* Фильтр задач по тегам проектов (V-576) и метка чужого источника номера. */
@@ -1714,7 +1680,7 @@ body.panel-resizing, body.panel-resizing * { user-select: none !important; -webk
 .top-strip { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border-bottom: 1px solid var(--border); flex: 0 0 auto; }
 .strip-btn { width: 28px; height: 26px; border-radius: 8px; border: 0; background: transparent; color: var(--ink-soft); cursor: pointer; font-size: 14px; line-height: 1; }
 .strip-btn:hover { background: var(--surface-2); color: var(--ink); }
-.orch-sidebar { width: 232px; flex: 0 0 232px; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--bg); font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif); }
+.orch-sidebar { width: 280px; flex: 0 0 280px; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--bg); font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif); }
 .orch-sidebar-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 10px 6px 14px; }
 .orch-sidebar-title { font-size: 14px; font-weight: 650; letter-spacing: -.01em; color: var(--ink); }
 .orch-list { flex: 1 1 auto; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 4px 8px; }
@@ -1724,10 +1690,7 @@ body.panel-resizing, body.panel-resizing * { user-select: none !important; -webk
 .orch-sidebar-actions { display: flex; gap: 6px; padding: 4px 10px 8px; }
 .orch-add-btn { padding: 5px 10px; border-radius: 8px; border: 1px dashed var(--border-strong, var(--border)); background: transparent; color: var(--ink-soft); font-size: 12px; cursor: pointer; }
 .orch-add-btn:hover { background: var(--surface-2); color: var(--ink); }
-.sidebar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); font-size: 11px; color: var(--ink-soft); }
-.sidebar-controls #stats-line { flex: 1 0 100%; font-size: 11px; }
-.sidebar-controls > button, .sidebar-controls .relative > button { padding: 3px 7px !important; font-size: 12px; }
-.sidebar-controls #compact-toggle-btn { font-size: 11px; }
+.sidebar-controls { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--border); font-size: 11px; color: var(--ink-soft); }
 body.sidebar-collapsed .orch-sidebar { display: none; }
 body.inspector-collapsed #right-panel { display: none; }
 /* Left info panel: sentence-case sans-serif tabs with subtle pills */
@@ -1740,7 +1703,7 @@ body.inspector-collapsed #right-panel { display: none; }
 .actions-dropdown { position: relative; }
 .actions-menu-btn { padding: 3px 10px; border-radius: 8px; border: 1px solid var(--border-strong, var(--border)); background: var(--surface-2); color: var(--ink); font-size: 12px; cursor: pointer; }
 .actions-menu-btn:hover { background: var(--surface-3, var(--surface-2)); }
-.actions-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 70; width: 300px; padding: 6px; border-radius: 12px; border: 1px solid var(--border-strong, var(--border)); background: var(--surface-2); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
+.actions-menu { position: fixed; left: 8px; top: 40px; z-index: 9999; min-width: 280px; width: 300px; max-width: calc(100vw - 16px); overflow-y: auto; padding: 6px; border-radius: 12px; border: 1px solid var(--border-strong, var(--border)); background: var(--surface-2); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
 .actions-menu.hidden { display: none; }
 .action-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px; border-radius: 8px; cursor: pointer; }
 .action-row:hover { background: var(--surface-3, rgba(255,255,255,.06)); }
@@ -1768,3 +1731,25 @@ body.inspector-collapsed #right-panel { display: none; }
 .usage-gate-chip.ql-chip-nodata .usage-provider-title { color: var(--ink-soft); }
 .ql-chip-panel { margin-top: 10px; }
 .chat-answers-toggle.chat-answers-toggle-inline { width: auto; margin: 0; padding: 2px 8px; font-size: 11px; border-radius: 8px; }
+
+/* V-1326: one left sidebar — projects + info/files/tasks/jobs tabs share it; settings live in a popover */
+.strip-title { font-size: 14px; font-weight: 650; letter-spacing: -.01em; color: var(--ink); white-space: nowrap; }
+.orch-side-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; width: 100%; overflow: hidden; }
+.orch-side-body .left-tabs { flex-wrap: wrap; row-gap: 2px; }
+.orch-projects { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.orch-projects.hidden { display: none; }
+#mobile-info-open { display: none !important; }
+.settings-btn { padding: 4px 10px; border-radius: 8px; border: 1px solid var(--border-strong, var(--border)); background: var(--surface-2); color: var(--ink); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.settings-btn:hover { background: var(--surface-3, var(--surface-2)); }
+.settings-menu { position: fixed; left: 8px; top: 40px; z-index: 9999; width: 350px; max-width: calc(100vw - 16px); overflow-y: auto; padding: 6px; border-radius: 12px; border: 1px solid var(--border-strong, var(--border)); background: var(--surface-2); box-shadow: 0 12px 32px rgba(0,0,0,.45); font-size: 13px; color: var(--ink); }
+.settings-menu.hidden { display: none; }
+.settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; border-radius: 8px; min-height: 36px; }
+.settings-row[data-proxy] { cursor: pointer; }
+.settings-row:hover { background: var(--surface-3, rgba(255,255,255,.06)); }
+.settings-label { display: inline-flex; align-items: center; gap: 8px; font-weight: 500; white-space: nowrap; }
+.settings-ctl { display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.settings-ctl-btn { padding: 3px 9px; border-radius: 8px; border: 1px solid var(--border-strong, var(--border)); background: var(--surface); color: var(--ink-soft); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.settings-ctl-btn:hover { background: var(--surface-3, var(--surface-2)); color: var(--ink); }
+.settings-profiles { margin: 4px 6px 8px; }
+#usage-popover .usage-tip-single > section { min-width: 0; }
+.orch-side-body .left-tabs .left-tab { padding: 4px 8px !important; font-size: 11.5px !important; }
