@@ -31,43 +31,12 @@
     <div id="rate-limit-banner" class="hidden items-center justify-center gap-2 px-4 py-2 bg-amber-500/15 border-b border-amber-500/40 text-amber-200 text-xs"></div>
     <div id="connection-banner" class="connection-banner hidden" role="status" aria-live="polite"></div>
     <div id="usage-bar"></div>
-    <header class="flex items-center justify-between px-5 py-2 border-b border-slate-800/50">
-        <div class="flex items-center gap-2 flex-1 min-w-0">
-            <h1 class="text-lg font-bold tracking-tight shrink-0">🎼</h1>
-            <div id="orch-tabs" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar"></div>
-            <button id="mobile-info-open" class="hidden px-2 py-1 bg-slate-800 border border-slate-700 rounded-lg text-[11px] text-slate-300 shrink-0" type="button" aria-controls="file-panel" aria-expanded="false" data-i18n>INFO</button>
-            <select id="orch-picker" class="hidden"></select>
-            <button id="new-orch-btn" class="px-2.5 py-1.5 bg-slate-800/50 hover:bg-slate-700 border border-dashed border-slate-700 rounded-full text-xs transition-colors shrink-0" title="New orchestrator" data-i18n-title>+</button>
-            <button id="hidden-tabs-btn" class="px-2 py-1.5 hover:bg-slate-700 rounded-full text-xs transition-colors text-slate-500 hover:text-slate-300 shrink-0 hidden" title="Show hidden tabs" data-i18n-title>👁</button>
-        </div>
-        <div class="flex items-center gap-3 text-xs text-slate-600 shrink-0">
-            <span id="stats-line"></span>
-            <span id="lang-switch"></span>
-            <button id="models-catalog-btn" onclick="openCatalogModal()" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Model catalog — availability for dashboard and agents" data-i18n-title>🧠</button>
-            {% if is_auth_enabled %}<span id="proxy-status" class="text-xs cursor-default" title="Proxy status" data-i18n-title>⏳</span>{% endif %}
-            {% if is_owner_mode %}
-            <div class="relative">
-                <button id="profiles-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Profiles" data-i18n-title>🗂</button>
-                <div id="profiles-dropdown" class="absolute right-0 top-full mt-1 w-[320px] glass glow rounded-xl p-3 z-50 hidden">
-                    <div class="flex items-center justify-between mb-2">
-                        <span class="text-xs font-bold text-white" data-i18n>🗂 Claude Profiles</span>
-                    </div>
-                    <div id="profiles-list" class="space-y-1.5 mb-2"></div>
-                    <div class="space-y-1.5 border-t border-slate-700/50 pt-2">
-                        <input id="profile-new-name" type="text" placeholder="name" data-i18n-placeholder class="w-full px-2 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs focus:border-indigo-500 focus:outline-none">
-                        <input id="profile-new-dir" type="text" placeholder="settings directory (empty = ~/.claude)" data-i18n-placeholder class="w-full px-2 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs focus:border-indigo-500 focus:outline-none">
-                        <button id="profile-add-btn" class="w-full py-1.5 bg-indigo-600 hover:bg-indigo-500 rounded-lg text-xs font-medium transition-colors" data-i18n>Add</button>
-                        <div id="profile-error" class="text-[10px] text-red-400 hidden"></div>
-                    </div>
-                </div>
-            </div>
-            {% endif %}
-            <button id="analytics-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Usage analytics" data-i18n-title onclick="openAnalyticsModal()">📊</button>
-            <button id="compact-toggle-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Tool view: normal. Switch to compact view" data-i18n-title aria-pressed="false" style="white-space:nowrap" data-i18n>📄 Normal</button>
-            <button id="restart-btn" class="px-2 py-1 bg-slate-800 hover:bg-amber-900/60 border border-slate-700 rounded-lg transition-colors text-amber-400" title="Restart Orchestra server" data-i18n-title>⟳</button>
-            {% if is_auth_enabled %}<button id="client-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Client info" data-i18n-title>👤</button>{% endif %}
-            <button id="logout-btn" class="px-2 py-1 bg-slate-800 hover:bg-red-900/60 border border-slate-700 rounded-lg transition-colors text-slate-500 hover:text-red-400" title="Logout" data-i18n-title onclick="fetch('/logout',{method:'POST'}).then(()=>location.href='/login')">🚪</button>
-        </div>
+    <header id="top-strip" class="top-strip">
+        <button id="sidebar-toggle" class="strip-btn" type="button" aria-controls="orch-sidebar" aria-expanded="true" title="Toggle sidebar" aria-label="Toggle sidebar" data-i18n-title data-i18n-aria-label>☰</button>
+        <button id="mobile-info-open" class="hidden px-2 py-1 bg-slate-800 border border-slate-700 rounded-lg text-[11px] text-slate-300 shrink-0" type="button" aria-controls="file-panel" aria-expanded="false" data-i18n>INFO</button>
+        <select id="orch-picker" class="hidden"></select>
+        <span class="flex-1"></span>
+        <button id="inspector-toggle" class="strip-btn" type="button" aria-controls="right-panel" aria-expanded="true" title="Toggle session panel" aria-label="Toggle session panel" data-i18n-title data-i18n-aria-label>◨</button>
     </header>
 
     <!-- New Orchestrator Modal -->
@@ -204,13 +173,54 @@
 
     <!-- Main Layout -->
     <div class="flex flex-1 overflow-hidden">
+        <!-- Left sidebar: orchestrators + global controls (T3-style, collapsible) -->
+        <aside id="orch-sidebar" class="orch-sidebar" aria-label="Orchestrators" data-i18n-aria-label>
+            <div class="orch-sidebar-head">
+                <span class="orch-sidebar-title">🎼 Orchestra</span>
+                <button id="sidebar-collapse" class="strip-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar" data-i18n-title data-i18n-aria-label>«</button>
+            </div>
+            <div id="orch-tabs" class="orch-list no-scrollbar"></div>
+            <div class="orch-sidebar-actions">
+                <button id="new-orch-btn" class="orch-add-btn" title="New orchestrator" data-i18n-title>+ <span data-i18n>New</span></button>
+                <button id="hidden-tabs-btn" class="orch-add-btn hidden" title="Show hidden tabs" data-i18n-title>👁</button>
+            </div>
+        <div id="sidebar-controls" class="sidebar-controls">
+                <span id="stats-line"></span>
+                <span id="lang-switch"></span>
+                <button id="models-catalog-btn" onclick="openCatalogModal()" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Model catalog — availability for dashboard and agents" data-i18n-title>🧠</button>
+                {% if is_auth_enabled %}<span id="proxy-status" class="text-xs cursor-default" title="Proxy status" data-i18n-title>⏳</span>{% endif %}
+                {% if is_owner_mode %}
+                <div class="relative">
+                    <button id="profiles-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Profiles" data-i18n-title>🗂</button>
+                    <div id="profiles-dropdown" class="absolute right-0 top-full mt-1 w-[320px] glass glow rounded-xl p-3 z-50 hidden">
+                        <div class="flex items-center justify-between mb-2">
+                            <span class="text-xs font-bold text-white" data-i18n>🗂 Claude Profiles</span>
+                        </div>
+                        <div id="profiles-list" class="space-y-1.5 mb-2"></div>
+                        <div class="space-y-1.5 border-t border-slate-700/50 pt-2">
+                            <input id="profile-new-name" type="text" placeholder="name" data-i18n-placeholder class="w-full px-2 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs focus:border-indigo-500 focus:outline-none">
+                            <input id="profile-new-dir" type="text" placeholder="settings directory (empty = ~/.claude)" data-i18n-placeholder class="w-full px-2 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs focus:border-indigo-500 focus:outline-none">
+                            <button id="profile-add-btn" class="w-full py-1.5 bg-indigo-600 hover:bg-indigo-500 rounded-lg text-xs font-medium transition-colors" data-i18n>Add</button>
+                            <div id="profile-error" class="text-[10px] text-red-400 hidden"></div>
+                        </div>
+                    </div>
+                </div>
+                {% endif %}
+                <button id="analytics-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Usage analytics" data-i18n-title onclick="openAnalyticsModal()">📊</button>
+                <button id="compact-toggle-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Tool view: normal. Switch to compact view" data-i18n-title aria-pressed="false" style="white-space:nowrap" data-i18n>📄 Normal</button>
+                <button id="restart-btn" class="px-2 py-1 bg-slate-800 hover:bg-amber-900/60 border border-slate-700 rounded-lg transition-colors text-amber-400" title="Restart Orchestra server" data-i18n-title>⟳</button>
+                {% if is_auth_enabled %}<button id="client-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Client info" data-i18n-title>👤</button>{% endif %}
+                <button id="logout-btn" class="px-2 py-1 bg-slate-800 hover:bg-red-900/60 border border-slate-700 rounded-lg transition-colors text-slate-500 hover:text-red-400" title="Logout" data-i18n-title onclick="fetch('/logout',{method:'POST'}).then(()=>location.href='/login')">🚪</button>
+            </div>
+        </aside>
+
         <!-- Left Panel (Info / Files / Tasks / Jobs tabs) -->
         <div id="file-panel" class="w-[250px] border-r border-slate-800/50 flex flex-col overflow-hidden" style="--file-panel-width:380px">
-            <div class="flex border-b border-slate-800/50">
-                <button data-left-tab="info" class="left-tab flex-1 px-2 py-2 text-[10px] font-bold text-white border-b-2 border-indigo-500 transition-colors" onclick="switchLeftTab('info')" data-i18n>INFO</button>
-                <button data-left-tab="files" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('files')" data-i18n>FILES</button>
-                <button data-left-tab="tasks" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('tasks')" data-i18n>TASKS</button>
-                <button data-left-tab="jobs" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('jobs')" data-i18n>JOBS</button>
+            <div class="left-tabs flex border-b border-slate-800/50">
+                <button data-left-tab="info" class="left-tab flex-1 px-2 py-2 text-[10px] font-bold text-white border-b-2 border-indigo-500 transition-colors" onclick="switchLeftTab('info')" data-i18n>Details</button>
+                <button data-left-tab="files" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('files')" data-i18n>Files</button>
+                <button data-left-tab="tasks" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('tasks')" data-i18n>Tasks</button>
+                <button data-left-tab="jobs" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('jobs')" data-i18n>Jobs</button>
                 <button id="open-folder-btn" title="Open in file manager" data-i18n-title style="background:none;border:none;cursor:pointer;font-size:14px;opacity:0.5;padding:2px;transition:opacity 0.15s" onmouseenter="this.style.opacity='0.9'" onmouseleave="this.style.opacity='0.5'">📂</button>
                 <button id="mobile-info-close" class="hidden ml-auto px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300" type="button" aria-label="Close info panel" data-i18n-aria-label>✕</button>
             </div>
@@ -255,17 +265,22 @@
         </div>
 
         <!-- Right Panel -->
-        <div class="w-[320px] border-l border-slate-800/50 flex flex-col overflow-hidden">
+        <div id="right-panel" class="w-[320px] border-l border-slate-800/50 flex flex-col overflow-hidden">
             <!-- Agent Info -->
             <div id="agent-info" class="px-4 py-3 border-b border-slate-800/50 space-y-2">
                 <div class="flex items-center justify-between gap-2">
                     <span id="ai-name" class="font-semibold text-sm truncate min-w-0" data-i18n-skip></span>
                     <div class="flex items-center gap-2 shrink-0">
-                        <button id="compact-btn" class="text-slate-500 hover:text-amber-300 text-xs hidden" title="Compact context" data-i18n-title>🗜</button>
-                        <button id="restart-cli-btn" class="text-slate-500 hover:text-green-300 text-xs hidden" title="Restart CLI" data-i18n-title>♻️</button>
-                        <button id="clear-session-btn" class="text-slate-500 hover:text-red-300 text-xs hidden" title="Clear session — start conversation from scratch (history forgotten, worktree and branch untouched)" data-i18n-title>🧹</button>
-                        <button id="view-prompt-btn" class="text-slate-500 hover:text-indigo-300 text-xs hidden" title="View system prompt" data-i18n-title>📜</button>
-                        <button id="subagents-btn" class="text-slate-500 hover:text-purple-300 text-xs hidden" title="Agent and background-task activity" data-i18n-title onclick="openSubagentsModal()">🤖</button>
+                        <div class="actions-dropdown">
+                            <button id="actions-menu-btn" class="actions-menu-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="actions-menu"><span data-i18n>Actions</span> ▾</button>
+                            <div id="actions-menu" class="actions-menu hidden" role="menu">
+                            <div class="action-row" role="menuitem" data-action-for="compact-btn"><button id="compact-btn" class="action-icon hidden" title="Compact context" data-i18n-title>🗜</button><span class="action-text"><b data-i18n>Compact context</b><small data-i18n>Summarize history to free up context window</small></span></div>
+                            <div class="action-row" role="menuitem" data-action-for="restart-cli-btn"><button id="restart-cli-btn" class="text-slate-500 hover:text-green-300 text-xs hidden" title="Restart CLI" data-i18n-title>♻️</button><span class="action-text"><b data-i18n>Restart CLI</b><small data-i18n>Restart the agent process, keeping the conversation</small></span></div>
+                            <div class="action-row" role="menuitem" data-action-for="clear-session-btn"><button id="clear-session-btn" class="text-slate-500 hover:text-red-300 text-xs hidden" title="Clear session — start conversation from scratch (history forgotten, worktree and branch untouched)" data-i18n-title>🧹</button><span class="action-text"><b data-i18n>Clear session</b><small data-i18n>Forget the conversation and start from scratch</small></span></div>
+                            <div class="action-row" role="menuitem" data-action-for="view-prompt-btn"><button id="view-prompt-btn" class="text-slate-500 hover:text-indigo-300 text-xs hidden" title="View system prompt" data-i18n-title>📜</button><span class="action-text"><b data-i18n>System prompt</b><small data-i18n>View the system prompt and rules injected into the agent</small></span></div>
+                            <div class="action-row" role="menuitem" data-action-for="subagents-btn"><button id="subagents-btn" class="text-slate-500 hover:text-purple-300 text-xs hidden" title="Agent and background-task activity" data-i18n-title onclick="openSubagentsModal()">🤖</button><span class="action-text"><b data-i18n>Subagents and tasks</b><small data-i18n>Agent and background-task activity</small></span></div>
+                            </div>
+                        </div>
                         <span id="ai-status" class="text-xs font-mono"></span>
                     </div>
                 </div>
@@ -323,6 +338,7 @@
     <script src="{{ g.asset('js/owner-activity-policy.js') }}"></script>
     <script src="{{ g.asset('js/owner-activity.js') }}"></script>
     <script src="{{ g.asset('js/jobs-timeline.js') }}"></script>
+    <script src="{{ g.asset('js/layout.js') }}"></script>
     <script src="{{ g.asset('js/app.js') }}"></script>
 </body>
 </html>

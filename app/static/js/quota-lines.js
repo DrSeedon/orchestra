@@ -104,6 +104,8 @@ const _QL_NO_RULE = T('no data — server did not send rule constants');
 let _quotaLinesData = null;
 let _quotaLinesError = '';
 let _quotaLinesOpen = false;
+let _quotaLinesLast = null;  // last good quota map: the gate chip must not fall to «no data» on one failed refresh
+let _quotaPopoverAnchor = null;
 let _quotaLinesTimer = null;
 let _quotaResetHistory = null, _quotaResetHistoryAt = 0, _quotaResetHistoryPending = null;
 let _quotaResetHistoryAttemptAt = 0;
@@ -501,10 +503,10 @@ function _qlCompactCeilingRange(rule) {
 }
 
 function _qlGateState() {
-    const rule = _quotaLinesData?.rule;
-    // While connection is lost, panel verdict is already "—": printing a confident
-    // "gate enabled" from a stale response would show outdated as current.
-    if (Connection.ownsErrors() || !rule || !Array.isArray(rule.gated_lanes)) {
+    // Только настоящий обрыв/рестарт глушит вердикт; медленный ответ (degraded) — нет.
+    const hardDown = ['restarting', 'recovering', 'offline'].includes(Connection.state?.phase);
+    const rule = (_quotaLinesData || _quotaLinesLast)?.rule;
+    if (hardDown || !rule || !Array.isArray(rule.gated_lanes)) {
         return {state: 'nodata', text: T('gate: no data'), title: ''};
     }
     const detailedCeilings = _qlCeilingText(rule);
@@ -1122,6 +1124,7 @@ function renderQuotaLines() {
                 : {expires_at: selected.toISOString()});
         };
     }
+    _qlUpdateGateChip();
 }
 
 async function fetchQuotaLines() {
@@ -1146,6 +1149,7 @@ async function fetchQuotaLines() {
             _quotaLinesError = T('no data — {error}', {error: data.error || T('server did not send quota map')});
         } else {
             _quotaLinesData = data;
+            _quotaLinesLast = data;
             _quotaLinesError = '';
         }
     } catch (e) {
@@ -1155,12 +1159,79 @@ async function fetchQuotaLines() {
     renderQuotaLines();
 }
 
+
+// Provider chips in #usage-bar own their charts: each chip's popover embeds only that
+// provider's pools (7d/5h chart), and the «gate» chip opens the whole allowance rule.
+const _QL_CHIP_BUCKETS = {
+    antigravity: ['antigravity_gemini', 'antigravity_3p', 'antigravity_argon'],
+    claude: ['anthropic'],
+    codex: ['codex'],
+};
+
+function _qlProviderPanelHtml(providerId) {
+    const buckets = _QL_CHIP_BUCKETS[providerId];
+    if (!buckets || !_quotaLinesData || _quotaLinesData.data_available === false) return '';
+    const panel = {key: `chip-${providerId}`, title: T('Pool quotas (7d)'), sub: T('0–100%'), buckets};
+    if (!buckets.some(_qlBucket)) return '';
+    return `<div class="ql-chip-panel" data-ql-chip-panel="${providerId}">${_qlPanelHtml(panel)}</div>`;
+}
+
+function _qlGateChip() {
+    const gate = _qlGateState();
+    const blocked = _qlAllLanes().some(lane => lane.blocked);
+    let text = gate.text, tone = gate.state;
+    if (gate.state === 'on') { text = blocked ? T('workers stopped') : T('gate: ok'); tone = blocked ? 'blocked' : 'ok'; }
+    else if (gate.state === 'off' || gate.state === 'override') tone = 'ok';
+    return {text, tone, title: gate.title || ''};
+}
+
+function _qlGateChipHtml() {
+    const chip = _qlGateChip();
+    return `<span class="usage-provider-group usage-gate-chip ql-chip-${chip.tone}" data-usage-compact-provider="gate" title="${_escHtml(chip.title)}">`
+        + `<span class="usage-provider-title">${_escHtml(chip.text)}</span></span>`;
+}
+
+function _qlUpdateGateChip() {
+    const el = document.querySelector('[data-usage-compact-provider="gate"]');
+    if (!el) return;
+    const chip = _qlGateChip();
+    el.className = `usage-provider-group usage-gate-chip ql-chip-${chip.tone}`;
+    el.title = chip.title;
+    const label = el.querySelector('.usage-provider-title');
+    if (label && label.textContent !== chip.text) label.textContent = chip.text;
+}
+
+function _qlClosePopover() {
+    const root = document.getElementById('quota-lines');
+    if (!root || !root.classList.contains('ql-popover-open')) return false;
+    root.classList.remove('ql-popover-open');
+    root.style.top = '';
+    _quotaPopoverAnchor = null;
+    return true;
+}
+
+function _qlTogglePopover(anchor) {
+    const root = document.getElementById('quota-lines');
+    if (!root) return;
+    if (_quotaPopoverAnchor === anchor && _qlClosePopover()) return;
+    document.getElementById('usage-popover')?.remove();
+    _quotaLinesOpen = true;
+    renderQuotaLines();
+    root.classList.add('ql-popover-open');
+    root.style.top = `${anchor.getBoundingClientRect().bottom + 6}px`;
+    _quotaPopoverAnchor = anchor;
+}
+
 function initQuotaLines() {
     const bar = document.getElementById('usage-bar');
     if (!bar || document.getElementById('quota-lines')) return;
     const root = document.createElement('div');
     root.id = 'quota-lines';
-    bar.insertAdjacentElement('afterend', root);
+    root.className = 'ql-host';
+    document.body.appendChild(root);
+    root.addEventListener('click', event => event.stopPropagation());
+    document.addEventListener('click', _qlClosePopover);
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') _qlClosePopover(); });
     renderQuotaLines();
     fetchQuotaLines();
     if (_quotaLinesTimer) clearInterval(_quotaLinesTimer);
@@ -1173,6 +1244,10 @@ function initQuotaLines() {
         init: initQuotaLines,
         fetch: fetchQuotaLines,
         render: renderQuotaLines,
+        providerPanelHtml: _qlProviderPanelHtml,
+        gateChipHtml: _qlGateChipHtml,
+        togglePopover: _qlTogglePopover,
+        closePopover: _qlClosePopover,
         limitAt: _qlLimitAt,
         monotoneLimitAt: _qlMonotoneLimitAt,
         setErrorForTest(value) { _quotaLinesError = value || ''; renderQuotaLines(); },
