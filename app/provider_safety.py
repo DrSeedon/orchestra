@@ -1076,8 +1076,98 @@ _ANTIGRAVITY_QUOTA_ERR_RE = re.compile(
     r"individual\s+quota\s+reached|quota\s+(?:limit\s+)?reached|quota\s+exhausted|resource_exhausted|\b429\b",
     re.IGNORECASE,
 )
+_ANTIGRAVITY_QUOTA_BANNER_RE = re.compile(
+    r"^\s*⚠?\s*(?:individual\s+quota\s+reached|quota\s+(?:limit\s+)?reached|quota\s+exhausted)\b",
+    re.IGNORECASE,
+)
 _ANTIGRAVITY_RESETS_IN_RE = re.compile(r"resets?\s+in\s+([^\n.;,]+)", re.IGNORECASE)
-_ANTIGRAVITY_DURATION_PART_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
+_ANTIGRAVITY_DURATION_PART_RE = re.compile(
+    r"(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])",
+    re.IGNORECASE,
+)
+_ANTIGRAVITY_RESETS_AT_ISO_RE = re.compile(
+    r"resets?[\s_]+(?:at|on)?\s*[:=]?\s*"
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))",
+    re.IGNORECASE,
+)
+
+
+def _parse_iso_timestamp(value: object) -> float | None:
+    if not value:
+        return None
+    from datetime import datetime, timezone
+
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    ts = parsed.timestamp()
+    return ts if math.isfinite(ts) else None
+
+
+def is_antigravity_quota_banner(text: object) -> bool:
+    """Strict matcher for a bare provider quota-exhaustion banner returned as text."""
+    raw = str(text or "").strip()
+    return bool(raw) and len(raw) <= 320 and _ANTIGRAVITY_QUOTA_BANNER_RE.search(raw) is not None
+
+
+def antigravity_bucket_reset_ts(
+    model: str | None = None,
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Return a future cached quota reset timestamp for the model's Antigravity bucket."""
+    if not model:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    try:
+        from app.backend_antigravity import QUOTA_BUCKETS
+        from app.quota_gate import quota_bucket_for_model
+        from app.routes.system import _antigravity_usage_cache
+    except Exception:
+        return None
+    bucket = model if model in {row[0] for row in QUOTA_BUCKETS} else None
+    if bucket is None:
+        try:
+            full_model = model if model.startswith("antigravity/") else f"antigravity/{model}"
+            bucket = quota_bucket_for_model(full_model)
+        except Exception:
+            return None
+    spec = next((row for row in QUOTA_BUCKETS if row[0] == bucket), None)
+    if spec is None:
+        return None
+    _, _, weekly_key, short_key = spec
+    five_hour = _antigravity_usage_cache.get("five_hour") or {}
+    weekly = _antigravity_usage_cache.get("data") or {}
+
+    def _window_state(source: object, key: str) -> tuple[bool, float | None]:
+        if not isinstance(source, dict):
+            return False, None
+        win = source.get(key)
+        if not isinstance(win, dict):
+            return False, None
+        reset_ts = _parse_iso_timestamp(win.get("resets_at") or win.get("reset_time"))
+        if reset_ts is None or reset_ts <= now_ts:
+            return False, None
+        util = win.get("utilization")
+        rem = win.get("remaining_fraction")
+        exhausted = False
+        if isinstance(util, (int, float)) and not isinstance(util, bool) and util >= 100:
+            exhausted = True
+        elif isinstance(rem, (int, float)) and not isinstance(rem, bool) and rem <= 0:
+            exhausted = True
+        return exhausted, reset_ts
+
+    short_ex, short_ts = _window_state(five_hour, short_key)
+    weekly_ex, weekly_ts = _window_state(weekly, weekly_key)
+    exhausted_ts = [ts for ex, ts in ((short_ex, short_ts), (weekly_ex, weekly_ts)) if ex and ts is not None]
+    if exhausted_ts:
+        return max(exhausted_ts)
+    if short_ts is not None:
+        return short_ts
+    return weekly_ts
 
 
 def _format_krs_hhmm(ts: float) -> str:
@@ -1088,7 +1178,10 @@ def _format_krs_hhmm(ts: float) -> str:
 
 
 def parse_antigravity_quota_cooldown(
-    text: object, *, now: float | None = None
+    text: object,
+    *,
+    now: float | None = None,
+    model: str | None = None,
 ) -> tuple[bool, float | None, int | None]:
     """Detect Antigravity 5h/quota-reached errors and parse reset delay + 90s buffer."""
     raw = str(text or "").strip()
@@ -1101,7 +1194,7 @@ def parse_antigravity_quota_cooldown(
         tail = match.group(1)
         for amount_s, unit in _ANTIGRAVITY_DURATION_PART_RE.findall(tail):
             amount = int(amount_s)
-            u = unit.lower()
+            u = unit[0].lower()
             if u == "d":
                 reset_seconds += amount * 86400
             elif u == "h":
@@ -1110,8 +1203,25 @@ def parse_antigravity_quota_cooldown(
                 reset_seconds += amount * 60
             elif u == "s":
                 reset_seconds += amount
-    if reset_seconds <= 0:
-        reset_seconds = ANTIGRAVITY_COOLDOWN_FALLBACK_SECONDS
+    if reset_seconds > 0:
+        until_ts = now_ts + reset_seconds + ANTIGRAVITY_COOLDOWN_BUFFER_SECONDS
+        return True, until_ts, reset_seconds
+
+    iso_match = _ANTIGRAVITY_RESETS_AT_ISO_RE.search(raw)
+    if iso_match:
+        iso_ts = _parse_iso_timestamp(iso_match.group(1))
+        if iso_ts is not None and iso_ts > now_ts:
+            reset_seconds = max(1, int(math.ceil(iso_ts - now_ts)))
+            until_ts = iso_ts + ANTIGRAVITY_COOLDOWN_BUFFER_SECONDS
+            return True, until_ts, reset_seconds
+
+    cache_reset_ts = antigravity_bucket_reset_ts(model, now=now_ts)
+    if cache_reset_ts is not None and cache_reset_ts > now_ts:
+        reset_seconds = max(1, int(math.ceil(cache_reset_ts - now_ts)))
+        until_ts = cache_reset_ts + ANTIGRAVITY_COOLDOWN_BUFFER_SECONDS
+        return True, until_ts, reset_seconds
+
+    reset_seconds = ANTIGRAVITY_COOLDOWN_FALLBACK_SECONDS
     until_ts = now_ts + reset_seconds + ANTIGRAVITY_COOLDOWN_BUFFER_SECONDS
     return True, until_ts, reset_seconds
 
@@ -1165,12 +1275,13 @@ def trip_antigravity_cooldown(
     *,
     until_ts: float | None = None,
     now: float | None = None,
+    model: str | None = None,
 ) -> dict:
     """Persist Antigravity 5h cooldown breaker to SQLite KV without touching Google again."""
     now_ts = time.time() if now is None else float(now)
     parsed_until = until_ts
     if parsed_until is None:
-        _, parsed_until, _ = parse_antigravity_quota_cooldown(raw_message, now=now_ts)
+        _, parsed_until, _ = parse_antigravity_quota_cooldown(raw_message, now=now_ts, model=model)
     if parsed_until is None or parsed_until <= now_ts:
         parsed_until = (
             now_ts

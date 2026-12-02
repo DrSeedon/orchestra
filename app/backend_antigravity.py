@@ -992,6 +992,7 @@ class AntigravityBackend:
     async def _run(self, message, *, explicit=False, event_id=""):
         from app.provider_safety import (
             get_antigravity_cooldown,
+            is_antigravity_quota_banner,
             parse_antigravity_quota_cooldown,
             record_provider_activity,
             trip_antigravity_cooldown,
@@ -1141,6 +1142,7 @@ class AntigravityBackend:
                 turn_deltas = None
                 last_measured_terminal = None
                 last_reason = "error"
+                last_result = None
                 step_index = 0
                 current_batch = [{
                     "text": message,
@@ -1277,6 +1279,7 @@ class AntigravityBackend:
                                     fut.set_exception(err)
                             raise
 
+                        last_result = result
                         last_reason = result.get("stopReason", "error")
                         counters = result.get("usage", getattr(self, "_reported_usage", None))
                         measured_terminal = {**result, "usage": counters} if isinstance(counters, dict) else None
@@ -1309,6 +1312,39 @@ class AntigravityBackend:
                     self._owner.permission_handlers.pop(self.session_id,None)
                     from app.native_requests import cancel_turn
                     cancel_turn(self._owner,self._turn_id)
+                reply_text = "".join(self._assistant_reply).strip()
+                quota_text = ""
+                if last_reason != "end_turn":
+                    candidate = reply_text
+                    if not candidate and isinstance(last_result, dict):
+                        candidate = json.dumps(last_result, ensure_ascii=False)
+                    if candidate and parse_antigravity_quota_cooldown(candidate, model=self.model)[0]:
+                        quota_text = candidate
+                elif (
+                    int(getattr(self, "_turn_tool_calls", 0) or 0) == 0
+                    and is_antigravity_quota_banner(reply_text)
+                ):
+                    quota_text = reply_text
+                if quota_text:
+                    _, until_ts, reset_s = parse_antigravity_quota_cooldown(quota_text, model=self.model)
+                    info = trip_antigravity_cooldown(quota_text, until_ts=until_ts, model=self.model)
+                    self._queue.put_nowait(
+                        AgentEvent(
+                            "error",
+                            info["message"],
+                            metadata={
+                                "antigravity_quota_cooldown": True,
+                                "cooldown_until": info["until"],
+                                "reset_seconds": reset_s,
+                                "raw_error": self._redact(quota_text)[:300],
+                            },
+                        )
+                    )
+                    self._queue.put_nowait(
+                        self._end(ok=False, reason="antigravity_cooldown", error="antigravity_cooldown", context=self._context,
+                                  duration_ms=round((time.monotonic() - turn_started) * 1000))
+                    )
+                    return
                 self._queue.put_nowait(self._end(ok=last_reason == "end_turn", reason=last_reason,
                     usage=turn_deltas, terminal=last_measured_terminal,
                     error=None if last_reason == "end_turn" else last_reason, context=self._context,
@@ -1330,6 +1366,8 @@ class AntigravityBackend:
                     metadata={
                         "antigravity_quota_cooldown": True,
                         "cooldown_until": exc.until_ts,
+                        "reset_seconds": exc.reset_seconds,
+                        "raw_error": self._redact(getattr(exc, "raw_error", "") or str(exc))[:300],
                     },
                 )
             )
@@ -1339,10 +1377,15 @@ class AntigravityBackend:
         except Exception as exc:
             self._accepting_steer = False
             raw_exc = str(exc)
-            is_quota, until_ts, _ = parse_antigravity_quota_cooldown(raw_exc)
+            is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_exc, model=self.model)
             if is_quota:
-                info = trip_antigravity_cooldown(raw_exc, until_ts=until_ts)
-                cd_err = AcpQuotaCooldownError(message=info["message"], until_ts=info["until"])
+                info = trip_antigravity_cooldown(raw_exc, until_ts=until_ts, model=self.model)
+                cd_err = AcpQuotaCooldownError(
+                    message=info["message"],
+                    until_ts=info["until"],
+                    reset_seconds=reset_s,
+                    raw_error=self._redact(raw_exc)[:300],
+                )
                 self._settle_submission(cd_err)
                 self._fail_pending_steers(cd_err)
                 self._queue.put_nowait(
@@ -1352,6 +1395,8 @@ class AntigravityBackend:
                         metadata={
                             "antigravity_quota_cooldown": True,
                             "cooldown_until": info["until"],
+                            "reset_seconds": reset_s,
+                            "raw_error": self._redact(raw_exc)[:300],
                         },
                     )
                 )

@@ -43,11 +43,20 @@ class AcpRPCRejected(AcpSessionError):
 class AcpQuotaCooldownError(AcpRPCRejected):
     """Temporary Antigravity quota exhaustion; trips local cooldown without retries."""
 
-    def __init__(self, code=None, *, message: str, until_ts: float | None = None, reset_seconds: int | None = None):
+    def __init__(
+        self,
+        code=None,
+        *,
+        message: str,
+        until_ts: float | None = None,
+        reset_seconds: int | None = None,
+        raw_error: str = "",
+    ):
         AcpSessionError.__init__(self, message)
         self.code = code
         self.until_ts = until_ts
         self.reset_seconds = reset_seconds
+        self.raw_error = raw_error
 
 
 def _timeout_seconds(name: str, default: float) -> float:
@@ -150,6 +159,7 @@ class AcpProfile:
         self._cleanup_task = None
         self._next_id = 0
         self._pending = {}
+        self._pending_sessions = {}
         self._late_prompts = {}
         self.listeners = {}
         self.sessions = set()
@@ -409,6 +419,8 @@ class AcpProfile:
         future = self.loop.create_future()
         self._pending[request_id] = future
         sid = params.get("sessionId")
+        if isinstance(sid, str) and sid:
+            self._pending_sessions[request_id] = sid
         prompt = method == "session/prompt" and isinstance(sid, str)
         generation = self.transport_generation
         start_interval = self._prompt_start_interval if prompt else 0.0
@@ -495,6 +507,7 @@ class AcpProfile:
             if prompt:
                 self._prompt_deadlines.pop(sid, None)
             self._pending.pop(request_id, None)
+            self._pending_sessions.pop(request_id, None)
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
@@ -583,9 +596,10 @@ class AcpProfile:
                                 message["error"] if isinstance(message["error"], str)
                                 else json.dumps(message["error"], ensure_ascii=False)
                             )
-                            is_quota, until_ts, _ = parse_antigravity_quota_cooldown(raw_err)
+                            late_model = (self.model_states.get(late) or {}).get("current")
+                            is_quota, until_ts, _ = parse_antigravity_quota_cooldown(raw_err, model=late_model)
                             if is_quota:
-                                trip_antigravity_cooldown(raw_err, until_ts=until_ts)
+                                trip_antigravity_cooldown(raw_err, until_ts=until_ts, model=late_model)
                         self.uncertain_sessions.discard(late)
                         if late in self._quarantined_slots:
                             self._quarantined_slots.remove(late)
@@ -608,14 +622,17 @@ class AcpProfile:
                         else:
                             raw_err = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
                             code = error.get("code") if isinstance(error, dict) else None
-                            is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_err)
+                            req_sid = self._pending_sessions.get(message.get("id"))
+                            req_model = (self.model_states.get(req_sid) or {}).get("current") if req_sid else None
+                            is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_err, model=req_model)
                             if is_quota:
-                                info = trip_antigravity_cooldown(raw_err, until_ts=until_ts)
+                                info = trip_antigravity_cooldown(raw_err, until_ts=until_ts, model=req_model)
                                 refusal = AcpQuotaCooldownError(
                                     code,
                                     message=info["message"],
                                     until_ts=info["until"],
                                     reset_seconds=reset_s,
+                                    raw_error=raw_err[:300],
                                 )
                             else:
                                 refusal = AcpRPCRejected(code)
@@ -926,6 +943,22 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                         ).fetchone()
                     if row is not None:
                         return
+            except (sqlite3.Error, ValueError, TypeError, AttributeError):
+                pass
+    if (
+        allow_child_agent
+        and origin == "system"
+        and getattr(provenance, "senders", ()) == ("system",)
+        and subtype == "limit_wake"
+    ):
+        from app import db
+
+        session_id = field(target_session, "id")
+        ref = getattr(provenance, "ref", "")
+        if session_id and ref:
+            try:
+                if db.has_verified_antigravity_quota_wake(session_id, ref):
+                    return
             except (sqlite3.Error, ValueError, TypeError, AttributeError):
                 pass
     scheduled_wake = subtype == "timer" or subtype in _CRON_WAKE_JOB_TYPES

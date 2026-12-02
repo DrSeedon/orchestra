@@ -560,6 +560,13 @@ async def lifespan(app: FastAPI):
         from app.bg_jobs import bg_manager
         bg_manager.set_session_manager(manager)
         await bg_manager.restore_from_db()
+        try:
+            from app.db import list_antigravity_quota_wakes
+            if list_antigravity_quota_wakes():
+                from app.limit_wake import sync_antigravity_limit_wakes
+                await sync_antigravity_limit_wakes()
+        except Exception as exc:
+            logger.warning("Antigravity quota wake restore failed: %s", exc)
         from app.limit_wake import request_marks_refresh
         request_marks_refresh(force=True)  # warm the limit-wake marks off the request path (V-955)
         # TG-мост поднимаем фоном. Замер (.orchestra/tasks/15/research.md): один только импорт
