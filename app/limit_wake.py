@@ -31,6 +31,8 @@ MANUAL_ACTION_URL = "https://claude.ai/settings/usage"
 WAKE_MESSAGE_PREFIX = "[system wake:"
 ANTHROPIC_BASE_WINDOWS = ("five_hour", "seven_day")
 CODEX_PROVIDERS = frozenset({"codex", "codex_spark"})
+ANTIGRAVITY_PROVIDERS = frozenset({"antigravity_gemini", "antigravity_3p", "antigravity_argon"})
+ANTIGRAVITY_WAKE_BUFFER_SECONDS = 15
 WAKE_AUTO_DEBOUNCE_SECONDS = 60
 WAKE_RETRY_DELAY_SECONDS = 120
 WAKE_RETRY_MAX_ATTEMPTS = 5
@@ -218,6 +220,10 @@ def find_limit_stopped_agents(
             continue
         if provider in CODEX_PROVIDERS and records and records[-1].get("provider") != "codex":
             continue
+        if records and records[-1].get("provider") == "antigravity" and provider not in ANTIGRAVITY_PROVIDERS:
+            continue
+        if provider in ANTIGRAVITY_PROVIDERS and records and records[-1].get("provider") not in {None, "antigravity"}:
+            continue
         binding = binding if isinstance(binding, dict) else None
         if provider in CODEX_PROVIDERS and binding is not None and any(
             (bool(session.get(field)) if field == "needs_switch" else session.get(field) or "")
@@ -250,6 +256,48 @@ def _parse_reset(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _antigravity_provider_envelope(
+    provider: str,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """Build local Antigravity readiness envelope without contacting Google."""
+    from app.models import is_provider_disabled
+    from app.provider_safety import get_antigravity_cooldown
+    from app.routes import system
+
+    now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    disabled = is_provider_disabled("antigravity")
+    if disabled:
+        return {
+            "fresh": False,
+            "usage": None,
+            "error": "antigravity provider is disabled",
+            "disabled": True,
+            "cooldown_until": None,
+        }
+    cooldown = get_antigravity_cooldown(now=now_dt.timestamp())
+    cooldown_until = (
+        datetime.fromtimestamp(float(cooldown["until"]), timezone.utc).isoformat()
+        if cooldown is not None else None
+    )
+    snapshot = system._provider_usage_snapshot(
+        None,
+        None,
+        None,
+        system._antigravity_usage_cache.get("data"),
+        system._antigravity_usage_cache.get("five_hour"),
+    )
+    provider_usage = snapshot.get(provider)
+    return {
+        "fresh": True,
+        "usage": provider_usage if isinstance(provider_usage, dict) else None,
+        "error": None,
+        "disabled": False,
+        "cooldown_until": cooldown_until,
+    }
+
+
 def provider_readiness(
     provider_envelope: dict,
     provider: str,
@@ -258,6 +306,49 @@ def provider_readiness(
 ) -> dict:
     """Return the single capacity decision used by planning and delivery."""
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if provider in ANTIGRAVITY_PROVIDERS:
+        if provider_envelope.get("disabled"):
+            return {
+                "state": "unavailable",
+                "reason": provider_envelope.get("error") or "antigravity provider is disabled",
+            }
+        cooldown_until = _parse_reset(provider_envelope.get("cooldown_until"))
+        if provider_envelope.get("error") and (cooldown_until is None or cooldown_until <= now):
+            return {
+                "state": "unavailable",
+                "reason": str(provider_envelope["error"]),
+            }
+        future_resets: list[datetime] = []
+        if cooldown_until is not None and cooldown_until > now:
+            future_resets.append(cooldown_until)
+        usage = provider_envelope.get("usage")
+        windows = usage.get("windows") if isinstance(usage, dict) else None
+        if isinstance(windows, list):
+            for window in windows:
+                if not isinstance(window, dict):
+                    continue
+                util = window.get("utilization")
+                if isinstance(util, bool) or not isinstance(util, (int, float)) or util < 100:
+                    continue
+                reset = _parse_reset(window.get("resets_at"))
+                if reset is not None and reset > now:
+                    future_resets.append(reset)
+        if future_resets:
+            reason = (
+                "antigravity quota cooldown active"
+                if cooldown_until is not None and cooldown_until > now
+                else "provider capacity is exhausted"
+            )
+            return {
+                "state": "reset",
+                "reason": reason,
+                "reset_at": max(future_resets).isoformat(),
+            }
+        return {
+            "state": "available",
+            "reason": "antigravity quota reset completed",
+        }
+
     if not provider_envelope.get("fresh"):
         return {
             "state": "unavailable",
@@ -808,6 +899,134 @@ def wake_status() -> dict:
     }
 
 
+async def _drain_pending_session_writes() -> None:
+    """Wait briefly for queued session log/status writes before scanning SQLite."""
+    try:
+        from app import deps
+    except Exception:
+        return
+    manager = getattr(deps, "manager", None)
+    sessions = getattr(manager, "sessions", None)
+    if not isinstance(sessions, dict) or not sessions:
+        return
+    pending = []
+    for session in list(sessions.values()):
+        persist_task = getattr(session, "_persist_task", None)
+        if persist_task is not None and not persist_task.done():
+            pending.append(persist_task)
+        log_futures = getattr(session, "_log_futures", None)
+        if log_futures:
+            pending.extend(fut for fut in list(log_futures) if not fut.done())
+    if not pending:
+        return
+    try:
+        async with asyncio.timeout(1.0):
+            await asyncio.gather(*pending, return_exceptions=True)
+    except (TimeoutError, Exception):
+        pass
+
+
+async def sync_antigravity_limit_wakes(agents: list[dict] | None = None) -> int:
+    """Ensure every quota-interrupted Antigravity session has a durable one-shot wake timer.
+
+    Runs without touching Google's quota endpoint and outside Claude's 60s refresh
+    debounce so concurrent Antigravity sessions interrupted seconds apart are all
+    merged into the provider's single deduplicated wake job.
+    """
+    from app import db as _db
+    from app.bg_jobs import bg_manager
+
+    async with _schedule_lock:
+        all_agents = agents if agents is not None else _load_limit_stopped_agents()
+        agy_agents = [agent for agent in all_agents if agent["provider"] in ANTIGRAVITY_PROVIDERS]
+        existing_jobs = [
+            job for job in _active_wake_jobs()
+            if job["config"].get("provider") in ANTIGRAVITY_PROVIDERS
+        ]
+        existing_wakes = _db.list_antigravity_quota_wakes()
+        active_ids = {agent["id"] for agent in agy_agents}
+        for row in existing_wakes:
+            if row["session_id"] not in active_ids:
+                _db.clear_antigravity_quota_wake(row["session_id"])
+        if not agy_agents:
+            if bg_manager is not None:
+                for job in existing_jobs:
+                    await bg_manager.cancel(job["id"])
+            return 0
+        for agent in agy_agents:
+            _db.record_antigravity_quota_wake(
+                agent["id"],
+                agent["provider"],
+                limit_turn_id=agent["limit_turn_id"],
+                reset_at=agent.get("limit_reset_at"),
+            )
+        if bg_manager is None:
+            return len(agy_agents)
+        now = datetime.now(timezone.utc)
+        providers = sorted({agent["provider"] for agent in agy_agents})
+        envelopes = {
+            provider: _antigravity_provider_envelope(provider, now=now)
+            for provider in providers
+        }
+        plan = build_wake_plan(agy_agents, envelopes, now=now)
+        existing_by_provider = {
+            job["config"].get("provider"): job for job in existing_jobs
+        }
+        planned_providers = set()
+        scheduled_agents = 0
+        for schedule in plan["schedules"]:
+            provider = schedule["provider"]
+            planned_providers.add(provider)
+            scheduled_agents += len(schedule["agents"])
+            old_job = existing_by_provider.get(provider)
+            desired_pairs = [
+                (target["id"], target["limit_turn_id"])
+                for target in schedule["agents"]
+            ]
+            if old_job is not None:
+                old_cfg = old_job["config"]
+                old_pairs = [
+                    (target.get("id"), target.get("limit_turn_id"))
+                    for target in old_cfg.get("agents") or []
+                ]
+                if (
+                    old_pairs == desired_pairs
+                    and old_cfg.get("reason") == schedule["reason"]
+                    and old_cfg.get("reset_at") == schedule.get("reset_at")
+                ):
+                    continue
+            reset = _parse_reset(schedule.get("reset_at"))
+            delay = (
+                0.1
+                if schedule["reason"] == "available_now"
+                else max(0.1, (reset - now).total_seconds() + ANTIGRAVITY_WAKE_BUFFER_SECONDS)
+            )
+            result = await bg_manager.create(
+                "timer",
+                {
+                    "delay_seconds": delay,
+                    "action": WAKE_ACTION,
+                    "provider": provider,
+                    "reason": schedule["reason"],
+                    "reset_at": schedule.get("reset_at"),
+                    "agents": schedule["agents"],
+                },
+                "",
+                "__system__",
+                "__system__",
+                "__global__",
+                "dashboard",
+                replace_key=f"{WAKE_JOB_PREFIX}{provider}",
+            )
+            if result.get("error"):
+                raise RuntimeError(result["error"])
+        for job in existing_jobs:
+            if job["config"].get("provider") not in planned_providers:
+                await bg_manager.cancel(job["id"])
+        request_marks_refresh(force=True)
+        return scheduled_agents
+
+
 async def schedule_wake_auto() -> None:
     """Debounced automatic entry point used when a turn ends on a subscription limit.
 
@@ -815,12 +1034,17 @@ async def schedule_wake_auto() -> None:
     debounced — a human clicked it deliberately.
     """
     global _last_auto_schedule
-    # Every refused Codex turn gets a durable owner even inside Claude's debounce
-    # window. Recovery also invokes this from the existing quota sweep.
+    await _drain_pending_session_writes()
+    # Every refused Codex and Antigravity turn gets a durable owner even inside
+    # Claude's debounce window. Recovery also invokes this from the existing quota sweep.
     try:
         await queue_codex_limit_wakes()
     except Exception as error:
         logger.warning("Codex wake acceptance failed: %s", err_text(error))
+    try:
+        await sync_antigravity_limit_wakes()
+    except Exception as error:
+        logger.warning("Antigravity wake sync failed: %s", err_text(error))
     now = datetime.now(timezone.utc)
     if (
         _last_auto_schedule is not None
@@ -840,6 +1064,7 @@ async def schedule_wake_auto() -> None:
 
 async def schedule_wake_after_reset() -> dict:
     """Freshly classify candidates and atomically replace provider wake timers."""
+    from app import db as _db
     from app.bg_jobs import bg_manager
     from app.routes.system import current_provider_usage
 
@@ -847,6 +1072,20 @@ async def schedule_wake_after_reset() -> dict:
         agents = _load_limit_stopped_agents()
         await queue_codex_limit_wakes(agents)
         agents = [agent for agent in agents if agent["provider"] not in CODEX_PROVIDERS]
+        agy_active_ids = {
+            agent["id"] for agent in agents if agent["provider"] in ANTIGRAVITY_PROVIDERS
+        }
+        for row in _db.list_antigravity_quota_wakes():
+            if row["session_id"] not in agy_active_ids:
+                _db.clear_antigravity_quota_wake(row["session_id"])
+        for agent in agents:
+            if agent["provider"] in ANTIGRAVITY_PROVIDERS:
+                _db.record_antigravity_quota_wake(
+                    agent["id"],
+                    agent["provider"],
+                    limit_turn_id=agent["limit_turn_id"],
+                    reset_at=agent.get("limit_reset_at"),
+                )
         existing_jobs = _active_wake_jobs()
         existing_by_provider = {
             job["config"].get("provider"): job
@@ -855,7 +1094,11 @@ async def schedule_wake_after_reset() -> dict:
         }
         providers = sorted({agent["provider"] for agent in agents})
         envelopes = {}
+        now = datetime.now(timezone.utc)
         for provider in providers:
+            if provider in ANTIGRAVITY_PROVIDERS:
+                envelopes[provider] = _antigravity_provider_envelope(provider, now=now)
+                continue
             try:
                 snapshot = await current_provider_usage(
                     provider=provider,
@@ -888,10 +1131,15 @@ async def schedule_wake_after_reset() -> dict:
             provider = schedule["provider"]
             planned_providers.add(provider)
             reset = _parse_reset(schedule.get("reset_at"))
+            buffer_s = (
+                ANTIGRAVITY_WAKE_BUFFER_SECONDS
+                if provider in ANTIGRAVITY_PROVIDERS
+                else 0.0
+            )
             delay = (
                 0.1
                 if schedule["reason"] == "available_now"
-                else max(0.1, (reset - now).total_seconds())
+                else max(0.1, (reset - now).total_seconds() + buffer_s)
             )
             result = await bg_manager.create(
                 "timer",
@@ -928,7 +1176,7 @@ async def schedule_wake_after_reset() -> dict:
         failed_providers = {
             provider
             for provider, envelope in envelopes.items()
-            if not envelope["fresh"]
+            if not envelope["fresh"] and provider not in planned_providers
         }
         active_after_refresh = {}
         if failed_providers:
@@ -1038,7 +1286,14 @@ def _persist_deliveries(
         raise RuntimeError("wake job is no longer triggering")
 
 
-async def _rearm_wake(config: dict, provider: str, deliveries: dict) -> str:
+async def _rearm_wake(
+    config: dict,
+    provider: str,
+    deliveries: dict,
+    *,
+    delay_seconds: float | None = None,
+    reset_at: str | None = None,
+) -> str:
     """The cohort was not woken because capacity looked closed: try again, never drop it.
 
     A one-shot job that gives up silently strands every agent that the limit cut off
@@ -1055,14 +1310,19 @@ async def _rearm_wake(config: dict, provider: str, deliveries: dict) -> str:
         return ""
     if attempt > WAKE_RETRY_MAX_ATTEMPTS:
         return f"; gave up after {WAKE_RETRY_MAX_ATTEMPTS} retries ({len(remaining)} agents not woken)"
+    retry_delay = (
+        max(1.0, float(delay_seconds))
+        if isinstance(delay_seconds, (int, float)) and delay_seconds > 0
+        else WAKE_RETRY_DELAY_SECONDS
+    )
     result = await bg_manager.create(
         "timer",
         {
-            "delay_seconds": WAKE_RETRY_DELAY_SECONDS,
+            "delay_seconds": retry_delay,
             "action": WAKE_ACTION,
             "provider": provider,
             "reason": config.get("reason") or "base_reset",
-            "reset_at": config.get("reset_at"),
+            "reset_at": reset_at or config.get("reset_at"),
             "attempt": attempt,
             "agents": remaining,
         },
@@ -1075,7 +1335,7 @@ async def _rearm_wake(config: dict, provider: str, deliveries: dict) -> str:
     )
     if result.get("error"):
         return f"; retry could not be scheduled: {result['error']}"
-    return f"; retry {attempt}/{WAKE_RETRY_MAX_ATTEMPTS} in {WAKE_RETRY_DELAY_SECONDS}s for {len(remaining)} agents"
+    return f"; retry {attempt}/{WAKE_RETRY_MAX_ATTEMPTS} in {int(round(retry_delay))}s for {len(remaining)} agents"
 
 
 async def run_wake_job(
@@ -1086,6 +1346,8 @@ async def run_wake_job(
     stagger_seconds: float = WAKE_STAGGER_SECONDS,
 ) -> None:
     """Wake a persisted cohort, stopping immediately if capacity closes again."""
+    from app import db as _db
+
     if not bg_claim_trigger(job_id):
         return
     provider = config["provider"]
@@ -1115,35 +1377,53 @@ async def run_wake_job(
     ]
     outcome = ""
     capacity_closed = False
+    rearm_delay: float | None = None
+    rearm_reset_at: str | None = None
     try:
         targets = config.get("agents") or []
         for index, target in enumerate(targets):
-            from app.routes.system import current_provider_usage
-
-            try:
-                provider_usage = await current_provider_usage(
-                    provider=provider,
-                    force_refresh=True,
-                )
-                provider_snapshot = provider_usage.get(provider)
-            except Exception as error:
+            if provider in ANTIGRAVITY_PROVIDERS:
+                now_dt = datetime.now(timezone.utc)
                 readiness = provider_readiness(
-                    {
-                        "fresh": False,
-                        "usage": None,
-                        "error": err_text(error),
-                    },
+                    _antigravity_provider_envelope(provider, now=now_dt),
                     provider,
+                    now=now_dt,
                 )
+                if readiness["state"] != "available":
+                    next_reset = _parse_reset(readiness.get("reset_at"))
+                    if next_reset is not None and next_reset > now_dt:
+                        rearm_delay = max(
+                            float(ANTIGRAVITY_WAKE_BUFFER_SECONDS),
+                            (next_reset - now_dt).total_seconds() + ANTIGRAVITY_WAKE_BUFFER_SECONDS,
+                        )
+                        rearm_reset_at = readiness.get("reset_at")
             else:
-                readiness = provider_readiness(
-                    {
-                        "fresh": True,
-                        "usage": provider_snapshot,
-                        "error": None,
-                    },
-                    provider,
-                )
+                from app.routes.system import current_provider_usage
+
+                try:
+                    provider_usage = await current_provider_usage(
+                        provider=provider,
+                        force_refresh=True,
+                    )
+                    provider_snapshot = provider_usage.get(provider)
+                except Exception as error:
+                    readiness = provider_readiness(
+                        {
+                            "fresh": False,
+                            "usage": None,
+                            "error": err_text(error),
+                        },
+                        provider,
+                    )
+                else:
+                    readiness = provider_readiness(
+                        {
+                            "fresh": True,
+                            "usage": provider_snapshot,
+                            "error": None,
+                        },
+                        provider,
+                    )
             if readiness["state"] != "available":
                 outcome = f"stopped: {provider}: {readiness['reason']}"
                 capacity_closed = True
@@ -1171,6 +1451,8 @@ async def run_wake_job(
             if delivery.get("state") == "claimed":
                 if _wake_token_seen(target_id, delivery["token"]):
                     delivery["state"] = "delivered"
+                    if provider in ANTIGRAVITY_PROVIDERS:
+                        _db.clear_antigravity_quota_wake(target_id, expected_token=delivery["token"])
                     if target_id not in sent:
                         sent.append(target_id)
                     _persist_deliveries(
@@ -1180,16 +1462,22 @@ async def run_wake_job(
                         f"woke {len(sent)} agents",
                     )
                     continue
+                if provider in ANTIGRAVITY_PROVIDERS:
+                    _db.release_antigravity_quota_wake_token(target_id, delivery["token"])
                 deliveries.pop(target_id, None)
 
             agent = current.get(target["id"])
             if not agent or agent["limit_turn_id"] != target["limit_turn_id"]:
+                if provider in ANTIGRAVITY_PROVIDERS:
+                    _db.clear_antigravity_quota_wake(target_id)
                 continue
             session = await session_manager.ensure_loaded(
                 target["name"], target["scope"]
             )
             if (not session or session.status == AgentStatus.RUNNING
                     or getattr(session, "_manually_interrupted", False) is True):
+                if provider in ANTIGRAVITY_PROVIDERS and session and getattr(session, "_manually_interrupted", False) is True:
+                    _db.clear_antigravity_quota_wake(target_id)
                 continue
             token = uuid4().hex
             deliveries[target_id] = {"state": "claimed", "token": token}
@@ -1199,10 +1487,25 @@ async def run_wake_job(
                 deliveries,
                 f"claiming {target['name']}",
             )
-            message = (
-                f"{WAKE_MESSAGE_PREFIX}{token}] Subscription capacity is available again. "
-                + platform_interruption_notice("subscription limit", agent.get("task_id") or "")
-            )
+            if provider in ANTIGRAVITY_PROVIDERS:
+                _db.claim_antigravity_quota_wake(
+                    target_id,
+                    token,
+                    provider=provider,
+                    limit_turn_id=target["limit_turn_id"],
+                    reset_at=agent.get("limit_reset_at") or config.get("reset_at"),
+                )
+                message = (
+                    f"{WAKE_MESSAGE_PREFIX}{token}] Antigravity quota reset completed after your previous turn "
+                    "was stopped by Individual quota reached. "
+                    + platform_interruption_notice("Antigravity Individual quota reached", agent.get("task_id") or "")
+                    + " Continue your interrupted task from where you left off."
+                )
+            else:
+                message = (
+                    f"{WAKE_MESSAGE_PREFIX}{token}] Subscription capacity is available again. "
+                    + platform_interruption_notice("subscription limit", agent.get("task_id") or "")
+                )
             try:
                 provenance = MessageProvenance(
                     origin="system", senders=("system",),
@@ -1214,6 +1517,8 @@ async def run_wake_job(
             except Exception as delivery_error:
                 # Непроснувшийся воркер — это остановленная работа, а не косметика (#30).
                 # Запись в состоянии джоба остаётся, но у неё появляется адресат.
+                if provider in ANTIGRAVITY_PROVIDERS:
+                    _db.release_antigravity_quota_wake_token(target_id, token)
                 from app.notify import report_undelivered
 
                 outcome = await report_undelivered(
@@ -1232,6 +1537,8 @@ async def run_wake_job(
                     f"delivery failed for {target['name']}; {outcome}",
                 )
                 raise
+            if provider in ANTIGRAVITY_PROVIDERS:
+                _db.clear_antigravity_quota_wake(target_id, expected_token=token)
             deliveries[target_id]["state"] = "delivered"
             sent.append(target_id)
             _persist_deliveries(
@@ -1250,6 +1557,12 @@ async def run_wake_job(
         raise
     else:
         if capacity_closed:
-            outcome += await _rearm_wake(config, provider, deliveries)
+            outcome += await _rearm_wake(
+                config,
+                provider,
+                deliveries,
+                delay_seconds=rearm_delay,
+                reset_at=rearm_reset_at,
+            )
         summary = outcome or f"woke {len(sent)} agents"
         bg_finish_trigger(job_id, summary)

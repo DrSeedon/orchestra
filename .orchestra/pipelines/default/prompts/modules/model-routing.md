@@ -44,8 +44,9 @@ tenders, 1C, local browser automation or scheduled checks:
 Antigravity runs parallel turns without a default concurrency semaphore. The shared
 OAuth profile keeps files and history on the VPS and sends inference to Google.
 Preserve the local Gemini pool for orchestrators and Kesha: cold local Gemini workers
-burn 20–86M uncached tokens per turn and exhaust the 5-hour window. Automatic retries,
-limit wakes and dreaming remain blocked. Do not use sleep or polling loops.
+burn 20–86M uncached tokens per turn and exhaust the 5-hour window. Verified
+one-shot post-reset `limit_wake` is allowed for quota-interrupted turns; blind
+automatic retry loops and dreaming remain blocked. Do not use sleep or polling loops.
 
 | Pool | Route | Use |
 |---|---|---|

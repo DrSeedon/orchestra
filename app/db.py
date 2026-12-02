@@ -142,6 +142,143 @@ def acknowledge_restart_cut_turns(session_ids: list[str]) -> None:
         )
 
 
+def _ensure_antigravity_quota_wakes_schema(connection: sqlite3.Connection) -> None:
+    # V-1327: durable one-shot post-reset wakes for Antigravity sessions stopped by quota exhaustion.
+    connection.execute("""CREATE TABLE IF NOT EXISTS antigravity_quota_wakes (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        limit_turn_id INTEGER NOT NULL DEFAULT 0,
+        reset_at TEXT,
+        wake_token TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )""")
+
+
+def record_antigravity_quota_wake(
+    session_id: str,
+    provider: str,
+    *,
+    limit_turn_id: int = 0,
+    reset_at: str | None = None,
+) -> None:
+    """Persist or refresh a pending post-reset wake for one Antigravity session."""
+    if not session_id:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    with _conn() as connection:
+        _ensure_antigravity_quota_wakes_schema(connection)
+        existing = connection.execute(
+            "SELECT limit_turn_id, wake_token FROM antigravity_quota_wakes WHERE session_id=?",
+            (session_id,),
+        ).fetchone()
+        # Preserve an active claimed token for the same limited turn; clear token on a newer turn.
+        token = (
+            existing["wake_token"]
+            if existing is not None and int(existing["limit_turn_id"] or 0) == int(limit_turn_id or 0)
+            else ""
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO antigravity_quota_wakes "
+            "(session_id, provider, limit_turn_id, reset_at, wake_token, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, provider, int(limit_turn_id or 0), reset_at, token, now),
+        )
+
+
+def claim_antigravity_quota_wake(
+    session_id: str,
+    wake_token: str,
+    *,
+    provider: str,
+    limit_turn_id: int = 0,
+    reset_at: str | None = None,
+) -> None:
+    """Bind a one-shot verified wake token to a quota-interrupted Antigravity session."""
+    if not session_id or not wake_token:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    with _conn() as connection:
+        _ensure_antigravity_quota_wakes_schema(connection)
+        connection.execute(
+            "INSERT OR REPLACE INTO antigravity_quota_wakes "
+            "(session_id, provider, limit_turn_id, reset_at, wake_token, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, provider, int(limit_turn_id or 0), reset_at, wake_token, now),
+        )
+
+
+def has_verified_antigravity_quota_wake(session_id: str, wake_token: str) -> bool:
+    """Return True iff `wake_token` matches an active claimed quota wake for `session_id`."""
+    if not session_id or not wake_token:
+        return False
+    try:
+        with _conn() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM antigravity_quota_wakes w "
+                "JOIN sessions s ON s.id = w.session_id "
+                "WHERE w.session_id=? AND w.wake_token=? AND w.wake_token != '' "
+                "AND s.status != 'archived'",
+                (session_id, wake_token),
+            ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def release_antigravity_quota_wake_token(session_id: str, wake_token: str) -> None:
+    """Clear an undelivered claimed token while keeping the session eligible for retry."""
+    if not session_id or not wake_token:
+        return
+    try:
+        with _conn() as connection:
+            connection.execute(
+                "UPDATE antigravity_quota_wakes SET wake_token='' "
+                "WHERE session_id=? AND wake_token=?",
+                (session_id, wake_token),
+            )
+    except sqlite3.Error:
+        pass
+
+
+def clear_antigravity_quota_wake(
+    session_id: str,
+    *,
+    expected_token: str | None = None,
+) -> None:
+    """Clear a pending Antigravity quota wake after delivery or manual resume."""
+    if not session_id:
+        return
+    try:
+        with _conn() as connection:
+            if expected_token is None:
+                connection.execute(
+                    "DELETE FROM antigravity_quota_wakes WHERE session_id=?",
+                    (session_id,),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM antigravity_quota_wakes WHERE session_id=? AND wake_token=?",
+                    (session_id, expected_token),
+                )
+    except sqlite3.Error:
+        pass
+
+
+def list_antigravity_quota_wakes() -> list[dict]:
+    """Return all pending Antigravity quota wakes for non-archived sessions."""
+    try:
+        with _conn() as connection:
+            rows = connection.execute(
+                "SELECT w.session_id, w.provider, w.limit_turn_id, w.reset_at, w.wake_token, w.created_at "
+                "FROM antigravity_quota_wakes w "
+                "JOIN sessions s ON s.id = w.session_id "
+                "WHERE s.status != 'archived'",
+            ).fetchall()
+        return [dict(row) for row in rows]
+    except sqlite3.Error:
+        return []
+
+
 RESTART_ORCHESTRA_WAKE_KEY = "restart_orchestra_wake"
 
 
@@ -281,6 +418,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_session_model_reasons_schema(connection)
             _ensure_codex_speed_schema(connection)
             _ensure_restart_cut_turns_schema(connection)
+            _ensure_antigravity_quota_wakes_schema(connection)
             _ensure_always_on_schema(connection)
             _ensure_tool_raw_input_schema(connection)
             _ensure_skillcache_schema(connection)
@@ -297,6 +435,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_usage_analytics_schema(connection)
         _ensure_session_model_reasons_schema(connection)
         _ensure_restart_cut_turns_schema(connection)
+        _ensure_antigravity_quota_wakes_schema(connection)
         _ensure_always_on_schema(connection)
         _ensure_tool_raw_input_schema(connection)
         _ensure_skillcache_schema(connection)
