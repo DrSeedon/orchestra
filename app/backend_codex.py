@@ -2912,6 +2912,8 @@ class CodexBackend(JsonRpcStdioTransport):
         # Native clock.sleep runs inside Codex before Orchestra can inspect an item.
         # Keep this override last so user/project config cannot restore the tool.
         cmd += ["-c", "features.sleep_tool=false"]
+        if not self._evaluation_actor_id and (_base_codex_home() / "hooks.json").is_file():
+            cmd += ["--dangerously-bypass-hook-trust"]
         cmd += ["app-server", "--stdio"]
         return cmd
 
@@ -3040,6 +3042,25 @@ class CodexBackend(JsonRpcStdioTransport):
         if not auth.is_symlink() and base_auth.exists():
             auth.unlink(missing_ok=True)
             auth.symlink_to(base_auth)
+
+        # User-managed hooks and global skills symlinked into non-eval managed homes.
+        for entry_name, is_dir in (("hooks.json", False), ("skills", True)):
+            dst = home / entry_name
+            src_entry = _base_codex_home() / entry_name
+            valid = (src_entry.is_dir() if is_dir else src_entry.is_file()) and not self._evaluation_actor_id
+            if valid:
+                if dst.is_symlink():
+                    try:
+                        if dst.resolve() != src_entry.resolve():
+                            dst.unlink()
+                            dst.symlink_to(src_entry)
+                    except OSError:
+                        dst.unlink(missing_ok=True)
+                        dst.symlink_to(src_entry)
+                elif not dst.exists():
+                    dst.symlink_to(src_entry)
+            elif dst.is_symlink():
+                dst.unlink(missing_ok=True)
 
         from app.provider_safety import SHELL_TOOL_EXCLUDED_PROXY_VARS, build_provider_env
 
