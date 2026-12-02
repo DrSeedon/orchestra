@@ -320,6 +320,11 @@ class OrchestraMCP(FastMCP):
     async def list_resources(self):
         resources = await super().list_resources()
         if _skill_read_allowed():
+            if _ACP_MCP_GUARD:
+                try:
+                    await _require_active_acp_turn(timeout=1.5)
+                except Exception:
+                    return resources
             resources.extend(
                 Resource(uri=AnyUrl(f"skill://{skill['name']}"), name=skill["name"],
                          description=skill["description"], mimeType="text/markdown")
@@ -516,9 +521,9 @@ _access_filtered_tools: set[str] = set()
 mcp = OrchestraMCP("orchestra")
 
 
-async def _require_active_acp_turn() -> None:
+async def _require_active_acp_turn(*, timeout: float = 5) -> None:
     if _ACP_MCP_GUARD:
-        admission = await _api("GET", "/api/antigravity/mcp-turn", timeout=5)
+        admission = await _api("GET", "/api/antigravity/mcp-turn", timeout=timeout)
         if not isinstance(admission, dict) or admission.get("ok") is not True:
             raise ApiToolError(code="acp_mcp_turn_refused", message="No active ACP turn for this MCP session")
 
