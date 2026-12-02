@@ -278,6 +278,20 @@ def _result_from_content(content: list[Any]) -> Any:
         return text
 
 
+ORCHESTRA_ORCHESTRATOR = "Orchestra-orchestrator"
+ORCHESTRA_SCOPE = str(Path(__file__).resolve().parents[1])
+
+
+def _is_orchestra_orchestrator_caller() -> bool:
+    if ROLE != "orchestrator" or WORKER_NAME != ORCHESTRA_ORCHESTRATOR:
+        return False
+    scope = (SCOPE or "").rstrip("/")
+    expected = (ORCHESTRA_SCOPE or "").rstrip("/")
+    if not scope or not expected:
+        return False
+    return scope == expected or os.path.realpath(scope) == os.path.realpath(expected)
+
+
 class OrchestraMCP(FastMCP):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -292,6 +306,8 @@ class OrchestraMCP(FastMCP):
 
             if session_binding(SESSION_ID, SCOPE) is None:
                 offered.discard("publish_project_status")
+        if "restart_orchestra" in offered and not _is_orchestra_orchestrator_caller():
+            offered.discard("restart_orchestra")
         return offered
 
     async def list_tools(self):
@@ -2392,6 +2408,24 @@ async def temp_rule_remove(rule_id: str) -> str:
     """Orchestrators only. Remove a temporary rule at once; it leaves the targeted agents' prompts from their next turn."""
     result = await _api("DELETE", f"/api/temp-rules/{rule_id}")
     return f"Rule {rule_id} removed"
+
+
+@mcp.tool()
+async def restart_orchestra(reason: str = "") -> str:
+    """Orchestra-orchestrator only. Restart the Orchestra server and automatically wake Orchestra-orchestrator after startup."""
+    result = await _api(
+        "POST",
+        "/api/restart",
+        json={"wake_caller": True, "reason": reason},
+        timeout=90,
+    )
+    if isinstance(result, dict) and result.get("error"):
+        return f"Restart failed: {result['error']}"
+    cut_names = result.get("cut_names") or [] if isinstance(result, dict) else []
+    return (
+        f"Restart scheduled (cut_turns={len(cut_names)}, cut_names={cut_names}). "
+        "Orchestra-orchestrator will be woken after the new server starts."
+    )
 
 
 @mcp.tool()

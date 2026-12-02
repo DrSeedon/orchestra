@@ -3655,6 +3655,14 @@ class AgentSession:
                     raise
                 self._turns.complete_mailbox_held_after_stop(held, backend)
                 self._ack_pending_facts(fact_keys)
+                if any(getattr(item, "subtype", "") in {"restart", "restart_wake"} for item in acp_inputs):
+                    from app.db import acknowledge_restart_cut_turns, clear_restart_orchestra_wake
+                    if getattr(self, "_restart_cut_pending", False):
+                        acknowledge_restart_cut_turns([self.id])
+                        self._restart_cut_pending = False
+                    for item in acp_inputs:
+                        if getattr(item, "subtype", "") == "restart_wake" and getattr(item, "ref", ""):
+                            clear_restart_orchestra_wake(expected_wake_id=item.ref)
                 if get_runtime(self.backend_type).capabilities.event_stream == "per_turn":
                     self._listen_task = asyncio.create_task(self._turn_event_loop())
                     self._listen_task.add_done_callback(self._on_task_done)

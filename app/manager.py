@@ -2739,7 +2739,17 @@ class SessionManager:
 
     async def auto_resume_all(self) -> None:
         self.reconcile_live_colors()
-        from app.db import _conn
+        from app.db import _conn, clear_restart_orchestra_wake, get_restart_orchestra_wake
+
+        wake_payload = get_restart_orchestra_wake()
+        wake_session_id = (
+            str(wake_payload.get("session_id") or "")
+            if isinstance(wake_payload, dict) else ""
+        )
+        wake_id = (
+            str(wake_payload.get("wake_id") or "")
+            if isinstance(wake_payload, dict) else ""
+        )
         with _conn() as c:
             # 'interrupted' — graceful shutdown успел пометить оборванный ход;
             # 'running' — не успел (SIGKILL/OOM). Оба означают одно: ход прерван
@@ -2768,11 +2778,20 @@ class SessionManager:
             ).fetchall()}
             # A turn cut before the runtime reported its native id (first turn, V-919) has no
             # session_id, yet it is exactly the agent that must continue.
-            resumable = [dict(r) for r in c.execute(
-                "SELECT * FROM sessions WHERE (session_id IS NOT NULL "
-                "AND status IN ('running', 'interrupted', 'idle', 'waiting')) "
-                "OR id IN (SELECT session_id FROM restart_cut_turns)"
-            ).fetchall()]
+            if wake_session_id:
+                resumable = [dict(r) for r in c.execute(
+                    "SELECT * FROM sessions WHERE (session_id IS NOT NULL "
+                    "AND status IN ('running', 'interrupted', 'idle', 'waiting')) "
+                    "OR id IN (SELECT session_id FROM restart_cut_turns) "
+                    "OR (id = ? AND status != 'archived')",
+                    (wake_session_id,),
+                ).fetchall()]
+            else:
+                resumable = [dict(r) for r in c.execute(
+                    "SELECT * FROM sessions WHERE (session_id IS NOT NULL "
+                    "AND status IN ('running', 'interrupted', 'idle', 'waiting')) "
+                    "OR id IN (SELECT session_id FROM restart_cut_turns)"
+                ).fetchall()]
             c.execute("UPDATE sessions SET status='idle' "
                       "WHERE status IN ('running', 'interrupted', 'waiting')")
 
@@ -2793,11 +2812,17 @@ class SessionManager:
         }
 
         not_continued = []
+        wake_handled = False
         for kind, rows in (("orchestrator", orchs), ("worker", workers)):
             for row in rows:
                 if row["id"] in self.sessions:
+                    if row["id"] == wake_session_id:
+                        wake_handled = True
                     continue
                 if not Path(row.get("cwd") or row["scope"]).is_dir():
+                    if row["id"] == wake_session_id and wake_id:
+                        clear_restart_orchestra_wake(expected_wake_id=wake_id)
+                        wake_handled = True
                     if row["id"] in was_running:
                         not_continued.append(row)
                     continue
@@ -2806,7 +2831,21 @@ class SessionManager:
                         row, recovery_handoff=pending_handoffs.get(row["id"]),
                     )
                     logger.info("Resumed %s: %s", kind, row["name"])
-                    if row["id"] in was_waiting:
+                    if row["id"] == wake_session_id and wake_payload:
+                        wake_handled = True
+                        if row["id"] in was_running:
+                            session._restart_cut_pending = True
+                        spawn_supervised(
+                            self._inject_restart_orchestra_wake(
+                                session,
+                                row,
+                                wake_payload,
+                                was_cut=(row["id"] in was_running),
+                                cut_rows=was_running_rows,
+                            ),
+                            f"пробуждение после рестарта для {session.name}",
+                        )
+                    elif row["id"] in was_waiting:
                         from app.bg_jobs import bg_manager
                         if bg_manager and bg_manager.has_active_jobs(row["id"]):
                             session.status = AgentStatus.WAITING
@@ -2819,8 +2858,13 @@ class SessionManager:
                         )
                 except Exception as e:
                     logger.error("Failed to resume %s %s: %s", kind, row["name"], e)
+                    if row["id"] == wake_session_id and wake_id:
+                        clear_restart_orchestra_wake(expected_wake_id=wake_id)
+                        wake_handled = True
                     if row["id"] in was_running:
                         not_continued.append(row)
+        if wake_session_id and wake_id and not wake_handled:
+            clear_restart_orchestra_wake(expected_wake_id=wake_id)
         # V-680 told the parent about every restart-cut turn, which read as a failure and
         # made orchestrators intervene while the worker was already continuing (V-919).
         # The continued turn reports its own end; only a turn that cannot continue is
@@ -2842,6 +2886,66 @@ class SessionManager:
                          type(error).__name__, error)
             return False
 
+    async def _inject_restart_orchestra_wake(
+        self,
+        session: AgentSession,
+        row: dict,
+        wake_payload: dict,
+        *,
+        was_cut: bool,
+        cut_rows: list[dict],
+    ) -> None:
+        from app.db import acknowledge_restart_cut_turns, clear_restart_orchestra_wake
+
+        wake_id = str(wake_payload.get("wake_id") or "")
+        await asyncio.sleep(2.0)
+        if getattr(session, "_manually_interrupted", False) is True:
+            if wake_id:
+                clear_restart_orchestra_wake(expected_wake_id=wake_id)
+            if was_cut:
+                acknowledge_restart_cut_turns([session.id])
+                session._restart_cut_pending = False
+            return
+        try:
+            merged_cuts = list(dict.fromkeys([
+                *(str(name) for name in (wake_payload.get("cut_names") or []) if name),
+                *(str(r.get("name")) for r in cut_rows if r.get("name")),
+            ]))
+            cut_text = ", ".join(merged_cuts) if merged_cuts else "none"
+            reason = str(wake_payload.get("reason") or "").strip() or "(none)"
+            message = (
+                f"[platform] Orchestra restart completed. "
+                f"MainPID={os.getpid()}; cut_names=[{cut_text}]; reason={reason}."
+            )
+            if was_cut:
+                message += " " + restart_notice_text(row)
+            provenance = MessageProvenance(
+                origin="platform",
+                senders=("Orchestra",),
+                subtype="restart_wake",
+                ref=wake_id,
+            )
+            await self.send(session.id, message, provenance=provenance)
+            await session._drain_persist()
+            still_queued = any(
+                item == provenance
+                for item in (getattr(session, "_pending_acp_provenance", None) or ())
+            )
+            if not still_queued:
+                if wake_id:
+                    clear_restart_orchestra_wake(expected_wake_id=wake_id)
+                if was_cut:
+                    acknowledge_restart_cut_turns([session.id])
+                    session._restart_cut_pending = False
+            logger.info("Restart wake injected: %s (MainPID=%d)", session.name, os.getpid())
+        except Exception as e:
+            logger.warning("Failed to inject restart wake to %s: %s", session.name, e)
+            if wake_id:
+                clear_restart_orchestra_wake(expected_wake_id=wake_id)
+            if was_cut and self._signal_restart_cut_turns([row]):
+                acknowledge_restart_cut_turns([session.id])
+                session._restart_cut_pending = False
+
     async def _inject_restart_notice(self, session: AgentSession, row: dict) -> None:
         from app.db import acknowledge_restart_cut_turns
         import random
@@ -2862,8 +2966,13 @@ class SessionManager:
             # The new running/finished state must reach disk before dropping the
             # recovery obligation. Cancellation keeps it pending for next startup.
             await session._drain_persist()
-            acknowledge_restart_cut_turns([session.id])
-            session._restart_cut_pending = False
+            still_queued = any(
+                item == provenance
+                for item in (getattr(session, "_pending_acp_provenance", None) or ())
+            )
+            if not still_queued:
+                acknowledge_restart_cut_turns([session.id])
+                session._restart_cut_pending = False
             logger.info(f"Restart notice injected: {session.name}")
         except Exception as e:
             logger.warning(f"Failed to inject restart notice to {session.name}: {e}")

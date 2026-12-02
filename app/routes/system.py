@@ -3572,6 +3572,7 @@ def _watchdog_budget_s() -> float:
 #: into a LATER attempt would strip descriptors out of systemd's store and reopen both gates
 #: mid-transaction, from a coroutine that has no idea any of it is happening.
 _restart_attempt = 0
+_pending_restart_wake_id: str | None = None
 # Последняя ОТМЕНА рестарта: причина и время. Отдаётся следующим ответом /api/restart,
 # иначе «ok, scheduled» неотличимо от рестарта, который потом молча не состоялся.
 _last_restart_abort: dict | None = None
@@ -3709,6 +3710,12 @@ async def _abort_restart(reason: str) -> None:
         raise
     manager.end_drain()
     app_main.open_mutating_admission()
+    global _pending_restart_wake_id
+    if _pending_restart_wake_id:
+        from app.db import clear_restart_orchestra_wake
+
+        wake_id, _pending_restart_wake_id = _pending_restart_wake_id, None
+        clear_restart_orchestra_wake(expected_wake_id=wake_id)
     # Отмена уходила ТОЛЬКО в лог: вызвавший получил ok/scheduled и ждал события, которого
     # не будет. 25.08 так сгорело пять рестартов подряд и полчаса на «рестарт был?».
     global _last_restart_abort
@@ -3790,9 +3797,14 @@ def _disarm_watchdog_if_aborted(done: asyncio.Task, watchdog: asyncio.Task) -> N
         watchdog.cancel()
 
 
-async def restart_server(background_tasks: BackgroundTasks | None = None):
+async def restart_server(
+    background_tasks: BackgroundTasks | None = None,
+    *,
+    wake_request: dict | None = None,
+):
     watchdog = None
     preflight_succeeded = False
+    saved_wake_id: str | None = None
     try:
         from app import main as app_main
         app_main.clear_restart_failure()
@@ -3805,7 +3817,7 @@ async def restart_server(background_tasks: BackgroundTasks | None = None):
         # The preflight left BOTH gates closed so nothing new starts. If the restart does not
         # actually happen, they must not stay shut: a stuck-closed gate answers every mutating
         # tool call with "retry later" and refuses every agent turn, forever.
-        global _restart_attempt
+        global _restart_attempt, _pending_restart_wake_id
         _restart_attempt += 1
         attempt = _restart_attempt
         watchdog = asyncio.create_task(_reopen_admission_if_still_alive(attempt))
@@ -3818,6 +3830,21 @@ async def restart_server(background_tasks: BackgroundTasks | None = None):
             watchdog.cancel()
             raise HTTPException(409, detail=outcome)
         if outcome.get("prepared"):
+            if wake_request is not None:
+                from app.db import save_restart_orchestra_wake
+
+                wake_payload = await asyncio.to_thread(
+                    save_restart_orchestra_wake,
+                    {
+                        **wake_request,
+                        "wake_id": uuid.uuid4().hex,
+                        "cut_names": list(outcome.get("cut_names") or []),
+                        "cut_ids": list(outcome.get("cut_ids") or []),
+                        "old_pid": os.getpid(),
+                    },
+                )
+                saved_wake_id = wake_payload["wake_id"]
+                _pending_restart_wake_id = saved_wake_id
             if background_tasks is not None:
                 # Starlette runs BackgroundTasks only after the response body is sent. This is
                 # the ordering guarantee the old fixed 0.5-second guess could not provide.
@@ -3835,6 +3862,12 @@ async def restart_server(background_tasks: BackgroundTasks | None = None):
                     lambda done: _disarm_watchdog_if_aborted(done, watchdog)
                 )
     except BaseException:
+        if saved_wake_id:
+            from app.db import clear_restart_orchestra_wake
+
+            if _pending_restart_wake_id == saved_wake_id:
+                _pending_restart_wake_id = None
+            clear_restart_orchestra_wake(expected_wake_id=saved_wake_id)
         # Nothing was scheduled, so nobody downstream will ever reopen the gates for us.
         if watchdog is not None:
             watchdog.cancel()
@@ -3847,13 +3880,57 @@ async def restart_server(background_tasks: BackgroundTasks | None = None):
     global _last_restart_abort
     previous_abort, _last_restart_abort = _last_restart_abort, None
     response = {**outcome, "ok": True, "scheduled": bool(outcome.get("prepared"))}
+    if saved_wake_id:
+        response["wake_scheduled"] = True
+        response["wake_id"] = saved_wake_id
     if previous_abort:
         response["previous_attempt_aborted"] = previous_abort
     return response
 
 
 @router.post("/api/restart")
-async def restart_server_route(background_tasks: BackgroundTasks):
+async def restart_server_route(request: Request, background_tasks: BackgroundTasks):
+    raw_body = await request.body()
+    payload: dict = {}
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "invalid JSON body")
+        if not isinstance(parsed, dict):
+            raise HTTPException(400, "request body must be a JSON object")
+        payload = parsed
+    wake_caller = bool(payload.get("wake_caller") or payload.get("notify_after_restart"))
+    reason = str(payload.get("reason") or "").strip()
+    caller_sid = request.headers.get("x-orchestra-session-id", "").strip()
+    wake_request = None
+    if caller_sid or wake_caller:
+        from app.prompting import is_orchestrator_role
+        from app.routes.temp_rules import _actor
+        from app.temp_rules import _is_orchestra_orchestrator
+
+        actor = _actor(request)
+        if (
+            not actor
+            or not (
+                actor.get("is_orchestrator")
+                or is_orchestrator_role(actor.get("role") or "")
+            )
+            or not _is_orchestra_orchestrator(actor)
+        ):
+            return JSONResponse(
+                {"error": "restart_orchestra is restricted to Orchestra-orchestrator"},
+                status_code=403,
+            )
+        if wake_caller:
+            wake_request = {
+                "session_id": actor["id"],
+                "session_name": actor["name"],
+                "scope": actor["scope"],
+                "reason": reason,
+            }
+    if wake_request is not None:
+        return await restart_server(background_tasks, wake_request=wake_request)
     return await restart_server(background_tasks)
 
 

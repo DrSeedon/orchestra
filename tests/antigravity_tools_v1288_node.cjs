@@ -293,6 +293,7 @@ const scenarios = {
             'eval_grant_issue', 'dynamic_workflow', 'bg_create', 'bg_list', 'bg_cancel',
             'codex_review', 'set_timer', 'list_timers', 'cancel_timer', 'request_approval',
             'list_approvals', 'cancel_approval', 'outbox_enqueue', 'outbox_list', 'kb_search',
+            'restart_orchestra',
         ];
         for (const t of allTools) {
             assert.equal(typeof ORCHESTRA_TOOL_TITLES[t], 'string', `missing title for ${t}`);
