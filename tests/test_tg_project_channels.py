@@ -259,3 +259,16 @@ async def test_text_relay_starts_at_opt_in_and_is_scoped_and_redacted(project, m
     ]
     assert all(call.args[0] == binding.chat_id and call.kwargs["message_thread_id"] == binding.thread_id
                and call.kwargs["protect_content"] is True for call in calls)
+
+
+def test_session_binding_import_skips_heavy_bot_and_db_modules():
+    import subprocess, sys
+    code = (
+        "import sys; "
+        "from app.tg_project_channels import session_binding; "
+        "assert 'aiogram' not in sys.modules, 'aiogram imported on session_binding'; "
+        "assert 'app.message_deliveries' not in sys.modules, 'message_deliveries imported on session_binding'; "
+        "assert 'app.db' not in sys.modules, 'app.db imported on session_binding'"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr or res.stdout
