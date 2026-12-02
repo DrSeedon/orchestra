@@ -33,6 +33,7 @@
     <div id="usage-bar"></div>
     <header id="top-strip" class="top-strip">
         <button id="sidebar-toggle" class="strip-btn" type="button" aria-controls="orch-sidebar" aria-expanded="true" title="Toggle sidebar" aria-label="Toggle sidebar" data-i18n-title data-i18n-aria-label>☰</button>
+         <span class="strip-title">🎼 Orchestra</span>
         <button id="mobile-info-open" class="hidden px-2 py-1 bg-slate-800 border border-slate-700 rounded-lg text-[11px] text-slate-300 shrink-0" type="button" aria-controls="file-panel" aria-expanded="false" data-i18n>INFO</button>
         <select id="orch-picker" class="hidden"></select>
         <span class="flex-1"></span>
@@ -173,26 +174,42 @@
 
     <!-- Main Layout -->
     <div class="flex flex-1 overflow-hidden">
-        <!-- Left sidebar: orchestrators + global controls (T3-style, collapsible) -->
+        <!-- ONE left sidebar (T3-style, collapsible via ☰): Projects / Info / Files / Tasks / Jobs share it -->
         <aside id="orch-sidebar" class="orch-sidebar" aria-label="Orchestrators" data-i18n-aria-label>
-            <div class="orch-sidebar-head">
-                <span class="orch-sidebar-title">🎼 Orchestra</span>
-                <button id="sidebar-collapse" class="strip-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar" data-i18n-title data-i18n-aria-label>«</button>
+            <div id="file-panel" class="orch-side-body">
+                <div class="left-tabs flex border-b border-slate-800/50">
+                    <button data-left-tab="projects" class="left-tab text-white" onclick="switchLeftTab('projects')" data-i18n>Projects</button>
+                    <button data-left-tab="info" class="left-tab" onclick="switchLeftTab('info')" data-i18n>Details</button>
+                    <button data-left-tab="files" class="left-tab" onclick="switchLeftTab('files')" data-i18n>Files</button>
+                    <button data-left-tab="tasks" class="left-tab" onclick="switchLeftTab('tasks')" data-i18n>Tasks</button>
+                    <button data-left-tab="jobs" class="left-tab" onclick="switchLeftTab('jobs')" data-i18n>Jobs</button>
+                    <button id="open-folder-btn" title="Open in file manager" data-i18n-title style="background:none;border:none;cursor:pointer;font-size:14px;opacity:0.5;padding:2px;transition:opacity 0.15s" onmouseenter="this.style.opacity='0.9'" onmouseleave="this.style.opacity='0.5'">📂</button>
+                    <button id="mobile-info-close" class="hidden ml-auto px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300" type="button" aria-label="Close info panel" data-i18n-aria-label>✕</button>
+                </div>
+                <div id="mobile-agent-model"></div>
+                <div id="projects-panel" class="orch-projects">
+                    <div id="orch-tabs" class="orch-list no-scrollbar"></div>
+                    <div class="orch-sidebar-actions">
+                        <button id="new-orch-btn" class="orch-add-btn" title="New orchestrator" data-i18n-title>+ <span data-i18n>New</span></button>
+                        <button id="hidden-tabs-btn" class="orch-add-btn hidden" title="Show hidden tabs" data-i18n-title>👁</button>
+                    </div>
+                </div>
+                <div id="info-panel" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
+                <div id="file-tree" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
+                <div id="tasks-panel" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
+                <div id="jobs-panel" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
             </div>
-            <div id="orch-tabs" class="orch-list no-scrollbar"></div>
-            <div class="orch-sidebar-actions">
-                <button id="new-orch-btn" class="orch-add-btn" title="New orchestrator" data-i18n-title>+ <span data-i18n>New</span></button>
-                <button id="hidden-tabs-btn" class="orch-add-btn hidden" title="Show hidden tabs" data-i18n-title>👁</button>
-            </div>
-        <div id="sidebar-controls" class="sidebar-controls">
+            <div id="sidebar-controls" class="sidebar-controls">
                 <span id="stats-line"></span>
-                <span id="lang-switch"></span>
-                <button id="models-catalog-btn" onclick="openCatalogModal()" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Model catalog — availability for dashboard and agents" data-i18n-title>🧠</button>
-                {% if is_auth_enabled %}<span id="proxy-status" class="text-xs cursor-default" title="Proxy status" data-i18n-title>⏳</span>{% endif %}
-                {% if is_owner_mode %}
-                <div class="relative">
-                    <button id="profiles-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Profiles" data-i18n-title>🗂</button>
-                    <div id="profiles-dropdown" class="absolute right-0 top-full mt-1 w-[320px] glass glow rounded-xl p-3 z-50 hidden">
+                <button id="settings-btn" class="settings-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="settings-menu">⚙ <span data-i18n>Settings</span> ▾</button>
+                <div id="settings-menu" class="settings-menu hidden" role="menu">
+                    <div class="settings-row"><span class="settings-label">🌐 <span data-i18n>Language</span></span><span id="lang-switch"></span></div>
+                    <div class="settings-row"><span class="settings-label">👁 <span data-i18n>View mode</span></span><span class="settings-ctl"><button id="compact-toggle-btn" class="settings-ctl-btn" title="Tool view: normal. Switch to compact view" data-i18n-title aria-pressed="false" data-i18n>📄 Normal</button></span></div>
+                    <div class="settings-row" data-proxy="models-catalog-btn"><span class="settings-label">🧠 <span data-i18n>Model catalog</span></span><button id="models-catalog-btn" onclick="openCatalogModal()" class="settings-ctl-btn" title="Model catalog — availability for dashboard and agents" data-i18n-title>🧠</button></div>
+                    <div class="settings-row" data-proxy="analytics-btn"><span class="settings-label">📊 <span data-i18n>Analytics</span></span><button id="analytics-btn" class="settings-ctl-btn" title="Usage analytics" data-i18n-title onclick="openAnalyticsModal()">📊</button></div>
+                    {% if is_owner_mode %}
+                    <div class="settings-row" data-proxy="profiles-btn" data-keep-open="1"><span class="settings-label">🗂 <span data-i18n>Claude profiles</span></span><button id="profiles-btn" class="settings-ctl-btn" title="Profiles" data-i18n-title>🗂</button></div>
+                    <div id="profiles-dropdown" class="settings-profiles glass rounded-xl p-3 hidden">
                         <div class="flex items-center justify-between mb-2">
                             <span class="text-xs font-bold text-white" data-i18n>🗂 Claude Profiles</span>
                         </div>
@@ -204,33 +221,14 @@
                             <div id="profile-error" class="text-[10px] text-red-400 hidden"></div>
                         </div>
                     </div>
+                    {% endif %}
+                    {% if is_auth_enabled %}<div class="settings-row"><span class="settings-label">🔌 <span data-i18n>Proxy status</span></span><span id="proxy-status" class="text-xs cursor-default" title="Proxy status" data-i18n-title>⏳</span></div>{% endif %}
+                    <div class="settings-row" data-proxy="restart-btn"><span class="settings-label">🔄 <span data-i18n>Refresh (restart server)</span></span><button id="restart-btn" class="settings-ctl-btn text-amber-400" title="Restart Orchestra server" data-i18n-title>⟳</button></div>
+                    {% if is_auth_enabled %}<div class="settings-row" data-proxy="client-btn"><span class="settings-label">👤 <span data-i18n>Profile</span></span><button id="client-btn" class="settings-ctl-btn" title="Client info" data-i18n-title>👤</button></div>{% endif %}
+                    <div class="settings-row" data-proxy="logout-btn"><span class="settings-label">🚪 <span data-i18n>Log out</span></span><button id="logout-btn" class="settings-ctl-btn" title="Logout" data-i18n-title onclick="fetch('/logout',{method:'POST'}).then(()=>location.href='/login')">🚪</button></div>
                 </div>
-                {% endif %}
-                <button id="analytics-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Usage analytics" data-i18n-title onclick="openAnalyticsModal()">📊</button>
-                <button id="compact-toggle-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Tool view: normal. Switch to compact view" data-i18n-title aria-pressed="false" style="white-space:nowrap" data-i18n>📄 Normal</button>
-                <button id="restart-btn" class="px-2 py-1 bg-slate-800 hover:bg-amber-900/60 border border-slate-700 rounded-lg transition-colors text-amber-400" title="Restart Orchestra server" data-i18n-title>⟳</button>
-                {% if is_auth_enabled %}<button id="client-btn" class="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors text-slate-400" title="Client info" data-i18n-title>👤</button>{% endif %}
-                <button id="logout-btn" class="px-2 py-1 bg-slate-800 hover:bg-red-900/60 border border-slate-700 rounded-lg transition-colors text-slate-500 hover:text-red-400" title="Logout" data-i18n-title onclick="fetch('/logout',{method:'POST'}).then(()=>location.href='/login')">🚪</button>
             </div>
         </aside>
-
-        <!-- Left Panel (Info / Files / Tasks / Jobs tabs) -->
-        <div id="file-panel" class="w-[250px] border-r border-slate-800/50 flex flex-col overflow-hidden" style="--file-panel-width:380px">
-            <div class="left-tabs flex border-b border-slate-800/50">
-                <button data-left-tab="info" class="left-tab flex-1 px-2 py-2 text-[10px] font-bold text-white border-b-2 border-indigo-500 transition-colors" onclick="switchLeftTab('info')" data-i18n>Details</button>
-                <button data-left-tab="files" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('files')" data-i18n>Files</button>
-                <button data-left-tab="tasks" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('tasks')" data-i18n>Tasks</button>
-                <button data-left-tab="jobs" class="left-tab flex-1 px-3 py-2 text-xs font-bold text-slate-500 border-b-2 border-transparent hover:text-slate-300 transition-colors" onclick="switchLeftTab('jobs')" data-i18n>Jobs</button>
-                <button id="open-folder-btn" title="Open in file manager" data-i18n-title style="background:none;border:none;cursor:pointer;font-size:14px;opacity:0.5;padding:2px;transition:opacity 0.15s" onmouseenter="this.style.opacity='0.9'" onmouseleave="this.style.opacity='0.5'">📂</button>
-                <button id="mobile-info-close" class="hidden ml-auto px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300" type="button" aria-label="Close info panel" data-i18n-aria-label>✕</button>
-            </div>
-            <div id="mobile-agent-model"></div>
-            <div id="info-panel" class="flex-1 overflow-y-auto text-xs p-1"></div>
-            <div id="file-tree" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
-            <div id="tasks-panel" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
-            <div id="jobs-panel" class="flex-1 overflow-y-auto text-xs p-1 hidden"></div>
-            <div id="file-panel-resize" class="file-panel-resize" role="separator" aria-orientation="vertical" aria-label="Resize info panel" data-i18n-aria-label tabindex="0"></div>
-        </div>
 
         <!-- Chat -->
         <div class="flex-1 flex flex-col min-w-0">
