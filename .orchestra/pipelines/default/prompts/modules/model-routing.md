@@ -7,42 +7,9 @@ When admission refuses a route, report the blocker or wait. Model changes and pa
 API credits require explicit authorization. A catalog entry can represent historical
 usage and does not grant worker admission.
 
-### Local Antigravity · $100/month · 5× quota
+### MultiCode Hub (default worker pool · $0 local quota)
 
-Antigravity runs parallel turns without a default concurrency semaphore. The shared
-OAuth profile keeps files and history on the VPS and sends inference to Google.
-Use local workers for event-driven tasks, including direct requests, child reports,
-one-shot timers and rare event-driven cron or cron_command jobs. Cron-command
-timeout notifications may also wake the worker. Use local Luna for frequent
-schedules and 24/7 watchdogs. Automatic retries, limit wakes and dreaming remain
-blocked. Do not use sleep or polling loops.
-
-| Pool | Route | Use |
-|---|---|---|
-| Gemini (`gemini-weekly` / `gemini-5h`) | `antigravity/gemini-4-neon-medium` | Default for orchestrators and Kesha (raw ID `gemini-4-neon-medium`). Local VPS OAuth Neon is orchestrator-only. |
-| Gemini | `agy-hydrogen-med` / `agy-hydrogen` | Medium / high for local work that requires VPS state, credentials, a browser or 1C. |
-| Gemini | `agy-flash` | Bounded local classification and extraction. |
-| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` = `antigravity/claude-sonnet-5-5-medium`, `agy-opus` = `antigravity/claude-opus-5-5-medium` | Use across VPS projects for complex writing and proposals, UI/UX, architecture and hard bugs while `3p-weekly` usage is below 70%. |
-
-The 3P quota is independent of Gemini. Use fresh observations for both weekly and
-5-hour windows. Local Carbon and Argon are retired from routing. Antigravity xhigh
-is disabled. Gemini supports a 1,000,000-token context. Read inputs in batches within
-the remaining context and the ACP frame limit of 1 MiB. Verify native media support
-before assigning work that depends on it. Delegate browser checks, parsing and other
-work requiring more than five tools from the Antigravity orchestrator to a worker.
-Choose a local route when the work needs VPS access.
-
-### Local Codex Plus · $20/month
-
-Conserve the 5-hour window. Use local `luna` (`gpt-6-luna`) for frequent scheduled jobs,
-watchdogs (`*-cron`, `*-watch*`), periodic digests, alerts, triage and small routine tasks outside
-SkillCache. Set `model_reason` to the cron, watchdog or local-processing requirement.
-Reserve local `gpt-6.2-sol` (`medium`) for rare coding tasks that require VPS secrets
-or state. Send coding without those dependencies to the Hub.
-
-### MultiCode Hub
-
-Hub inference uses a separate pool and spends none of our local subscription
+Hub inference uses a separate pool and spends none of our local VPS subscription
 quota. All projects are admitted for Hub dispatch, including internal company
 documents and KB. Keep credentials, tokens and `.env` secrets on the VPS.
 Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concrete
@@ -50,14 +17,50 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 
 | Route | Effort and use |
 |---|---|
-| `hubsol` (`hub-gpt-6.2-sol`) | High. Default coding and refactoring. |
-| `hubastra` (`hub-gpt-6.2-astra`) | High. Hard debugging, math and science. |
-| `hubneon` (`hub-gemini-4-neon`) | High. Primary Hub Gemini worker and specialist for engineering, synthesis and UI/vision review. |
-| `hubhydrogen` (`hub-gemini-4-hydrogen`) | High. Fast coding, scripting and review. |
+| `hubsol` (`hub-gpt-6.2-sol`) | High. Default worker for coding, refactoring, audits and general engineering without VPS secrets. |
+| `hubastra` (`hub-gpt-6.2-astra`) | High. Hard debugging, deep audits, math, fact-checking and science when needed. |
+| `hubneon` (`hub-gemini-4-neon`) | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
+| `hubhydrogen` (`hub-gemini-4-hydrogen`) | High. Fast Hub Gemini worker for coding, scripting and review. |
 | `hubopus`, `hubsonnet` | Multicast projects only. Opus xhigh and Sonnet high. Direct Anthropic is also Multicast-only. |
 
 Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
+
+### Local Codex Plus · $20/month (default for local VPS workers)
+
+Use local Codex whenever a worker genuinely requires VPS state, credentials, mail,
+tenders, 1C, local browser automation or scheduled checks:
+
+- `luna` (`gpt-6-luna`): frequent scheduled jobs, watchdogs (`*-cron`, `*-watch*`),
+  periodic digests, alerts, triage, data collection and small routine tasks outside
+  SkillCache. Set `model_reason` to the cron, watchdog or local-processing requirement.
+- `gpt-6.2-sol` (`medium`): default for complex local VPS work requiring VPS secrets,
+  state, tenders, mail, browser or local repo/service edits (high cache hit rate and
+  independent weekly quota). Send coding without VPS dependencies to the Hub (`hubsol`,
+  `hubastra`, `hubneon`).
+
+### Local Antigravity · $100/month · 5× quota (orchestrators & Kesha priority)
+
+Antigravity runs parallel turns without a default concurrency semaphore. The shared
+OAuth profile keeps files and history on the VPS and sends inference to Google.
+Preserve the local Gemini pool for orchestrators and Kesha: cold local Gemini workers
+burn 20–86M uncached tokens per turn and exhaust the 5-hour window. Automatic retries,
+limit wakes and dreaming remain blocked. Do not use sleep or polling loops.
+
+| Pool | Route | Use |
+|---|---|---|
+| Gemini (`gemini-weekly` / `gemini-5h`) | `antigravity/gemini-4-neon-medium` | Default for orchestrators and Kesha (raw ID `gemini-4-neon-medium`). Local VPS OAuth Neon is orchestrator-only. |
+| Gemini | `agy-hydrogen-med` / `agy-hydrogen` | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhydrogen`/`hubsol` or local Codex `gpt-6-luna`/`gpt-6.2-sol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable; automatically blocked by `quota_gate` at `gemini-5h >= 60%` to reserve 40% for orchestrators and Kesha. |
+| Gemini | `agy-flash` | Bounded local classification and extraction (blocked at `gemini-5h >= 60%`). |
+| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` = `antigravity/claude-sonnet-5-5-medium`, `agy-opus` = `antigravity/claude-opus-5-5-medium` | Targeted single-worker use across VPS projects for complex writing, proposals, UI/UX and hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
+
+The 3P quota is independent of Gemini. Use fresh observations for both weekly and
+5-hour windows. Local Carbon and Argon are retired from routing. Antigravity xhigh
+is disabled. Gemini supports a 1,000,000-token context. Read inputs in batches within
+the remaining context and the ACP frame limit of 1 MiB. Verify native media support
+before assigning work that depends on it. Delegate browser checks, parsing and other
+work requiring more than five tools from the Antigravity orchestrator to a worker
+(Hub or local Codex, not local `agy-hydrogen`).
 
 ### Bounded extraction
 

@@ -159,6 +159,7 @@ async def test_rule_constants_travel_with_the_payload(mapped):
 
     assert payload["rule"] == {
         "antigravity_default_hard_stop_pct": 95.0,
+        "antigravity_gemini_worker_5h_cap_pct": 60.0,
         "hard_stop_pct": 99.0,
         "lane_hard_stop_pct": {},
         "tolerance_start_pp": 10.0,
@@ -307,6 +308,7 @@ async def test_rule_constants_reflect_environment_overrides(mapped, configured_q
 
     assert payload["rule"] == {
         "antigravity_default_hard_stop_pct": 95.0,
+        "antigravity_gemini_worker_5h_cap_pct": 60.0,
         "hard_stop_pct": 92.0,
         "lane_hard_stop_pct": {"sol": 85.0},
         "tolerance_start_pp": 13.0,

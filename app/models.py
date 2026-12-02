@@ -1194,7 +1194,7 @@ def hub_alternative_hint(model_id: str | None = None) -> str:
             runtime = get_model_spec(resolve_model(model_id)).runtime
         except ValueError:
             return ""
-        if runtime not in ("claude", "codex"):
+        if runtime not in ("claude", "codex", "antigravity"):
             return ""
     return ("The MultiCode hub pool has its own quota: ordinary workers may use "
             "model='hubneon', model='hubhydrogen', model='hubsol' or model='hubastra' (high). "
