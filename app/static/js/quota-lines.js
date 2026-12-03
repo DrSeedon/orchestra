@@ -1199,84 +1199,158 @@ const _QL_CHIP_BUCKETS = {
     codex: ['codex'],
 };
 
-function _qlShortHistory(bucketId, trace, start, end) {
-    if (!Number.isFinite(end)) return [];
-    const points = trace?.points?.length ? trace.points : (_quotaResetHistory?.rows || []).flatMap(row => {
+const _QL_SHORT_WINDOW_MS = 5 * 3600000;
+const _QL_SHORT_VIEW_MS = 7 * 86400000;
+const _QL_SHORT_MAX_GAP_MS = 2.5 * 3600000;
+
+function _qlShortHistory(source, window, from, to) {
+    const points = new Map();
+    function add(ts, util, reset) {
+        if (ts >= from && ts <= to && Number.isFinite(util)) points.set(ts, {ts, util, reset});
+    }
+    const bucketId = source.history_provider || source.bucket;
+    // The shared history request also supplies reset provenance for the weekly charts.
+    for (const row of _quotaResetHistory?.rows || []) {
         const sample = _historyProviders(row)[bucketId]?.windows?.find(item =>
-            Number(item.window_minutes) === 300 && Math.abs(_qlParseTsMs(item.resets_at) - end) <= 1000);
-        return sample ? [{ts: row.ts, utilization: sample.utilization}] : [];
-    });
-    return points.map(point => ({ts: _qlParseTsMs(point.ts), util: point.utilization}))
-        .filter(({ts, util}) => ts >= start && ts <= end && Number.isFinite(util))
-        .sort((a, b) => a.ts - b.ts);
+            Number(item.window_minutes) === 300);
+        if (sample) {
+            add(_qlParseTsMs(row.sample_ts ?? row.ts), sample.utilization, _qlParseTsMs(sample.resets_at));
+        }
+    }
+
+    const reset = _qlParseTsMs(window?.resets_at);
+    if (source.window?.window_minutes === 300) {
+        for (const point of source.trace?.points || []) {
+            add(_qlParseTsMs(point.ts), point.utilization, reset);
+        }
+    }
+    const observed = _qlParseTsMs(source.observed_at);
+    if (!Number.isFinite(reset) || (observed >= reset - _QL_SHORT_WINDOW_MS && observed <= reset)) {
+        add(observed, window?.utilization, reset);
+    }
+    return [...points.values()].sort((a, b) => a.ts - b.ts);
 }
 
 function _qlShortSvg(bucket, short, window, rule) {
-    if (!window) return '';
-    const {width, height, left, top, plotHeight, x, y} = _QL_SHORT_PLOT;
-    const end = _qlParseTsMs(window.resets_at);
-    const start = end - 5 * 3600000;
+    const source = short || bucket;
+    if (!source) return '';
+    const to = Date.parse(_quotaLinesData?.generated_at) || Date.now();
+    const from = to - _QL_SHORT_VIEW_MS;
+    const history = _qlShortHistory(source, window, from, to);
+    if (!window && !history.length) return '';
+
+    const plot = _QL_SHORT_PLOT;
+    const {width, height, left, top, plotHeight, y} = plot;
+    const x = ts => plot.x((ts - from) / (to - from));
     const lane = short?.lanes?.find(item => item.gated) || short?.lanes?.[0];
-    const nativeLimit = !short;
+    const nativeLimit = ['codex', 'anthropic'].includes(bucket?.bucket);
     const cap = nativeLimit ? 100 : lane?.hard_limit_pct
         ?? (lane && rule ? (rule.override_seconds_left > 0
             ? rule.hard_stop_pct : _qlHardStop(rule, lane.lane)) : null);
-    const laneId = lane?.lane || bucket?.lanes?.[0]?.lane || 'unknown';
-    const color = _qlLaneColor(laneId);
+    const color = _qlLaneColor(lane?.lane || bucket?.lanes?.[0]?.lane || 'unknown');
     const p = [];
+
+    const day = 86400000, zoneOffset = 7 * 3600000;
+    const dayFormat = new Intl.DateTimeFormat(orchLocale(), {
+        timeZone: 'Asia/Krasnoyarsk', weekday: 'short', day: 'numeric',
+    });
+    const firstLocalDay = Math.floor((from + zoneOffset) / day) * day - zoneOffset;
+    for (let start = firstLocalDay; start < to; start += day) {
+        const nightLeft = Math.max(from, start), nightRight = Math.min(to, start + 8 * 3600000);
+        if (nightRight > nightLeft) {
+            p.push(`<rect class="ql-night" x="${x(nightLeft)}" y="${top}" width="${x(nightRight) - x(nightLeft)}" height="${plotHeight}"/>`);
+        }
+        if (start < from) continue;
+        const px = x(start);
+        const parts = Object.fromEntries(dayFormat.formatToParts(new Date(start)).map(part => [part.type, part.value]));
+        p.push(`<line class="ql-grid" x1="${px}" y1="${top}" x2="${px}" y2="${top + plotHeight}"/>`);
+        p.push(`<text class="ql-axis" x="${px}" y="${height - 8}" text-anchor="middle">${_escHtml(parts.weekday)} ${_escHtml(parts.day)}</text>`);
+    }
     for (let pct = 0; pct <= 100; pct += 25) {
-        p.push(`<line class="ql-grid" x1="${x(0)}" y1="${y(pct)}" x2="${x(1)}" y2="${y(pct)}"/>`);
+        p.push(`<line class="ql-grid" x1="${x(from)}" y1="${y(pct)}" x2="${x(to)}" y2="${y(pct)}"/>`);
         p.push(`<text class="ql-axis" x="${left - 8}" y="${y(pct) + 4}" text-anchor="end">${pct}%</text>`);
     }
-    for (let hour = 0; hour <= 5; hour++) {
-        const px = x(hour / 5);
-        p.push(`<line class="ql-grid" x1="${px}" y1="${top}" x2="${px}" y2="${top + plotHeight}"/>`);
-        p.push(`<text class="ql-axis" x="${px}" y="${height - 8}" text-anchor="middle">${hour ? T('{hours}h', {hours: hour}) : '0'}</text>`);
-    }
-    p.push(`<line class="ql-diag" data-ql-5h-pace x1="${x(0)}" y1="${y(0)}" x2="${x(1)}" y2="${y(100)}"><title>${T('steady burn')}</title></line>`);
-    if (Number.isFinite(cap)) {
-        const label = nativeLimit ? T('Provider limit {pct}%', {pct: cap}) : T('stop {pct}%', {pct: _formatPercent(cap)});
-        p.push(`<line class="ql-hard" data-ql-5h-threshold="${cap}" x1="${x(0)}" y1="${y(cap)}" x2="${x(1)}" y2="${y(cap)}"/>`);
-        p.push(`<text class="ql-axis ql-stop-caption" x="${x(1) - 5}" y="${y(cap) - 6}" text-anchor="end">${label}</text>`);
-    }
-    if (lane?.gated && rule && Number.isFinite(start)) {
-        const coords = Array.from({length: 51}, (_, i) => {
-            const t = i / 50;
-            const at = start + t * (end - start);
-            return `${x(t)},${y(_qlMonotoneLimitAt(t, rule, laneId, 300, start, _quotaLinesData?.rule_history, at))}`;
-        });
-        p.push(`<polyline class="ql-gated" data-ql-5h-gate points="${coords.join(' ')}"><title>${T('Gate threshold')}</title></polyline>`);
-    }
 
-    const source = short || bucket;
-    const history = _qlShortHistory(source.history_provider || source.bucket, short?.trace, start, end);
-    const observed = _qlParseTsMs(source.observed_at);
-    const current = Number.isFinite(observed) && observed >= start && observed <= end && Number.isFinite(window.utilization)
-        ? {ts: observed, util: window.utilization}
-        : null;
-    if (current && (!history.length || current.ts >= history.at(-1).ts)) {
-        if (current.ts === history.at(-1)?.ts) history.pop();
-        history.push(current);
-    }
+    const cycles = [];
+    const segments = [];
+    let prev = null;
+    let cycle = null;
     const utilY = util => y(Math.max(0, Math.min(100, util)));
-    const timeX = ts => x((ts - start) / (end - start));
-    for (let i = 0; i < history.length; i++) {
-        const prev = history[i - 1], point = history[i];
-        // Recent history has a 5-minute grid. Leave visible gaps in missing telemetry.
-        if (prev && point.ts - prev.ts <= 15 * 60000) {
-            p.push(`<line class="ql-short-fact" data-ql-5h-history stroke="${color}" x1="${timeX(prev.ts)}" y1="${utilY(prev.util)}" x2="${timeX(point.ts)}" y2="${utilY(point.util)}"/>`);
+    for (const point of history) {
+        const nextStart = point.reset - _QL_SHORT_WINDOW_MS;
+        const insideWindow = nextStart <= point.ts && point.ts < point.reset;
+        const crossedReset = prev && cycle
+            && ((prev.ts < cycle.reset && cycle.reset <= point.ts)
+                || (insideWindow && point.reset > cycle.reset && (nextStart > prev.ts
+                    || point.reset - cycle.reset > _QL_RESET_JUMP_MS)));
+        if (crossedReset) {
+            // An early reset ends the old pace ramp at the next window's start.
+            if (nextStart > prev.ts && nextStart <= point.ts) cycle.end = Math.min(cycle.end, nextStart);
+            cycle = null;
+        }
+        if (insideWindow) {
+            if (cycle) {
+                cycle.reset = cycle.end = point.reset;
+            } else {
+                cycle = {reset: point.reset, end: point.reset};
+                cycles.push(cycle);
+            }
+        }
+        if (!prev || crossedReset || point.ts - prev.ts > _QL_SHORT_MAX_GAP_MS) segments.push([]);
+        segments.at(-1).push(`${x(point.ts).toFixed(2)},${utilY(point.util).toFixed(2)}`);
+        prev = point;
+    }
+    const currentReset = _qlParseTsMs(window?.resets_at);
+    if (currentReset > to && currentReset - _QL_SHORT_WINDOW_MS <= to) {
+        // The current window can be known even when its observation time is missing.
+        if (cycle?.reset > to) {
+            cycle.reset = cycle.end = currentReset;
         } else {
-            p.push(`<circle data-ql-5h-history fill="${color}" cx="${timeX(point.ts)}" cy="${utilY(point.util)}" r="2"/>`);
+            cycles.push({reset: currentReset, end: currentReset});
         }
     }
+    for (const {reset, end} of cycles) {
+        const start = reset - _QL_SHORT_WINDOW_MS;
+        const a = Math.max(from, start), b = Math.min(to, end);
+        if (a >= b) continue;
+        const progress = ts => (ts - start) / _QL_SHORT_WINDOW_MS;
+        p.push(`<line class="ql-diag" data-ql-5h-pace x1="${x(a)}" y1="${y(progress(a) * 100)}" x2="${x(b)}" y2="${y(progress(b) * 100)}"><title>${T('steady burn')}</title></line>`);
+        if (short && lane?.gated && rule && reset === currentReset) {
+            const coords = Array.from({length: 51}, (_, i) => {
+                const at = a + i / 50 * (b - a);
+                return `${x(at)},${y(_qlMonotoneLimitAt(progress(at), rule, lane.lane, 300, start, _quotaLinesData?.rule_history, at))}`;
+            });
+            p.push(`<polyline class="ql-gated" data-ql-5h-gate points="${coords.join(' ')}"><title>${T('Gate threshold')}</title></polyline>`);
+        }
+    }
+    const capLabelY = y(cap) - 6;
+    if (Number.isFinite(cap)) {
+        p.push(`<line class="ql-hard" data-ql-5h-threshold="${cap}" x1="${x(from)}" y1="${y(cap)}" x2="${x(to)}" y2="${y(cap)}"/>`);
+    }
+    const isolated = [];
+    const paths = [];
+    for (const coords of segments) {
+        if (coords.length > 1) paths.push(`M${coords.join(' L')}`);
+        else isolated.push(coords[0].split(','));
+    }
+    if (paths.length) p.push(`<path class="ql-short-fact" data-ql-5h-history d="${paths.join(' ')}" fill="none" stroke="${color}"/>`);
+    for (const [px, py] of isolated) {
+        p.push(`<circle data-ql-5h-history fill="${color}" cx="${px}" cy="${py}" r="2"/>`);
+    }
+
     const last = history.at(-1);
     if (last) {
-        const px = timeX(last.ts), py = utilY(last.util), right = last.ts > start + (end - start) * .8;
+        const px = x(last.ts), py = utilY(last.util), right = last.ts > from + _QL_SHORT_VIEW_MS * .8;
+        const labelY = _qlPlaceY(py - 8, right && Number.isFinite(cap) ? [capLabelY] : [], {plot});
         p.push(`<circle cx="${px}" cy="${py}" r="4" fill="var(--surface-2)" stroke="${color}" stroke-width="2"/>`);
-        p.push(`<text class="ql-point-label ql-halo" x="${px + (right ? -9 : 9)}" y="${Math.max(top + 12, py - 8)}" text-anchor="${right ? 'end' : 'start'}" fill="${color}">${_formatPercent(last.util)}%</text>`);
+        p.push(`<text class="ql-point-label ql-halo" x="${px + (right ? -9 : 9)}" y="${labelY}" text-anchor="${right ? 'end' : 'start'}" fill="${color}">${_formatPercent(last.util)}%</text>`);
     } else {
-        const note = Number.isFinite(window.utilization) ? `${_formatPercent(window.utilization)}% · ` : '';
-        p.push(`<text class="ql-axis" x="${x(.5)}" y="${y(38)}" text-anchor="middle">${note}${T('No history for this window')}</text>`);
+        const note = Number.isFinite(window?.utilization) ? `${_formatPercent(window.utilization)}% · ` : '';
+        p.push(`<text class="ql-axis" x="${plot.x(.5)}" y="${y(38)}" text-anchor="middle">${note}${T('No history for this window')}</text>`);
+    }
+    if (Number.isFinite(cap)) {
+        const label = nativeLimit ? T('Provider limit {pct}%', {pct: cap}) : T('stop {pct}%', {pct: _formatPercent(cap)});
+        p.push(`<text class="ql-axis ql-stop-caption ql-halo" x="${x(to) - 5}" y="${capLabelY}" text-anchor="end">${label}</text>`);
     }
     return `<svg class="ql-chart" data-ql-5h viewBox="0 0 ${width} ${height}">${p.join('')}</svg>`;
 }
