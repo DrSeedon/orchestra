@@ -44,7 +44,7 @@ from app.backend_codex import CodexWriterConflictError
 from app.errtext import err_text
 from app.events import MessageProvenance
 from app.models import ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS
-from app.manager import LifecycleQuarantineError
+from app.manager import LifecycleQuarantineError, SpawnConflict
 from app.quota_gate import QuotaGateError
 from app.routes.errors import keyed_auth_required
 from app.session import AgentStatus
@@ -612,6 +612,9 @@ async def create_session(req: CreateSessionRequest):
         if session._spawn_warning:
             d["spawn_warning"] = session._spawn_warning
         return d
+    except SpawnConflict as conflict:
+        return JSONResponse({"error": str(conflict), "code": conflict.result["code"],
+                             "result": conflict.result}, status_code=409)
     except QuotaGateError as e:
         return JSONResponse(e.envelope(), status_code=e.status_code)
     except ValueError as e:
@@ -2480,73 +2483,80 @@ async def rename_session(name: str, req: dict):
 
 @router.delete("/api/sessions/{name}")
 async def delete_session(name: str, scope: str, force: bool = False):
-    found = manager.get_by_name(name, scope)
-    if not found:
-        return JSONResponse({"error": "not found"}, status_code=404)
-    sid = found.id
-    if not force:
-        if found.loaded and found.status.value == "running":
-            return JSONResponse({"error": "worker is running — stop first (or force=true)"}, status_code=400)
-        # Orphan-guard: killing a parent with live children leaves them dangling
-        # (no kill-cascade). Mirror the change_scope guard — block, force to override.
-        children = manager._live_children(name, found.scope or scope)
-        if children:
-            return JSONResponse({"error": f"worker has {len(children)} live child worker(s): {', '.join(children)}. Kill or merge them first (or force=true)"}, status_code=400)
-        wt = found.worktree_path
-        if wt and Path(wt).is_dir():
-            status_proc = await asyncio.create_subprocess_exec(
-                "git", "status", "--porcelain", "--untracked-files=all", cwd=wt,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                stdout, stderr = await asyncio.wait_for(status_proc.communicate(), timeout=5)
-            except asyncio.TimeoutError:
-                status_proc.kill()
-                return JSONResponse({"error": "git status timed out in worktree. Use force=true if certain"}, status_code=400)
-            if status_proc.returncode != 0:
-                return JSONResponse({"error": f"git status failed: {stderr.decode().strip()}. Use force=true if certain"}, status_code=400)
-            from app.private_folder import filter_worktree_status
-            dirty = await asyncio.to_thread(filter_worktree_status, wt, stdout.decode())
-            if dirty:
-                files = [l[3:] for l in dirty.splitlines()[:10]]
-                return JSONResponse({"error": f"worker has uncommitted changes: {', '.join(files)}. Commit or discard first (or force=true)"}, status_code=400)
-            try:
-                base_branch = _session_base_branch(found)
-            except ValueError as e:
-                return JSONResponse({"error": str(e)}, status_code=400)
-            from app.workspace import branch_content_status
-            content_status = await asyncio.to_thread(
-                branch_content_status,
-                wt,
-                base_branch,
-            )
-            if content_status.get("error"):
-                return JSONResponse(
-                    {
-                        "error": (
-                            f"worker content check failed: {content_status['error']}. "
-                            "Use force=true if certain"
-                        )
-                    },
-                    status_code=400,
+    started = time.monotonic()
+    try:
+        found = manager.get_by_name(name, scope)
+        if not found:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        sid = found.id
+        if not force:
+            if found.loaded and found.status.value == "running":
+                return JSONResponse({"error": "worker is running — stop first (or force=true)"}, status_code=400)
+            # Orphan-guard: killing a parent with live children leaves them dangling
+            # (no kill-cascade). Mirror the change_scope guard — block, force to override.
+            children = manager._live_children(name, found.scope or scope)
+            if children:
+                return JSONResponse({"error": f"worker has {len(children)} live child worker(s): {', '.join(children)}. Kill or merge them first (or force=true)"}, status_code=400)
+            wt = found.worktree_path
+            if wt and Path(wt).is_dir():
+                status_proc = await asyncio.create_subprocess_exec(
+                    "git", "status", "--porcelain", "--untracked-files=all", cwd=wt,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )
-            if not content_status["content_merged"]:
-                n = content_status["commits_ahead"]
-                reason = content_status["reason"]
-                return JSONResponse(
-                    {
-                        "error": (
-                            f"worker has {n} commit(s) whose content is not verified in "
-                            f"{base_branch} ({reason}). merge_worker first (or force=true)"
-                        )
-                    },
-                    status_code=400,
+                try:
+                    stdout, stderr = await asyncio.wait_for(status_proc.communicate(), timeout=5)
+                except asyncio.TimeoutError:
+                    status_proc.kill()
+                    return JSONResponse({"error": "git status timed out in worktree. Use force=true if certain"}, status_code=400)
+                if status_proc.returncode != 0:
+                    return JSONResponse({"error": f"git status failed: {stderr.decode().strip()}. Use force=true if certain"}, status_code=400)
+                from app.private_folder import filter_worktree_status
+                dirty = await asyncio.to_thread(filter_worktree_status, wt, stdout.decode())
+                if dirty:
+                    files = [l[3:] for l in dirty.splitlines()[:10]]
+                    return JSONResponse({"error": f"worker has uncommitted changes: {', '.join(files)}. Commit or discard first (or force=true)"}, status_code=400)
+                try:
+                    base_branch = _session_base_branch(found)
+                except ValueError as e:
+                    return JSONResponse({"error": str(e)}, status_code=400)
+                from app.workspace import branch_content_status
+                content_status = await asyncio.to_thread(
+                    branch_content_status,
+                    wt,
+                    base_branch,
                 )
+                if content_status.get("error"):
+                    return JSONResponse(
+                        {
+                            "error": (
+                                f"worker content check failed: {content_status['error']}. "
+                                "Use force=true if certain"
+                            )
+                        },
+                        status_code=400,
+                    )
+                if not content_status["content_merged"]:
+                    n = content_status["commits_ahead"]
+                    reason = content_status["reason"]
+                    return JSONResponse(
+                        {
+                            "error": (
+                                f"worker has {n} commit(s) whose content is not verified in "
+                                f"{base_branch} ({reason}). merge_worker first (or force=true)"
+                            )
+                        },
+                        status_code=400,
+                    )
+    finally:
+        logger.info("archive %s preflight_seconds=%.3f", name, time.monotonic() - started)
+    removal_started = time.monotonic()
     try:
         await manager.remove(sid, force=force)
     except Exception as e:
         logger.error(f"session remove failed for {name}: {e}")
         return JSONResponse({"error": str(e)}, status_code=500)
+    finally:
+        logger.info("archive %s removal_seconds=%.3f", name, time.monotonic() - removal_started)
     return {"ok": True}
 
 
@@ -4137,35 +4147,56 @@ async def switch_branch(name: str, req: dict):
 
 @router.get("/api/sessions/{name}/wip")
 async def session_wip(name: str, scope: str = "", base_ref: str = ""):
-    from app.workspace import branch_wip_status
     found = manager.get_by_name(name, scope)
     if not found:
         return JSONResponse({"error": "not found"}, status_code=404)
     worktree_path = found.worktree_path
     if not worktree_path:
         return JSONResponse({"error": "session has no worktree"}, status_code=400)
-    try:
-        base_ref = _session_base_branch(found, base_ref)
-        result = branch_wip_status(worktree_path, base_ref=base_ref)
-        d = found.to_dict()
-        result["context_pct"] = d.get("context_pct", 0)
-        result["context_known"] = d.get("context_known", True)
-        result["status"] = d.get("status", "unknown")
-        from app.work_review import assignment, summarize_review
-        if assignment(scope, str(d.get("id") or ""), str(d.get("task_id") or "")) is not None:
-            import subprocess
-            head = subprocess.check_output(["git", "rev-parse", "HEAD^{commit}"], cwd=worktree_path, text=True, timeout=15).strip()
-            result["worker_head"] = head
-            result["review"] = summarize_review(scope=scope, session_id=str(d["id"]),
-                task_id=str(d["task_id"]), worktree=worktree_path, worker_head=head)
+    d = found.to_dict()
+    status = d.get("status", "unknown")
+    lifecycle = manager.lifecycle_quarantine(found)
+    if lifecycle:
+        status = "quarantined"
 
-        lifecycle = manager.lifecycle_quarantine(found)
+    def inspect():
+        from app.workspace import branch_wip_status, wip_git_budget, wip_readiness
+        from app.work_review import assignment, summarize_review
+        target = base_ref or getattr(found, "base_branch", "")
+        with wip_git_budget():
+            try:
+                result = branch_wip_status(worktree_path, base_ref=target)
+                target = result.get("base_ref", target)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                result = {"error": str(error)}
+            readiness = wip_readiness(worktree_path, target, status, result)
+            head = readiness["worker_head"]
+            result.update(readiness=readiness, worker_head=head)
+            session_id = str(d.get("id") or "")
+            task_id = str(d.get("task_id") or "")
+            if head and assignment(scope, session_id, task_id) is not None:
+                result["review"] = summarize_review(
+                    scope=scope, session_id=session_id, task_id=task_id,
+                    worktree=worktree_path, worker_head=head,
+                )
+        return result
+
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(inspect), timeout=25)
+        result.update(context_pct=d.get("context_pct", 0), context_known=d.get("context_known", True), status=status)
         if lifecycle:
-            result["status"] = "quarantined"
             result["lifecycle_status"] = lifecycle
         return result
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except Exception as error:
+        timed_out = isinstance(error, TimeoutError)
+        return JSONResponse({
+            "error": "WIP inspection timed out" if timed_out else str(error),
+            "worker_head": None,
+            "readiness": {
+                "worker_head": None, "target_head": None, "worker_dirty": None,
+                "target_dirty": None, "worker_status": status, "recovery_codes": ["RECHECK_WIP"],
+            },
+        }, status_code=503 if timed_out else 500)
 
 
 @router.post("/api/sessions/check-conflict")
