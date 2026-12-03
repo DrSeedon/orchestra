@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -364,3 +365,52 @@ async def test_failed_reinitialize_does_not_recurse():
         with pytest.raises(MultiCodeError, match="session not initialized"):
             await client.tool_call("t3_thread_read", {})
     assert [body["method"] for body in calls] == ["tools/call", "initialize"]
+
+
+@pytest.mark.parametrize("late_status", [200, 404])
+@pytest.mark.asyncio
+async def test_concurrent_calls_share_handshake_and_session_recovery(late_status):
+    handshakes = 0
+    ready = asyncio.Event()
+    renewed = asyncio.Event()
+    old_requests = 0
+
+    async def handler(request):
+        nonlocal handshakes, old_requests
+        body = json.loads(request.content)
+        session = request.headers.get("Mcp-Session-Id")
+        method = body["method"]
+        if method == "initialize":
+            handshakes += 1
+            number = handshakes
+            assert session is None
+            await asyncio.sleep(0)  # Let the other callers attempt initialization.
+            return httpx.Response(200, json={"id": body["id"], "result": {}},
+                                  headers={"Mcp-Session-Id": f"session-{number}"})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        argument = body["params"]["arguments"]["threadId"]
+        if session == "session-1":
+            old_requests += 1
+            if old_requests == 3:
+                ready.set()
+            await ready.wait()
+            if argument != "late":
+                return httpx.Response(404)
+            await renewed.wait()
+            if late_status == 404:
+                return httpx.Response(404)
+        else:
+            assert session == "session-2"
+            renewed.set()
+        return httpx.Response(200, json={"id": body["id"], "result": {"structuredContent": argument}},
+                              headers={"Mcp-Session-Id": session})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        client = MultiCodeClient("http://mock", "test-token", client=transport)
+        async with asyncio.timeout(2):
+            ids = ["first", "second", "late"]
+            assert await asyncio.gather(*(client.tool_call("t3_thread_read", {"threadId": key})
+                                          for key in ids)) == ids
+        assert client._session_id == "session-2"
+    assert handshakes == 2
