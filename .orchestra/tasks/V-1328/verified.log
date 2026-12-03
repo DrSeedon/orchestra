@@ -1,0 +1,10 @@
+gemini 1440×900: {'left': 117.6875, 'top': 35, 'right': 1037.6875, 'bottom': 609.875, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 573], 'client': [918, 573]}
+.gemini 1280×800: {'left': 117.6875, 'top': 35, 'right': 1037.6875, 'bottom': 609.875, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 573], 'client': [918, 573]}
+.3p 1440×900: {'left': 512, 'top': 35, 'right': 1432, 'bottom': 609.875, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 573], 'client': [918, 573]}
+.3p 1280×800: {'left': 352, 'top': 35, 'right': 1272, 'bottom': 609.875, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 573], 'client': [918, 573]}
+.codex 1440×900: {'left': 12, 'top': 64, 'right': 932, 'bottom': 621.484375, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 555], 'client': [918, 555]}
+.codex 1280×800: {'left': 12, 'top': 64, 'right': 932, 'bottom': 621.484375, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 555], 'client': [918, 555]}
+.claude 1440×900: {'left': 12, 'top': 93, 'right': 932, 'bottom': 650.484375, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 555], 'client': [918, 555]}
+.claude 1280×800: {'left': 12, 'top': 93, 'right': 932, 'bottom': 650.484375, 'clippedLabels': [], 'overflow': [], 'scroll': [918, 555], 'client': [918, 555]}
+.............................................................
+68 passed in 56.60s
