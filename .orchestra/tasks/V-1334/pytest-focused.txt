@@ -1,0 +1,42 @@
+..................F..............F.                                      [100%]
+=================================== FAILURES ===================================
+______________ test_restart_orchestra_mcp_scoping_and_invocation _______________
+tests/test_restart_wake_v1321.py:232: in test_restart_orchestra_mcp_scoping_and_invocation
+    api.assert_not_awaited()
+/usr/lib/python3.12/unittest/mock.py:2400: in assert_not_awaited
+    raise AssertionError(msg)
+E   AssertionError: Expected mock to not have been awaited. Awaited 10 times.
+------------------------------ Captured log call -------------------------------
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+_______________ test_managed_timeout_revokes_only_its_mcp_grant ________________
+tests/test_antigravity_acp.py:803: in test_managed_timeout_revokes_only_its_mcp_grant
+    assert new_server["name"] != original_server["name"] and new_token != old_token
+E   AssertionError: assert ('orchestra_abbb4dde3518' != 'orchestra_abbb4dde3518')
+=============================== warnings summary ===============================
+tests/test_antigravity_acp_submission.py::test_cancel_during_backpressured_write_is_unknown_and_bounded
+  /home/kesha/orchestra/.venv/lib/python3.12/site-packages/websockets/legacy/__init__.py:6: DeprecationWarning: websockets.legacy is deprecated; see https://websockets.readthedocs.io/en/stable/howto/upgrade.html for upgrade instructions
+    warnings.warn(  # deprecated in 14.0 - 2024-11-09
+
+tests/test_antigravity_acp_submission.py::test_cancel_during_backpressured_write_is_unknown_and_bounded
+  /home/kesha/orchestra/.venv/lib/python3.12/site-packages/uvicorn/protocols/websockets/websockets_impl.py:17: DeprecationWarning: websockets.server.WebSocketServerProtocol is deprecated
+    from websockets.server import WebSocketServerProtocol
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_restart_wake_v1321.py::test_restart_orchestra_mcp_scoping_and_invocation
+FAILED tests/test_antigravity_acp.py::test_managed_timeout_revokes_only_its_mcp_grant
+2 failed, 33 passed, 2 warnings in 17.92s

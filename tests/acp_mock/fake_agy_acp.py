@@ -87,6 +87,23 @@ async def prompt(request):
     cancel[sid] = asyncio.Event()
     trace("prompt_start", session=sid, text=text, active_count=len(active),
           role=p["prompt"][0]["text"] if len(p["prompt"]) > 1 else "")
+    if text.endswith("STEER_VOICE_BLOCK"):
+        await cancel[sid].wait()
+        await asyncio.sleep(.03)
+        active.discard(sid)
+        trace("prompt_end", session=sid)
+        result(request, {"stopReason": "cancelled"})
+        return
+    if text == "STEER_SILENT":
+        update(sid, "user_message_chunk", content={"type": "text", "text": text})
+        await asyncio.Event().wait()
+    if text == "STEER_ACTIVITY_PAUSE":
+        update(sid, "agent_thought_chunk", content={"type": "text", "text": "synthetic progress"})
+        await asyncio.sleep(.35)
+        active.discard(sid)
+        trace("prompt_end", session=sid)
+        result(request, {"stopReason": "end_turn"})
+        return
     if text.endswith("FG_LIVE_THOUGHT"):
         update(sid,"agent_thought_chunk",content={"type":"text","text":"live thought segment"})
         await cancel[sid].wait()

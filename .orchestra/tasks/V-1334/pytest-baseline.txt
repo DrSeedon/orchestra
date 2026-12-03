@@ -1,0 +1,56 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+______________ test_restart_orchestra_mcp_scoping_and_invocation _______________
+tests/test_restart_wake_v1321.py:232: in test_restart_orchestra_mcp_scoping_and_invocation
+    api.assert_not_awaited()
+/usr/lib/python3.12/unittest/mock.py:2400: in assert_not_awaited
+    raise AssertionError(msg)
+E   AssertionError: Expected mock to not have been awaited. Awaited 10 times.
+------------------------------ Captured log call -------------------------------
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool restart_orchestra failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_describe failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+WARNING  orchestra-mcp:mcp_stdio.py:461 MCP tool orchestra_tool_call failed: code=tool_not_allowed request_id=None message=Orchestra tool 'restart_orchestra' is not allowed
+_______________ test_managed_timeout_revokes_only_its_mcp_grant ________________
+tests/test_antigravity_acp.py:803: in test_managed_timeout_revokes_only_its_mcp_grant
+    assert new_server["name"] != original_server["name"] and new_token != old_token
+E   AssertionError: assert ('orchestra_abbb4dde3518' != 'orchestra_abbb4dde3518')
+________ test_two_steers_then_silent_prompt_releases_turn_without_stop _________
+tests/test_v1334_antigravity_steer_hang.py:30: in test_two_steers_then_silent_prompt_releases_turn_without_stop
+    events = [event async for event in backend.events()]
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+HEAD:app/backend_antigravity.py:1479: in events
+    {"name": key, "value": str(value)} for key, value in env_dict.items()]})
+        ^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.12/asyncio/queues.py:158: in get
+    await getter
+E   asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+tests/test_v1334_antigravity_steer_hang.py:25: in test_two_steers_then_silent_prompt_releases_turn_without_stop
+    async with asyncio.timeout(2):
+/usr/lib/python3.12/asyncio/timeouts.py:115: in __aexit__
+    raise TimeoutError from exc_val
+E   TimeoutError
+=============================== warnings summary ===============================
+../../../.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1309
+  /home/kesha/orchestra/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1309: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; anyio
+    self._mark_plugins_for_rewrite(hook, disable_autoload)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_restart_wake_v1321.py::test_restart_orchestra_mcp_scoping_and_invocation
+FAILED tests/test_antigravity_acp.py::test_managed_timeout_revokes_only_its_mcp_grant
+FAILED tests/test_v1334_antigravity_steer_hang.py::test_two_steers_then_silent_prompt_releases_turn_without_stop
+3 failed, 1 warning in 6.09s

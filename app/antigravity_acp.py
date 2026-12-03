@@ -129,7 +129,8 @@ class AcpProfile:
         self.loop = asyncio.get_running_loop()
         self.prompt_idle_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_IDLE_TIMEOUT", 600)
         self.prompt_max_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_MAX_TIMEOUT", 3600)
-        self._prompt_deadlines: dict[str, tuple[asyncio.Timeout, float]] = {}
+        self.steer_first_response_timeout = _timeout_seconds("ORCHESTRA_ACP_STEER_FIRST_RESPONSE_TIMEOUT_S", 45)
+        self._prompt_deadlines: dict[str, tuple[asyncio.Timeout, float, bool]] = {}
         try:
             max_turns = max(0, int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "0")))
         except ValueError:
@@ -413,7 +414,7 @@ class AcpProfile:
         await self._write({"jsonrpc": "2.0", "method": method, "params": params})
 
     async def request(self, method, params, *, timeout=None, before_write=None, on_written=None,
-                      prompt_deadline=None):
+                      prompt_deadline=None, steered=False):
         self._next_id += 1
         request_id = self._next_id
         future = self.loop.create_future()
@@ -462,8 +463,11 @@ class AcpProfile:
                         return await asyncio.shield(future)
             hard_deadline = (prompt_deadline if prompt_deadline is not None
                              else self.loop.time() + self.prompt_max_timeout)
-            async with asyncio.timeout_at(min(hard_deadline, self.loop.time() + self.prompt_idle_timeout)) as watchdog:
-                self._prompt_deadlines[sid] = (watchdog, hard_deadline)
+            idle_timeout = self.prompt_idle_timeout
+            if steered:
+                idle_timeout = min(idle_timeout, self.steer_first_response_timeout)
+            async with asyncio.timeout_at(min(hard_deadline, self.loop.time() + idle_timeout)) as watchdog:
+                self._prompt_deadlines[sid] = (watchdog, hard_deadline, steered)
                 return await asyncio.shield(future)
         except AcpSessionError:
             raise
@@ -482,7 +486,11 @@ class AcpProfile:
             if not prompt or not started:
                 raise AcpSessionError("ACP request timed out before prompt submission" if prompt
                                       else "ACP setup request timed out") from None
-            self._prompt_deadlines.pop(sid, None)
+            deadline = self._prompt_deadlines.pop(sid, None)
+            timeout_error = (
+                "ACP steered prompt timed out waiting for provider activity"
+                if deadline and deadline[2] else "ACP prompt timed out"
+            )
             # Keep the original response future registered while cancelling.
             # A late success/negative RPC is terminal and releases the slot.
             try:
@@ -496,8 +504,8 @@ class AcpProfile:
                 self.quarantine_session(sid)
                 if not future.done() and not self.failure:
                     self._late_prompts[request_id] = sid
-                raise AcpSessionError("ACP prompt timed out; cancellation unconfirmed") from None
-            raise AcpSessionError("ACP prompt timed out; terminal response received after deadline") from None
+                raise AcpSessionError(f"{timeout_error}; cancellation unconfirmed") from None
+            raise AcpSessionError(f"{timeout_error}; terminal response received after deadline") from None
         except (BrokenPipeError, ConnectionResetError, OSError):
             if prompt and started:
                 self.quarantine_session(sid)
@@ -513,14 +521,26 @@ class AcpProfile:
             elif not future.cancelled():
                 future.exception()  # retrieve exceptions when timeout raced EOF
 
-    def _note_prompt_activity(self, sid):
+    def _note_prompt_activity(self, sid, method, params):
         if not isinstance(sid, str):
             return
         active = self._prompt_deadlines.get(sid)
         if active is not None:
-            watchdog, hard_deadline = active
-            if not watchdog.expired():
-                watchdog.reschedule(min(hard_deadline, self.loop.time() + self.prompt_idle_timeout))
+            watchdog, hard_deadline, waiting_for_first_response = active
+            if watchdog.expired():
+                return
+            if waiting_for_first_response:
+                # Echoes, usage and configuration updates can arrive while inference is stalled.
+                update = params.get("update")
+                if method != "session/request_permission" and not (
+                    method == "session/update" and isinstance(update, dict)
+                    and update.get("sessionUpdate") in {
+                        "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update",
+                    }
+                ):
+                    return
+                self._prompt_deadlines[sid] = (watchdog, hard_deadline, False)
+            watchdog.reschedule(min(hard_deadline, self.loop.time() + self.prompt_idle_timeout))
 
     async def _read(self):
         try:
@@ -535,7 +555,7 @@ class AcpProfile:
                 if "method" in message:
                     method, params = message["method"], message.get("params") or {}
                     if isinstance(params, dict) and method.startswith("session/"):
-                        self._note_prompt_activity(params.get("sessionId"))
+                        self._note_prompt_activity(params.get("sessionId"), method, params)
                     if "id" in message:
                         # No filesystem/terminal capability advertised. Permission
                         # requests fail closed; unknown client methods are bounded errors.
