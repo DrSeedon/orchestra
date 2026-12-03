@@ -32,6 +32,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.hub_turn_usage import validated_context
 from app.hub_outbox import MAX_OUTBOX_BYTES, OUTBOX_NAME
 from app import publication_secrets
 
@@ -855,7 +856,8 @@ async def read_hub_turn_usage(ssh: HubSsh, thread_id: str, run_ids: list[str]) -
                 return None
             if payload["cache_read_tokens"] + payload["cache_create_tokens"] > payload["input_tokens"]:
                 return None
-            return {**{key: payload[key] for key in fields}, "accuracy": "reported", "cost_usd": 0.0}
+            context = validated_context(payload.get("context_used_tokens"), payload.get("context_max_tokens"))
+            return {**{key: payload[key] for key in fields}, **context, "accuracy": "reported", "cost_usd": 0.0}
     except Exception as exc:
         logger.debug("Hub turn usage unavailable (%s)", type(exc).__name__)
         return None

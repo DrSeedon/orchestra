@@ -117,9 +117,13 @@ async def test_mux_audio_shared_slot_updates_cancel_and_reconnect(home, monkeypa
         writer.write((json.dumps({"id": native["id"], "optionId": None}) + "\n").encode())
         send(writer, 4, "session/cancel", sessionId="kesha-native")
         replies = {reply["id"]: reply for reply in [await message(reader), await message(reader)]}
-        assert replies[3]["result"] == {"stopReason": "cancelled", "accounting": {
-            "input_tokens": 2, "cost_usd": 0.2, "reasoning_tokens": 1,
-        }}
+        assert replies[3]["result"]["stopReason"] == "cancelled"
+        accounting = replies[3]["result"]["accounting"]
+        assert accounting["input_tokens"] == 2
+        assert accounting["cost_usd"] == 0.2
+        assert accounting["reasoning_tokens"] == 1
+        assert accounting["turn_duration_ms"] > 0
+        assert accounting["duration_basis"] == "turn"
         assert replies[4]["result"]["submitted"]
         writer.close()
         await writer.wait_closed()
@@ -226,6 +230,13 @@ async def test_mux_reports_quota_window_before_reserving_turn(home, monkeypatch,
             assert "антибан-стоп" in response["error"]
             assert window in response["error"]
             assert "95%" in response["error"]
+            assert response["accounting"]["turn_duration_ms"] > 0
+            assert response["accounting"]["duration_basis"] == "turn"
+            send(writer, 3, "session/prompt", origin="telegram", model=None, blocks=[])
+            rejected = await message(reader)
+            assert rejected["id"] == 3 and "error" in rejected
+            assert rejected["accounting"]["turn_duration_ms"] > 0
+            assert rejected["accounting"]["duration_basis"] == "turn"
             assert not (home / ".acp-mux-wakes.sqlite3").exists()
         finally:
             writer.close()
@@ -319,7 +330,7 @@ async def test_mux_reasoning_counter_precedes_estimate_and_rebases(home):
     owner = AcpProfile(home)
     conn = acp_mux.Connection(home, None)
     conn.owner, conn.session_id = owner, "native"
-    owner.usage_totals["native"] = {"reasoning_tokens": 40}
+    owner.usage_totals["native"] = {"thinking_tokens": 40}
     conn.turn_thinking_chars = 24
     conn.reported_usage = {"thinking_tokens": 47}
 
@@ -332,3 +343,21 @@ async def test_mux_reasoning_counter_precedes_estimate_and_rebases(home):
     # A report after a missing cumulative sample cannot be assigned to this step.
     assert conn.account({"usage": {"thinking_tokens": 80}})["reasoning_tokens"] == 6
     assert conn.account({"usage": {"thinking_tokens": 83}})["reasoning_tokens"] == 3
+
+
+@pytest.mark.asyncio
+async def test_mux_reasoning_reset_does_not_repeat_primary_tokens_or_cost(home):
+    owner = AcpProfile(home)
+    conn = acp_mux.Connection(home, None)
+    conn.owner, conn.session_id = owner, "native"
+    owner.usage_totals["native"] = dict.fromkeys(
+        ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"), 0,
+    )
+    owner.cost_totals["native"] = 0.0
+    conn.reported_cost = 0.1
+    usage = {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 50}
+    assert conn.account({"usage": {**usage, "thinking_tokens": 21}})["cost_usd"] == 0.1
+    assert conn.account({"usage": {**usage, "thinking_tokens": 3}}) == {
+        "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+        "reasoning_tokens": 3, "cost_usd": 0,
+    }

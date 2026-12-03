@@ -357,7 +357,7 @@ class Connection:
                         raise AcpSessionError("ACP new session identity invalid")
                     bind_session(owner, sid, owner_id, require_unbound=True)
                     owner.usage_totals[sid] = dict.fromkeys(
-                        ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens"), 0)
+                        ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"), 0)
                     owner.cost_totals[sid] = 0.0
                 else:
                     if (owner.capabilities.get("sessionCapabilities") or {}).get("resume") is None:
@@ -422,7 +422,7 @@ class Connection:
         """Report deltas for this native step. A resumed unknown baseline stays unknown."""
         sid, owner = self.session_id, self.owner
         from app.backend_antigravity import (
-            _acp_reasoning_tokens, _acp_usage_snapshot, _estimated_reasoning_tokens,
+            _acp_counter_delta, _acp_reasoning_tokens, _acp_usage_snapshot, _estimated_reasoning_tokens,
             estimate_antigravity_turn_usage,
         )
 
@@ -431,17 +431,13 @@ class Connection:
                   if (value := _cumulative_value(usage.get(key))) is not None}
         reasoning = _acp_reasoning_tokens(usage)
         if reasoning is not None:
-            values["reasoning_tokens"] = reasoning
+            values["thinking_tokens"] = reasoning
         baseline = owner.usage_totals.get(sid)
-        accounting = {}
-        if baseline is not None:
-            accounting = {key: value - baseline[key] if value >= baseline[key] else value
-                          for key, value in values.items() if key in baseline}
+        accounting, totals = _acp_counter_delta(values, baseline)
         if values or baseline is not None:
-            totals = {**(baseline or {}), **values}
-            if reasoning is None:
-                totals.pop("reasoning_tokens", None)
             owner.usage_totals[sid] = totals
+        if "thinking_tokens" in accounting:
+            accounting["reasoning_tokens"] = accounting.pop("thinking_tokens")
         thinking_chars = int(getattr(self, "turn_thinking_chars", 0) or 0)
         accounting.setdefault("reasoning_tokens", _estimated_reasoning_tokens(thinking_chars))
         cost = self.reported_cost
@@ -473,6 +469,18 @@ class Connection:
 
     async def run_prompt(self, rpc_id, params):
         sid, owner = self.session_id, self.owner
+        started = time.monotonic()
+
+        def timing():
+            return {
+                "turn_duration_ms": max(1, round((time.monotonic() - started) * 1000)),
+                "duration_basis": "turn",
+            }
+
+        def send_error(error):
+            # Preserve the existing string error protocol for deployed clients.
+            self.send({"id": rpc_id, "error": error, "accounting": timing()})
+
         try:
             model = params.get("model")
             if not isinstance(model, str) or not MODEL.fullmatch(model):
@@ -531,34 +539,33 @@ class Connection:
                 finally:
                     record_provider_activity("antigravity")
                 self.send({"id": rpc_id, "result": {"stopReason": result.get("stopReason"),
-                                                    "accounting": self.account(result)}})
+                                                    "accounting": {**self.account(result), **timing()}}})
         except asyncio.CancelledError:
             if owner and self.submitted.is_set() and owner.transport_generation == self.prompt_generation:
                 owner.uncertain_sessions.add(sid)
+            if not self.disconnected:
+                send_error("ACP turn interrupted")
             raise
         except Exception as exc:
             from app.antigravity_acp import AcpQuotaCooldownError
             from app.provider_safety import get_antigravity_cooldown
 
             if isinstance(exc, AcpQuotaCooldownError):
-                self.send({"id": rpc_id, "error": str(exc)})
+                send_error(str(exc))
                 return
             if isinstance(exc, AcpSessionError) and "антибан-стоп" in str(exc):
-                self.send({"id": rpc_id, "error": str(exc)})
+                send_error(str(exc))
                 return
             if (cd := get_antigravity_cooldown()) is not None:
-                self.send({"id": rpc_id, "error": cd["message"]})
+                send_error(cd["message"])
                 return
             if isinstance(exc, AcpMuxQuotaStop):
-                self.send({"id": rpc_id, "error": (
-                    f"Antigravity: антибан-стоп по окну {exc.window}. Сработал порог 95% квоты."
-                )})
+                send_error(f"Antigravity: антибан-стоп по окну {exc.window}. Сработал порог 95% квоты.")
                 return
             if not isinstance(exc, AcpError):
                 logger.error("ACP mux prompt failure (%s)", type(exc).__name__)
             uncertain = str(exc) == "uncertain_session" or bool(owner and sid in owner.uncertain_sessions)
-            self.send({"id": rpc_id, "error": "uncertain_session" if uncertain else
-                       "ACP turn refused or interrupted; no prompt replay"})
+            send_error("uncertain_session" if uncertain else "ACP turn refused or interrupted; no prompt replay")
         finally:
             if owner and owner.listeners.get(sid) == self.update:
                 owner.listeners.pop(sid)
