@@ -1352,10 +1352,12 @@ class HubBackend:
         telemetry = dict(telemetry or {})
         reasoning = telemetry.pop("reasoning_tokens", None)
         cost = telemetry.pop("cost_usd", 0.0)
+        context_used = telemetry.pop("context_used_tokens", None)
+        context_max = telemetry.pop("context_max_tokens", None)
         usage = TurnUsage(
             AggregateUsage.normalized(input_includes_cache=True, **(telemetry or {"accuracy": "unknown"})),
-            current_context(None, get_model_spec(self.model).context_length,
-                            unknown_reason="per-turn totals do not measure current context"),
+            current_context(context_used, context_max or get_model_spec(self.model).context_length,
+                            unknown_reason="no current context from the final Hub root turn"),
         )
         ended = time.perf_counter() if ended is None else ended
         elapsed = (None if self._turn_started is None

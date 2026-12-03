@@ -905,3 +905,15 @@ async def test_acp_acknowledged_cancel_accounts_reported_reasoning_once(stand):
 
     next_turn = end(await turn(backend, "WAVE38_USAGE_19")).metadata
     assert next_turn["reasoning_tokens"] == 8
+
+
+@pytest.mark.asyncio
+async def test_acp_reasoning_reset_does_not_repeat_primary_tokens_or_cost(stand):
+    backend = stand.backend()
+    first = end(await turn(backend, "WAVE38_USAGE_21")).metadata
+    assert (first["input_tokens"], first["output_tokens"], first["reasoning_tokens"]) == (100, 20, 21)
+    assert first["cost_usd"] > 0
+    second = end(await turn(backend, "WAVE38_USAGE_3")).metadata
+    assert (second["input_tokens"], second["output_tokens"], second["reasoning_tokens"]) == (0, 0, 3)
+    assert second["cache_read"] == 0
+    assert second["cost_usd"] == 0 and not second["cost_unaccounted"]

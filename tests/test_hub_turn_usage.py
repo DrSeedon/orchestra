@@ -19,7 +19,7 @@ def projection(tmp_path):
             CREATE TABLE orchestration_v2_projection_runs
                 (run_id, thread_id, completed_at, status);
             CREATE TABLE orchestration_v2_projection_run_attempts
-                (run_id, thread_id, attempt_id, provider_thread_id, root_node_id, provider_turn_id, provider);
+                (run_id, thread_id, attempt_id, provider_thread_id, root_node_id, provider_turn_id, provider, attempt_ordinal);
             CREATE TABLE orchestration_v2_projection_provider_turns
                 (run_attempt_id, thread_id, provider_thread_id, node_id, provider_turn_id, status, payload_json);
             CREATE TABLE orchestration_v2_projection_provider_threads
@@ -38,8 +38,8 @@ def projection(tmp_path):
             db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?)", (
                 run, thread, None if run == "active" else "finished", "completed",
             ))
-            db.execute("INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?,?,?)", (
-                run, thread, attempt, native, node, None, "codex",
+            db.execute("INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?,?,?,?)", (
+                run, thread, attempt, native, node, None, "codex", 0,
             ))
             payload = json.dumps({
                 "tokenUsage": {"inputTokens": 1_000_000},
@@ -117,3 +117,43 @@ async def test_hub_turn_delivery_survives_telemetry_transport(result):
     else:
         assert end.metadata["accuracy"] == "unknown"
         assert end.metadata["reasoning_tokens"] is None
+
+
+def test_hub_usage_requires_all_attempts_including_missing_root(projection):
+    with sqlite3.connect(projection) as db:
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_run_attempts VALUES (?,?,?,?,?,?,?,?)",
+            ("first", "thread", "orphan", "native", "root", None, "codex", 1),
+        )
+    assert read_turn_usage(projection, "thread", ["first"]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_context", [{"usedTokens": 370, "maxTokens": 1024}, {"usedTokens": True, "maxTokens": 1024}])
+async def test_hub_context_comes_from_final_linked_root_turn(projection, final_context):
+    from app.hub_workspace import read_hub_turn_usage
+
+    with sqlite3.connect(projection) as db:
+        table = "orchestration_v2_projection_provider_turns"
+        first, final = [json.loads(db.execute(
+            f"SELECT payload_json FROM {table} WHERE thread_id='thread' AND run_attempt_id=? AND node_id='root'",
+            (attempt,),
+        ).fetchone()[0]) for attempt in ("a", "b")]
+        first["tokenUsage"] = {"usedTokens": 50, "maxTokens": 1024}
+        final["tokenUsage"] = final_context
+        db.execute(f"UPDATE {table} SET payload_json=? WHERE thread_id='thread' AND run_attempt_id='a'",
+                   (json.dumps(first),))
+        db.execute(f"UPDATE {table} SET payload_json=? WHERE thread_id='thread' AND run_attempt_id='b' AND node_id='root'",
+                   (json.dumps(final),))
+    collected = read_turn_usage(projection, "thread", ["first", "next"])
+    assert collected["input_tokens"] == 120
+    ssh = SimpleNamespace(run=AsyncMock(return_value=json.dumps(collected).encode()))
+    telemetry = await read_hub_turn_usage(ssh, "thread", ["first", "next"])
+    backend = backend_hub.HubBackend("hub-gpt-6.2-sol", ".")
+    meta = backend._turn_end(True, "end_turn", "", telemetry).metadata
+    assert meta["accuracy"] == "reported"
+    if final_context["usedTokens"] is True:
+        assert not meta["context_known"]
+    else:
+        assert meta["context_known"]
+        assert (meta["context_tokens"], meta["max_tokens"]) == (370, 1024)

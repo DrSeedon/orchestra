@@ -98,6 +98,27 @@ def _acp_reasoning_tokens(usage: dict) -> int | None:
     return value if value is not None else _cumulative_value(usage.get("reasoning_tokens"))
 
 
+_ACP_PRIMARY_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens")
+
+
+def _acp_counter_delta(values: dict, baseline: dict | None) -> tuple[dict, dict]:
+    """Only primary token counters can reset the whole accounting epoch."""
+    previous = baseline or {}
+    reset = any(key in values and values[key] < previous.get(key, 0)
+                for key in _ACP_PRIMARY_COUNTERS)
+    if reset:
+        previous = {}
+    deltas = {
+        key: value - previous[key] if key in previous and value >= previous[key] else value
+        for key, value in values.items() if reset or key in previous
+    }
+    totals = {**previous, **values}
+    for key in ("thinking_tokens", "duration_seconds"):
+        if key not in values:
+            totals.pop(key, None)
+    return deltas, totals
+
+
 def _acp_usage_snapshot(result: dict, streamed: dict | None) -> dict | None:
     terminal = result.get("usage")
     if not isinstance(terminal, dict):
@@ -714,18 +735,7 @@ class AntigravityBackend:
         values = {key: value for key, value in values.items() if value is not None}
         baseline = {key: value for key, raw in self._cumulative.items()
                     if (value := _cumulative_value(raw, integer=key != "duration_seconds")) is not None}
-        # Any decreasing counter marks a new CLI accounting epoch. Rebase the
-        # entire vector together, rather than hiding new spend behind old totals.
-        reset = any(value < baseline.get(key, 0) for key, value in values.items())
-        if reset:
-            baseline = {}
-        deltas = {key: value - baseline.get(key, 0) for key, value in values.items()}
-        self._cumulative = {**baseline, **values}
-        for key in ("thinking_tokens", "duration_seconds"):
-            if key not in values:
-                self._cumulative.pop(key, None)
-            elif not reset and key not in baseline:
-                deltas.pop(key, None)
+        deltas, self._cumulative = _acp_counter_delta(values, baseline)
         return deltas
 
     def _end(self, *, ok=False, reason="error", error=None, usage=None, terminal=None,
@@ -1163,7 +1173,9 @@ class AntigravityBackend:
                         self._owner.remember_model_state(session_id, result)
                         if method == "session/new":
                             self._owner.cost_totals[session_id] = 0.0
-                            self._owner.usage_totals[session_id] = {"thinking_tokens": 0, "duration_seconds": 0}
+                            self._owner.usage_totals[session_id] = dict.fromkeys(
+                                (*_ACP_PRIMARY_COUNTERS, "thinking_tokens", "duration_seconds", "num_turns"), 0,
+                            )
                     await self._select_model()
                     if has_orchestra_mcp:
                         authorize_mcp()

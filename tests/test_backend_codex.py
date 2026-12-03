@@ -1615,7 +1615,7 @@ def test_codex_model_time_subtracts_union_of_long_tool_intervals(monkeypatch):
     without_tools._thread_id = "thread-plain"
     without_tools._active_turn_id = "turn-plain"
     without_tools._active_turn_started_monotonic = 0.0
-    without_tools._thread_usage_total = with_tools._thread_usage_total
+    without_tools._thread_usage_total = with_tools._last_accounted_totals
     without_tools._usage_baseline = with_tools._usage_baseline
     without_tools._last_call_usage = with_tools._last_call_usage
     monkeypatch.setattr(backend_codex.time, "monotonic", lambda: 40.0)
@@ -2700,10 +2700,9 @@ def test_rollout_reasoning_delta_rebase_does_not_bill_reasoning_twice(tmp_path):
     assert (meta["input_tokens"], meta["output_tokens"], meta["reasoning_tokens"]) == (50, 40, 25)
     assert meta["cost_usd"] == pytest.approx((50 * 4 + 40 * 20) / 1_000_000)
 
-    backend._usage_baseline = backend._accounting_totals()
+    backend._begin_turn_accounting()
     snapshot({"input_tokens": 45, "output_tokens": 41},
              {"input_tokens": 45, "output_tokens": 41, "reasoning_tokens": 39})
-    backend._thread_usage_total = None
     meta = backend._turn_completed({"id": "turn-2", "status": "completed"})[-1].metadata
     assert (meta["output_tokens"], meta["reasoning_tokens"]) == (41, 39)
     assert meta["cost_usd"] == pytest.approx((45 * 4 + 41 * 20) / 1_000_000)
@@ -2724,9 +2723,89 @@ def test_codex_completions_can_supply_cumulative_reasoning_without_stream_usage(
     first = completion("turn-1", {
         "input_tokens": 100, "output_tokens": 15, "output_tokens_details": {"reasoning_tokens": 10},
     })
-    backend._usage_baseline = backend._accounting_totals()
+    backend._begin_turn_accounting()
     second = completion("turn-2", {
         "input_tokens": 180, "output_tokens": 35, "reasoning_output_tokens": 16,
     })
     assert first["reasoning_tokens"] == 10
     assert (second["output_tokens"], second["reasoning_tokens"]) == (20, 6)
+
+
+def test_consecutive_rollout_only_turns_read_fresh_totals(tmp_path):
+    backend = CodexBackend(model="gpt-5.6-sol", cwd=str(tmp_path))
+    backend._thread_id = "thread"
+    backend._rollout_path = tmp_path / "rollout.jsonl"
+
+    for index, (input_count, output, reasoning, expected) in enumerate((
+        (100, 60, 10, (100, 60, 10)), (150, 100, 35, (50, 40, 25)),
+    )):
+        backend._begin_turn_accounting()
+        with backend._rollout_path.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": input_count, "output_tokens": output,
+                    "reasoning_output_tokens": reasoning,
+                }},
+            }}) + "\n")
+        meta = backend._turn_completed({"id": str(index), "status": "completed"})[-1].metadata
+        assert (meta["input_tokens"], meta["output_tokens"], meta["reasoning_tokens"]) == expected
+        assert meta["accuracy"] == "reported"
+        assert meta["cost_usd"] == pytest.approx((4 * expected[0] + 20 * expected[1]) / 1_000_000)
+
+
+def test_codex_mixed_direction_reset_is_unaccounted():
+    before = {"input_tokens": 100, "output_tokens": 100, "reasoning_tokens": 60}
+    after = {"input_tokens": 50, "output_tokens": 110, "reasoning_tokens": 80}
+    assert _usage_delta(after, before) is None
+    reset = _usage_delta({**after, "output_tokens": 90}, before)
+    assert (reset["input_tokens"], reset["output_tokens"], reset["reasoning_tokens"]) == (50, 90, 80)
+    backend = CodexBackend(model="gpt-5.6-sol", cwd="/tmp")
+    backend._usage_baseline = before
+    meta = backend._turn_completed({"id": "mixed", "status": "completed", "usage": after})[-1].metadata
+    assert meta["accuracy"] == "unknown"
+    assert meta["cost_unaccounted"] is True
+    assert meta["reasoning_tokens"] is None
+
+
+def test_resumed_codex_without_baseline_does_not_bill_history(tmp_path):
+    backend = CodexBackend(model="gpt-5.6-sol", cwd=str(tmp_path), resume_thread_id="resumed")
+    backend._begin_turn_accounting()
+    first = backend._turn_completed({
+        "id": "first", "status": "completed",
+        "usage": {"input_tokens": 100, "output_tokens": 40, "reasoning_output_tokens": 10},
+    })[-1].metadata
+    assert first["accuracy"] == "unknown" and first["cost_unaccounted"]
+    assert first["reasoning_tokens"] is None
+    backend._begin_turn_accounting()
+    second = backend._turn_completed({
+        "id": "second", "status": "completed",
+        "usage": {"input_tokens": 150, "output_tokens": 60, "reasoning_output_tokens": 15},
+    })[-1].metadata
+    assert (second["input_tokens"], second["output_tokens"], second["reasoning_tokens"]) == (50, 20, 5)
+
+
+def test_codex_lagging_rollout_cannot_replay_previous_turn(tmp_path):
+    backend = CodexBackend(model="gpt-5.6-sol", cwd=str(tmp_path))
+    backend._thread_id = "thread"
+    backend._rollout_path = tmp_path / "rollout.jsonl"
+
+    def snapshot(input_count, output, reasoning):
+        return {"input_tokens": input_count, "output_tokens": output, "reasoning_output_tokens": reasoning}
+
+    def write(usage):
+        backend._rollout_path.write_text(json.dumps({"type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": usage},
+        }}) + "\n")
+
+    backend._begin_turn_accounting()
+    backend._turn_completed({"id": "first", "status": "completed", "usage": snapshot(150, 100, 35)})
+    write(snapshot(100, 60, 10))
+    backend._begin_turn_accounting()
+    write(snapshot(180, 120, 40))
+    current = backend._turn_completed({"id": "second", "status": "completed"})[-1].metadata
+    assert (current["input_tokens"], current["output_tokens"], current["reasoning_tokens"]) == (30, 20, 5)
+    assert current["cost_usd"] == pytest.approx((30 * 4 + 20 * 20) / 1_000_000)
+
+    backend._begin_turn_accounting()
+    stale = backend._turn_completed({"id": "third", "status": "completed"})[-1].metadata
+    assert stale["accuracy"] == "unknown" and stale["cost_unaccounted"]
