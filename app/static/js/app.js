@@ -2604,7 +2604,10 @@ function initHiddenTabsBtn() {
         const dd = document.createElement('div');
         dd.id = 'hidden-tabs-dropdown';
         const rect = btn.getBoundingClientRect();
-        dd.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.bottom + 4}px;z-index:9999;background:rgba(15,23,42,0.95);border:1px solid rgba(71,85,105,0.5);border-radius:8px;padding:4px 0;backdrop-filter:blur(12px);min-width:140px;box-shadow:0 8px 24px rgba(0,0,0,0.4)`;
+        const spaceAbove = Math.max(120, rect.top - 12);
+        const bottomPx = Math.max(8, window.innerHeight - rect.top + 4);
+        const leftPx = Math.max(8, Math.min(rect.left, window.innerWidth - 220));
+        dd.style.cssText = `position:fixed;left:${leftPx}px;bottom:${bottomPx}px;max-height:${spaceAbove}px;overflow-y:auto;z-index:9999;background:rgba(15,23,42,0.95);border:1px solid rgba(71,85,105,0.5);border-radius:8px;padding:4px 0;backdrop-filter:blur(12px);min-width:160px;box-shadow:0 8px 24px rgba(0,0,0,0.4)`;
         document.body.appendChild(dd);
         _renderHiddenTabsDropdown(dd);
         const closeDd = (ev) => { if (!dd.contains(ev.target) && ev.target !== btn) { dd.remove(); document.removeEventListener('click', closeDd); } };
