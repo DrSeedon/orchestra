@@ -10,6 +10,9 @@
   replacement prompt that produces no activity within 45 seconds is cancelled.
   If cancellation cannot be confirmed, the conversation is quarantined so the
   next admitted message can recover safely.
+- **VPS maintenance retains orphaned Antigravity data by age and private backups by
+  distinct content.** The laptop backup also receives verified private and Seedon
+  archives, with resumable transfer and automatic retention.
 
 - **Projects can use an isolated Telegram topic for incident reports.** An
   exact topic route accepts a configured participant list or the private group's
