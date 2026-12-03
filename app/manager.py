@@ -129,6 +129,40 @@ class LockBusy(RuntimeError):
         )
 
 
+class SpawnConflict(ValueError):
+    def __init__(self, message, code, next_action, worker=None):
+        super().__init__(message)
+        self.result = {"code": code, "next_action": next_action}
+        if worker:
+            self.result["existing_worker"] = {"name": worker["name"], "status": worker["status"]}
+
+
+def _name_conflict(name, worker):
+    return SpawnConflict(
+        f"worker '{name}' already exists ({worker['status']}). Use send_message instead",
+        "WORKER_NAME_IN_USE", {"code": "REUSE_WORKER", "tool": "send_message",
+                               "arguments": {"to": name}}, worker,
+    )
+
+
+def _check_spawn_task_owner(identity, scope):
+    from app.db import _conn
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT t.worker_session_id, s.name, s.status FROM tm_tasks t "
+            "LEFT JOIN sessions s ON s.id=t.worker_session_id AND s.scope=? "
+            "WHERE t.id=? AND t.project_id=?",
+            (scope, identity["id"], identity["project_id"]),
+        ).fetchone()
+    if row and row["worker_session_id"] is not None:
+        worker = row if row["name"] else None
+        holder = f" to worker '{worker['name']}'" if worker else ""
+        raise SpawnConflict(
+            f"task #{identity['par_number']} is already assigned{holder}. Create a separate task",
+            "TASK_ALREADY_ASSIGNED", {"code": "CREATE_NEW_TASK", "tool": "task_create"}, worker,
+        )
+
+
 class LifecycleQuarantineError(RuntimeError):
     """A durable task/branch binding blocks delivery until an explicit repair."""
 
@@ -748,9 +782,7 @@ class SessionManager:
         spawn_git_common_dir = ""
         existing = get_session_by_name(name, scope)
         if existing:
-            st = existing.get("status", "?")
-            ctx = existing.get("context_pct", 0) or 0
-            raise ValueError(f"worker '{name}' already exists ({st}, ctx:{ctx}%). Use send_message instead")
+            raise _name_conflict(name, existing)
         if use_worktree and not repo_path:
             raise ValueError("repo_path required when use_worktree=True")
         if use_worktree:
@@ -834,6 +866,12 @@ class SessionManager:
 
         await require_hub_capacity(model)
 
+        task_identity = None
+        if task_id:
+            from app.tm import resolve_scoped_task_identity
+            task_identity = await asyncio.to_thread(resolve_scoped_task_identity, scope, task_id)
+            await asyncio.to_thread(_check_spawn_task_owner, task_identity, scope)
+
         # Резолв базовой ветки worktree по стратегии манифеста (DESIGN §10, B3).
         # Делаем ДО create_worktree, когда pipeline/role/parent_name уже определены.
         if use_worktree and repo_path:
@@ -845,7 +883,6 @@ class SessionManager:
                 allocating_task=planned_initial_turn and not task_id and not is_orch,
             )
 
-        task_identity = None
         allocated_task_id = None
         if planned_initial_turn and not task_id and not is_orch:
             from app.tm import create_task_for_scope, resolve_scoped_task_identity
@@ -857,12 +894,7 @@ class SessionManager:
                 resolve_scoped_task_identity, scope, created.get("par") or str(created["par_number"]),
             )
             allocated_task_id = task_identity["id"]
-            task_id = public_task_ref(task_identity)
-        if task_id:
-            from app.tm import resolve_scoped_task_identity
-            task_identity = await asyncio.to_thread(
-                resolve_scoped_task_identity, scope, task_id,
-            )
+        if task_identity:
             task_id = public_task_ref(task_identity)
 
         # Root orchestrators and Argon agents get a dedicated TG topic so users can message them
@@ -999,6 +1031,13 @@ class SessionManager:
                 )
             except BaseException as publish_error:
                 await compensate_after(publish_error)
+                if isinstance(publish_error, sqlite3.IntegrityError):
+                    owner = get_session_by_name(name, scope)
+                    if owner:
+                        raise _name_conflict(name, owner) from publish_error
+                if task_identity and "is already assigned to worker" in str(publish_error):
+                    await asyncio.to_thread(_check_spawn_task_owner, task_identity, scope)
+                    raise ValueError("task assignment changed; re-read the task before spawning") from publish_error
                 raise
 
             self.sessions[session.id] = session

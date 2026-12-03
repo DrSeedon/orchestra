@@ -115,8 +115,8 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
     "spawn_worker": "Spawn an isolated worktree worker. Follow model routing, use an existing task_id, "
-                    "and reuse delivery_id and inputs after an ambiguous response. Quota may hold delivery.",
-    "send_message": "Trigger an agent turn. Retry ambiguous sends with the same delivery_id and inputs. "
+                    "pass owned_dirs as a native array of strings and reuse delivery_id and inputs after an ambiguous response. Quota may hold delivery.",
+    "send_message": "Trigger an agent turn. Omit optional UUID delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. Retry ambiguous sends with the same delivery_id and inputs. "
                     "Quota holds are durable. kind=blocked|out_of_scope|false_premise requests a decision.",
     "search_logs": "Search project conversation by case-insensitive regex, dates (YYYY-MM-DD) and optional "
                    "kinds. Use get_log_context on hits. Narrow dates if scan_truncated.",
@@ -814,7 +814,7 @@ def _response_error(
         retry_after_seconds=retry_after,
         outcome_unknown=outcome_unknown,
         details=details,
-        result=body.get("result") or (body if delivery_id else None),
+        result=body.get("result") or (body if delivery_id or "readiness" in body else None),
     )
 
 
@@ -1377,6 +1377,8 @@ async def _resume_cut_off_spawn(
             json={"scope": scope, "delivery_id": delivery_id, "task": task},
         )
     except ApiToolError as verdict:
+        if verdict.code == "SPAWN_DELIVERY_ID_MISMATCH" and cause.code == "WORKER_NAME_IN_USE":
+            raise cause from verdict
         if verdict.status == 404 and cut_off:
             cause.details["next_action"] = {
                 "code": "RETRY_SPAWN_SAME_DELIVERY_ID",
@@ -1424,6 +1426,23 @@ async def _resume_cut_off_spawn(
         raise verdict from cause
 
 
+def _owned_dirs_array(value: list[str] | str | None) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ApiToolError(
+            code="invalid_argument",
+            message='owned_dirs must be an array of strings, e.g. ["app", "tests"]',
+            details={"field": "owned_dirs"},
+        )
+    return value
+
+
 @mcp.tool()
 async def spawn_worker(name: str, task: str, repo_path: str,
                        model: str,
@@ -1433,12 +1452,12 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        base_branch: str = "",
                        role: str = "worker",
                        mcp_servers: str = "",
-                       owned_dirs: str = "",
+                       owned_dirs: list[str] | str | None = None,
                        tg_topic: bool = False,
                        delivery_id: str = "",
                        disabled_tools: list[str] | None = None,
                        model_reason: str = "") -> str:
-    """Spawn a worker in an isolated git worktree. model is required: follow your model-routing rules. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Local agy-hydrogen and agy-flash serve one-shot VPS tasks. Use agy-sonnet or agy-opus for complex work while 3p-weekly usage is below 70%. Local Antigravity work is event-driven. Protected local luna retains its reason requirement. If the selected route is unavailable, report the blocker or wait; no native, model or API fallback. task_id must be an existing task_create reference, exclusively bound to this worker; invalid/busy ids reject the spawn. Empty base_branch uses pipeline parent/main strategy; ambiguity requires an explicit local branch. mcp_servers is a JSON object merged with defaults, excluding the orchestra key; survives restart. owned_dirs is a JSON array of advisory work areas, not an edit allowlist; overlaps are allowed. disabled_tools lists exact Orchestra names, adds to role bans and persists. tg_topic enables a dedicated Telegram topic. delivery_id is a UUID and preserves initial-delivery identity: if the outcome is ambiguous, repeat the same spawn_worker call with the same delivery_id and inputs. The existing worker and task receipt are returned without a duplicate. A closed quota gate refuses creation before worktree/session/task allocation. If the gate closes after creation, the initial task is held durably until it opens."""
+    """Spawn a worker in an isolated git worktree. model is required: follow your model-routing rules. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Local agy-hydrogen and agy-flash serve one-shot VPS tasks. Use agy-sonnet or agy-opus for complex work while 3p-weekly usage is below 70%. Local Antigravity work is event-driven. Protected local luna retains its reason requirement. If the selected route is unavailable, report the blocker or wait; no native, model or API fallback. task_id must be an existing task_create reference, exclusively bound to this worker; invalid/busy ids reject the spawn. Empty base_branch uses pipeline parent/main strategy; ambiguity requires an explicit local branch. mcp_servers is a JSON object merged with defaults, excluding the orchestra key; survives restart. owned_dirs is a native array of strings (legacy JSON strings accepted) for advisory work areas, not an edit allowlist; overlaps are allowed. disabled_tools lists exact Orchestra names, adds to role bans and persists. tg_topic enables a dedicated Telegram topic. delivery_id is a UUID and preserves initial-delivery identity: if the outcome is ambiguous, repeat the same spawn_worker call with the same delivery_id and inputs. The existing worker and task receipt are returned without a duplicate. A closed quota gate refuses creation before worktree/session/task allocation. If the gate closes after creation, the initial task is held durably until it opens."""
     if not model:
         raise ApiToolError(
             code="invalid_argument",
@@ -1491,24 +1510,8 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                 message=f"mcp_servers is not valid JSON: {e}",
                 details={"field": "mcp_servers"},
             ) from e
-    if owned_dirs:
-        import json
-        try:
-            parsed = json.loads(owned_dirs)
-            if isinstance(parsed, list):
-                body["owned_dirs"] = parsed
-            else:
-                raise ApiToolError(
-                    code="invalid_argument",
-                    message="owned_dirs must be a JSON array",
-                    details={"field": "owned_dirs"},
-                )
-        except json.JSONDecodeError as e:
-            raise ApiToolError(
-                code="invalid_argument",
-                message=f"owned_dirs is not valid JSON: {e}",
-                details={"field": "owned_dirs"},
-            ) from e
+    if owned_dirs is not None:
+        body["owned_dirs"] = _owned_dirs_array(owned_dirs)
     if task_id:
         body["task_id"] = task_id
     if description:
@@ -1713,7 +1716,7 @@ def _read_message_file(file_path: str) -> tuple[str, int]:
 async def send_message(
     to: str, message: str, delivery_id: str = "", file_path: str = "", kind: str = "",
 ) -> str:
-    """Send a message to an agent and trigger a turn. Terminal delivery failures wake the sender automatically. If this call's outcome is ambiguous, repeat the same send_message call with the same delivery_id. A quota-blocked message is held durably and sent in order when the gate opens; cancel_message_delivery withdraws it. kind: empty, or blocked|out_of_scope|false_premise when you cannot continue without the recipient's decision — a busy orchestrator then reads it at once instead of at its turn end."""
+    """Send a message to an agent and trigger a turn. Terminal delivery failures wake the sender automatically. Omit the optional UUID string delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. If this call's outcome is ambiguous, repeat the same send_message call with the same delivery_id. A quota-blocked message is held durably and sent in order when the gate opens; cancel_message_delivery withdraws it. kind: empty, or blocked|out_of_scope|false_premise when you cannot continue without the recipient's decision — a busy orchestrator then reads it at once instead of at its turn end."""
     # A message to oneself wakes a new turn that repeats the same call: the reestr
     # stand's GigaChat orchestrator looped 32 times in 4 minutes (V-636).
     if to.strip() == (WORKER_NAME or ROLE):
@@ -1762,13 +1765,12 @@ async def send_message(
     try:
         result = await _api("POST", f"/api/sessions/{to}/send", json=payload)
     except ApiToolError as cause:
+        cause.details["delivery_id"] = delivery_id
         if not cause.outcome_unknown:
             raise
         try:
             status = await _api("GET", _message_delivery_status_path(delivery_id))
         except ApiToolError as status_error:
-            if status_error.details.get("method") == "POST":
-                raise cause from status_error
             raise _ambiguous_message_delivery_error(
                 cause, delivery_id, status_error=status_error,
             ) from cause
@@ -1785,8 +1787,8 @@ async def send_message(
         )
     parent = result.get("parent_name", "") if isinstance(result, dict) else ""
     if parent and parent != WORKER_NAME:
-        return f"Message sent to '{to}'\n⚠️ This worker belongs to '{parent}'. Consider messaging '{parent}' instead."
-    return f"Message sent to '{to}'"
+        return f"Message sent to '{to}'; delivery_id={delivery_id}\n⚠️ This worker belongs to '{parent}'. Consider messaging '{parent}' instead."
+    return f"Message sent to '{to}'; delivery_id={delivery_id}"
 
 
 def _is_message_delivery_receipt(value: Any, delivery_id: str) -> bool:
@@ -2418,13 +2420,26 @@ async def temp_rule_list(include_inactive: bool = False) -> str:
         for r in result)
 
 
+def _rule_identifier(rule_id: str | None, alias: str | None) -> str:
+    if rule_id is not None and alias is not None and rule_id != alias:
+        raise ApiToolError(code="invalid_argument", message="Conflicting rule_id and id")
+    identifier = rule_id or alias
+    if not identifier:
+        raise ApiToolError(code="invalid_argument", message="Supply rule_id or id")
+    if identifier in {".", ".."} or any(char in identifier for char in "/?#%\\"):
+        raise ApiToolError(code="invalid_argument", message="Invalid rule identifier")
+    return identifier
+
+
 @mcp.tool()
 async def temp_rule_update(
-    rule_id: str, expires_at: str = "", keep: bool = False,
+    rule_id: str | None = None, expires_at: str = "", keep: bool = False,
     text: str | None = None, reason: str | None = None,
     targets: list[str] | None = None, mode: str | None = None,
+    id: str | None = None,
 ) -> str:
     """Orchestrators only. Edit a rule in place, preserving its id. Omitted text, reason, targets and mode stay unchanged. Text and reason must be non-empty; targets follow temp_rule_set. Extend expires_at (ISO UTC), or use keep=true / mode=permanent to clear its deadline. Modes expires/review require a date (the existing date is reused when available); permanent forbids a supplied date. Only your project's rules may be edited; only the Orchestra project orchestrator may edit all-project rules."""
+    rule_id = _rule_identifier(rule_id, id)
     fields = {"expires_at": expires_at, "keep": keep}
     fields.update({key: value for key, value in {
         "text": text, "reason": reason, "targets": targets, "mode": mode,
@@ -2434,9 +2449,10 @@ async def temp_rule_update(
 
 
 @mcp.tool()
-async def temp_rule_remove(rule_id: str) -> str:
+async def temp_rule_remove(rule_id: str | None = None, id: str | None = None) -> str:
     """Orchestrators only. Remove a temporary rule at once; it leaves the targeted agents' prompts from their next turn."""
-    result = await _api("DELETE", f"/api/temp-rules/{rule_id}")
+    rule_id = _rule_identifier(rule_id, id)
+    await _api("DELETE", f"/api/temp-rules/{rule_id}")
     return f"Rule {rule_id} removed"
 
 
@@ -2461,7 +2477,20 @@ async def restart_orchestra(reason: str = "") -> str:
 @mcp.tool()
 async def kill_worker(name: str, force: bool = False) -> str:
     """Stop and archive a worker. Blocked if worker has uncommitted changes or unmerged commits — pass force=True to override."""
-    result = await _api("DELETE", f"/api/sessions/{name}", params={"scope": SCOPE, "force": str(force).lower()})
+    try:
+        result = await _api("DELETE", f"/api/sessions/{name}", timeout=90,
+                            params={"scope": SCOPE, "force": str(force).lower()})
+    except ApiToolError as error:
+        if error.outcome_unknown or error.details.get("request_not_sent"):
+            check = (
+                f"Call get_worker_info(name={json.dumps(name)}) in this scope. "
+                "A 404 means no active worker by that name. If present, recheck status "
+                "and identity before retrying archive."
+            )
+            error.details["next_action"] = {"code": "CHECK_ARCHIVE_STATUS", "message": check}
+            outcome = "Archive outcome unknown" if error.outcome_unknown else "Archive request not sent"
+            error.message = f"{outcome}. {check} ({error.message})"
+        raise
     if isinstance(result, dict) and result.get("error"):
         return f"Kill failed: {result['error']}"
     return f"Worker '{name}' stopped and archived."
@@ -2583,7 +2612,7 @@ async def send_file(
     as_document: bool = False,
     event_id: str = "",
 ) -> str:
-    """Queue a local file for durable Telegram delivery. Terminal delivery failures wake the sender automatically. If this call's outcome is ambiguous, repeat send_file with the same event_id and inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); images above 10 485 760 bytes become documents; MP4 is sent as video with document fallback; as_document forces a document."""
+    """Queue a local file for durable Telegram delivery. Terminal delivery failures wake the sender automatically. Omit the optional UUID string delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. If this call's outcome is ambiguous, repeat send_file with the same event_id and inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); images above 10 485 760 bytes become documents; MP4 is sent as video with document fallback; as_document forces a document."""
     event_id = event_id.strip() if isinstance(event_id, str) else ""
     if not event_id:
         event_id = str(uuid.uuid4())
@@ -2648,7 +2677,7 @@ async def send_files(
     as_document: bool = False,
     event_id: str = "",
 ) -> str:
-    """Queue an ordered batch for durable Telegram album delivery. Terminal delivery failures wake the sender automatically. If this call's outcome is ambiguous, repeat send_files with the same event_id and inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); albums hold up to 10 files of one kind and longer/mixed batches split automatically; as_document forces documents."""
+    """Queue an ordered batch for durable Telegram album delivery. Terminal delivery failures wake the sender automatically. Omit the optional UUID string delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. If this call's outcome is ambiguous, repeat send_files with the same event_id and inputs. Local Bot API documents allow up to 2000 MB (200 MB verified); albums hold up to 10 files of one kind and longer/mixed batches split automatically; as_document forces documents."""
 
     if (
         not isinstance(paths, list)
@@ -3531,7 +3560,9 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
     result = await _api("GET", f"/api/sessions/{name}/wip",
                         params={"scope": SCOPE, "base_ref": base_ref})
     if isinstance(result, dict) and result.get("error"):
-        return f"WIP check failed: {result['error']}"
+        return f"WIP check failed: {result['error']}" + (
+            "\nMerge readiness: " + json.dumps(result["readiness"]) if result.get("readiness") else ""
+        )
     if not isinstance(result, dict):
         return f"WIP result: {result}"
     uncommitted = result.get("uncommitted", [])
@@ -3551,6 +3582,8 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
     effective_base = result.get("base_ref") or base_ref or "persisted base"
     ctx_str = f" | ctx:{ctx}% | {status}" if ctx else f" | {status}"
     review_summary = result.get("review")
+    if result.get("readiness"):
+        lifecycle_line += "Merge readiness: " + json.dumps(result["readiness"]) + "\n"
     if isinstance(review_summary, dict):
         lifecycle_line += "Work review (advisory; not a merge permit): " + json.dumps(review_summary, ensure_ascii=False) + "\n"
         lifecycle_line += "Accept exact expected_head=" + str(result.get("worker_head") or "") + " with an acceptance_note.\n"
@@ -3641,14 +3674,11 @@ async def update_worker_description(name: str, description: str) -> str:
 
 
 @mcp.tool()
-async def set_worker_owned_dirs(name: str, owned_dirs: str) -> str:
-    """Update an idle worker's advisory work areas without changing task or branch. owned_dirs is a JSON array; [] clears it. Overlaps are allowed; coordinate edits. Running/waiting workers are refused. Stored dirs and the prompt block update together for the next turn. For a new task use switch_worker_branch."""
-    try:
-        parsed = json.loads(owned_dirs) if owned_dirs.strip() else []
-    except (TypeError, ValueError) as error:
-        return f"Ownership change failed: owned_dirs is not valid JSON: {error}"
-    if not isinstance(parsed, list):
-        return "Ownership change failed: owned_dirs must be a JSON array"
+async def set_worker_owned_dirs(name: str, owned_dirs: list[str] | str | None = None) -> str:
+    """Update an idle worker's advisory work areas without changing task or branch. Supply owned_dirs as a native array of strings (legacy JSON strings accepted); [] clears it. Overlaps are allowed; coordinate edits. Running/waiting workers are refused. Stored dirs and the prompt block update together for the next turn. For a new task use switch_worker_branch."""
+    if owned_dirs is None:
+        return "Ownership unchanged. Supply owned_dirs to replace it; [] clears ownership."
+    parsed = _owned_dirs_array(owned_dirs)
     result = await _api("POST", f"/api/sessions/{name}/owned-dirs",
                         json={"scope": SCOPE, "owned_dirs": parsed})
     if isinstance(result, dict) and result.get("error"):
