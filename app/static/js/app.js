@@ -431,8 +431,6 @@ let _chatTimelineObserver = null;
 let _chatAnswersOnly = false;
 let _chatTimelineSizeObserver = null;
 let _chatTimelineHeightRaf = 0;
-// Ниже метка перестаёт быть кликабельной мишенью; на длинной ленте пол ужимается
-// пропорционально, потому что сумма полов не может превысить дорожку.
 const CHAT_MARKER_MIN_PX = 3;
 
 const NOTIFY_USER_TOOL = 'mcp__orchestra__notify_user';
@@ -656,45 +654,129 @@ function _addChatTimelineMarker(node) {
         track.prepend(marker);
     }
     node._chatTimelineMarker = marker;
-    _chatTimelineSizeObserver?.observe(node);
 }
 
 function _removeChatTimelineMarker(node) {
     const marker = node?._chatTimelineMarker;
     if (!marker) return;
-    _chatTimelineSizeObserver?.unobserve(node);
     marker.remove();
     node._chatTimelineMarker = null;
 }
 
-// Полоса — миникарта ленты: доля метки равна доле высоты её сообщения. Вес берём с
-// ОТРИСОВАННОГО узла, а не с длины текста — таблица и картинка занимают экран, а
-// символов в них мало. Раздаёт доли сам флексбокс, нам довольно выставить grow.
 function _syncChatTimelineHeights() {
     const chat = $('#chat');
     const track = $('#chat-timeline-track');
     if (!chat || !track) return;
-    const sized = [];
-    let total = 0;
-    for (const node of chat.children) {          // сперва читаем все высоты,
-        const marker = node._chatTimelineMarker; // потом пишем — иначе layout thrashing
+    const trackHeight = track.getBoundingClientRect().height;
+    const scrollHeight = chat.scrollHeight;
+    if (!trackHeight || !scrollHeight) return;
+    const chatTop = chat.getBoundingClientRect().top + chat.clientTop - chat.scrollTop;
+    const scale = trackHeight / scrollHeight;
+    const spans = [];
+    // Read every message before writing marker styles to avoid repeated layouts.
+    for (const node of chat.children) {
+        const marker = node._chatTimelineMarker;
         if (!marker) continue;
-        if (_chatAnswersOnly && marker.dataset.chatAnswer !== '1') continue;
-        const height = node.offsetHeight;
-        sized.push([marker, height]);
-        total += height;
+        if (!node.offsetHeight || (_chatAnswersOnly && marker.dataset.chatAnswer !== '1')) {
+            spans.push({marker, hidden: true});
+            continue;
+        }
+        const rect = node.getBoundingClientRect();
+        const top = Math.max(0, Math.min(trackHeight, (rect.top - chatTop) * scale));
+        const height = Math.min(trackHeight - top, Math.max(CHAT_MARKER_MIN_PX, rect.height * scale));
+        spans.push({marker, hidden: false, top, height});
     }
-    if (!sized.length) return;
-    const trackHeight = track.clientHeight;
-    if (trackHeight > 0) {
-        track.style.setProperty('--chat-marker-min',
-            `${Math.min(CHAT_MARKER_MIN_PX, trackHeight / sized.length).toFixed(2)}px`);
+    let visibilityChanged = false;
+    for (const {marker, hidden, top, height} of spans) {
+        if (marker.hidden !== hidden) {
+            marker.hidden = hidden;
+            visibilityChanged = true;
+        }
+        if (hidden) continue;
+        marker.style.top = `${top}px`;
+        marker.style.height = `${height}px`;
     }
-    for (const [marker, height] of sized) {
-        // Лента скрыта (все высоты нули) — раздаём поровну, иначе полоса схлопнется в полы.
-        // Доли не нормируем: при сумме grow < 1 флексбокс раздал бы лишь её часть дорожки.
-        marker.style.flexGrow = total > 0 ? height : 1;
-    }
+    if (visibilityChanged) _syncChatTimelineControls();
+    _syncChatTimelineViewport(chat, track);
+}
+
+function _syncChatTimelineViewport(chat, track) {
+    const viewport = track.querySelector('.chat-timeline-viewport');
+    if (!viewport) return;
+    const {scrollHeight, clientHeight, scrollTop} = chat;
+    viewport.style.top = `${scrollHeight ? scrollTop / scrollHeight * 100 : 0}%`;
+    viewport.style.height = `${scrollHeight ? Math.min(100, clientHeight / scrollHeight * 100) : 100}%`;
+}
+
+function _initChatTimelineTrack(chat, track) {
+    const viewport = document.createElement('div');
+    viewport.className = 'chat-timeline-viewport';
+    viewport.setAttribute('aria-hidden', 'true');
+    track.append(viewport);
+
+    let viewportRaf = 0;
+    chat.addEventListener('scroll', () => {
+        if (viewportRaf) return;
+        viewportRaf = requestAnimationFrame(() => {
+            viewportRaf = 0;
+            _syncChatTimelineViewport(chat, track);
+        });
+    }, {passive: true});
+
+    const scrub = (clientY, offset) => {
+        const rect = track.getBoundingClientRect();
+        if (!rect.height) return;
+        _cancelChatTimelineFollow();
+        chat.scrollTop = (clientY - rect.top) / rect.height * chat.scrollHeight - offset;
+        _atBottomCache = null;
+        _syncChatJumpButton();
+    };
+    let gesture = null;
+    track.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || gesture || chat.scrollHeight <= chat.clientHeight) return;
+        const rect = track.getBoundingClientRect();
+        if (!rect.height) return;
+        const marker = event.target.closest('.chat-timeline-marker');
+        const centerOffset = chat.clientHeight / 2;
+        const grabOffset = (event.clientY - rect.top) / rect.height * chat.scrollHeight - chat.scrollTop;
+        const insideViewport = grabOffset >= 0 && grabOffset <= chat.clientHeight;
+        gesture = {
+            id: event.pointerId,
+            marker,
+            startY: event.clientY,
+            offset: insideViewport ? grabOffset : centerOffset,
+            scrubbing: !marker && !insideViewport,
+        };
+        track.setPointerCapture(gesture.id);
+        if (gesture.scrubbing) scrub(event.clientY, gesture.offset);
+    });
+    track.addEventListener('pointermove', event => {
+        if (gesture?.id !== event.pointerId) return;
+        if (!gesture.scrubbing) {
+            if (Math.abs(event.clientY - gesture.startY) < 4) return;
+            gesture.scrubbing = true;
+        }
+        scrub(event.clientY, gesture.offset);
+    });
+    const finish = event => {
+        if (gesture?.id !== event.pointerId) return;
+        const {marker, scrubbing, offset} = gesture;
+        gesture = null;
+        if (event.type === 'pointerup') {
+            if (marker && !scrubbing) {
+                // Capture keeps the release on the track, so activate the tapped button here.
+                marker.click();
+                return;
+            }
+            scrub(event.clientY, scrubbing ? offset : chat.clientHeight / 2);
+        } else if (!scrubbing) return;
+        _chatFollow = _chatAtBottom(chat);
+        if (_chatFollow) _collapseLoadedArchiveAtBottom(chat);
+        _syncChatJumpButton();
+    };
+    track.addEventListener('pointerup', finish);
+    track.addEventListener('pointercancel', finish);
+    track.addEventListener('lostpointercapture', finish);
 }
 
 function _scheduleChatTimelineHeights() {
@@ -715,7 +797,7 @@ function _syncChatTimelineControls() {
         ['is-final', '#chat-final-count', '#chat-final-prev', '#chat-final-next', '🏁'],
     ]) {
         const total = track ? [...track.querySelectorAll(`.${cls}`)]
-            .filter(marker => !_chatAnswersOnly || marker.dataset.chatAnswer === '1').length : 0;
+            .filter(marker => !marker.hidden && (!_chatAnswersOnly || marker.dataset.chatAnswer === '1')).length : 0;
         const count = $(countId);
         if (count) count.textContent = `${label} ${total}`;
         for (const id of [prevId, nextId]) {
@@ -730,13 +812,17 @@ function _syncChatTimelineControls() {
     if (finalNav) finalNav.classList.toggle('hidden', !track?.querySelector('.is-final'));
 }
 
-function _jumpChatTimelineNode(node, marker) {
-    if (!node?.isConnected) return;
-    if (_chatAnswersOnly && !_isChatTimelineAgentText(node)) return;
+function _cancelChatTimelineFollow() {
     clearTimeout(window._scrollResetTimer);
     scrollAfterLoad = false;
     _pendingChatRestore = null;
     _chatFollow = false;
+}
+
+function _jumpChatTimelineNode(node, marker) {
+    if (!node?.isConnected || !node.offsetHeight) return;
+    if (_chatAnswersOnly && !_isChatTimelineAgentText(node)) return;
+    _cancelChatTimelineFollow();
     $('#chat-timeline-track')?.querySelector('.is-active')?.classList.remove('is-active');
     marker?.classList.add('is-active');
     node.scrollIntoView({block: 'center', behavior: 'smooth'});
@@ -745,7 +831,7 @@ function _jumpChatTimelineNode(node, marker) {
 
 function _jumpChatTimelineKind(markerClass, direction) {
     const markers = [...document.querySelectorAll(`#chat-timeline-track .${markerClass}`)]
-        .filter(marker => !_chatAnswersOnly || marker.dataset.chatAnswer === '1');
+        .filter(marker => !marker.hidden && (!_chatAnswersOnly || marker.dataset.chatAnswer === '1'));
     if (!markers.length) return;
     const active = markers.findIndex(marker => marker.classList.contains('is-active'));
     const index = active < 0
@@ -794,14 +880,32 @@ function initChatTimeline() {
     // Заводим ДО первого прохода по детям, иначе уже существующие узлы останутся без наблюдения.
     // Ловит и раскрытие/сворачивание, и догрузку картинки, и перенос текста при смене ширины.
     _chatTimelineSizeObserver = new ResizeObserver(_scheduleChatTimelineHeights);
-    for (const node of chat.children) _addChatTimelineMarker(node);
+    _chatTimelineSizeObserver.observe(chat);
+    const track = $('#chat-timeline-track');
+    if (track) {
+        _initChatTimelineTrack(chat, track);
+        _chatTimelineSizeObserver.observe(track);
+    }
+    chat.addEventListener('load', _scheduleChatTimelineHeights, true);
+    for (const node of chat.children) {
+        _addChatTimelineMarker(node);
+        _chatTimelineSizeObserver.observe(node, {box: 'border-box'});
+    }
     _recomputeChatTimelineFinals();
     _syncChatTimelineControls();
     _scheduleChatTimelineHeights();
     _chatTimelineObserver = new MutationObserver(records => {
         for (const record of records) {
-            for (const node of record.removedNodes) if (node.nodeType === Node.ELEMENT_NODE) _removeChatTimelineMarker(node);
-            for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) _addChatTimelineMarker(node);
+            for (const node of record.removedNodes) {
+                if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                _chatTimelineSizeObserver.unobserve(node);
+                _removeChatTimelineMarker(node);
+            }
+            for (const node of record.addedNodes) {
+                if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                _addChatTimelineMarker(node);
+                _chatTimelineSizeObserver.observe(node, {box: 'border-box'});
+            }
         }
         _recomputeChatTimelineFinals();
         _syncChatTimelineControls();
