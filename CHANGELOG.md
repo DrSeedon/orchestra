@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Antigravity releases steered turns when the provider stops responding.** A
+  replacement prompt that produces no activity within 45 seconds is cancelled.
+  If cancellation cannot be confirmed, the conversation is quarantined so the
+  next admitted message can recover safely.
+
 - **Projects can use an isolated Telegram topic for incident reports.** An
   exact topic route accepts a configured participant list or the private group's
   current members, with diagnostics and structured replies from the project orchestrator.
