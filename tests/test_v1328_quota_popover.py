@@ -1,9 +1,10 @@
-"""V-1328: three focused quota charts above details, with no overflow."""
+"""Focused quota charts fit above details, including a week of 5h windows."""
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import expect
@@ -11,7 +12,7 @@ from playwright.sync_api import expect
 from tests.test_frontend import _goto_dashboard, dashboard_browser  # noqa: F401
 from tests.test_t344_quota_lines_browser import _bucket, _lane, _payload
 
-SHOTS = Path(__file__).resolve().parents[1] / ".orchestra" / "tasks" / "V-1328"
+SHOTS = Path(__file__).resolve().parents[1] / ".orchestra" / "tasks" / "V-1331"
 POOLS = (
     ("gemini", "antigravity_gemini", "agy_gemini", "Gemini", 60, "01_gemini.png"),
     ("3p", "antigravity_3p", "agy_3p", "Claude/3P", 70, "02_3p.png"),
@@ -29,8 +30,14 @@ def _mock_usage(page):
     usage = {"antigravity": {}, "antigravity_5h": {}, "orchestra": {},
              "openrouter": {"available": True, "daily": {"count": 2, "limit": 1000},
                             "minute": {"count": 0, "limit": 20}}}
-    rows = [{"ts": (now - timedelta(minutes=lag)).isoformat(), "providers": {}}
-            for lag in (30, 25, 20, 15, 10, 5, 0)]
+    # Keep data beyond the visible week and a 3.5h outage inside one 5h window.
+    rows = []
+    for lag in range(180 * 60, -1, -15):
+        if 79 * 60 < lag < 82.5 * 60:
+            continue
+        if lag == 15:
+            lag = 20  # A single delayed measurement should still join the solid line.
+        rows.append({"ts": (now - timedelta(minutes=lag)).isoformat(), "providers": {}})
 
     def window(key, minutes, reset_in, utilization):
         starts = now + timedelta(minutes=reset_in - minutes)
@@ -51,8 +58,8 @@ def _mock_usage(page):
             samples = [(now - timedelta(hours=lag), used)
                        for lag, used in zip((84, 72, 60, 48, 36, 24, 12, 0), (1, 4, 9, 15, 20, 28, 33, 40))]
         else:
-            samples = [(datetime.fromisoformat(row["ts"]), item["utilization"] - (len(rows) - i - 1) * 2)
-                       for i, row in enumerate(rows)]
+            samples = [(now - timedelta(minutes=lag), item["utilization"] - lag / 15)
+                       for lag in (30, 20, 0)]
         for at, used in samples:
             ts = at.timestamp()
             points.append({"ts": at.isoformat(), "progress": (ts - start) / (reset - start),
@@ -94,22 +101,40 @@ def _mock_usage(page):
         else:
             week_bucket["reference_windows"] = [short]
             usage[bucket_id] = {short_key: short, weekly_key: weekly}
-        for i, row in enumerate(rows):
-            delta = (len(rows) - i - 1) * 2
+        reset = datetime.fromisoformat(short["resets_at"])
+        for row in rows:
+            at = datetime.fromisoformat(row["ts"])
+            cycles_back = (int((reset - at).total_seconds()) - 1) // (5 * 3600)
+            starts = reset - timedelta(hours=5 * (cycles_back + 1))
+            progress = (at - starts).total_seconds() / (5 * 3600)
+            peak = (42 + (cycles_back * 17 + cap) % 46) * (0.65 if starts.hour < 5 else 1)
+            used = round(peak * progress ** 0.85, 1)
+            if cycles_back == 0:
+                used = round(short["utilization"] * (progress / short["progress"]) ** 0.85, 1)
             row["providers"][bucket_id] = {
                 "label": label,
-                "windows": [{**item, "utilization": item["utilization"] - delta}
-                            for item in (short, weekly)],
+                "windows": [{**short, "starts_at": starts.isoformat(),
+                             "resets_at": (starts + timedelta(hours=5)).isoformat(),
+                             "utilization": used}, weekly],
             }
 
     usage["grok"] = {"primary": window("primary", 10080, 5040, 25)}
-    history = {"step_minutes": 5, "oldest_ts": rows[0]["ts"], "rows": rows}
-    responses = {"/api/usage": usage, "/api/usage/quota-map": payload,
-                 "/api/usage/history": history}
+    # A grid row carried into the outage is still the earlier observation.
+    carry_ts = (now - timedelta(hours=82.5)).isoformat()
+    carry = next(row for row in rows if row["ts"] == carry_ts)
+    rows.append({**carry, "ts": (now - timedelta(hours=81.5)).isoformat(), "sample_ts": carry_ts})
+    rows.sort(key=lambda row: row["ts"])
+    responses = {"/api/usage": usage, "/api/usage/quota-map": payload}
 
     def serve_usage(route):
-        path = urlsplit(route.request.url).path
-        if path in responses:
+        request = urlsplit(route.request.url)
+        path = request.path
+        if path == "/api/usage/history":
+            hours = int(parse_qs(request.query).get("hours", ["24"])[0])
+            cutoff = (now - timedelta(hours=hours)).isoformat()
+            route.fulfill(json={"step_minutes": 15, "oldest_ts": rows[0]["ts"],
+                                "rows": [row for row in rows if row["ts"] >= cutoff]})
+        elif path in responses:
             route.fulfill(json=responses[path])
         else:
             route.fallback()
@@ -124,7 +149,9 @@ def _assert_fits(popover, width, height):
             const text = label.getBoundingClientRect();
             const svg = label.ownerSVGElement.getBoundingClientRect();
             return text.width && (text.left < Math.max(left, svg.left) - 2
-                || text.right > Math.min(right, svg.right) + 2);
+                || text.right > Math.min(right, svg.right) + 2
+                || text.top < Math.max(top, svg.top) - 2
+                || text.bottom > Math.min(bottom, svg.bottom) + 2);
         }).map(label => label.textContent);
         const overflow = [el, ...el.querySelectorAll('*')].filter(node =>
             node instanceof HTMLElement && node.clientWidth && node.clientHeight
@@ -176,11 +203,43 @@ def test_provider_quota_popover(dashboard_browser, width, height, focus, bucket,
         for chart in (short, timeline, fill):
             expect(chart).to_be_visible()
             assert chart.bounding_box()["y"] < details.bounding_box()["y"]
-        expect(short.locator("line[data-ql-5h-history]").first).to_be_visible()
+        threshold = short.locator(f'[data-ql-5h-threshold="{cap}"]')
+        expect(threshold).to_be_attached()
+        assert threshold.get_attribute("y1") == threshold.get_attribute("y2")
+        left, right = (float(threshold.get_attribute(attr)) for attr in ("x1", "x2"))
+        path = short.locator("path[data-ql-5h-history]")
+        expect(path).to_be_visible()
+        assert path.evaluate("el => getComputedStyle(el).strokeDasharray") == "none"
+        expect(short.locator("circle[data-ql-5h-history]")).to_have_count(0)
+        segments = [
+            [float(point.split(",")[0]) for point in segment.split(" L")]
+            for segment in path.get_attribute("d").split("M")[1:]
+        ]
+        assert len(segments) == 35  # 34 windows plus the outage within one window.
+        assert segments[0][0] == pytest.approx(left, abs=0.01)
+        assert segments[-1][-1] == pytest.approx(right, abs=0.01)
+        # Within each window, even the 20-min step is connected. No duplicated
+        # forward-filled samples and no line across the outage or a reset.
+        for segment in segments:
+            assert len(segment) > 1
+            assert all(0 < (b - a) * 168 / (right - left) <= 0.34
+                       for a, b in zip(segment, segment[1:]))
+        gaps = [(b[0] - a[-1]) * 168 / (right - left) for a, b in zip(segments, segments[1:])]
+        assert sorted(gaps) == pytest.approx([0.25] * 33 + [3.5], abs=0.004)
+        expect(short.locator(".ql-point-label")).to_have_text("75%" if focus == "3p" else "45%")
+        expect(short.locator(".ql-stop-caption")).to_have_text(
+            f"стоп {cap}%" if cap < 100 else "лимит провайдера 100%"
+        )
+        expect(short.locator("rect.ql-night").first).to_be_attached()
+        day_labels = short.get_by_text(re.compile(r"^(пн|вт|ср|чт|пт|сб|вс) \d{1,2}$"))
+        expect(day_labels).to_have_count(7)
         pace = short.locator("[data-ql-5h-pace]")
-        expect(pace).to_be_attached()
-        assert pace.evaluate("el => getComputedStyle(el).strokeDasharray") != "none"
-        expect(short.locator(f'[data-ql-5h-threshold="{cap}"]')).to_be_attached()
+        expect(pace).to_have_count(34)
+        ramp = pace.nth(1)
+        assert ramp.evaluate("el => getComputedStyle(el).strokeDasharray") != "none"
+        ramp_width = float(ramp.get_attribute("x2")) - float(ramp.get_attribute("x1"))
+        assert ramp_width * 168 / (right - left) == pytest.approx(5)
+        assert float(ramp.get_attribute("y1")) > float(ramp.get_attribute("y2"))
         expect(timeline.locator(f'[data-ql-timeline-history="{bucket}"]')).to_be_visible()
         expect(timeline.locator(f'[data-ql-timeline-threshold="{lane}"]').first).to_be_attached()
         expect(fill.locator(f'[data-ql-threshold="{lane}"]')).to_be_attached()
@@ -188,7 +247,11 @@ def test_provider_quota_popover(dashboard_browser, width, height, focus, bucket,
             expect(chart.locator("[data-ql-stop-label]").first).to_be_visible()
 
         geometry = _assert_fits(popover, width, height)
-        if os.environ.get("V1328_SHOTS") == "1":
+        assert geometry["scroll"] == geometry["client"]
+        time_box, fill_box = timeline.bounding_box(), fill.bounding_box()
+        assert time_box["y"] == fill_box["y"] > short.bounding_box()["y"]
+        assert time_box["x"] + time_box["width"] < fill_box["x"]
+        if os.environ.get("V1331_SHOTS") == "1":
             print(f"{focus} {width}×{height}: {geometry}")
             if (width, height) == (1440, 900):
                 SHOTS.mkdir(parents=True, exist_ok=True)
