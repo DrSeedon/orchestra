@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import tempfile
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -31,6 +32,18 @@ logger = logging.getLogger(__name__)
 WORKTREE_ROOT = Path(__file__).parent.parent / "worktrees"
 WORKFLOW_RUN_ROOT = Path(__file__).parent.parent / "data" / "workflow-runs"
 _merge_index: ContextVar[dict | None] = ContextVar("merge_index", default=None)
+_wip_deadline: ContextVar[float | None] = ContextVar("wip_deadline", default=None)
+
+
+@contextmanager
+def wip_git_budget():
+    token = _wip_deadline.set(time.monotonic() + 20)
+    try:
+        yield
+    finally:
+        _wip_deadline.reset(token)
+
+
 # Files copied into each new worktree so workers get project config without
 # being on the main branch (CLAUDE.md = project rules, .env = secrets, .mcp.json = tools)
 PROJECT_FILES = ("CLAUDE.md", ".worktreeinclude", ".mcp.json", ".env")
@@ -136,6 +149,12 @@ def _apply_symlink(repo: Path, wt_path: Path, sl: "Symlink") -> None:
 
 def _git_cmd(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     """Run command as agent user if ORCHESTRA_AGENT_UID is set (cap_drop=ALL workaround)."""
+    deadline = _wip_deadline.get()
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("WIP inspection deadline exceeded")
+        kwargs["timeout"] = min(5, remaining, kwargs.get("timeout", 5))
     index = _merge_index.get()
     if index and Path(kwargs.get("cwd") or ".").resolve() == index["worktree"]:
         env = {**(kwargs.get("env") or os.environ)}
@@ -162,8 +181,23 @@ def _worktree_status(path: str | Path, *, nul: bool = False) -> subprocess.Compl
     if nul:
         args.append("-z")
     result = _git_cmd(args, cwd=str(path), capture_output=True, text=True)
-    if result.returncode == 0:
+    if result.returncode != 0:
+        return result
+    if _wip_deadline.get() is None or nul:
         result.stdout = private_folder.filter_worktree_status(path, result.stdout, nul=nul)
+        return result
+
+    # The shared-private filter normally shells out to resolve the main checkout.
+    # Use the deadline-aware Git runner for this read-only porcelain (non-NUL) path.
+    marker = f"?? {private_folder.PRIVATE_REL}"
+    lines = result.stdout.splitlines(keepends=True)
+    if any(line.rstrip("\n") == marker for line in lines):
+        checkout = Path(path).resolve()
+        link = checkout / private_folder.PRIVATE_REL
+        if link.is_symlink():
+            shared = _resolve_repo(str(checkout), str(checkout)) / private_folder.PRIVATE_REL
+            if link != shared and shared.is_dir() and link.resolve() == shared.resolve():
+                result.stdout = "".join(line for line in lines if line.rstrip("\n") != marker)
     return result
 
 
@@ -3571,6 +3605,35 @@ def simulate_conflict(repo_path: str, branch_a: str, branch_b: str) -> dict:
     if conflicts:
         return {"ok": True, "conflicts": conflicts}
     return {"ok": False, "error": (r.stderr.strip() or r.stdout.strip() or "merge-tree failed")}
+
+
+def wip_readiness(worktree_path, base_ref, status, snapshot):
+    actions = []
+    worker_dirty = bool(snapshot["uncommitted"]) if "uncommitted" in snapshot else None
+    target_dirty = worker_head = target_head = None
+    try:
+        worker_head = _resolve_commit_oid(Path(worktree_path), "HEAD")
+        target_head = _resolve_commit_oid(Path(worktree_path), f"refs/heads/{base_ref}")
+        checkout = _branch_worktree_path(worktree_path, base_ref) or _resolve_repo(worktree_path, worktree_path)
+        dirty = _worktree_status(checkout)
+        if dirty.returncode == 0:
+            target_dirty = bool(dirty.stdout)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    if None in (worker_dirty, worker_head, target_head, target_dirty) or snapshot.get("error"):
+        actions.append("RECHECK_WIP")
+    if target_dirty:
+        actions.append("CLEAN_TARGET_THEN_NEW_OPERATION")
+    if worker_dirty:
+        actions.append("COMMIT_WORKER_THEN_NEW_OPERATION")
+    if status == "waiting":
+        actions.append("FINISH_WAIT_THEN_NEW_OPERATION")
+    elif status == "running":
+        actions.append("WAIT_UNTIL_IDLE_THEN_NEW_OPERATION")
+    elif status != "idle":
+        actions.append("INSPECT_WORKER_STATUS")
+    return dict(worker_dirty=worker_dirty, target_dirty=target_dirty, worker_head=worker_head,
+                target_head=target_head, worker_status=status, recovery_codes=actions)
 
 
 def branch_wip_status(worktree_path: str, base_ref: str = "") -> dict:

@@ -735,29 +735,29 @@ async def test_protocol_failure_is_typed_and_success_uses_same_shape(monkeypatch
         details={"method": "POST"},
     )))
 
+    delivery_id = "00000000-0000-4000-8000-000000000778"
+    monkeypatch.setattr(m.uuid, "uuid4", lambda: uuid.UUID(delivery_id))
     failed = await _protocol_call(m, "send_message", {"to": "worker", "message": "hi"})
 
     assert failed.isError is True
-    assert failed.structuredContent == {
-        "result": None,
-        "error": {
-            "code": "transport_timeout",
-            "message": "ReadTimeout",
-            "status": None,
-            "retryable": False,
-            "request_id": "req-1",
-            "retry_after_seconds": None,
-            "outcome_unknown": True,
-            "details": {"method": "POST"},
-        },
-    }
+    receipt = failed.structuredContent["result"]
+    assert receipt["delivery_id"] == delivery_id
+    assert receipt["next_action"]["code"] == "REPEAT_SAME_SEND_MESSAGE"
+    error = failed.structuredContent["error"]
+    assert error["code"] == "transport_timeout"
+    assert error["status"] is None and error["retry_after_seconds"] is None
+    assert error["retryable"] is False and error["outcome_unknown"] is True
+    assert error["request_id"] == "req-1"
+    assert error["details"]["method"] == "POST"
+    assert error["details"]["delivery_id"] == delivery_id
+    assert delivery_id in error["message"]
     assert "ReadTimeout" in failed.content[0].text
 
     monkeypatch.setattr(m, "_api", AsyncMock(return_value={"ok": True}))
     succeeded = await _protocol_call(m, "send_message", {"to": "worker", "message": "hi"})
     assert succeeded.isError is False
     assert succeeded.structuredContent == {
-        "result": "Message sent to 'worker'",
+        "result": f"Message sent to 'worker'; delivery_id={delivery_id}",
         "error": None,
     }
 
