@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -71,6 +72,7 @@ class MultiCodeClient:
         self._session_id: str | None = None
         self._next_id = 1
         self._initialized = False
+        self._initialize_lock = asyncio.Lock()
 
     @classmethod
     def from_env(cls) -> "MultiCodeClient":
@@ -104,8 +106,9 @@ class MultiCodeClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        if self._session_id:
-            headers["Mcp-Session-Id"] = self._session_id
+        session_id = self._session_id
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
         try:
             response = await self._client.post(self.base_url, headers=headers, json=message)
         except httpx.HTTPError as exc:
@@ -121,8 +124,9 @@ class MultiCodeClient:
                     response.status_code == 400 and
                     any(marker in body.lower() for marker in ("session", "not initialized"))))
             if session_expired:
-                self._session_id = None
-                self._initialized = False
+                if self._session_id == session_id:
+                    self._session_id = None
+                    self._initialized = False
                 if _retry_session:
                     await self.initialize()
                     return await self._post(message, _retry_session=False)
@@ -133,7 +137,9 @@ class MultiCodeClient:
                 retryable=session_expired or 500 <= response.status_code < 600,
                 invalid_params=response.status_code in (400, 422) and _invalid_params(body),
             )
-        self._session_id = response.headers.get("Mcp-Session-Id", self._session_id)
+        # A late response from an old session must not overwrite a renewed session.
+        if self._session_id == session_id:
+            self._session_id = response.headers.get("Mcp-Session-Id", session_id)
         if not response.content:
             return None, response.headers
         content_type = response.headers.get("content-type", "")
@@ -161,18 +167,22 @@ class MultiCodeClient:
     async def initialize(self) -> None:
         if self._initialized:
             return
-        request_id = self._next_id
-        self._next_id += 1
-        result, _ = await self._post({
-            "jsonrpc": "2.0", "id": request_id, "method": "initialize",
-            "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                       "clientInfo": CLIENT_INFO},
-        }, _retry_session=False)
-        if not result or result.get("id") != request_id or not isinstance(result.get("result"), dict):
-            raise MultiCodeError("MultiCode MCP initialize handshake failed")
-        await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"},
-                         _retry_session=False)
-        self._initialized = True
+        async with self._initialize_lock:
+            if self._initialized:
+                return
+            self._session_id = None  # Discard any session left by an interrupted handshake.
+            request_id = self._next_id
+            self._next_id += 1
+            result, _ = await self._post({
+                "jsonrpc": "2.0", "id": request_id, "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+                           "clientInfo": CLIENT_INFO},
+            }, _retry_session=False)
+            if not result or result.get("id") != request_id or not isinstance(result.get("result"), dict):
+                raise MultiCodeError("MultiCode MCP initialize handshake failed")
+            await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"},
+                             _retry_session=False)
+            self._initialized = True
 
     async def tool_call(self, name: str, arguments: dict[str, Any]) -> Any:
         await self.initialize()

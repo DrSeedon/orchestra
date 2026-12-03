@@ -150,19 +150,20 @@ def hub(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_generation_fetches_and_cleans_up(tmp_path, hub):
     ssh, mc, release = hub
-    ssh.images = 2
     progress = []
     result = await hi.generate_image("a blue bird", count=2, size="16:9",
                                      output_dir=str(tmp_path / "output"), progress=progress.append)
     assert result["ok"], result
     assert [Path(p).read_bytes() for p in result["paths"]] == [png(), png()]
-    launch = next(args for name, args in mc.calls if name == "t3_thread_launch")
-    assert launch["modelSelection"] == {"instanceId": "codex", "model": "gpt-6.1-sol"}
-    assert "message" not in launch  # no producer before its thread ID is saved
-    send = next(args for name, args in mc.calls if name == "t3_thread_send")
-    assert "image_gen__imagegen" in send["message"] and "16:9" in send["message"]
-    assert send["message"].index(hi.SESSION_FILE) < send["message"].index("Call image_gen__imagegen")
-    assert release.await_count == 1
+    launches = [args for name, args in mc.calls if name == "t3_thread_launch"]
+    sends = [args for name, args in mc.calls if name == "t3_thread_send"]
+    assert len(launches) == len(sends) == 2
+    for launch, send in zip(launches, sends, strict=True):
+        assert launch["modelSelection"] == {"instanceId": "codex", "model": "gpt-6.2-sol"}
+        assert "message" not in launch  # no producer before its thread ID is saved
+        assert "image_gen__imagegen" in send["message"] and "16:9" in send["message"]
+        assert send["message"].index(hi.SESSION_FILE) < send["message"].index("Call image_gen__imagegen")
+    assert release.await_count == 2
     assert any("rm -rf" in command and ROOT + "/" + SESSION in command for command in ssh.commands)
     assert not list(hw.STATE_DIR.glob("*.json"))
     assert not list(hi.RECOVERY_DIR.glob("*.json"))
@@ -458,3 +459,152 @@ def test_cli_reports_configuration_error_as_json(tmp_path):
     assert result.returncode == 1
     assert json.loads(result.stdout)["error"]["code"] == "not_configured"
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("failed", [0, 1, 3])
+@pytest.mark.asyncio
+async def test_batch_runs_concurrently_with_isolated_recovery(tmp_path, hub, failed):
+    ssh, mc, release = hub
+    waits = []
+    sent = []
+    all_waiting = asyncio.Event()
+    finish_generation = asyncio.Event()
+    original_call = mc.tool_call
+    original_ssh = ssh.run
+
+    async def call(name, args):
+        if name == "t3_project_create":
+            return {"id": Path(args["workspaceRoot"]).name}
+        if name == "t3_thread_launch":
+            return {"threadId": args["projectId"]}
+        if name == "t3_thread_send":
+            sent.append(args)
+            return {"runId": args["threadId"]}
+        if name == "t3_thread_wait" and "runId" in args:
+            waits.append(args["threadId"])
+            if len(waits) == 3:
+                all_waiting.set()
+            await finish_generation.wait()
+            return {"status": "failed" if args["threadId"] in waits[:failed] else "completed"}
+        return await original_call(name, args)
+
+    async def run(command, **kwargs):
+        if command.startswith("if test -f"):
+            ws_id = Path(command.split()[3]).parent.name
+            return json.dumps({**RECORD, "codex_thread_id": SESSION[:-12] + ws_id[-12:]}).encode()
+        return await original_ssh(command, **kwargs)
+
+    mc.tool_call = call
+    ssh.run = run
+    batch = asyncio.create_task(hi.generate_image("bird", count=3, output_dir=str(tmp_path / "out")))
+    try:
+        # A sequential implementation cannot reach the third wait while the first is blocked.
+        await asyncio.wait_for(all_waiting.wait(), timeout=2)
+        assert len(set(waits)) == 3
+        assert [args["clientRequestId"] for args in sent] == waits
+        assert all("Call image_gen__imagegen exactly once." in args["message"] for args in sent)
+        assert {file.stem for file in hi.RECOVERY_DIR.glob("*.json")} == set(waits)
+        for ws_id in waits:
+            state = hw.WorkspaceState.load(ws_id)
+            assert state.thread_id == state.project_id == ws_id
+            assert Path(state.remote_dir).name == ws_id
+    finally:
+        finish_generation.set()
+        result = await batch
+
+    assert result["ok"] is (failed == 0)
+    if failed:
+        assert result["error"]["code"] == "generation_failed"
+    assert [Path(path).name for path in result["paths"]] == [f"{ws_id}-1.png" for ws_id in waits[failed:]]
+    assert all(Path(path).read_bytes() == png() for path in result["paths"])
+    assert {args.args[0].ws_id for args in release.await_args_list} == set(waits)
+    assert all(args.args[1] is ssh and args.args[2] is mc for args in release.await_args_list)
+    assert len({cmd for cmd in ssh.commands if "rm -rf" in cmd}) == 3
+    assert not list(hw.STATE_DIR.glob("*.json"))
+    assert not list(hi.RECOVERY_DIR.glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_background_result_and_shutdown_drain(tmp_path, hub, monkeypatch):
+    ssh, _, release = hub
+    clients = []
+    cleanup_started = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    drain_started = asyncio.Event()
+
+    class Client(FakeClient):
+        closed = False
+
+        async def __aexit__(self, *args):
+            self.closed = True
+
+    def new_client(cls):
+        client = Client()
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(hi.MultiCodeClient, "from_env", classmethod(new_client))
+    released = release.side_effect
+
+    async def blocked_release(state, transport, client):
+        assert transport is ssh
+        assert client is clients[1] and not client.closed
+        cleanup_started.set()
+        await finish_cleanup.wait()
+        await released(state, transport, client)
+
+    release.side_effect = blocked_release
+
+    async def drain():
+        drain_started.set()
+        await hi.drain_background_cleanups()
+
+    drain_task = None
+    try:
+        result = await asyncio.wait_for(hi.generate_image(
+            "bird", output_dir=str(tmp_path / "out"), background_cleanup=True), timeout=2)
+        assert result["ok"] and Path(result["paths"][0]).read_bytes() == png()
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+        assert clients[0].closed and not clients[1].closed
+        assert list(hi.RECOVERY_DIR.glob("*.json"))
+        drain_task = asyncio.create_task(drain())
+        await drain_started.wait()
+        assert not drain_task.done()
+    finally:
+        finish_cleanup.set()
+        await (drain_task if drain_task is not None else hi.drain_background_cleanups())
+    assert all(client.closed for client in clients)
+    assert not hi._background_cleanups
+    assert not list(hi.RECOVERY_DIR.glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_background_cleanup_error_leaves_retry_record(tmp_path, hub, capsys):
+    _, _, release = hub
+    release.side_effect = RuntimeError("private transport details")
+    result = await hi.generate_image("bird", output_dir=str(tmp_path / "out"), background_cleanup=True)
+    await hi.drain_background_cleanups()
+    assert result["ok"] and Path(result["paths"][0]).is_file()
+    record, = hi.RECOVERY_DIR.glob("*.json")
+    assert hw.WorkspaceState.load(record.stem) is not None
+    stderr = capsys.readouterr().err
+    assert f"python -m app.hub_image --cleanup {record.stem}" in stderr
+    assert "private transport details" not in stderr
+    assert not hi._background_cleanups
+
+
+@pytest.mark.asyncio
+async def test_mcp_enables_background_cleanup_and_drains_on_exit(monkeypatch):
+    from app import hub_image_mcp as server
+
+    generate = AsyncMock(return_value={"ok": True, "paths": ["/test/image.png"]})
+    drain = AsyncMock()
+    monkeypatch.setattr(server, "generate_image", generate)
+    monkeypatch.setattr(server, "drain_background_cleanups", drain)
+    monkeypatch.setattr(server.mcp, "run_stdio_async", AsyncMock(side_effect=RuntimeError("stdio closed")))
+    result = await server.hub_generate_image("bird", count=3)
+    generate.assert_awaited_once_with("bird", count=3, size="", timeout_seconds=300, background_cleanup=True)
+    assert not result.isError and result.structuredContent["paths"] == ["/test/image.png"]
+    with pytest.raises(RuntimeError, match="stdio closed"):
+        await server._run_stdio()
+    drain.assert_awaited_once_with()
