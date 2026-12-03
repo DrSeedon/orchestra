@@ -1,0 +1,10 @@
+.....F.                                                                  [100%]
+=================================== FAILURES ===================================
+____________ test_chat_timeline_marker_height_tracks_message_height ____________
+tests/test_frontend.py:5029: in test_chat_timeline_marker_height_tracks_message_height
+    assert by_label["short"] < huge["track"] * 0.85, (
+E   AssertionError: гигантское сообщение съело полосу: {'rows': [{'label': 'short', 'node': 12000, 'marker': 488.734375}, {'label': 'tall', 'node': 250, 'marker': 10.171875}, {'label': 'mid', 'node': 100, 'marker': 4.0625}], 'track': 503}
+E   assert 488.734375 < (503 * 0.85)
+=========================== short test summary info ============================
+FAILED tests/test_frontend.py::test_chat_timeline_marker_height_tracks_message_height
+1 failed, 6 passed, 138 deselected in 17.97s
