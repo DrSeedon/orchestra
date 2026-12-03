@@ -44,3 +44,30 @@ git diff --cached --check
 Наборы красных кейсов на базе и в ветке совпали по идентификаторам. Все 15 добавленных тестов прошли. Сырые протоколы прогонов лежат под `data/wave38-validation/suites/` в worktree и не входят в коммит. Проверка инструкций, скан staged-файлов и `git diff --cached --check` прошли. PID `orchestra.service` до и после проверки — 452048, сервис активен.
 
 Door — Two-way. Изменения касаются новых записей телеметрии и чтения Hub SQLite. Деплой, изменение схемы и backfill не выполнялись.
+
+## Закрытие замечаний R1
+
+1. Codex читает свежий rollout для каждого хода. Последний принятый снимок имеет приоритет над отстающим rollout. Без свежих данных или известной начальной базы дельта остаётся неизвестной. Дополнительный контрпример Astra R2 `(100,60,10)` в rollout при базе `(150,100,35)` закрыт тестом. Следующий итог `(180,120,40)` даёт ровно `(30,20,5)`.
+2. Codex принимает решение о смене эпохи для всего вектора. Переход `(100,100,60) → (50,110,80)` даёт `unknown`, оценка стоимости не записывается. В достоверной дельте reasoning ограничен output.
+3. Прямой ACP и mux применяют общий контракт. Падение только reasoning `21 → 3` при неизменных основных счётчиках даёт `0 input, 0 output, 0 cache, 3 reasoning, $0`.
+4. Mux возвращает положительную монотонную длительность с `duration_basis=turn` в accounting результата, отмены и ошибок, включая cooldown. Прямой backend сохраняет эти поля через Orchestra Session. Внешний клиент Кеши принимает только четыре поля счётчиков и отбрасывает длительность. Исправление клиента лежит за пределами рабочей ветки Orchestra.
+5. Hub проверяет все попытки run, включая те, для которых отсутствует связанный root turn. При неполном наборе `accuracy=unknown`.
+6. Hub Codex передаёт текущий контекст из последнего однозначно связанного root turn. В живой выборке SQLite контекст найден у 10 из 10 Codex. Hub Antigravity вернул `unknown` для 10 из 10.
+
+Astra R2 подтвердил пп. 2–6 на стороне Orchestra и воспроизвёл отставший rollout в п. 1. После R2 добавлена проверка свежести и пройден отдельный контрпример из замечания.
+
+Команды повторной проверки из worktree. В основном наборе `/tmp` отображён на каталог worktree внутри приватного mount namespace. ACP запускался в отдельном сетевом namespace с loopback и тестовым HOME, как описано выше.
+
+```sh
+/home/kesha/orchestra/.venv/bin/pytest -q --basetemp /tmp/tests \
+  tests/test_backend_codex.py tests/test_codex_review_artifact.py \
+  tests/test_acp_mux.py tests/test_hub_turn_usage.py tests/test_backend_hub.py
+/home/kesha/orchestra/.venv/bin/python scripts/run_antigravity_offline.py -q --tb=short -r fE \
+  tests/test_antigravity_acp.py tests/test_antigravity_split_stand.py
+/home/kesha/orchestra/.venv/bin/python scripts/check_instruction_contract.py
+/home/kesha/orchestra/.venv/bin/python scripts/secret_scan.py --staged
+git diff --check
+git diff --cached --check
+```
+
+Итог повторной проверки — 201 passed в основном наборе, 71 passed и 12 failed в изолированном ACP-наборе. Те же 12 ACP-кейсов падали на `719e00244`. Все тесты шести контрпримеров и дополнительного отставшего rollout прошли. Протоколы в `data/wave38-r2/`. PID Orchestra сохранился.
