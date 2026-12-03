@@ -864,3 +864,56 @@ async def test_cooldown_during_prompt_pacing_refuses_before_write(stand, monkeyp
     assert sum(r["method"] == "session/prompt" for r in stand.trace()) == 1
     assert not owner.failure
     await first.interrupt()
+
+
+@pytest.mark.asyncio
+async def test_acp_reasoning_delta_and_wall_duration_without_provider_timing(stand):
+    backend = stand.backend()
+    for total, reasoning in [(19, 19), (21, 2), (21, 0), (3, 3), (-1, 6)]:
+        meta = end(await turn(backend, f"WAVE38_USAGE_{total}")).metadata
+        assert meta["ok"] is True
+        assert meta["reasoning_tokens"] == reasoning
+        assert meta["turn_duration_ms"] > 0
+        assert meta["duration_basis"] == "turn"
+        assert meta.get("api_duration_ms") is None
+
+
+@pytest.mark.asyncio
+async def test_acp_interrupt_before_prompt_writes_positive_wall_duration(stand):
+    backend = stand.backend()
+    await backend.send(owner_message("cancel before scheduling the prompt"))
+    backend._task.cancel()
+    await asyncio.gather(backend._task, return_exceptions=True)
+    meta = end([event async for event in backend.events()]).metadata
+    assert meta["ok"] is False
+    assert meta["stop_reason"] == "interrupt"
+    assert meta["turn_duration_ms"] > 0
+    assert meta["duration_basis"] == "turn"
+
+
+@pytest.mark.asyncio
+async def test_acp_acknowledged_cancel_accounts_reported_reasoning_once(stand):
+    backend = stand.backend()
+    await backend.send(owner_message("WAVE38_CANCEL"))
+    await wait_prompt(stand)
+    assert await backend.interrupt()
+    interrupted = end([event async for event in backend.events()]).metadata
+    assert interrupted["stop_reason"] == "interrupt"
+    assert interrupted["reasoning_tokens"] == 11
+    assert interrupted["turn_duration_ms"] > 0
+    assert interrupted["duration_basis"] == "turn"
+
+    next_turn = end(await turn(backend, "WAVE38_USAGE_19")).metadata
+    assert next_turn["reasoning_tokens"] == 8
+
+
+@pytest.mark.asyncio
+async def test_acp_reasoning_reset_does_not_repeat_primary_tokens_or_cost(stand):
+    backend = stand.backend()
+    first = end(await turn(backend, "WAVE38_USAGE_21")).metadata
+    assert (first["input_tokens"], first["output_tokens"], first["reasoning_tokens"]) == (100, 20, 21)
+    assert first["cost_usd"] > 0
+    second = end(await turn(backend, "WAVE38_USAGE_3")).metadata
+    assert (second["input_tokens"], second["output_tokens"], second["reasoning_tokens"]) == (0, 0, 3)
+    assert second["cache_read"] == 0
+    assert second["cost_usd"] == 0 and not second["cost_unaccounted"]

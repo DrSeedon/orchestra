@@ -221,6 +221,7 @@ def test_review_usage_is_persisted_once_for_requesting_agent(tmp_path, monkeypat
             "cached_input_tokens": 60,
             "cache_write_input_tokens": 10,
             "output_tokens": 20,
+            "output_tokens_details": {"reasoning_tokens": 12},
         }}),
     ]) + "\n")
 
@@ -248,6 +249,7 @@ def test_review_usage_is_persisted_once_for_requesting_agent(tmp_path, monkeypat
     assert row["model"] == "gpt-5.6-luna"
     assert row["input_tokens"] == 100
     assert row["output_tokens"] == 20
+    assert row["reasoning_tokens"] == 12
     assert row["cache_read_tokens"] == 60
     assert row["cache_create_tokens"] == 10
     assert row["cost_usd"] > 0

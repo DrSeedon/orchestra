@@ -293,6 +293,18 @@ def _token_count_info(row: dict) -> dict | None:
     return info if isinstance(info, dict) else None
 
 
+def _reasoning_tokens(usage: dict) -> int | None:
+    details = usage.get("output_tokens_details")
+    values = (
+        usage.get("reasoning_output_tokens"),
+        usage.get("reasoningOutputTokens"),
+        usage.get("reasoning_tokens"),
+        usage.get("reasoningTokens"),
+        details.get("reasoning_tokens") if isinstance(details, dict) else None,
+    )
+    return next((value for value in values if type(value) is int and value >= 0), None)
+
+
 def _rollout_context_from(info: dict) -> dict[str, int] | None:
     usage = info.get("last_token_usage")
     usage = usage if isinstance(usage, dict) else {}
@@ -329,12 +341,15 @@ def _rollout_totals_from(info: dict) -> dict[str, int] | None:
         }
     except (ValueError, TypeError):
         return None
-    reasoning_tokens = total.get("reasoning_tokens")
-    if (
-        isinstance(reasoning_tokens, int)
-        and not isinstance(reasoning_tokens, bool)
-        and reasoning_tokens >= 0
-    ):
+    reasoning_tokens = _reasoning_tokens(total)
+    last = info.get("last_token_usage")
+    # The last model call is a cumulative fallback only if it accounts for
+    # every output token in the current accounting epoch.
+    if (reasoning_tokens is None and isinstance(last, dict)
+            and last.get("output_tokens") == total.get("output_tokens")
+            and "output_tokens" in total):
+        reasoning_tokens = _reasoning_tokens(last)
+    if reasoning_tokens is not None:
         latest["reasoning_tokens"] = reasoning_tokens
     return latest
 
@@ -382,23 +397,31 @@ def _read_rollout_rate_limits(path: Path) -> dict | None:
     return None
 
 
-def _usage_delta(current: dict[str, int], baseline: dict[str, int] | None) -> dict[str, int]:
-    baseline = baseline or {}
-    result = {}
-    for key in (
-        "input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"
-    ):
-        value = max(0, int(current.get(key) or 0))
-        before = max(0, int(baseline.get(key) or 0))
-        result[key] = value - before if value >= before else value
-    if "reasoning_tokens" in current or "reasoning_tokens" in baseline:
-        value = current.get("reasoning_tokens")
-        before = baseline.get("reasoning_tokens")
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            if isinstance(before, int) and not isinstance(before, bool) and before >= 0:
-                result["reasoning_tokens"] = value - before if value >= before else value
-            else:
-                result["reasoning_tokens"] = value
+def _usage_delta(current: dict[str, int], baseline: dict[str, int] | None) -> dict[str, int] | None:
+    if not current or baseline is None:
+        return None
+    primary = ("input_tokens", "output_tokens")
+    changes = [current[key] - baseline[key] for key in primary if key in current and key in baseline]
+    if any(change < 0 for change in changes):
+        # A reset must explain the entire vector. Mixed directions cannot
+        # distinguish a reset followed by work from inconsistent snapshots.
+        if any(change > 0 for change in changes):
+            return None
+        baseline = {}
+    result = {
+        key: current.get(key, 0) - baseline.get(key, 0)
+        for key in (*primary, "cached_input_tokens", "cache_write_input_tokens")
+    }
+    if min(result.values()) < 0:
+        return None
+    value = _reasoning_tokens(current)
+    before = _reasoning_tokens(baseline)
+    if before is None and baseline.get("output_tokens", 0) == 0:
+        before = 0
+    if (value is not None and before is not None and value <= current.get("output_tokens", 0)
+            and before <= baseline.get("output_tokens", 0)
+            and 0 <= value - before <= result["output_tokens"]):
+        result["reasoning_tokens"] = value - before
     return result
 
 
@@ -701,7 +724,11 @@ class CodexBackend(JsonRpcStdioTransport):
         self._started_items: set[str] = set()
         self._subagent_descriptions: dict[str, str] = {}
         self._rollout_path: Path | None = None
-        self._usage_baseline: dict[str, int] | None = None
+        self._usage_baseline: dict[str, int] | None = {} if not self._thread_id else None
+        self._last_accounted_totals: dict[str, int] | None = None
+        self._rollout_before_turn: dict[str, int] | None = None
+        self._usage_gap = False
+        self._new_usage_thread = not self._thread_id
         self._thread_usage_total: dict[str, int] | None = None
         self._last_call_usage: dict[str, int] | None = None
         self._model_context_window = CODEX_CONTEXT_LIMITS.get(model, 258400)
@@ -1037,6 +1064,13 @@ class CodexBackend(JsonRpcStdioTransport):
                     f"requested={requested_thread_id}, returned={thread_id}"
                 )
             self._thread_id = thread_id
+            if not history_import and not requested_thread_id:
+                self._new_usage_thread = True
+                self._last_accounted_totals = self._thread_usage_total = None
+                self._usage_gap = False
+                self._rollout_path = None
+            elif history_import:
+                self._new_usage_thread = False
             if history_import or requested_thread_id:
                 # App-server pins the MCP tool snapshot to a native thread.  Restarting
                 # the CLI and resuming that thread applies removals, but newly added
@@ -1113,17 +1147,12 @@ class CodexBackend(JsonRpcStdioTransport):
 
         self._context_generation += 1
         self._last_turn_error = {}
-        self._last_call_usage = None
+        self._begin_turn_accounting()
         self._started_items.clear()
         self._tool_item_started_monotonic.clear()
         self._tool_item_intervals.clear()
         self._tool_item_completed_ids.clear()
         self._tool_item_intervals_missing = 0
-        self._usage_baseline = (
-            dict(self._thread_usage_total)
-            if self._thread_usage_total is not None
-            else (self._runtime_totals() if self._thread_id else None)
-        )
         self._active_turn_started_monotonic = time.monotonic()
         early_notifications: list[dict] = []
         self._starting_user_turn = early_notifications
@@ -1748,10 +1777,14 @@ class CodexBackend(JsonRpcStdioTransport):
                 proc.kill()
 
     def _record_token_usage(self, params: dict) -> None:
+        turn_id = params.get("turnId")
+        if turn_id and self._active_turn_id and turn_id != self._active_turn_id:
+            return
         usage = params.get("tokenUsage") or {}
-        total = usage.get("total") or {}
+        total = usage.get("total")
         last = usage.get("last") or {}
-        self._thread_usage_total = self._usage_breakdown(total)
+        if total:
+            self._thread_usage_total = self._usage_breakdown(total)
         self._last_call_usage = self._usage_breakdown(last)
         window = usage.get("modelContextWindow")
         if isinstance(window, int) and window > 0:
@@ -2118,7 +2151,7 @@ class CodexBackend(JsonRpcStdioTransport):
             # A terminal lifecycle event proves that the poisoned record was not the
             # turn terminator; later clean EOF must not replay a stale failure.
             self._reader_failure = None
-            return self._turn_completed(turn)
+            return self._turn_completed(turn, usage=params.get("usage"))
 
         if method == "_process/exited":
             event_id = self._active_turn_id or ""
@@ -2480,7 +2513,7 @@ class CodexBackend(JsonRpcStdioTransport):
                 events.append(AgentEvent("subagent_progress", content, metadata))
         return events
 
-    def _turn_completed(self, turn: dict) -> list[AgentEvent]:
+    def _turn_completed(self, turn: dict, *, usage=None) -> list[AgentEvent]:
         provider_api_duration_ms = self._optional_nonnegative_int(turn.get("duration_api_ms"))
         timing = self._finish_turn_timing(provider_api_duration_ms)
         status = turn.get("status", "failed")
@@ -2509,7 +2542,11 @@ class CodexBackend(JsonRpcStdioTransport):
                 "failed": "error",
             }.get(status, status)
 
-        totals = self._thread_usage_total or self._runtime_totals() or {}
+        totals = self._accounting_totals(usage if isinstance(usage, dict) else turn.get("usage")) or {}
+        if totals:
+            self._last_accounted_totals = totals
+        self._usage_gap = not bool(totals)
+        self._thread_usage_total = None
         self._publish_rollout_rate_limits()
         try:
             from app.provider_safety import record_provider_activity
@@ -2517,11 +2554,12 @@ class CodexBackend(JsonRpcStdioTransport):
             record_provider_activity("codex")
         except Exception:
             pass
-        delta = _usage_delta(totals, self._usage_baseline)
-        turn_input = delta["input_tokens"]
-        turn_cached = delta["cached_input_tokens"]
-        turn_cache_write = delta["cache_write_input_tokens"]
-        turn_output = delta["output_tokens"]
+        measured = _usage_delta(totals, self._usage_baseline)
+        delta = measured or {}
+        turn_input = delta.get("input_tokens", 0)
+        turn_cached = delta.get("cached_input_tokens", 0)
+        turn_cache_write = delta.get("cache_write_input_tokens", 0)
+        turn_output = delta.get("output_tokens", 0)
         context = self._last_call_usage or self._runtime_context()
         if context:
             ctx_tokens = int(context.get("input_tokens") or 0)
@@ -2535,7 +2573,7 @@ class CodexBackend(JsonRpcStdioTransport):
             AggregateUsage.normalized(
                 input_tokens=turn_input,
                 input_includes_cache=True,
-                accuracy="reported" if totals else "unknown",
+                accuracy="reported" if measured is not None else "unknown",
                 output_tokens=turn_output,
                 cache_read_tokens=turn_cached,
                 cache_create_tokens=turn_cache_write,
@@ -2593,6 +2631,8 @@ class CodexBackend(JsonRpcStdioTransport):
                 ),
                 "provider_turn_id": turn_id,
             }))
+        if measured is None:
+            metadata["cost_unaccounted"] = True
         if cost_error:
             metadata["cost_unaccounted"] = True
             metadata["cost_error"] = cost_error
@@ -2620,14 +2660,8 @@ class CodexBackend(JsonRpcStdioTransport):
             "cache_write_input_tokens": max(0, int(data.get("cacheWriteInputTokens") or 0)),
             "output_tokens": max(0, int(data.get("outputTokens") or 0)),
         }
-        reasoning_tokens = data.get("reasoningTokens")
-        if reasoning_tokens is None:
-            reasoning_tokens = data.get("reasoning_tokens")
-        if (
-            isinstance(reasoning_tokens, int)
-            and not isinstance(reasoning_tokens, bool)
-            and reasoning_tokens >= 0
-        ):
+        reasoning_tokens = _reasoning_tokens(data)
+        if reasoning_tokens is not None:
             result["reasoning_tokens"] = reasoning_tokens
         return result
 
@@ -2838,6 +2872,48 @@ class CodexBackend(JsonRpcStdioTransport):
     def _runtime_context(self) -> dict[str, int] | None:
         path = self._locate_rollout()
         return _read_rollout_context(path) if path is not None else None
+
+    def _begin_turn_accounting(self) -> None:
+        self._rollout_before_turn = self._runtime_totals()
+        # The rollout may lag a terminal or stream snapshot already observed.
+        baseline = self._thread_usage_total
+        if baseline is None and not self._usage_gap:
+            baseline = self._last_accounted_totals or self._rollout_before_turn
+        self._usage_baseline = {} if baseline is None and self._new_usage_thread else baseline
+        self._new_usage_thread = False
+        self._thread_usage_total = None
+        self._last_call_usage = None
+
+    def _fresh_rollout_totals(self) -> dict[str, int] | None:
+        before = self._rollout_before_turn or {}
+        after = self._runtime_totals()
+        if not after or after == before:
+            return None
+        baseline = self._usage_baseline or {}
+        primary = ("input_tokens", "output_tokens")
+        lagged_before = any(before.get(key, 0) < baseline.get(key, 0) for key in primary)
+        if lagged_before:
+            changes = [after[key] - baseline.get(key, 0) for key in primary]
+            # A delayed write can still belong to previous work. The rollout
+            # must advance beyond the snapshot already seen on another channel.
+            if min(changes) < 0 or max(changes) == 0:
+                return None
+        return after
+
+    def _accounting_totals(self, terminal_usage=None) -> dict[str, int] | None:
+        terminal = None
+        if isinstance(terminal_usage, dict) and type(terminal_usage.get("output_tokens")) is int:
+            terminal = _rollout_totals_from({"total_token_usage": terminal_usage})
+        totals = self._thread_usage_total or terminal
+        if totals is None or "reasoning_tokens" not in totals:
+            rollout = self._fresh_rollout_totals()
+            totals = totals or rollout
+            if totals is not None and "reasoning_tokens" not in totals:
+                for source in (terminal, rollout):
+                    if (source is not None and "reasoning_tokens" in source
+                            and all(source[key] == totals[key] for key in ("input_tokens", "output_tokens"))):
+                        return {**totals, "reasoning_tokens": source["reasoning_tokens"]}
+        return totals
 
     def _runtime_totals(self) -> dict[str, int] | None:
         # Locating the rollout must not parse the whole file for context first (V-1179).

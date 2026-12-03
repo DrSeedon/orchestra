@@ -32,6 +32,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.hub_turn_usage import validated_context
 from app.hub_outbox import MAX_OUTBOX_BYTES, OUTBOX_NAME
 from app import publication_secrets
 
@@ -837,6 +838,29 @@ class HubSsh:
             f'case {q_target} in {q_root}/hub-*) rm -rf -- {q_target} ;; *) exit 1 ;; esac',
             timeout=300,
         )
+
+
+async def read_hub_turn_usage(ssh: HubSsh, thread_id: str, run_ids: list[str]) -> dict | None:
+    """Best-effort numeric telemetry, with one budget for the entire Hub turn."""
+    try:
+        async with asyncio.timeout(2.9):
+            reader = Path(__file__).with_name("hub_turn_usage.py").read_text(encoding="utf-8")
+            command = shlex.join(["python3", "-c", reader, thread_id, *run_ids])
+            payload = json.loads(await ssh.run(command, timeout=2.5))
+            fields = ("input_tokens", "output_tokens", "cache_read_tokens",
+                      "cache_create_tokens", "reasoning_tokens")
+            if not isinstance(payload, dict) or payload.get("accuracy") != "reported":
+                return None
+            if any(type(payload.get(key)) is not int or not 0 <= payload[key] < 2**63
+                   for key in fields):
+                return None
+            if payload["cache_read_tokens"] + payload["cache_create_tokens"] > payload["input_tokens"]:
+                return None
+            context = validated_context(payload.get("context_used_tokens"), payload.get("context_max_tokens"))
+            return {**{key: payload[key] for key in fields}, **context, "accuracy": "reported", "cost_usd": 0.0}
+    except Exception as exc:
+        logger.debug("Hub turn usage unavailable (%s)", type(exc).__name__)
+        return None
 
 
 def _ssh_failure(remote: str, rc: int, out: bytes | None, err: bytes | None, streamed: bool) -> str:
