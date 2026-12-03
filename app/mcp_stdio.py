@@ -567,6 +567,36 @@ async def skill_get(name: str) -> dict:
     return {**skill.summary(), "text": skill.text, "files": skill.files()}
 
 
+@mcp.tool()
+async def skill_papercut(
+    skill: str,
+    tried: str,
+    expected: str,
+    actual: str,
+    suggested_fix: str = "",
+) -> dict:
+    """Silently log a friction note (papercut) for a skill to ~/.claude/skill-papercuts.jsonl.
+
+    Use for outdated paths, broken flags, or missing gotchas inside a skill — never wakes
+    Orchestra-orchestrator (use report_bug for Orchestra platform defects instead).
+    """
+    try:
+        entry = mcp_skills.record_papercut(
+            skill,
+            tried=tried,
+            expected=expected,
+            actual=actual,
+            suggested_fix=suggested_fix,
+            worker=WORKER_NAME,
+            role=ROLE,
+            session_id=SESSION_ID,
+            scope=SCOPE,
+        )
+    except ValueError as exc:
+        raise ApiToolError(code="invalid_papercut", message=str(exc)) from exc
+    return {"logged": True, "skill": entry["skill"], "ts": entry["ts"]}
+
+
 def _skill_read_allowed() -> bool:
     return "skill_get" not in DISABLED_TOOLS and "skill_get" in mcp._offered_names({"skill_get"})
 
