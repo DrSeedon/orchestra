@@ -744,7 +744,8 @@ def _copy_auxiliary(archive: Path, manifest: Path, digest: str, kind: str) -> No
 
 def _sync_auxiliary_laptop(db_path: Path) -> None:
     if not _laptop_tunnel_available():
-        raise BackupError("laptop", "laptop SSH tunnel is unavailable")
+        print("LAPTOP_OFFLINE_DEFERRED step=laptop-auxiliary", flush=True)
+        return
     directory = db_path.parent / "backups"
     with (directory / ".orchestra-backup.lock").open("a") as lock:
         try:
