@@ -1822,7 +1822,7 @@ body.inspector-collapsed #right-panel { display: none; }
     content: "";
 }
 .ql-focused-key .ql-key-pace::before { border-top-style: dashed; }
-.ql-short-fact { stroke-width: 2.5; stroke-linecap: round; }
+.ql-short-fact { stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
 .ql-stop-caption { fill: #fdba74; }
 .ql-focused-plots [data-ql-chart] .ql-gated:not(.ql-gated-off) { stroke-dasharray: 6 3; }
 .ql-focused-empty { display: grid; place-items: center; min-height: 58px; }
