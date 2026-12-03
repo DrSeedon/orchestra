@@ -215,17 +215,16 @@ def test_provider_quota_popover(dashboard_browser, width, height, focus, bucket,
             [float(point.split(",")[0]) for point in segment.split(" L")]
             for segment in path.get_attribute("d").split("M")[1:]
         ]
-        assert len(segments) == 35  # 34 windows plus the outage within one window.
+        assert len(segments) == 2  # Continuous across all 33 5h resets; broken only at the 3.5h outage.
         assert segments[0][0] == pytest.approx(left, abs=0.01)
         assert segments[-1][-1] == pytest.approx(right, abs=0.01)
-        # Within each window, even the 20-min step is connected. No duplicated
-        # forward-filled samples and no line across the outage or a reset.
+        # Connected across 20-min steps and 5h resets; broken only across the 3.5h outage.
         for segment in segments:
             assert len(segment) > 1
             assert all(0 < (b - a) * 168 / (right - left) <= 0.34
                        for a, b in zip(segment, segment[1:]))
         gaps = [(b[0] - a[-1]) * 168 / (right - left) for a, b in zip(segments, segments[1:])]
-        assert sorted(gaps) == pytest.approx([0.25] * 33 + [3.5], abs=0.004)
+        assert gaps == pytest.approx([3.5], abs=0.004)
         expect(short.locator(".ql-point-label")).to_have_text("75%" if focus == "3p" else "45%")
         expect(short.locator(".ql-stop-caption")).to_have_text(
             f"стоп {cap}%" if cap < 100 else "лимит провайдера 100%"

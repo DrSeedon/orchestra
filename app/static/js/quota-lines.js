@@ -1296,7 +1296,7 @@ function _qlShortSvg(bucket, short, window, rule) {
                 cycles.push(cycle);
             }
         }
-        if (!prev || crossedReset || point.ts - prev.ts > _QL_SHORT_MAX_GAP_MS) segments.push([]);
+        if (!prev || point.ts - prev.ts > _QL_SHORT_MAX_GAP_MS) segments.push([]);
         segments.at(-1).push(`${x(point.ts).toFixed(2)},${utilY(point.util).toFixed(2)}`);
         prev = point;
     }
