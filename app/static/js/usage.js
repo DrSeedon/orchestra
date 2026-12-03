@@ -622,7 +622,7 @@ function renderUsageBar() {
             clearTimeout(hideTimer);
             const anchorEl = anchor instanceof Element ? anchor : bar;
             showTimer = setTimeout(async () => {
-                if (tip) return;
+                if (tip?.isConnected) return;
                 document.getElementById('usage-popover')?.remove();
                 const _a = _usageData?.anthropic || {};
                 const _c = _usageData?.codex || {};
@@ -763,37 +763,44 @@ function renderUsageBar() {
                     h += `<div style="border-top:1px solid rgba(51,65,85,0.5);padding-top:6px;margin-top:4px">📈 ${T('Agents')}: <span style="color:var(--ink-body)">${_o.agents_count}</span></div>`;
                 }
                 tip = document.createElement('div');
-                tip.style.cssText = `position:fixed;z-index:9999;background:rgba(15,23,42,0.97);border:1px solid rgba(71,85,105,0.5);border-radius:12px;padding:16px;width:min(${focusProvider ? '520px' : '940px'},calc(100vw - 16px));max-height:calc(100vh - 52px);overflow:auto;overscroll-behavior:contain;backdrop-filter:blur(12px);box-shadow:0 12px 36px rgba(0,0,0,0.5);font-size:12px;line-height:1.6;color:var(--ink-muted)`;
-                tip.innerHTML = h;
-                if (focusProvider) _focusUsagePopover(tip, focusProvider);
                 tip.id = 'usage-popover';
                 tip.dataset.focus = focusProvider;
-                const rect = anchorEl.getBoundingClientRect();
-                tip.style.top = (rect.bottom + 6) + 'px';
-                tip.style.maxHeight = `calc(100vh - ${Math.round(rect.bottom) + 14}px)`;
-                if (focusProvider) tip.style.left = '8px'; else tip.style.right = '12px';
-                document.body.appendChild(tip);
-                if (focusProvider) {
-                    const width = tip.getBoundingClientRect().width;
-                    tip.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
-                }
-                _loadSparkline(tip);
-                _loadHubPool(tip);
                 const focusSection = {gemini: 'antigravity', '3p': 'antigravity', 'codex-spark': 'codex'}[focusProvider] || focusProvider;
-                const focused = focusProvider
-                    ? tip.querySelector(`[data-usage-provider="${focusSection}"]`) : null;
-                if (focused) {
-                    focused.classList.add('usage-provider-focused');
-                    const chart = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
-                    if (chart) focused.insertAdjacentHTML('beforeend', chart);
+                const charts = ['gemini', '3p', 'codex', 'claude'].includes(focusProvider)
+                    ? window.QuotaPanel?.providerPanelHtml?.(focusProvider, true) : '';
+                if (charts) {
+                    tip.classList.add('usage-popover-charts');
+                    tip.innerHTML = `<div id="usage-sparkline-slot">
+                        <section data-usage-provider="${focusSection}" class="usage-provider-focused">${charts}</section>
+                    </div>`;
+                } else {
+                    tip.innerHTML = h;
+                    if (focusProvider) {
+                        _focusUsagePopover(tip, focusProvider);
+                        const focused = tip.querySelector(`[data-usage-provider="${focusSection}"]`);
+                        if (focused) {
+                            focused.classList.add('usage-provider-focused');
+                            const panel = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
+                            if (panel) focused.insertAdjacentHTML('beforeend', panel);
+                        }
+                    }
+                }
+                const rect = anchorEl.getBoundingClientRect();
+                tip.style.setProperty('--usage-anchor-left', `${rect.left}px`);
+                tip.style.setProperty('--usage-top', `${rect.bottom + 6}px`);
+                document.body.appendChild(tip);
+                if (!charts) {
+                    _loadSparkline(tip);
+                    _loadHubPool(tip);
                 }
                 tip.addEventListener('click', (event) => event.stopPropagation());
             }, delay);
         };
         // Programmatic overview of every provider (no UI entry: chips own their popovers).
         window.openUsageOverview = () => {
+            hideTip();
             document.getElementById('usage-popover')?.remove();
-            tip = null;
+            window.QuotaPanel?.closePopover?.();
             focusProvider = '';
             showTip(bar, 0);
         };
@@ -806,6 +813,7 @@ function renderUsageBar() {
                 event.stopPropagation();
                 const id = chip.dataset.usageCompactProvider;
                 if (id === 'gate') {
+                    hideTip();
                     document.getElementById('usage-popover')?.remove();
                     window.QuotaPanel?.togglePopover?.(chip);
                     return;
@@ -846,6 +854,7 @@ function renderUsageBar() {
                     tip = null;
                     if (same) return;
                 }
+                hideTip();
                 focusProvider = id;
                 showTip(bucket, 0);
             };
