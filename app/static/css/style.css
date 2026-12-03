@@ -1753,3 +1753,97 @@ body.inspector-collapsed #right-panel { display: none; }
 .settings-profiles { margin: 4px 6px 8px; }
 #usage-popover .usage-tip-single > section { min-width: 0; }
 .orch-side-body .left-tabs .left-tab { padding: 4px 8px !important; font-size: 11.5px !important; }
+
+#usage-popover {
+    --usage-width: min(940px, calc(100vw - 24px));
+    position: fixed;
+    box-sizing: border-box;
+    z-index: 9999;
+    top: var(--usage-top);
+    right: 12px;
+    width: var(--usage-width);
+    max-height: calc(100dvh - var(--usage-top) - 8px);
+    overflow: auto;
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
+    padding: 16px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: var(--surface-2);
+    box-shadow: 0 12px 36px rgba(0, 0, 0, .5);
+    color: var(--ink-muted);
+    font-size: 12px;
+    line-height: 1.6;
+}
+#usage-popover:not([data-focus=""]) {
+    --usage-width: min(520px, calc(100vw - 16px));
+    left: clamp(8px, var(--usage-anchor-left), calc(100vw - var(--usage-width) - 8px));
+    right: auto;
+}
+#usage-popover.usage-popover-charts {
+    --usage-width: min(920px, calc(100vw - 24px));
+    padding: 10px;
+}
+.usage-popover-charts .usage-provider-focused { padding: 0; background: none; box-shadow: none; }
+.ql-focused-plots {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+.ql-focused-plots > section {
+    min-width: 0;
+    padding: 6px 6px 0;
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--surface);
+}
+.ql-focused-short { grid-column: 1 / -1; }
+.ql-focused-plots header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0 8px;
+    padding: 1px 5px 0;
+    color: var(--ink-muted);
+    font-size: 11px;
+}
+.ql-focused-plots h3 { margin: 0; color: var(--ink); font-size: 13px; font-weight: 600; }
+.ql-focused-plots .ql-chart { max-height: none; }
+.ql-focused-key { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.ql-focused-key span::before {
+    display: inline-block;
+    width: 14px;
+    margin-inline-end: 4px;
+    vertical-align: middle;
+    border-top: 2px solid currentColor;
+    content: "";
+}
+.ql-focused-key .ql-key-pace::before { border-top-style: dashed; }
+.ql-short-fact { stroke-width: 2.5; stroke-linecap: round; }
+.ql-stop-caption { fill: #fdba74; }
+.ql-focused-plots [data-ql-chart] .ql-gated:not(.ql-gated-off) { stroke-dasharray: 6 3; }
+.ql-focused-empty { display: grid; place-items: center; min-height: 58px; }
+.ql-focused-details {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 18px;
+    padding: 7px 4px 0;
+    line-height: 1.4;
+    font-size: 11px;
+}
+.ql-focused-details b { color: var(--ink-soft); }
+#quota-lines.ql-popover-open { max-height: calc(100dvh - var(--ql-top, 72px) - 8px); }
+#quota-lines.ql-popover-open .ql-body { max-height: none; overflow: visible; }
+.ql-gate-expiry { flex-wrap: wrap; }
+@media (min-width: 760px) {
+    #quota-lines.ql-popover-open .ql-panel {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        column-gap: 12px;
+    }
+    #quota-lines.ql-popover-open .ql-panel > :not(.ql-chart) { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+    .ql-focused-plots { grid-template-columns: minmax(0, 1fr); }
+}

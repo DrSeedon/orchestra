@@ -1,6 +1,5 @@
 """V-1326: one left sidebar, settings popover, unclipped «Actions», single-provider usage popovers."""
 
-import json
 import os
 from pathlib import Path
 
@@ -8,16 +7,23 @@ import pytest
 from playwright.sync_api import Browser, expect
 
 from tests.test_frontend import _goto_dashboard, _pin_english, dashboard_browser  # noqa: F401
+from tests.test_v1328_quota_popover import _mock_usage
 
 SHOTS = Path(__file__).parent.parent / ".orchestra" / "tasks" / "V-1326"
 SHOOT = os.environ.get("V1326_SHOTS") == "1"
 
 
-def _open(browser: Browser, width=1440, height=900, language="en"):
+def _open(browser: Browser, width=1440, height=900, language="en", usage=False):
     page = browser.new_page(viewport={"width": width, "height": height})
     if language == "en":
         _pin_english(page)
+    if usage:
+        _mock_usage(page)
     _goto_dashboard(page, language)
+    if usage:
+        page.wait_for_function(
+            "() => ['gemini', '3p', 'codex', 'claude'].every(id => window.QuotaPanel?.providerPanelHtml(id))"
+        )
     return page
 
 
@@ -161,33 +167,6 @@ def test_actions_dropdown_is_fixed_and_never_clipped(dashboard_browser, width): 
     page.close()
 
 
-def _seed_usage(page):
-    # quota-lines data is private to its module; the fixture server serves the quota map
-    page.wait_for_function(
-        "() => ['gemini', '3p', 'codex', 'claude'].every(id => window.QuotaPanel.providerPanelHtml(id))",
-        timeout=20000,
-    )
-    page.evaluate(
-        """() => {
-            const iso = (ms) => new Date(Date.now() + ms).toISOString();
-            _usageData = {
-                anthropic: {five_hour: {utilization: 12, resets_at: iso(3600e3), window_minutes: 300},
-                            seven_day: {utilization: 30, resets_at: iso(86400e3), window_minutes: 10080}},
-                codex: {primary: {utilization: 57, window_minutes: 300, resets_at: iso(5400e3)},
-                        secondary: {utilization: 19, window_minutes: 10080, resets_at: iso(6 * 86400e3)}},
-                antigravity: {'gemini-weekly': {remaining_fraction: 0.25, reset_time: iso(6 * 86400e3)},
-                              '3p-weekly': {remaining_fraction: 0.73, reset_time: iso(4 * 86400e3)}},
-                antigravity_5h: {'gemini-5h': {remaining_fraction: 0.25, reset_time: iso(8000e3)},
-                                 '3p-5h': {remaining_fraction: 0.47, reset_time: iso(9000e3)}},
-                openrouter: {available: true, daily: {count: 0, limit: 1000}, minute: {count: 0, limit: 20}},
-                orchestra: {total_cost_usd: 5687, agents_count: 197},
-            };
-            renderUsageBar();
-        }""",
-        None,
-    )
-
-
 def _popover_state(page):
     return page.evaluate(
         """() => {
@@ -201,15 +180,16 @@ def _popover_state(page):
                 charts: [...tip.querySelectorAll('[data-ql-chip-panel]')].map(n => n.dataset.qlChipPanel),
                 svgs: tip.querySelectorAll('svg').length,
                 text: tip.innerText,
-                left: r.left, top: r.top, right: r.right, width: r.width, vw: innerWidth,
+                left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width,
+                vw: innerWidth, vh: innerHeight, scrollWidth: tip.scrollWidth, scrollHeight: tip.scrollHeight,
+                clientWidth: tip.clientWidth, clientHeight: tip.clientHeight,
             };
         }"""
     )
 
 
 def test_each_chip_opens_only_its_own_provider_card_with_its_chart(dashboard_browser):  # noqa: F811
-    page = _open(dashboard_browser)
-    _seed_usage(page)
+    page = _open(dashboard_browser, usage=True)
     assert page.locator("#usage-info-btn").count() == 0
     bar = page.locator("#usage-bar")
 
@@ -221,7 +201,13 @@ def test_each_chip_opens_only_its_own_provider_card_with_its_chart(dashboard_bro
         # popover is anchored right under the clicked chip and clamped inside the viewport
         assert abs(state["top"] - (anchor["y"] + anchor["height"] + 6)) < 2, (selector, state, anchor)
         assert state["left"] >= 8 and state["right"] <= state["vw"] - 8
-        assert 440 <= state["width"] <= 540
+        if state["focus"] in {"gemini", "3p", "codex", "claude"}:
+            assert 440 <= state["width"] <= 920
+            assert 0 <= state["top"] and state["bottom"] <= state["vh"]
+            assert state["scrollWidth"] <= state["clientWidth"] + 2
+            assert state["scrollHeight"] <= state["clientHeight"] + 2
+        else:
+            assert 440 <= state["width"] <= 540
         assert state["left"] <= anchor["x"] + 2 or state["right"] == pytest.approx(state["vw"] - 8, abs=1)
         return state
 
@@ -264,8 +250,7 @@ def test_each_chip_opens_only_its_own_provider_card_with_its_chart(dashboard_bro
 
 
 def test_usage_popover_is_clamped_at_a_narrow_viewport(dashboard_browser):  # noqa: F811
-    page = _open(dashboard_browser, width=700)
-    _seed_usage(page)
+    page = _open(dashboard_browser, width=700, usage=True)
     page.locator('[data-usage-compact-provider="openrouter"]').first.click()
     expect(page.locator("#usage-popover")).to_be_visible()
     state = _popover_state(page)
