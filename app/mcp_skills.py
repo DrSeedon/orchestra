@@ -20,6 +20,7 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _PIPELINE_SKILLS = Path(__file__).resolve().parents[1] / ".orchestra/pipelines/default/prompts/skills"
 SKILL_USAGE_LOG_ENV = "ORCHESTRA_SKILL_USAGE_LOG"
+SKILL_PAPERCUTS_LOG_ENV = "ORCHESTRA_SKILL_PAPERCUTS_LOG"
 
 
 @dataclass(frozen=True)
@@ -215,3 +216,51 @@ def record_usage(name: str, *, worker: str, role: str, session_id: str, scope: s
             os.close(fd)
     except OSError:
         pass
+
+
+def _papercuts_log_path() -> Path:
+    override = os.environ.get(SKILL_PAPERCUTS_LOG_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".claude/skill-papercuts.jsonl"
+
+
+def record_papercut(
+    skill: str,
+    *,
+    tried: str,
+    expected: str,
+    actual: str,
+    suggested_fix: str = "",
+    worker: str = "",
+    role: str = "",
+    session_id: str = "",
+    scope: str = "",
+) -> dict[str, str]:
+    clean = (skill or "").strip().lower()
+    if not _NAME.fullmatch(clean):
+        raise ValueError(f"Invalid skill name: {skill!r}")
+    for key, val in (("tried", tried), ("expected", expected), ("actual", actual)):
+        if not (val or "").strip():
+            raise ValueError(f"{key} must not be empty")
+    entry = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "skill": clean,
+        "tried": tried.strip()[:500],
+        "expected": expected.strip()[:500],
+        "actual": actual.strip()[:500],
+        "suggested_fix": (suggested_fix or "").strip()[:500],
+        "provider": "orchestra_mcp",
+        "worker": worker,
+        "role": role,
+        "session_id": session_id,
+        "scope": scope,
+    }
+    try:
+        path = _papercuts_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return entry

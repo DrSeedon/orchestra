@@ -384,3 +384,29 @@ async def test_list_resources_enforces_acp_guard(tmp_path, monkeypatch):
     assert [r.name for r in allowed] == ["secret-skill"]
     assert str(allowed[0].uri) == "skill://secret-skill"
     assert calls == [("GET", "/api/antigravity/mcp-turn", 1.5)]
+
+
+@pytest.mark.asyncio
+async def test_skill_papercut_logs_and_validates(tmp_path, monkeypatch):
+    import app.mcp_stdio as m
+
+    log_file = tmp_path / "papercuts.jsonl"
+    monkeypatch.setenv("ORCHESTRA_SKILL_PAPERCUTS_LOG", str(log_file))
+    monkeypatch.setattr(m, "ROLE", "orchestrator")
+    monkeypatch.setattr(m, "ACCESS_MODE", "full")
+    monkeypatch.setattr(m, "DISABLED_TOOLS", set())
+    monkeypatch.setattr(m, "_ACP_MCP_GUARD", False)
+
+    # Deferred by default: not in eager tools, callable via orchestra_tool_call
+    tools = await m.mcp.list_tools()
+    assert "skill_papercut" not in {t.name for t in tools}
+
+    bad = await m.mcp.call_tool("orchestra_tool_call", {"tool": "skill_papercut", "arguments": {"skill": "../evil", "tried": "a", "expected": "b", "actual": "c"}})
+    assert bad.isError and bad.structuredContent["error"]["code"] == "invalid_papercut"
+
+    ok = await m.mcp.call_tool("orchestra_tool_call", {"tool": "skill_papercut", "arguments": {
+        "skill": "ops-runbook", "tried": "check health", "expected": "ok", "actual": "flag changed", "suggested_fix": "update flag",
+    }})
+    assert not ok.isError and ok.structuredContent["result"]["logged"] is True
+    rows = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1 and rows[0]["skill"] == "ops-runbook" and rows[0]["suggested_fix"] == "update flag"
