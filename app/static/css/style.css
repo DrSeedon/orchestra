@@ -78,20 +78,22 @@ code, pre, kbd, samp, .font-mono,
 .chat-timeline-user-nav button:focus-visible { outline: 1px solid var(--accent); border-radius: 3px; }
 .chat-timeline-user-nav span { text-align: center; white-space: nowrap; }
 .chat-timeline-track {
-  min-height: 0; flex: 1; display: flex; flex-direction: column;
-  align-items: center; justify-content: space-around; overflow: hidden;
-  padding: 2px 0; border-radius: 5px; background: rgba(15,23,42,0.38);
+  position: relative; min-height: 0; flex: 1; overflow: hidden;
+  border-radius: 5px; background: rgba(15,23,42,0.38);
+  cursor: pointer; touch-action: none;
 }
-/* Миникарта: flex-grow метки = высота её сообщения, поэтому доли раздаёт сам флексбокс.
-   Grow здесь ставит JS; 1 в сокращении — деградация до равных меток, если он не отработал.
-   Пол (--chat-marker-min) держит мелкие сообщения кликабельными и сужается на длинных
-   лентах, иначе сумма полов перерастает дорожку и хвост уезжает под overflow: hidden.
-   Потолок 70% — чтобы один гигантский отчёт не вытеснил остальные метки. */
+.chat-timeline-viewport {
+  position: absolute; inset-inline: 0; box-sizing: border-box;
+  background: rgba(148,163,184,0.18); border: 1px solid rgba(148,163,184,0.48);
+  border-radius: 4px; cursor: grab;
+}
+.chat-timeline-track:active, .chat-timeline-viewport:active { cursor: grabbing; }
 .chat-timeline-marker {
-  flex: 1 1 0; min-height: var(--chat-marker-min, 3px); max-height: 70%; width: 8px;
+  position: absolute; left: 0; right: 0; margin-inline: auto; z-index: 1; width: 8px;
   border: 0; border-radius: 2px; padding: 0; cursor: pointer;
   background: var(--ink-dim); opacity: 0.72; transition: width 0.1s, opacity 0.1s;
 }
+.chat-timeline-marker:is(.is-user, .is-final, .is-notify, .is-error) { z-index: 2; }
 .chat-timeline-marker:hover { width: 18px; opacity: 1; }
 .chat-timeline-marker.is-active { width: 18px; opacity: 1; outline: 1px solid var(--ink); }
 .chat-timeline-marker.is-user { width: 15px; background: var(--accent); opacity: 1; }
