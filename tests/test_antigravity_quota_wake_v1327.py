@@ -634,7 +634,7 @@ async def test_backend_antigravity_banner_reply_trips_cooldown_and_emits_quota_e
         async def start(self):
             return None
 
-        async def request(self, method, params, *, before_write=None, on_written=None):
+        async def request(self, method, params, *, before_write=None, on_written=None, steered=False):
             if method == "session/prompt":
                 if before_write:
                     await before_write()

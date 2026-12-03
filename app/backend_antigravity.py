@@ -604,9 +604,10 @@ async def antigravity_readiness(context):
 
 def _steer_cancel_settle_s() -> float:
     try:
-        return float(os.environ.get("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "20"))
+        seconds = float(os.environ.get("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "20"))
     except ValueError:
         return 20.0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 20.0
 
 
 class AntigravityBackend:
@@ -1203,7 +1204,8 @@ class AntigravityBackend:
 
                         prompt_task = asyncio.create_task(self._owner.request("session/prompt", {
                             "sessionId": self.session_id, "prompt": blocks},
-                            before_write=_batch_before_write, on_written=_batch_on_written))
+                            before_write=_batch_before_write, on_written=_batch_on_written,
+                            steered=step_index > 0))
                         try:
                             if not self._steer_queue:
                                 steer_waiter = asyncio.create_task(self._steer_event.wait())
@@ -1237,9 +1239,11 @@ class AntigravityBackend:
                                     async with asyncio.timeout(_steer_cancel_settle_s()):
                                         await self._owner.notify("session/cancel", {"sessionId": self.session_id})
                                         result = await asyncio.shield(prompt_task)
-                                except Exception:
+                                except Exception as exc:
                                     if not prompt_task.done():
                                         self._owner.quarantine_session(self.session_id)
+                                    if isinstance(exc, TimeoutError):
+                                        raise AcpSessionError("ACP steer cancellation unconfirmed") from None
                                     raise
                             else:
                                 result = await asyncio.shield(prompt_task)

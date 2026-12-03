@@ -76,7 +76,7 @@ class _FakeSteerOwner:
             if fut and not fut.done():
                 fut.set_result({"stopReason": "cancelled", "usage": {"input_tokens": 100, "output_tokens": 20}})
 
-    async def request(self, method, params, *, before_write=None, on_written=None):
+    async def request(self, method, params, *, before_write=None, on_written=None, steered=False):
         if method == "session/prompt":
             idx = len(self.prompts)
             self.prompts.append(params)
@@ -472,8 +472,9 @@ def test_steer_cancel_settle_timeout_defaults_to_20s_and_is_env_configurable(mon
     assert agy._steer_cancel_settle_s() == 20.0
     monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "0.5")
     assert agy._steer_cancel_settle_s() == 0.5
-    monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "junk")
-    assert agy._steer_cancel_settle_s() == 20.0
+    for invalid in ("junk", "inf", "nan", "0", "-1"):
+        monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", invalid)
+        assert agy._steer_cancel_settle_s() == 20.0
 
 
 from tests.test_antigravity_acp import stand  # noqa: E402,F401
