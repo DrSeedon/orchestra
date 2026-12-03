@@ -388,6 +388,8 @@ class HubBackend:
         self._turn_active = False
         self._abort = False
         self._run_id: Optional[str] = None
+        self._usage_runs: list[str] = []
+        self._usage_thread_id: str | None = None
         self._early_steer: list[str] = []
         self._turn_started: float | None = None
         self._prompt_chars = 0
@@ -567,6 +569,8 @@ class HubBackend:
         self._ensure_model_allowed()
         message, self._pending = self._pending, None
         self._turn_started = time.perf_counter()
+        self._usage_runs = []
+        self._usage_thread_id = None
         self._prompt_chars = 0
         self._response_chars = 0
         self._sync_changed_files = 0
@@ -604,9 +608,17 @@ class HubBackend:
         finally:
             self._finalizing_turn = False
             self._turn_active = False
+        ended = time.perf_counter()
+        telemetry = None
+        if self._usage_runs and self._usage_thread_id:
+            self._turn_active = self._finalizing_turn = True
+            try:
+                telemetry = await hw.read_hub_turn_usage(self._ssh, self._usage_thread_id, self._usage_runs)
+            finally:
+                self._turn_active = self._finalizing_turn = False
         if self._abort:
             ok, stop_reason = False, "interrupted"
-        yield self._turn_end(ok, stop_reason, detail)
+        yield self._turn_end(ok, stop_reason, detail, telemetry, ended=ended)
 
     async def _run_turn(self, message: str) -> AsyncIterator[AgentEvent]:
         from app.hub_pool import require_hub_capacity
@@ -725,6 +737,8 @@ class HubBackend:
                 del self._early_steer[:steer_count]
                 for attempt in range(NO_WORK_RETRIES + 1):
                     self._run_id = run_id
+                    self._usage_thread_id = state.thread_id
+                    self._usage_runs.append(run_id)
                     self._watch_limit = None
                     evidence = self._run_evidence = _RunEvidence(run_id)
                     stream = HubActivityStream(run_id, state.activity_pos or None)
@@ -1334,14 +1348,18 @@ class HubBackend:
 
     # ── accounting ──
 
-    def _turn_end(self, ok: bool, stop_reason: str, detail: str) -> AgentEvent:
+    def _turn_end(self, ok: bool, stop_reason: str, detail: str, telemetry=None, *, ended=None) -> AgentEvent:
+        telemetry = dict(telemetry or {})
+        reasoning = telemetry.pop("reasoning_tokens", None)
+        cost = telemetry.pop("cost_usd", 0.0)
         usage = TurnUsage(
-            AggregateUsage.normalized(accuracy="unknown"),
+            AggregateUsage.normalized(input_includes_cache=True, **(telemetry or {"accuracy": "unknown"})),
             current_context(None, get_model_spec(self.model).context_length,
-                            unknown_reason="the hub does not report token usage to the broker"),
+                            unknown_reason="per-turn totals do not measure current context"),
         )
+        ended = time.perf_counter() if ended is None else ended
         elapsed = (None if self._turn_started is None
-                   else max(0, round((time.perf_counter() - self._turn_started) * 1000)))
+                   else max(0, round((ended - self._turn_started) * 1000)))
         content = f"stop_reason={stop_reason}" + (f" ({detail})" if detail else "")
         return AgentEvent("turn_end", content, metadata={
             "event_id": str(uuid4()),
@@ -1349,10 +1367,11 @@ class HubBackend:
             "ok": ok,
             "stop_reason": stop_reason,
             "num_turns": 1,
-            "cost_usd": 0.0,
-            "cost_usd_cached": 0.0,
+            "cost_usd": cost,
+            "cost_usd_cached": cost,
             "cost_is_delta": True,
-            "cache_hit": 0.0,
+            "cache_hit": round(100 * usage.aggregate.cache_read_tokens / usage.aggregate.input_tokens, 2)
+            if usage.aggregate.input_tokens else 0.0,
             "billing_mode": "free",
             "cost_unaccounted": False,
             "provider_source_records": [],
@@ -1361,7 +1380,7 @@ class HubBackend:
             "response_chars": self._response_chars,
             "sync_changed_files": self._sync_changed_files,
             "api_duration_ms": None,
-            "reasoning_tokens": None,
+            "reasoning_tokens": reasoning,
             "duration_basis": "turn" if elapsed is not None else None,
             **usage.metadata(),
         }, usage=usage)

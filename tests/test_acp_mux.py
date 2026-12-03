@@ -118,7 +118,7 @@ async def test_mux_audio_shared_slot_updates_cancel_and_reconnect(home, monkeypa
         send(writer, 4, "session/cancel", sessionId="kesha-native")
         replies = {reply["id"]: reply for reply in [await message(reader), await message(reader)]}
         assert replies[3]["result"] == {"stopReason": "cancelled", "accounting": {
-            "input_tokens": 2, "cost_usd": 0.2,
+            "input_tokens": 2, "cost_usd": 0.2, "reasoning_tokens": 1,
         }}
         assert replies[4]["result"]["submitted"]
         writer.close()
@@ -312,3 +312,23 @@ def test_mcp_servers_admits_all_8_via_launcher_and_sets_xdg_env(tmp_path, monkey
         acp_mux._mcp_servers([
             {"name": "gmail", "command": "/usr/bin/python3", "args": [], "env": {"GOOGLE_OAUTH_CLIENT_SECRET": "x"}}
         ])
+
+
+@pytest.mark.asyncio
+async def test_mux_reasoning_counter_precedes_estimate_and_rebases(home):
+    owner = AcpProfile(home)
+    conn = acp_mux.Connection(home, None)
+    conn.owner, conn.session_id = owner, "native"
+    owner.usage_totals["native"] = {"reasoning_tokens": 40}
+    conn.turn_thinking_chars = 24
+    conn.reported_usage = {"thinking_tokens": 47}
+
+    assert conn.account({"usage": {"reasoning_tokens": 45}})["reasoning_tokens"] == 5
+    assert conn.account({"usage": {"thinking_tokens": 45}})["reasoning_tokens"] == 0
+    assert conn.account({"usage": {"thinking_tokens": 2}})["reasoning_tokens"] == 2
+
+    conn.reported_usage = {}
+    assert conn.account({})["reasoning_tokens"] == 6
+    # A report after a missing cumulative sample cannot be assigned to this step.
+    assert conn.account({"usage": {"thinking_tokens": 80}})["reasoning_tokens"] == 6
+    assert conn.account({"usage": {"thinking_tokens": 83}})["reasoning_tokens"] == 3
