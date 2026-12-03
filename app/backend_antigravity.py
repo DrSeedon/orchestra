@@ -996,6 +996,8 @@ class AntigravityBackend:
                 self._turn_tool_calls = int(getattr(self, "_turn_tool_calls", 0) or 0) + 1
             self._flush_segment()
             for event,body,meta in self._tools.apply(update):
+                if "acp_error_text" in meta:
+                    meta["acp_error_text"] = self._redact(meta["acp_error_text"])
                 meta["native_tool_call_id"]=meta["tool_use_id"]
                 meta["tool_use_id"]="acp:"+str(self.session_id)+":"+self._turn_id+":"+meta["tool_use_id"]
                 meta["item_id"]="acp:"+str(self.session_id)+":"+self._turn_id+":tool:"+str(meta["tool_use_id"])+":"+str(meta["acp_revision"])+":"+event
@@ -1214,6 +1216,12 @@ class AntigravityBackend:
                         if step_index == 0:
                             if fresh_context:
                                 blocks.insert(0, {"type": "text", "text": fresh_context})
+                            if not self._instructions_sent:
+                                cwd = Path(self.cwd).resolve()
+                                blocks.insert(0, {"type": "text", "text": (
+                                    f"Session cwd is {cwd}. Native read_file, edit_file and write_file "
+                                    f"require absolute paths, for example {cwd / 'path/to/file'}."
+                                )})
                             if has_orchestra_mcp and (registered_mcp or not self._instructions_sent):
                                 server_name = self._orchestra_mcp_name(mcp_token)
                                 blocks.insert(0, {"type": "text", "text": (
@@ -1221,7 +1229,9 @@ class AntigravityBackend:
                                     "For tools listed under Lazy (including merge_worker when listed there), "
                                     "read the schema for this server and use the built-in call_mcp_tool "
                                     f"with ServerName={server_name}, ToolName and Arguments. "
-                                    "Use direct mcp_<server>_<tool> names only for tools listed under Eager."
+                                    "Use direct mcp_<server>_<tool> names only for tools listed under Eager. "
+                                    f"For agent-to-agent messaging use the Orchestra MCP tool mcp_{server_name}_send_message "
+                                    "(via call_mcp_tool if Lazy). Native send_message only knows local subagent conversation IDs."
                                 )})
                             if self.system_prompt and not self._instructions_sent:
                                 # ACP v1 has no stable system-prompt method; deliver role instructions

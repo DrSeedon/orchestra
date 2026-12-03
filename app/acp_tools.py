@@ -112,6 +112,50 @@ def display_content(state):
     return "\n".join(str(x) for x in result),unsupported
 
 
+def _failure_diagnostic(state, name, revision, output):
+    """Build collector text independently of ACP's human-facing display blocks."""
+    code_keys = {"code", "errorcode", "exitcode", "exitstatus", "returncode"}
+    target_keys = {"toolname", "tooltarget", "canonicaltooltarget", "target", "servername"}
+    fields = {}
+    messages = []
+    raw_has_detail = False
+
+    def inspect(node, source, field=""):
+        nonlocal raw_has_detail
+        if isinstance(node, dict):
+            for key, value in node.items():
+                inspect(value, source, key.replace("_", "").lower())
+        elif isinstance(node, list):
+            for value in node:
+                inspect(value, source, field)
+        elif node is not None and str(node).strip():
+            if field in code_keys or field in target_keys:
+                fields.setdefault(field, node[:256] if isinstance(node, str) else node)
+            elif field in {"message", "reason", "error", "stderr"} and isinstance(node, str):
+                messages.append(node[:4000])
+            elif source == "rawOutput":
+                if field not in {"type", "iserror", "status", "mimetype"}:
+                    raw_has_detail = True
+            elif field in {"text", "stdout", "output"}:
+                if isinstance(node, str):
+                    messages.append(node[:4000])
+
+    for source in ("rawOutput", "content", "_meta", "metadata"):
+        inspect(state.get(source), source)
+    target = (fields.get("canonicaltooltarget") or fields.get("tooltarget")
+              or fields.get("toolname") or fields.get("target"))
+    if isinstance(target, str):
+        name = canonical_name({"name": target, "rawInput": {
+            "ServerName": fields.get("servername"), "ToolName": target,
+        }})
+    context = {"source": "acp", "tool": name[:256], "revision": revision}
+    codes = {k: v for k, v in fields.items() if k in code_keys}
+    if not codes and not raw_has_detail and not messages:
+        return "FAILED_NO_DIAGNOSTIC " + json.dumps(context, ensure_ascii=False)
+    body = "\n".join(dict.fromkeys([*messages, output]))
+    return (json.dumps({**context, **codes}, ensure_ascii=False) + "\n" + body)[:4000]
+
+
 class ToolReducer:
     def __init__(self):
         self.states = {}
@@ -126,7 +170,7 @@ class ToolReducer:
         tid=patch.get("toolCallId")
         if not isinstance(tid,str) or not tid or len(tid)>256:raise ValueError("Invalid ACP tool ID")
         state=deepcopy(self.states.get(tid,{"toolCallId":tid,"status":"pending"}))
-        for key in ("name","title","kind","status","rawInput","rawOutput","content","locations","_meta"):
+        for key in ("name","title","kind","status","rawInput","rawOutput","content","locations","_meta","metadata"):
             if key in patch and patch[key] is not None:
                 state[key] = bounded(patch[key])
                 if key in {"rawOutput", "content"}:
@@ -178,6 +222,8 @@ class ToolReducer:
         self.inputs[tid] = input_key
         if state.get("status") in {"completed","failed"}:
             # Never fabricate fake answer from display title when tool emitted no output (B07).
+            if failed:
+                meta["acp_error_text"] = _failure_diagnostic(state, name, self.revisions[tid], output)
             result.append(("tool_result",result_text,dict(meta)))
         elif tid in self.started:
             result.append(("tool_stream",output if has_output else str(state.get("title",name)),{**meta,"replace":True}))

@@ -3249,7 +3249,7 @@ class AgentSession:
                     self.name,
                     self.scope,
                     tool_name,
-                    event.content,
+                    event.metadata.get("acp_error_text") or event.content,
                     runtime=self.backend_type,
                     tool_use_id=tool_use_id,
                 )

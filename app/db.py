@@ -2945,6 +2945,7 @@ def tool_error_add(
     tool_use_id: str = "",
 ) -> bool:
     """Atomically record one bounded tool failure; return false on replay."""
+    detail = str(error_text or "")[:4000]
     with _conn() as c:
         cursor = c.execute(
             """INSERT OR IGNORE INTO tool_errors
@@ -2954,12 +2955,22 @@ def tool_error_add(
                 session_name,
                 scope,
                 tool_name or "unknown",
-                str(error_text or "")[:4000],
+                detail,
                 runtime or "unknown",
                 tool_use_id or "",
             ),
         )
-        return cursor.rowcount == 1
+        if cursor.rowcount == 1:
+            return True
+        marker = "FAILED_NO_DIAGNOSTIC"
+        if tool_use_id and detail.strip() and detail != marker and not detail.startswith(marker + " "):
+            c.execute(
+                """UPDATE tool_errors SET error_text = ?
+                   WHERE runtime = ? AND tool_use_id = ?
+                     AND (trim(error_text) = '' OR error_text = ? OR error_text GLOB ?)""",
+                (detail, runtime or "unknown", tool_use_id, marker, marker + " *"),
+            )
+        return False
 
 
 def turn_usage_add(
