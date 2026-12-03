@@ -2677,3 +2677,56 @@ def test_managed_codex_home_symlinks_hooks_and_enables_hook_trust(tmp_path, monk
     ordinary._prepare_codex_home()
     assert not (home / "hooks.json").exists() and not (home / "hooks.json").is_symlink()
     assert "--dangerously-bypass-hook-trust" not in ordinary._codex_command()
+
+
+def test_rollout_reasoning_delta_rebase_does_not_bill_reasoning_twice(tmp_path):
+    from app.backend_codex import _read_rollout_totals
+
+    backend = CodexBackend(model="gpt-5.6-sol", cwd=str(tmp_path))
+    rollout = tmp_path / "rollout.jsonl"
+    backend._thread_id = "thread"
+    backend._rollout_path = rollout
+
+    def snapshot(usage, last=None):
+        rollout.write_text(json.dumps({"type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": usage, "last_token_usage": last},
+        }}) + "\n")
+
+    snapshot({"input_tokens": 100, "output_tokens": 60, "reasoning_output_tokens": 10})
+    backend._usage_baseline = _read_rollout_totals(rollout)
+    snapshot({"input_tokens": 150, "output_tokens": 100, "reasoning_output_tokens": 35,
+              "reasoning_tokens": 99})
+    meta = backend._turn_completed({"id": "turn-1", "status": "completed"})[-1].metadata
+    assert (meta["input_tokens"], meta["output_tokens"], meta["reasoning_tokens"]) == (50, 40, 25)
+    assert meta["cost_usd"] == pytest.approx((50 * 4 + 40 * 20) / 1_000_000)
+
+    backend._usage_baseline = backend._accounting_totals()
+    snapshot({"input_tokens": 45, "output_tokens": 41},
+             {"input_tokens": 45, "output_tokens": 41, "reasoning_tokens": 39})
+    backend._thread_usage_total = None
+    meta = backend._turn_completed({"id": "turn-2", "status": "completed"})[-1].metadata
+    assert (meta["output_tokens"], meta["reasoning_tokens"]) == (41, 39)
+    assert meta["cost_usd"] == pytest.approx((45 * 4 + 41 * 20) / 1_000_000)
+    snapshot({"input_tokens": 90, "output_tokens": 51},
+             {"input_tokens": 45, "output_tokens": 10, "reasoning_tokens": 3})
+    assert "reasoning_tokens" not in _read_rollout_totals(rollout)
+
+
+def test_codex_completions_can_supply_cumulative_reasoning_without_stream_usage():
+    backend = CodexBackend(model="gpt-5.6-sol", cwd="/tmp")
+
+    def completion(turn_id, usage):
+        return backend._convert_notification({
+            "method": "turn/completed",
+            "params": {"turn": {"id": turn_id, "status": "completed", "usage": usage}},
+        })[-1].metadata
+
+    first = completion("turn-1", {
+        "input_tokens": 100, "output_tokens": 15, "output_tokens_details": {"reasoning_tokens": 10},
+    })
+    backend._usage_baseline = backend._accounting_totals()
+    second = completion("turn-2", {
+        "input_tokens": 180, "output_tokens": 35, "reasoning_output_tokens": 16,
+    })
+    assert first["reasoning_tokens"] == 10
+    assert (second["output_tokens"], second["reasoning_tokens"]) == (20, 6)

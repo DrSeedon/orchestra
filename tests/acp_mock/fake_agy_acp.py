@@ -180,6 +180,29 @@ async def prompt(request):
     if text.endswith("HTTP_RPC_MODEL"):
         emit({"id":request["id"],"error":{"code":-32602,"message":"Synthetic model refused after prompt write"}})
         active.discard(sid); trace("prompt_end",session=sid); return
+    if text == "WAVE38_CANCEL":
+        update(sid, "agent_thought_chunk", content={"type": "text", "text": "a" * 24})
+        await cancel[sid].wait()
+        result(request, {"stopReason": "cancelled", "usage": {
+            "input_tokens": 40, "output_tokens": 16, "cache_read_tokens": 20, "thinking_tokens": 11,
+        }})
+        active.discard(sid)
+        trace("prompt_end", session=sid)
+        return
+    if text.startswith("WAVE38_USAGE_"):
+        total = int(text.rsplit("_", 1)[-1])
+        update(sid, "agent_thought_chunk", content={"type": "text", "text": "a" * 24})
+        usage = {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 50}
+        if total >= 0:
+            usage["thinking_tokens"] = total + 1
+            update(sid, "usage_update", used=200, size=1000, usage=usage)
+            terminal = {"reasoning_tokens": total}
+        else:
+            terminal = usage
+        result(request, {"stopReason": "end_turn", "usage": terminal})
+        active.discard(sid)
+        trace("prompt_end", session=sid)
+        return
     if text == "AUDIT_TOKENS":
         update(sid, "usage_update", used=200, size=1000, usage={
             "input_tokens":100, "output_tokens":20, "cache_read_tokens":50})

@@ -839,6 +839,28 @@ class HubSsh:
         )
 
 
+async def read_hub_turn_usage(ssh: HubSsh, thread_id: str, run_ids: list[str]) -> dict | None:
+    """Best-effort numeric telemetry, with one budget for the entire Hub turn."""
+    try:
+        async with asyncio.timeout(2.9):
+            reader = Path(__file__).with_name("hub_turn_usage.py").read_text(encoding="utf-8")
+            command = shlex.join(["python3", "-c", reader, thread_id, *run_ids])
+            payload = json.loads(await ssh.run(command, timeout=2.5))
+            fields = ("input_tokens", "output_tokens", "cache_read_tokens",
+                      "cache_create_tokens", "reasoning_tokens")
+            if not isinstance(payload, dict) or payload.get("accuracy") != "reported":
+                return None
+            if any(type(payload.get(key)) is not int or not 0 <= payload[key] < 2**63
+                   for key in fields):
+                return None
+            if payload["cache_read_tokens"] + payload["cache_create_tokens"] > payload["input_tokens"]:
+                return None
+            return {**{key: payload[key] for key in fields}, "accuracy": "reported", "cost_usd": 0.0}
+    except Exception as exc:
+        logger.debug("Hub turn usage unavailable (%s)", type(exc).__name__)
+        return None
+
+
 def _ssh_failure(remote: str, rc: int, out: bytes | None, err: bytes | None, streamed: bool) -> str:
     """An SSH failure message that always says what was run and what came back."""
     said = (err or b"").decode("utf-8", "replace").strip()

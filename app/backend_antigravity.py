@@ -89,6 +89,26 @@ ANTIGRAVITY_TOKEN_PRICES: dict[str, dict[str, float]] = {
 }
 
 
+def _estimated_reasoning_tokens(thinking_chars: int) -> int:
+    return max(1, thinking_chars // 4) if thinking_chars > 0 else 0
+
+
+def _acp_reasoning_tokens(usage: dict) -> int | None:
+    value = _cumulative_value(usage.get("thinking_tokens"))
+    return value if value is not None else _cumulative_value(usage.get("reasoning_tokens"))
+
+
+def _acp_usage_snapshot(result: dict, streamed: dict | None) -> dict | None:
+    terminal = result.get("usage")
+    if not isinstance(terminal, dict):
+        return streamed
+    snapshot = {**(streamed or {}), **terminal}
+    thinking = _acp_reasoning_tokens(terminal)
+    if thinking is not None:
+        snapshot["thinking_tokens"] = thinking
+    return snapshot
+
+
 def estimate_antigravity_turn_usage(
     raw_model: str,
     *,
@@ -135,6 +155,7 @@ def estimate_antigravity_turn_usage(
     return {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "reasoning_tokens": _estimated_reasoning_tokens(max(0, int(thinking_chars or 0))),
         "cache_read_tokens": cache_read_tokens,
         "cache_create_tokens": 0,
         "prompt_total": prompt_total,
@@ -686,7 +707,8 @@ class AntigravityBackend:
         usage = terminal.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         values = {key: _cumulative_value(usage.get(key)) for key in (
-            "input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens")}
+            "input_tokens", "output_tokens", "cache_read_tokens")}
+        values["thinking_tokens"] = _acp_reasoning_tokens(usage)
         values.update(num_turns=_cumulative_value(terminal.get("num_turns")),
                       duration_seconds=_cumulative_value(terminal.get("duration_seconds"), integer=False))
         values = {key: value for key, value in values.items() if value is not None}
@@ -694,14 +716,20 @@ class AntigravityBackend:
                     if (value := _cumulative_value(raw, integer=key != "duration_seconds")) is not None}
         # Any decreasing counter marks a new CLI accounting epoch. Rebase the
         # entire vector together, rather than hiding new spend behind old totals.
-        if any(value < baseline.get(key, 0) for key, value in values.items()):
+        reset = any(value < baseline.get(key, 0) for key, value in values.items())
+        if reset:
             baseline = {}
         deltas = {key: value - baseline.get(key, 0) for key, value in values.items()}
         self._cumulative = {**baseline, **values}
+        for key in ("thinking_tokens", "duration_seconds"):
+            if key not in values:
+                self._cumulative.pop(key, None)
+            elif not reset and key not in baseline:
+                deltas.pop(key, None)
         return deltas
 
     def _end(self, *, ok=False, reason="error", error=None, usage=None, terminal=None,
-             context=None, duration_ms=None):
+             context=None):
         self._flush_segment()
         aggregate = AggregateUsage.normalized(accuracy="reported" if usage and all(k in usage for k in ("input_tokens", "output_tokens")) else "unknown", **{
             key: (usage or {}).get(key, 0) for key in
@@ -734,21 +762,26 @@ class AntigravityBackend:
             "cache_read": aggregate.cache_read_tokens,
             "cache_create": 0,
         }
+        duration_s = _cumulative_value((usage or {}).get("duration_seconds"), integer=False)
+        started = getattr(self, "_turn_started_monotonic", None)
+        if duration_s and duration_s > 0:
+            duration_ms = max(1, round(duration_s * 1000))
+        else:
+            duration_ms = max(1, round((time.monotonic() - started) * 1000)) if started is not None else None
+        thinking = _acp_reasoning_tokens(usage or {})
+        metadata.update(
+            reasoning_tokens=thinking if thinking is not None else _estimated_reasoning_tokens(
+                getattr(self, "_turn_thinking_chars", 0)),
+            turn_duration_ms=duration_ms,
+            duration_basis="turn" if duration_ms is not None else None,
+        )
         if terminal is not None:
-            num_turns = _cumulative_value(terminal.get("num_turns")) or 0
+            num_turns = _cumulative_value((usage or {}).get("num_turns")) or 0
             if ok and num_turns <= 0:
                 num_turns = 1
-            thinking = _cumulative_value((usage or {}).get("thinking_tokens"))
-            duration_s = _cumulative_value(terminal.get("duration_seconds"), integer=False)
             metadata.update(
                 event_id=f"agy:{self.session_id or self.home.name}:{uuid.uuid4().hex[:12]}",
                 num_turns=num_turns,
-                reasoning_tokens=thinking,
-                turn_duration_ms=(
-                    round(float(duration_s) * 1000)
-                    if duration_s is not None
-                    else None
-                ),
             )
             if cost is not None:
                 metadata.update(cost_usd_cached=cost, cost_is_delta=True, cost_kind="api_equivalent")
@@ -756,7 +789,6 @@ class AntigravityBackend:
             metadata.update(
                 event_id=f"agy:{self.session_id or self.home.name}:{(getattr(self, '_turn_id', '') or uuid.uuid4().hex)[:12]}",
                 num_turns=1 if ok else 0,
-                turn_duration_ms=duration_ms,
             )
         if self._cost_total is not None:
             # ACP cost is cumulative. Advance the shared baseline on success,
@@ -852,6 +884,7 @@ class AntigravityBackend:
             return
         if self._owner is None:
             await self.connect()
+        self._turn_started_monotonic = time.monotonic()
         self._queue = asyncio.Queue()
         self._interrupted = False
         self._context = None
@@ -1004,6 +1037,11 @@ class AntigravityBackend:
         prompt_task = None
         held_session_lock = None
         owns_session_lock = False
+        turn_deltas = None
+        last_measured_terminal = None
+        step_reasoning = 0
+        thinking_chars_at_step = 0
+        all_steps_timed = True
         try:
             cooldown = get_antigravity_cooldown()
             if cooldown is not None:
@@ -1125,7 +1163,7 @@ class AntigravityBackend:
                         self._owner.remember_model_state(session_id, result)
                         if method == "session/new":
                             self._owner.cost_totals[session_id] = 0.0
-                            self._owner.usage_totals[session_id] = {}
+                            self._owner.usage_totals[session_id] = {"thinking_tokens": 0, "duration_seconds": 0}
                     await self._select_model()
                     if has_orchestra_mcp:
                         authorize_mcp()
@@ -1139,9 +1177,6 @@ class AntigravityBackend:
                         if not self._has_open_tool():
                             self._tool_idle_event.set()
                     self._accepting_steer = True
-                turn_started = time.monotonic()
-                turn_deltas = None
-                last_measured_terminal = None
                 last_reason = "error"
                 last_result = None
                 step_index = 0
@@ -1206,6 +1241,7 @@ class AntigravityBackend:
                             "sessionId": self.session_id, "prompt": blocks},
                             before_write=_batch_before_write, on_written=_batch_on_written,
                             steered=step_index > 0))
+                        cancelled_step = False
                         try:
                             if not self._steer_queue:
                                 steer_waiter = asyncio.create_task(self._steer_event.wait())
@@ -1274,7 +1310,12 @@ class AntigravityBackend:
                                 fut = item.get("future")
                                 if fut is not None and not fut.done():
                                     fut.set_exception(AcpError("ACP submission cancelled"))
-                            raise
+                            if (not prompt_task.done() or prompt_task.cancelled()
+                                    or prompt_task.exception() is not None):
+                                raise
+                            # An acknowledged cancel can still carry final counters.
+                            result = prompt_task.result()
+                            cancelled_step = True
                         except Exception as step_exc:
                             err = step_exc if isinstance(step_exc, AcpError) else AcpError("ACP submission failed")
                             for item in batch_ref:
@@ -1285,8 +1326,11 @@ class AntigravityBackend:
 
                         last_result = result
                         last_reason = result.get("stopReason", "error")
-                        counters = result.get("usage", getattr(self, "_reported_usage", None))
-                        measured_terminal = {**result, "usage": counters} if isinstance(counters, dict) else None
+                        counters = _acp_usage_snapshot(result, getattr(self, "_reported_usage", None))
+                        measured_terminal = {**result, "usage": counters or {}} if (
+                            counters is not None or "duration_seconds" in result or "num_turns" in result
+                        ) else None
+                        measured = {}
                         if measured_terminal is not None:
                             last_measured_terminal = measured_terminal
                             baseline = self._owner.usage_totals.get(self.session_id)
@@ -1294,13 +1338,28 @@ class AntigravityBackend:
                             self._cumulative = dict(baseline or {})
                             measured = self._turn_deltas(measured_terminal)
                             self._owner.usage_totals[self.session_id] = dict(self._cumulative)
-                            if baseline is not None:
+                            if baseline is None:
+                                measured = {}
+                            else:
                                 if turn_deltas is None:
                                     turn_deltas = dict(measured)
                                 else:
                                     for k, v in measured.items():
                                         turn_deltas[k] = turn_deltas.get(k, 0) + v
+                        else:
+                            totals = self._owner.usage_totals.get(self.session_id)
+                            if totals is not None:
+                                totals.pop("thinking_tokens", None)
+                                totals.pop("duration_seconds", None)
 
+                        all_steps_timed &= bool(measured.get("duration_seconds"))
+                        thinking_chars = getattr(self, "_turn_thinking_chars", 0)
+                        step_reasoning += measured.get("thinking_tokens", _estimated_reasoning_tokens(
+                            thinking_chars - thinking_chars_at_step))
+                        thinking_chars_at_step = thinking_chars
+
+                        if cancelled_step:
+                            raise asyncio.CancelledError
                         if self._steer_queue:
                             self._flush_segment()
                             current_batch = list(self._steer_queue)
@@ -1345,20 +1404,26 @@ class AntigravityBackend:
                         )
                     )
                     self._queue.put_nowait(
-                        self._end(ok=False, reason="antigravity_cooldown", error="antigravity_cooldown", context=self._context,
-                                  duration_ms=round((time.monotonic() - turn_started) * 1000))
+                        self._end(ok=False, reason="antigravity_cooldown", error="antigravity_cooldown", context=self._context)
                     )
                     return
+                usage = {**(turn_deltas or {}), "thinking_tokens": step_reasoning}
+                if not all_steps_timed:
+                    usage.pop("duration_seconds", None)
                 self._queue.put_nowait(self._end(ok=last_reason == "end_turn", reason=last_reason,
-                    usage=turn_deltas, terminal=last_measured_terminal,
-                    error=None if last_reason == "end_turn" else last_reason, context=self._context,
-                    duration_ms=round((time.monotonic() - turn_started) * 1000)))
+                    usage=usage, terminal=last_measured_terminal,
+                    error=None if last_reason == "end_turn" else last_reason, context=self._context))
         except asyncio.CancelledError:
             self._accepting_steer = False
             cancel_err = AcpError("ACP submission cancelled")
             self._settle_submission(cancel_err)
             self._fail_pending_steers(cancel_err)
-            self._queue.put_nowait(self._end(reason="interrupt", error="interrupted", context=self._context))
+            thinking = step_reasoning + _estimated_reasoning_tokens(
+                getattr(self, "_turn_thinking_chars", 0) - thinking_chars_at_step)
+            usage = {**(turn_deltas or {}), "thinking_tokens": thinking}
+            usage.pop("duration_seconds", None)
+            self._queue.put_nowait(self._end(reason="interrupt", error="interrupted", context=self._context,
+                usage=usage, terminal=last_measured_terminal))
         except AcpQuotaCooldownError as exc:
             self._accepting_steer = False
             self._settle_submission(exc)
