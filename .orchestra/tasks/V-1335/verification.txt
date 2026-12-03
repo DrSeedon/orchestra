@@ -1,0 +1,91 @@
+bg-865976c20a (cancelled; recorded output tail)
+MainPID=409382
+ActiveState=active
+ActiveEnterTimestamp=Thu 2026-12-03 16:39:06 CET
+BEFORE_RETENTION
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1       581G  501G   80G  87% /
+Filesystem        1B-blocks         Used   Available Use% Mounted on
+/dev/sda1      622945865728 537282838528 85646249984  87% /
+11G	/home/kesha/orchestra/data/backups
+1.3G	/home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+728M	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/brain
+1.1G	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/conversations
+12M	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/log
+587M	/home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash
+11183038464	/home/kesha/orchestra/data/backups
+1314156544	/home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+763101184	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/brain
+1149177856	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/conversations
+11984896	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/log
+614744064	/home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash
+VPS retention dry-run
+ACP checked 41 non-archived sessions
+ACP eligible groups=0 of 56; eligible old logs=0
+uv cache prune --cache-dir /home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+trash-empty -f --trash-dir /home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash --dry-run 3
+private eligible archives=1; allocated bytes=2322505728
+VPS retention apply
+ACP checked 41 non-archived sessions
+ACP eligible groups=0 of 56; eligible old logs=0
+uv cache prune --cache-dir /home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+Cache is currently in-use, waiting for other uv processes to finish (use `--force` to override)
+
+bg-33e5e80750 (triggered; recorded output tail)
+/home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+728M	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/brain
+1.1G	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/conversations
+12M	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/log
+587M	/home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash
+11183038464	/home/kesha/orchestra/data/backups
+1314156544	/home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+763117568	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/brain
+1149313024	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/conversations
+11988992	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/log
+614744064	/home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash
+VPS retention dry-run
+ACP checked 41 non-archived sessions
+ACP eligible groups=0 of 56; eligible old logs=0
+uv cache prune --cache-dir /home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+trash-empty -f --trash-dir /home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash --dry-run 3
+private eligible archives=1; allocated bytes=2322505728
+VPS retention apply
+ACP checked 41 non-archived sessions
+ACP eligible groups=0 of 56; eligible old logs=0
+uv cache prune --cache-dir /home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+uv cache prune deferred because the cache is in use
+trash-empty -f --trash-dir /home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash 3
+private eligible archives=1; allocated bytes=2322505728
+AFTER_RETENTION
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1       581G  499G   82G  86% /
+Filesystem        1B-blocks         Used   Available Use% Mounted on
+/dev/sda1      622945865728 534963171328 87965917184  86% /
+8.3G	/home/kesha/orchestra/data/backups
+1.3G	/home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+728M	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/brain
+1.1G	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/conversations
+12M	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/log
+587M	/home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash
+8860532736	/home/kesha/orchestra/data/backups
+1314156544	/home/kesha/orchestra/data/antigravity-auth-home/.cache/uv
+763117568	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/brain
+1149968384	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/conversations
+11988992	/home/kesha/orchestra/data/antigravity-auth-home/.gemini/antigravity-acp/log
+614744064	/home/kesha/orchestra/data/antigravity-auth-home/.local/share/Trash
+MainPID=409382
+ActiveState=active
+ActiveEnterTimestamp=Thu 2026-12-03 16:39:06 CET
+ACP protected paths before=56; disappeared=0
+Non-archived sessions before=41 after=41; protected ID set unchanged=True
+Orchestra systemd state and process unchanged=True
+
+bg-9662aa1bed (triggered; recorded output tail)
+LAPTOP_VERIFIED seedon/tender-model-shadow-20261203-003454.sqlite.gz sha256=0f5cb96903193290843355d507ab24435bced206742f76a0caf8d0ee5cfe7ecc
+LAPTOP_VERIFIED seedon/tender-collector-20261203-003454.sqlite.gz sha256=024a32ee6861646fde3e895b4d0aed35e3a0b5b5c8ba1897de581b5bf7cecedc
+LAPTOP_VERIFIED private/orchestra-private-2026-12-03.tar.zst sha256=26f41ec4644f28d7ab291f967d9b5c4ad37be6bb55e2c701c7e06f2d1273f8a8
+
+bg-66dd5f7b91 (triggered; recorded output tail)
+private/orchestra-private-2026-12-03.tar.zst 2322499829 bytes sha256=26f41ec4644f28d7ab291f967d9b5c4ad37be6bb55e2c701c7e06f2d1273f8a8 manifest=match codec=pass
+seedon/tender-collector-20261203-003454.sqlite.gz 217799815 bytes sha256=024a32ee6861646fde3e895b4d0aed35e3a0b5b5c8ba1897de581b5bf7cecedc manifest=match codec=pass
+seedon/tender-model-shadow-20261203-003454.sqlite.gz 354900234 bytes sha256=0f5cb96903193290843355d507ab24435bced206742f76a0caf8d0ee5cfe7ecc manifest=match codec=pass
