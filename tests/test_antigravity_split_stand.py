@@ -217,3 +217,23 @@ def test_canonical_profile_resolves_default_personal_row_and_fails_closed_for_ot
     with db._conn() as connection:
         connection.execute("UPDATE profiles SET config_dir=? WHERE name='personal'",(str(custom_home),))
     assert agy.canonical_profile('personal')==custom_home.resolve()
+
+
+@pytest.mark.asyncio
+async def test_acp_reasoning_and_monotonic_duration_reach_turn_usage(stand, real_session):
+    from app import db
+
+    session = real_session
+    for total in (19, 21, -1):
+        await session.send(f"WAVE38_USAGE_{total}", provenance=USER)
+        await finish(session)
+    await session._await_log_futures()
+    with db._conn() as connection:
+        rows = connection.execute(
+            "SELECT reasoning_tokens, turn_duration_ms, duration_basis, api_duration_ms "
+            "FROM turn_usage WHERE session_id=? ORDER BY id", (session.id,),
+        ).fetchall()
+
+    assert [row["reasoning_tokens"] for row in rows] == [19, 2, 6]
+    assert all(row["turn_duration_ms"] > 0 and row["duration_basis"] == "turn" for row in rows)
+    assert all(row["api_duration_ms"] is None for row in rows)

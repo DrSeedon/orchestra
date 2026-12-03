@@ -357,7 +357,7 @@ class Connection:
                         raise AcpSessionError("ACP new session identity invalid")
                     bind_session(owner, sid, owner_id, require_unbound=True)
                     owner.usage_totals[sid] = dict.fromkeys(
-                        ("input_tokens", "output_tokens", "cache_read_tokens"), 0)
+                        ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens"), 0)
                     owner.cost_totals[sid] = 0.0
                 else:
                     if (owner.capabilities.get("sessionCapabilities") or {}).get("resume") is None:
@@ -421,18 +421,29 @@ class Connection:
     def account(self, result):
         """Report deltas for this native step. A resumed unknown baseline stays unknown."""
         sid, owner = self.session_id, self.owner
-        usage = result.get("usage")
-        if not isinstance(usage, dict):
-            usage = self.reported_usage
+        from app.backend_antigravity import (
+            _acp_reasoning_tokens, _acp_usage_snapshot, _estimated_reasoning_tokens,
+            estimate_antigravity_turn_usage,
+        )
+
+        usage = _acp_usage_snapshot(result, self.reported_usage) or {}
         values = {key: value for key in ("input_tokens", "output_tokens", "cache_read_tokens")
                   if (value := _cumulative_value(usage.get(key))) is not None}
+        reasoning = _acp_reasoning_tokens(usage)
+        if reasoning is not None:
+            values["reasoning_tokens"] = reasoning
         baseline = owner.usage_totals.get(sid)
         accounting = {}
         if baseline is not None:
             accounting = {key: value - baseline[key] if value >= baseline[key] else value
                           for key, value in values.items() if key in baseline}
-        if values:
-            owner.usage_totals[sid] = {**(baseline or {}), **values}
+        if values or baseline is not None:
+            totals = {**(baseline or {}), **values}
+            if reasoning is None:
+                totals.pop("reasoning_tokens", None)
+            owner.usage_totals[sid] = totals
+        thinking_chars = int(getattr(self, "turn_thinking_chars", 0) or 0)
+        accounting.setdefault("reasoning_tokens", _estimated_reasoning_tokens(thinking_chars))
         cost = self.reported_cost
         if cost is not None:
             previous = owner.cost_totals.get(sid)
@@ -440,14 +451,12 @@ class Connection:
                 accounting["cost_usd"] = round(cost - previous if cost >= previous else cost, 6)
             owner.cost_totals[sid] = cost
         if "cost_usd" not in accounting or "input_tokens" not in accounting:
-            from app.backend_antigravity import estimate_antigravity_turn_usage
-
             est = estimate_antigravity_turn_usage(
                 str(getattr(self, "turn_model", "") or ""),
                 context_tokens=getattr(self, "turn_context_used", None),
                 tool_calls=int(getattr(self, "turn_tool_calls", 0) or 0),
                 output_chars=int(getattr(self, "turn_output_chars", 0) or 0),
-                thinking_chars=int(getattr(self, "turn_thinking_chars", 0) or 0),
+                thinking_chars=thinking_chars,
                 last_turn_at=getattr(self, "last_turn_at", None),
                 now=time.time(),
             )

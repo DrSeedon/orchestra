@@ -293,6 +293,18 @@ def _token_count_info(row: dict) -> dict | None:
     return info if isinstance(info, dict) else None
 
 
+def _reasoning_tokens(usage: dict) -> int | None:
+    details = usage.get("output_tokens_details")
+    values = (
+        usage.get("reasoning_output_tokens"),
+        usage.get("reasoningOutputTokens"),
+        usage.get("reasoning_tokens"),
+        usage.get("reasoningTokens"),
+        details.get("reasoning_tokens") if isinstance(details, dict) else None,
+    )
+    return next((value for value in values if type(value) is int and value >= 0), None)
+
+
 def _rollout_context_from(info: dict) -> dict[str, int] | None:
     usage = info.get("last_token_usage")
     usage = usage if isinstance(usage, dict) else {}
@@ -329,12 +341,15 @@ def _rollout_totals_from(info: dict) -> dict[str, int] | None:
         }
     except (ValueError, TypeError):
         return None
-    reasoning_tokens = total.get("reasoning_tokens")
-    if (
-        isinstance(reasoning_tokens, int)
-        and not isinstance(reasoning_tokens, bool)
-        and reasoning_tokens >= 0
-    ):
+    reasoning_tokens = _reasoning_tokens(total)
+    last = info.get("last_token_usage")
+    # The last model call is a cumulative fallback only if it accounts for
+    # every output token in the current accounting epoch.
+    if (reasoning_tokens is None and isinstance(last, dict)
+            and last.get("output_tokens") == total.get("output_tokens")
+            and "output_tokens" in total):
+        reasoning_tokens = _reasoning_tokens(last)
+    if reasoning_tokens is not None:
         latest["reasoning_tokens"] = reasoning_tokens
     return latest
 
@@ -391,14 +406,15 @@ def _usage_delta(current: dict[str, int], baseline: dict[str, int] | None) -> di
         value = max(0, int(current.get(key) or 0))
         before = max(0, int(baseline.get(key) or 0))
         result[key] = value - before if value >= before else value
-    if "reasoning_tokens" in current or "reasoning_tokens" in baseline:
-        value = current.get("reasoning_tokens")
-        before = baseline.get("reasoning_tokens")
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            if isinstance(before, int) and not isinstance(before, bool) and before >= 0:
-                result["reasoning_tokens"] = value - before if value >= before else value
-            else:
-                result["reasoning_tokens"] = value
+    value = current.get("reasoning_tokens")
+    before = baseline.get("reasoning_tokens")
+    if value is not None:
+        reset = any(current.get(key, 0) < baseline.get(key, 0)
+                    for key in ("input_tokens", "output_tokens") if key in current)
+        if reset or baseline.get("output_tokens", 0) == 0 or value == 0:
+            result["reasoning_tokens"] = value
+        elif before is not None:
+            result["reasoning_tokens"] = value - before if value >= before else value
     return result
 
 
@@ -1119,11 +1135,7 @@ class CodexBackend(JsonRpcStdioTransport):
         self._tool_item_intervals.clear()
         self._tool_item_completed_ids.clear()
         self._tool_item_intervals_missing = 0
-        self._usage_baseline = (
-            dict(self._thread_usage_total)
-            if self._thread_usage_total is not None
-            else (self._runtime_totals() if self._thread_id else None)
-        )
+        self._usage_baseline = self._accounting_totals() if self._thread_id else None
         self._active_turn_started_monotonic = time.monotonic()
         early_notifications: list[dict] = []
         self._starting_user_turn = early_notifications
@@ -2118,7 +2130,7 @@ class CodexBackend(JsonRpcStdioTransport):
             # A terminal lifecycle event proves that the poisoned record was not the
             # turn terminator; later clean EOF must not replay a stale failure.
             self._reader_failure = None
-            return self._turn_completed(turn)
+            return self._turn_completed(turn, usage=params.get("usage"))
 
         if method == "_process/exited":
             event_id = self._active_turn_id or ""
@@ -2480,7 +2492,7 @@ class CodexBackend(JsonRpcStdioTransport):
                 events.append(AgentEvent("subagent_progress", content, metadata))
         return events
 
-    def _turn_completed(self, turn: dict) -> list[AgentEvent]:
+    def _turn_completed(self, turn: dict, *, usage=None) -> list[AgentEvent]:
         provider_api_duration_ms = self._optional_nonnegative_int(turn.get("duration_api_ms"))
         timing = self._finish_turn_timing(provider_api_duration_ms)
         status = turn.get("status", "failed")
@@ -2509,7 +2521,9 @@ class CodexBackend(JsonRpcStdioTransport):
                 "failed": "error",
             }.get(status, status)
 
-        totals = self._thread_usage_total or self._runtime_totals() or {}
+        totals = self._accounting_totals(usage if isinstance(usage, dict) else turn.get("usage")) or {}
+        if totals:
+            self._thread_usage_total = totals
         self._publish_rollout_rate_limits()
         try:
             from app.provider_safety import record_provider_activity
@@ -2620,14 +2634,8 @@ class CodexBackend(JsonRpcStdioTransport):
             "cache_write_input_tokens": max(0, int(data.get("cacheWriteInputTokens") or 0)),
             "output_tokens": max(0, int(data.get("outputTokens") or 0)),
         }
-        reasoning_tokens = data.get("reasoningTokens")
-        if reasoning_tokens is None:
-            reasoning_tokens = data.get("reasoning_tokens")
-        if (
-            isinstance(reasoning_tokens, int)
-            and not isinstance(reasoning_tokens, bool)
-            and reasoning_tokens >= 0
-        ):
+        reasoning_tokens = _reasoning_tokens(data)
+        if reasoning_tokens is not None:
             result["reasoning_tokens"] = reasoning_tokens
         return result
 
@@ -2838,6 +2846,22 @@ class CodexBackend(JsonRpcStdioTransport):
     def _runtime_context(self) -> dict[str, int] | None:
         path = self._locate_rollout()
         return _read_rollout_context(path) if path is not None else None
+
+    def _accounting_totals(self, terminal_usage=None) -> dict[str, int] | None:
+        terminal = None
+        if isinstance(terminal_usage, dict) and type(terminal_usage.get("output_tokens")) is int:
+            terminal = _rollout_totals_from({"total_token_usage": terminal_usage})
+        totals = (self._thread_usage_total if self._last_call_usage is not None else terminal)
+        totals = totals or terminal or self._thread_usage_total
+        if totals is None or "reasoning_tokens" not in totals:
+            rollout = self._runtime_totals()
+            totals = totals or rollout or terminal
+            if totals is not None and "reasoning_tokens" not in totals:
+                for source in (terminal, rollout):
+                    if (source is not None and "reasoning_tokens" in source
+                            and all(source[key] == totals[key] for key in ("input_tokens", "output_tokens"))):
+                        return {**totals, "reasoning_tokens": source["reasoning_tokens"]}
+        return totals
 
     def _runtime_totals(self) -> dict[str, int] | None:
         # Locating the rollout must not parse the whole file for context first (V-1179).

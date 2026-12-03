@@ -233,7 +233,7 @@ def _record_usage(*, jsonl_file: Path, event_id: str, session_id: str,
 
     if __package__ in (None, ""):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from app.backend_codex import _codex_cost
+    from app.backend_codex import _codex_cost, _reasoning_tokens
     from app.db import turn_usage_add
 
     turn_usage_add(
@@ -256,6 +256,7 @@ def _record_usage(*, jsonl_file: Path, event_id: str, session_id: str,
         output_tokens=values["output_tokens"],
         cache_read_tokens=values["cached_input_tokens"],
         cache_create_tokens=values["cache_write_input_tokens"],
+        reasoning_tokens=_reasoning_tokens(usage),
     )
 
 
