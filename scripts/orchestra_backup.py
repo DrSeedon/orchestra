@@ -25,9 +25,9 @@ TASK_REMOTE = "backup"
 TASK_REMOTE_URL = "git@github.com:DrSeedon/orchestra-task-store-backup.git"
 TASK_REMOTE_HTTPS_URL = "https://github.com/DrSeedon/orchestra-task-store-backup.git"
 ZERO_SHA = "0" * 40
-LAPTOP = "maxim@127.0.0.1"
+LAPTOP = "pc-home"
 LAPTOP_PORT = "2222"
-LAPTOP_KEY = "/home/kesha/.ssh/tunnel_laptop"
+LAPTOP_KEY = "/home/kesha/.ssh/agents_to_laptop"
 LAPTOP_DIR = "/mnt/data/orchestra-backups"
 LAPTOP_TRANSFER_SLICE_SECONDS = 450
 # The platform kills a job at 600 s; the slice is cut to what is left of the run so
@@ -335,7 +335,7 @@ def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
 def _ssh(remote_command: str) -> str:
     return _run([
         "ssh", "-i", LAPTOP_KEY, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes",
         "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
         "-p", LAPTOP_PORT, LAPTOP, remote_command,
     ])
@@ -345,7 +345,7 @@ def _rsync_to_laptop(source: Path, remote_partial: Path, slice_seconds: int) -> 
     ssh = " ".join([
         "ssh", "-i", shlex.quote(LAPTOP_KEY), "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "StrictHostKeyChecking=yes",
         "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
         "-p", LAPTOP_PORT,
     ])
@@ -394,7 +394,7 @@ def _laptop_tunnel_available() -> bool:
     try:
         result = subprocess.run(
             ["ssh", "-i", LAPTOP_KEY, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-             "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+             "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
              "-p", LAPTOP_PORT, LAPTOP, "true"],
             capture_output=True, text=True, timeout=10,
         )
