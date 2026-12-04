@@ -36,6 +36,7 @@ from app.events import MessageProvenance
 from app.status_policy import is_internal_telemetry_status
 from app.tasks import spawn_supervised
 from app import tg_project_channels
+from app.tg_rich_markdown import telegram_rich_fallback
 from app.user_message_display import (
     add_user_message_time_prefix,
     user_message_display_content,
@@ -711,6 +712,7 @@ def _utf16_len(s: str) -> int:
 
 def _md_entities(text: str, base_offset: int = 0):
     from aiogram.types import MessageEntity as AioEntity
+    text = telegram_rich_fallback(text)
     try:
         converted, raw_ents = md_convert(text)
         ents = [AioEntity(**{**entity.to_dict(), "offset": entity.offset + base_offset}) for entity in raw_ents] if raw_ents else []
