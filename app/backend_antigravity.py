@@ -151,14 +151,20 @@ def estimate_antigravity_turn_usage(
         return None
     now_ts = time.time() if now is None else float(now)
     warm = last_turn_at is not None and (now_ts - float(last_turn_at)) < ANTIGRAVITY_CACHE_TTL_SEC
+    ctx_safe = max(0, ctx)
     api_calls = max(1, int(tool_calls or 0) + 1)
-    prompt_total = max(0, ctx) * api_calls
+    prompt_total = ctx_safe * api_calls
+    # Even on a cold turn, tool-loop calls after the first reuse the prefix.
+    input_tokens = 0 if warm else ctx_safe
+    cache_read_tokens = prompt_total - input_tokens
     output_tokens = max(1, total_out_chars // 4) if total_out_chars > 0 else 0
-    input_rate = 0.50 if warm else 2.00
-    output_rate = 12.00
-    cost_usd = round((prompt_total * input_rate + output_tokens * output_rate) / 1_000_000.0, 6)
-    input_tokens = 0 if warm else prompt_total
-    cache_read_tokens = prompt_total if warm else 0
+    cost_usd = _antigravity_cost(
+        raw_model.removeprefix("antigravity/"),
+        input_tokens,
+        cache_read_tokens,
+        output_tokens,
+        fallback_prices={"input": 2.00, "cached": 0.50, "output": 12.00},
+    )
     normalized = AggregateUsage.normalized(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -212,9 +218,14 @@ def _current_seven_day_utilization(model: str) -> float | None:
 
 
 def _antigravity_cost(
-    raw_model: str, input_tokens: int, cache_read_tokens: int, output_tokens: int
+    raw_model: str,
+    input_tokens: int,
+    cache_read_tokens: int,
+    output_tokens: int,
+    *,
+    fallback_prices: dict[str, float] | None = None,
 ) -> float | None:
-    prices = ANTIGRAVITY_TOKEN_PRICES.get(raw_model)
+    prices = ANTIGRAVITY_TOKEN_PRICES.get(raw_model, fallback_prices)
     if prices is None:
         return None
     fresh_in = max(0, input_tokens)
