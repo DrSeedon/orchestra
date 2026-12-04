@@ -49,6 +49,13 @@ Write standard Markdown converted by the Telegram bridge.
 Use `**bold**`, `_italic_`, inline code and fenced code blocks.
 A single asterisk renders as italic in this bridge, never bold.
 Use bold sparingly for key verdicts and decision-critical numbers.
+Use semantic markup selectively for verdicts, statuses, key metrics, and risks.
+Use `:ok[PASS]` for success, `:err[BLOCKED]` for failures, and `:warn[Risk]` for warnings.
+Use `:info[64 ms]` for a key figure and `:grad[Milestone]` for occasional emphasis.
+Show percent usage inline with `:bar[64.5%]` or add a short label with `:bar[64.5% | 7d]`.
+Start a verdict card with `> [!ok] Title`, `> [!warn] Title`, `> [!err] Title`, or `> [!info] Title`.
+Prefix each card body line with `>` and use normal Markdown inside the card.
+The dashboard adds color and Telegram uses readable text. Leave ordinary sentences plain.
 Use bullet lists for parallel points and numbered lists for sequences.
 Place numeric comparisons in Markdown tables; the bridge renders them as aligned monospace.
 Avoid bold markup inside table cells because the bridge strips it.

@@ -1368,7 +1368,89 @@ let _lastFinalizedStreamText = '';
 let _lastFinalizedStreamHasLogId = false;
 const _renderedLogIds = new Set();
 let _streamPacer = new LivePacer();  // paces bursty upstream text (live-activity.js)
-const _STREAM_PARSE_INTERVAL = 50;  // ms between marked.parse calls
+const _RICH_BADGES = {
+    ok: 'ok', green: 'ok', err: 'err', red: 'err', warn: 'warn', amber: 'warn',
+    info: 'info', blue: 'info', violet: 'violet', accent: 'violet', muted: 'muted', grad: 'grad',
+};
+const _RICH_CALLOUTS = {
+    ok: ['ok', '✓', 'Success'],
+    err: ['err', '×', 'Error'],
+    warn: ['warn', '!', 'Warning'],
+    info: ['info', 'ℹ', 'Info'],
+    tip: ['ok', '✦', 'Tip'],
+    note: ['info', 'ℹ', 'Note'],
+    warning: ['warn', '!', 'Warning'],
+    important: ['violet', '!', 'Important'],
+    caution: ['err', '!', 'Caution'],
+};
+const _RICH_INLINE_START = /:(?:ok|green|err|red|warn|amber|info|blue|violet|accent|muted|grad|bar)\[/;
+const _RICH_INLINE = /^:([a-z]+)\[([^\[\]\r\n`]+)\]/;
+const _RICH_CALLOUT = /^( {0,3}>)[ \t]*\[!(ok|err|warn|info|tip|note|warning|important|caution)\](?:[ \t]+([^\n]*))?(?=\n|$)/i;
+let _richMarkdownParser;
+
+function renderRichMarkdown(text) {
+    if (!_RICH_INLINE_START.test(text) && !text.includes('[!')) {
+        return DOMPurify.sanitize(marked.parse(text));
+    }
+
+    // Keep the extension local to chat. Marked's lexer owns code, escapes and nesting.
+    _richMarkdownParser ??= new marked.Marked({
+        extensions: [{
+            name: 'chatSemantic',
+            level: 'inline',
+            start(src) { return src.search(_RICH_INLINE_START); },
+            tokenizer(src) {
+                const match = _RICH_INLINE.exec(src);
+                if (!match) return;
+                const [, kind, label] = match;
+                if (kind === 'bar' || Object.hasOwn(_RICH_BADGES, kind)) {
+                    return {type: 'chatSemantic', raw: match[0], kind, label: label.trim()};
+                }
+            },
+            renderer({kind, label}) {
+                if (kind !== 'bar') {
+                    return `<span class="rich-badge rich-${_RICH_BADGES[kind]}">${_escHtml(label)}</span>`;
+                }
+                const bar = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/.exec(label);
+                if (!bar) return _escHtml(label);
+                const pct = Math.max(0, Math.min(100, Number(bar[1])));
+                const tone = pct >= 85 ? 'err' : pct >= 60 ? 'warn' : 'ok';
+                const caption = bar[2] ? ` · ${_escHtml(bar[2])}` : '';
+                return `<span class="rich-bar rich-${tone}"><progress max="100" value="${pct}" aria-hidden="true"></progress><span>${pct}%${caption}</span></span>`;
+            },
+        }],
+        tokenizer: {
+            blockquote(src) {
+                const header = _RICH_CALLOUT.exec(src);
+                if (!header) return false;
+                const [rawHeader, prefix, kind, title] = header;
+                // Feed a blank first line to Marked's quote lexer so it parses the
+                // body normally. Restore the consumed source for the outer lexer.
+                const quote = marked.Tokenizer.prototype.blockquote.call(
+                    this, prefix + src.slice(rawHeader.length),
+                );
+                quote.raw = rawHeader + quote.raw.slice(prefix.length);
+                quote.callout = _RICH_CALLOUTS[kind.toLowerCase()];
+                quote.title = title?.trim();
+                return quote;
+            },
+        },
+        renderer: {
+            blockquote({tokens, callout, title}) {
+                if (!callout) return false;
+                const [tone, icon, defaultTitle] = callout;
+                return `<div class="rich-callout rich-${tone}"><div class="rich-callout-title"><span aria-hidden="true">${icon}</span> ${_escHtml(title || T(defaultTitle))}</div><div class="rich-callout-body">${this.parser.parse(tokens)}</div></div>\n`;
+            },
+        },
+    });
+    const html = _richMarkdownParser.parse(text, {
+        breaks: marked.defaults.breaks,
+        gfm: marked.defaults.gfm,
+    });
+    return DOMPurify.sanitize(html);
+}
+
+const _STREAM_PARSE_INTERVAL = 50;  // ms between Markdown renders
 
 function _selectionTouchesStream() {
     if (!streamBubble?.isConnected) return false;
@@ -1379,7 +1461,7 @@ function _selectionTouchesStream() {
 
 function _finalizeStreamBubble(finalText, ts) {
     streamBubble.classList.remove('streaming');
-    streamBubble.innerHTML = DOMPurify.sanitize(marked.parse(finalText));
+    streamBubble.innerHTML = renderRichMarkdown(finalText);
     addCopyBtn(streamBubble, finalText);
     addTimestamp(streamBubble, ts);
     streamBubble.dataset.chatTimelineType = 'text';
@@ -1434,7 +1516,7 @@ function _streamRenderTick() {
     const sinceLastParse = now - _streamLastParse;
     if (sinceLastParse >= _STREAM_PARSE_INTERVAL || !streamPending) {
         _streamLastParse = now;
-        streamBubble.innerHTML = DOMPurify.sanitize(marked.parse(streamContent));
+        streamBubble.innerHTML = renderRichMarkdown(streamContent);
     }
     // Typing cursor — remove stale one before adding
     const oldCur = streamBubble.querySelector('.typing-cursor');
@@ -5694,7 +5776,7 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         segment.node.classList.toggle('streaming', live);
     } else {
         segment.node.classList.toggle('streaming', live);
-        segment.node.innerHTML = DOMPurify.sanitize(marked.parse(segment.content));
+        segment.node.innerHTML = renderRichMarkdown(segment.content);
     }
     if (typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(segment.node, type, ts);
     if (!live) {
@@ -6087,7 +6169,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
             const agentText = _agentMessageDisplay(displayContent, suppliedDetail && suppliedDetail.subtype);
             const body = document.createElement('div');
             body.className = 'markdown-body';
-            body.innerHTML = DOMPurify.sanitize(marked.parse(agentText));
+            body.innerHTML = renderRichMarkdown(agentText);
             div.appendChild(body);
             renderImages(body, agentText);
         }
@@ -6107,7 +6189,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         }
     }
     else {
-        div.innerHTML = DOMPurify.sanitize(marked.parse(content));
+        div.innerHTML = renderRichMarkdown(content);
         const agentColor = agentColors[selectedAgent];
         if (agentColor) div.style.borderLeft = `3px solid ${agentColor}`;
         renderImages(div, content);
