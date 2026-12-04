@@ -192,7 +192,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         id="hub-grok-4.7", name="Hub: Grok 4.7",
-        runtime="hub", provider="multicode", default_agents=False,
+        runtime="hub", provider="multicode", default_agents=True,
     ),
     ModelSpec(
         id="GigaChat-2", name="GigaChat 2",
@@ -1213,6 +1213,7 @@ HUB_SONNET_MODEL = "hub-claude-sonnet-5-5"
 HUB_OPUS_MODEL = "hub-claude-opus-5-5"
 HUB_ASTRA_MODEL = "hub-gpt-6.2-astra"
 HUB_LUNA_MODEL = "hub-gpt-6-luna"
+HUB_GROK_MODEL = "hub-grok-4.7"
 NATIVE_CODEX_AGENT_MODELS = frozenset({
     "gpt-6.2-sol",
     "gpt-6.2-astra",
@@ -1221,7 +1222,7 @@ NATIVE_CODEX_AGENT_MODELS = frozenset({
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
     HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL,
-    HUB_SOL_MODEL, HUB_ASTRA_MODEL,
+    HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_GROK_MODEL,
 })
 HUB_SPECIALIST_ROLE = "specialist"
 
@@ -1271,7 +1272,7 @@ def ensure_hub_worker_allowed(
     if is_hub and model_id not in ALLOWED_HUB_WORKER_MODELS:
         raise ValueError(
             f"{HUB_SOL_ONLY_RULE}: hub worker model '{model}' is forbidden in every scope; "
-            "use hubneon, hubhydrogen, hubsol or hubastra. Multicast projects may also use hubopus or hubsonnet. "
+            "use hubneon, hubhydrogen, hubsol, hubastra or hubgrok. Multicast projects may also use hubopus or hubsonnet. "
             "model_reason and catalog flags do not grant an exception. If the selected "
             "route is at capacity or unavailable, report the blocker or wait; do not "
             "automatically fall back to another model, native workers or API credits. "
