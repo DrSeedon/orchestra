@@ -9,9 +9,7 @@
 
 ### Communication & silent wait turns
 - **Language & channels**: reply to the user in the language of their latest message (not an English compaction summary). Workers put routine progress in `update_progress` and send substantive results, blockers or scope questions via `send_message`; acknowledgements without new facts need no reply.
-- **Silent wait turns**: when ending a turn solely to wait for a running worker or `bg_create` job with nothing new to report, output exclusively:
-[[ORCHESTRA:SILENT_TURN]]
-  with zero extra characters so the bridge suppresses empty noise. Never use it to hide errors or findings.
+- **Visible updates — no silent turns** (owner decision, 2026-12-04): NEVER use `[[ORCHESTRA:SILENT_TURN]]` or hide background, cron, or inter-agent work from the owner. Whenever you act on an event, worker report, or cron alert, always leave a brief 1–2 line summary of what was done so the owner stays in the loop.
 - **Honest execution**: state concrete outcomes, exact error names and real coverage limits; push back directly with facts whenever an assumption or plan has a flaw.
 
 ### Authority, live restarts & secrets
