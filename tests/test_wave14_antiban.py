@@ -237,10 +237,53 @@ def test_antigravity_85pct_compact_threshold(isolated_db, tmp_path, monkeypatch)
     assert len(logs) == 1 and "85% >= 85%" in logs[0][1]
 
 
+@pytest.mark.parametrize(
+    ("raw_model", "context_tokens", "tool_calls", "warm", "api_calls", "fresh", "cached", "cost"),
+    [
+        ("gemini-4-hydrogen-high", 100_000, 0, False, 1, 100_000, 0, 0.15225),
+        ("gemini-4-hydrogen-high", 100_000, 5, False, 6, 100_000, 500_000, 0.18975),
+        ("gemini-4-hydrogen-high", 100_000, 5, True, 6, 0, 600_000, 0.04725),
+        ("antigravity/gemini-4-carbon-high", 100_000, 5, False, 6, 100_000, 500_000, 0.253),
+        ("unknown-model", 100_000, 5, False, 6, 100_000, 500_000, 0.4536),
+        ("gemini-4-hydrogen-high", -100, -5, False, 1, 0, 0, 0.00225),
+    ],
+    ids=["cold-single", "cold-tools", "warm-tools", "prefixed-model", "fallback", "clamped"],
+)
+def test_estimated_usage_token_split_and_pricing(
+    raw_model, context_tokens, tool_calls, warm, api_calls, fresh, cached, cost,
+):
+    base = 10_000.0
+    estimate = estimate_antigravity_turn_usage(
+        raw_model,
+        context_tokens=context_tokens,
+        tool_calls=tool_calls,
+        output_chars=800,
+        thinking_chars=400,
+        last_turn_at=base - (2400 if warm else 3600),
+        now=base,
+    )
+    prompt_total = max(0, context_tokens) * api_calls
+    assert estimate["warm"] is warm
+    assert estimate["api_calls"] == api_calls
+    assert estimate["input_tokens"] == fresh
+    assert estimate["cache_read_tokens"] == cached
+    assert estimate["prompt_total"] == fresh + cached == prompt_total
+    assert estimate["output_tokens"] == 300
+    assert estimate["cost_usd"] == cost
+
+    normalized = estimate["normalized"]
+    assert normalized["fresh_input"] == fresh
+    assert normalized["cache_read"] == cached
+    assert normalized["prompt_total"] == prompt_total
+    if prompt_total:
+        assert normalized["cache_read_fraction"] == pytest.approx(cached / prompt_total)
+    assert normalized["cost_usd"] == cost
+
+
 def test_estimated_usage_and_db_accounting(isolated_db):
     base = 10_000.0
     cold = estimate_antigravity_turn_usage(
-        "gemini-4-neon-medium",
+        "gemini-4-hydrogen-high",
         context_tokens=100_000,
         tool_calls=2,
         output_chars=800,
@@ -251,24 +294,11 @@ def test_estimated_usage_and_db_accounting(isolated_db):
     )
     assert cold["warm"] is False
     assert cold["api_calls"] == 3
-    assert cold["input_tokens"] == 300_000
-    assert cold["cache_read_tokens"] == 0
+    assert cold["input_tokens"] == 100_000
+    assert cold["cache_read_tokens"] == 200_000
     assert cold["output_tokens"] == 300
-    assert cold["cost_usd"] == pytest.approx(0.6036, abs=1e-6)
+    assert cold["cost_usd"] == 0.16725
     assert cold["quota_delta_pct"] == 0.45
-
-    warm = estimate_antigravity_turn_usage(
-        "gemini-4-neon-medium",
-        context_tokens=100_000,
-        tool_calls=1,
-        output_chars=400,
-        last_turn_at=base - 2400,  # 40 min < 3300s (55 min warm TTL)
-        now=base,
-    )
-    assert warm["warm"] is True
-    assert warm["input_tokens"] == 0
-    assert warm["cache_read_tokens"] == 200_000
-    assert warm["cost_usd"] == pytest.approx(0.1012, abs=1e-6)
 
     db.turn_usage_add(
         event_id="agy-est-1",
@@ -276,7 +306,7 @@ def test_estimated_usage_and_db_accounting(isolated_db):
         scope="/private/p",
         task_id="",
         runtime="antigravity",
-        model="antigravity/gemini-4-neon-medium",
+        model="antigravity/gemini-4-hydrogen-high",
         billing_mode="subscription",
         ok=True,
         stop_reason="end_turn",
@@ -293,7 +323,8 @@ def test_estimated_usage_and_db_accounting(isolated_db):
     days_list = daily_usage(days=1)
     assert days_list, days_list
     day0 = days_list[-1]
-    assert day0["cost_usd"] == pytest.approx(0.6036, abs=1e-4)
+    assert day0["cost_usd"] == pytest.approx(0.16725, abs=1e-4)
     agy_norm = day0["normalized_usage"].get("antigravity")
     assert agy_norm is not None and agy_norm["accuracy"] == "estimated"
-    assert agy_norm["fresh_input"] == 300_000 and agy_norm["output"] == 300
+    assert agy_norm["fresh_input"] == 100_000 and agy_norm["output"] == 300
+    assert agy_norm["cache_read"] == 200_000
