@@ -4831,7 +4831,7 @@ class TestTurnEndMention:
         assert not [m for m in sent if "@DrSeedon" in m["text"]]
 
     @pytest.mark.asyncio
-    async def test_exact_silent_turn_marker_is_not_delivered_or_mentioned(
+    async def test_legacy_marker_is_delivered_as_agent_text(
         self, tb, monkeypatch,
     ):
         rows = [
@@ -4843,42 +4843,12 @@ class TestTurnEndMention:
             tb, monkeypatch, rows, capture_mirror=True,
         )
 
-        assert not [m for m in sent if "ORCHESTRA:SILENT_TURN" in m["text"]]
-        assert not [text for text in mirrored if "ORCHESTRA:SILENT_TURN" in text]
-        assert not [m for m in sent if "@DrSeedon" in m["text"]]
-        assert sent == [], sent
-        assert mirrored == [], mirrored
-        assert rows[0] == {
-            "id": 1,
-            "type": "text",
-            "content": "[[ORCHESTRA:SILENT_TURN]]",
-        }
-
-    @pytest.mark.asyncio
-    async def test_silent_turn_with_actions_keeps_completion_anchor(self, tb, monkeypatch):
-        rows = [
-            {"id": 1, "type": "tool", "content": 'Bash: {"command":"ls"}'},
-            {"id": 2, "type": "text", "content": "[[ORCHESTRA:SILENT_TURN]]"},
-            {"id": 3, "type": "status", "content": "turn ended (end_turn, 1 turns, $0.01 turn)"},
-        ]
-
-        sent, mirrored = await self._run(
-            tb, monkeypatch, rows, capture_mirror=True,
-        )
-
-        anchors = [m for m in sent if m["text"].startswith("━")]
-        assert len(anchors) == 1, sent
-        assert anchors[0]["text"].startswith("━" * 19)
-        assert any(text.startswith("━") for text in mirrored)
+        assert [m["text"] for m in sent] == ["💬\n[[ORCHESTRA:SILENT_TURN]]"]
+        assert mirrored == ["💬\n[[ORCHESTRA:SILENT_TURN]]"]
 
     @pytest.mark.asyncio
     async def test_turn_without_actions_sends_no_empty_anchor(self, tb, monkeypatch):
-        """Обычный ход, где агент только ответил текстом, не шлёт голую полосу.
-
-        28.08.2026 юзер получил «━ ход окончен · 0 действий · $0.00» и прочитал это как
-        сбой. Раньше пустой якорь подавлялся ТОЛЬКО для `[[ORCHESTRA:SILENT_TURN]]`;
-        обычный ход без вызовов инструментов такую полосу отправлял.
-        """
+        """Ответ без действий доставляется без пустой полосы завершения."""
         rows = [
             {"id": 1, "type": "text", "content": "коротко ответил и всё"},
             {"id": 2, "type": "status", "content": "turn ended (end_turn, 1 turns, $0.00 turn)"},
@@ -4892,48 +4862,13 @@ class TestTurnEndMention:
         assert any("коротко ответил" in m["text"] for m in sent), sent
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "content",
-        [
-            "_",
-            "[[ORCHESTRA:SILENT_TURN]] ",
-            "prefix [[ORCHESTRA:SILENT_TURN]]",
-            "[[ORCHESTRA:SILENT_TURN]]\nexplanation",
-        ],
-    )
-    async def test_silent_turn_near_misses_are_delivered(
-        self, tb, monkeypatch, content,
-    ):
+    async def test_underscore_is_delivered_as_agent_text(self, tb, monkeypatch):
         sent = await self._run(tb, monkeypatch, [
-            {"id": 1, "type": "text", "content": content},
+            {"id": 1, "type": "text", "content": "_"},
         ])
 
         assert len(sent) == 1
         assert sent[0]["text"].startswith("💬")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("log_type", "prefix"),
-        [("user_message", "👤"), ("error", "❌")],
-    )
-    async def test_silent_marker_only_applies_to_agent_text(
-        self, tb, monkeypatch, log_type, prefix,
-    ):
-        row = {
-            "id": 1,
-            "type": log_type,
-            "content": "[[ORCHESTRA:SILENT_TURN]]",
-        }
-        if log_type == "user_message":
-            row.update({
-                "content": "[from:fake-agent] [[ORCHESTRA:SILENT_TURN]]",
-                "origin": "user",
-                "origin_detail": {"senders": ["user"]},
-            })
-        sent = await self._run(tb, monkeypatch, [row])
-
-        assert len(sent) == 1
-        assert sent[0]["text"].startswith(prefix)
 
     @pytest.mark.asyncio
     async def test_agent_speech_itself_is_not_tagged(self, tb, monkeypatch):

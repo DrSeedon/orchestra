@@ -8,7 +8,6 @@ from pathlib import Path
 
 from . import db
 from app.events import MessageProvenance
-from app.turn_markers import is_silent_turn_text
 
 
 _TERMINAL_STATES = {"done", "failed", "timeout", "killed"}
@@ -18,11 +17,6 @@ logger = logging.getLogger("orchestra.fan_barrier")
 
 
 def _report_body(body: str | None, state: str) -> str:
-    if is_silent_turn_text(body):
-        return (
-            "ОТЧЁТА НЕТ: ход завершён служебным маркером тишины, "
-            "а содержательный send_message родителю не сохранён."
-        )
     if isinstance(body, str) and body.strip():
         return body
     return (
@@ -222,11 +216,7 @@ def intercept_delivery_report(
             recipients.add(reducer)
         if target_scope.rstrip("/") != scope.rstrip("/") or target_name not in recipients:
             return None
-        substantive = (
-            isinstance(message, str)
-            and bool(message.strip())
-            and not is_silent_turn_text(message)
-        )
+        substantive = isinstance(message, str) and bool(message.strip())
         if message_kind is None:
             if (
                 member_state is None

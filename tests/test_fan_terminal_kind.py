@@ -134,10 +134,10 @@ def test_question_does_not_mark_child_terminal(db, spy):
 
 
 def test_two_nonterminal_sends_do_not_release_the_fan(db, spy):
-    """Инцидент -8cee08b4: вопрос + SILENT_TURN закрыли веер на бегущих детях."""
+    """Вопрос и сообщение о ходе работы оставляют обоих детей активными."""
     fb = _open()
     _send("c1", "Жду ок")
-    _send("c2", "[[ORCHESTRA:SILENT_TURN]]")
+    _send("c2", "Проверка продолжается")
     assert _state(fb, "c1") is None
     assert _state(fb, "c2") is None
     assert fb.is_released("F276") is False, (
@@ -171,7 +171,6 @@ def test_is_terminal_report_is_kind_only():
     assert fb.is_terminal_report("failed") is True
     assert fb.is_terminal_report(None) is False
     assert fb.is_terminal_report("progress") is False
-    assert fb.is_terminal_report("[[ORCHESTRA:SILENT_TURN]]") is False
 
 
 def test_explicit_done_kind_still_releases(db, spy):

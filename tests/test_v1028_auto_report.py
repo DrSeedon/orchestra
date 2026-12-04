@@ -120,7 +120,6 @@ async def test_real_turn_end_path_records_signal_for_final_text_or_provider_inte
     ("manual", "manual interrupt"),
     ("owner", "owner initiated turn"),
     ("pending", "pending messages"),
-    ("silent", "silent turn marker"),
     ("compacting", "compacting"),
 ])
 async def test_intentional_skip_has_a_visible_reason(world, condition, reason):
@@ -132,8 +131,6 @@ async def test_intentional_skip_has_a_visible_reason(world, condition, reason):
         session._owner_initiated_turn = True
     elif condition == "pending":
         session._pending_messages.append("next task")
-    elif condition == "silent":
-        session._last_text_output = "[[ORCHESTRA:SILENT_TURN]]"
     elif condition == "compacting":
         session._compacting = True
     session._turns.fire_auto_report()

@@ -1754,7 +1754,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 and fan_barrier.is_terminal_report(req.message_kind)
             ):
                 # #276: терминальность — только явный kind, не факт вызова и не
-                # слово DONE в тексте. Вопрос / статус / SILENT_TURN идут ниже,
+                # слово DONE в тексте. Вопросы и статусы идут ниже,
                 # к обычной доставке, и барьер не тратят.
                 # #231 T6: ребёнок с невыданным входом не терминален. Проверка стоит
                 # ВНУТРИ транзакции `record_terminal` — раздельные «посмотреть» и
