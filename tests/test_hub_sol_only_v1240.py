@@ -285,4 +285,5 @@ def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(monkeypatch):
         'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5',
         'hub-gemini-4-neon', 'hub-gemini-4-hydrogen',
         'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra',
+        'hub-grok-4.7',
     }

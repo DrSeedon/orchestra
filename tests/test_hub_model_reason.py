@@ -6,7 +6,7 @@ import pytest
 
 from app.models import HUB_SOL_ONLY_RULE, validate_model_reason
 
-FORBIDDEN = ['hubhaiku', 'hubgrok', 'hub-claude-haiku-5-5', 'hub-grok-4.7']
+FORBIDDEN = ['hubhaiku', 'hubluna', 'hub-claude-haiku-5-5', 'hub-gpt-6-luna']
 REASON = 'Creative scene direction and visual judgment'
 
 
@@ -23,7 +23,7 @@ def test_claude_reason_cannot_authorize_a_forbidden_model(model):
         validate_model_reason(model, '  ' + REASON + '  ')
 
 
-@pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubastra', 'hubargon', 'hubsonnet', 'hub-gpt-6.1-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
+@pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubastra', 'hubargon', 'hubsonnet', 'hubgrok', 'hub-grok-4.7', 'hub-gpt-6.1-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
 def test_default_hub_and_own_models_need_no_reason(model):
     assert validate_model_reason(model) == ''
 
