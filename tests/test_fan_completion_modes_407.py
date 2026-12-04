@@ -125,12 +125,12 @@ async def _finish(child):
 
 
 @pytest.mark.asyncio
-async def test_t2_mixed_explicit_silent_and_failed_turns_wake_parent_once(
+async def test_t2_mixed_explicit_auto_reported_and_failed_turns_wake_parent_once(
     fan_db, monkeypatch,
 ):
     from app import fan_barrier, message_deliveries
 
-    children = ["explicit-407", "silent-407", "failed-407"]
+    children = ["explicit-407", "auto-407", "failed-407"]
     fan_barrier.open_fan(
         fan_id="fan-modes-407",
         parent_name=PARENT_NAME,
@@ -144,11 +144,11 @@ async def test_t2_mixed_explicit_silent_and_failed_turns_wake_parent_once(
 
     delivery_id = await _explicit_report(message_deliveries, children[0])
     await message_deliveries.run_message_delivery(delivery_id, manager=recorder)
-    silent = _FinishedChild(children[1], ok=True, text="[[ORCHESTRA:SILENT_TURN]]")
+    auto_reported = _FinishedChild(children[1], ok=True, text="check completed")
     failed = _FinishedChild(children[2], ok=False, text="provider crashed")
-    await _finish(silent)
+    await _finish(auto_reported)
     assert recorder.records == [], (
-        f"silent child woke parent separately: {recorder.records!r}"
+        f"auto-reported child woke parent separately: {recorder.records!r}"
     )
     await _finish(failed)
 
@@ -156,7 +156,7 @@ async def test_t2_mixed_explicit_silent_and_failed_turns_wake_parent_once(
     assert [member["state"] for member in manifest["members"]] == [
         "done", "done", "failed",
     ]
-    assert silent.idle_calls == [] and failed.idle_calls == []
+    assert auto_reported.idle_calls == [] and failed.idle_calls == []
     assert len(recorder.records) == 1, (
         f"actual parent wake records={recorder.records!r}; expected exactly one"
     )

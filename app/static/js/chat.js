@@ -2,10 +2,6 @@
 // Optimistic UI: show message immediately, debounce actual send so rapid
 // follow-up messages get batched. The server echoes back via SSE which
 // replaces the bubble with the canonical version.
-const SILENT_TURN_MARKER = '[[ORCHESTRA:SILENT_TURN]]';
-function _isSilentTurnMarker(type, content) {
-    return type === 'text' && content === SILENT_TURN_MARKER;
-}
 let pendingUserMsgs = [];
 let pendingBubble = null;
 let uiDebounceTimer = null;
@@ -1429,11 +1425,6 @@ function _streamRenderTick() {
     // Resync the pacer when streamPending was filled without a push (a reset or a direct
     // assignment); otherwise its target stays below the backlog and the RAF loop never drains it.
     const total = streamContent.length + streamPending.length;
-    if (typeof SILENT_TURN_MARKER === 'string' && SILENT_TURN_MARKER.startsWith(streamContent + streamPending)) {
-        streamBubble.style.display = 'none';
-    } else {
-        streamBubble.style.display = '';
-    }
     if (_streamPacer.target < total) _streamPacer.push(total, performance.now());
     const chunkSize = Math.max(0, _streamPacer.step(performance.now()) - streamContent.length);
     const chunk = streamPending.slice(0, chunkSize);
@@ -5703,11 +5694,6 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         segment.node.classList.toggle('streaming', live);
     } else {
         segment.node.classList.toggle('streaming', live);
-        if (live && typeof SILENT_TURN_MARKER === 'string' && SILENT_TURN_MARKER.startsWith(segment.content)) {
-            segment.node.style.display = 'none';
-        } else {
-            segment.node.style.display = '';
-        }
         segment.node.innerHTML = DOMPurify.sanitize(marked.parse(segment.content));
     }
     if (typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(segment.node, type, ts);
@@ -5766,26 +5752,6 @@ function addChatEntry(type, content, ts, anchor, payload) {
     const _logId = payload && payload.id;
     if (_logId != null && _renderedLogIds.has(_logId)) return;
     if (_logId != null) _renderedLogIds.add(_logId);
-    if (_isSilentTurnMarker(type, content)) {
-        const segId = payload && payload.item_id;
-        if (segId) {
-            const seg = _acpSegments.get(segId);
-            if (seg) { seg.node.remove(); _acpSegments.delete(segId); }
-            const domSeg = document.querySelector(`[data-segment-id="${CSS.escape(segId)}"]`);
-            if (domSeg) domSeg.remove();
-        }
-        // The marker already streamed into a live bubble; without this it stays with a cursor.
-        if (streamBubble) {
-            _streamFlush();
-            streamBubble.remove();
-            streamBubble = null;
-            streamContent = '';
-            streamPending = '';
-            _streamDeferredFinal = null;
-            if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
-        }
-        return;
-    }
     if (HIDE_THINKING && (type === 'thinking' || type === 'thinking_stream')) return;
     if (type === 'thinking' && !String(content || '').trim()) return;
     if (_renderAcpSegment(type, content, ts, anchor, payload)) return;

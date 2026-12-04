@@ -5,8 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from app.turn_markers import SILENT_TURN_MARKER
-
 
 @pytest.fixture
 def fan(tmp_path, monkeypatch):
@@ -87,16 +85,15 @@ def _send(fan, message, kind=None, child="child"):
     )
 
 
-def test_silent_turn_after_send_message_persists_done_not_prework(fan):
+def test_turn_end_keeps_latest_sent_report(fan):
     _send(fan, "Prework: read project memory")
     _send(fan, "DONE #98: final report with commit 8b9945e")
 
-    _finish("child", "Prework: read project memory", SILENT_TURN_MARKER)
+    _finish("child", "Prework: read project memory", "Checks complete")
 
     stored = _stored_report(fan)
     assert stored == "DONE #98: final report with commit 8b9945e"
     assert "Prework" not in stored
-    assert SILENT_TURN_MARKER not in stored
 
 
 def test_ordinary_final_text_remains_the_report(fan):
@@ -108,12 +105,20 @@ def test_ordinary_final_text_remains_the_report(fan):
 
 
 def test_missing_substantive_report_is_explicit(fan):
-    _finish("child", SILENT_TURN_MARKER)
+    _finish("child", "  ")
 
     stored = _stored_report(fan)
     assert stored.startswith("ОТЧЁТА НЕТ:")
-    assert "служебным маркером тишины" in stored
-    assert SILENT_TURN_MARKER not in stored
+    assert "статусом done" in stored
+
+
+def test_legacy_marker_can_replace_an_earlier_report_candidate(fan):
+    _send(fan, "Progress update")
+    marker = "[[ORCHESTRA:SILENT_TURN]]"
+    _send(fan, marker)
+    _finish("child", "Checks complete")
+
+    assert _stored_report(fan) == marker
 
 
 def test_late_explicit_terminal_delivery_cannot_replace_fixed_report(fan):
@@ -142,7 +147,7 @@ def test_late_legacy_delivery_cannot_replace_turn_end_report(fan):
         deadline_seconds=3600,
     )
     _send(fan, "DONE: final legacy candidate", child="late-child")
-    _finish("late-child", SILENT_TURN_MARKER)
+    _finish("late-child", "Checks complete")
     _send(fan, "late progress after turn-end", child="late-child")
 
     member = fan.manifest("fan-480-legacy-late")["members"][0]

@@ -377,13 +377,29 @@ const scenarios = {
         assert(codexLive && codexLive.querySelector('.codex-live-thinking-body').style.display === 'none');
         assert(codexLive.querySelector('.codex-thinking-preview').textContent.includes('checking files'));
 
-        // 5. SILENT_TURN with acp: item_id is completely hidden, while whitespace variant stays visible.
-        reset();
-        addChatEntry('stream', '[[ORCHESTRA:SILENT_TURN]]', '2026-11-19T10:00:00Z', null, {item_id: 'acp:s1:t1:2'});
-        addChatEntry('text', '[[ORCHESTRA:SILENT_TURN]]', '2026-11-19T10:00:00Z', null, {item_id: 'acp:s1:t1:2'});
-        assert.equal(chat.querySelectorAll('.chat-bot').length, 0);
-        addChatEntry('text', ' [[ORCHESTRA:SILENT_TURN]]', '2026-11-19T10:00:00Z', null, {item_id: 'acp:s1:t1:3'});
-        assert.equal(chat.querySelectorAll('.chat-bot').length, 1);
+        // 5. Legacy marker text stays visible while streaming and after finalization.
+        const legacyMarker = '[[ORCHESTRA:SILENT_TURN]]';
+        const markerPrefix = legacyMarker.slice(0, 12);
+        const markerSuffix = legacyMarker.slice(markerPrefix.length);
+        const timestamp = '2026-11-19T10:00:00Z';
+        for (const payload of [{item_id: 'acp:s1:t1:2'}, {}]) {
+            reset();
+            addChatEntry('stream', markerPrefix, timestamp, null, payload);
+            if (!payload.item_id) _streamRenderTick();
+            const bubble = chat.querySelector('.chat-bot');
+            assert(bubble);
+            assert.notEqual(bubble.style.display, 'none');
+
+            addChatEntry('stream', markerSuffix, timestamp, null, payload);
+            if (!payload.item_id) _streamRenderTick();
+            assert.notEqual(bubble.style.display, 'none');
+
+            addChatEntry('text', legacyMarker, timestamp, null, {...payload, id: 7000});
+            assert.equal(chat.querySelectorAll('.chat-bot').length, 1);
+            assert.equal(chat.querySelector('.chat-bot'), bubble);
+            assert.equal(bubble.innerHTML, legacyMarker);
+            assert.notEqual(bubble.style.display, 'none');
+        }
 
         // 6. B14 truncated run_command parses exit code after prologue.
         const parsedBash = _parseBashResult("The tool's output was truncated.\nYou can find file:///tmp/out.txt\nCreated At: 2026\nCompleted At: 2026\nCommand exited with code 2.\n\nboom");

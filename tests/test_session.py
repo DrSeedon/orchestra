@@ -1141,7 +1141,7 @@ async def test_auto_report_skipped_if_did_report(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_auto_report_skips_successful_silent_turn(monkeypatch):
+async def test_auto_report_skips_successful_turn_without_output(monkeypatch):
     s = _mk_session(monkeypatch)
     s.on_idle = AsyncMock()
     s.last_task_sender = "parent"
@@ -1154,154 +1154,41 @@ async def test_auto_report_skips_successful_silent_turn(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_auto_report_skips_exact_silent_marker(monkeypatch):
-    s = _mk_session(monkeypatch)
-    s.on_idle = AsyncMock()
-    s.last_task_sender = "parent"
-    s._turn_logs = ["[[ORCHESTRA:SILENT_TURN]]"]
-    s._last_text_output = "[[ORCHESTRA:SILENT_TURN]]"
-
-    s._turns.fire_auto_report()
-    await asyncio.sleep(0)
-
-    s.on_idle.assert_not_awaited()
-    assert s._auto_report_task is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "content",
-    [
-        " [[ORCHESTRA:SILENT_TURN]]",
-        "[[ORCHESTRA:SILENT_TURN]] ",
-        "prefix [[ORCHESTRA:SILENT_TURN]]",
-        "[[ORCHESTRA:SILENT_TURN]] suffix",
-    ],
-)
-async def test_auto_report_keeps_silent_marker_near_misses(monkeypatch, content):
-    s = _mk_session(monkeypatch)
-    fired = []
-
-    async def on_idle(name, scope, texts, stop_reason="", turn_ok=True):
-        fired.append(texts)
-
-    s.on_idle = on_idle
-    s.last_task_sender = "parent"
-    s._turn_logs = [content]
-    s._last_text_output = content
-
-    s._turns.fire_auto_report()
-    await asyncio.sleep(0.05)
-
-    assert fired == [[content]]
-
-
-@pytest.mark.asyncio
-async def test_failed_turn_with_silent_marker_is_reported(monkeypatch):
-    s = _mk_session(monkeypatch)
-    fired = []
-
-    async def on_idle(name, scope, texts, stop_reason="", turn_ok=True):
-        fired.append((texts, turn_ok))
-
-    s.on_idle = on_idle
-    s.last_task_sender = "parent"
-    s._last_turn_ok = False
-    s._turn_logs = ["[[ORCHESTRA:SILENT_TURN]]"]
-    s._last_text_output = "[[ORCHESTRA:SILENT_TURN]]"
-
-    s._turns.fire_auto_report()
-    await asyncio.sleep(0.05)
-
-    assert fired == [(["[[ORCHESTRA:SILENT_TURN]]"], False)]
-
-
-@pytest.mark.asyncio
-async def test_unparented_silent_marker_does_not_wake_anyone(monkeypatch):
-    s = _mk_session(monkeypatch)
-    s.on_idle = AsyncMock()
-    s.parent_name = ""
-    s.last_task_sender = ""
-    s._turn_logs = ["[[ORCHESTRA:SILENT_TURN]]"]
-    s._last_text_output = "[[ORCHESTRA:SILENT_TURN]]"
-
-    s._turns.fire_auto_report()
-    await asyncio.sleep(0)
-
-    s.on_idle.assert_not_awaited()
-    assert s._auto_report_task is None
-
-
-@pytest.mark.asyncio
-async def test_auto_report_ignores_tool_logs_before_exact_final_marker(monkeypatch):
-    s = _mk_session(monkeypatch)
-    s.on_idle = AsyncMock()
-    s.last_task_sender = "parent"
-    s._turn_logs = ["[tool] inspect", "[[ORCHESTRA:SILENT_TURN]]"]
-    s._last_text_output = "[[ORCHESTRA:SILENT_TURN]]"
-
-    s._turns.fire_auto_report()
-    await asyncio.sleep(0)
-
-    s.on_idle.assert_not_awaited()
-    assert s._auto_report_task is None
-
-
-@pytest.mark.asyncio
-async def test_auto_report_uses_typed_final_text_after_tool_event(monkeypatch):
+@pytest.mark.parametrize("turn_ok", [True, False])
+async def test_auto_report_delivers_legacy_marker_as_final_text(monkeypatch, turn_ok):
     from app.events import AgentEvent
 
     s = _mk_session(monkeypatch)
     s.on_idle = AsyncMock()
     s.last_task_sender = "parent"
+    s._last_turn_ok = turn_ok
     s._log = lambda *args, **kwargs: None
+    content = "[[ORCHESTRA:SILENT_TURN]]"
     s._handle_event(AgentEvent("tool_use", "inspect"))
-    s._handle_event(AgentEvent("text", "[[ORCHESTRA:SILENT_TURN]]"))
+    s._handle_event(AgentEvent("text", content))
 
     s._turns.fire_auto_report()
-    await asyncio.sleep(0)
+
+    assert s._auto_report_task is not None
+    await s._auto_report_task
+    s.on_idle.assert_awaited_once_with(
+        s.name, s.scope, ["[tool] inspect", content], s._last_stop_reason, turn_ok,
+    )
+
+
+@pytest.mark.asyncio
+async def test_unparented_turn_does_not_wake_anyone(monkeypatch):
+    s = _mk_session(monkeypatch)
+    s.on_idle = AsyncMock()
+    s.parent_name = ""
+    s.last_task_sender = ""
+    s._turn_logs = ["Finished the check."]
+    s._last_text_output = "Finished the check."
+
+    s._turns.fire_auto_report()
 
     s.on_idle.assert_not_awaited()
-    assert s._turn_logs == ["[tool] inspect", "[[ORCHESTRA:SILENT_TURN]]"]
-
-
-@pytest.mark.asyncio
-async def test_auto_report_reports_tool_logs_before_marker_variant(monkeypatch):
-    s = _mk_session(monkeypatch)
-    fired = []
-
-    async def on_idle(name, scope, texts, stop_reason="", turn_ok=True):
-        fired.append(texts)
-
-    s.on_idle = on_idle
-    s.last_task_sender = "parent"
-    s._turn_logs = ["[tool] inspect", "[[ORCHESTRA:SILENT_TURN]] "]
-    s._last_text_output = "[[ORCHESTRA:SILENT_TURN]] "
-
-    s._turns.fire_auto_report()
-    await asyncio.sleep(0.05)
-
-    assert fired == [["[tool] inspect", "[[ORCHESTRA:SILENT_TURN]] "]]
-
-
-@pytest.mark.asyncio
-async def test_failed_turn_with_tool_logs_and_marker_is_reported(monkeypatch):
-    s = _mk_session(monkeypatch)
-    fired = []
-
-    async def on_idle(name, scope, texts, stop_reason="", turn_ok=True):
-        fired.append((texts, turn_ok))
-
-    s.on_idle = on_idle
-    s.last_task_sender = "parent"
-    s._last_turn_ok = False
-    s._turn_logs = ["[tool] inspect", "[[ORCHESTRA:SILENT_TURN]]"]
-    s._last_text_output = "[[ORCHESTRA:SILENT_TURN]]"
-
-    s._turns.fire_auto_report()
-    await asyncio.sleep(0.05)
-
-    assert fired == [(["[tool] inspect", "[[ORCHESTRA:SILENT_TURN]]"], False)]
+    assert s._auto_report_task is None
 
 
 @pytest.mark.asyncio

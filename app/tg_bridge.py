@@ -36,10 +36,6 @@ from app.events import MessageProvenance
 from app.status_policy import is_internal_telemetry_status
 from app.tasks import spawn_supervised
 from app import tg_project_channels
-from app.turn_markers import (
-    SILENT_TURN_MARKER as TG_SILENT_TURN_MARKER,
-    is_silent_turn_text,
-)
 from app.user_message_display import (
     add_user_message_time_prefix,
     user_message_display_content,
@@ -3912,8 +3908,6 @@ async def stream_logs(orch_name: str, thread_id: int):
                         )
                         continue
                     elif t == "text":
-                        if is_silent_turn_text(c):
-                            continue
                         await _update_progress(turn, thread_id, orch_name, force=True)
                         turn.new_block()
                         raw_text = f"💬\n{c}"
@@ -4051,11 +4045,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 # тег владельца, и `continue` здесь терял бы его молча.
                                 text = ""
                             elif not turn.all_lines():
-                                # Ход БЕЗ ДЕЙСТВИЙ не оставляет якорь — ни тихий, ни обычный.
-                                # Раньше подавлялся только `_silent_turn`, поэтому обычный
-                                # ход, где агент лишь ответил текстом, слал юзеру голую
-                                # полосу «ход окончен · 0 действий · $0.00»: информации
-                                # ноль, а выглядит как сбой (28.08.2026, жалоба юзера).
+                                # Ход без действий не оставляет пустую полосу завершения.
                                 # Не делаем `continue`: ниже ещё может уйти тег владельца.
                                 text = ""
                             else:

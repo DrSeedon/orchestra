@@ -583,3 +583,21 @@ def test_research_closure_modules_reach_orchestrator_prompts(role, module_name, 
 
 
 
+
+
+def test_retired_turn_suppression_is_absent():
+    repo = Path(__file__).resolve().parents[1]
+    app = repo / "app"
+    assert not (app / "turn_markers.py").exists()
+
+    for relative in (
+        "tg_bridge.py", "tg_project_channels.py", "session_turns.py",
+        "fan_barrier.py", "routes/sessions.py", "static/js/chat.js",
+    ):
+        source = (app / relative).read_text(encoding="utf-8").lower()
+        for retired in ("silent_turn", "silentturnmarker", "turn_markers"):
+            assert retired not in source, (relative, retired)
+
+    prompts = repo / ".orchestra" / "pipelines" / "default" / "prompts"
+    for prompt in prompts.rglob("*.md"):
+        assert "[[ORCHESTRA:SILENT_TURN]]" not in prompt.read_text(encoding="utf-8"), prompt
