@@ -294,7 +294,7 @@ def _make_daily_backup(db_path: Path, directory: Path) -> tuple[Path, Path]:
             raise RuntimeError(f"SQLite backup integrity_check failed: {integrity}")
 
         _run([
-            "zstd", "-q", "-T1", "--long=27", "-5", "-f", "-o",
+            "zstd", "-q", "-T2", "--long=27", "-3", "-f", "-o",
             str(compressed_path), str(raw_path),
         ])
         manifest = {
@@ -634,7 +634,7 @@ def _backup_private(root: Path, directory: Path) -> Path | None:
     temp = Path(raw_temp)
     try:
         _run([
-            "tar", "--zstd", "-cf", str(temp), "-C", str(source.parent), source.name,
+            "tar", "-I", "zstd -q -T2 -3", "-cf", str(temp), "-C", str(source.parent), source.name,
         ])
         _run(["zstd", "-q", "-t", str(temp)])
         os.chmod(temp, 0o600)
