@@ -339,7 +339,6 @@ _SECRET_MARKER = re.compile(r"\[secret [^\]]*\]")
 
 def _relay_text(row: dict, rules: list[tuple[str, str]]) -> str | None:
     from app.secret_mask import mask_secrets
-    from app.turn_markers import is_silent_turn_text
     from app.user_message_display import user_message_display_content
 
     kind, origin = row["type"], row["origin"]
@@ -354,7 +353,7 @@ def _relay_text(row: dict, rules: list[tuple[str, str]]) -> str | None:
         body = row["content"] or ""
     else:
         return None
-    if not body.strip() or is_silent_turn_text(body):
+    if not body.strip():
         return None
     body = _ATTACHMENT.sub("[Вложение в личной переписке]", body)
     body = _PRIVATE_LINK.sub("[Приватная ссылка скрыта]", body)

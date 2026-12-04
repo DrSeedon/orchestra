@@ -12,7 +12,7 @@ import pytest
 
 
 EXPLICIT_MARKER = "ORACLE275-EXPLICIT-UNIQUE"
-SILENT_MARKER = "ORACLE275-SILENT-TURN-LOG"
+LEGACY_MARKER = "[[ORCHESTRA:SILENT_TURN]]"
 LONG_BODY = EXPLICIT_MARKER + ("Q" * 4000)
 
 
@@ -107,7 +107,7 @@ def _send(sender, message):
     )))
 
 
-class _SilentChild:
+class _AutoReportingChild:
     is_orchestrator = False
     _did_report = False
     _manually_interrupted = False
@@ -133,9 +133,9 @@ class _SilentChild:
         return None
 
 
-def _silent(name, turn_logs):
+def _finish(name, turn_logs):
     from app.session_turns import TurnManager
-    child = _SilentChild(name, turn_logs)
+    child = _AutoReportingChild(name, turn_logs)
 
     async def _go():
         TurnManager(child).fire_auto_report()
@@ -173,25 +173,25 @@ def test_explicit_send_message_keeps_child_text_reachable_via_manifest(db, spy):
     assert LONG_BODY in stored
 
 
-def test_silent_turn_manifest_is_as_rich_as_explicit_and_keeps_text(db, spy):
-    """Молчаливый путь не беднее и не богаче явного: те же поля, свой файл."""
+def test_auto_report_manifest_preserves_legacy_marker_as_text(db, spy):
+    """Автоотчёт получает те же поля манифеста и отдельный файл с текстом."""
     fb = _open_fan(["c1", "c2"])
     _send("c1", EXPLICIT_MARKER)
-    _silent("c2", [SILENT_MARKER])
+    _finish("c2", [LEGACY_MARKER])
 
     explicit = _member(fb, "c1")
-    silent = _member(fb, "c2")
-    assert set(explicit) == set(silent), (
+    automatic = _member(fb, "c2")
+    assert set(explicit) == set(automatic), (
         f"разный набор полей манифеста: explicit={sorted(explicit)} "
-        f"silent={sorted(silent)}"
+        f"automatic={sorted(automatic)}"
     )
     assert explicit["report_path"], "явный путь оставил report_path пустым"
-    assert silent["report_path"], (
+    assert automatic["report_path"], (
         "молчаливый путь оставил report_path пустым — манифест беднее явного"
     )
-    assert explicit["report_path"] != silent["report_path"]
+    assert explicit["report_path"] != automatic["report_path"]
     assert EXPLICIT_MARKER in Path(explicit["report_path"]).read_text(encoding="utf-8")
-    assert SILENT_MARKER in Path(silent["report_path"]).read_text(encoding="utf-8")
+    assert LEGACY_MARKER == Path(automatic["report_path"]).read_text(encoding="utf-8")
     assert len(spy.sent) == 1
     (_sid, wake), = spy.sent
     assert "path=-" not in wake

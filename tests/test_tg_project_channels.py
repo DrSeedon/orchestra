@@ -238,6 +238,7 @@ async def test_text_relay_starts_at_opt_in_and_is_scoped_and_redacted(project, m
     db.add_log(sid, now, "user_message", "уже видно в проектной группе",
                provenance=channels.MessageProvenance(origin="user", senders=("user",),
                                                      subtype=channels.OWNER_PROVENANCE))
+    db.add_log(sid, now, "text", "[[ORCHESTRA:SILENT_TURN]]")
     db.add_log(sid, now, "tool_result", "вывод команды")
     db.add_log(sid, now, "text", f"Ответ {secret} и [photo: /data/uploads/image.png]")
     db.add_log(sid, now, "text", "сводка из соседнего проекта",
@@ -255,6 +256,7 @@ async def test_text_relay_starts_at_opt_in_and_is_scoped_and_redacted(project, m
     calls = bot.send_message.await_args_list
     assert [call.args[1] for call in calls] == [
         "👤\nПроверим площадку",
+        "💬\n[[ORCHESTRA:SILENT_TURN]]",
         "💬\nОтвет [redacted] и [Вложение в личной переписке]",
     ]
     assert all(call.args[0] == binding.chat_id and call.kwargs["message_thread_id"] == binding.thread_id

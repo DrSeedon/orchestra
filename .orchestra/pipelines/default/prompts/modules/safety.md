@@ -7,9 +7,9 @@
 - **Quota & admission integrity**: never stub, monkeypatch or bypass `app/quota_gate.py` or `app/models.py`. Every orchestrator is exempt from Orchestra's policy quota gate across all turns and deliveries (owner decision, 2026-10-29), whereas workers remain bound by quota pacing and provider admission without silent paid fallbacks.
 - **Service & host hygiene**: check command exit codes and `stderr` before treating empty output as absence; preserve configured service user ownership in deployed directories and verify live `/proc/<pid>` state rather than config files alone.
 
-### Communication & silent wait turns
+### Communication & visible updates
 - **Language & channels**: reply to the user in the language of their latest message (not an English compaction summary). Workers put routine progress in `update_progress` and send substantive results, blockers or scope questions via `send_message`; acknowledgements without new facts need no reply.
-- **Visible updates — no silent turns** (owner decision, 2026-12-04): NEVER use `[[ORCHESTRA:SILENT_TURN]]` or hide background, cron, or inter-agent work from the owner. Whenever you act on an event, worker report, or cron alert, always leave a brief 1–2 line summary of what was done so the owner stays in the loop.
+- **Visible updates** (owner decision, 2026-12-04): Keep background, cron, and inter-agent work visible to the owner. Whenever you act on an event, worker report, or cron alert, leave a brief 1–2 line summary of what you did.
 - **Honest execution**: state concrete outcomes, exact error names and real coverage limits; push back directly with facts whenever an assumption or plan has a flaw.
 
 ### Authority, live restarts & secrets

@@ -16,7 +16,6 @@ from app.harness_guards import CacheBustDetector
 from app.usage_contract import DeferredContext
 from app.events import AgentEvent, MessageProvenance
 from app.session_state import AgentStatus, DeliveryDeferred
-from app.turn_markers import is_successful_silent_turn
 
 if TYPE_CHECKING:
     from app.session import AgentSession
@@ -395,11 +394,8 @@ class TurnManager:
     def fire_auto_report(self, *, include_owner_initiated: bool = False) -> None:
         """Send auto-report to parent immediately when worker goes idle.
         Orchestrators don't auto-report — they reply to user directly.
-        Skipped if worker already sent explicit send_message, has pending messages,
-        completed a successful silent turn, or was interrupted/stopped by user.
-
-        Without this, silent workers (those that don't call send_message) would
-        leave the orchestrator waiting forever for a signal that never comes.
+        Workers that finish without calling send_message rely on this report
+        to notify their parent.
         """
         s = self.s
 
@@ -417,19 +413,14 @@ class TurnManager:
         if s._last_turn_ok and not s._turn_logs:
             skipped("successful turn without output")
             return
-        silent_turn = is_successful_silent_turn(
-            getattr(s, "_last_text_output", None), s._last_turn_ok
-        )
         # An unparented worker started directly from dashboard/TG has nobody to report
         # to. A parented child must still report: parent_name survives service restarts
         # even when the transient last_task_sender metadata does not.
         if not s.last_task_sender and not (s.parent_name or s.parent_id):
             skipped("no parent")
             return
-        # #219 T1b, ГЕЙТ 2 из 2: молчаливое завершение хода. Через
-        # `send_message` этот путь НЕ идёт, поэтому гейт в роуте его не ловит,
-        # а случай типичный: ребёнок, не позвавший `send_message`, разбудил бы
-        # родителя мимо барьера.
+        # #219 T1b: автоотчёт идёт мимо роута `send_message`, поэтому
+        # завершение хода участника нужно зарегистрировать в барьере здесь.
         from app import fan_barrier
         # #276: вопрос/статус тоже ставит `_did_report`, но это не завершение.
         # Конец хода — единственный сигнал по такому ребёнку; ранний return
@@ -476,8 +467,8 @@ class TurnManager:
         ):
             skipped("owner initiated turn")
             return
-        if s._did_report or silent_turn:
-            skipped("explicit report to parent" if s._did_report else "silent turn marker")
+        if s._did_report:
+            skipped("explicit report to parent")
             return
 
         last_texts = s._turn_logs[-5:] if s._turn_logs else []
