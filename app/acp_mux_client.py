@@ -202,8 +202,11 @@ class AcpMuxClient:
         return await self._rpc("session/setModel", timeout=SETUP_TIMEOUT, sessionId=session_id,
                                model=model, effort=effort)
 
-    async def check_mcp_grant(self, app_session_id, token) -> bool:
-        result = await self._rpc("mcp/checkGrant", appSessionId=app_session_id, token=token)
+    async def check_mcp_grant(self, app_session_id, token, *, proof_verified: bool = False) -> bool:
+        params = {"appSessionId": app_session_id, "token": token}
+        if proof_verified:
+            params["proofVerified"] = True
+        result = await self._rpc("mcp/checkGrant", **params)
         return result.get("active") is True
 
     async def cancel_turn(self, session_id, step_id):

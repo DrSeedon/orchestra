@@ -418,3 +418,60 @@ async def test_external_mode_disables_fd_fallback(monkeypatch, tmp_path):
     with pytest.raises(antigravity_acp.AcpSessionError, match="fallback is disabled"):
         await acp_mux.Connection(tmp_path, None, fallback=True).attach()
     native_boundary.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_proof_verified_resumed_mcp_turn_and_orchestra_env_injection(vendor, monkeypatch):
+    from app import backend_antigravity, db
+    from app.mcp_proof import ACP_MCP_TOKEN_ENV, PROOF_ENV, issue_mcp_proof
+    from app.routes import system
+
+    fake, home = vendor
+    monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "1")
+    monkeypatch.setenv("INTERNAL_TOKEN", "test-internal-secret")
+    monkeypatch.setattr(backend_antigravity, "canonical_profile", lambda profile: home)
+    monkeypatch.setattr(db, "get_session", lambda sid: {"profile": "personal"})
+
+    servers, mcp_name = acp_mux._orchestra_mcp_servers(
+        [{
+            "name": "orchestra",
+            "command": sys.executable,
+            "args": ["-m", "app.mcp_stdio"],
+            "env": {
+                "ORCHESTRA_SCOPE": "/tmp",
+                "WORKER_NAME": "seedon-orchestrator",
+                "ORCHESTRA_SESSION_ID": "orch",
+                "ORCHESTRA_ROLE": "orchestrator",
+                "ORCHESTRA_URL": "http://127.0.0.1:8888",
+            },
+        }],
+        "orch",
+        "grant-tok",
+    )
+    assert mcp_name.startswith("orchestra_")
+    env_map = {item["name"]: item["value"] for item in servers[0]["env"]}
+    assert env_map["INTERNAL_TOKEN"] == "test-internal-secret"
+    assert env_map[PROOF_ENV] == issue_mcp_proof("orch")
+    assert env_map[ACP_MCP_TOKEN_ENV] == "grant-tok"
+    assert env_map["ORCHESTRA_ROLE"] == "orchestrator"
+    assert env_map["ORCHESTRA_URL"] == "http://127.0.0.1:8888"
+
+    async with listener(home, "orchestra"), mux_client(home) as client:
+        lease = await client.prepare_session(app_session_id="orch", cwd=home, model=MODEL)
+        sid, token = lease["sessionId"], lease["mcpGrantToken"]
+        # Before turn starts: proof_verified still refused
+        assert not await system.acp_mcp_turn_active("orch", "", proof_verified=True)
+        submitted = asyncio.Event()
+        task = asyncio.create_task(collect(client, sid, "resumed-mcp", on_submitted=submitted.set))
+        await asyncio.wait_for(submitted.wait(), 3)
+        # During active turn: empty or stale token accepted ONLY when proof_verified=True
+        assert not await system.acp_mcp_turn_active("orch", "")
+        assert not await system.acp_mcp_turn_active("orch", "stale-tok")
+        assert await system.acp_mcp_turn_active("orch", "", proof_verified=True)
+        assert await system.acp_mcp_turn_active("orch", "stale-tok", proof_verified=True)
+        assert not await system.acp_mcp_turn_active("other", "", proof_verified=True)
+        fake.finish(sid)
+        await task
+        # After turn ends: proof_verified refused again
+        assert not await system.acp_mcp_turn_active("orch", "", proof_verified=True)
+        assert not await system.acp_mcp_turn_active("orch", token, proof_verified=True)
