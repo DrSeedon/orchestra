@@ -398,7 +398,7 @@ def _run_as_agent(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 def inject_skills_to_worktree_report(
     skill_names: list[str], worktree_path: str, home_dir: str = ".claude",
 ) -> SkillInjectionResult:
-    """Copy resolved pipeline skills and their references into the CLI skill directory.
+    """Copy resolved pipeline skills, references and scripts into the CLI skill directory.
 
     Runs on every backend (re)connect, not just at worktree creation — a long-lived agent
     would otherwise keep the skill files from the day it was spawned, and a skill added to a
@@ -430,21 +430,23 @@ def inject_skills_to_worktree_report(
         )
     wt = Path(worktree_path)
     rels = {sname: f"{home_dir}/skills/{sname}/SKILL.md" for sname in skill_names}
-    reference_sources = {
-        sname: sorted(
-            p for p in (_SKILLS_DIR / sname / "references").rglob("*")
-            if p.is_file() and not p.is_symlink()
-        )
-        for sname in skill_names
-    }
-    reference_rels = {
-        source: (
-            f"{home_dir}/skills/{sname}/references/"
-            f"{source.relative_to(_SKILLS_DIR / sname / 'references')}"
-        )
-        for sname, sources in reference_sources.items()
-        for source in sources
-    }
+    resource_sources = {}
+    for sname in skill_names:
+        source_dir = _SKILLS_DIR / sname
+        resources = {}
+        for folder in ("references", "scripts"):
+            root = source_dir / folder
+            if source_dir.is_symlink() or root.is_symlink():
+                continue
+            for source in sorted(root.rglob("*")):
+                if not source.is_file() or source.is_symlink():
+                    continue
+                if any(parent.is_symlink() for parent in source.parents
+                       if parent.is_relative_to(root)):
+                    continue
+                rel = f"{home_dir}/skills/{sname}/{source.relative_to(source_dir)}"
+                resources[source] = rel
+        resource_sources[sname] = resources
     current_sources = {path.stem for path in _SKILLS_DIR.glob("*.md")}
     retired_names = set(_retired_skill_hashes()) - current_sources - set(skill_names)
     retired_rels = {
@@ -456,7 +458,7 @@ def inject_skills_to_worktree_report(
     try:
         tracked = tracked_paths(
             wt,
-            [home_dir, *rels.values(), *reference_rels.values(),
+            [home_dir, *rels.values(), *(rel for resources in resource_sources.values() for rel in resources.values()),
              *retired_rels.values(), *retired_tmp_rels.values()],
         )
     except RuntimeError as exc:
@@ -478,6 +480,11 @@ def inject_skills_to_worktree_report(
             skipped=("home_path_is_file",),
         )
     skills_home = home / "skills"
+    if home.is_symlink() or skills_home.is_symlink():
+        return SkillInjectionResult(
+            written=0, requested=len(skill_names), home_path=str(home),
+            skipped=("symlink_skill_home",),
+        )
     if not home.is_symlink() and not skills_home.is_symlink():
         for name, rel in retired_rels.items():
             dest = wt / rel
@@ -548,24 +555,28 @@ def inject_skills_to_worktree_report(
                 continue
             injected += 1
             wrote_files = True
-        for source in reference_sources[sname]:
-            rel = reference_rels[source]
+        for source, rel in resource_sources[sname].items():
             resource_dest = wt / rel
-            if (skill_dir / "references").is_symlink():
-                skipped.append(f"symlink_references:{sname}")
-                break
-            if rel in tracked or resource_dest.is_symlink():
+            folder = resource_dest.relative_to(skill_dir).parts[0]
+            if any(parent.is_symlink() for parent in resource_dest.parents
+                   if parent.is_relative_to(skill_dir)):
+                skipped.append(f"symlink_{folder}:{sname}")
+                continue
+            if (rel in tracked or resource_dest.is_symlink()
+                    or (resource_dest.exists() and not resource_dest.is_file())):
                 continue
             try:
-                if resource_dest.is_file() and resource_dest.read_bytes() == source.read_bytes():
+                if (resource_dest.is_file()
+                        and resource_dest.read_bytes() == source.read_bytes()
+                        and (resource_dest.stat().st_mode & 0o111) == (source.stat().st_mode & 0o111)):
                     continue
             except OSError:
                 pass
             if _copy_skill_file(source, resource_dest):
                 wrote_files = True
             else:
-                logger.warning(f"Skill reference install failed at {resource_dest}")
-                skipped.append(f"install_failed_reference:{sname}")
+                logger.warning(f"Skill {folder} install failed at {resource_dest}")
+                skipped.append(f"install_failed_{folder.rstrip('s')}:{sname}")
     if wrote_files:
         # Only after actually planting something, and only the directory we wrote — this path
         # may be the user's working repository, where adding unrelated ignore rules is a side
