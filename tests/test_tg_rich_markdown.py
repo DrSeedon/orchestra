@@ -77,3 +77,12 @@ def test_custom_callout_title_and_literal_label():
     text, entities = convert(telegram_rich_fallback(source))
     assert text == "🟢 Итог проверки\n🟢 <img src=x onerror=alert(1)>"
     assert [entity.type for entity in entities] == ["bold", "bold", "blockquote"]
+
+
+def test_inline_code_inside_semantic_badge_renders_cleanly():
+    source = ":muted[Дока `yookassa.ru` и `@yookassa_hack_dev_bot`.]"
+    converted = telegram_rich_fallback(source)
+    assert converted == "Дока `yookassa.ru` и `@yookassa_hack_dev_bot`."
+    text, entities = convert(converted)
+    assert text == "Дока yookassa.ru и @yookassa_hack_dev_bot."
+    assert [entity.type for entity in entities] == ["code", "code"]

@@ -111,3 +111,9 @@ test('semantic labels, bar captions and callout titles escape HTML', () => {
         assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), html);
     }
 });
+
+test('inline code spans work inside semantic badges without XSS', () => {
+    const html = render(':muted[Дока `yookassa.ru` и `@yookassa_hack_dev_bot` с `<img src=x>`.]');
+    assert.match(html, /<span class="rich-badge rich-muted">Дока <code>yookassa\.ru<\/code> и <code>@yookassa_hack_dev_bot<\/code> с <code>&lt;img src=x&gt;<\/code>\.<\/span>/);
+    assert.doesNotMatch(html, /:muted\[/);
+});
