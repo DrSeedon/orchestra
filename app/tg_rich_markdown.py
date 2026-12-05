@@ -19,7 +19,8 @@ _CALLOUTS = {
     b"caution": ("🔴", "Осторожно"),
 }
 _INLINE_START = re.compile(rb":(" + b"|".join(_BADGES) + rb")\[")
-_INLINE = re.compile(rb"(?<!\\)(?:\\\\)*(" + _INLINE_START.pattern + rb"([^\[\]\r\n`]+)\])")
+_INLINE = re.compile(rb"(?<!\\)(?:\\\\)*(" + _INLINE_START.pattern + rb"((?:`[^`\r\n]+`|[^\[\]\r\n`])+)\])")
+_CODE_SPAN_SPLIT = re.compile(r"(`[^`\r\n]+`)")
 _CALLOUT = re.compile(
     rb">[ \t]*\[!(" + b"|".join(_CALLOUTS) + rb")\](?:[ \t]+([^\r\n]*))?(?=\r?\n|$)",
     re.IGNORECASE,
@@ -29,6 +30,15 @@ _BAR = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\\?\|\s*(.
 
 def _literal(text: str) -> str:
     return re.sub(r"([\\`*_\[\]<>~|])", r"\\\1", text)
+
+
+def _literal_with_code(text: str) -> str:
+    if "`" not in text:
+        return _literal(text)
+    return "".join(
+        part if len(part) >= 2 and part[0] == "`" and part[-1] == "`" else _literal(part)
+        for part in _CODE_SPAN_SPLIT.split(text)
+    )
 
 
 def _badge(kind: bytes, label: str, already_bold: bool) -> str:
@@ -46,8 +56,8 @@ def _badge(kind: bytes, label: str, already_bold: bool) -> str:
                 number = whole.lstrip("0") or "0"
                 if fraction := fraction.rstrip("0"):
                     number += "." + fraction
-            return f"{number}%" + (f" · {_literal(caption)}" if caption else "")
-    label = _literal(label)
+            return f"{number}%" + (f" · {_literal_with_code(caption)}" if caption else "")
+    label = _literal_with_code(label)
     if label and not already_bold and kind not in (b"muted", b"bar"):
         label = f"**{label}**"
     return _BADGES[kind] + label
@@ -98,7 +108,7 @@ def telegram_rich_fallback(text: str) -> str:
         start, end = match.span(1)
         while code_end <= start:
             code_start, code_end = next(code, (len(source), len(source)))
-        if end > code_start:
+        if code_start <= start < code_end:
             continue
         bold = bisect_right(bold_ranges, (start, len(source))) - 1
         replacement = _badge(match[2], match[3].decode().strip(), bold >= 0 and end <= bold_ends[bold])
