@@ -62,7 +62,7 @@ async def run_daemon():
     _environment()
     from app.acp_mux import AcpMux, _native_boundary
     from app.antigravity_acp import shutdown_profiles
-    from app.routes.system import hydrate_antigravity_quota
+    from app.backend_antigravity import hydrate_antigravity_quota
 
     timeout = _drain_timeout()
     homes = _profile_homes()
@@ -84,7 +84,7 @@ async def run_daemon():
         for home in homes:
             if stop.is_set():
                 break
-            mux = AcpMux(home)
+            mux = AcpMux(home, standalone=True)
             await mux.start()
             muxes.append(mux)
             if stop.is_set():

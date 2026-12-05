@@ -22,8 +22,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+from typing import TYPE_CHECKING
 
-from fastapi import Request
+if TYPE_CHECKING:
+    from fastapi import Request
 
 PROOF_ENV = "ORCHESTRA_MCP_PROOF"
 PROOF_HEADER = "x-orchestra-mcp-proof"
