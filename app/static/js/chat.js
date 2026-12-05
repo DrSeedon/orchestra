@@ -1384,9 +1384,18 @@ const _RICH_CALLOUTS = {
     caution: ['err', '!', 'Caution'],
 };
 const _RICH_INLINE_START = /:(?:ok|green|err|red|warn|amber|info|blue|violet|accent|muted|grad|bar)\[/;
-const _RICH_INLINE = /^:([a-z]+)\[([^\[\]\r\n`]+)\]/;
+const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|[^\[\]\r\n`])+)\]/;
 const _RICH_CALLOUT = /^( {0,3}>)[ \t]*\[!(ok|err|warn|info|tip|note|warning|important|caution)\](?:[ \t]+([^\n]*))?(?=\n|$)/i;
 let _richMarkdownParser;
+
+function _renderRichLabel(label) {
+    if (!label.includes('`')) return _escHtml(label);
+    return label.split(/(`[^`\r\n]+`)/).map((part) => (
+        part.length >= 2 && part[0] === '`' && part[part.length - 1] === '`'
+            ? `<code>${_escHtml(part.slice(1, -1))}</code>`
+            : _escHtml(part)
+    )).join('');
+}
 
 function renderRichMarkdown(text) {
     if (!_RICH_INLINE_START.test(text) && !text.includes('[!')) {
@@ -1409,7 +1418,7 @@ function renderRichMarkdown(text) {
             },
             renderer({kind, label}) {
                 if (kind !== 'bar') {
-                    return `<span class="rich-badge rich-${_RICH_BADGES[kind]}">${_escHtml(label)}</span>`;
+                    return `<span class="rich-badge rich-${_RICH_BADGES[kind]}">${_renderRichLabel(label)}</span>`;
                 }
                 const bar = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/.exec(label);
                 if (!bar) return _escHtml(label);
