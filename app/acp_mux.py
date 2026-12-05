@@ -194,7 +194,14 @@ def _orchestra_mcp_servers(configs, app_sid, token):
         names.add(name)
         extra = {}
         if name == "orchestra":
-            if set(env) - {"ORCHESTRA_SCOPE", "WORKER_NAME", "ORCHESTRA_SESSION_ID"}:
+            allowed_orch_env = {
+                "ORCHESTRA_SCOPE", "WORKER_NAME", "ORCHESTRA_SESSION_ID",
+                "ORCHESTRA_ROLE", "ORCHESTRA_ACCESS_MODE", "ORCHESTRA_DISABLED_TOOLS",
+                "ORCHESTRA_URL", "ORCHESTRA_DB_PATH", "ORCHESTRA_TASK_PREFIX",
+                "ORCHESTRA_TASK_REPOSITORY", "ORCHESTRA_ENFORCE_PROVIDER_EGRESS",
+                "PARENT_NAME",
+            }
+            if set(env) - allowed_orch_env:
                 raise AcpSessionError("Invalid Orchestra MCP environment")
             if not all(isinstance(value, str) and "\x00" not in value for value in env.values()):
                 raise AcpSessionError("Invalid Orchestra MCP environment value")
@@ -211,7 +218,20 @@ def _orchestra_mcp_servers(configs, app_sid, token):
                 if env.get(key):
                     args.append(f"{flag}={env[key]}")
             mcp_name = name = "orchestra_" + hashlib.sha256(app_sid.encode()).hexdigest()[:12]
-            extra = {**env, "ORCHESTRA_SESSION_ID": app_sid, ACP_MCP_TOKEN_ENV: token}
+            from app.mcp_proof import PROOF_ENV, issue_mcp_proof
+
+            extra = {
+                **env,
+                "PYTHONPATH": str(Path(__file__).resolve().parent.parent),
+                "ORCHESTRA_SESSION_ID": app_sid,
+                ACP_MCP_TOKEN_ENV: token,
+            }
+            internal_tok = os.environ.get("INTERNAL_TOKEN", "")
+            if internal_tok:
+                extra["INTERNAL_TOKEN"] = internal_tok
+            mcp_proof = issue_mcp_proof(app_sid)
+            if mcp_proof:
+                extra[PROOF_ENV] = mcp_proof
         elif env:
             blocked_env = {
                 "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
@@ -846,14 +866,25 @@ class Connection:
         if params.get("sessionId") != self.session_id or not self._lease_current():
             raise AcpSessionError("ACP session is not attached to this connection")
 
-    def _has_active_grant(self, app_sid, token):
+    def _has_active_grant(self, app_sid, token, *, proof_verified=False):
         if (self.version != 2 or not app_sid or self.app_session_id != app_sid
                 or self.disconnected or self.writer.is_closing() or self.reader.at_eof()
-                or not self.grant_token or not isinstance(token, str) or not token.isascii()
-                or not hmac.compare_digest(self.grant_token, token)):
+                or not self.grant_token):
             return False
-        return (self._lease_current() and self.session_id not in self.owner.uncertain_sessions
-                and self.owner.active_orchestra_mcp_sessions.get(app_sid) == self.grant_token)
+        if not (self._lease_current() and self.session_id not in self.owner.uncertain_sessions
+                and self.owner.active_orchestra_mcp_sessions.get(app_sid) == self.grant_token):
+            return False
+        if isinstance(token, str) and token:
+            if not token.isascii():
+                return False
+            if hmac.compare_digest(self.grant_token, token):
+                return True
+            # Resumed ACP sessions keep their persisted mcp_stdio process across
+            # restarts (older or absent ORCHESTRA_ACP_MCP_TOKEN). Accept only
+            # when HTTP ingress already verified X-Orchestra-Mcp-Proof for this
+            # exact session_id and the v2 ACP turn is active right now.
+            return bool(proof_verified)
+        return bool(proof_verified)
 
     def _revoke_grant(self):
         if self.grant_token and self.owner.active_orchestra_mcp_sessions.get(self.app_session_id) == self.grant_token:
@@ -1099,8 +1130,9 @@ class Connection:
             return _quota_snapshot(standalone=True) if self.standalone else _quota_snapshot()
         if method == "mcp/checkGrant":
             try:
+                proof_verified = params.get("proofVerified") is True
                 active = any(conn.home == self.home and conn._has_active_grant(
-                    params.get("appSessionId"), params.get("token")
+                    params.get("appSessionId"), params.get("token"), proof_verified=proof_verified,
                 ) for conn in _active_mux_connections)
             except _FRAME_ERRORS:
                 active = False

@@ -3294,13 +3294,13 @@ async def mcp_guard_turn(request: Request):
     return {"turn": ""}
 
 
-async def acp_mcp_turn_active(session_id: str, token: str) -> bool:
+async def acp_mcp_turn_active(session_id: str, token: str, *, proof_verified: bool = False) -> bool:
     from app.acp_mux_client import AcpMuxClient, CONTROL_TIMEOUT, external_acp_mux_enabled
     from app.antigravity_acp import AcpError, orchestra_mcp_turn_active
 
     if not external_acp_mux_enabled():
         return orchestra_mcp_turn_active(session_id, token)
-    if not session_id or not token:
+    if not session_id or (not token and not proof_verified):
         return False
 
     from app.backend_antigravity import canonical_profile
@@ -3314,7 +3314,7 @@ async def acp_mcp_turn_active(session_id: str, token: str) -> bool:
                 return False
             client = AcpMuxClient(canonical_profile(session.get("profile") or ""))
             await client.connect()
-            return await client.check_mcp_grant(session_id, token)
+            return await client.check_mcp_grant(session_id, token, proof_verified=proof_verified)
     except (AcpError, OSError, TimeoutError, ValueError, sqlite3.Error):
         return False
     finally:
@@ -3329,7 +3329,9 @@ async def antigravity_mcp_turn(request: Request):
     session_id = request.headers.get("x-orchestra-session-id", "").strip()
     if not check_mcp_proof(session_id, request.headers.get(PROOF_HEADER, "")):
         return JSONResponse({"error": {"code": "mcp_proof_required"}}, status_code=403)
-    if not await acp_mcp_turn_active(session_id, request.headers.get(ACP_MCP_TOKEN_HEADER, "")):
+    if not await acp_mcp_turn_active(
+        session_id, request.headers.get(ACP_MCP_TOKEN_HEADER, ""), proof_verified=True,
+    ):
         return JSONResponse({"error": {"code": "acp_mcp_turn_refused"}}, status_code=403)
     return {"ok": True}
 

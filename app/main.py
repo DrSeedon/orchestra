@@ -740,7 +740,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
                 if not check_mcp_proof(sid, proof):
                     return JSONResponse({"error": {"code": "mcp_proof_required"}}, status_code=403)
-                if not await acp_mcp_turn_active(sid, acp_token):
+                if not await acp_mcp_turn_active(sid, acp_token, proof_verified=True):
                     return JSONResponse({"error": {"code": "acp_mcp_turn_refused"}}, status_code=403)
         parts = path.split("/")
         if (
