@@ -1,5 +1,5 @@
 [Unit]
-Description=Orchestra Antigravity Clean Worker Tool Executor (skgid=kesha, NoNewPrivileges=yes)
+Description=Orchestra Antigravity Clean Worker Tool Executor (skgid=kesha, NoNewPrivileges=no)
 Requires=orchestra-oauth-killswitch.service orchestra-agy-tool-exec.socket
 After=orchestra-oauth-killswitch.service orchestra-agy-tool-exec.socket
 
@@ -8,7 +8,7 @@ Type=simple
 User=kesha
 Group=kesha
 SupplementaryGroups=
-NoNewPrivileges=yes
+NoNewPrivileges=no
 PrivateTmp=false
 ReadOnlyPaths=/opt/orchestra/runtimes
 ExecStart=/usr/bin/python3 /usr/local/libexec/orchestra-agy-ipc.py --mode tool-daemon

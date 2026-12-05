@@ -104,7 +104,7 @@ _SAFE_REMOTE = re.compile(r"^/[A-Za-z0-9_./-]+$")
 BLOCKED_DIRS = frozenset({
     PROMPT_DIR,
     ".git", ".ssh", ".gnupg", ".aws", ".docker", ".kube", ".claude", ".codex", ".grok",
-    ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 })
 BLOCKED_NAMES = frozenset({
     ".mcp.json", ".npmrc", ".pypirc", ".netrc", ".pgpass", ".git-credentials",
