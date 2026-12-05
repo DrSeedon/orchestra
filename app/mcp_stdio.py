@@ -2457,20 +2457,13 @@ async def temp_rule_remove(rule_id: str | None = None, id: str | None = None) ->
 
 
 @mcp.tool()
-async def restart_orchestra(reason: str = "") -> str:
-    """Orchestra-orchestrator only. Restart the Orchestra server and automatically wake Orchestra-orchestrator after startup."""
-    result = await _api(
+async def restart_orchestra(reason: str = "", force: bool = False, cancel: bool = False) -> dict:
+    """Orchestra-orchestrator only. Arm a restart after every agent (including you) is idle, then wake Orchestra-orchestrator after startup. Returns immediately; finish your turn normally. Call again to update the reason, or pass cancel=True to disarm. force=True bypasses the idle check and may interrupt turns; use only for emergency deadlocks."""
+    return await _api(
         "POST",
-        "/api/restart",
-        json={"wake_caller": True, "reason": reason},
+        "/api/system/restart-orchestra",
+        json={"reason": reason, "force": force, "cancel": cancel},
         timeout=90,
-    )
-    if isinstance(result, dict) and result.get("error"):
-        return f"Restart failed: {result['error']}"
-    cut_names = result.get("cut_names") or [] if isinstance(result, dict) else []
-    return (
-        f"Restart scheduled (cut_turns={len(cut_names)}, cut_names={cut_names}). "
-        "Orchestra-orchestrator will be woken after the new server starts."
     )
 
 

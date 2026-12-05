@@ -201,7 +201,7 @@ async def test_auto_resume_all_wakes_only_cut_antigravity_orchestrator_and_worke
 @pytest.mark.asyncio
 async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
     api = AsyncMock(return_value={
-        "ok": True, "scheduled": True, "cut_turns": 1, "cut_names": ["worker-1"],
+        "ok": True, "scheduled": True, "status": "scheduled", "cut_names": ["worker-1"],
     })
     monkeypatch.setattr(m, "_api", api)
     monkeypatch.setattr(m, "ACCESS_MODE", "full")
@@ -246,13 +246,13 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
 
     res = await m.mcp.call_tool(
         "orchestra_tool_call",
-        {"tool": "restart_orchestra", "arguments": {"reason": "apply V-1321"}},
+        {"tool": "restart_orchestra", "arguments": {"reason": "apply V-1321", "force": True}},
     )
     assert not res.isError
-    assert "Restart scheduled" in res.content[0].text
+    assert res.structuredContent == {"result": api.return_value, "error": None}
     api.assert_awaited_once_with(
-        "POST", "/api/restart",
-        json={"wake_caller": True, "reason": "apply V-1321"},
+        "POST", "/api/system/restart-orchestra",
+        json={"force": True, "cancel": False, "reason": "apply V-1321"},
         timeout=90,
     )
 
@@ -294,8 +294,8 @@ async def test_restart_route_authorizes_orchestra_orchestrator_and_persists_wake
             # Worker & foreign orchestrator are rejected with 403 and persist no wake marker.
             for bad_sid in ("orch-worker-id", "seedon-orch-id"):
                 resp = await client.post(
-                    "/api/restart",
-                    json={"wake_caller": True, "reason": "unauthorized"},
+                    "/api/system/restart-orchestra",
+                    json={"force": True, "reason": "unauthorized"},
                     headers={
                         "x-orchestra-session-id": bad_sid,
                         "x-orchestra-mcp-proof": issue_mcp_proof(bad_sid),
@@ -306,8 +306,8 @@ async def test_restart_route_authorizes_orchestra_orchestrator_and_persists_wake
 
             # Orchestra-orchestrator succeeds and persists the wake marker before exit.
             resp = await client.post(
-                "/api/restart",
-                json={"wake_caller": True, "reason": "rollout fix"},
+                "/api/system/restart-orchestra",
+                json={"force": True, "reason": "rollout fix"},
                 headers={
                     "x-orchestra-session-id": "root-orch-id",
                     "x-orchestra-mcp-proof": issue_mcp_proof("root-orch-id"),
@@ -337,9 +337,11 @@ async def test_restart_route_authorizes_orchestra_orchestrator_and_persists_wake
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("orch_status", ["idle", "interrupted"])
+@pytest.mark.parametrize(("orch_status", "cut_names"), [
+    ("idle", []), ("idle", ["worker-alpha"]), ("interrupted", ["worker-alpha"]),
+])
 async def test_restart_orchestra_wakes_antigravity_orchestrator_once_and_clears_marker(
-    stand, tmp_path, monkeypatch, orch_status,
+    stand, tmp_path, monkeypatch, orch_status, cut_names,
 ):
     from app import bg_jobs
 
@@ -361,7 +363,7 @@ async def test_restart_orchestra_wakes_antigravity_orchestrator_once_and_clears_
         "session_name": "Orchestra-orchestrator",
         "scope": str(tmp_path),
         "reason": "verify V-1321 rollout",
-        "cut_names": ["worker-alpha"],
+        "cut_names": cut_names,
     })
 
     # Verify ensure_interactive_input rejects mismatched wake_id or foreign target.
@@ -399,7 +401,7 @@ async def test_restart_orchestra_wakes_antigravity_orchestrator_once_and_clears_
         delivered = prompts[0]["text"]
         assert "Orchestra restart completed" in delivered
         assert f"MainPID={os.getpid()}" in delivered
-        assert "worker-alpha" in delivered
+        assert ("worker-alpha" in delivered) is bool(cut_names)
         assert "verify V-1321 rollout" in delivered
 
         # Marker and cut-turn rows cleared -> subsequent startup does not loop.
@@ -455,8 +457,8 @@ async def test_restart_orchestra_wake_survives_startup_cancellation(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_restart_orchestra_returns_promptly_without_waiting_on_callers_turn(tmp_path, monkeypatch):
-    """V-1324: the caller is the active turn; the HTTP answer must not wait for drain/flush."""
+async def test_forced_restart_orchestra_returns_promptly_without_waiting_on_callers_turn(tmp_path, monkeypatch):
+    """V-1324: even an explicitly forced restart must reply before drain/flush."""
     import time
 
     db.init_db()
@@ -479,8 +481,8 @@ async def test_restart_orchestra_returns_promptly_without_waiting_on_callers_tur
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             t0 = time.monotonic()
             resp = await client.post(
-                "/api/restart",
-                json={"wake_caller": True, "reason": "prompt"},
+                "/api/system/restart-orchestra",
+                json={"force": True, "reason": "prompt"},
                 headers={"x-orchestra-session-id": "root-orch-id",
                          "x-orchestra-mcp-proof": issue_mcp_proof("root-orch-id")},
             )
