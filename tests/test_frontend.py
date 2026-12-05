@@ -1876,8 +1876,9 @@ def test_send_chart_result_renders_image_and_keeps_delivery_receipt(
     assert "/srv/orchestra/data/charts/report.png" not in body
 
 
+@pytest.mark.parametrize("prefix", ["[17:38]", "[17:38 TG]"])
 def test_user_message_renders_display_only_payload_without_durable_timestamp(
-    dashboard_browser: Browser,
+    dashboard_browser: Browser, prefix: str,
 ):
     page = dashboard_browser.new_page()
     _route_frontend_sources(page)
@@ -1893,7 +1894,7 @@ def test_user_message_renders_display_only_payload_without_durable_timestamp(
     _goto_dashboard(page)
     page.wait_for_function("() => typeof addChatEntry === 'function'")
     page.wait_for_timeout(2000)
-    page.evaluate("""() => {
+    page.evaluate("""(prefix) => {
         selectedAgent = null;
         if (eventSource) {
             eventSource.close();
@@ -1901,14 +1902,14 @@ def test_user_message_renders_display_only_payload_without_durable_timestamp(
         }
         document.querySelector('#chat').innerHTML = '';
         addChatEntry(
-            'user_message', '[17:38] raw durable text', null, null,
+            'user_message', prefix + ' raw durable text', null, null,
             {origin: 'user', origin_detail: {senders: ['user']},
              display_content: 'raw durable text'},
         );
-    }""")
+    }""", prefix)
     rendered = page.locator("#chat").inner_text()
     assert "raw durable text" in rendered
-    assert "[17:38]" not in rendered
+    assert prefix not in rendered
     page.close()
 
 

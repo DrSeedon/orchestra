@@ -11,17 +11,20 @@ from typing import Any
 
 USER_MESSAGE_TIMEZONE = timezone(timedelta(hours=7))
 USER_MESSAGE_TIME_PREFIX_RE = re.compile(
-    r"^\[(?P<hour>[01]\d|2[0-3]):(?P<minute>[0-5]\d)\] "
+    r"^\[(?P<hour>[01]\d|2[0-3]):(?P<minute>[0-5]\d)(?: TG)?\] "
 )
 TIMESTAMPED_USER_MESSAGE_SUBTYPES = frozenset({
     "dashboard", "http_send", "telegram", "telegram_fallback", "tg_restart_inbox",
 })
 
 
-def add_user_message_time_prefix(content: str, now: datetime | None = None) -> str:
+def add_user_message_time_prefix(
+    content: str, now: datetime | None = None, *, channel: str | None = None,
+) -> str:
     """Add the durable local-time prefix used for model context."""
     current = (now or datetime.now(USER_MESSAGE_TIMEZONE)).astimezone(USER_MESSAGE_TIMEZONE)
-    return f"[{current:%H:%M}] {content}"
+    marker = " TG" if channel == "telegram" else ""
+    return f"[{current:%H:%M}{marker}] {content}"
 
 
 def strip_user_message_time_prefix(content: str, ts: Any = None) -> str:

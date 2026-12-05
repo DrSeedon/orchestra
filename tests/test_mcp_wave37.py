@@ -410,3 +410,27 @@ async def test_skill_papercut_logs_and_validates(tmp_path, monkeypatch):
     assert not ok.isError and ok.structuredContent["result"]["logged"] is True
     rows = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
     assert len(rows) == 1 and rows[0]["skill"] == "ops-runbook" and rows[0]["suggested_fix"] == "update flag"
+
+
+@pytest.mark.asyncio
+async def test_telegram_infographics_pipeline_skill(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv(mcp_skills.SKILL_USAGE_LOG_ENV, str(tmp_path / "usage.jsonl"))
+    monkeypatch.setattr(m, "SCOPE", str(tmp_path / "project"))
+    monkeypatch.setattr(m, "ROLE", "worker")
+    monkeypatch.setattr(m, "ACCESS_MODE", "read-only")
+
+    for query in ("инфографика", "графики"):
+        search = await m.mcp.call_tool("skill_search", {"query": query})
+        assert any(s["name"] == "tg-metrics-charts" and s["source"] == "pipeline"
+                   for s in search.structuredContent["result"])
+    fetched = await m.mcp.call_tool("skill_get", {"name": "tg-metrics-charts"})
+    result = fetched.structuredContent["result"]
+    assert result["source"] == "pipeline"
+    assert "Dark Slate Mobile Analytics" in result["text"]
+    script = mcp_skills._PIPELINE_SKILLS / "tg-metrics-charts/scripts/html_to_png.py"
+    assert result["files"] == [
+        {"relative_path": "scripts/html_to_png.py", "absolute_path": str(script)},
+    ]
+    resource, = await m.mcp.read_resource(AnyUrl("skill://tg-metrics-charts"))
+    assert resource.content == result["text"]

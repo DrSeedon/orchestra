@@ -46,6 +46,7 @@ threading.Lock() defensively; fix event-loop ordering or the actual state transi
 <artifact-skill>
 For interactive HTML, diagrams or visual explainers load the `html-artifacts` skill
 (fallback: `~/.claude/skills/html-artifacts/SKILL.md`); for narrated MP4 explainers load `video-artifact`.
+For Telegram infographics, metrics, summaries and comparisons, load `tg-metrics-charts` and render PNGs with `html_to_png.py`.
 </artifact-skill>
 
 <skillcache>

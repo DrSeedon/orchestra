@@ -5961,3 +5961,29 @@ def test_internal_chatter_classification_v1323():
     assert tb._is_internal_chatter({}, "📨 worker → orch")
     assert tb._is_internal_chatter({}, "⚙ platform · сводка: Orchestra")
     assert len(tb._chatter_line("📨 " + "x" * 500)) <= tb._ACTION_LINE_MAX
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admission_open", [True, False])
+async def test_flush_batch_marks_telegram_channel(tb, monkeypatch, admission_open):
+    import re
+
+    manager = SimpleNamespace(send=AsyncMock())
+    monkeypatch.setattr(tb, "_manager", manager)
+    monkeypatch.setattr("app.main.mutating_admission_open", lambda: admission_open)
+    monkeypatch.setattr(tb, "_tell_compacting", AsyncMock())
+    queue = AsyncMock()
+    monkeypatch.setattr(tb, "_queue_until_restarted", queue)
+    await tb._flush_batch("sid", [(None, "графики", None)])
+    if admission_open:
+        manager.send.assert_awaited_once()
+        sid, content = manager.send.await_args.args
+        assert sid == "sid"
+        assert manager.send.await_args.kwargs["provenance"].subtype == "telegram"
+        queue.assert_not_awaited()
+    else:
+        queue.assert_awaited_once()
+        sid, _, content = queue.await_args.args
+        assert sid == "sid"
+        manager.send.assert_not_awaited()
+    assert re.fullmatch(r"\[\d{2}:\d{2} TG\] графики", content)

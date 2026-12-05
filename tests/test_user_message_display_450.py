@@ -64,3 +64,21 @@ def test_display_prefix_does_not_strip_similar_quoted_timestamp():
 
     assert annotate_user_message(row)["display_content"] == quoted
     assert _format_user_message_log(row, "orch") == f"👤\n{quoted}"
+
+
+def test_telegram_prefix_generation_and_display():
+    now = datetime(2026, 12, 5, 10, 38, tzinfo=timezone.utc)
+    content = add_user_message_time_prefix("графики", now, channel="telegram")
+    assert content == "[17:38 TG] графики"
+    assert add_user_message_time_prefix("графики", now) == "[17:38] графики"
+    assert strip_user_message_time_prefix(content, now) == "графики"
+    assert strip_user_message_time_prefix(content, "2026-12-05T10:39:00+00:00") == "графики"
+    assert strip_user_message_time_prefix(content, "2026-12-05T10:41:00+00:00") == content
+    assert strip_user_message_time_prefix(content, None) == content
+    row = _log(content, now.isoformat())
+    row["origin_detail"]["subtype"] = "telegram"
+    assert annotate_user_message(row)["display_content"] == "графики"
+    assert annotate_user_message(row)["content"] == content
+    assert _format_user_message_log(row, "orch") == "👤\nграфики"
+    row["ts"] = "2026-12-05T12:00:00+00:00"
+    assert user_message_display_content(row) == "графики"

@@ -601,3 +601,9 @@ def test_retired_turn_suppression_is_absent():
     prompts = repo / ".orchestra" / "pipelines" / "default" / "prompts"
     for prompt in prompts.rglob("*.md"):
         assert "[[ORCHESTRA:SILENT_TURN]]" not in prompt.read_text(encoding="utf-8"), prompt
+
+
+def test_telegram_infographics_is_a_default_skill():
+    assert "tg-metrics-charts" in P.load_pipeline(PIPELINE).defaults.skills
+    for role in ("orchestrator", "worker"):
+        assert "tg-metrics-charts" in P.get_role(PIPELINE, role).skills

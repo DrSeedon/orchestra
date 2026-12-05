@@ -35,9 +35,11 @@ class Skill:
         return {"name": self.name, "description": self.description, "source": self.source}
 
     def files(self) -> list[dict[str, str]]:
-        if self.path.name != "SKILL.md":
-            return []
-        directory = self.path.parent
+        if self.path.name == "SKILL.md":
+            directory = self.path.parent
+        else:
+            # Flat pipeline entrypoints keep their sidecars in a sibling directory.
+            directory = self.path.with_suffix("")
         files = []
         try:
             with _open_directory(directory.parts[1:]) as skill_fd:

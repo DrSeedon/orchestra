@@ -480,7 +480,7 @@ async def _flush_batch(sid: str, batch: list):
             f"--- message {i+1}/{len(valid)} ---\n{content}"
             for i, (_, content) in enumerate(valid)
         )
-    combined = add_user_message_time_prefix(combined)
+    combined = add_user_message_time_prefix(combined, channel="telegram")
     from app.main import mutating_admission_open
 
     if not mutating_admission_open():
