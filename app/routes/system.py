@@ -4002,6 +4002,8 @@ def _running_agent_names(manager, exclude_caller: bool = False) -> list[str]:
                 and finished is not None and not finished.is_set())
         ):
             busy.append(session.name)
+    from app.acp_mux import active_mux_turns
+    busy.extend(active_mux_turns())
     return sorted(busy)
 
 
@@ -4033,7 +4035,9 @@ async def _wait_for_idle_restart(pending: _IdleRestart) -> None:
         # covers immediate queue handoffs. Turn generations catch short turns
         # that start and finish between two samples.
         while True:
+            from app.acp_mux import mux_turn_generation
             turns = {s.id: getattr(s, "_turn_gen", None) for s in manager.sessions.values()}
+            turns["__acp_mux__"] = mux_turn_generation()
             if manager.draining or _running_agent_names(manager):
                 idle_since = None
             else:
