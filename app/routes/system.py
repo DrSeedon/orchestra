@@ -4,6 +4,7 @@ orchestrators, test-lock, restart, GitHub webhook."""
 import asyncio
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 import hmac
 import html
@@ -29,7 +30,7 @@ from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response, Form
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from app.auth import is_auth_enabled, is_owner_mode
 from app.db import (
@@ -3801,18 +3802,28 @@ async def restart_server(
     background_tasks: BackgroundTasks | None = None,
     *,
     wake_request: dict | None = None,
+    require_idle: bool = False,
 ):
     watchdog = None
     preflight_succeeded = False
     saved_wake_id: str | None = None
     try:
         from app import main as app_main
+        # Do not take over a drain started by a different restart caller.
+        if require_idle and manager.draining:
+            return {"ok": False, "status": "waiting_for_idle"}
         app_main.clear_restart_failure()
         verdict = await restart_preflight()
         # В проде ветка недостижима: preflight отказов больше не возвращает. Держит её мок в
         # tests/test_fd_adopt.py — снимать вместе с ним и контрактом `ok` (follow-up).
         if not verdict["ok"]:
             raise HTTPException(409, verdict["reason"])
+        if require_idle and _running_agent_names(manager):
+            # Recheck behind both gates before persisting a wake marker or arming
+            # the exit guard. Work admitted just before the gates closed wins.
+            manager.end_drain()
+            app_main.open_mutating_admission()
+            return {"ok": False, "status": "waiting_for_idle"}
         preflight_succeeded = True
         # The preflight left BOTH gates closed so nothing new starts. If the restart does not
         # actually happen, they must not stay shut: a stuck-closed gate answers every mutating
@@ -3833,18 +3844,25 @@ async def restart_server(
             if wake_request is not None:
                 from app.db import save_restart_orchestra_wake
 
-                wake_payload = await asyncio.to_thread(
-                    save_restart_orchestra_wake,
-                    {
-                        **wake_request,
-                        "wake_id": uuid.uuid4().hex,
-                        "cut_names": list(outcome.get("cut_names") or []),
-                        "cut_ids": list(outcome.get("cut_ids") or []),
-                        "old_pid": os.getpid(),
-                    },
-                )
-                saved_wake_id = wake_payload["wake_id"]
+                saved_wake_id = uuid.uuid4().hex
                 _pending_restart_wake_id = saved_wake_id
+                try:
+                    await asyncio.to_thread(
+                        save_restart_orchestra_wake,
+                        {
+                            **wake_request,
+                            "wake_id": saved_wake_id,
+                            "cut_names": list(outcome.get("cut_names") or []),
+                            "cut_ids": list(outcome.get("cut_ids") or []),
+                            "old_pid": os.getpid(),
+                        },
+                    )
+                except BaseException:
+                    # Preparation already armed the exit guard. A failed wake
+                    # write must not leave the live service unable to admit turns.
+                    await _abort_restart("restart wake marker write failed")
+                    saved_wake_id = None  # rollback already cleared this marker
+                    raise
             if background_tasks is not None:
                 # Starlette runs BackgroundTasks only after the response body is sent. This is
                 # the ordering guarantee the old fixed 0.5-second guess could not provide.
@@ -3888,6 +3906,37 @@ async def restart_server(
     return response
 
 
+def _restart_wake_actor(request: Request) -> dict | None:
+    from app.prompting import is_orchestrator_role
+    from app.routes.temp_rules import _actor
+    from app.temp_rules import _is_orchestra_orchestrator
+
+    actor = _actor(request)
+    if (
+        actor
+        and (actor.get("is_orchestrator") or is_orchestrator_role(actor.get("role") or ""))
+        and _is_orchestra_orchestrator(actor)
+    ):
+        return actor
+    return None
+
+
+def _restart_not_authorized() -> JSONResponse:
+    return JSONResponse(
+        {"error": "restart_orchestra is restricted to Orchestra-orchestrator"},
+        status_code=403,
+    )
+
+
+def _restart_wake_request(actor: dict, reason: str) -> dict:
+    return {
+        "session_id": actor["id"],
+        "session_name": actor["name"],
+        "scope": actor["scope"],
+        "reason": reason.strip(),
+    }
+
+
 @router.post("/api/restart")
 async def restart_server_route(request: Request, background_tasks: BackgroundTasks):
     raw_body = await request.body()
@@ -3901,42 +3950,172 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
             raise HTTPException(400, "request body must be a JSON object")
         payload = parsed
     wake_caller = bool(payload.get("wake_caller") or payload.get("notify_after_restart"))
-    reason = str(payload.get("reason") or "").strip()
     caller_sid = request.headers.get("x-orchestra-session-id", "").strip()
-    wake_request = None
     if caller_sid or wake_caller:
-        from app.prompting import is_orchestrator_role
-        from app.routes.temp_rules import _actor
-        from app.temp_rules import _is_orchestra_orchestrator
-
-        actor = _actor(request)
-        if (
-            not actor
-            or not (
-                actor.get("is_orchestrator")
-                or is_orchestrator_role(actor.get("role") or "")
-            )
-            or not _is_orchestra_orchestrator(actor)
-        ):
-            return JSONResponse(
-                {"error": "restart_orchestra is restricted to Orchestra-orchestrator"},
-                status_code=403,
-            )
-        if wake_caller:
-            wake_request = {
-                "session_id": actor["id"],
-                "session_name": actor["name"],
-                "scope": actor["scope"],
-                "reason": reason,
-            }
-    if wake_request is not None:
-        return await _schedule_wake_restart(wake_request)
+        actor = _restart_wake_actor(request)
+        if actor is None:
+            return _restart_not_authorized()
+        # Older MCP processes use this route. Any authenticated agent restart
+        # still needs the idle gate; only the operator's plain route is unchanged.
+        return await _request_wake_restart(
+            _restart_wake_request(actor, str(payload.get("reason") or "")),
+        )
     return await restart_server(background_tasks)
 
 
-#: V-1324: restart_orchestra's caller is itself an active turn blocked on this HTTP call, so
-#: the response must not wait for drain/flush. The wake marker is persisted first, the
-#: restart runs detached after this short delay, and the caller gets 200 at once.
+class RestartOrchestraRequest(BaseModel):
+    reason: str = ""
+    force: StrictBool = False
+    cancel: StrictBool = False
+
+
+@router.post("/api/system/restart-orchestra")
+async def restart_orchestra_route(request: Request, payload: RestartOrchestraRequest | None = None):
+    actor = _restart_wake_actor(request)
+    if actor is None:
+        return _restart_not_authorized()
+    payload = payload or RestartOrchestraRequest()
+    return await _request_wake_restart(
+        _restart_wake_request(actor, payload.reason), force=payload.force, cancel=payload.cancel,
+    )
+
+
+RESTART_IDLE_POLL_S = 1.0
+RESTART_IDLE_QUIET_S = 2.0
+
+
+def _running_agent_names(manager, exclude_caller: bool = False) -> list[str]:
+    """Cover the cut_names predicate plus start/finish and auto-continuation windows."""
+    busy = []
+    for session in manager.sessions.values():
+        if exclude_caller and session.name == "Orchestra-orchestrator":
+            continue
+        status = getattr(session.status, "value", session.status)
+        lifecycle_lock = getattr(session, "_lifecycle_lock", None)
+        finished = getattr(session, "_turn_finished_event", None)
+        if (
+            status == "running"
+            or session.is_busy
+            or (lifecycle_lock is not None and lifecycle_lock.locked())
+            # An auto-continued turn can briefly publish IDLE between segments.
+            or (status == "idle" and getattr(session, "_turn_gen", 0)
+                and finished is not None and not finished.is_set())
+        ):
+            busy.append(session.name)
+    return sorted(busy)
+
+
+@dataclass
+class _IdleRestart:
+    wake_request: dict
+    armed_at: str
+    task: asyncio.Task | None = None
+    committing: bool = False
+
+
+_pending_idle_restart: _IdleRestart | None = None
+_force_wake_dispatching = False
+
+
+def _forget_idle_restart(pending: _IdleRestart) -> None:
+    global _pending_idle_restart
+    if _pending_idle_restart is pending:
+        _pending_idle_restart = None
+
+
+async def _wait_for_idle_restart(pending: _IdleRestart) -> None:
+    loop = asyncio.get_running_loop()
+    idle_since = None
+    last_turns = None
+    try:
+        # Keep admission open, and do not write to the DB while waiting. Queued
+        # messages alone need not run now (e.g. quota-held work); the quiet window
+        # covers immediate queue handoffs. Turn generations catch short turns
+        # that start and finish between two samples.
+        while True:
+            turns = {s.id: getattr(s, "_turn_gen", None) for s in manager.sessions.values()}
+            if manager.draining or _running_agent_names(manager):
+                idle_since = None
+            else:
+                now = loop.time()
+                if idle_since is None or turns != last_turns:
+                    idle_since = now
+                elif now - idle_since >= RESTART_IDLE_QUIET_S:
+                    pending.committing = True
+                    outcome = await restart_server(wake_request=pending.wake_request, require_idle=True)
+                    if outcome.get("status") != "waiting_for_idle":
+                        return
+                    pending.committing = False
+                    idle_since = None
+            last_turns = turns
+            await asyncio.sleep(RESTART_IDLE_POLL_S)
+    except Exception:
+        logger.exception("idle-gated restart_orchestra failed")
+    finally:
+        _forget_idle_restart(pending)
+
+
+async def _request_wake_restart(
+    wake_request: dict, *, force: bool = False, cancel: bool = False,
+) -> dict:
+    global _pending_idle_restart, _force_wake_dispatching
+    pending = _pending_idle_restart
+    if cancel:
+        if pending is None or pending.committing:
+            return {"ok": True, "cancelled": False, "status": "none"}
+        _forget_idle_restart(pending)
+        pending.task.cancel()
+        return {"ok": True, "cancelled": True, "status": "cancelled"}
+
+    if force and pending is not None and not pending.committing:
+        _forget_idle_restart(pending)
+        pending.task.cancel()
+        pending = None
+
+    if manager.draining or _force_wake_dispatching or _pending_restart_wake_id or (
+        pending is not None and pending.committing
+    ):
+        return {"ok": True, "status": "restarting", "message": "Restart already in progress."}
+
+    if force:
+        _force_wake_dispatching = True
+        try:
+            return {"status": "scheduled", **await _schedule_wake_restart(wake_request)}
+        finally:
+            _force_wake_dispatching = False
+
+    if pending is None:
+        pending = _IdleRestart(wake_request, datetime.now(timezone.utc).isoformat())
+        _pending_idle_restart = pending
+        task = pending.task = asyncio.create_task(_wait_for_idle_restart(pending))
+        _restart_tasks.add(task)
+        task.add_done_callback(_restart_tasks.discard)
+        # Also clean up if cancelled by shutdown before the coroutine first runs.
+        task.add_done_callback(lambda _: _forget_idle_restart(pending))
+    else:
+        pending.wake_request["reason"] = wake_request["reason"]
+
+    busy = _running_agent_names(manager)
+    if busy == [pending.wake_request["session_name"]]:
+        message = (
+            "Deferred restart armed: will restart automatically as soon as your turn "
+            "finishes and all agents are idle."
+        )
+    else:
+        message = f"Deferred restart armed: waiting for all agents to become idle (currently busy: {busy})."
+    return {
+        "ok": True,
+        "status": "waiting_for_idle",
+        "busy_agents": busy,
+        "reason": pending.wake_request["reason"],
+        "armed_at": pending.armed_at,
+        "wait_for_idle": True,
+        "message": message,
+    }
+
+
+#: V-1324 emergency path: the caller may still be blocked on this HTTP call.
+#: Persist the wake marker, return without waiting for drain/flush, then restart detached.
 RESTART_WAKE_DELAY_S = 2.5
 
 
@@ -3978,6 +4157,7 @@ async def _schedule_wake_restart(wake_request: dict) -> dict:
         "wake_scheduled": True,
         "wake_id": wake_id,
         "delay_s": RESTART_WAKE_DELAY_S,
+        "cut_turns": len(wake_payload["cut_names"]),
         "cut_names": list(wake_payload["cut_names"]),
         "cut_ids": list(wake_payload["cut_ids"]),
     }
