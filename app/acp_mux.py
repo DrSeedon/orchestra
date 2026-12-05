@@ -28,6 +28,7 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
+from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_acp_mux_enabled
 from app.backend_antigravity import _cumulative_value
 from app.antigravity_acp import (
     AcpError, AcpRPCRejected, AcpSessionError, cached_profile, get_profile, select_model,
@@ -36,11 +37,9 @@ from app.native_requests import bind_session, profile_epoch
 from app.provider_safety import record_provider_activity, verify_provider_egress
 
 logger = logging.getLogger(__name__)
-SOCKET_NAME = ".acp-mux.sock"
 V2_FEATURES = ("prepare", "steer", "setModel", "mcpGrant", "permissions", "quota", "status")
 _INSTANCE_ID = uuid.uuid4().hex
 _FRAME_ERRORS = (OSError, KeyError, RuntimeError, ValueError, TypeError, sqlite3.Error)
-MAX_FRAME = 32 * 1024 * 1024
 MAX_PROMPT_BYTES = 20 * 1024 * 1024
 CLEAN_EXEC = Path("/usr/local/bin/agy-clean-exec")
 CLEAN_SHELL = Path.home() / ".local/bin/agy-clean-shell"
@@ -249,7 +248,7 @@ def _validate_prompt(blocks):
         if not isinstance(block, dict):
             raise AcpSessionError("Invalid ACP prompt block")
         if (set(block) == {"type", "text"} and block["type"] == "text"
-                and isinstance(block["text"], str) and len(block["text"]) <= 256 * 1024):
+                and isinstance(block["text"], str) and len(block["text"]) <= MAX_TEXT_BLOCK):
             continue
         if (set(block) != {"type", "data", "mimeType"} or block["type"] != "audio"
                 or block["mimeType"] != "audio/ogg" or not isinstance(block["data"], str)):
@@ -275,15 +274,18 @@ def _pool_quota_keys(model: str) -> tuple[str, str]:
     return ("gemini-weekly", "gemini-5h")
 
 
-def _quota_snapshot():
+def _quota_snapshot(*, standalone=False):
     from app.provider_safety import get_antigravity_cooldown
-    from app.routes.system import _antigravity_usage_cache
+    if standalone:
+        from app.backend_antigravity import standalone_quota_cache as quota_cache
+    else:
+        from app.routes.system import _antigravity_usage_cache as quota_cache
 
-    return {**_antigravity_usage_cache, "cooldown": get_antigravity_cooldown()}
+    return {**quota_cache, "cooldown": get_antigravity_cooldown()}
 
 
-async def _check_quota(model: str = ""):
-    snapshot = _quota_snapshot()
+async def _check_quota(model: str = "", *, standalone=False):
+    snapshot = _quota_snapshot(standalone=True) if standalone else _quota_snapshot()
     cooldown = snapshot["cooldown"]
     if cooldown is not None:
         raise AcpSessionError(cooldown["message"])
@@ -294,7 +296,7 @@ async def _check_quota(model: str = ""):
         if isinstance(usage, dict):
             remaining = usage.get("remaining_fraction")
             if isinstance(remaining, (float, int)):
-                if remaining <= 0.05:
+                if remaining <= 0.05 or (standalone and (1 - remaining) * 100 >= 95):
                     raise AcpMuxQuotaStop(metric)
                 continue
             usage = usage.get("used_percent", usage.get("utilization"))
@@ -421,6 +423,7 @@ class Connection:
         self.writer = writer
         self.fallback = fallback
         self.mux = mux
+        self.standalone = mux is not None and mux.standalone
         self.peer_role = None
         self.version = 1
         self.app_session_id = ""
@@ -489,7 +492,11 @@ class Connection:
                         short = normalize_antigravity_five_hour_quota(quota)
                         if any(v is not None for v in (*weekly.values(), *short.values())):
                             epoch = getattr(self.owner, "epoch", "") or ""
-                            _publish_quota(weekly, time.time(), epoch, short)
+                            if self.standalone:
+                                from app.backend_antigravity import publish_standalone_quota
+                                publish_standalone_quota(weekly, short, time.time(), generation=epoch)
+                            else:
+                                _publish_quota(weekly, time.time(), epoch, short)
                 except Exception as exc:
                     logger.debug("ACP mux quota publish skipped (%s)", type(exc).__name__)
             cost = update.get("cost")
@@ -540,6 +547,8 @@ class Connection:
         return {"sessionId": sid, "audio": self.audio_allowed}
 
     async def attach(self):
+        if self.fallback and external_acp_mux_enabled():
+            raise AcpSessionError("Local ACP fallback is disabled in external mux mode")
         sid, owner_id = self.session_id, self.owner_id
         cwd, servers = self.cwd, self.servers
         owner = self.owner = get_profile(self.home)
@@ -577,6 +586,8 @@ class Connection:
                     bind_session(owner, sid, owner_id, require_unbound=True)
                     owner.usage_totals[sid] = dict.fromkeys(
                         ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"), 0)
+                    if self.version == 2:
+                        owner.usage_totals[sid].update(duration_seconds=0, num_turns=0)
                     owner.cost_totals[sid] = 0.0
                 else:
                     if (owner.capabilities.get("sessionCapabilities") or {}).get("resume") is None:
@@ -601,6 +612,8 @@ class Connection:
     async def _fallback_guard(self):
         # AcpProfile calls this with the cross-process flock held. A listener
         # that came up during the retry or process launch wins over fallback.
+        if external_acp_mux_enabled():
+            raise AcpSessionError("Local ACP fallback is disabled in external mux mode")
         _native_boundary()
         if not await _inactive_socket(self.home / SOCKET_NAME):
             raise AcpSessionError("ACP mux came online; retry on the next interactive turn")
@@ -640,7 +653,7 @@ class Connection:
             self.cancel_sent = False
             logger.warning("ACP mux cancel could not be written")
 
-    def account(self, result):
+    def account(self, result, *, reported=None):
         """Report deltas for this native step. A resumed unknown baseline stays unknown."""
         sid, owner = self.session_id, self.owner
         from app.backend_antigravity import (
@@ -654,20 +667,26 @@ class Connection:
         reasoning = _acp_reasoning_tokens(usage)
         if reasoning is not None:
             values["thinking_tokens"] = reasoning
+        if self.version == 2:
+            for key in ("duration_seconds", "num_turns"):
+                if (value := _cumulative_value(result.get(key), integer=key != "duration_seconds")) is not None:
+                    values[key] = value
         baseline = owner.usage_totals.get(sid)
         accounting, totals = _acp_counter_delta(values, baseline)
         if values or baseline is not None:
             owner.usage_totals[sid] = totals
-        if "thinking_tokens" in accounting:
-            accounting["reasoning_tokens"] = accounting.pop("thinking_tokens")
-        thinking_chars = int(getattr(self, "turn_thinking_chars", 0) or 0)
-        accounting.setdefault("reasoning_tokens", _estimated_reasoning_tokens(thinking_chars))
         cost = self.reported_cost
         if cost is not None:
             previous = owner.cost_totals.get(sid)
             if previous is not None:
                 accounting["cost_usd"] = round(cost - previous if cost >= previous else cost, 6)
             owner.cost_totals[sid] = cost
+        if reported is not None:
+            reported.update(accounting)
+        if "thinking_tokens" in accounting:
+            accounting["reasoning_tokens"] = accounting.pop("thinking_tokens")
+        thinking_chars = int(getattr(self, "turn_thinking_chars", 0) or 0)
+        accounting.setdefault("reasoning_tokens", _estimated_reasoning_tokens(thinking_chars))
         if "cost_usd" not in accounting or "input_tokens" not in accounting:
             est = estimate_antigravity_turn_usage(
                 str(getattr(self, "turn_model", "") or ""),
@@ -720,7 +739,7 @@ class Connection:
             _validate_prompt(blocks)
             if not any(block["type"] == "text" and block["text"].strip() for block in blocks):
                 raise AcpSessionError("ACP requires a nonempty text prompt")
-            await _check_quota(model)
+            await _check_quota(model, standalone=self.standalone)
             event = params.get("turnId")
             if not isinstance(event, str) or not re.fullmatch(r"[a-f0-9]{32}", event):
                 raise AcpSessionError("ACP requires a one-use turn ticket")
@@ -846,7 +865,7 @@ class Connection:
         self.owner_id, self.cwd, self.servers = app_sid, cwd, servers
         self.origin = "orchestra"
         try:
-            await _check_quota(model)
+            await _check_quota(model, standalone=self.standalone)
             status = await self.attach()
             self.lease_epoch = self.owner.epoch
             selected = await self._set_model(model, effort)
@@ -910,8 +929,7 @@ class Connection:
 
         try:
             parsed = validate_payload(params)
-            if (self.cancel_requested or not self._has_active_grant(self.app_session_id, self.grant_token)
-                    or parsed["kind"] != "permission"):
+            if self.cancel_requested or not self._has_active_grant(self.app_session_id, self.grant_token):
                 return _PERMISSION_CANCELLED
             options = parsed["options"]
             timeout = 120
@@ -957,7 +975,7 @@ class Connection:
             authorize_grant()
 
         try:
-            await _check_quota(model)
+            await _check_quota(model, standalone=self.standalone)
             blocks = params.get("blocks")
             _validate_prompt(blocks)
             if not any(block["type"] == "text" and block["text"].strip() for block in blocks):
@@ -1002,10 +1020,12 @@ class Connection:
                     record_provider_activity("antigravity")
                 timing = {"turn_duration_ms": max(1, round((time.monotonic() - started) * 1000)),
                           "duration_basis": "turn"}
+                reported = {}
+                accounting = self.account(result, reported=reported)
                 self.send({"id": rpc_id, "result": {
                     "stopReason": result.get("stopReason"),
                     "usage": _acp_usage_snapshot(result, self.reported_usage) or {},
-                    "accounting": {**self.account(result), "baselineKnown": baseline_known},
+                    "accounting": {**accounting, "baselineKnown": baseline_known, "reported": reported},
                     "timing": timing,
                 }})
         except _FRAME_ERRORS as exc:
@@ -1040,7 +1060,8 @@ class Connection:
             result = await operation
             self.send({"id": rpc_id, "result": result})
         except _FRAME_ERRORS as exc:
-            code = "uncertain_session" if str(exc) == "uncertain_session" else "refused"
+            code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
+                    "uncertain_session" if str(exc) == "uncertain_session" else "refused")
             self._v2_error(rpc_id, method, code=code)
 
     async def v2_request(self, rpc_id, method, params):
@@ -1058,7 +1079,7 @@ class Connection:
         if method == "profile/status":
             return _profile_status(self.home)
         if method == "profile/quotaSnapshot":
-            return _quota_snapshot()
+            return _quota_snapshot(standalone=True) if self.standalone else _quota_snapshot()
         if method == "mcp/checkGrant":
             try:
                 active = any(conn.home == self.home and conn._has_active_grant(
@@ -1299,8 +1320,9 @@ async def _inactive_socket(path):
 
 
 class AcpMux:
-    def __init__(self, home, *, peer_auth=None):
+    def __init__(self, home, *, peer_auth=None, standalone=False):
         self.home = home
+        self.standalone = standalone
         self.peer_auth = peer_auth or _trusted_peer
         self.draining = False
         self.socket_identity = None
@@ -1398,6 +1420,9 @@ class AcpMux:
 
 
 async def _fallback(fd):
+    if external_acp_mux_enabled():
+        os.close(fd)
+        return
     from app.antigravity_acp import shutdown_profiles
     from app.backend_antigravity import canonical_profile
     from app.routes.system import hydrate_antigravity_quota
