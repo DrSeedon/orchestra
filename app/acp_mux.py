@@ -82,14 +82,18 @@ def _trusted_peer(writer, home):
                 return None
             if any(line.split(":", 2)[-1] == "/system.slice/kesha-bot-vps.service" for line in groups):
                 return "kesha"
-            if "0::/system.slice/orchestra.service" not in groups:
+            orchestra_cgroups = (
+                "0::/system.slice/orchestra.service",
+                "0::/system.slice/orchestra.service/orchestra-api",
+            )
+            if not any(line in orchestra_cgroups for line in groups):
                 return None
             main_pid = subprocess.check_output(
                 ["/usr/bin/systemctl", "show", "--property=MainPID", "--value", "orchestra.service"],
                 stderr=subprocess.DEVNULL, timeout=1,
             )
             if (main_pid.strip() == str(pid).encode()
-                    and "0::/system.slice/orchestra.service" in cgroup.read_text().splitlines()
+                    and any(line in orchestra_cgroups for line in cgroup.read_text().splitlines())
                     and not monitor.poll(0)):
                 return "orchestra"
         finally:
@@ -1179,6 +1183,7 @@ class Connection:
             authenticate = self.mux.peer_auth if self.mux is not None else _trusted_peer
             self.peer_role = await asyncio.to_thread(authenticate, self.writer, self.home)
             if self.peer_role not in ("kesha", "orchestra"):
+                logger.warning("ACP mux rejected untrusted peer connection")
                 return
             self.reader = reader
             while line := await reader.readline():

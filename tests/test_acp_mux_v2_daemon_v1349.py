@@ -427,6 +427,8 @@ def test_peer_roles_require_uid_exact_group_and_live_main_pid(monkeypatch, tmp_p
     ))
     try:
         assert acp_mux._trusted_peer(writer, tmp_path) == "orchestra"
+        groups[0] = "0::/system.slice/orchestra.service/orchestra-api"
+        assert acp_mux._trusted_peer(writer, tmp_path) == "orchestra"
         main_pid[0] = b"124\n"
         assert acp_mux._trusted_peer(writer, tmp_path) is None
         groups[0] = "1:name=systemd:/system.slice/orchestra.service"
