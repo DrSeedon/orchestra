@@ -16,10 +16,13 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from contextlib import closing
+from contextlib import aclosing, closing, nullcontext
 from datetime import datetime
 from pathlib import Path
 
+from app.acp_mux_client import (
+    MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, external_acp_mux_enabled,
+)
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
     atomic_private_write,
@@ -446,6 +449,90 @@ def catalog_models(raw: dict) -> set[str]:
             and isinstance(row.get("id"), str)} if isinstance(rows, list) else set()
 
 
+standalone_quota_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
+
+
+def quota_providers(antigravity, antigravity_5h):
+    providers = {}
+    for provider_id, label, weekly_key, short_key in QUOTA_BUCKETS:
+        windows = []
+        for key, minutes, source in (
+            (weekly_key, 10080, antigravity), (short_key, 300, antigravity_5h),
+        ):
+            bucket = (source or {}).get(key)
+            fraction = bucket.get("remaining_fraction") if isinstance(bucket, dict) else None
+            if (not isinstance(fraction, (int, float)) or isinstance(fraction, bool)
+                    or not math.isfinite(fraction) or not 0 <= fraction <= 1):
+                continue
+            windows.append({"id": key, "label": "7d" if minutes == 10080 else "5h",
+                "utilization": (1-fraction)*100, "window_minutes": minutes,
+                "resets_at": bucket.get("reset_time")})
+        if windows:
+            providers[provider_id] = {"label": label, "windows": windows}
+    return providers
+
+
+def _finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def hydrate_antigravity_quota(cache=None) -> None:
+    """Hydrate a passive quota cache from the latest persisted observation."""
+    from app.db import latest_usage_snapshot
+    from app.quota_gate import ANTIGRAVITY_IDLE_MAX_AGE
+
+    if cache is None:
+        cache = standalone_quota_cache
+    now = time.time()
+    try:
+        saved = latest_usage_snapshot(tuple(group[0] for group in QUOTA_BUCKETS), since=now - ANTIGRAVITY_IDLE_MAX_AGE)
+    except sqlite3.OperationalError:
+        return
+    if saved is None:
+        return
+    observed, providers = saved
+    if not 0 <= now - observed < ANTIGRAVITY_IDLE_MAX_AGE or observed <= cache.get("ts", 0):
+        return
+    weekly, short = {}, {}
+    for group, _, weekly_key, short_key in QUOTA_BUCKETS:
+        provider = providers.get(group)
+        if not isinstance(provider, dict):
+            continue
+        for window in provider.get("windows") or []:
+            if not isinstance(window, dict):
+                continue
+            key = window.get("id")
+            util = window.get("utilization")
+            reset = window.get("resets_at")
+            if key not in (weekly_key, short_key) or not _finite_number(util) or not 0 <= util <= 100:
+                continue
+            target = weekly if key == weekly_key else short
+            target[key] = {"remaining_fraction": 1 - util / 100, "reset_time": reset}
+    if weekly or short:
+        cache.update(data=weekly, five_hour=short, ts=observed)
+
+
+def publish_standalone_quota(weekly, short, observed, *, generation=None):
+    from app.db import _conn, usage_save_snapshot
+    from app.provider_safety import record_provider_quota_observation
+
+    if observed <= standalone_quota_cache["ts"]:
+        return
+    providers = quota_providers(weekly, short)
+    if not providers:
+        return
+    # The daemon has no SessionManager. Use durable session totals instead of
+    # inserting a zero-cost point whenever a quota update arrives.
+    with _conn() as db:
+        cost, running = db.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(CASE WHEN status = 'running' THEN 1 END) "
+            "FROM sessions WHERE status != 'archived'"
+        ).fetchone()
+    usage_save_snapshot(None, None, "", "", cost, running, providers=providers, observed_at=observed)
+    standalone_quota_cache.update(data=weekly, five_hour=short, ts=observed, failed_at=0.0, generation=generation)
+    record_provider_quota_observation("antigravity", observed)
+
+
 def _publish_quota(
     quota: dict, observed: float, generation: str, five_hour: dict | None = None
 ) -> None:
@@ -565,6 +652,8 @@ async def _run_antigravity_quota_probe(probe_home: Path) -> tuple[dict, dict]:
 
 async def probe_antigravity_quota() -> tuple[dict, dict] | None:
     """Read one quota report using the same profile and egress guards as ACP."""
+    if external_acp_mux_enabled():
+        return None  # The standalone writer owns all quota observations.
     from app.antigravity_acp import get_profile
     from app.models import is_provider_disabled
 
@@ -645,6 +734,20 @@ async def antigravity_readiness(context):
         home = canonical_profile(context.profile)
     except ValueError as exc:
         return RuntimeReadinessResult(False, False, str(exc))
+    if external_acp_mux_enabled():
+        from app.antigravity_acp import AcpError
+
+        client = AcpMuxClient(home)
+        try:
+            await client.connect()
+            status = await client.profile_status()
+        except AcpError:
+            return RuntimeReadinessResult(False, False, "External ACP mux is unavailable")
+        finally:
+            await client.disconnect()
+        available = bool(status.get("ready") and context.model.removeprefix("antigravity/") in (status.get("models") or ()))
+        return RuntimeReadinessResult(_has_cached_credentials(home), available,
+                                      "" if available else "External ACP mux catalog is not ready")
     owner = cached_profile(home)
     if owner and owner.failure and owner._permanent_failure:
         return RuntimeReadinessResult(False, False, owner.failure)
@@ -683,6 +786,8 @@ class AntigravityBackend:
         self.session_id = context.resume_session_id
         self.home = canonical_profile(context.profile)
         self._owner = None
+        self._mux = None
+        self._mux_lease = None
         self.app_session_id = ""
         self.effort = getattr(context,"effort",None)
         self._turn_id = ""
@@ -715,6 +820,8 @@ class AntigravityBackend:
     @property
     def is_alive(self):
         # Registration is deliberately lazy: connect() never starts a CLI.
+        if self._mux is not None:
+            return self._mux.connected
         return bool(self._owner and not self._owner.failure and self._owner.process
                     and self._owner.process.returncode is None)
 
@@ -725,6 +832,10 @@ class AntigravityBackend:
         return re.sub(r"ya29\.[A-Za-z0-9_-]+", "[redacted]", result)
 
     async def connect(self):
+        if external_acp_mux_enabled():
+            if self._mux is None:
+                self._mux = AcpMuxClient(self.home)
+            return
         from app.antigravity_acp import get_profile
         self._owner = get_profile(self.home)
 
@@ -772,7 +883,7 @@ class AntigravityBackend:
             "session_id": self.session_id,
             "assistant_text": "".join(self._assistant_reply),
             "selected_model": getattr(self,"_selected_model",self.model),
-            "profile_epoch": self._owner.epoch if self._owner else None,
+            "profile_epoch": self._owner.epoch if self._owner else (self._mux_lease or {}).get("epoch"),
             "ok": ok,
             "stop_reason": reason,
             "cost_usd": cost if cost is not None else 0.0,
@@ -814,7 +925,8 @@ class AntigravityBackend:
         if self._cost_total is not None:
             # ACP cost is cumulative. Advance the shared baseline on success,
             # error and cancellation alike, so later turns never count it twice.
-            self._owner.cost_totals[self.session_id] = self._cost_total
+            if self._owner is not None:
+                self._owner.cost_totals[self.session_id] = self._cost_total
             if self._cost_baseline is not None:
                 baseline = self._cost_baseline if self._cost_total >= self._cost_baseline else 0
                 metadata.update(cost_usd=round(self._cost_total - baseline, 8),
@@ -885,6 +997,7 @@ class AntigravityBackend:
         if cooldown is not None:
             raise AcpSessionError(cooldown["message"])
         msg_text = message.text if isinstance(message, InjectedMessage) else str(message)
+        origin = message.provenance.origin if isinstance(message, InjectedMessage) else "interactive"
         msg_explicit = isinstance(message, InjectedMessage) and message.provenance.origin == "user"
         msg_event_id = message.event_id if isinstance(message, InjectedMessage) else ""
         if self._task is not None and not self._task.done():
@@ -899,11 +1012,12 @@ class AntigravityBackend:
                 "future": steer_fut,
                 "explicit": msg_explicit,
                 "event_id": msg_event_id,
+                "origin": origin,
             })
             if self._steer_event is not None:
                 self._steer_event.set()
             return
-        if self._owner is None:
+        if self._owner is None and self._mux is None:
             await self.connect()
         self._turn_started_monotonic = time.monotonic()
         self._queue = asyncio.Queue()
@@ -930,7 +1044,7 @@ class AntigravityBackend:
         self._before_submit = before_submit
         self._submission = asyncio.get_running_loop().create_future()
         self._submission.add_done_callback(lambda f: None if f.cancelled() else f.exception())
-        self._task = asyncio.create_task(self._run(msg_text, explicit=msg_explicit, event_id=msg_event_id))
+        self._task = asyncio.create_task(self._run(msg_text, explicit=msg_explicit, event_id=msg_event_id, origin=origin))
         self._task.add_done_callback(self._cancelled_before_run)
 
     def _settle_submission(self, error=None):
@@ -991,7 +1105,7 @@ class AntigravityBackend:
             if isinstance(update.get("usage"), dict):
                 self._reported_usage = update["usage"]
             quota = update.get("quota")
-            if isinstance(quota, dict) and self._owner.home == canonical_profile():
+            if isinstance(quota, dict) and self._owner is not None and self._owner.home == canonical_profile():
                 weekly = normalize_antigravity_quota(quota)
                 short = normalize_antigravity_five_hour_quota(quota)
                 if any(v is not None for v in (*weekly.values(), *short.values())):
@@ -1001,7 +1115,7 @@ class AntigravityBackend:
             cost=update.get("cost") or {}
             if isinstance(cost,dict) and cost.get("currency")=="USD":
                 amount=_cumulative_value(cost.get("amount"),integer=False)
-                if amount is not None:self._cost_total=amount
+                if amount is not None and self._owner is not None:self._cost_total=amount
         elif kind in {"tool_call","tool_call_update"}:
             if kind == "tool_call":
                 self._turn_tool_calls = int(getattr(self, "_turn_tool_calls", 0) or 0) + 1
@@ -1046,7 +1160,89 @@ class AntigravityBackend:
                 "may have completed. Verify its effects before repeating anything.]\n"
                 + json.dumps(history[-10:], ensure_ascii=False))
 
-    async def _run(self, message, *, explicit=False, event_id=""):
+    async def _prepare_mux(self, *, new=False):
+        if self._mux.connected and self._mux_lease is not None and not new:
+            return
+        self._mux_lease = None
+        await self._mux.connect()
+        servers = []
+        for name, config in self.mcp_servers.items():
+            args = list(config.get("args", ()))
+            env = config.get("env") or {}
+            if name == "orchestra":
+                # The daemon resolves this module within its pinned release.
+                if args == [str(Path(__file__).resolve().with_name("mcp_stdio.py"))]:
+                    args = ["-m", "app.mcp_stdio"]
+                env = {key: env[key] for key in ("ORCHESTRA_SCOPE", "WORKER_NAME", "ORCHESTRA_SESSION_ID")
+                       if key in env}
+            servers.append({"name": name, "command": config.get("command"), "args": args, "env": env})
+        lease = await self._mux.prepare_session(
+            app_session_id=self.app_session_id, cwd=Path(self.cwd).resolve(), model=self.model,
+            effort=self.effort, mcp_servers=servers, resume_session_id=None if new else self.session_id,
+        )
+        self.session_id = lease["sessionId"]
+        self._selected_model = lease["model"]
+        self._mux_lease = lease
+        self._mux.epoch = lease["epoch"]
+        self._mux.transport_generation = lease["generation"]
+        token = lease["mcpGrantToken"]
+        if token not in self._secrets:
+            self._secrets.append(token)
+        self._instructions_sent = False
+
+    async def _mux_permission(self, params):
+        from app import native_requests
+        from app.antigravity_acp import auto_approve_enabled
+
+        parsed = native_requests.validate_payload(params)
+        if params.get("epoch") != self._mux_lease["epoch"]:
+            return None
+        if auto_approve_enabled() and parsed["kind"] == "permission":
+            for kind in ("allow_once", "allow_always"):
+                for option in parsed["options"]:
+                    if option.get("kind") == kind:
+                        return option["optionId"]
+            return None
+
+        # The durable UI broker needs lease identity and the backend's event
+        # queue. The client never handles native filesystem RPCs.
+        request_id = None
+        try:
+            result = await native_requests.request(self._mux, params["requestId"], params, self)
+            if isinstance(result, tuple):
+                request_id, result = result
+            outcome = result.get("outcome") or {}
+            if request_id:
+                native_requests.finish(request_id, "responded")
+                self._queue.put_nowait(AgentEvent("native_request_closed",
+                    json.dumps({"id": request_id, "state": "responded"}),
+                    metadata={"item_id": f"acp-native:{request_id}:closed"}))
+            return outcome.get("optionId") if outcome.get("outcome") == "selected" else None
+        except asyncio.CancelledError:
+            if request_id:
+                native_requests.finish(request_id, "stale")
+            raise
+
+    async def _mux_prompt(self, blocks, logical_id, step_id, steered, origin, before_write, on_written):
+        framed_blocks = []
+        for block in blocks:
+            if block["type"] == "text" and len(block["text"]) > MAX_TEXT_BLOCK:
+                text = block["text"]
+                framed_blocks.extend({"type": "text", "text": text[offset:offset + MAX_TEXT_BLOCK]}
+                                     for offset in range(0, len(text), MAX_TEXT_BLOCK))
+            else:
+                framed_blocks.append(block)
+        async with aclosing(self._mux.prompt_turn(
+            session_id=self.session_id, logical_turn_id=logical_id, step_id=step_id, blocks=framed_blocks,
+            model=self.model, effort=self.effort, steered=steered, origin=origin, before_write=before_write,
+            on_submitted=on_written, on_permission=self._mux_permission,
+        )) as stream:
+            async for event in stream:
+                if isinstance(event, MuxTurnEnd):
+                    return event.result
+                self._update(event)
+
+    async def _run(self, message, *, explicit=False, event_id="", origin="interactive"):
         from app.provider_safety import (
             get_antigravity_cooldown,
             is_antigravity_quota_banner,
@@ -1065,6 +1261,8 @@ class AntigravityBackend:
         step_reasoning = 0
         thinking_chars_at_step = 0
         all_steps_timed = True
+        remote_cost = 0.0
+        external = self._mux is not None
         try:
             cooldown = get_antigravity_cooldown()
             if cooldown is not None:
@@ -1084,18 +1282,18 @@ class AntigravityBackend:
                     self._end(ok=False, reason="antigravity_cooldown", error="antigravity_cooldown", context=self._context)
                 )
                 return
-            if self.session_id:
+            if not external and self.session_id:
                 cand_lock = self._owner.session_lock(self.session_id)
                 await cand_lock.acquire()
                 held_session_lock = cand_lock
                 owns_session_lock = True
-            recovering = self.session_id in self._owner.uncertain_sessions
+            recovering = not external and self.session_id in self._owner.uncertain_sessions
             fresh_context = ""
             # V-1324: every input here already passed ensure_interactive_input (user, verified
             # child/peer/bg/restart), so any of them may recover a quarantined session.
             if recovering:
                 explicit = True
-            if explicit and (recovering or self._owner.recovery_cleanup_needed):
+            if not external and explicit and (recovering or self._owner.recovery_cleanup_needed):
                 async with self._owner._setup_lock:
                     if self.session_id:
                         bind_session(self._owner, self.session_id, self.app_session_id, resume=True)
@@ -1106,109 +1304,123 @@ class AntigravityBackend:
             has_orchestra_mcp = bool(self.app_session_id and "orchestra" in self.mcp_servers)
             mcp_token = ""
             registered_mcp = False
-            async with self._owner.turn_slot(self) as authorize_mcp:
-                async with self._owner._setup_lock:
-                    if self._owner.epoch!=profile_epoch(self.home):
-                        raise AcpSessionError("ACP profile epoch changed; explicit recovery required")
-                    if self.session_id:
-                        bind_session(self._owner,self.session_id,self.app_session_id,resume=True)
-                    await verify_provider_egress("antigravity")
-                    await self._owner.start()
-                    record_provider_activity("antigravity")
-                    replace_session = recovering and self.session_id in self._owner.uncertain_sessions
-                    if has_orchestra_mcp:
-                        registration = self._owner.orchestra_mcp_registrations.get(self.session_id)
-                        if registration and registration[0] == self.app_session_id:
-                            mcp_token = registration[1]
-                            if mcp_token not in self._secrets:
-                                self._secrets.append(mcp_token)
-                    if (replace_session or self.session_id not in self._owner.sessions
-                            or (has_orchestra_mcp and not mcp_token)):
+            async with (nullcontext() if external else self._owner.turn_slot(self)) as authorize_mcp:
+                if external:
+                    try:
+                        await self._prepare_mux()
+                    except MuxRefused as exc:
+                        if not explicit or exc.code != "uncertain_session":
+                            raise
+                        fresh_context = self._recovery_context(message, event_id)
+                        await self._prepare_mux(new=True)
+                    mcp_server_name = self._mux_lease.get("mcpServerName")
+                else:
+                    async with self._owner._setup_lock:
+                        if self._owner.epoch!=profile_epoch(self.home):
+                            raise AcpSessionError("ACP profile epoch changed; explicit recovery required")
+                        if self.session_id:
+                            bind_session(self._owner,self.session_id,self.app_session_id,resume=True)
+                        await verify_provider_egress("antigravity")
+                        await self._owner.start()
+                        record_provider_activity("antigravity")
+                        replace_session = recovering and self.session_id in self._owner.uncertain_sessions
                         if has_orchestra_mcp:
-                            mcp_token = self._new_orchestra_mcp_token()
-                            registered_mcp = True
-                        params = {"cwd": str(Path(self.cwd).resolve()),
-                                  "mcpServers": self._acp_mcp_servers(mcp_token)}
-                        method = "session/new"
-                        if self.session_id and not replace_session:
-                            caps = self._owner.capabilities.get("sessionCapabilities", {})
-                            if caps.get("resume") is not None:
-                                params["sessionId"] = self.session_id
-                                method = "session/resume"
-                            elif recovering:
-                                replace_session = True
-                            else:
-                                raise AcpSessionError("ACP resume unsupported; explicit new session required")
-                        if method == "session/resume":
-                            try:
+                            registration = self._owner.orchestra_mcp_registrations.get(self.session_id)
+                            if registration and registration[0] == self.app_session_id:
+                                mcp_token = registration[1]
+                                if mcp_token not in self._secrets:
+                                    self._secrets.append(mcp_token)
+                        if (replace_session or self.session_id not in self._owner.sessions
+                                or (has_orchestra_mcp and not mcp_token)):
+                            if has_orchestra_mcp:
+                                mcp_token = self._new_orchestra_mcp_token()
+                                registered_mcp = True
+                            params = {"cwd": str(Path(self.cwd).resolve()),
+                                      "mcpServers": self._acp_mcp_servers(mcp_token)}
+                            method = "session/new"
+                            if self.session_id and not replace_session:
+                                caps = self._owner.capabilities.get("sessionCapabilities", {})
+                                if caps.get("resume") is not None:
+                                    params["sessionId"] = self.session_id
+                                    method = "session/resume"
+                                elif recovering:
+                                    replace_session = True
+                                else:
+                                    raise AcpSessionError("ACP resume unsupported; explicit new session required")
+                            if method == "session/resume":
+                                try:
+                                    result = await self._owner.request(method, params)
+                                except AcpRPCRejected as error:
+                                    # Only unsupported/missing checkpoint contracts allow
+                                    # a new native session. Auth/quota failures do not.
+                                    if not recovering or error.code not in (-32601, -32602):
+                                        raise
+                                    replace_session = True
+                                    method = "session/new"
+                                    params.pop("sessionId")
+                                    if has_orchestra_mcp:
+                                        mcp_token = self._new_orchestra_mcp_token()
+                                        params["mcpServers"] = self._acp_mcp_servers(mcp_token)
+                            if method == "session/new":
+                                if replace_session:
+                                    fresh_context = self._recovery_context(message, event_id)
+                                    held_session_lock.release()
+                                    owns_session_lock = False
+                                    self._instructions_sent = False
                                 result = await self._owner.request(method, params)
-                            except AcpRPCRejected as error:
-                                # Only unsupported/missing checkpoint contracts allow
-                                # a new native session. Auth/quota failures do not.
-                                if not recovering or error.code not in (-32601, -32602):
-                                    raise
-                                replace_session = True
-                                method = "session/new"
-                                params.pop("sessionId")
-                                if has_orchestra_mcp:
-                                    mcp_token = self._new_orchestra_mcp_token()
-                                    params["mcpServers"] = self._acp_mcp_servers(mcp_token)
-                        if method == "session/new":
-                            if replace_session:
-                                fresh_context = self._recovery_context(message, event_id)
-                                held_session_lock.release()
-                                owns_session_lock = False
-                                self._instructions_sent = False
-                            result = await self._owner.request(method, params)
-                        session_id = result.get("sessionId", self.session_id if method == "session/resume" else None)
-                        if not isinstance(session_id, str) or not session_id:
-                            raise AcpError("ACP session response missing sessionId")
-                        if method == "session/new" and session_id in self._owner.sessions:
-                            await self._owner.close("ACP session ID collision; transport identity is corrupt")
-                            raise AcpError("ACP new session ID collision; refusing shared conversation")
-                        if not owns_session_lock:
-                            fresh_lock = self._owner.session_lock(session_id)
-                            if fresh_lock.locked():
-                                raise AcpError("ACP new session lock already held")
-                            await fresh_lock.acquire()
-                            held_session_lock = fresh_lock
-                            owns_session_lock = True
-                        elif session_id != self.session_id:
-                            await self._owner.close("ACP resumed session identity is corrupt")
-                            raise AcpError("ACP resumed session ID mismatch")
-                        if replace_session and self.session_id in self._owner.uncertain_sessions:
-                            self._owner.recovery_cleanup_needed = True
-                        self.session_id = session_id
-                        bind_session(self._owner,session_id,self.app_session_id,resume=(method!="session/new"))
-                        self._owner.sessions.add(session_id)
+                            session_id = result.get("sessionId", self.session_id if method == "session/resume" else None)
+                            if not isinstance(session_id, str) or not session_id:
+                                raise AcpError("ACP session response missing sessionId")
+                            if method == "session/new" and session_id in self._owner.sessions:
+                                await self._owner.close("ACP session ID collision; transport identity is corrupt")
+                                raise AcpError("ACP new session ID collision; refusing shared conversation")
+                            if not owns_session_lock:
+                                fresh_lock = self._owner.session_lock(session_id)
+                                if fresh_lock.locked():
+                                    raise AcpError("ACP new session lock already held")
+                                await fresh_lock.acquire()
+                                held_session_lock = fresh_lock
+                                owns_session_lock = True
+                            elif session_id != self.session_id:
+                                await self._owner.close("ACP resumed session identity is corrupt")
+                                raise AcpError("ACP resumed session ID mismatch")
+                            if replace_session and self.session_id in self._owner.uncertain_sessions:
+                                self._owner.recovery_cleanup_needed = True
+                            self.session_id = session_id
+                            bind_session(self._owner,session_id,self.app_session_id,resume=(method!="session/new"))
+                            self._owner.sessions.add(session_id)
+                            if has_orchestra_mcp:
+                                self._owner.orchestra_mcp_registrations[session_id] = (self.app_session_id, mcp_token)
+                            self._owner.remember_model_state(session_id, result)
+                            if method == "session/new":
+                                self._owner.cost_totals[session_id] = 0.0
+                                self._owner.usage_totals[session_id] = dict.fromkeys(
+                                    (*_ACP_PRIMARY_COUNTERS, "thinking_tokens", "duration_seconds", "num_turns"), 0,
+                                )
+                        await self._select_model()
                         if has_orchestra_mcp:
-                            self._owner.orchestra_mcp_registrations[session_id] = (self.app_session_id, mcp_token)
-                        self._owner.remember_model_state(session_id, result)
-                        if method == "session/new":
-                            self._owner.cost_totals[session_id] = 0.0
-                            self._owner.usage_totals[session_id] = dict.fromkeys(
-                                (*_ACP_PRIMARY_COUNTERS, "thinking_tokens", "duration_seconds", "num_turns"), 0,
-                            )
-                    await self._select_model()
-                    if has_orchestra_mcp:
-                        authorize_mcp()
-                    self._cost_baseline = self._owner.cost_totals.get(self.session_id)
-                    self._owner.listeners[self.session_id] = self._update
-                    self._owner.permission_handlers[self.session_id] = self
-                    if self._steer_event is None:
-                        self._steer_event = asyncio.Event()
-                    if self._tool_idle_event is None:
-                        self._tool_idle_event = asyncio.Event()
-                        if not self._has_open_tool():
-                            self._tool_idle_event.set()
-                    self._accepting_steer = True
+                            authorize_mcp()
+                        self._cost_baseline = self._owner.cost_totals.get(self.session_id)
+                        self._owner.listeners[self.session_id] = self._update
+                        self._owner.permission_handlers[self.session_id] = self
+                    mcp_server_name = self._orchestra_mcp_name(mcp_token) if has_orchestra_mcp else None
+                if self._steer_event is None:
+                    self._steer_event = asyncio.Event()
+                if self._tool_idle_event is None:
+                    self._tool_idle_event = asyncio.Event()
+                    if not self._has_open_tool():
+                        self._tool_idle_event.set()
+                self._accepting_steer = True
                 last_reason = "error"
                 last_result = None
                 step_index = 0
+                mux_logical_id = self._turn_id
+                mux_steered = False
                 current_batch = [{
                     "text": message,
                     "before_submit": self._before_submit,
                     "future": self._submission,
+                    "origin": origin,
                 }]
                 if self._steer_queue:
                     current_batch.extend(self._steer_queue)
@@ -1219,7 +1431,8 @@ class AntigravityBackend:
                     while True:
                         step_text = "\n\n".join(item["text"] for item in current_batch)
                         blocks = [{"type": "text", "text": step_text}]
-                        prompt_caps = (getattr(self._owner, "capabilities", None) or {}).get("promptCapabilities") or {}
+                        caps = self._mux_lease.get("capabilities") if external else getattr(self._owner, "capabilities", None)
+                        prompt_caps = (caps or {}).get("promptCapabilities") or {}
                         if prompt_caps.get("audio") and self.model.startswith("gemini-"):
                             from app.native_voice import build_inline_audio_blocks
                             uploads_dir = Path(__file__).resolve().parent.parent / "data" / "uploads"
@@ -1233,8 +1446,8 @@ class AntigravityBackend:
                                     f"Session cwd is {cwd}. Native read_file, edit_file and write_file "
                                     f"require absolute paths, for example {cwd / 'path/to/file'}."
                                 )})
-                            if has_orchestra_mcp and (registered_mcp or not self._instructions_sent):
-                                server_name = self._orchestra_mcp_name(mcp_token)
+                            if mcp_server_name and (registered_mcp or not self._instructions_sent):
+                                server_name = mcp_server_name
                                 blocks.insert(0, {"type": "text", "text": (
                                     f"Your Orchestra MCP server is {server_name}. "
                                     "For tools listed under Lazy (including merge_worker when listed there), "
@@ -1270,10 +1483,18 @@ class AntigravityBackend:
                                 if fut is not None and not fut.done():
                                     fut.set_result(None)
 
-                        prompt_task = asyncio.create_task(self._owner.request("session/prompt", {
-                            "sessionId": self.session_id, "prompt": blocks},
-                            before_write=_batch_before_write, on_written=_batch_on_written,
-                            steered=step_index > 0))
+                        step_id = f"{self._turn_id}:{step_index}"
+                        if external:
+                            prompt = self._mux_prompt(blocks, mux_logical_id, step_id, mux_steered,
+                                                      current_batch[0].get("origin", origin),
+                                                      _batch_before_write, _batch_on_written)
+                        else:
+                            prompt = self._owner.request("session/prompt", {
+                                "sessionId": self.session_id, "prompt": blocks},
+                                before_write=_batch_before_write, on_written=_batch_on_written,
+                                steered=step_index > 0)
+                        prompt_task = asyncio.create_task(prompt)
+                        mux_steered = False
                         cancelled_step = False
                         try:
                             if not self._steer_queue:
@@ -1302,15 +1523,22 @@ class AntigravityBackend:
                             if not prompt_task.done():
                                 self._flush_segment()
                                 from app.native_requests import cancel_turn
-                                cancel_turn(self._owner, self._turn_id)
+                                cancel_turn(self._mux if external else self._owner, self._turn_id)
                                 await asyncio.sleep(0)
                                 try:
                                     async with asyncio.timeout(_steer_cancel_settle_s()):
-                                        await self._owner.notify("session/cancel", {"sessionId": self.session_id})
+                                        if external:
+                                            ack = await self._mux.cancel_turn(self.session_id, step_id)
+                                            mux_steered = ack.get("submitted") is True
+                                        else:
+                                            await self._owner.notify("session/cancel", {"sessionId": self.session_id})
                                         result = await asyncio.shield(prompt_task)
                                 except Exception as exc:
                                     if not prompt_task.done():
-                                        self._owner.quarantine_session(self.session_id)
+                                        if external:
+                                            await self._mux.disconnect()
+                                        else:
+                                            self._owner.quarantine_session(self.session_id)
                                     if isinstance(exc, TimeoutError):
                                         raise AcpSessionError("ACP steer cancellation unconfirmed") from None
                                     raise
@@ -1320,7 +1548,7 @@ class AntigravityBackend:
                             self._interrupted = True
                             self._accepting_steer = False
                             from app.native_requests import cancel_turn
-                            cancel_turn(self._owner, self._turn_id)
+                            cancel_turn(self._mux if external else self._owner, self._turn_id)
                             await asyncio.sleep(0)
                             if not prompt_task.done() and not batch_started:
                                 prompt_task.cancel()
@@ -1330,11 +1558,16 @@ class AntigravityBackend:
                                     # Cancellation must also bound a write-lock/backpressure
                                     # wait; a queued cancel notification cannot hang forever.
                                     async with asyncio.timeout(2):
-                                        await self._owner.notify("session/cancel", {"sessionId": self.session_id})
+                                        if external:
+                                            await self._mux.cancel_turn(self.session_id, step_id)
+                                        else:
+                                            await self._owner.notify("session/cancel", {"sessionId": self.session_id})
                                         await asyncio.shield(prompt_task)
                                 except (Exception, asyncio.CancelledError):
                                     if not prompt_task.done():
-                                        if not batch_written.done():
+                                        if external:
+                                            await self._mux.disconnect()
+                                        elif not batch_written.done():
                                             # An unconfirmed pipe write can block all sessions.
                                             await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
                                         else:
@@ -1364,7 +1597,19 @@ class AntigravityBackend:
                             counters is not None or "duration_seconds" in result or "num_turns" in result
                         ) else None
                         measured = {}
-                        if measured_terminal is not None:
+                        if external:
+                            reported = (result.get("accounting") or {}).get("reported") or {}
+                            measured = {key: value for key, value in reported.items() if key != "cost_usd"}
+                            cost = reported.get("cost_usd")
+                            remote_cost = remote_cost + cost if remote_cost is not None and cost is not None else None
+                            self._cost_total, self._cost_baseline = remote_cost, 0.0
+                            last_measured_terminal = measured_terminal
+                            if measured:
+                                if turn_deltas is None:
+                                    turn_deltas = {}
+                                for key, value in measured.items():
+                                    turn_deltas[key] = turn_deltas.get(key, 0) + value
+                        elif measured_terminal is not None:
                             last_measured_terminal = measured_terminal
                             baseline = self._owner.usage_totals.get(self.session_id)
                             self._baseline_key = self._conversation_key()
@@ -1399,15 +1644,19 @@ class AntigravityBackend:
                             self._steer_queue.clear()
                             self._steer_event.clear()
                             step_index += 1
+                            if external and not mux_steered:
+                                # The preceding native step ended before cancel arrived.
+                                mux_logical_id = uuid.uuid4().hex
                             continue
                         self._accepting_steer = False
                         break
                 finally:
                     self._accepting_steer = False
-                    self._owner.listeners.pop(self.session_id, None)
-                    self._owner.permission_handlers.pop(self.session_id,None)
+                    if not external:
+                        self._owner.listeners.pop(self.session_id, None)
+                        self._owner.permission_handlers.pop(self.session_id,None)
                     from app.native_requests import cancel_turn
-                    cancel_turn(self._owner,self._turn_id)
+                    cancel_turn(self._mux if external else self._owner, self._turn_id)
                 reply_text = "".join(self._assistant_reply).strip()
                 quota_text = ""
                 if last_reason != "end_turn":
@@ -1478,6 +1727,9 @@ class AntigravityBackend:
             )
         except Exception as exc:
             self._accepting_steer = False
+            if external and (self._mux_lease is None or isinstance(exc, MuxRefused)):
+                await self._mux.disconnect()
+                self._mux_lease = None
             raw_exc = str(exc)
             is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_exc, model=self.model)
             if is_quota:
@@ -1600,7 +1852,10 @@ class AntigravityBackend:
         self.model = model.removeprefix("antigravity/")
         self.effort = None  # Exact target model suffix takes precedence on retarget.
         try:
-            if self._owner and self.session_id in self._owner.sessions:
+            if self._mux is not None and self._mux_lease and self._mux.connected:
+                result = await self._mux.set_model(self.session_id, self.model, self.effort)
+                self._selected_model = result["model"]
+            elif self._owner and self.session_id in self._owner.sessions:
                 async with self._owner._setup_lock:
                     await self._select_model()  # ACK before publishing the switch.
         except BaseException:
@@ -1612,9 +1867,17 @@ class AntigravityBackend:
     async def release(self):
         """Final archive/accepted handoff only; disconnect is also used for resume."""
         await self.interrupt()
-        if self._owner and self.session_id:
+        if self._mux is not None and self._mux_lease is not None and self._mux.connected:
+            try:
+                await self._mux.close_session(self.session_id)
+            finally:
+                self._mux_lease = None
+        elif self._owner and self.session_id:
             await self._owner.release_session(self.session_id)
 
     async def disconnect(self):
         # Temporary adapter detachment must preserve native idle/resume state.
         await self.interrupt()
+        if self._mux is not None:
+            await self._mux.disconnect()
+            self._mux_lease = None

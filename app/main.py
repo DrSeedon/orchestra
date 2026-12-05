@@ -379,6 +379,37 @@ async def drain_mutating_requests(budget_s: float = MUTATING_DRAIN_BUDGET_S) -> 
     return inflight_mutating_count() == 0
 
 
+async def _start_embedded_acp_mux():
+    from app.acp_mux_client import external_acp_mux_enabled
+
+    if external_acp_mux_enabled():
+        return None
+    from app.acp_mux import AcpMux
+    from app.backend_antigravity import canonical_profile
+
+    home = canonical_profile()
+    if not home.is_dir():
+        return None
+    listener = AcpMux(home)
+    try:
+        await listener.start()
+    except Exception as exc:
+        logger.error("Could not start ACP mux (%s)", type(exc).__name__)
+        return None
+    return listener
+
+
+async def _shutdown_acp_sessions():
+    try:
+        await manager.shutdown_all()
+    finally:
+        from app.acp_mux_client import external_acp_mux_enabled
+
+        if not external_acp_mux_enabled():
+            from app.antigravity_acp import shutdown_profiles
+            await shutdown_profiles()
+
+
 async def _shutdown_runtime(
     restart_inbox_drain: "asyncio.Task | None",
     snapshot_task: asyncio.Task,
@@ -435,11 +466,7 @@ async def _shutdown_runtime(
     await bg_manager.shutdown()
 
     restart_guard.note_shutdown_phase("session_handoff", "SessionManager.shutdown_all")
-    try:
-        await manager.shutdown_all()
-    finally:
-        from app.antigravity_acp import shutdown_profiles
-        await shutdown_profiles()
+    await _shutdown_acp_sessions()
     restart_guard.note_shutdown_phase(
         "application_teardown_complete",
         "post_lifespan_runtime",
@@ -589,21 +616,10 @@ async def lifespan(app: FastAPI):
         always_on_tasks = [
             start_scheduler(manager), start_outbox_dispatcher(manager), start_dreaming_loop(manager),
         ]
-        from app.acp_mux import AcpMux
-        from app.backend_antigravity import canonical_profile
-
         mux = None
         try:
             if "pytest" not in _sys.modules:
-                home = canonical_profile()
-                if home.is_dir():
-                    listener = AcpMux(home)
-                    try:
-                        await listener.start()
-                    except Exception as exc:
-                        logger.error("Could not start ACP mux (%s)", type(exc).__name__)
-                    else:
-                        mux = listener
+                mux = await _start_embedded_acp_mux()
             if "pytest" not in _sys.modules:
                 try:
                     import subprocess as _sp
@@ -720,11 +736,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
             acp_token = request.headers.get(ACP_MCP_TOKEN_HEADER, "")
             source = get_session(sid)
             if acp_token or (source and str(source.get("model") or "").startswith("antigravity/")):
-                from app.antigravity_acp import orchestra_mcp_turn_active
+                from app.routes.system import acp_mcp_turn_active
 
                 if not check_mcp_proof(sid, proof):
                     return JSONResponse({"error": {"code": "mcp_proof_required"}}, status_code=403)
-                if not orchestra_mcp_turn_active(sid, acp_token):
+                if not await acp_mcp_turn_active(sid, acp_token):
                     return JSONResponse({"error": {"code": "acp_mcp_turn_refused"}}, status_code=403)
         parts = path.split("/")
         if (

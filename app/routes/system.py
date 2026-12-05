@@ -1185,23 +1185,9 @@ def _provider_usage_snapshot(
             }
             if provider_id == "codex" and (usage or {}).get("raw_payload") is not None:
                 providers[provider_id]["raw_payload"] = (usage or {}).get("raw_payload")
-    from app.backend_antigravity import QUOTA_BUCKETS
+    from app.backend_antigravity import quota_providers
 
-    for provider_id, label, weekly_key, short_key in QUOTA_BUCKETS:
-        windows = []
-        for key, minutes, source in (
-            (weekly_key, 10080, antigravity), (short_key, 300, antigravity_5h),
-        ):
-            bucket = (source or {}).get(key)
-            fraction = bucket.get("remaining_fraction") if isinstance(bucket, dict) else None
-            if (not isinstance(fraction, (int, float)) or isinstance(fraction, bool)
-                    or not math.isfinite(fraction) or not 0 <= fraction <= 1):
-                continue
-            windows.append({"id": key, "label": "7d" if minutes == 10080 else "5h",
-                "utilization": (1-fraction)*100, "window_minutes": minutes,
-                "resets_at": bucket.get("reset_time")})
-        if windows:
-            providers[provider_id] = {"label": label, "windows": windows}
+    providers.update(quota_providers(antigravity, antigravity_5h))
     return providers
 
 
@@ -1520,34 +1506,9 @@ def publish_antigravity_quota(weekly, short, observed, *, generation=None) -> No
 
 
 def hydrate_antigravity_quota() -> None:
-    from app.backend_antigravity import QUOTA_BUCKETS
-    from app.db import latest_usage_snapshot
-    from app.quota_gate import ANTIGRAVITY_IDLE_MAX_AGE
+    from app.backend_antigravity import hydrate_antigravity_quota as hydrate
 
-    now = time.time()
-    saved = latest_usage_snapshot(tuple(group[0] for group in QUOTA_BUCKETS), since=now - ANTIGRAVITY_IDLE_MAX_AGE)
-    if saved is None:
-        return
-    observed, providers = saved
-    if not 0 <= now - observed < ANTIGRAVITY_IDLE_MAX_AGE or observed <= _antigravity_usage_cache.get("ts", 0):
-        return
-    weekly, short = {}, {}
-    for group, _, weekly_key, short_key in QUOTA_BUCKETS:
-        provider = providers.get(group)
-        if not isinstance(provider, dict):
-            continue
-        for window in provider.get("windows") or []:
-            if not isinstance(window, dict):
-                continue
-            key = window.get("id")
-            util = window.get("utilization")
-            reset = window.get("resets_at")
-            if key not in (weekly_key, short_key) or not _finite_number(util) or not 0 <= util <= 100:
-                continue
-            target = weekly if key == weekly_key else short
-            target[key] = {"remaining_fraction": 1 - util / 100, "reset_time": reset}
-    if weekly or short:
-        _antigravity_usage_cache.update(data=weekly, five_hour=short, ts=observed)
+    hydrate(_antigravity_usage_cache)
 
 
 async def _fetch_antigravity_usage():
@@ -1557,6 +1518,7 @@ async def _fetch_antigravity_usage():
 
 
 async def _refresh_antigravity_usage(*, force_refresh=False) -> None:
+    from app.acp_mux_client import external_acp_mux_enabled
     from app.backend_antigravity import QUOTA_CACHE_TTL, QUOTA_FORCE_COOLDOWN
 
     cache = _antigravity_usage_cache
@@ -1564,6 +1526,9 @@ async def _refresh_antigravity_usage(*, force_refresh=False) -> None:
         return
     async with _quota_refresh_locks["antigravity"]:
         if is_provider_disabled("antigravity"):
+            return
+        if external_acp_mux_enabled():
+            hydrate_antigravity_quota()
             return
         now = time.time()
         ttl = QUOTA_FORCE_COOLDOWN if force_refresh else QUOTA_CACHE_TTL
@@ -1971,6 +1936,10 @@ async def current_quota_observation(
         return _quota_observation_from_cache()
 
     if family == "antigravity":
+        from app.acp_mux_client import external_acp_mux_enabled
+
+        if external_acp_mux_enabled():
+            await _refresh_antigravity_usage()
         return _quota_observation_from_cache()
 
     cache = {
@@ -3325,15 +3294,42 @@ async def mcp_guard_turn(request: Request):
     return {"turn": ""}
 
 
+async def acp_mcp_turn_active(session_id: str, token: str) -> bool:
+    from app.acp_mux_client import AcpMuxClient, CONTROL_TIMEOUT, external_acp_mux_enabled
+    from app.antigravity_acp import AcpError, orchestra_mcp_turn_active
+
+    if not external_acp_mux_enabled():
+        return orchestra_mcp_turn_active(session_id, token)
+    if not session_id or not token:
+        return False
+
+    from app.backend_antigravity import canonical_profile
+    from app.db import get_session
+
+    client = None
+    try:
+        async with asyncio.timeout(CONTROL_TIMEOUT):
+            session = get_session(session_id)
+            if session is None:
+                return False
+            client = AcpMuxClient(canonical_profile(session.get("profile") or ""))
+            await client.connect()
+            return await client.check_mcp_grant(session_id, token)
+    except (AcpError, OSError, TimeoutError, ValueError, sqlite3.Error):
+        return False
+    finally:
+        if client is not None:
+            await client.disconnect()
+
+
 @router.get("/api/antigravity/mcp-turn")
 async def antigravity_mcp_turn(request: Request):
-    from app.antigravity_acp import orchestra_mcp_turn_active
     from app.mcp_proof import ACP_MCP_TOKEN_HEADER, PROOF_HEADER, check_mcp_proof
 
     session_id = request.headers.get("x-orchestra-session-id", "").strip()
     if not check_mcp_proof(session_id, request.headers.get(PROOF_HEADER, "")):
         return JSONResponse({"error": {"code": "mcp_proof_required"}}, status_code=403)
-    if not orchestra_mcp_turn_active(session_id, request.headers.get(ACP_MCP_TOKEN_HEADER, "")):
+    if not await acp_mcp_turn_active(session_id, request.headers.get(ACP_MCP_TOKEN_HEADER, "")):
         return JSONResponse({"error": {"code": "acp_mcp_turn_refused"}}, status_code=403)
     return {"ok": True}
 
@@ -4002,8 +3998,11 @@ def _running_agent_names(manager, exclude_caller: bool = False) -> list[str]:
                 and finished is not None and not finished.is_set())
         ):
             busy.append(session.name)
-    from app.acp_mux import active_mux_turns
-    busy.extend(active_mux_turns())
+    from app.acp_mux_client import external_acp_mux_enabled
+
+    if not external_acp_mux_enabled():
+        from app.acp_mux import active_mux_turns
+        busy.extend(active_mux_turns())
     return sorted(busy)
 
 
@@ -4035,9 +4034,12 @@ async def _wait_for_idle_restart(pending: _IdleRestart) -> None:
         # covers immediate queue handoffs. Turn generations catch short turns
         # that start and finish between two samples.
         while True:
-            from app.acp_mux import mux_turn_generation
+            from app.acp_mux_client import external_acp_mux_enabled
+
             turns = {s.id: getattr(s, "_turn_gen", None) for s in manager.sessions.values()}
-            turns["__acp_mux__"] = mux_turn_generation()
+            if not external_acp_mux_enabled():
+                from app.acp_mux import mux_turn_generation
+                turns["__acp_mux__"] = mux_turn_generation()
             if manager.draining or _running_agent_names(manager):
                 idle_since = None
             else:
