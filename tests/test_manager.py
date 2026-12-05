@@ -2547,7 +2547,7 @@ class TestEnsureLoadedSingleFlight:
         load_calls = 0
 
         class Session:
-            model = "hub-gpt-6.1-sol"
+            model = "hub-gpt-6.2-sol"
             id = row["id"]
             name = row["name"]
             scope = row["scope"]
@@ -3799,3 +3799,61 @@ class TestPromptSourceStability:
         source.write_text(source.read_text() + '\nAdditional source instructions.')
         after, _ = manager.assemble_prompt(**args)
         assert before.encode() != after.encode()
+
+
+@pytest.mark.parametrize("home_dir", [".claude", ".codex"])
+def test_telegram_skill_scripts_injected_and_executable(tmp_path, home_dir):
+    import subprocess
+
+    from app import prompting
+
+    wt = _git_repo(tmp_path)
+    source = prompting._SKILLS_DIR / "tg-metrics-charts/scripts/html_to_png.py"
+    dest = wt / home_dir / "skills/tg-metrics-charts/scripts/html_to_png.py"
+    assert prompting.inject_skills_to_worktree(["tg-metrics-charts"], str(wt), home_dir) == 1
+    assert dest.read_bytes() == source.read_bytes()
+    assert dest.stat().st_mode & 0o111
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=wt)
+    dest.chmod(0o644)
+    assert prompting.inject_skills_to_worktree(["tg-metrics-charts"], str(wt), home_dir) == 0
+    assert dest.stat().st_mode & 0o111
+    assert prompting.inject_skills_to_worktree(["tg-metrics-charts"], str(wt), home_dir) == 0
+
+
+def test_skill_scripts_preserve_tracked_and_symlinked_sidecars(tmp_path, monkeypatch):
+    import subprocess
+
+    from app import prompting
+
+    wt = _git_repo(tmp_path)
+    source = tmp_path / "pipeline"
+    monkeypatch.setattr(prompting, "_SKILLS_DIR", source)
+    scripts = source / "example/scripts"
+    scripts.mkdir(parents=True)
+    (source / "example.md").write_text("# Example")
+    for name in ("owned.py", "link.py", "fresh.py"):
+        (scripts / name).write_text("canonical")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "escape.py").write_text("outside")
+    (scripts / "source-link.py").symlink_to(outside / "escape.py")
+    (scripts / "source-dir").symlink_to(outside, target_is_directory=True)
+    (scripts / "nested").mkdir()
+    (scripts / "nested/escape.py").write_text("canonical")
+
+    dest = wt / ".claude/skills/example/scripts"
+    dest.mkdir(parents=True)
+    (dest / "owned.py").write_text("repo-owned")
+    subprocess.run(["git", "add", str(dest / "owned.py")], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-m", "own script"], cwd=wt, check=True, capture_output=True)
+    (dest / "link.py").symlink_to(outside / "escape.py")
+    (dest / "nested").symlink_to(outside, target_is_directory=True)
+
+    prompting.inject_skills_to_worktree(["example"], str(wt))
+    assert (dest / "owned.py").read_text() == "repo-owned"
+    assert (dest / "link.py").is_symlink()
+    assert (outside / "escape.py").read_text() == "outside"
+    assert (dest / "fresh.py").read_text() == "canonical"
+    assert not (dest / "source-link.py").exists()
+    assert not (dest / "source-dir").exists()
+    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=wt)
