@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
+import signal
 import stat
-from collections.abc import Iterator
+import subprocess
+import time
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from typing import BinaryIO
 
@@ -192,13 +197,224 @@ def search(scope: str, query: str = "") -> list[dict[str, str]]:
             if all(term in f"{skill.name} {skill.description}".casefold() for term in terms)]
 
 
-def get(scope: str, name: str) -> Skill:
+class SkillPreloadError(ValueError):
+    """A trusted skill contains an invalid or failed context preload."""
+
+
+# Only fixed, built-in read-only commands. Status/diff may run repository-defined
+# filters or external helpers; Python scripts in the project cwd are executable
+# project content, not a trusted command. Neither is admitted here.
+_GIT = ("/usr/bin/git", "--no-pager", "-c", "core.fsmonitor=false")
+_PRELOAD_COMMANDS = {
+    ("git", "rev-parse", "--short", "HEAD"): (*_GIT, "rev-parse", "--short", "HEAD"),
+    ("git", "branch", "--show-current"): (*_GIT, "branch", "--show-current"),
+}
+_PRELOAD_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LC_ALL": "C",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+}
+_FENCE = re.compile(r"(?P<prefix>(?:[ \t]*(?:>|(?:[-+*]|[0-9]+[.)])[ \t]+))*[ \t]*)(?P<marker>`{3,}|~{3,})(?P<tail>.*)")
+_DIRECTIVE = re.compile(r" {0,3}!`([^`\r\n]+)`(?:[ \t]+(\|\|[ \t]+true))?[ \t]*")
+_SUPPRESS = re.compile(r"[ \t]+\|\|[ \t]+true[ \t]*$")
+_TRUNCATED = "\n[skill preload stdout truncated]"
+
+
+def _is_trusted_preload_path(skill_path: Path, trusted_roots: Iterable[Path]) -> bool:
+    # No symlink components, even when an alias resolves into a trusted root.
+    # The catalog already opens skill content descriptor-relative; repeat the
+    # same path validation for callers of the standalone rendering helper.
+    path = Path(skill_path).absolute()
+    try:
+        if path.resolve(strict=True) != path or ".." in path.parts:
+            return False
+        for candidate in trusted_roots:
+            root = Path(candidate).absolute()
+            if not path.is_relative_to(root) or path == root:
+                continue
+            with _open_directory(root.parts[1:]) as fd:
+                with _open_skill(fd, path.relative_to(root)):
+                    return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return False
+
+
+def _preload_directives(lines: list[str]) -> Iterator[tuple[int, tuple[str, ...], bool]]:
+    fence: tuple[str, int, str, int] | None = None
+    inline = 0
+    frontmatter = bool(lines and lines[0].strip() == "---")
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        if frontmatter:
+            if index and body.strip() == "---":
+                frontmatter = False
+            continue
+        match = _FENCE.fullmatch(body)
+        if match:
+            marker, prefix, tail = match["marker"], match["prefix"], match["tail"]
+            container = re.sub(r"[ \t]", "", prefix)
+            indent = len(prefix.expandtabs(4))
+            if fence is not None:
+                char, length, opening_container, opening_indent = fence
+                same_container = container == opening_container
+                indent_limit = max(3, opening_indent) if not opening_container else opening_indent
+                # A list's opening marker is not repeated on its closing
+                # fence: the continuation is indented to the content column.
+                list_continuation = (
+                    opening_container.strip(">") and container == ">" * opening_container.count(">")
+                    and opening_indent <= indent <= opening_indent + 3
+                )
+                if (marker[0] == char and len(marker) >= length and not tail.strip()
+                        and ((same_container and indent <= indent_limit) or list_continuation)):
+                    fence = None
+                continue
+            fence = (marker[0], len(marker), container, indent)
+            # Preserve a preceding unmatched inline delimiter. A fence-like
+            # line inside multiline inline code must not reset that guard.
+            continue
+        if fence is not None:
+            continue
+        directive = _DIRECTIVE.fullmatch(body) if not inline else None
+        if directive:
+            command, outside = directive.groups()
+            inside = _SUPPRESS.search(command)
+            if inside and outside:
+                raise SkillPreloadError(f"Duplicate exit suppression on line {index + 1}")
+            if inside:
+                command = command[:inside.start()]
+            argv = _PRELOAD_COMMANDS.get(tuple(command.split()))
+            if argv is None:
+                raise SkillPreloadError(f"Preload command not allowlisted on line {index + 1}")
+            yield index, argv, bool(inside or outside)
+            continue
+        # Indented code is never a directive. Track multiline inline code spans
+        # conservatively, including unmatched delimiters.
+        if body.startswith(("    ", "\t")) and not inline:
+            continue
+        for tick in re.finditer(r"`+", body):
+            length = len(tick.group())
+            if inline == length:
+                inline = 0
+            elif not inline:
+                preceding = body[:tick.start()]
+                escapes = len(preceding) - len(preceding.rstrip("\\"))
+                if escapes % 2 == 0:
+                    inline = length
+
+
+def _mask_preload_output(text: str) -> str:
+    try:
+        secret_mask = import_module(".secret_mask", __package__)
+    except ModuleNotFoundError as exc:
+        # Partial worker bundles may not contain the masking module at all.
+        # Do not silently fall back if an installed module fails to import.
+        if exc.name != f"{__package__}.secret_mask":
+            raise
+        return text
+    for name in ("mask_secrets", "mask_text"):
+        mask = getattr(secret_mask, name, None)
+        if callable(mask):
+            return mask(text)
+    raise SkillPreloadError("Skill preload secret masker unavailable")
+
+
+def _run_preload(argv: tuple[str, ...], *, cwd: Path | str | None, timeout: float,
+                 stdout_cap: int, suppress_exit: bool) -> str:
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    truncated = False
+    try:
+        with subprocess.Popen(argv, cwd=cwd, env=_PRELOAD_ENV, shell=False,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        chunk = os.read(proc.stdout.fileno(), 8192)
+                        if not chunk:
+                            break
+                        room = stdout_cap - len(output)
+                        output.extend(chunk[:room])
+                        truncated |= len(chunk) > room
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except BaseException:
+                # Abort the whole process group on timeout or interrupted read,
+                # including a descendant that still holds stdout open.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+    except subprocess.TimeoutExpired as exc:
+        raise SkillPreloadError("Skill preload timed out") from exc
+    except OSError as exc:
+        raise SkillPreloadError("Could not execute skill preload") from exc
+    if code and not suppress_exit:
+        raise SkillPreloadError(f"Skill preload failed (exit {code})")
+    if truncated:
+        # A clipped token might no longer match the secret masker's patterns.
+        # Keep only complete lines when the capture budget was exhausted.
+        del output[output.rfind(b"\n") + 1:]
+    text = _mask_preload_output(output.decode("utf-8", errors="ignore"))
+    # The marker is metadata outside the captured stdout budget.
+    encoded = text.encode("utf-8")
+    truncated |= len(encoded) > stdout_cap
+    text = encoded[:stdout_cap].decode("utf-8", errors="ignore")
+    text = text.rstrip("\r\n")
+    if truncated:
+        text += _TRUNCATED if text else _TRUNCATED.lstrip("\n")
+    return text
+
+
+def render_trusted_skill_preloads(
+    text: str, *, skill_path: Path, trusted_roots: Iterable[Path],
+    cwd: Path | str | None = None, timeout: float = 1.0, stdout_cap: int = 4096,
+) -> str:
+    """Render standalone directives only in explicitly trusted skill content.
+
+    Untrusted paths return the original text. Output is never parsed again as
+    directives. Timeout and stdout cap apply to each admitted command.
+    """
+    if not _is_trusted_preload_path(skill_path, trusted_roots):
+        return text
+    if not (0 < timeout < float("inf")) or stdout_cap < 0:
+        raise ValueError("Invalid skill preload limits")
+    # Markdown line endings are CR/LF, not all Unicode splitlines separators.
+    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", text)
+    # Validate the entire document before executing any command.
+    for index, argv, suppress in list(_preload_directives(lines)):
+        ending = lines[index][len(lines[index].rstrip("\r\n")):]
+        lines[index] = _run_preload(argv, cwd=cwd, timeout=timeout,
+                                    stdout_cap=stdout_cap, suppress_exit=suppress) + ending
+    return "".join(lines)
+
+
+def get(scope: str, name: str, *, execute_preload: bool = False) -> Skill:
     if not _NAME.fullmatch(name):
         raise ValueError("Skill names must contain 1–64 lowercase letters, digits, underscores or hyphens and start with a letter or digit")
     with closing(_catalog(scope, fetch=name)) as catalog:
         skill = next(catalog, None)
     if skill is None:
         raise LookupError(f"Unknown skill: {name}")
+    # Scope overrides (including aliases into the pipeline) are not trusted.
+    # Home skill roots are user content, not Orchestra-owned system skills.
+    if execute_preload and skill.source == "pipeline":
+        skill = replace(skill, text=render_trusted_skill_preloads(
+            skill.text, skill_path=skill.path, trusted_roots=(_PIPELINE_SKILLS,),
+            cwd=scope or None,
+        ))
     return skill
 
 
