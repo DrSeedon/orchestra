@@ -1,0 +1,5 @@
+edge cases PASS
+command | preload ms | split ms (local only) | output B | rendered B | tokens ~ | raw skill B
+wc -c AGENTS.md | 1.952 | 1.914 | 15 | 47 | 12 | 50
+head -n 2 STATE.md | 2.282 | 1.987 | 228 | 260 | 65 | 53
+rg --max-count 2 ^## TODO.md | 2.981 | 3.067 | 59 | 91 | 23 | 63
