@@ -22,7 +22,7 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubneon` (`hub-gemini-4-neon`) | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhydrogen` (`hub-gemini-4-hydrogen`) | High. Fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` (`hub-grok-4.7`) | Admitted Hub Grok worker (owner decision, 2026-12-04). |
-| `hubopus` (`hub-claude-opus-5-5`) | Opus xhigh. Multicast projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in non-Multicast projects — require direct owner instruction). |
+| `hubopus` (`hub-claude-opus-5-5`) | Opus xhigh. Multicast projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in non-Multicast projects — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
 | `hubsonnet` (`hub-claude-sonnet-5-5`) | Multicast projects only (Sonnet high). Direct Anthropic is also Multicast-only. |
 
 Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
