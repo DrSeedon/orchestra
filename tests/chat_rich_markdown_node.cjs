@@ -117,3 +117,10 @@ test('inline code spans work inside semantic badges without XSS', () => {
     assert.match(html, /<span class="rich-badge rich-muted">Дока <code>yookassa\.ru<\/code> и <code>@yookassa_hack_dev_bot<\/code> с <code>&lt;img src=x&gt;<\/code>\.<\/span>/);
     assert.doesNotMatch(html, /:muted\[/);
 });
+
+test('bold, italic and code render inside semantic badges and callout titles', () => {
+    const html = render('> [!ok] **MVP собран и бьёт в `https://example.com`!**\n> :ok[**46/46 PASS** и `1548867` _ок_]');
+    assert.match(html, /<div class="rich-callout-title">.*<strong>MVP собран и бьёт в <code>https:\/\/example\.com<\/code>!<\/strong>/);
+    assert.match(html, /<span class="rich-badge rich-ok"><strong>46\/46 PASS<\/strong> и <code>1548867<\/code> <em>ок<\/em><\/span>/);
+    assert.doesNotMatch(html, /\*\*46\/46|\*\*MVP/);
+});

@@ -1389,12 +1389,16 @@ const _RICH_CALLOUT = /^( {0,3}>)[ \t]*\[!(ok|err|warn|info|tip|note|warning|imp
 let _richMarkdownParser;
 
 function _renderRichLabel(label) {
-    if (!label.includes('`')) return _escHtml(label);
-    return label.split(/(`[^`\r\n]+`)/).map((part) => (
-        part.length >= 2 && part[0] === '`' && part[part.length - 1] === '`'
-            ? `<code>${_escHtml(part.slice(1, -1))}</code>`
-            : _escHtml(part)
-    )).join('');
+    const codes = [];
+    const withPlaceholders = label.replace(/`([^`\r\n]+)`/g, (_, inner) => {
+        const idx = codes.push(`<code>${_escHtml(inner)}</code>`) - 1;
+        return `\u0000CODE${idx}\u0000`;
+    });
+    let escaped = _escHtml(withPlaceholders);
+    escaped = escaped.replace(/\*\*([^\r\n*]+?)\*\*/g, '<strong>$1</strong>');
+    escaped = escaped.replace(/(^|[^\w])\*([^\r\n*]+?)\*(?=[^\w]|$)/g, '$1<em>$2</em>');
+    escaped = escaped.replace(/(^|[^\w])_([^\r\n_]+?)_(?=[^\w]|$)/g, '$1<em>$2</em>');
+    return escaped.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
 }
 
 function renderRichMarkdown(text) {
@@ -1448,7 +1452,7 @@ function renderRichMarkdown(text) {
             blockquote({tokens, callout, title}) {
                 if (!callout) return false;
                 const [tone, icon, defaultTitle] = callout;
-                return `<div class="rich-callout rich-${tone}"><div class="rich-callout-title"><span aria-hidden="true">${icon}</span> ${_escHtml(title || T(defaultTitle))}</div><div class="rich-callout-body">${this.parser.parse(tokens)}</div></div>\n`;
+                return `<div class="rich-callout rich-${tone}"><div class="rich-callout-title"><span aria-hidden="true">${icon}</span> ${_renderRichLabel(title || T(defaultTitle))}</div><div class="rich-callout-body">${this.parser.parse(tokens)}</div></div>\n`;
             },
         },
     });
