@@ -538,3 +538,28 @@ async def test_daemon_never_notifies_ready_on_bind_failure(vendor, monkeypatch):
         await agy_acp_mux_daemon.run_daemon()
     assert notify == []
     assert path.read_text() == "foreign file"
+
+
+def test_orchestra_mcp_servers_allows_safe_custom_env_and_blocks_loader_overrides():
+    servers, mcp_name = acp_mux._orchestra_mcp_servers(
+        [
+            {"name": "orchestra", "command": "/usr/bin/python3", "args": ["-m", "app.mcp_stdio"],
+             "env": {"ORCHESTRA_SCOPE": "/tmp", "ORCHESTRA_SESSION_ID": "sid1"}},
+            {"name": "websearch", "command": "node", "args": ["/tmp/websearch.js"],
+             "env": {"OPENROUTER_API_KEY": "dummy-key"}},
+        ],
+        "sid1",
+        "granttok",
+    )
+    assert mcp_name and mcp_name.startswith("orchestra_")
+    ws = [s for s in servers if s["name"] == "websearch"][0]
+    ws_env = {e["name"]: e["value"] for e in ws["env"]}
+    assert ws_env["OPENROUTER_API_KEY"] == "dummy-key"
+    for bad_key in ("LD_PRELOAD", "HTTP_PROXY", "PATH", "HOME", "ORCHESTRA_ACP_MCP_TOKEN"):
+        with pytest.raises(acp_mux.AcpSessionError):
+            acp_mux._orchestra_mcp_servers(
+                [{"name": "websearch", "command": "node", "args": ["/tmp/websearch.js"],
+                  "env": {bad_key: "x"}}],
+                "sid1",
+                "granttok",
+            )
