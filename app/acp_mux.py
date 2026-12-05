@@ -213,7 +213,19 @@ def _orchestra_mcp_servers(configs, app_sid, token):
             mcp_name = name = "orchestra_" + hashlib.sha256(app_sid.encode()).hexdigest()[:12]
             extra = {**env, "ORCHESTRA_SESSION_ID": app_sid, ACP_MCP_TOKEN_ENV: token}
         elif env:
-            raise AcpSessionError("Custom MCP environment overrides are unavailable")
+            blocked_env = {
+                "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP",
+                "PYTHONHOME", "NODE_OPTIONS", "BASH_ENV", "ENV",
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                "KESHA_BRIDGE_AUTH_FILE", "ORCHESTRA_SESSION_ID", ACP_MCP_TOKEN_ENV,
+            }
+            for k, v in env.items():
+                if (not isinstance(k, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", k)
+                        or k in blocked_env or not isinstance(v, str) or "\x00" in v):
+                    raise AcpSessionError(f"Disallowed custom MCP environment key: {k!r}")
+            extra = dict(env)
         server = _mcp_servers([{
             "name": name, "command": command, "args": args, "env": {},
         }])[0]
@@ -1064,6 +1076,7 @@ class Connection:
             result = await operation
             self.send({"id": rpc_id, "result": result})
         except _FRAME_ERRORS as exc:
+            logger.warning("ACP mux %s refused (%s): %s", method, type(exc).__name__, exc)
             code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
                     "uncertain_session" if str(exc) == "uncertain_session" else "refused")
             self._v2_error(rpc_id, method, code=code)
@@ -1219,7 +1232,8 @@ class Connection:
                         result = await self.v2_request(rpc_id, method, params)
                         if result is not None:
                             self.send({"id": rpc_id, "result": result})
-                    except _FRAME_ERRORS:
+                    except _FRAME_ERRORS as exc:
+                        logger.warning("ACP mux v2 %s refused (%s): %s", method, type(exc).__name__, exc)
                         self._v2_error(rpc_id, method if isinstance(method, str) else "request")
                     if self.closed_session or self.writer.is_closing():
                         break
