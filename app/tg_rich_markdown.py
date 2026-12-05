@@ -32,7 +32,9 @@ def _literal(text: str) -> str:
     return re.sub(r"([\\`*_\[\]<>~|])", r"\\\1", text)
 
 
-def _literal_with_code(text: str) -> str:
+def _literal_with_code(text: str, *, unwrap_bold: bool = False) -> str:
+    if unwrap_bold:
+        text = re.sub(r"\*\*([^\r\n]+?)\*\*", r"\1", text)
     if "`" not in text:
         return _literal(text)
     return "".join(
@@ -56,8 +58,9 @@ def _badge(kind: bytes, label: str, already_bold: bool) -> str:
                 number = whole.lstrip("0") or "0"
                 if fraction := fraction.rstrip("0"):
                     number += "." + fraction
-            return f"{number}%" + (f" · {_literal_with_code(caption)}" if caption else "")
-    label = _literal_with_code(label)
+            return f"{number}%" + (f" · {_literal_with_code(caption, unwrap_bold=True)}" if caption else "")
+    is_bold_badge = already_bold or kind not in (b"muted", b"bar")
+    label = _literal_with_code(label, unwrap_bold=is_bold_badge)
     if label and not already_bold and kind not in (b"muted", b"bar"):
         label = f"**{label}**"
     return _BADGES[kind] + label
@@ -91,8 +94,8 @@ def telegram_rich_fallback(text: str) -> str:
                 if title:
                     title_start = header.start(2)
                     title_end = title_start + len(title)
-                    edits.append((start, title_start, f"> {icon} **".encode()))
-                    edits.append((title_end, title_end, b"**"))
+                    clean_title = _literal_with_code(title.decode("utf-8"), unwrap_bold=True)
+                    edits.append((start, title_end, f"> {icon} **{clean_title}**".encode()))
                     bold_ranges.append((title_start, title_end))
                 else:
                     edits.append((start, header.end(), f"> {icon} **{default_title}**".encode()))

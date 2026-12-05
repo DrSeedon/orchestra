@@ -86,3 +86,12 @@ def test_inline_code_inside_semantic_badge_renders_cleanly():
     text, entities = convert(converted)
     assert text == "Дока yookassa.ru и @yookassa_hack_dev_bot."
     assert [entity.type for entity in entities] == ["code", "code"]
+
+
+def test_bold_inside_badges_and_callout_titles_never_leaks_asterisks():
+    source = "> [!ok] **MVP собран и бьёт в `https://example.com`!**\n> :ok[**46/46 PASS**]"
+    converted = telegram_rich_fallback(source)
+    text, entities = convert(converted)
+    assert "**" not in text
+    assert "MVP собран и бьёт в https://example.com!" in text
+    assert "🟢 46/46 PASS" in text
