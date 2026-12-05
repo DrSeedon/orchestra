@@ -1,0 +1,25 @@
+[Unit]
+Description=Antigravity ACP profile and Unix socket broker
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kesha
+Group=kesha
+WorkingDirectory=/home/kesha/orchestra
+EnvironmentFile=/home/kesha/orchestra/.env
+ExecStart=/home/kesha/orchestra/.venv/bin/python -m app.agy_acp_mux_daemon
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=75s
+KillMode=mixed
+MemoryHigh=512M
+MemoryMax=768M
+
+[Install]
+WantedBy=multi-user.target
