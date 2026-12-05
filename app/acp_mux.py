@@ -218,6 +218,28 @@ def _reserve_turn(home, event_id, origin, *, owner, sid):
         conn.close()
 
 
+_active_mux_connections: set["Connection"] = set()
+_mux_turn_gen: int = 0
+
+
+def active_mux_turns() -> list[str]:
+    """Return labels for external ACP mux connections with an active turn in flight."""
+    active = []
+    for conn in list(_active_mux_connections):
+        prompt = getattr(conn, "prompt", None)
+        if prompt is not None and not prompt.done():
+            origin = getattr(conn, "origin", None) or "external"
+            sid = getattr(conn, "session_id", None) or ""
+            suffix = hashlib.sha256(sid.encode()).hexdigest()[:8] if sid else "pending"
+            active.append(f"acp-mux:{origin}:{suffix}")
+    return sorted(active)
+
+
+def mux_turn_generation() -> int:
+    """Monotonic counter bumped whenever an external ACP mux prompt turn starts."""
+    return _mux_turn_gen
+
+
 class Connection:
     def __init__(self, home, writer, *, fallback=False):
         self.home = home
@@ -598,6 +620,7 @@ class Connection:
         task.add_done_callback(done)
 
     async def serve(self, reader):
+        _active_mux_connections.add(self)
         try:
             if not _trusted_peer(self.writer, self.home):
                 return
@@ -642,10 +665,12 @@ class Connection:
                     elif self.prompt and not self.prompt.done():
                         raise AcpSessionError("ACP connection already has an active turn")
                     elif method == "session/prompt":
+                        global _mux_turn_gen
                         expected = "telegram" if self.steps else self.origin
                         if params.get("origin") != expected:
                             raise AcpSessionError("ACP prompt origin refused")
                         self.steps += 1
+                        _mux_turn_gen += 1
                         self.submitted.clear()
                         self.cancel_sent = False
                         self.prompt = asyncio.create_task(self.run_prompt(rpc_id, params))
@@ -685,6 +710,7 @@ class Connection:
                         else:
                             await asyncio.shield(self.prompt)
             finally:
+                _active_mux_connections.discard(self)
                 if self.owner is not None and self.prompt_generation is not None:
                     self.owner.mux_leases.discard(self.session_id)
                     if not self.fallback and not self.closed_session:

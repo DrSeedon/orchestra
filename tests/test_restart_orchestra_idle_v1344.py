@@ -365,3 +365,31 @@ async def test_startup_wakes_orchestrator_even_without_cut_turns(tmp_path, monke
             coro.close()
         for session in list(mgr.sessions.values()):
             await session.abort_unpublished()
+
+
+@pytest.mark.asyncio
+async def test_idle_restart_waits_for_active_external_acp_mux_turn(monkeypatch):
+    from types import SimpleNamespace
+    from app import acp_mux
+
+    class _FakeConn:
+        def __init__(self, prompt, origin, session_id):
+            self.prompt = prompt
+            self.origin = origin
+            self.session_id = session_id
+
+    mgr = SimpleNamespace(sessions={}, draining=False)
+    done_event = asyncio.Event()
+    mux_task = asyncio.create_task(done_event.wait())
+    fake_conn = _FakeConn(prompt=mux_task, origin="telegram", session_id="kesha-sid-1")
+    acp_mux._active_mux_connections.add(fake_conn)
+    try:
+        busy = system._running_agent_names(mgr)
+        assert len(busy) == 1 and busy[0].startswith("acp-mux:telegram:")
+        done_event.set()
+        await mux_task
+        assert system._running_agent_names(mgr) == []
+    finally:
+        acp_mux._active_mux_connections.discard(fake_conn)
+        if not mux_task.done():
+            mux_task.cancel()
