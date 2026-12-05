@@ -1178,7 +1178,7 @@ class AntigravityBackend:
             servers.append({"name": name, "command": config.get("command"), "args": args, "env": env})
         lease = await self._mux.prepare_session(
             app_session_id=self.app_session_id, cwd=Path(self.cwd).resolve(), model=self.model,
-            effort=self.effort, mcp_servers=servers, resume_session_id=None if new else self.session_id,
+            effort=self.effort, mcp_servers=servers, resume_session_id=None if new else (self.session_id or None),
         )
         self.session_id = lease["sessionId"]
         self._selected_model = lease["model"]
