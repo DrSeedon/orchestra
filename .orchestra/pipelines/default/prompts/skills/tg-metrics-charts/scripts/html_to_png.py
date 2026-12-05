@@ -10,6 +10,27 @@ import pathlib
 import sys
 
 
+def _validate_args(args) -> list[tuple[pathlib.Path, pathlib.Path]]:
+    if args.width <= 0 or args.height <= 0 or args.scale <= 0:
+        raise ValueError("width, height, and scale must be positive integers")
+    if len(args.pairs) % 2 != 0:
+        raise ValueError("provide pairs of <input.html> <output.png>")
+    items: list[tuple[pathlib.Path, pathlib.Path]] = []
+    for i in range(0, len(args.pairs), 2):
+        html_p = pathlib.Path(args.pairs[i])
+        png_p = pathlib.Path(args.pairs[i + 1])
+        if not html_p.exists() or not html_p.is_file():
+            raise ValueError(f"input must be an existing regular HTML file: {html_p}")
+        if html_p.suffix.lower() not in (".html", ".htm"):
+            raise ValueError(f"input must have .html or .htm extension: {html_p}")
+        if png_p.suffix.lower() != ".png":
+            raise ValueError(f"output must have .png extension: {png_p}")
+        if png_p.exists() and png_p.is_dir():
+            raise ValueError(f"output path is a directory: {png_p}")
+        items.append((html_p, png_p))
+    return items
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("pairs", nargs="+", help="Pairs of input.html output.png")
@@ -18,17 +39,15 @@ def main() -> int:
     ap.add_argument("--scale", type=int, default=2)
     ap.add_argument("--fixed-height", action="store_true", help="Disable full_page auto-height")
     args = ap.parse_args()
-    if len(args.pairs) % 2 != 0:
-        print("ERROR: provide pairs of <input.html> <output.png>", file=sys.stderr)
+    try:
+        items = _validate_args(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     os.environ["TMPDIR"] = "/tmp"
     from playwright.sync_api import sync_playwright
 
-    items = [
-        (pathlib.Path(args.pairs[i]), pathlib.Path(args.pairs[i + 1]))
-        for i in range(0, len(args.pairs), 2)
-    ]
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
@@ -40,6 +59,12 @@ def main() -> int:
                 device_scale_factor=args.scale,
             )
             page = ctx.new_page()
+            page.route(
+                "**/*",
+                lambda route: route.continue_()
+                if route.request.url.startswith(("file://", "data:"))
+                else route.abort(),
+            )
             for html_p, png_p in items:
                 png_p.parent.mkdir(parents=True, exist_ok=True)
                 page.goto(html_p.resolve().as_uri(), wait_until="load", timeout=15000)
