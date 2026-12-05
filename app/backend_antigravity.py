@@ -1173,8 +1173,14 @@ class AntigravityBackend:
                 # The daemon resolves this module within its pinned release.
                 if args == [str(Path(__file__).resolve().with_name("mcp_stdio.py"))]:
                     args = ["-m", "app.mcp_stdio"]
-                env = {key: env[key] for key in ("ORCHESTRA_SCOPE", "WORKER_NAME", "ORCHESTRA_SESSION_ID")
-                       if key in env}
+                allowed_env = (
+                    "ORCHESTRA_SCOPE", "WORKER_NAME", "ORCHESTRA_SESSION_ID",
+                    "ORCHESTRA_ROLE", "ORCHESTRA_ACCESS_MODE", "ORCHESTRA_DISABLED_TOOLS",
+                    "ORCHESTRA_URL", "ORCHESTRA_DB_PATH", "ORCHESTRA_TASK_PREFIX",
+                    "ORCHESTRA_TASK_REPOSITORY", "ORCHESTRA_ENFORCE_PROVIDER_EGRESS",
+                    "PARENT_NAME",
+                )
+                env = {key: env[key] for key in allowed_env if key in env}
             servers.append({"name": name, "command": config.get("command"), "args": args, "env": env})
         lease = await self._mux.prepare_session(
             app_session_id=self.app_session_id, cwd=Path(self.cwd).resolve(), model=self.model,
