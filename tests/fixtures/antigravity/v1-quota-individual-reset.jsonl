@@ -1,0 +1,2 @@
+{"case":"quota"}
+{"frame":{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Individual quota reached. Resets in 1h 15m."}}}

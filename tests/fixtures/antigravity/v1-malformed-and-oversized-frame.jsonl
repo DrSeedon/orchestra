@@ -1,0 +1,11 @@
+{"case":"unknown_update"}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"future_vendor_update","payload":[1,2]}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":42}}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Still works."}}}}}
+{"frame":{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}}
+{"case":"malformed_json"}
+{"raw":"{\"jsonrpc\":\"2.0\",bad"}
+{"case":"invalid_notification"}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":["unexpected"]}}}
+{"case":"oversized"}
+{"oversized_text_chars":1048577}

@@ -1,0 +1,5 @@
+{"case":"late_revision"}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"tool_call","toolCallId":"replay-tool","title":"read_file","kind":"read","status":"in_progress","rawInput":{"path":"missing-sample.txt"}}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking."}}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"replay-tool","status":"failed","rawOutput":{"type":"TOOL_ERROR","message":"file does not exist"},"content":[{"type":"content","content":{"type":"text","text":"file does not exist"}}]}}}}
+{"frame":{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Synthetic internal RPC failure"}}}

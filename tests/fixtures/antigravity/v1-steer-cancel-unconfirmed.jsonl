@@ -1,0 +1,3 @@
+{"case":"steer"}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial reply."}}}}}
+{"action":"steer"}

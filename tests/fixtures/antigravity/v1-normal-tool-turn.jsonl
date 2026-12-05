@@ -1,0 +1,9 @@
+{"case":"normal"}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Check the sample."}}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"tool_call","toolCallId":"replay-tool","title":"read_file","kind":"read","status":"pending","rawInput":{"path":"sample.txt"}}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"replay-tool","status":"in_progress"}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"replay-tool","status":"completed","content":[{"type":"content","content":{"type":"text","text":"sample result"}}]}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Sample "}}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"checked."}}}}}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"usage_update","used":200,"size":1000}}}}
+{"frame":{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"input_tokens":120,"output_tokens":20,"cache_read_tokens":10,"thinking_tokens":4},"num_turns":1,"duration_seconds":2}}}
