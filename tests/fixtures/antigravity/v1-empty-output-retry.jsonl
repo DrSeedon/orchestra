@@ -1,0 +1,8 @@
+{"case":"empty"}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":""}}}}}
+{"frame":{"jsonrpc":"2.0","id":2,"result":{"stopReason":"max_tokens"}}}
+{"action":"explicit_retry"}
+{"frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"replay-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered."}}}}}
+{"frame":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"case":"empty_success"}
+{"frame":{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}}
