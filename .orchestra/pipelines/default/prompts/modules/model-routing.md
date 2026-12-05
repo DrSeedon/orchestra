@@ -22,7 +22,8 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubneon` (`hub-gemini-4-neon`) | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhydrogen` (`hub-gemini-4-hydrogen`) | High. Fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` (`hub-grok-4.7`) | Admitted Hub Grok worker (owner decision, 2026-12-04). |
-| `hubopus`, `hubsonnet` | studio projects only. Opus xhigh and Sonnet high. Direct Anthropic is also studio-only. |
+| `hubopus` (`hub-claude-opus-5-5`) | Opus xhigh. studio projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in non-studio projects — require direct owner instruction). |
+| `hubsonnet` (`hub-claude-sonnet-5-5`) | studio projects only (Sonnet high). Direct Anthropic is also studio-only. |
 
 Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
