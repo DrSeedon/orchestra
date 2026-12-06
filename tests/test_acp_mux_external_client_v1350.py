@@ -475,3 +475,53 @@ async def test_proof_verified_resumed_mcp_turn_and_orchestra_env_injection(vendo
         # After turn ends: proof_verified refused again
         assert not await system.acp_mcp_turn_active("orch", "", proof_verified=True)
         assert not await system.acp_mcp_turn_active("orch", token, proof_verified=True)
+
+
+@pytest.mark.asyncio
+async def test_standalone_quota_snapshot_refresh_respects_ttl(vendor, monkeypatch):
+    from app import backend_antigravity
+
+    _, home = vendor
+    monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "1")
+    # Default caller still blocked by single-writer guard
+    assert await backend_antigravity.probe_antigravity_quota() is None
+
+    calls = 0
+
+    async def fake_probe(*, allow_external=False):
+        nonlocal calls
+        assert allow_external is True
+        calls += 1
+        return (
+            {"gemini-weekly": {"remaining_fraction": 1.0, "reset_time": "2026-12-13T00:00:00Z"}},
+            {"gemini-5h": {"remaining_fraction": 1.0, "reset_time": "2026-12-06T10:00:00Z"}},
+        )
+
+    published = []
+
+    def fake_publish(weekly, short, observed, *, generation=None):
+        published.append((weekly, short, observed))
+        backend_antigravity.standalone_quota_cache.update(
+            data=weekly, five_hour=short, ts=observed, failed_at=0.0, generation=generation,
+        )
+
+    monkeypatch.setattr(backend_antigravity, "probe_antigravity_quota", fake_probe)
+    monkeypatch.setattr(backend_antigravity, "publish_standalone_quota", fake_publish)
+    monkeypatch.setattr(acp_mux, "_quota_snapshot", lambda *, standalone=False: dict(backend_antigravity.standalone_quota_cache))
+    monkeypatch.setitem(backend_antigravity.standalone_quota_cache, "ts", 0.0)
+    monkeypatch.setitem(backend_antigravity.standalone_quota_cache, "attempted_at", 0.0)
+    monkeypatch.setitem(backend_antigravity.standalone_quota_cache, "failed_at", 0.0)
+
+    mux = acp_mux.AcpMux(home, peer_auth=lambda *_: "orchestra", standalone=True)
+    await mux.start()
+    try:
+        async with mux_client(home) as client:
+            snap1 = await client.quota_snapshot(refresh=True)
+            assert calls == 1
+            assert snap1["data"]["gemini-weekly"]["remaining_fraction"] == 1.0
+            # Second call within TTL must NOT re-probe (zero spam)
+            snap2 = await client.quota_snapshot(refresh=True)
+            assert calls == 1
+            assert snap2["ts"] == snap1["ts"]
+    finally:
+        await mux.close()
