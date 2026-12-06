@@ -274,62 +274,12 @@ def test_directory_is_pruned_to_keep(chart_dir, monkeypatch):
     assert len(list(chart_dir.glob("*.png"))) == 3
 
 
-# ── T4: тул send_chart ────────────────────────────────────────────────────────
+# ── T4: send_chart MCP tool removed (owner decision 2026-12-06) ───────────────
 
-@pytest.fixture
-def mcp_mod(chart_dir, monkeypatch):
-    from app import mcp_stdio
-    monkeypatch.setattr(charts, "CHART_DIR", chart_dir)
-    return mcp_stdio
+def test_send_chart_mcp_tool_removed():
+    from app import acp_tools, mcp_stdio
 
-
-@pytest.mark.asyncio
-async def test_send_chart_draws_and_sends_in_one_call(mcp_mod, chart_dir, monkeypatch):
-    sent = []
-
-    async def fake_send_file(path, caption="", as_document=False):
-        sent.append((path, caption))
-        return f"File sent to TG: {path} (msg_id=1 chat_id=2)"
-
-    monkeypatch.setattr(mcp_mod, "send_file", fake_send_file)
-    out = await mcp_mod.send_chart("bars", "Вес ответа", _bars(), caption="подпись")
-
-    assert len(sent) == 1, "картинка отправляется ровно один раз"
-    path, caption = sent[0]
-    assert Path(path).exists() and Path(path).parent == chart_dir
-    assert caption == "подпись"
-    assert path in out
-
-
-@pytest.mark.asyncio
-async def test_validation_error_never_reaches_telegram(mcp_mod, monkeypatch):
-    async def fail(*a, **kw):
-        raise AssertionError("send_file не должен вызываться на кривых данных")
-
-    monkeypatch.setattr(mcp_mod, "send_file", fail)
-    with pytest.raises(mcp_mod.ApiToolError) as exc:
-        await mcp_mod.send_chart("bars", "t", {"categories": ["a"], "series": [{"name": "x", "values": [1]}]})
-    assert "cards" in exc.value.message and exc.value.code == "domain_error"
-
-
-@pytest.mark.asyncio
-async def test_delivery_failure_keeps_the_file_and_reports_its_path(mcp_mod, chart_dir, monkeypatch):
-    """Картинка нарисована — путь обязан дойти до агента, иначе работа потеряна."""
-    async def boom(path, caption="", as_document=False):
-        raise mcp_mod.ApiToolError(code="domain_error", message="Send failed: network error")
-
-    monkeypatch.setattr(mcp_mod, "send_file", boom)
-    with pytest.raises(mcp_mod.ApiToolError) as exc:
-        await mcp_mod.send_chart("bars", "Вес ответа", _bars())
-
-    files = list(chart_dir.glob("*.png"))
-    assert len(files) == 1 and files[0].stat().st_size > 0
-    assert str(files[0]) in exc.value.message
-    assert exc.value.details["chart_path"] == str(files[0])
-
-
-@pytest.mark.asyncio
-async def test_tool_is_registered_and_visible(mcp_mod):
-    names = {t.name for t in mcp_mod.mcp._tool_manager.list_tools()}
-    assert "send_chart" in names
-    assert "send_chart" not in mcp_mod.READ_ONLY_MCP_TOOLS, "рисование — не read-only операция"
+    names = {t.name for t in mcp_stdio.mcp._tool_manager.list_tools()}
+    assert "send_chart" not in names
+    assert "send_chart" not in mcp_stdio.EAGER_ORCHESTRA_TOOLS
+    assert "send_chart" not in getattr(acp_tools, "ORCHESTRA_MCP_TOOLS", ())

@@ -62,7 +62,7 @@ Keep simple factual answers to 1-3 lines; expand only when depth or decisions re
 Surface any required user decision clearly at the end rather than burying it in detail.
 Owner decision (2026-12-05): messages prefixed with `[HH:MM TG]` come from Telegram (phone).
 When a Telegram request calls for or benefits from infographics, metrics, summaries, analytics, trends, comparisons, A/B tests or visual explanations, send PNG infographics in Telegram instead of a long text reply.
-For one simple chart use `send_chart`; for rich mobile infographics or 1–4 cards load `tg-metrics-charts`, render with `html_to_png.py`, visually check each PNG and deliver via `send_file` / `send_files` with short clean captions free of paths and LaTeX.
+For all Telegram charts, mobile infographics or 1–4 summary cards load `tg-metrics-charts`, render PNGs with `html_to_png.py`, visually check each PNG and deliver via `send_file` / `send_files` with short clean captions free of paths and LaTeX.
 Keep simple questions and status replies as ordinary 1–3 lines of text.
 </telegram-formatting>
 
