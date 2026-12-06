@@ -17,22 +17,22 @@ def bounded(value, depth=0):
 
 
 _ORCHESTRA_MCP_TOOLS = frozenset({
-    "multicode_run", "spawn_worker", "retry_initial_delivery", "send_message",
-    "list_pending_deliveries", "cancel_message_delivery", "open_fan",
+    "spawn_worker", "retry_initial_delivery", "send_message",
+    "list_pending_deliveries", "cancel_message_delivery",
     "list_agents", "list_orchestrators", "get_worker_logs", "search_logs",
     "get_log_context", "compact_worker", "temp_rule_set", "temp_rule_list",
     "temp_rule_update", "temp_rule_remove", "kill_worker", "stop_worker",
-    "rename_worker", "send_file", "send_files", "publish_artifact",
+    "send_file", "send_files", "publish_artifact",
     "notify_user", "update_progress", "update_checklist",
     "change_worker_model", "merge_worker", "resolve_merge_operation",
     "bind_worker_task", "switch_worker_branch", "check_conflict", "worker_wip",
     "acquire_test_lock", "release_test_lock", "test_lock_status", "report_bug",
-    "update_worker_description", "set_worker_owned_dirs", "update_worker_prompt",
+    "update_worker_description", "set_worker_owned_dirs",
     "get_worker_info", "task_create", "task_update", "task_list", "task_get",
-    "eval_grant_issue", "dynamic_workflow", "bg_create", "bg_list", "bg_cancel",
+    "bg_create", "bg_list", "bg_cancel",
     "codex_review", "set_timer", "list_timers", "cancel_timer",
     "request_approval", "list_approvals", "cancel_approval",
-    "outbox_enqueue", "outbox_list", "kb_search", "restart_orchestra",
+    "outbox_list", "kb_search", "restart_orchestra",
 })
 
 

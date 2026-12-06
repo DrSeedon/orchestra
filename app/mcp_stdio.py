@@ -108,7 +108,7 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
     "worker_wip", "get_log_context", "list_agents", "send_file", "send_files",
     "update_progress", "task_create", "task_update", "task_list",
     "spawn_worker", "merge_worker", "kill_worker", "notify_user",
-    "skill_search", "skill_get", "publish_project_status",
+    "skill_search", "skill_get",
 }) | _META_ORCHESTRA_TOOLS
 
 
@@ -299,11 +299,6 @@ class OrchestraMCP(FastMCP):
     @staticmethod
     def _offered_names(names: set[str]) -> set[str]:
         offered = role_tool_names(_tool_names_for_access_mode(names, ACCESS_MODE), ROLE)
-        if "publish_project_status" in offered:
-            from app.tg_project_channels import session_binding
-
-            if session_binding(SESSION_ID, SCOPE) is None:
-                offered.discard("publish_project_status")
         if "restart_orchestra" in offered and not _is_orchestra_orchestrator_caller():
             offered.discard("restart_orchestra")
         return offered
@@ -613,33 +608,6 @@ async def capsule_run(request: dict[str, Any]) -> dict:
     """Run or continue a qualified read-only capsule for the active turn."""
     result = await _api("POST", "/api/skillcache/capsule-run", json=request, timeout=75)
     return result if isinstance(result, dict) else {"status": "unavailable"}
-
-
-
-@mcp.tool()
-async def multicode_run(prompt: str, title: str = "Orchestra task",
-                        timeout_ms: int = 300_000, instance: str = "", model: str = "",
-                        effort: str = "") -> str:
-    """Run prompt in a new MultiCode Hub thread and return its last assistant reply.
-
-    instance/model pick the Hub runtime (e.g. claudeAgent/claude-sonnet-5-5, grok/grok-4.7,
-    codex/gpt-6.1-sol); empty uses MULTICODE_MCP_INSTANCE/MULTICODE_MCP_MODEL, then
-    claudeAgent/claude-sonnet-5-5.
-
-    Requires MULTICODE_MCP_BASE and MULTICODE_MCP_TOKEN in this MCP process. The Hub
-    must be reachable at that base URL (for a loopback-only Hub, open an SSH -L tunnel).
-    """
-    from app.multicode_client import MultiCodeClient, MultiCodeError
-
-    token = os.environ.get("MULTICODE_MCP_TOKEN", "")
-    try:
-        async with MultiCodeClient.from_env() as client:
-            return await client.run(prompt, title=title, timeout_ms=timeout_ms,
-                                     instance=instance or None, model=model or None,
-                                     effort=effort or None)
-    except (MultiCodeError, ValueError) as error:
-        safe_message = str(error).replace(token, "[redacted]") if token else str(error)
-        raise ApiToolError(code="multicode_error", message=safe_message) from error
 
 
 def _tool_names_for_access_mode(names: set[str], mode: str) -> set[str]:
@@ -1973,32 +1941,6 @@ async def cancel_message_delivery(delivery_id: str) -> dict[str, Any]:
     return result
 
 
-@mcp.tool()
-async def open_fan(children: list[str], deadline_seconds: float = 1800.0,
-                   reducer: str = "") -> str:
-    """Low-level compatibility entry: open a barrier without launching workers.
-
-    For new one-shot parallel jobs use scripts/wf_run.py via a background run job.
-    This tool remains for old connected clients and specialized reducers.
-    """
-    kids = [c for c in (children or []) if isinstance(c, str) and c.strip()]
-    if len(kids) < 2:
-        return "open_fan needs at least 2 children; for one child just wait for its report."
-    fan_id = f"{WORKER_NAME or ROLE}-{uuid.uuid4().hex[:8]}"
-    result = await _api("POST", "/api/fan/open", json={
-        "fan_id": fan_id,
-        "parent_name": WORKER_NAME or ROLE,
-        "scope": SCOPE,
-        "children": kids,
-        "deadline_seconds": deadline_seconds,
-        "reducer": reducer,
-    })
-    if isinstance(result, dict) and result.get("error"):
-        return f"open_fan failed: {result['error']}"
-    return (f"Fan '{fan_id}' open for {len(kids)} children (deadline {deadline_seconds}s). "
-            f"END YOUR TURN NOW — you will be woken once, when the last child reports.")
-
-
 _ORCH_ROLES = frozenset({"orchestrator", "sub-orchestrator"})
 
 
@@ -2496,15 +2438,6 @@ async def stop_worker(name: str) -> str:
     return f"Worker '{name}' interrupted and set to idle."
 
 
-@mcp.tool()
-async def rename_worker(old_name: str, new_name: str) -> str:
-    """Rename a worker agent."""
-    result = await _api("POST", f"/api/sessions/{old_name}/rename", json={"new_name": new_name, "scope": SCOPE})
-    if isinstance(result, dict) and result.get("error"):
-        return f"Rename failed: {result['error']}"
-    return f"Worker '{old_name}' renamed to '{new_name}'."
-
-
 def _is_file_delivery_receipt(value: Any, event_id: str) -> bool:
     return (
         isinstance(value, dict)
@@ -2733,17 +2666,6 @@ async def send_files(
             },
         )
     return _file_batch_receipt_text(result)
-
-
-@mcp.tool()
-async def publish_project_status(status: str, incident: int | None = None, address: str | None = None) -> str:
-    """Post a configured status code to your isolated project Telegram topic. Use the Telegram event number as incident and the configured participant label as address to mention them. This tool carries no free-form text, files, history or destination parameters."""
-    result = await _api("POST", "/api/tg/project-status", json={
-        "status": status, "incident": incident, "address": address,
-    })
-    if not isinstance(result, dict) or result.get("ok") is not True:
-        raise ApiToolError(code="project_status_failed", message="Project status delivery not confirmed")
-    return "Статус доставлен в проектный топик."
 
 
 @mcp.tool()
@@ -3657,15 +3579,6 @@ async def set_worker_owned_dirs(name: str, owned_dirs: list[str] | str | None = 
 
 
 @mcp.tool()
-async def update_worker_prompt(name: str, system_prompt: str) -> str:
-    """Update a worker's custom system prompt."""
-    result = await _api("POST", f"/api/sessions/{name}/prompt", json={"system_prompt": system_prompt, "scope": SCOPE})
-    if isinstance(result, dict) and result.get("error"):
-        return f"Error: {result['error']}"
-    return f"System prompt updated for '{name}'"
-
-
-@mcp.tool()
 async def get_worker_info(name: str) -> str:
     """Get full worker info including system_prompt, description, model, status, context, task_id."""
     result = await _api("GET", f"/api/sessions/{name}", params={"scope": SCOPE})
@@ -3866,30 +3779,7 @@ async def task_get(par: str, project: str = "") -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-@mcp.tool()
-async def eval_grant_issue(task_id: str, manifest: dict, expected_hash: str,
-                           approval_ref: str, expires_at: float, token_policy: str,
-                           fixture_inputs: dict[str, str] | None = None,
-                           run_order_csv: str = "") -> str:
-    """Root only: issue one frozen subscription comparison grant after owner approval.
-
-    Does not dispatch. Four frozen synthetic coding fixtures cover every declared
-    runtime-supported Terra/Sol effort once; the legacy comparison remains readable.
-    Maximum 56 task invocations. The caller must accept the experiment's soft
-    token stop and unbounded single-invocation overshoot before issuance.
-    For a frozen file pack, supply only model_input_files content in fixture_inputs
-    and the original run-order.csv bytes as text; hidden oracle/reference files are
-    refused as model inputs. The manifest self-hash excludes manifest_sha256.
-    """
-    result = await _api("POST", "/api/bg/eval/grants", json={
-        "task_id": task_id, "manifest": manifest, "expected_hash": expected_hash,
-        "approval_ref": approval_ref, "expires_at": expires_at, "token_policy": token_policy,
-        "fixture_inputs": fixture_inputs, "run_order_csv": run_order_csv,
-    })
-    return json.dumps(result, ensure_ascii=False)
-
-
-@mcp.tool()
+# Unregistered from MCP surface (owner decision 2026-12-06); retained as internal helper for wf_run/eval tests.
 async def dynamic_workflow(
     budget_usd: float,
     max_calls: int,
@@ -5384,21 +5274,6 @@ async def list_approvals() -> list:
 async def cancel_approval(approval_id: str) -> dict:
     """Cancel a pending card owned by this agent."""
     return await _api("POST",f"/api/approvals/{quote(approval_id,safe='')}/cancel")
-
-
-@mcp.tool()
-async def outbox_enqueue(channel: str, target: str, body: str, urgent: bool = False,
-                         min_interval_seconds: float | None = None,
-                         quiet_start_hour: int | None = None, quiet_end_hour: int | None = None,
-                         timezone_name: str = "UTC", dedupe_key: str = "",
-                         dedupe_window_seconds: float = 86400, max_attempts: int = 5) -> dict:
-    """Queue Telegram, HTTPS webhook or dashboard output with pacing, retries and deduplication."""
-    return await _api("POST","/api/outbox",json={
-        "recipient":WORKER_NAME,"scope":SCOPE,"channel":channel,"target":target,"body":body,
-        "urgent":urgent,"min_interval_seconds":min_interval_seconds,
-        "quiet_start_hour":quiet_start_hour,"quiet_end_hour":quiet_end_hour,
-        "timezone_name":timezone_name,"dedupe_key":dedupe_key,
-        "dedupe_window_seconds":dedupe_window_seconds,"max_attempts":max_attempts})
 
 
 @mcp.tool()

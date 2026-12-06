@@ -280,6 +280,17 @@ def test_send_chart_mcp_tool_removed():
     from app import acp_tools, mcp_stdio
 
     names = {t.name for t in mcp_stdio.mcp._tool_manager.list_tools()}
-    assert "send_chart" not in names
-    assert "send_chart" not in mcp_stdio.EAGER_ORCHESTRA_TOOLS
-    assert "send_chart" not in getattr(acp_tools, "ORCHESTRA_MCP_TOOLS", ())
+    removed = {
+        "send_chart",
+        "publish_project_status",
+        "multicode_run",
+        "dynamic_workflow",
+        "open_fan",
+        "eval_grant_issue",
+        "outbox_enqueue",
+        "rename_worker",
+        "update_worker_prompt",
+    }
+    assert names.isdisjoint(removed)
+    assert mcp_stdio.EAGER_ORCHESTRA_TOOLS.isdisjoint(removed)
+    assert acp_tools._ORCHESTRA_MCP_TOOLS.isdisjoint(removed)
