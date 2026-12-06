@@ -106,7 +106,7 @@ _META_ORCHESTRA_TOOLS = frozenset({"orchestra_tool_describe", "orchestra_tool_ca
 EAGER_ORCHESTRA_TOOLS = frozenset({
     "send_message", "search_logs", "bg_create", "bg_list", "bg_cancel",
     "worker_wip", "get_log_context", "list_agents", "send_file", "send_files",
-    "send_chart", "update_progress", "task_create", "task_update", "task_list",
+    "update_progress", "task_create", "task_update", "task_list",
     "spawn_worker", "merge_worker", "kill_worker", "notify_user",
     "skill_search", "skill_get", "publish_project_status",
 }) | _META_ORCHESTRA_TOOLS
@@ -124,8 +124,6 @@ _COMPACT_TOOL_DESCRIPTIONS = {
                  "event_id and inputs. as_document forces document delivery.",
     "send_files": "Queue local files for durable Telegram album delivery. Retry ambiguous outcomes with the "
                   "same event_id and inputs. Mixed or long albums split automatically.",
-    "send_chart": "Draw a Telegram chart. Describe this tool for the data shapes for bars, bars_log, "
-                  "series and cards. Returns a delivery receipt.",
     "notify_user": "Orchestrators only. Tag the user once at turn end after a durable result, only for "
                    "a decision, incident, reversal or plan change. Skip if the user wrote in the last 10 min.",
     "merge_worker": "Squash a worker branch durably. Pass the exact expected_head from worker_wip and an "
@@ -2767,32 +2765,6 @@ async def publish_artifact(path: str, caption: str = "", ttl_seconds: int | None
             outcome_unknown=True,
         )
     return f"Artifact published (id={result.get('artifact_id', '?')}, expires_at={result.get('expires_at', '?')})."
-
-
-@mcp.tool()
-async def send_chart(kind: str, title: str, data: dict, caption: str = "") -> str:
-    """Draw data and send the chart to Telegram. Use for comparisons, trends or 2-4 final metrics; single facts/statuses belong in text. title states the conclusion without data numbers; a factual line is computed. data shapes: bars/bars_log: {unit,categories,series:[{name,values,tone?}]}; series: {unit,series:[{name,points:[[ISO-time,number]]}]}; cards: {metrics:[{label,value:string,note?,tone?}]}. bars is linear; bars_log is for differences >=100x, shows zero explicitly and rejects negatives. Series gaps are shaded, not bridged. tone: good|bad|neutral, default palette index. Limits: 2-8 categories, <=3 bar series, <=3 lines, <=4 cards. Returns the send_file delivery receipt."""
-    from app.charts import ChartError, render_chart
-
-    try:
-        path = render_chart(kind, title, data)
-    except ChartError as exc:
-        raise ApiToolError(code="domain_error", message=f"Chart not drawn: {exc}")
-    except Exception as exc:
-        raise ApiToolError(
-            code="render_failed",
-            message=f"Chart render failed: {type(exc).__name__}: {exc}",
-            details={"kind": kind},
-        )
-    try:
-        sent = await send_file(path, caption or title)
-    except ApiToolError as exc:
-        # картинка нарисована и лежит на диске — путь обязан дойти до агента,
-        # иначе работа потеряна из-за сбоя доставки
-        exc.message = f"{exc.message} | chart kept at {path}"
-        exc.details = {**exc.details, "chart_path": path}
-        raise
-    return f"{sent} | chart: {path}"
 
 
 @mcp.tool()
