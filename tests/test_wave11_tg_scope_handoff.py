@@ -509,3 +509,42 @@ async def test_kesha_handoff_admission_and_cron_still_blocked(monkeypatch, tmp_p
             json={"scope": str(tmp_path), "message": "direct worker", "channel": "kesha"},
         )
         assert r_wrk.status_code == 403
+
+        # 7. Trusted local bridge via channel="bridge" or X-Orchestra-Bridge: 1 -> 200 without kesha_notify
+        from app.db import kv_delete, kv_get
+        kv_delete("kesha_notify:orch-agy-1")
+        r_bridge = await client.post(
+            "/api/sessions/seedon-orchestrator/send",
+            headers=headers_ok,
+            json={"scope": str(tmp_path), "message": "[bobik] live client", "channel": "bridge"},
+        )
+        assert r_bridge.status_code == 200, r_bridge.text
+        assert received[-1][2].origin == "user"
+        assert received[-1][2].senders == ("bridge",)
+        assert received[-1][2].subtype == "bridge"
+        assert not kv_get("kesha_notify:orch-agy-1")
+
+        r_bridge_hdr = await client.post(
+            "/api/sessions/seedon-orchestrator/send",
+            headers={**headers_ok, "X-Orchestra-Bridge": "1"},
+            json={"scope": str(tmp_path), "message": "[bobik] header"},
+        )
+        assert r_bridge_hdr.status_code == 200
+        assert received[-1][2].subtype == "bridge"
+
+        # 8. Bridge rejects non-loopback, worker target, and agent-session header -> 403
+        assert (await client.post(
+            "/api/sessions/seedon-orchestrator/send",
+            headers={**headers_ok, "X-Forwarded-For": "203.0.113.5"},
+            json={"scope": str(tmp_path), "message": "spoof", "channel": "bridge"},
+        )).status_code == 403
+        assert (await client.post(
+            "/api/sessions/worker-1/send",
+            headers=headers_ok,
+            json={"scope": str(tmp_path), "message": "worker", "channel": "bridge"},
+        )).status_code == 403
+        assert (await client.post(
+            "/api/sessions/seedon-orchestrator/send",
+            headers={**headers_ok, "X-Orchestra-Session-Id": "sid-worker"},
+            json={"scope": str(tmp_path), "message": "agent spoof", "channel": "bridge"},
+        )).status_code == 403

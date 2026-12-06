@@ -336,7 +336,7 @@ class CreateSessionRequest(BaseModel):
 
 
 class SendRequest(BaseModel):
-    channel: Literal["", "dashboard", "kesha", "kesha_worker"] = ""
+    channel: Literal["", "dashboard", "kesha", "kesha_worker", "bridge"] = ""
     message: str
     scope: str
     sender: str | None = None
@@ -1427,6 +1427,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     if _sec_site == "same-origin" or _origin_host in {"127.0.0.1", "localhost", "::1"}:
                         operator = True
             kesha_handoff = False
+            bridge_handoff = False
             if not operator and request is not None:
                 _client_host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
                 _is_loopback = (
@@ -1444,7 +1445,15 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     or _is_kesha_worker
                     or req.message.lstrip().startswith("[от Кеши]")
                 )
-                if _is_loopback and _has_kesha_signal and check_internal_token(
+                _has_bridge_signal = (
+                    not _has_kesha_signal
+                    and not request.headers.get("x-orchestra-session-id")
+                    and (
+                        req.channel == "bridge"
+                        or request.headers.get("x-orchestra-bridge", "").strip() == "1"
+                    )
+                )
+                if _is_loopback and (_has_kesha_signal or _has_bridge_signal) and check_internal_token(
                     request.headers.get("authorization", "")
                 ):
                     _live = getattr(manager, "sessions", None) or {}
@@ -1478,7 +1487,10 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                             or _row_target.get("role") in {"orchestrator", "sub-orchestrator"}
                         ))
                     )
-                    kesha_handoff = _target_is_orch or _is_kesha_worker
+                    if _has_kesha_signal:
+                        kesha_handoff = _target_is_orch or _is_kesha_worker
+                    elif _has_bridge_signal:
+                        bridge_handoff = _target_is_orch
             if kesha_handoff:
                 _target_sid = getattr(_live_target, "id", None) or (_row_target.get("id") if _row_target else None)
                 if _target_sid:
@@ -1488,6 +1500,12 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     origin="user",
                     senders=("kesha",),
                     subtype="kesha_worker" if _is_kesha_worker else "kesha_handoff",
+                )
+            elif bridge_handoff:
+                provenance = MessageProvenance(
+                    origin="user",
+                    senders=("bridge",),
+                    subtype="bridge",
                 )
             else:
                 provenance = MessageProvenance(
