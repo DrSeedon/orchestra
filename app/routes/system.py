@@ -1529,6 +1529,33 @@ async def _refresh_antigravity_usage(*, force_refresh=False) -> None:
             return
         if external_acp_mux_enabled():
             hydrate_antigravity_quota()
+            now = time.time()
+            ttl = QUOTA_FORCE_COOLDOWN if force_refresh else QUOTA_CACHE_TTL
+            if (now - cache.get("ts", 0.0) < ttl
+                    or now - cache.get("failed_at", 0.0) < _USAGE_FAILURE_TTL
+                    or now - cache.get("attempted_at", 0.0) < QUOTA_FORCE_COOLDOWN):
+                return
+            cache["attempted_at"] = now
+            from app.acp_mux_client import AcpMuxClient
+            from app.backend_antigravity import canonical_profile
+
+            client = AcpMuxClient(canonical_profile())
+            try:
+                await client.connect()
+                snap = await client.quota_snapshot(refresh=True, force=force_refresh)
+                hydrate_antigravity_quota()
+                if isinstance(snap, dict) and snap.get("ts", 0.0) > cache.get("ts", 0.0):
+                    cache.update(
+                        data=snap.get("data") or cache.get("data"),
+                        five_hour=snap.get("five_hour") or cache.get("five_hour"),
+                        ts=float(snap["ts"]),
+                        failed_at=0.0,
+                    )
+            except Exception as error:
+                cache["failed_at"] = time.time()
+                logger.warning("Antigravity external mux quota refresh unavailable (%s)", type(error).__name__)
+            finally:
+                await client.disconnect()
             return
         now = time.time()
         ttl = QUOTA_FORCE_COOLDOWN if force_refresh else QUOTA_CACHE_TTL

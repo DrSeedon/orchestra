@@ -190,8 +190,14 @@ class AcpMuxClient:
     async def profile_status(self):
         return await self._rpc("profile/status")
 
-    async def quota_snapshot(self):
-        return await self._rpc("profile/quotaSnapshot")
+    async def quota_snapshot(self, *, refresh: bool = False, force: bool = False):
+        params = {}
+        if refresh:
+            params["refresh"] = True
+        if force:
+            params["force"] = True
+        timeout = 35.0 if refresh else CONTROL_TIMEOUT
+        return await self._rpc("profile/quotaSnapshot", timeout=timeout, **params)
 
     async def prepare_session(self, *, app_session_id, cwd, model, effort=None, mcp_servers=(), resume_session_id=None):
         return await self._rpc("session/prepare", timeout=SETUP_TIMEOUT, appSessionId=app_session_id,

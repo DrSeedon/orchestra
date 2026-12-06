@@ -310,6 +310,51 @@ def _pool_quota_keys(model: str) -> tuple[str, str]:
     return ("gemini-weekly", "gemini-5h")
 
 
+_STANDALONE_QUOTA_FAILURE_TTL = 300.0
+_standalone_quota_lock: asyncio.Lock | None = None
+_standalone_quota_lock_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_standalone_quota_lock() -> asyncio.Lock:
+    global _standalone_quota_lock, _standalone_quota_lock_loop
+    loop = asyncio.get_running_loop()
+    if _standalone_quota_lock is None or _standalone_quota_lock_loop is not loop:
+        _standalone_quota_lock = asyncio.Lock()
+        _standalone_quota_lock_loop = loop
+    return _standalone_quota_lock
+
+
+async def _refresh_standalone_quota(*, force: bool = False) -> None:
+    from app.backend_antigravity import (
+        QUOTA_CACHE_TTL,
+        QUOTA_FORCE_COOLDOWN,
+        probe_antigravity_quota,
+        publish_standalone_quota,
+        standalone_quota_cache,
+    )
+    from app.models import is_provider_disabled
+
+    if is_provider_disabled("antigravity"):
+        return
+    async with _get_standalone_quota_lock():
+        if is_provider_disabled("antigravity"):
+            return
+        now = time.time()
+        ttl = QUOTA_FORCE_COOLDOWN if force else QUOTA_CACHE_TTL
+        if (now - standalone_quota_cache.get("ts", 0.0) < ttl
+                or now - standalone_quota_cache.get("failed_at", 0.0) < _STANDALONE_QUOTA_FAILURE_TTL
+                or now - standalone_quota_cache.get("attempted_at", 0.0) < QUOTA_FORCE_COOLDOWN):
+            return
+        standalone_quota_cache["attempted_at"] = now
+        try:
+            result = await probe_antigravity_quota(allow_external=True)
+            if result is not None:
+                publish_standalone_quota(*result, time.time())
+        except Exception as exc:
+            standalone_quota_cache["failed_at"] = time.time()
+            logger.warning("Standalone Antigravity quota probe failed (%s): %s", type(exc).__name__, exc)
+
+
 def _quota_snapshot(*, standalone=False):
     from app.provider_safety import get_antigravity_cooldown
     if standalone:
@@ -1127,6 +1172,8 @@ class Connection:
         if method == "profile/status":
             return _profile_status(self.home)
         if method == "profile/quotaSnapshot":
+            if self.standalone and params.get("refresh") is True:
+                await _refresh_standalone_quota(force=params.get("force") is True)
             return _quota_snapshot(standalone=True) if self.standalone else _quota_snapshot()
         if method == "mcp/checkGrant":
             try:

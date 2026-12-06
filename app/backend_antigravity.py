@@ -650,9 +650,9 @@ async def _run_antigravity_quota_probe(probe_home: Path) -> tuple[dict, dict]:
     return weekly, short
 
 
-async def probe_antigravity_quota() -> tuple[dict, dict] | None:
+async def probe_antigravity_quota(*, allow_external: bool = False) -> tuple[dict, dict] | None:
     """Read one quota report using the same profile and egress guards as ACP."""
-    if external_acp_mux_enabled():
+    if external_acp_mux_enabled() and not allow_external:
         return None  # The standalone writer owns all quota observations.
     from app.antigravity_acp import get_profile
     from app.models import is_provider_disabled
