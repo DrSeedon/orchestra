@@ -9,7 +9,7 @@ import re
 # definitions resent on each request) and an invitation to act outside its task.
 _ORCHESTRATOR_ONLY_TOOLS = frozenset({
     "list_orchestrators", "spawn_orchestrator", "spawn_worker", "change_worker_model",
-    "compact_worker", "wf_run", "dynamic_workflow",
+    "compact_worker", "wf_run",
     "merge_worker", "resolve_merge_operation", "switch_worker_branch",
     "set_worker_owned_dirs", "bind_worker_task", "kill_worker",
     "interrupt_worker", "wake_timed_out_worker", "wf_create", "wf_list", "wf_delete",

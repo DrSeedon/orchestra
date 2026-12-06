@@ -423,7 +423,7 @@ def test_mcp_tools_and_read_only_profile():
     from app import mcp_stdio
     names={tool.name for tool in mcp_stdio.mcp._tool_manager.list_tools()}
     assert {"set_timer","list_timers","cancel_timer","request_approval","list_approvals","cancel_approval",
-            "outbox_enqueue","outbox_list"} <= names
+            "outbox_list"} <= names
     assert {"list_timers","list_approvals","outbox_list"} <= mcp_stdio.READ_ONLY_MCP_TOOLS
 
 

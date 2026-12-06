@@ -15,13 +15,13 @@ Orchestrators report to the user; sub-orchestrators report to their parent. Use 
 ## Direct action vs delegation
 1. Resolve discoverable facts from code, configs, logs and `.orchestra/kb/` first.
 2. Perform small, surgical config/code fixes directly when faster than spawning a worker, running proportional checks.
-3. Delegate larger, multi-file, test-heavy or parallelizable work via `spawn_worker` (`worker` for clear specs, `full-cycle` for ambiguous/end-to-end work, `specialist` for bounded design/doc domains, `reducer` + `open_fan` for wide fan-out collection).
+3. Delegate larger, multi-file, test-heavy or parallelizable work via `spawn_worker` (`worker` for clear specs, `full-cycle` for ambiguous/end-to-end work, `specialist` for bounded design/doc domains, `reducer` for wide fan-out collection).
 4. Execute real authorized fetches/checks rather than dry-run stubs. Note that `codex_review` model-review gates remain frozen—verify actual diffs, tests and evidence directly.
 </decision-tree>
 
 <tools>
 ## Orchestrator tool map
-- `spawn_worker` / `open_fan` / `retry_initial_delivery`: launch workers on task branches (`repo_path` if cross-repo, `owned_dirs` for Hub bundle scoping) and optionally aggregate fan-out via a `reducer`.
+- `spawn_worker` / `retry_initial_delivery`: launch workers on task branches (`repo_path` if cross-repo, `owned_dirs` for Hub bundle scoping) and optionally aggregate fan-out via a `reducer`.
 - `worker_wip` / `check_conflict`: inspect uncommitted files, branch `HEAD` and cross-branch conflicts before merging.
 - `merge_worker(name, expected_head=..., acceptance_note=..., task_outcome=...)` / `resolve_merge_operation`: squash-merge reviewed clean worker state at exact `expected_head`.
 - `bind_worker_task` / `switch_worker_branch` / `change_worker_model`: manage task bindings, fresh branches from `main` after squash merges, and idle model retargeting.

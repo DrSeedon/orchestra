@@ -318,7 +318,7 @@ def test_mcp_config_rendered_into_config_toml_not_argv():
     assert srv["env"]["WORKER_NAME"] == "w1"
     assert "send_message" in srv["enabled_tools"]
     assert "spawn_worker" in srv["enabled_tools"]
-    assert "open_fan" in srv["enabled_tools"]
+    assert "merge_worker" in srv["enabled_tools"]
 
 
 def test_managed_codex_disables_native_sleep_beneath_user_and_project_overlays(
