@@ -157,10 +157,13 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
         ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/seedon")
         ensure_project_model_allowed(mid, "/home/kesha/projects/seedon")
 
-    # Native Codex models open
-    for mid in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-5.3-codex-spark"):
+    # Native Codex agent models open (local gpt-6.2-sol is banned for agents; use hubsol)
+    for mid in ("gpt-6.2-astra", "gpt-6-luna", "gpt-5.3-codex-spark"):
         ensure_dashboard_visible(mid)
         ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/orchestra")
+    ensure_dashboard_visible("gpt-6.2-sol")
+    with pytest.raises(ValueError, match="disabled for agents"):
+        ensure_spawn_allowed("gpt-6.2-sol", role="worker", scope="/home/kesha/projects/orchestra")
 
     # Hub models open across non-Multicast projects (hub-gpt-6-luna & hub-*terra* banned by V-1318)
     for mid in (
@@ -192,4 +195,4 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
 
     monkeypatch.setattr(models, "is_provider_disabled", lambda p: p in {"codex", "openai"})
     with pytest.raises(ValueError, match="locally disabled"):
-        ensure_spawn_allowed("gpt-6.2-sol")
+        ensure_spawn_allowed("gpt-6-luna")
