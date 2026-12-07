@@ -129,7 +129,7 @@ class AcpProfile:
         self.loop = asyncio.get_running_loop()
         self.prompt_idle_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_IDLE_TIMEOUT", 600)
         self.prompt_max_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_MAX_TIMEOUT", 3600)
-        self.steer_first_response_timeout = _timeout_seconds("ORCHESTRA_ACP_STEER_FIRST_RESPONSE_TIMEOUT_S", 45)
+        self.steer_first_response_timeout = _timeout_seconds("ORCHESTRA_ACP_STEER_FIRST_RESPONSE_TIMEOUT_S", 180)
         self._prompt_deadlines: dict[str, tuple[asyncio.Timeout, float, bool]] = {}
         try:
             max_turns = max(0, int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "0")))
