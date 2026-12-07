@@ -366,6 +366,36 @@ SELECTABLE_MODEL_SPECS += tuple(
               default_agents=f"antigravity/{raw}" in ANTIGRAVITY_G1_AGENT_MODELS)
     for raw in ANTIGRAVITY_RAW_MODELS
 )
+SELECTABLE_MODEL_SPECS += (
+    ModelSpec(
+        id="opencode/subq-savant-1.4-free",
+        name="SubQ Savant 1.4 (4M Free)",
+        runtime="opencode",
+        provider="opencode",
+        context_length=4_000_000,
+        price_input=0.0,
+        price_output=0.0,
+        input_modalities=("text", "image"),
+    ),
+    ModelSpec(
+        id="opencode/deepseek-v4.1-flash-free",
+        name="DeepSeek V4.1 Flash (OpenCode Free)",
+        runtime="opencode",
+        provider="opencode",
+        context_length=128_000,
+        price_input=0.0,
+        price_output=0.0,
+    ),
+    ModelSpec(
+        id="opencode/hy4-flash-free",
+        name="Hy4 Flash (OpenCode Free)",
+        runtime="opencode",
+        provider="opencode",
+        context_length=128_000,
+        price_input=0.0,
+        price_output=0.0,
+    ),
+)
 
 MODELS: dict[str, str] = {}
 CONTEXT_LIMITS: dict[str, int] = {}
@@ -444,6 +474,10 @@ ALIASES = {
     "hubcarbon": "hub-gemini-4-carbon",
     "hubhydrogen": "hub-gemini-4-hydrogen",
     "hubgrok": "hub-grok-4.7",
+    "savant": "opencode/subq-savant-1.4-free",
+    "opencode-savant": "opencode/subq-savant-1.4-free",
+    "opencode-deepseek": "opencode/deepseek-v4.1-flash-free",
+    "opencode-hy4": "opencode/hy4-flash-free",
 }
 _GIGACHAT_ALIASES = {
     "gigachat": "GigaChat-2",
@@ -646,6 +680,15 @@ PROVIDER_METADATA: dict[str, ProviderMetadata] = {
         cache_ttl_seconds=0,
         cache_ttl_approximate=True,
         model_providers=("multicode",),
+    ),
+    "opencode": ProviderMetadata(
+        id="opencode",
+        title="OpenCode",
+        ui_provider="opencode",
+        cache_ttl_seconds=0,
+        cache_ttl_approximate=True,
+        legacy_model_prefixes=("opencode/",),
+        model_providers=("opencode",),
     ),
     "unknown": ProviderMetadata(
         id="unknown",
