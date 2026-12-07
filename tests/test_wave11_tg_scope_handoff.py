@@ -477,6 +477,15 @@ async def test_kesha_handoff_admission_and_cron_still_blocked(monkeypatch, tmp_p
             json={"scope": str(tmp_path), "message": "[от Кеши] Дайджест 3"},
         )
         assert r3.status_code == 200
+        # 2b. Valid Kesha handoff with short/mismatched scope alias (falls back via ensure_loaded_any) -> 200
+        r2b = await client.post(
+            "/api/sessions/seedon-orchestrator/send",
+            headers={**headers_ok, "X-Orchestra-Kesha-Handoff": "1"},
+            json={"scope": "seedon", "message": "Поручение через короткий scope", "channel": "kesha"},
+        )
+        assert r2b.status_code == 200, r2b.text
+        assert received[-1][2].origin == "user"
+        assert received[-1][2].subtype == "kesha_handoff"
 
         # 3. Ordinary cron/script with INTERNAL_TOKEN WITHOUT kesha signal -> STILL 403!
         r_cron = await client.post(
