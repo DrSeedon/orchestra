@@ -145,9 +145,10 @@ def test_t3_gates_are_wired_into_spawn_and_change_model():
 def test_sol_is_dashboard_selectable_but_closed_to_agents():
     from app.models import ensure_dashboard_visible, ensure_spawn_allowed, get_model_flags
 
-    assert get_model_flags("gpt-6.2-sol") == {"dashboard": True, "agents": True}
+    assert get_model_flags("gpt-6.2-sol") == {"dashboard": True, "agents": False}
     ensure_dashboard_visible("gpt-6.2-sol")
-    ensure_spawn_allowed("gpt-6.2-sol")
+    with pytest.raises(ValueError, match="disabled for agents"):
+        ensure_spawn_allowed("gpt-6.2-sol")
     with pytest.raises(ValueError, match="disabled for agents"):
         ensure_spawn_allowed("gpt-6.1-terra")
 

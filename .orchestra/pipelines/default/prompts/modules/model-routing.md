@@ -34,12 +34,12 @@ Use local Codex whenever a worker genuinely requires VPS state, credentials, mai
 tenders, 1C, local browser automation or scheduled checks:
 
 - `luna` (`gpt-6-luna`): frequent scheduled jobs, watchdogs (`*-cron`, `*-watch*`),
-  periodic digests, alerts, triage, data collection and small routine tasks outside
+  periodic digests, alerts, triage, data collection and local VPS tasks outside
   SkillCache. Set `model_reason` to the cron, watchdog or local-processing requirement.
-- `gpt-6.2-sol` (`medium`): default for complex local VPS work requiring VPS secrets,
-  state, tenders, mail, browser or local repo/service edits (high cache hit rate and
-  independent weekly quota). Send coding without VPS dependencies to the Hub (`hubsol`,
-  `hubastra`, `hubneon`).
+- **Local `gpt-6.2-sol` (`sol`) is banned for agent workers** (owner decision, 2026-12-07;
+  hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Send all Sol coding,
+  refactoring and engineering to the Hub (`hubsol` = `hub-gpt-6.2-sol`, `$0` local quota);
+  use `gpt-6-luna` for local VPS tasks.
 
 ### Local Antigravity · $100/month · 5× quota (orchestrators & Kesha priority)
 

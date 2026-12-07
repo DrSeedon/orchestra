@@ -66,7 +66,7 @@ RETIRED_SOL_ASTRA_IDS = frozenset({
 })
 
 MANUAL_ONLY_MODEL_IDS = frozenset({
-    "gpt-6.1-terra", "claude-haiku-5-5", "hub-claude-haiku-5-5",
+    "gpt-6.1-terra", "gpt-6.2-sol", "claude-haiku-5-5", "hub-claude-haiku-5-5",
     "hub-gemini-4-carbon", "hub-gemini-4-argon",
 })
 RETIRED_SELECTABLE_MODEL_IDS = frozenset({
@@ -124,7 +124,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         runtime="codex", provider="openai", context_length=258400,
     ),
     ModelSpec(id="gpt-6.2-sol", name="GPT-6.2 Sol", runtime="codex", provider="openai",
-              context_length=500000, price_input=2.0, price_output=10.0, default_agents=True),
+              context_length=500000, price_input=2.0, price_output=10.0, default_agents=False),
     ModelSpec(id="gpt-6.2-astra", name="GPT-6.2 Astra", runtime="codex", provider="openai",
               context_length=272000, price_input=8.0, price_output=40.0, default_agents=True),
     # Conservative Codex fallback, not the public API's 1.05M window. Native
@@ -1258,7 +1258,6 @@ HUB_ASTRA_MODEL = "hub-gpt-6.2-astra"
 HUB_LUNA_MODEL = "hub-gpt-6-luna"
 HUB_GROK_MODEL = "hub-grok-4.7"
 NATIVE_CODEX_AGENT_MODELS = frozenset({
-    "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6-luna",
     "gpt-5.3-codex-spark",
