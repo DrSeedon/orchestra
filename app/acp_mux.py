@@ -672,9 +672,14 @@ class Connection:
                     owner.cost_totals[sid] = 0.0
                 else:
                     if (owner.capabilities.get("sessionCapabilities") or {}).get("resume") is None:
-                        raise AcpSessionError("ACP resume unsupported")
+                        raise AcpSessionError("uncertain_session")
                     status = "resumed"
-                    result = await owner.request("session/resume", {**native_params, "sessionId": sid})
+                    try:
+                        result = await owner.request("session/resume", {**native_params, "sessionId": sid})
+                    except AcpRPCRejected as error:
+                        if error.code in (-32601, -32602):
+                            raise AcpSessionError("uncertain_session") from error
+                        raise
                     if result.get("sessionId", sid) != sid:
                         raise AcpSessionError("ACP resume identity mismatch")
                 owner.remember_model_state(sid, result)
