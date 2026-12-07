@@ -215,7 +215,8 @@ async def test_opencode_backend_streaming_resume_and_cleanup(monkeypatch, tmp_pa
 
     # Verify command & OPENCODE_CONFIG_CONTENT
     cmd, env = captured_calls[0]
-    assert cmd[:7] == [str(fake_bin), "run", "--pure", "--format", "json", "--auto", "-m"]
+    assert cmd[:9] == [str(fake_bin), "run", "--pure", "--format", "json", "--auto", "--dir", str(tmp_path), "-m"]
+    assert env["PWD"] == str(tmp_path)
     assert "opencode/subq-savant-1.4-free" in cmd
     assert "--variant" in cmd and "high" in cmd
     assert cmd[-2:] == ["--", "-leading-dash prompt"]

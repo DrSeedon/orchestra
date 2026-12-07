@@ -234,6 +234,8 @@ class OpenCodeBackend:
             "--format",
             "json",
             "--auto",
+            "--dir",
+            self.cwd,
             "-m",
             self.model,
         ]
@@ -246,6 +248,7 @@ class OpenCodeBackend:
 
     def _build_env(self) -> dict[str, str]:
         env = dict(os.environ)
+        env["PWD"] = self.cwd
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
             self._build_config_content(), ensure_ascii=False, separators=(",", ":")
         )
