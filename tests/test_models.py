@@ -90,6 +90,7 @@ def test_selectable_models_match_the_curated_catalog():
         "hub-claude-haiku-5-5", "hub-claude-sonnet-5-5", "hub-claude-opus-5-5",
         "hub-gpt-6-luna", "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-grok-4.7",
         "hub-gemini-4-neon", "hub-gemini-4-argon", "hub-gemini-4-carbon", "hub-gemini-4-hydrogen",
+        "opencode/subq-savant-1.4-free", "opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free",
     }
     # Antigravity (05.11.2026) and Gemini Web (05.11.2026) runtimes declare their own rows.
     from app.gemini_web_auth import MODELS as gemini_web_models

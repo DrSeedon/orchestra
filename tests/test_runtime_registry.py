@@ -49,8 +49,13 @@ def test_builtin_runtime_capabilities_are_explicit():
         "grok": False,
         "harness": False,
     }
-    with pytest.raises(ValueError, match="unknown agent runtime 'opencode'"):
-        get_runtime("opencode")
+    opencode = get_runtime("opencode").capabilities
+    assert opencode.event_stream == "per_turn"
+    assert opencode.hibernate is True
+    assert opencode.resume is True
+    assert opencode.model_retarget is True
+    with pytest.raises(ValueError, match="unknown agent runtime 'nonexistent-runtime'"):
+        get_runtime("nonexistent-runtime")
 
 
 
@@ -187,7 +192,7 @@ def test_builtin_runtime_cannot_be_overwritten_accidentally():
     original = get_runtime("codex")
     with pytest.raises(ValueError, match="already registered"):
         register_runtime(replace(original, factory=lambda _ctx: object()))
-    assert set(BUILTIN_RUNTIMES) == {"claude", "codex", "grok", "harness", "hub", "antigravity"}
+    assert set(BUILTIN_RUNTIMES) == {"claude", "codex", "grok", "harness", "hub", "antigravity", "opencode"}
 
 
 @pytest.mark.parametrize("runtime_id", ["claude", "codex", "grok", "harness"])

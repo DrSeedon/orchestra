@@ -382,7 +382,49 @@ async def _antigravity_readiness(context: RuntimeReadinessContext) -> RuntimeRea
     return await antigravity_readiness(context)
 
 
-BUILTIN_RUNTIMES = ("claude", "codex", "grok", "harness", "hub", "antigravity")
+def _opencode_factory(context: BackendBuildContext) -> BackendLike:
+    from app.backend_opencode import OpenCodeBackend
+
+    servers = {} if context.validation_profile else dict(context.mcp_servers)
+    if not context.validation_profile:
+        for name, cfg in _load_scope_mcp_servers(context.scope).items():
+            servers.setdefault(name, cfg)
+    return OpenCodeBackend(
+        model=context.model,
+        cwd=context.cwd,
+        system_prompt=context.system_prompt,
+        resume_session_id=context.resume_session_id,
+        mcp_servers=servers,
+        effort=context.effort,
+        context_limit=context.context_limit,
+        validation_profile=context.validation_profile,
+    )
+
+
+async def _opencode_readiness(context: RuntimeReadinessContext) -> RuntimeReadinessResult:
+    from app.backend_opencode import opencode_readiness
+    return await opencode_readiness(context)
+
+
+BUILTIN_RUNTIMES = ("claude", "codex", "grok", "harness", "hub", "antigravity", "opencode")
+
+register_runtime(RuntimeDefinition(
+    id="opencode",
+    capabilities=RuntimeCapabilities(
+        event_stream="per_turn",
+        mid_turn_inject=False,
+        reconnect=False,
+        hibernate=True,
+        process_liveness=True,
+        resume=True,
+        resume_across_models=True,
+        model_retarget=True,
+        automated_prompts=True,
+        subagents=False,
+    ),
+    factory=_opencode_factory,
+    readiness=_opencode_readiness,
+))
 
 register_runtime(RuntimeDefinition(
     id="antigravity",

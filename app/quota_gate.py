@@ -992,7 +992,7 @@ def _model_target(model: str) -> tuple[str, str | None, str]:
     resolved = resolve_model(model)
     runtime = backend_for_model(resolved)
     get_runtime(runtime)
-    if runtime in ("grok", "harness", "hub"):
+    if runtime in ("grok", "harness", "hub", "opencode"):
         return resolved, None, runtime
     if runtime == "claude":
         return resolved, "anthropic", runtime
