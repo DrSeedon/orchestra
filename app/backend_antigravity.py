@@ -1314,11 +1314,19 @@ class AntigravityBackend:
                 if external:
                     try:
                         await self._prepare_mux()
-                    except MuxRefused as exc:
-                        if not explicit or exc.code != "uncertain_session":
+                    except AcpSessionError as exc:
+                        if isinstance(exc, MuxRefused) and exc.code == "uncertain_session":
+                            # V-1324: every input here already passed ensure_interactive_input
+                            # (user, verified child/peer/bg/restart), so any verified turn may
+                            # self-recover a quarantined session into a fresh native session.
+                            fresh_context = self._recovery_context(message, event_id)
+                            await self._prepare_mux(new=True)
+                        elif "ACP mux is unavailable" in str(exc):
+                            # Seamless 1-shot retry before any prompt is written (e.g. during a brief mux restart).
+                            await asyncio.sleep(2.5)
+                            await self._prepare_mux()
+                        else:
                             raise
-                        fresh_context = self._recovery_context(message, event_id)
-                        await self._prepare_mux(new=True)
                     mcp_server_name = self._mux_lease.get("mcpServerName")
                 else:
                     async with self._owner._setup_lock:
