@@ -1465,6 +1465,13 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                         ),
                         None,
                     )
+                    if _live_target is None and req.scope:
+                        _live_by_name = [
+                            x for x in _live.values()
+                            if getattr(x, "name", None) == name
+                        ]
+                        if len(_live_by_name) == 1:
+                            _live_target = _live_by_name[0]
                     _row_target = (
                         await asyncio.to_thread(get_session_by_name, name, req.scope)
                         if req.scope else None
@@ -1473,8 +1480,15 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                         _all_rows = await asyncio.to_thread(get_all_sessions)
                         _matches = [
                             r for r in _all_rows
-                            if r.get("name") == name and (not req.scope or r.get("scope") == req.scope)
+                            if r.get("name") == name
+                            and r.get("status") != "archived"
+                            and (not req.scope or r.get("scope") == req.scope)
                         ]
+                        if not _matches and req.scope:
+                            _matches = [
+                                r for r in _all_rows
+                                if r.get("name") == name and r.get("status") != "archived"
+                            ]
                         if len(_matches) == 1:
                             _row_target = _matches[0]
                     _target_is_orch = bool(
