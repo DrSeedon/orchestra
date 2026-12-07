@@ -82,3 +82,14 @@ def test_telegram_prefix_generation_and_display():
     assert _format_user_message_log(row, "orch") == "👤\nграфики"
     row["ts"] = "2026-12-05T12:00:00+00:00"
     assert user_message_display_content(row) == "графики"
+
+
+def test_bridge_user_message_folded_as_internal_chatter():
+    from app.tg_bridge import _incoming_message_parts, _is_internal_chatter
+
+    row = _log("[Бобик] req_id=bobik-123 JSON payload", "2026-12-07T04:43:00+00:00")
+    row["origin_detail"] = {"senders": ["bridge"], "subtype": "bridge"}
+    header, body = _incoming_message_parts(row, "seedon-orchestrator")
+    assert header == "🔌 bridge → seedon-orchestrator"
+    assert _is_internal_chatter(row, header) is True
+    assert "bobik-123" in body

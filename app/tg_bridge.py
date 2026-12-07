@@ -84,6 +84,8 @@ def _incoming_message_parts(log: dict, target_name: str) -> tuple[str | None, st
     content = user_message_display_content(log)
     if subtype in {"kesha_handoff", "kesha_worker"}:
         return f"🦜 kesha → {target_name}", content
+    if subtype == "bridge":
+        return f"🔌 bridge → {target_name}", content
     if origin == "user":
         return None, content
     label = ", ".join(str(sender) for sender in senders)
