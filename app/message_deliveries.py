@@ -1496,8 +1496,9 @@ def ensure_waiting_next_turn_mailbox_copies(target_session_id: str) -> int:
             if exists:
                 continue
             provenance = MessageProvenance.from_storage(row["origin"],row["origin_detail"])
+            body = row["rendered_message"] if _is_cron_delivery(row, provenance) else row["message"]
             mailbox.enqueue_event(row["target_name"],row["target_scope"],row["source_name"],
-                row["message"], provenance=MessageProvenance(
+                body, provenance=MessageProvenance(
                     provenance.origin, provenance.senders, "direct_message_recovery",row["delivery_id"]),
                 _connection=connection)
             repaired += 1

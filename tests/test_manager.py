@@ -86,6 +86,35 @@ class TestCreateSession:
         gate.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_sub_orchestrator_reports_to_parent_after_create_and_reload(
+        self, mgr, configured_hub, monkeypatch,
+    ):
+        from app.db import get_session
+        from app.quota_gate import QuotaGateError
+        from tests.test_session import _quota_decision
+
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "codex")
+        root = await mgr.create_session(
+            name="ceo", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]", role="orchestrator",
+        )
+        child = await mgr.create_session(
+            name="cto", scope=root.scope, cwd="/tmp", model="hubsol",
+            role="sub-orchestrator", parent_name=root.name,
+        )
+        assert root.on_idle is root.on_turn_blocked is None
+        assert child.on_idle and child.on_turn_blocked
+        assert mgr._find_orchestrator_name(root.scope) == root.name
+
+        monkeypatch.setattr(mgr, "send", AsyncMock())
+        reloaded = await mgr._load_from_db(get_session(child.id))
+        assert reloaded.on_idle and reloaded.on_turn_blocked
+        error = QuotaGateError(_quota_decision("blocked", model=child.model))
+        await reloaded.on_turn_blocked(reloaded, error, 2)
+        mgr.send.assert_awaited_once()
+        assert mgr.send.await_args.args[0] == root.id
+        assert mgr.send.await_args.kwargs["provenance"].subtype == "quota_blocked"
+
+    @pytest.mark.asyncio
     async def test_explicit_task_binding_is_role_independent(
         self, mgr, tmp_path, monkeypatch,
     ):

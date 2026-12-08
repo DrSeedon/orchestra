@@ -1,4 +1,4 @@
-"""02.11 «Codex stable and sharp like Claude»: a Codex orchestrator's running turn.
+"""Orchestrator turn-end holds; Codex retains its original age/count escapes.
 
 1: background / cron input waits for turn end across age/count escapes; worker
    reports retain their escalation/age/count escapes. Owner input still steers.
@@ -8,6 +8,7 @@ No provider CLI, no live DB: every database is a tmp file.
 """
 import asyncio
 from datetime import datetime, timezone
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -29,6 +30,7 @@ def tmp_db(tmp_path, monkeypatch):
     db.init_db()
     monkeypatch.setattr(deliveries, "ensure_target_runner", lambda _target: None)
     monkeypatch.setattr(deliveries, "notify_message_delivery_failure", AsyncMock())
+    monkeypatch.setattr("app.provider_safety.get_antigravity_cooldown", lambda: None)
     yield
     for session in _SESSIONS:
         _close(session)
@@ -42,19 +44,26 @@ def _session(backend_type="codex", *, role="orchestrator"):
     session = AgentSession(
         id=f"hold-{backend_type}-{role}", name=f"hold-{backend_type}-{role}",
         scope="/repo", cwd="/repo", role=role, backend_type=backend_type,
-        model="gpt-6.1-sol" if backend_type == "codex" else "claude-sonnet-5-5[1m]",
+        model={"codex": "gpt-6.2-sol", "claude": "claude-sonnet-5-5[1m]",
+               "antigravity": "antigravity/gemini-4-neon-medium"}[backend_type],
         created_at=datetime.now(timezone.utc),
     )
-    db.save_session({
+    row = {
         "id": session.id, "name": session.name, "scope": session.scope,
         "cwd": session.cwd, "model": session.model, "system_prompt": "",
         "status": "running", "session_id": None, "cost_usd": 0.0,
         "worktree_path": "", "branch": "", "is_orchestrator": role == "orchestrator",
         "color": "", "created_at": session.created_at.isoformat(), "finished_at": None,
-    })
+    }
+    db.save_session(row)
+    if backend_type == "antigravity":
+        db.save_session({
+            **row, "id": "worker-a", "name": "worker-a", "is_orchestrator": False,
+            "parent_id": session.id, "parent_name": session.name,
+        })
     session._log = MagicMock()
     session._persist = MagicMock()
-    backend = MagicMock(send=AsyncMock(), active_turn_id="turn-running")
+    backend = MagicMock(send=AsyncMock(), wait_for_submission=AsyncMock(), active_turn_id="turn-running")
     backend.deferred_interrupt_pending = False
     session._backend = backend
     session._ensure_backend = AsyncMock(return_value=backend)
@@ -82,7 +91,14 @@ def _statuses(session):
 
 
 def _steered(session):
-    return [c.args[0] for c in session._backend.send.await_args_list]
+    return [str(c.args[0]) for c in session._backend.send.await_args_list]
+
+
+def _current_input(session):
+    sent, = _steered(session)
+    if "<current-user-message>" in sent:
+        return sent.split("<current-user-message>\n", 1)[1].split("\n</current-user-message>", 1)[0]
+    return sent
 
 
 class _Manager:
@@ -139,8 +155,9 @@ async def _end_turn(session, *, stopped=False):
 # ── 1: held for the turn end ──
 
 @pytest.mark.asyncio
-async def test_worker_messages_wait_for_the_turn_end_and_go_out_once_together(tmp_db):
-    session = _session()
+@pytest.mark.parametrize("backend_type", ["codex", "claude", "antigravity"])
+async def test_worker_messages_wait_for_the_turn_end_and_go_out_once_together(tmp_db, backend_type):
+    session = _session(backend_type)
 
     await _deliver(session, IDS[0], "first report")
     await _deliver(session, IDS[1], "second report")
@@ -174,15 +191,17 @@ async def test_worker_messages_wait_for_the_turn_end_and_go_out_once_together(tm
 
 
 @pytest.mark.asyncio
-async def test_background_result_is_held_durably_and_delivered_at_the_turn_end(tmp_db):
-    session = _session()
+@pytest.mark.parametrize("backend_type", ["codex", "claude"])
+async def test_background_result_is_held_durably_and_delivered_at_the_turn_end(tmp_db, backend_type):
+    session = _session(backend_type)
 
     assert await session.send("[Background job done] tests passed", provenance=BG) is None
 
     session._backend.send.assert_not_awaited()
     rows = mailbox.pending(session.name, session.scope)
-    assert [(r["body"], r["provenance"].subtype, r["provenance"].ref) for r in rows] == [
-        ("[Background job done] tests passed", "codex_turn_end_hold", "done"),
+    assert [(r["body"], r["provenance"].subtype, r["provenance"].ref,
+             r["provenance"].orig_subtype) for r in rows] == [
+        ("[Background job done] tests passed", "codex_turn_end_hold", "job-1", "done"),
     ]
     assert await _end_turn(session) == 1
     assert _steered(session) == ["[from:job-1] [Background job done] tests passed"]
@@ -310,9 +329,9 @@ async def test_age_timer_of_a_finished_turn_does_nothing(tmp_db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend_type,role", [("codex", "worker"), ("claude", "orchestrator")])
-async def test_workers_and_claude_keep_steering(tmp_db, backend_type, role):
-    session = _session(backend_type, role=role)
+@pytest.mark.parametrize("backend_type", ["codex", "claude"])
+async def test_workers_keep_steering(tmp_db, backend_type):
+    session = _session(backend_type, role="worker")
 
     await _deliver(session, IDS[0], "report")
     await session.send("bg result", provenance=BG)
@@ -324,8 +343,85 @@ async def test_workers_and_claude_keep_steering(tmp_db, backend_type, role):
 
 
 @pytest.mark.asyncio
-async def test_cron_is_held_with_its_rendered_body(tmp_db):
-    session = _session()
+@pytest.mark.parametrize("backend_type", ["claude", "antigravity"])
+async def test_owner_and_blocker_steer_without_flushing_ordinary_reports(tmp_db, backend_type):
+    session = _session(backend_type)
+    session._turn_start -= TURN_END_HOLD_MAX_TURN_SECONDS + 1
+    await _deliver(session, IDS[0], "routine report")
+    assert not session.spawned  # No timer steers a held block for these runtimes.
+    await session.send("owner message", provenance=USER)
+    await _deliver(session, IDS[1], "need a decision", kind="blocked")
+
+    assert _steered(session) == ["owner message", "[from:worker-a] need a decision"]
+    assert deliveries._row(IDS[0])["state"] == "WAITING_NEXT_TURN"
+    assert len(mailbox.pending(session.name, session.scope)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_type", ["claude", "antigravity"])
+async def test_mailbox_drain_defers_if_a_new_turn_won_the_race(tmp_db, backend_type):
+    session = _session(backend_type)
+    await _deliver(session, IDS[0], "routine report")
+    queued = mailbox.claim(session.name, session.scope)
+    await session._turns._deliver_mailbox(queued)
+
+    session._backend.send.assert_not_awaited()
+    assert mailbox.pending(session.name, session.scope)[0]["claimed_at"] is None
+    assert await _end_turn(session) == 1
+    assert _steered(session) == ["[from:worker-a] routine report"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_type", ["claude", "antigravity"])
+async def test_stop_does_not_start_a_mailbox_turn(tmp_db, backend_type):
+    session = _session(backend_type)
+    await _deliver(session, IDS[0], "routine report")
+    assert await _end_turn(session, stopped=True) == 0
+    assert session._turns.mailbox_held_by_stop()
+    session._backend.send.assert_not_awaited()
+
+    await session.send("owner after stop", provenance=USER)
+    assert _current_input(session) == "owner after stop"
+    assert not session._turns.mailbox_held_by_stop()
+    assert await _end_turn(session) == 1
+    assert _current_input(session) == "[from:worker-a] routine report"
+
+
+def _agy_job(session, job_id, job_type, status):
+    db.bg_save_job({
+        "id": job_id, "type": job_type, "status": status, "message": "",
+        "config": json.dumps({"_creator_session_id": session.id}),
+        "target_session_id": session.id, "target_name": session.name, "target_scope": session.scope,
+        "created_by_name": session.name, "created_at": session.created_at.isoformat(),
+        "expires_at": "2099-01-01T00:00:00+00:00", "trigger_at": None, "last_output": "",
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_antigravity_background_job_replay_rechecks_ownership(tmp_db, revoked):
+    session = _session("antigravity")
+    _agy_job(session, "job-1", "run", "triggered")
+    provenance = MessageProvenance("background_task", ("job-1",), "completed", "job-1")
+    await session.send("tests passed", provenance=provenance)
+    session._backend.send.assert_not_awaited()
+
+    if revoked:
+        with db._conn() as connection:
+            connection.execute("UPDATE bg_jobs SET target_session_id='other' WHERE id='job-1'")
+    assert await _end_turn(session) == 1
+    assert _steered(session) == ([] if revoked else ["[from:job-1] tests passed"])
+    assert mailbox.pending(session.name, session.scope) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_type,recover", [
+    ("codex", False), ("antigravity", False), ("antigravity", True),
+])
+async def test_cron_is_held_with_its_rendered_body(tmp_db, backend_type, recover):
+    session = _session(backend_type)
+    if backend_type == "antigravity":
+        _agy_job(session, "job-c", "cron", "active")
     provenance = MessageProvenance(
         origin="background_task", senders=("job-c",), subtype="cron", ref="job-c",
     )
@@ -339,10 +435,16 @@ async def test_cron_is_held_with_its_rendered_body(tmp_db):
     await deliveries.run_target_message_deliveries(session.id, manager=_Manager(session))
 
     session._backend.send.assert_not_awaited()
+    if recover:
+        # Rebuild a missing mailbox copy from the original durable receipt.
+        with db._conn() as connection:
+            connection.execute("DELETE FROM mailbox")
+        assert deliveries.ensure_waiting_next_turn_mailbox_copies(session.id) == 1
     assert [r["body"] for r in mailbox.pending(session.name, session.scope)] == [
         "[Cron command matched] check",
     ]
     assert await _end_turn(session) == 1
+    assert _current_input(session) == "[from:job-c] [Cron command matched] check"
     assert deliveries._row(IDS[5])["state"] == "SUBMITTED"
 
 

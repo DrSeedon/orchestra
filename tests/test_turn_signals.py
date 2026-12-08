@@ -104,8 +104,14 @@ async def _settle(session):
 
 
 @pytest.mark.asyncio
-async def test_unreported_clean_end_wakes_parent_once_even_if_noticed_twice(world):
+@pytest.mark.parametrize("role", ["worker", "sub-orchestrator"])
+async def test_unreported_clean_end_wakes_parent_once_even_if_noticed_twice(world, role):
+    # Another project's same-named sub-orchestrator must not own this signal.
+    world["manager"].sessions["foreign"] = AgentSession(
+        id="foreign", name="w1", scope="/other", cwd="/other", role=role,
+    )
     s = _session(world)
+    s.role = role
     s._turns.fire_auto_report()
     await _settle(s)
     s._turns.fire_auto_report()  # a second code path noticing the same turn
@@ -117,8 +123,10 @@ async def test_unreported_clean_end_wakes_parent_once_even_if_noticed_twice(worl
 
 
 @pytest.mark.asyncio
-async def test_explicit_done_gives_no_extra_wake(world):
+@pytest.mark.parametrize("role", ["worker", "sub-orchestrator"])
+async def test_explicit_done_gives_no_extra_wake(world, role):
     s = _session(world)
+    s.role = role
     s._did_report = True
     s._turns.fire_auto_report()
     await _settle(s)
@@ -128,8 +136,10 @@ async def test_explicit_done_gives_no_extra_wake(world):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["listener_died", "continuation_failed", "failed_turn_end"])
-async def test_every_abnormal_ending_wakes_parent_exactly_once(world, ending):
+@pytest.mark.parametrize("role", ["worker", "sub-orchestrator"])
+async def test_every_abnormal_ending_wakes_parent_exactly_once(world, ending, role):
     s = _session(world)
+    s.role = role
     if ending == "listener_died":
         s._finish_failed_running_turn("listen task exception: boom")
     elif ending == "continuation_failed":
