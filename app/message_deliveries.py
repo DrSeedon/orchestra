@@ -1330,6 +1330,51 @@ def _failure_notice(delivery_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def has_verified_delivery_failure(
+    source_session_id: str,
+    delivery_id: str,
+    *,
+    target_name: str | None = None,
+    target_scope: str | None = None,
+) -> bool:
+    """Verify a durable failed delivery owned by source_session_id for Antigravity admission."""
+    if not isinstance(source_session_id, str) or not source_session_id:
+        return False
+    if not isinstance(delivery_id, str) or not delivery_id:
+        return False
+    with db._conn() as connection:
+        row = connection.execute(
+            """SELECT s.name, s.scope FROM message_deliveries d
+               JOIN sessions s ON s.id = d.source_session_id
+               WHERE d.delivery_id = ?
+                 AND d.source_session_id = ?
+                 AND d.origin = 'agent'
+                 AND d.state IN ('FAILED_BEFORE_SUBMIT', 'DELIVERY_UNKNOWN_ORPHANED')
+                 AND s.status != 'archived'
+               LIMIT 1""",
+            (delivery_id, source_session_id),
+        ).fetchone()
+        if row is None:
+            row = connection.execute(
+                """SELECT s.name, s.scope FROM initial_deliveries d
+                   JOIN sessions s ON s.name = d.sender AND s.scope = d.scope
+                   WHERE d.delivery_id = ?
+                     AND s.id = ?
+                     AND d.origin = 'agent'
+                     AND d.state IN ('FAILED_BEFORE_SUBMIT', 'DELIVERY_UNKNOWN')
+                     AND s.status != 'archived'
+                   LIMIT 1""",
+                (delivery_id, source_session_id),
+            ).fetchone()
+    if row is None:
+        return False
+    if target_name and row["name"] != target_name:
+        return False
+    if target_scope and row["scope"] != target_scope:
+        return False
+    return True
+
+
 async def notify_message_delivery_failure(delivery_id: str, manager=None) -> None:
     """Drain one durable failure notice; its stable log event prevents restart duplicates."""
     current = _failure_notice(delivery_id)

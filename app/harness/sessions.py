@@ -7,6 +7,7 @@ off on disk so the next append starts on a clean line.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -36,6 +37,11 @@ class SessionStore:
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def transcript_dir(self) -> Path:
+        """Dedicated directory; never share transcript.json across session IDs."""
+        return self._dir / self.session_id
 
     def _ensure_open(self) -> None:
         if self._fh is None:
@@ -171,3 +177,186 @@ class SessionStore:
                 finally:
                     self._fh.close()
                     self._fh = None
+
+
+def _transcript_bytes(messages: list[dict]) -> bytes:
+    return (json.dumps(messages, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".transcript-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def validate_transcript(messages: object) -> None:
+    """Validate the harness's stored OpenAI text-message format, not provider wire blocks."""
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("expected a nonempty message list")
+    pending: set[str] = set()
+    seen_conversation = False
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") not in ("system", "user", "assistant", "tool"):
+            raise ValueError("invalid message role")
+        role = msg["role"]
+        content = msg.get("content")
+        allowed = {"role", "content"}
+        if role == "assistant":
+            allowed |= {"tool_calls", "reasoning_details"}
+        elif role == "tool":
+            allowed.add("tool_call_id")
+        if set(msg) - allowed or "content" not in msg:
+            raise ValueError("invalid message fields")
+        if role == "system":
+            if seen_conversation:
+                raise ValueError("system messages must precede conversation")
+        else:
+            seen_conversation = True
+        if role == "tool":
+            call_id = msg.get("tool_call_id")
+            if not isinstance(call_id, str) or call_id not in pending:
+                raise ValueError("orphaned or duplicate tool result")
+            pending.remove(call_id)
+        elif pending:
+            raise ValueError("tool results must immediately follow all assistant calls")
+        calls = msg.get("tool_calls", [])
+        if not isinstance(calls, list):
+            raise ValueError("invalid tool_calls")
+        if not isinstance(content, str) and not (role == "assistant" and content is None and calls):
+            raise ValueError("invalid message content")
+        if "reasoning_details" in msg and not isinstance(msg["reasoning_details"], list):
+            raise ValueError("invalid reasoning_details")
+        for call in calls:
+            if not isinstance(call, dict) or call.get("type") != "function":
+                raise ValueError("invalid tool call")
+            call_id = call.get("id")
+            fn = call.get("function")
+            if (not isinstance(call_id, str) or not call_id or call_id in pending
+                    or not isinstance(fn, dict) or not isinstance(fn.get("name"), str)
+                    or not fn["name"] or not isinstance(fn.get("arguments"), str)):
+                raise ValueError("invalid or duplicate tool call")
+            try:
+                args = json.loads(fn["arguments"])
+            except ValueError as exc:
+                raise ValueError("invalid tool arguments JSON") from exc
+            if not isinstance(args, dict):
+                raise ValueError("tool arguments must be an object")
+            pending.add(call_id)
+    if pending:
+        raise ValueError("missing tool results")
+
+
+class EditableTranscript:
+    """Session-private editable projection of canonical history.
+
+    The published snapshot is the SHA baseline and records the exact prefix the
+    editor saw. last_good records ONLY a successful LLM request's durable history.
+    A candidate is transactional until that request succeeds; the in-memory
+    rollback includes any newer messages not present in the published file.
+    """
+
+    def __init__(self, session_dir: str | Path):
+        self.path = Path(session_dir).resolve() / "transcript.json"
+        self.last_good = self.path.parent / ".state" / "transcript.last_good.json"
+        self.published = self.path.parent / ".state" / "transcript.published.json"
+        self.rollback: list[dict] | None = None
+
+    @staticmethod
+    def _sha(data: bytes) -> bytes:
+        return hashlib.sha256(data).digest()
+
+    def publish(self, history: list[dict]) -> None:
+        data = _transcript_bytes(history)
+        if (self.published.is_file() and not self.has_edit()
+                and self.published.read_bytes() == data):
+            return
+        _atomic_bytes(self.path, data)
+        _atomic_bytes(self.published, data)
+
+    def has_edit(self) -> bool:
+        if not self.published.exists():
+            return False
+        if self.path.is_symlink() or not self.path.is_file():
+            return True
+        return self._sha(self.path.read_bytes()) != self._sha(self.published.read_bytes())
+
+    def prepare(self, history: list[dict]) -> tuple[bool, str]:
+        """Adopt an edited prefix, leaving the unedited suffix (e.g. this tool batch) intact."""
+        if not self.published.exists():
+            return False, ""
+        try:
+            base_bytes = self.published.read_bytes()
+            if self.path.is_symlink() or not self.path.is_file():
+                raise ValueError("transcript must be a regular file")
+            edited_bytes = self.path.read_bytes()
+            if self._sha(edited_bytes) == self._sha(base_bytes):
+                return False, ""
+            base = json.loads(base_bytes)
+            edited = json.loads(edited_bytes)
+            validate_transcript(edited)
+            # System instructions are not stale context. Keep the current system prompt,
+            # which the backend may have refreshed between turns.
+            systems = lambda items: [m for m in items if m["role"] == "system"]
+            conversation = lambda items: [m for m in items if m["role"] != "system"]
+            if systems(edited) != systems(base):
+                raise ValueError("system instructions cannot be edited")
+            old = conversation(base)
+            current = conversation(history)
+            if current[:len(old)] != old:
+                raise ValueError("edited snapshot no longer matches current history")
+            candidate = systems(history) + conversation(edited) + current[len(old):]
+            validate_transcript(candidate)
+            _transcript_bytes(candidate)  # reject non-finite values before any request
+            # Deep independent copy: later context compaction or tool mutation cannot
+            # corrupt rollback. Prefer last_good and retain messages appended since it.
+            self.rollback = self._safe_history(history)
+            history[:] = candidate
+            return True, ""
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            history[:] = self._safe_history(history)
+            self.publish(history)
+            reason = str(exc) if isinstance(exc, ValueError) else "unreadable transcript"
+            return False, f"[harness] transcript edit reverted: {(reason.splitlines() or ['invalid transcript'])[0][:160]}"
+
+    def _safe_history(self, history: list[dict]) -> list[dict]:
+        # The current canonical history is never edited in place by the model.
+        # Reconstruct from the last successful request plus newer entries when
+        # possible; context compaction or a refreshed system prompt can legitimately
+        # make the canonical prefix differ from the checkpoint.
+        if self.last_good.exists():
+            try:
+                good = json.loads(self.last_good.read_bytes())
+                validate_transcript(good)
+            except (OSError, ValueError):
+                pass  # canonical in-memory history remains available
+            else:
+                if history[:len(good)] == good:
+                    return json.loads(_transcript_bytes(good + history[len(good):]))
+        return json.loads(_transcript_bytes(history))
+
+    def reject(self, history: list[dict]) -> None:
+        if self.rollback is not None:
+            history[:] = self.rollback
+            self.rollback = None
+
+    def accept(self, history: list[dict]) -> None:
+        data = _transcript_bytes(history)
+        was_edited = self.rollback is not None
+        _atomic_bytes(self.last_good, data)
+        self.rollback = None
+        # If no edit was pending, the model already saw the published file.
+        # Do not overwrite an edit that arrived during a streaming request.
+        if was_edited or not self.has_edit():
+            self.publish(history)

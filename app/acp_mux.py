@@ -31,7 +31,7 @@ if __name__ == "__main__":
 from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_acp_mux_enabled
 from app.backend_antigravity import _cumulative_value
 from app.antigravity_acp import (
-    AcpError, AcpRPCRejected, AcpSessionError, cached_profile, get_profile, select_model,
+    AcpCancelledAfterDeadline, AcpError, AcpRPCRejected, AcpSessionError, cached_profile, get_profile, select_model,
 )
 from app.native_requests import bind_session, profile_epoch
 from app.provider_safety import record_provider_activity, verify_provider_egress
@@ -412,6 +412,15 @@ def _reserve_turn(home, event_id, origin, *, owner, sid):
         conn.close()
 
 
+_UNSET = object()
+
+
+def _sid_hash(sid: str | None) -> str:
+    if not isinstance(sid, str) or not sid:
+        return "none"
+    return hashlib.sha256(sid.encode()).hexdigest()[:12]
+
+
 def _step_ledger(home):
     path = home / ".acp-mux-steps.sqlite3"
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -419,25 +428,123 @@ def _step_ledger(home):
     return sqlite3.connect(path, timeout=1)
 
 
-def _record_step(home, epoch, sid, step=None, *, terminal=False):
+def _ensure_steps_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS steps (
+        epoch TEXT NOT NULL, sid TEXT NOT NULL, app_sid TEXT NOT NULL,
+        logical_id TEXT NOT NULL, step_id TEXT NOT NULL, generation TEXT NOT NULL,
+        terminal INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (epoch, app_sid, step_id)
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS unsettled ON steps (epoch, sid) WHERE terminal=0")
+
+
+def _record_step(home, epoch, sid, step=None, *, terminal=False, generation=_UNSET):
     with closing(_step_ledger(home)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS steps (
-            epoch TEXT NOT NULL, sid TEXT NOT NULL, app_sid TEXT NOT NULL,
-            logical_id TEXT NOT NULL, step_id TEXT NOT NULL, generation TEXT NOT NULL,
-            terminal INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (epoch, app_sid, step_id)
-        )""")
-        db.execute("CREATE INDEX IF NOT EXISTS unsettled ON steps (epoch, sid) WHERE terminal=0")
+        _ensure_steps_schema(db)
         if step is None:
-            if db.execute("SELECT 1 FROM steps WHERE epoch=? AND sid=? AND terminal=0",
-                          (epoch, sid)).fetchone():
-                raise AcpSessionError("uncertain_session")
+            if generation is _UNSET:
+                if db.execute("SELECT 1 FROM steps WHERE epoch=? AND sid=? AND terminal=0",
+                              (epoch, sid)).fetchone():
+                    raise AcpSessionError("uncertain_session")
+            elif generation is None:
+                settled = db.execute(
+                    "UPDATE steps SET terminal=1 WHERE epoch=? AND sid=? AND terminal=0",
+                    (epoch, sid),
+                ).rowcount
+                if settled:
+                    logger.info(
+                        "ACP mux settled %d stale dead-generation step(s) sid_hash=%s",
+                        settled, _sid_hash(sid),
+                    )
+            else:
+                settled = db.execute(
+                    "UPDATE steps SET terminal=1 WHERE epoch=? AND sid=? AND terminal=0 AND generation != ?",
+                    (epoch, sid, generation),
+                ).rowcount
+                if settled:
+                    logger.info(
+                        "ACP mux settled %d stale step(s) from prior generation sid_hash=%s live_gen=%s",
+                        settled, _sid_hash(sid), str(generation)[:12],
+                    )
+                if db.execute(
+                    "SELECT 1 FROM steps WHERE epoch=? AND sid=? AND terminal=0 AND generation=?",
+                    (epoch, sid, generation),
+                ).fetchone():
+                    raise AcpSessionError("uncertain_session")
         elif terminal:
             db.execute("UPDATE steps SET terminal=1 WHERE epoch=? AND sid=? AND app_sid=? AND step_id=?",
                        (epoch, sid, step[0], step[2]))
         elif db.execute("INSERT OR IGNORE INTO steps VALUES (?, ?, ?, ?, ?, ?, 0)",
                         (epoch, sid, *step)).rowcount != 1:
             raise AcpSessionError("ACP step was already submitted")
+
+
+def _settle_sid_steps(home, epoch, sid, *, generation=None) -> int:
+    try:
+        with closing(_step_ledger(home)) as db, db:
+            _ensure_steps_schema(db)
+            if generation is None:
+                cur = db.execute(
+                    "UPDATE steps SET terminal=1 WHERE epoch=? AND sid=? AND terminal=0",
+                    (epoch, sid),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE steps SET terminal=1 WHERE epoch=? AND sid=? AND generation=? AND terminal=0",
+                    (epoch, sid, generation),
+                )
+            return cur.rowcount
+    except sqlite3.Error as exc:
+        logger.warning(
+            "ACP mux step ledger reason=sqlite_error action=settle sid_hash=%s err=%s",
+            _sid_hash(sid), exc,
+        )
+        return 0
+
+
+def _settle_dead_generation_steps(home, epoch, *, live_generation=None) -> int:
+    path = home / ".acp-mux-steps.sqlite3"
+    if not path.exists():
+        return 0
+    try:
+        with closing(_step_ledger(home)) as db, db:
+            _ensure_steps_schema(db)
+            if live_generation is None:
+                cur = db.execute(
+                    "UPDATE steps SET terminal=1 WHERE epoch=? AND terminal=0",
+                    (epoch,),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE steps SET terminal=1 WHERE epoch=? AND terminal=0 AND generation != ?",
+                    (epoch, live_generation),
+                )
+            return cur.rowcount
+    except sqlite3.Error as exc:
+        logger.warning(
+            "ACP mux step ledger reason=sqlite_error action=settle_dead_gen err=%s",
+            exc,
+        )
+        return 0
+
+
+def _attach_late_terminal_hook(owner) -> None:
+    if getattr(owner, "_mux_late_terminal_hooked", False):
+        return
+    add_cb = getattr(owner, "add_late_terminal_callback", None)
+    if not callable(add_cb):
+        return
+
+    def _on_late_terminal(prof, sid, generation):
+        settled = _settle_sid_steps(prof.home, prof.epoch, sid, generation=generation)
+        if settled:
+            logger.info(
+                "ACP mux settled %d step(s) on late terminal sid_hash=%s gen=%s",
+                settled, _sid_hash(sid), str(generation)[:12],
+            )
+
+    add_cb(_on_late_terminal)
+    owner._mux_late_terminal_hooked = True
 
 
 _PERMISSION_CANCELLED = {"outcome": {"outcome": "cancelled"}}
@@ -635,13 +742,18 @@ class Connection:
         owner = self.owner = get_profile(self.home)
         lock = owner.session_lock(sid) if self.version == 2 and sid is not None else nullcontext()
         async with lock, owner._setup_lock:
+            dead_transport = bool(owner.failure) or (
+                owner.process is not None and owner.process.returncode is not None
+            )
             if self.version == 2:
                 self._check_v2_ready(owner)
+                _attach_late_terminal_hook(owner)
                 if sid is not None:
-                    _record_step(self.home, owner.epoch, sid)
+                    live_generation = None if dead_transport else owner.transport_generation
+                    _record_step(self.home, owner.epoch, sid, generation=live_generation)
             if sid is not None:
                 bind_session(owner, sid, owner_id, resume=True)
-                if sid in owner.uncertain_sessions:
+                if not dead_transport and sid in owner.uncertain_sessions:
                     raise AcpSessionError("uncertain_session")
                 if sid in owner.mux_leases:
                     raise AcpSessionError("ACP session busy")
@@ -1098,6 +1210,8 @@ class Connection:
                 self.turn_output_chars = self.turn_thinking_chars = self.turn_tool_calls = 0
                 baseline_known = sid in owner.usage_totals
                 record_provider_activity("antigravity")
+                settle_dead = False
+                cancelling = False
                 try:
                     result = await owner.request(
                         "session/prompt", {"sessionId": sid, "prompt": blocks},
@@ -1105,15 +1219,44 @@ class Connection:
                         steered=params.get("steered", False),
                     )
                     terminal = True
-                except AcpRPCRejected:
+                except (AcpRPCRejected, AcpCancelledAfterDeadline):
                     terminal = True
+                    raise
+                except AcpSessionError as exc:
+                    if getattr(exc, "terminal_confirmed", False):
+                        terminal = True
+                    raise
+                except asyncio.CancelledError:
+                    cancelling = True
+                    draining = self.mux is not None and self.mux.draining
+                    dead_gen = (
+                        bool(owner.failure)
+                        or owner.process is None
+                        or owner.process.returncode is not None
+                        or owner.transport_generation != self.prompt_generation
+                    )
+                    if draining or dead_gen:
+                        settle_dead = True
+                    logger.warning(
+                        "ACP mux run_v2_prompt cancelled reason=%s sid_hash=%s step_id=%s intent=%s submitted=%s settle_dead=%s",
+                        "drain_cancelled" if draining else ("transport_eof" if dead_gen else "cancelled"),
+                        _sid_hash(sid), step[2], intent, self.submitted.is_set(), settle_dead,
+                    )
                     raise
                 finally:
                     self._revoke_grant()
                     self._cancel_callbacks()
-                    if intent and terminal:
-                        _record_step(self.home, self.lease_epoch, sid, step, terminal=True)
-                        self.unsettled_step = False
+                    if intent and (terminal or settle_dead):
+                        try:
+                            _record_step(self.home, self.lease_epoch, sid, step, terminal=True)
+                            self.unsettled_step = False
+                        except sqlite3.Error as sq_exc:
+                            logger.warning(
+                                "ACP mux run_v2_prompt failed reason=sqlite_error sid_hash=%s step_id=%s err=%s",
+                                _sid_hash(sid), step[2], sq_exc,
+                            )
+                            if not cancelling:
+                                raise
                     record_provider_activity("antigravity")
                 timing = {"turn_duration_ms": max(1, round((time.monotonic() - started) * 1000)),
                           "duration_basis": "turn"}
@@ -1126,13 +1269,36 @@ class Connection:
                     "timing": timing,
                 }})
         except _FRAME_ERRORS as exc:
+            deadline_cancelled = (
+                isinstance(exc, AcpCancelledAfterDeadline)
+                or (getattr(exc, "terminal_confirmed", False) and not isinstance(exc, AcpRPCRejected))
+            )
             code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
-                    "cancelled" if self.cancel_requested and not intent else
+                    "cancelled" if (self.cancel_requested and not intent) or deadline_cancelled else
                     "uncertain_session" if self.unsettled_step or str(exc) == "uncertain_session" else
                     "refused")
-            self._v2_error(rpc_id, "prompt", code=code, submission=(
-                "written" if self.submitted.is_set() else "possible" if intent else "none"
-            ))
+            submission = "written" if self.submitted.is_set() else "possible" if intent else "none"
+            if deadline_cancelled:
+                diag_reason = "deadline_cancelled"
+            elif isinstance(exc, sqlite3.Error):
+                diag_reason = "sqlite_error"
+            elif isinstance(exc, AcpSessionError) and "cancellation unconfirmed" in str(exc):
+                diag_reason = "cancel_unconfirmed"
+            elif isinstance(exc, AcpError) and (
+                "EOF" in str(exc) or "stream ended" in str(exc) or "transport" in str(exc).lower()
+            ):
+                diag_reason = "transport_eof"
+            elif isinstance(exc, AcpMuxQuotaStop):
+                diag_reason = "quota_stop"
+            elif isinstance(exc, AcpRPCRejected):
+                diag_reason = f"rpc_rejected:{getattr(exc, 'code', None)}"
+            else:
+                diag_reason = type(exc).__name__
+            logger.warning(
+                "ACP mux run_v2_prompt failed reason=%s code=%s submission=%s sid_hash=%s step_id=%s err=%s",
+                diag_reason, code, submission, _sid_hash(sid), step[2], exc,
+            )
+            self._v2_error(rpc_id, "prompt", code=code, submission=submission)
         finally:
             self._revoke_grant()
             if owner.listeners.get(sid) == self.update:
@@ -1515,6 +1681,14 @@ class AcpMux:
             for task in remaining:
                 task.cancel()
             await asyncio.gather(*(task for task, _ in connections), return_exceptions=True)
+        owner = cached_profile(self.home)
+        if owner is not None:
+            live_gen = (
+                owner.transport_generation
+                if (not owner.failure and owner.process is not None and owner.process.returncode is None)
+                else None
+            )
+            _settle_dead_generation_steps(self.home, owner.epoch, live_generation=live_gen)
         try:
             self._unlink_owned_socket()
         finally:

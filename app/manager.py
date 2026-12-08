@@ -590,6 +590,49 @@ class SessionManager:
         # #237 T3: sessions this restart attempt already handed to systemd. Objects, not ids:
         # a rollback has to reach their backends, and an abandoned restart may leave them out
         # of `self.sessions`.
+        self._defer_restart_wake: bool = False
+        self._deferred_restart_wakes: list[tuple[tuple, dict]] = []
+        self._restart_wake_tasks: set[asyncio.Task] = set()
+
+    def set_defer_restart_wake(self, defer: bool) -> None:
+        """Gate restart-wake task creation during lifespan startup until HTTP is ready."""
+        self._defer_restart_wake = bool(defer)
+        if not defer:
+            self._deferred_restart_wakes.clear()
+
+    def _spawn_restart_wake(self, *args, **kwargs):
+        session = args[0]
+        task = spawn_supervised(
+            self._inject_restart_orchestra_wake(*args, **kwargs),
+            f"пробуждение после рестарта для {session.name}",
+        )
+        if isinstance(task, asyncio.Task):
+            self._restart_wake_tasks.add(task)
+            task.add_done_callback(self._restart_wake_tasks.discard)
+        return task
+
+    def schedule_deferred_restart_wakes(self) -> list[asyncio.Task]:
+        """Schedule restart-wake tasks deferred during startup once HTTP is ready."""
+        pending = list(self._deferred_restart_wakes)
+        self._deferred_restart_wakes.clear()
+        self._defer_restart_wake = False
+        tasks: list[asyncio.Task] = []
+        for args, kwargs in pending:
+            task = self._spawn_restart_wake(*args, **kwargs)
+            if isinstance(task, asyncio.Task):
+                tasks.append(task)
+        return tasks
+
+    async def cancel_restart_wake_tasks(self) -> None:
+        """Cancel any tracked restart-wake tasks on shutdown without clearing DB markers."""
+        self._deferred_restart_wakes.clear()
+        self._defer_restart_wake = False
+        tasks = [task for task in list(self._restart_wake_tasks) if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._restart_wake_tasks.clear()
 
 
     def begin_drain(self) -> None:
@@ -2874,16 +2917,15 @@ class SessionManager:
                         wake_handled = True
                         if row["id"] in was_running:
                             session._restart_cut_pending = True
-                        spawn_supervised(
-                            self._inject_restart_orchestra_wake(
-                                session,
-                                row,
-                                wake_payload,
-                                was_cut=(row["id"] in was_running),
-                                cut_rows=was_running_rows,
-                            ),
-                            f"пробуждение после рестарта для {session.name}",
-                        )
+                        wake_args = (session, row, wake_payload)
+                        wake_kwargs = {
+                            "was_cut": (row["id"] in was_running),
+                            "cut_rows": was_running_rows,
+                        }
+                        if self._defer_restart_wake:
+                            self._deferred_restart_wakes.append((wake_args, wake_kwargs))
+                        else:
+                            self._spawn_restart_wake(*wake_args, **wake_kwargs)
                     elif row["id"] in was_waiting:
                         from app.bg_jobs import bg_manager
                         if bg_manager and bg_manager.has_active_jobs(row["id"]):

@@ -18,7 +18,11 @@ from app.models import get_model_spec, validate_harness_model_spec
 async def run_oneshot(
     *, prompt: str, model: str, cwd: Path, tools_level: str = "read",
     network: bool = True, mcp: bool = True, system_prompt: str = "", llm=None,
+    status_line: bool = True, self_edit_transcript: bool = False,
+    session_dir: Path | None = None,
 ) -> dict:
+    if self_edit_transcript and (tools_level != "all" or session_dir is None):
+        raise ValueError("self_edit_transcript requires tools_level='all' and session_dir")
     spec = get_model_spec(model)
     validate_harness_model_spec(spec)
     if llm is None and spec.provider == "gigachat":
@@ -67,6 +71,9 @@ async def run_oneshot(
             tool_schemas=schemas,
             max_context=spec.context_length,
             readonly_mode=tools_level != "all",
+            status_line=status_line,
+            self_edit_transcript=self_edit_transcript,
+            session_dir=session_dir,
         )
         text: list[str] = []
         async for event in loop.run(prompt):

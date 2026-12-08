@@ -25,6 +25,8 @@ import json
 import logging
 import os
 import re
+import time
+from pathlib import Path
 from typing import AsyncIterator, Callable
 
 import httpx
@@ -37,6 +39,8 @@ from app.tool_output_compactor import tool_result_preview
 from app.harness import tools as builtin
 from app.harness.llm import OpenRouterClient
 from app.harness.mcp import MCPClient
+from app.harness.prompts import transcript_edit_guidance
+from app.harness.sessions import EditableTranscript, validate_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +76,14 @@ def _is_context_overflow(error: Exception) -> bool:
         r"maximum context(?: length)?.{0,200}requested",
         detail,
     ))
+
+
+def _is_invalid_request(error: Exception) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in (400, 422)
+    code = getattr(error, "code", None)
+    return (str(code).lower() in {"400", "422", "invalid_request", "invalid_request_error"}
+            or bool(re.search(r"invalid[_ ]request|request failed \((?:400|422)\)", str(error), re.I)))
 
 
 _TEMPLATE_EXTS = (".md", ".txt", ".html", ".json", ".csv", ".yaml", ".yml")
@@ -117,7 +129,20 @@ class AgentLoop:
                  carried_over: list[str] | None = None,
                  prefix_tracker: PrefixCacheTracker | None = None,
                  wrap_up: WrapUpAtLimits | None = None,
-                 take_guard_hint: Callable[[], str] | None = None):
+                 take_guard_hint: Callable[[], str] | None = None,
+                 status_line: bool = True, self_edit_transcript: bool = False,
+                 session_dir: str | Path | None = None):
+        if self_edit_transcript and session_dir is None:
+            raise ValueError("self_edit_transcript requires session_dir")
+        self.status_line = status_line
+        self.self_edit_transcript = self_edit_transcript and not readonly_mode
+        self.transcript = EditableTranscript(session_dir) if self.self_edit_transcript else None
+        self._transcript_guidance = transcript_edit_guidance(session_dir) if session_dir is not None else None
+        self.history_rewritten = False
+        self._completed_steps = 0
+        self._meter_usage_start = 0
+        self._turn_started = 0.0
+        self._meter_reserve = 0
         self.llm = llm
         self.mcp = mcp
         self.cwd = cwd
@@ -165,6 +190,29 @@ class AgentLoop:
 
     async def run(self, user_msg: str) -> AsyncIterator[AgentEvent]:
         context_retried = False
+        self._completed_steps = 0
+        self._meter_usage_start = len(self.round_usages)
+        self._turn_started = time.monotonic()
+        if self.transcript:
+            guidance = self._transcript_guidance
+            if self.history and self.history[0].get("role") == "system":
+                if guidance not in self.history[0]["content"]:
+                    self.history[0] = {**self.history[0], "content":
+                                       self.history[0]["content"] + "\n\n" + guidance}
+                    self.history_rewritten = True
+            else:
+                self.history.insert(0, {"role": "system", "content": guidance})
+                self.history_rewritten = True
+        elif self._transcript_guidance and self.history and self.history[0].get("role") == "system":
+            # An A/B toggle on a reused session must not keep advertising a disabled file.
+            content = self.history[0]["content"]
+            if content == self._transcript_guidance:
+                del self.history[0]
+                self.history_rewritten = True
+            elif content.endswith("\n\n" + self._transcript_guidance):
+                self.history[0] = {**self.history[0], "content":
+                                   content.removesuffix("\n\n" + self._transcript_guidance)}
+                self.history_rewritten = True
         detector = LoopDetector()
         for stale in self.carried_over:
             entry = {"role": "user", "content": CARRIED_OVER_PREFIX + stale}
@@ -198,10 +246,30 @@ class AgentLoop:
                 for _ in self._absorb_injected():
                     yield AgentEvent("status", "message steered into active turn")
 
+                if self.transcript:
+                    edited, note = self.transcript.prepare(self.history)
+                    self.history_rewritten |= edited or bool(note)
+                    if note:
+                        self._append_harness_note(note)
+                        yield AgentEvent("warning", note)
+
+                self._meter_reserve = self._estimate_messages(
+                    [{"role": "user", "content": self._status_meter()}]
+                ) if self.status_line and self._completed_steps else 0
                 if not self._fit_context():
-                    self._terminal("context_limit", ok=False,
-                                   detail="history exceeds context window even after truncation")
-                    return
+                    if self.transcript and self.transcript.rollback is not None:
+                        self.transcript.reject(self.history)
+                        note = "[harness] transcript edit reverted: context limit"
+                        self._append_harness_note(note)
+                        self.transcript.publish(self.history)
+                        yield AgentEvent("warning", note)
+                        fitted = self._fit_context()
+                    else:
+                        fitted = False
+                    if not fitted:
+                        self._terminal("context_limit", ok=False,
+                                       detail="history exceeds context window even after truncation")
+                        return
                 if self.truncated_history:
                     self.truncated_history = False
                     msg = (f"[context guard] history truncated: {self.truncated_dropped} middle "
@@ -212,18 +280,42 @@ class AgentLoop:
                     self.history.append(entry)
                     self.new_messages.append(entry)
 
-                for attempt in range(2):
+                if self.transcript and self.transcript.rollback is None:
+                    self.transcript.publish(self.history)
+                # Each recovery has its own one-shot budget; an edited transcript can
+                # be rejected before the ordinary provider overflow retry is needed.
+                for attempt in range(3 if self.transcript else 2):
                     if attempt and self._abort():
                         self._terminal("aborted", ok=False, detail="aborted by interrupt")
                         return
                     assistant_msg = {"role": "assistant", "content": None}
+                    streamed = False
+                    self._llm_completed = False
                     try:
                         async for ev in self._one_round(assistant_msg):
+                            streamed |= ev.type in ("stream", "text")
                             yield ev
+                        if self.transcript:
+                            if self._llm_completed:
+                                self.transcript.accept(self.history)
+                            elif self.transcript.rollback is not None:
+                                self.transcript.reject(self.history)
+                                self.transcript.publish(self.history)
+                        self._completed_steps += 1
                         break
                     except Exception as e:
+                        if self.transcript and self.transcript.rollback is not None:
+                            self.transcript.reject(self.history)
+                            reason = ("provider rejected edited transcript" if _is_invalid_request(e)
+                                      else "edited transcript was not accepted")
+                            note = f"[harness] transcript edit reverted: {reason}"
+                            self._append_harness_note(note)
+                            self.transcript.publish(self.history)
+                            yield AgentEvent("warning", note)
+                            if _is_invalid_request(e) and not streamed and self._fit_context():
+                                continue
                         overflow = _is_context_overflow(e)
-                        if overflow and not context_retried and attempt == 0:
+                        if overflow and not context_retried and not streamed:
                             context_retried = True
                             # Halve the actual estimate, even when below the proactive guard.
                             # Anchors remain inviolable; remove complete assistant/tool units.
@@ -232,6 +324,7 @@ class AgentLoop:
                             anchor_tokens = self._estimate_messages(anchors)
                             if self._round_hint:
                                 anchor_tokens += self._estimate_messages([self._round_hint])
+                            anchor_tokens += self._meter_reserve
                             budget = max(anchor_tokens, self._estimate_tokens() // 2)
                             before = len(self.history)
                             fitted = self._fit_context(token_budget=budget)
@@ -293,6 +386,7 @@ class AgentLoop:
                 if self._abort():
                     for tc in tool_calls:
                         self._append_tool_result(tc.get("id", ""), "[aborted by interrupt]")
+                    _sanitize_tool_args(tool_calls)
                     self._terminal("aborted", ok=False, detail="aborted before tool dispatch")
                     return
 
@@ -339,6 +433,37 @@ class AgentLoop:
                            detail=f"exceeded {self.max_rounds} tool rounds")
         finally:
             self._round_hint = None
+            self._meter_reserve = 0
+            if self.transcript:
+                if self.transcript.rollback is not None:
+                    self.transcript.reject(self.history)
+                    self.transcript.publish(self.history)
+                # Never publish a partial tool-call group on cancellation.
+                try:
+                    validate_transcript(self.history)
+                except ValueError:
+                    logger.warning("harness transcript not published: incomplete history")
+                else:
+                    # If the last tool edited the file but a round limit/abort
+                    # prevented a next call, leave that edit pending for next turn.
+                    if not self.transcript.has_edit():
+                        self.transcript.publish(self.history)
+
+    def _append_harness_note(self, note: str) -> None:
+        entry = {"role": "user", "content": note}
+        self.history.append(entry)
+        self.new_messages.append(entry)
+
+    def _status_meter(self) -> str:
+        tokens = self._estimate_tokens()
+        usages = self.round_usages[self._meter_usage_start:]
+        input_tokens = sum(int(u.get("prompt_tokens") or 0) for u in usages)
+        output_tokens = sum(int(u.get("completion_tokens") or 0) for u in usages)
+        cost = sum(float(u.get("cost") or 0) for u in usages)
+        elapsed = time.monotonic() - self._turn_started
+        return (f"[harness] turn step={self._completed_steps} context~{tokens} tokens "
+                f"({100 * tokens / max(1, self.max_context):.1f}%) "
+                f"input={input_tokens} output={output_tokens} cost=${cost:.6f} elapsed={elapsed:.1f}s")
 
     def _absorb_injected(self) -> list[str]:
         """Move steering that arrived mid-turn into history; returns what was absorbed."""
@@ -361,6 +486,14 @@ class AgentLoop:
 
         # Wind-down hints belong to this request, not persisted conversation history.
         messages = self.history + ([self._round_hint] if self._round_hint else [])
+        if self.status_line and self._completed_steps:
+            meter = self._status_meter()
+            # Request-local only: don't anchor stale telemetry in history or alter
+            # tool results (image references and exact tool-result protocols).
+            if messages and messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):
+                messages[-1] = {**messages[-1], "content": messages[-1]["content"] + "\n" + meter}
+            else:
+                messages.append({"role": "user", "content": meter})
         # Pass effort only when set — keeps the call signature-compatible with stream() stubs
         # that don't accept the kwarg (real backwards compatibility, not just body-identical).
         tools = [
@@ -389,6 +522,7 @@ class AgentLoop:
                     "function": {"name": ev.tool_name, "arguments": ev.arguments or "{}"},
                 })
             elif ev.kind == "final":
+                self._llm_completed = True
                 finish_reason = ev.finish_reason or "stop"
                 reasoning_details = ev.reasoning_details or []
                 if ev.usage:
@@ -468,7 +602,14 @@ class AgentLoop:
             result = self.todo_store.write(args.get("todos"))
             is_file_change = False
         elif name in builtin.BUILTIN_NAMES:
-            result, is_file_change = await builtin.dispatch(name, args, self.cwd)
+            tool_cwd = self.cwd
+            if self.transcript and name in ("read", "write", "edit"):
+                # Only this session's exact transcript path is added to the file
+                # tool scope; never grant access to sibling sessions or .state.
+                path = args.get("path")
+                if isinstance(path, str) and Path(path) == self.transcript.path and not self.transcript.path.is_symlink():
+                    tool_cwd = str(self.transcript.path.parent)
+            result, is_file_change = await builtin.dispatch(name, args, tool_cwd)
             if is_file_change and not result.startswith("["):
                 path = args.get("path", "")
                 verb = "add" if name == "write" else "update"
@@ -540,6 +681,7 @@ class AgentLoop:
                 vision_enabled="image" in getattr(ctx.llm, "input_modalities", ())),
             max_context=ctx.max_context,
             abort=self._abort, allow_review=False, readonly_mode=True, max_rounds=REVIEW_MAX_ROUNDS,
+            status_line=self.status_line,
         )
         text_parts: list[str] = []
         folded = False
@@ -608,6 +750,7 @@ class AgentLoop:
         guard = int(self.max_context * CONTEXT_GUARD_RATIO)
         if token_budget is not None:
             guard = min(guard, token_budget)
+        guard -= self._meter_reserve
         if self._round_hint:
             guard -= self._estimate_messages([self._round_hint])
         if self._estimate_messages(self.history) <= guard:
