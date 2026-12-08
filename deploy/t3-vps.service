@@ -1,0 +1,28 @@
+# Isolated local t3 server on VPS (V-1361), serving /mcp on 127.0.0.1:14606 and routing
+# all provider CLIs (claude, codex, grok, antigravity) through orchestra-hub-tunnel.service
+# (127.0.0.1:18180 -> hub:8080, 127.0.0.1:18186 -> hub:8086).
+#
+# INSTALLATION IS AN OPERATOR ACTION (system unit, daemon-reload). Not touched by agents.
+#   sudo cp deploy/t3-vps.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now t3-vps
+# It is independent of orchestra.service: restarting Orchestra does not restart t3-vps.
+[Unit]
+Description=Isolated local t3 server on VPS (Orchestra hub workers)
+After=network-online.target orchestra-hub-tunnel.service
+Wants=network-online.target orchestra-hub-tunnel.service
+
+[Service]
+Type=simple
+User=kesha
+WorkingDirectory=/home/kesha/.local/share/t3-vps
+Environment=T3_VPS_ROOT=/home/kesha/.local/share/t3-vps
+Environment=T3_VPS_PORT=14606
+Environment=T3_VPS_RELAY_PORT=18180
+Environment=T3_VPS_AGY_PROXY_PORT=18186
+ExecStart=/home/kesha/.local/share/t3-vps/run-t3-vps.sh
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

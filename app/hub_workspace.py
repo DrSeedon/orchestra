@@ -531,19 +531,32 @@ def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = 
 
 @dataclass(frozen=True)
 class HubSsh:
-    target: str                  # user@host
+    target: str                  # user@host or "local" for local t3-vps mode
     key: str
-    workspace_root: str          # absolute remote dir, e.g. /home/<u>/orchestra-ws
+    workspace_root: str          # absolute dir, e.g. /home/<u>/orchestra-ws or /home/kesha/.local/share/t3-vps/workspaces
+
+    @property
+    def is_local(self) -> bool:
+        return self.target.strip().lower() == "local"
 
     @classmethod
     def from_env(cls) -> "HubSsh | None":
+        local_flag = os.environ.get("MULTICODE_HUB_LOCAL", "").strip().lower() in {"1", "true", "yes", "on"}
         target = os.environ.get("MULTICODE_HUB_SSH", "").strip()
         key = os.environ.get("MULTICODE_HUB_SSH_KEY", "").strip()
+        if local_flag or target.lower() == "local":
+            ws_root = (
+                os.environ.get("MULTICODE_HUB_WORKSPACE_ROOT", "").strip()
+                or os.environ.get("MULTICODE_HUB_BASE_DIR", "").strip()
+            )
+            return cls("local", "", ws_root)
         if not target or not key:
             return None
         return cls(target, key, os.environ.get("MULTICODE_HUB_WORKSPACE_ROOT", "").strip())
 
     def _argv(self, remote: str) -> list[str]:
+        if self.is_local:
+            return ["/bin/sh", "-c", remote]
         sock = f"/tmp/orchestra-hub-{os.getuid()}-%C"
         return [
             "ssh", "-i", self.key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",

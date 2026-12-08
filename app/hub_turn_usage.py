@@ -88,14 +88,15 @@ def read_turn_usage(path: Path, thread_id: str, run_ids: list[str]) -> dict | No
 
 
 if __name__ == "__main__":
+    import os
     import signal
     import sys
 
     signal.alarm(2)
     try:
-        usage = read_turn_usage(
-            Path.home() / ".t3/userdata/statev2.sqlite", sys.argv[1], sys.argv[2:],
-        )
+        base_dir = (os.environ.get("T3_VPS_STATE_DIR") or os.environ.get("T3CODE_BASE_DIR") or "").strip()
+        db_path = (Path(base_dir) / "userdata/statev2.sqlite") if base_dir else (Path.home() / ".t3/userdata/statev2.sqlite")
+        usage = read_turn_usage(db_path, sys.argv[1], sys.argv[2:])
     except Exception:
         # Never send SQLite diagnostics or payloads across the broker boundary.
         usage = None

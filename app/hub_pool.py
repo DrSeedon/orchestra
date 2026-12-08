@@ -13,6 +13,8 @@ import logging
 import os
 import time
 
+import httpx
+
 from app.hub_workspace import HubSsh, HubWorkspaceError
 
 logger = logging.getLogger(__name__)
@@ -199,7 +201,28 @@ def summarize_relay_limits(raw: object) -> dict | None:
     }
 
 
+async def _fetch_relay_limits_http(relay_base: str) -> dict:
+    url = f"{relay_base}/relay/limits"
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=FETCH_TIMEOUT) as client:
+            resp = await client.get(url)
+    except (httpx.HTTPError, asyncio.TimeoutError, OSError) as exc:
+        logger.warning("hub pool http fetch failed: %s", type(exc).__name__)
+        return _unavailable("unreachable")
+    if resp.status_code != 200:
+        logger.warning("hub pool http fetch returned status %s", resp.status_code)
+        return _unavailable("bad_response")
+    try:
+        summary = summarize_relay_limits(resp.json())
+    except ValueError:
+        summary = None
+    return summary or _unavailable("bad_response")
+
+
 async def _fetch_relay_limits() -> dict:
+    relay_base = os.environ.get("MULTICODE_RELAY_BASE", "").strip().rstrip("/")
+    if relay_base:
+        return await _fetch_relay_limits_http(relay_base)
     hub = HubSsh.from_env()
     if hub is None:
         return _unavailable("not_configured")
