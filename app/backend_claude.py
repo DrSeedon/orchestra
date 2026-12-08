@@ -1299,8 +1299,8 @@ class ClaudeBackend:
 
         self.resume_failed = False
         self._stderr_tail = ""
-        await verify_provider_egress("claude")
         if not self._relay_spec:
+            await verify_provider_egress("claude")
             record_provider_activity("claude")
         await self._verify_history_versions()
         self._client = self._make_client()
@@ -1377,8 +1377,8 @@ class ClaudeBackend:
 
         if not self._client:
             raise RuntimeError("ClaudeBackend not connected")
-        await verify_provider_egress("claude")
         if not self._relay_spec:
+            await verify_provider_egress("claude")
             record_provider_activity("claude")
         self._assistant_usage_by_message_id.clear()
         self._assistant_usage_incomplete = False
@@ -1462,8 +1462,8 @@ class ClaudeBackend:
     async def reconnect(self) -> None:
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
-        await verify_provider_egress("claude")
         if not self._relay_spec:
+            await verify_provider_egress("claude")
             record_provider_activity("claude")
         try:
             await self._verify_history_versions()

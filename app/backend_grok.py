@@ -430,8 +430,8 @@ class GrokBackend(JsonRpcStdioTransport):
 
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
-        await verify_provider_egress("grok")
         if not self._relay_spec:
+            await verify_provider_egress("grok")
             record_provider_activity("grok")
 
         cmd = [self._relay_spec["binary_path"] if self._relay_spec else GROK_BIN, "agent"]
@@ -699,8 +699,8 @@ class GrokBackend(JsonRpcStdioTransport):
     async def send(self, message: str) -> None:
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
-        await verify_provider_egress("grok")
         if not self._relay_spec:
+            await verify_provider_egress("grok")
             record_provider_activity("grok")
         if not self.is_alive:
             await self.connect()

@@ -967,8 +967,8 @@ class CodexBackend(JsonRpcStdioTransport):
         self._terminal_reader_failure = False
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
-        await verify_provider_egress("codex")
         if not self._relay_spec:
+            await verify_provider_egress("codex")
             record_provider_activity("codex")
 
         codex_cmd = self._codex_command()
@@ -1122,8 +1122,8 @@ class CodexBackend(JsonRpcStdioTransport):
 
         if self._evaluation_actor_id and self._evaluation_stopped:
             raise RuntimeError("evaluation backend stopped; generation is forbidden")
-        await verify_provider_egress("codex")
         if not self._relay_spec:
+            await verify_provider_egress("codex")
             record_provider_activity("codex")
         if self._teardown_error or not self.is_alive or self._stdout_closed:
             await self.connect()
@@ -1427,8 +1427,8 @@ class CodexBackend(JsonRpcStdioTransport):
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
         observer, self._compact_reconciler = self._compact_reconciler, None
-        await verify_provider_egress("codex")
         if not self._relay_spec:
+            await verify_provider_egress("codex")
             record_provider_activity("codex")
         if not self.is_alive or self._reader_failure is not None or self._stdout_closed:
             raise RuntimeError("Codex app-server is not running or its transport is closed")
