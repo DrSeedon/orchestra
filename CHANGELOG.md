@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Provider and file preview hardening** (V-1396). Hub relay CLIs receive a
+  minimal environment, with MCP credentials scoped to their servers. Hub worker
+  worktrees omit local dotenv copies. Raw HTML and XML previews are sandboxed,
+  and file routes hide credential paths. Telegram Bot API health checks log a
+  sustained outage once, and Claude queues cold starts to limit concurrent launches.
+
 - **Antigravity steer waits for the current tool batch** (V-1394). Owner messages
   received during a tool call are acknowledged from the durable mailbox. A dropped
   mux client releases its lease, and reconnects reuse the MCP credential for the

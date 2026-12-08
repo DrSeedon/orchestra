@@ -128,7 +128,22 @@ def _resolve_src(repo: Path, rel: str) -> Path | None:
     return None
 
 
-def _apply_symlink(repo: Path, wt_path: Path, sl: "Symlink") -> None:
+def _is_dotenv_path(path: Path) -> bool:
+    return any(part.lower() == ".env" for part in path.parts)
+
+
+def _is_dotenv_source(repo: Path, source: Path) -> bool:
+    resolved = source.resolve()
+    if _is_dotenv_path(resolved):
+        return True
+    for root in (repo, repo.parent):
+        dotenv = root / ".env"
+        if dotenv.is_symlink() and dotenv.exists() and dotenv.resolve() == resolved:
+            return True
+    return False
+
+
+def _apply_symlink(repo: Path, wt_path: Path, sl: "Symlink", *, include_dotenv: bool = True) -> bool:
     """Создать симлинк ``wt_path/sl.target`` → source внутри/рядом с repo.
 
     source резолвится как ``repo/sl.source`` с fallback ``repo.parent/sl.source``
@@ -137,14 +152,19 @@ def _apply_symlink(repo: Path, wt_path: Path, sl: "Symlink") -> None:
     Пути sl.source/sl.target уже провалидированы pydantic (:class:`Symlink`);
     дополнительно проверяем resolved-containment (symlink-побег).
     """
+    if not include_dotenv and (_is_dotenv_path(Path(sl.source)) or _is_dotenv_path(Path(sl.target))):
+        return False
     src = _resolve_src(repo, sl.source)
     if src is None:
         logger.warning("symlink source '%s' not found/escapes (repo=%s) — skipped", sl.source, repo)
-        return
+        return False
+    if not include_dotenv and _is_dotenv_source(repo, src):
+        return False
     target = wt_path / sl.target
     if not _within(target.parent, wt_path):
         raise ValueError(f"symlink target '{sl.target}' escapes worktree")
     os.symlink(str(src), str(target))
+    return True
 
 
 def _git_cmd(args: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -810,7 +830,8 @@ def preflight_worktree_layout(
 def create_worktree(repo_path: str, name: str, task_id: str = "",
                     base_branch: str = "",
                     worktree_cfg: "WorktreeCfg | None" = None,
-                    base_commit: str = "", sparse_task_id: str = "") -> Worktree:
+                    base_commit: str = "", sparse_task_id: str = "", *,
+                    include_dotenv: bool = True) -> Worktree:
     repo = validate_repo_root(repo_path)
     if base_branch and base_commit:
         raise ValueError("pass either base_branch or base_commit, not both")
@@ -838,11 +859,21 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
 
         branch_initial_oid = _inspect_branch_ref(repo, branch)
         branch_created = branch_initial_oid is None
+        if branch_created:
+            branch_initial_oid = _resolve_commit_oid(repo, base_ref)
+        if not include_dotenv:
+            tree = _git_cmd(
+                ["git", "ls-tree", "-r", "-z", "--name-only", branch_initial_oid],
+                cwd=str(repo), capture_output=True, text=True, errors="surrogateescape",
+            )
+            if tree.returncode != 0:
+                raise RuntimeError("could not inspect Hub worktree source for tracked .env files")
+            if any(_is_dotenv_path(Path(path)) for path in tree.stdout.split("\0")):
+                raise ValueError("Hub worktrees require a source tree without tracked .env files")
         sparse_rule = sparse_worktree.resolve_rule(
             worktree_cfg.sparse if worktree_cfg is not None else None, repo)
         no_checkout = ["--no-checkout"] if sparse_rule else []
         if branch_created:
-            branch_initial_oid = _resolve_commit_oid(repo, base_ref)
             result = _git_cmd(
                 ["git", "worktree", "add", *no_checkout, "--detach", str(wt_path), branch_initial_oid],
                 cwd=str(repo), capture_output=True, text=True,
@@ -907,8 +938,12 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
             planted: list[str] = []
             tracked = tracked_paths(wt_path, copies)
             for fname in copies:
+                if not include_dotenv and _is_dotenv_path(Path(fname)):
+                    continue
                 src = _resolve_src(repo, fname)
                 if src is None:
+                    continue
+                if not include_dotenv and _is_dotenv_source(repo, src):
                     continue
                 if fname in tracked:
                     # Репозиторий версионирует этот файл сам → его версия уже в worktree,
@@ -922,8 +957,9 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
                 planted.append(fname)
             if worktree_cfg is not None:
                 for sl in worktree_cfg.symlinks:
-                    _apply_symlink(repo, wt_path, sl)
-                    planted.append(sl.target)
+                    planted_ok = _apply_symlink(repo, wt_path, sl, include_dotenv=include_dotenv)
+                    if planted_ok or include_dotenv:
+                        planted.append(sl.target)
             _exclude_worktree_artifacts(wt_path, planted)
             # Reports alone are source-only (V-1069). Planting private + its
             # ignore file would manufacture managed state and break prompt load.

@@ -414,20 +414,10 @@ def relay_cli_environment(home: Path, relay_spec: dict) -> dict:
 
     Never inherits the local residential OAuth proxy or local personal auth home.
     """
-    from app.hub_relay import apply_relay_env
-    from app.provider_safety import NO_PROXY_ENV_VARS, PROXY_ENV_VARS
+    from app.hub_relay import relay_cli_env
 
     home = Path(home)
-    env = dict(os.environ)
-    for var in (*PROXY_ENV_VARS, *NO_PROXY_ENV_VARS):
-        env.pop(var, None)
-    for forbidden in (
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-    ):
-        env.pop(forbidden, None)
+    env = relay_cli_env("antigravity", relay_spec)
     bash_env_path = (
         ANTIGRAVITY_BASH_ENV
         if Path(ANTIGRAVITY_BASH_ENV).is_file()
@@ -449,7 +439,6 @@ def relay_cli_environment(home: Path, relay_spec: dict) -> dict:
         env["ORCHESTRA_DISABLED_PROVIDERS_FILE"] = os.environ["ORCHESTRA_DISABLED_PROVIDERS_FILE"]
     if Path(ANTIGRAVITY_CLEAN_SHELL).is_file() and os.access(ANTIGRAVITY_CLEAN_SHELL, os.X_OK):
         env["SHELL"] = ANTIGRAVITY_CLEAN_SHELL
-    apply_relay_env(env, relay_spec)
     return env
 
 

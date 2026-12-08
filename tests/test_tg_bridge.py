@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timezone
 from inspect import getsource
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiogram.enums import MessageEntityType
@@ -1512,50 +1512,51 @@ class TestTgDeliveryStats:
 
 class TestBotApiHealthLoop:
     @pytest.mark.asyncio
-    async def test_three_consecutive_fails_triggers_restart(self, tb, monkeypatch):
-        """3 fail подряд → subprocess.run с restart telegram-bot-api."""
+    async def test_sustained_failure_logs_once_per_outage_without_service_ops(self, tb, monkeypatch, caplog):
         import asyncio as _asyncio
-
-        restarts = []
-
-        def fake_run(cmd, **kw):
-            if "restart" in cmd:
-                restarts.append(cmd)
-
-        monkeypatch.setattr("subprocess.run", fake_run)
-        # asyncio.sleep(120) → немедленно, asyncio.sleep(30) → немедленно
-        monkeypatch.setattr(_asyncio, "sleep", AsyncMock())
-
-        # aiohttp.ClientSession().get() всегда бросает исключение (имитация fail)
         import aiohttp
+
+        service_op = Mock(side_effect=AssertionError("health check tried to launch a process"))
+        monkeypatch.setattr("subprocess.Popen", service_op)
+        monkeypatch.setattr(_asyncio, "create_subprocess_exec", service_op)
+        monkeypatch.setattr(_asyncio, "create_subprocess_shell", service_op)
+        monkeypatch.setattr("os.system", service_op)
+        caplog.set_level("INFO", logger=tb.logger.name)
+        statuses = iter([500, 500, 200, 500, OSError(), 502, 500, 500, 404, 500, 500, 500])
+        checked = []
+
         class FakeResponse:
-            status = 500
+            def __init__(self, status): self.status = status
             async def __aenter__(self): return self
             async def __aexit__(self, *a): pass
 
         class FakeSession:
-            def get(self, *a, **kw): return FakeResponse()
+            def get(self, url, **kwargs):
+                checked.append(url)
+                status = next(statuses)
+                if isinstance(status, Exception):
+                    raise status
+                return FakeResponse(status)
+
             async def __aenter__(self): return self
             async def __aexit__(self, *a): pass
 
-        monkeypatch.setattr(aiohttp, "ClientSession", lambda: FakeSession())
+        monkeypatch.setattr(aiohttp, "ClientSession", FakeSession)
 
-        # Запускаем loop на 4 итерации (3 fail → restart → ещё 1 → выход)
-        call_count = {"n": 0}
-        original_sleep = _asyncio.sleep
-
-        async def counting_sleep(s):
-            call_count["n"] += 1
-            if call_count["n"] > 4:
+        async def counting_sleep(seconds):
+            assert seconds == 120
+            if len(checked) == 12:
                 raise _asyncio.CancelledError()
 
         monkeypatch.setattr(_asyncio, "sleep", counting_sleep)
 
         with pytest.raises(_asyncio.CancelledError):
-            await tb._bot_api_health_loop("http://localhost:8081/health")
+            await tb._bot_api_health_loop("http://bot-api.test.invalid/health")
 
-        assert len(restarts) >= 1
-        assert any("telegram-bot-api" in str(r) for r in restarts)
+        assert len(checked) == 12
+        assert caplog.messages.count("Local Bot API unresponsive after 3 consecutive health checks") == 2
+        assert caplog.messages.count("Local Bot API health check recovered") == 1
+        service_op.assert_not_called()
 
 
 # ── send_file_to_tg — routing по sender ─────────────────────────────────────

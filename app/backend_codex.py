@@ -893,11 +893,14 @@ class CodexBackend(JsonRpcStdioTransport):
         if not self._history_import:
             return
         try:
+            from app.hub_relay import relay_cli_env
+
             returncode, stdout, stderr = await _run_process(
                 self._relay_spec["binary_path"] if self._relay_spec else CODEX_BIN,
                 "--version",
                 timeout=10,
                 orchestrator=self._is_orchestrator,
+                env=relay_cli_env("codex", self._relay_spec) if self._relay_spec else None,
             )
         except (OSError, asyncio.TimeoutError) as error:
             raise NativeHistoryUnsupported(
@@ -3162,7 +3165,7 @@ class CodexBackend(JsonRpcStdioTransport):
             elif dst.is_symlink():
                 dst.unlink(missing_ok=True)
 
-        from app.provider_safety import SHELL_TOOL_EXCLUDED_PROXY_VARS, build_provider_env
+        from app.provider_safety import SHELL_TOOL_EXCLUDED_PROXY_VARS
 
         exclude_toml = "[" + ", ".join(self._toml_str(v) for v in SHELL_TOOL_EXCLUDED_PROXY_VARS) + "]"
         parts = []
@@ -3229,10 +3232,11 @@ class CodexBackend(JsonRpcStdioTransport):
     def _build_env(self) -> dict:
         from app.provider_safety import build_provider_env
 
-        env = build_provider_env("codex", os.environ, extra_env=self._mcp_env)
         if self._relay_spec:
-            from app.hub_relay import apply_relay_env
-            apply_relay_env(env, self._relay_spec)
+            from app.hub_relay import relay_cli_env
+            env = relay_cli_env("codex", self._relay_spec)
+        else:
+            env = build_provider_env("codex", extra_env=self._mcp_env)
         # #224: процесс обязан стартовать в ТОМ ЖЕ home, для которого собран config.toml.
         # Иначе argv чист, конфиг верен, а воркер работает на общем каталоге — тихий отказ.
         env["CODEX_HOME"] = str(self._codex_home or self._prepare_codex_home())

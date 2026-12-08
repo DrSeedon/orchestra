@@ -5200,8 +5200,8 @@ class UnmanagedInstanceError(RuntimeError):
 def _unmanaged_instance_reason() -> str | None:
     """Why this process may NOT poll Telegram, or None if it is the canonical instance.
 
-    Telegram serves getUpdates to one consumer per token. `.env` is copied into every
-    worker worktree with the production TG_BRIDGE_TOKEN in it (22 of 42 copies on
+    Telegram serves getUpdates to one consumer per token. Local worker worktrees can
+    receive `.env` with the production TG_BRIDGE_TOKEN in it (22 of 42 copies on
     18.08.2026), so any app an agent starts there steals the user's incoming messages
     — #324: 383 TelegramConflictError in one hour from two orphaned instances.
 
@@ -5328,11 +5328,10 @@ async def _deferred_startup():
         logger.error(f"TG deferred startup failed: {e}")
 
 
-# Health check for the local telegram-bot-api server — restarts it after 3 consecutive failures.
-# The local server sometimes hangs without crashing, so polling is the only detection.
+# Poll the local Bot API and log once per sustained outage.
 async def _bot_api_health_loop(local_api: str):
-    import subprocess
     import aiohttp as _aio
+    alert_threshold = 3
     fails = 0
     while True:
         await asyncio.sleep(120)
@@ -5340,33 +5339,16 @@ async def _bot_api_health_loop(local_api: str):
             async with _aio.ClientSession() as s:
                 async with s.get(local_api, timeout=_aio.ClientTimeout(total=5)) as r:
                     if r.status < 500:
+                        if fails >= alert_threshold:
+                            logger.info("Local Bot API health check recovered")
                         fails = 0
                         continue
-        except Exception as e:
-            # failure detail; the counter warning below is the operational signal
-            logger.debug(f"Bot API health probe error: {e}")
-        fails += 1
-        logger.warning(f"Bot API health check failed ({fails}/3)")
-        if fails >= 3:
-            logger.error("Bot API unresponsive — restarting telegram-bot-api service")
-            # В потоке, а не в корутине: юнит рестартят именно потому, что он ЗАВИС, и
-            # systemctl ждёт его остановки до TimeoutStopSec — прямой вызов морозил на
-            # это время весь процесс (дашборд, SSE, MCP, ходы агентов).
-            # check=True: отбитый sudo молча ничего не делает, а лог рапортовал об
-            # успешном лечении, которого не было.
-            try:
-                await asyncio.to_thread(
-                    subprocess.run,
-                    ["sudo", "systemctl", "restart", "telegram-bot-api"],
-                    capture_output=True, check=True,
-                )
-            except subprocess.CalledProcessError as e:
-                logger.error(
-                    "telegram-bot-api restart FAILED (rc=%s): %s",
-                    e.returncode, (e.stderr or b"").decode(errors="replace").strip(),
-                )
-            fails = 0
-            await asyncio.sleep(30)
+        except Exception as error:
+            logger.debug("Bot API health probe error: %s", type(error).__name__)
+        if fails < alert_threshold:
+            fails += 1
+            if fails == alert_threshold:
+                logger.error("Local Bot API unresponsive after %s consecutive health checks", fails)
 
 
 # Polling loop with auto-restart — network blips or TG downtime shouldn't kill the bridge permanently

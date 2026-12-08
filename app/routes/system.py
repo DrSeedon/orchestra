@@ -11,6 +11,7 @@ import html
 import json
 import logging
 import math
+import mimetypes
 import os
 import sqlite3
 import re
@@ -19,6 +20,7 @@ import stat
 import subprocess
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from email.utils import formatdate, parsedate_to_datetime
@@ -273,30 +275,58 @@ _DENIED_HOME_PARTS = {".claude", ".config"}
 _DENIED_EXTENSIONS = {".db", ".db-shm", ".db-wal", ".db-journal", ".sqlite", ".sqlite3", ".key", ".pem", ".p12", ".pfx"}
 
 
-def _is_safe_path(path: str) -> bool:
+def _denied_file_path(path: Path) -> bool:
+    parts = tuple(part.lower() for part in path.parts)
+    if any(part in _DENIED_PARTS or part.startswith((".env", "env.bak-")) or part.endswith(".token")
+           for part in parts):
+        return True
+    if ("data", "secrets") in zip(parts, parts[1:]):
+        return True
+    if path.suffix.lower() in _DENIED_EXTENSIONS:
+        return True
+    if path.name.lower() == "auth.json" and {".codex", "codex-home"}.intersection(parts[:-1]):
+        return True
+    return any(path.is_relative_to(Path.home() / part) for part in _DENIED_HOME_PARTS)
+
+
+def _safe_file_target(path: str) -> Path | None:
+    if "\0" in os.fspath(path):
+        return None
     try:
-        p = Path(path).resolve()
-        resolved = str(p)
-    except (ValueError, OSError):
-        return False
-    def _within(root: str) -> bool:
-        try:
-            return os.path.commonpath([os.path.realpath(root), resolved]) == os.path.realpath(root)
-        except (ValueError, OSError):
-            return False
-    if not any(_within(root) for root in _get_allowed_roots()):
-        return False
-    home = str(Path.home())
-    for part in p.parts:
-        if part in _DENIED_PARTS or part.startswith(".env"):
-            return False
-    if resolved.startswith(home):
-        for part in _DENIED_HOME_PARTS:
-            if f"{home}/{part}" in resolved:
-                return False
-    if p.suffix in _DENIED_EXTENSIONS:
-        return False
-    return True
+        candidate = Path(path).absolute()
+        if _denied_file_path(candidate):
+            return None
+        # Check each symlink expansion as well as the final path. A sensitive
+        # entry may itself be a symlink with an ordinary-looking destination.
+        current = Path(candidate.anchor).resolve()
+        remaining = deque(candidate.parts[1:])
+        links = 0
+        while remaining:
+            part = remaining.popleft()
+            if part == "..":
+                current = current.parent
+                continue
+            child = current / part
+            if _denied_file_path(child):
+                return None
+            if not child.is_symlink():
+                current = child
+                continue
+            links += 1
+            candidate = (current / child.readlink()).joinpath(*remaining)
+            if links > 40 or _denied_file_path(candidate):
+                return None
+            current = Path(candidate.anchor).resolve()
+            remaining = deque(candidate.parts[1:])
+        if any(current.is_relative_to(Path(root).resolve()) for root in _get_allowed_roots()):
+            return current
+    except (ValueError, OSError, RuntimeError):
+        pass
+    return None
+
+
+def _is_safe_path(path: str) -> bool:
+    return _safe_file_target(path) is not None
 
 
 def _archived_worktree_fallback(path: Path) -> Path | None:
@@ -328,8 +358,8 @@ def _archived_worktree_fallback(path: Path) -> Path | None:
             continue
         if not scope.is_dir() or not (scope / ".git").exists():
             continue
-        candidate = scope / relative
-        if _is_safe_path(str(candidate)) and candidate.is_file():
+        candidate = _safe_file_target(str(scope / relative))
+        if candidate is not None and candidate.is_file():
             return candidate
     return None
 
@@ -353,6 +383,7 @@ BINARY_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.ico', '.bmp', '.webp',
 
 _IMAGE_PREVIEW_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}
 _VIDEO_EXTENSIONS = {'.mp4', '.webm', '.mov'}
+_ACTIVE_XML_EXTENSIONS = {'.svg', '.svgz', '.xml', '.xhtml', '.xht', '.xsl', '.xslt'}
 _IMAGE_PREVIEW_MIN_EDGE = 64
 _IMAGE_PREVIEW_MAX_EDGE = 1600
 
@@ -394,17 +425,19 @@ def _request_not_modified(request: Request, etag: str, mtime: float) -> bool:
 
 @router.get("/api/files/raw")
 async def get_file_raw(path: str, request: Request, download: bool = False, preview: int = 0):
-    if not _is_safe_path(path):
+    target = _safe_file_target(path)
+    if target is None:
         return JSONResponse({"error": "access denied"}, status_code=403)
-    target = Path(path)
+    name = Path(path).name
     if not target.is_file():
         fallback = _archived_worktree_fallback(target)
         if fallback is None:
             if download:
-                return _missing_download_page(target.name)
+                return _missing_download_page(name)
             return JSONResponse({"error": "not found"}, status_code=404)
         target = fallback
-    if preview > 0 and not download and target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS:
+    suffix = Path(name).suffix.lower()
+    if preview > 0 and not download and suffix in _IMAGE_PREVIEW_EXTENSIONS:
         edge = max(_IMAGE_PREVIEW_MIN_EDGE, min(preview, _IMAGE_PREVIEW_MAX_EDGE))
         stat_result = target.stat()
         try:
@@ -435,24 +468,32 @@ async def get_file_raw(path: str, request: Request, download: bool = False, prev
                 media_type="image/webp",
                 headers=headers,
             )
-    headers = {}
-    if target.suffix.lower() in {".html", ".htm"}:
+    headers = {"X-Content-Type-Options": "nosniff"}
+    media_type, _ = mimetypes.guess_type(name)
+    if media_type == "text/html" or suffix in {".html", ".htm"}:
         headers["Content-Security-Policy"] = (
             "sandbox allow-scripts; "
             "default-src 'unsafe-inline' 'unsafe-eval' data: blob:; "
             "connect-src 'none'"
         )
-    is_media = target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS | _VIDEO_EXTENSIONS | {'.svg'}
+    elif suffix in _ACTIVE_XML_EXTENSIONS or (media_type and (
+        media_type.endswith("+xml") or media_type in {"application/xml", "text/xml"}
+    )):
+        headers["Content-Security-Policy"] = (
+            "sandbox; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'"
+        )
+    is_media = suffix in _IMAGE_PREVIEW_EXTENSIONS | _VIDEO_EXTENSIONS | {'.svg'}
     if is_media:
         headers["Cache-Control"] = "no-cache"
     # download=1 forces a save dialog (Content-Disposition: attachment); default lets
     # the browser render HTML inline under the sandbox CSP.
-    filename = target.name if download else None
+    filename = name if download else None
     stat_result = target.stat()
-    response = FileResponse(str(target), filename=filename, headers=headers, stat_result=stat_result)
+    response = FileResponse(str(target), filename=filename, media_type=media_type or "text/plain",
+                            headers=headers, stat_result=stat_result)
     if is_media and _request_not_modified(request, response.headers["etag"], stat_result.st_mtime):
         return Response(status_code=304, headers={
-            "Cache-Control": "no-cache",
+            **headers,
             "ETag": response.headers["etag"],
             "Last-Modified": response.headers["last-modified"],
         })
@@ -461,20 +502,20 @@ async def get_file_raw(path: str, request: Request, download: bool = False, prev
 
 @router.get("/api/files/content")
 async def get_file_content(path: str):
-    if not _is_safe_path(path):
+    target = _safe_file_target(path)
+    if target is None:
         return JSONResponse({"error": "access denied"}, status_code=403)
-    target = Path(path)
     if not target.exists():
         return JSONResponse({"error": "not found"}, status_code=404)
     if not target.is_file():
         return JSONResponse({"error": "not a file"}, status_code=400)
     size = target.stat().st_size
-    if target.suffix.lower() in BINARY_EXTENSIONS:
+    if Path(path).suffix.lower() in BINARY_EXTENSIONS:
         return JSONResponse({"error": "binary file", "size": size})
     if size > 500 * 1024:
         return JSONResponse({"error": "too large", "size": size})
     content = target.read_text(encoding="utf-8", errors="replace")
-    return {"content": content, "size": size, "name": str(target)}
+    return {"content": content, "size": size, "name": str(Path(path))}
 
 
 @router.post("/api/open-folder")
@@ -492,19 +533,24 @@ async def open_folder(req: dict):
 
 @router.get("/api/files")
 async def list_files(path: str):
-    if not _is_safe_path(path):
+    target = _safe_file_target(path)
+    if target is None:
         return JSONResponse({"error": "access denied"}, status_code=403)
-    target = Path(path)
     if not target.is_dir():
         return JSONResponse({"error": "not a directory"}, status_code=400)
     items = []
     try:
-        for entry in sorted(target.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower())):
+        visible = []
+        for entry in target.iterdir():
+            resolved = _safe_file_target(str(entry))
+            if resolved is not None:
+                visible.append((entry.name, resolved))
+        for name, resolved in sorted(visible, key=lambda item: (not item[1].is_dir(), item[0].lower())):
             items.append({
-                "name": entry.name,
-                "path": str(entry),
-                "is_dir": entry.is_dir(),
-                "size": entry.stat().st_size if entry.is_file() else None,
+                "name": name,
+                "path": str(Path(path) / name),
+                "is_dir": resolved.is_dir(),
+                "size": resolved.stat().st_size if resolved.is_file() else None,
             })
     except PermissionError as e:
         logger.debug(f"file listing partial (permission denied): {e}")
