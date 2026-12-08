@@ -1004,6 +1004,12 @@ def get_all_sessions(scope: str | None = None, include_archived: bool = False) -
         return [dict(r) for r in rows]
 
 
+def get_session_scopes() -> set[str]:
+    """Known project scopes, including archived sessions, without loading session prompts."""
+    with _conn() as c:
+        return {row[0] for row in c.execute("SELECT DISTINCT scope FROM sessions WHERE scope <> ''")}
+
+
 def get_last_turn_map() -> dict[str, str]:
     """{session_id: last 'turn ended' log ts} for cache-timer display. One query."""
     with _conn() as c:

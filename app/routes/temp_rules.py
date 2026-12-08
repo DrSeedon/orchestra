@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app import temp_rules
 from app.db import get_session
@@ -12,18 +12,23 @@ router = APIRouter(prefix="/api/temp-rules", tags=["temp-rules"])
 
 
 class RuleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     text: str
     reason: str = ""
     targets: list[str]
-    mode: str = ""
+    mode: str = "expires"
     expires_at: str = ""
+    ttl: str = ""
     project: str = ""
     failure_bucket: str = "skill_or_rules"
 
 
 class RuleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     expires_at: str = ""
-    keep: bool = False
+    ttl: str = ""
     text: str | None = None
     reason: str | None = None
     targets: list[str] | None = None
@@ -48,12 +53,13 @@ def _run(call):
 def create_rule(req: RuleCreate, request: Request):
     return _run(lambda: temp_rules.add_rule(
         _actor(request), req.text, req.reason, req.targets, req.mode, req.expires_at,
-        project=req.project, failure_bucket=req.failure_bucket))
+        ttl=req.ttl, project=req.project, failure_bucket=req.failure_bucket))
 
 
 @router.get("")
-def list_rules(request: Request, include_inactive: bool = False):
-    return _run(lambda: temp_rules.list_rules(_actor(request), include_inactive=include_inactive))
+def list_rules(request: Request, include_inactive: bool = False, all_projects: bool = False):
+    return _run(lambda: temp_rules.list_rules(
+        _actor(request), include_inactive=include_inactive, all_projects=all_projects))
 
 
 @router.put("/{rule_id}")

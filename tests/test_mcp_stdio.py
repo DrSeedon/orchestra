@@ -3415,11 +3415,33 @@ async def test_temp_rule_update_protocol_forwards_edits_and_omits_unsupplied_fie
         return {"id": "rule-stable", "expires_at": None}
 
     monkeypatch.setattr(m, "_api", fake_api)
-    edits = {"text": "new text", "reason": "new reason", "targets": ["workers"], "mode": "permanent"}
+    monkeypatch.setattr(m, "LOOP_DETECT_ENABLED", False)
+    edits = {"text": "new text", "reason": "new reason", "targets": ["workers"], "mode": "expires"}
     result = await _protocol_call(m, "temp_rule_update", {"rule_id": "rule-stable", **edits})
     assert not result.isError
-    assert calls.pop() == ("PUT", "/api/temp-rules/rule-stable", {"expires_at": "", "keep": False, **edits})
-    for fields in ({"keep": True}, {"expires_at": "2099-01-01T00:00:00+00:00"}, {"reason": ""}, {"targets": []}):
+    assert calls.pop() == ("PUT", "/api/temp-rules/rule-stable", edits)
+    for fields in ({"ttl": "14d"}, {"expires_at": "2099-01-01T00:00:00+00:00"}, {"reason": ""}, {"targets": []}):
         result = await _protocol_call(m, "temp_rule_update", {"rule_id": "rule-stable", **fields})
         assert not result.isError
-        assert calls.pop()[2] == {"expires_at": "", "keep": False, **fields}
+        assert calls.pop()[2] == fields
+    result = await _protocol_call(m, "temp_rule_update", {"rule_id": "rule-stable", "keep": True, **edits})
+    assert result.isError and not calls
+
+
+@pytest.mark.asyncio
+async def test_temp_rule_list_protocol_forwards_all_projects_and_flags_legacy(monkeypatch):
+    import app.mcp_stdio as m
+
+    api = AsyncMock(return_value=[{
+        "id": "rule-legacy", "status": "legacy_permanent", "overdue": True,
+        "project": "*", "targets": ["all"], "mode": "permanent", "expires_at": None,
+        "author_name": "orch", "text": "Legacy instruction", "reason": "Audit reason",
+    }])
+    monkeypatch.setattr(m, "_api", api)
+    monkeypatch.setattr(m, "LOOP_DETECT_ENABLED", False)
+    result = await _protocol_call(m, "temp_rule_list", {"all_projects": True, "include_inactive": True})
+    assert not result.isError
+    api.assert_awaited_once_with("GET", "/api/temp-rules",
+                                 params={"all_projects": True, "include_inactive": True})
+    assert "legacy_permanent / overdue" in result.content[0].text
+    assert "Audit reason" in result.content[0].text

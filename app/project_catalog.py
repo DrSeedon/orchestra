@@ -272,6 +272,15 @@ def own_catalog(scope: str) -> Catalog:
     return _aggregate(projects)
 
 
+def configured_scopes(scope: str) -> set[str]:
+    """Projects declared or included by this installation, even without sessions."""
+    path = own_catalog_path(scope)
+    if not path.exists():
+        return set()
+    projects, includes = _load_file(path)
+    return {*includes, *(project.scope for project in projects if project.scope)}
+
+
 _PROBLEMS: dict[str, str] = {}
 
 

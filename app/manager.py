@@ -3168,13 +3168,19 @@ class SessionManager:
             await asyncio.sleep(rules_link.SWEEP_SECONDS)
 
     async def _periodic_temp_rules(self) -> None:
+        next_gc = 0.0
         while True:
             try:
+                if time.monotonic() >= next_gc:
+                    next_gc = time.monotonic() + temp_rules.GC_INTERVAL_SECONDS
+                    collected = await asyncio.to_thread(temp_rules.gc_expired)
+                    if collected:
+                        logger.info("temp rules: collected %s expired rules", collected)
                 await temp_rules.notify_due(self)
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                logger.warning(f"temp rules notice sweep failed: {e}")
+                logger.warning(f"temp rules sweep failed: {e}")
             await asyncio.sleep(60)
 
     async def _periodic_claude_history_usage(self) -> None:
