@@ -28,18 +28,12 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
 
-### Local Codex Plus · $20/month (default for local VPS workers)
+### Local Codex Plus · $20/month (strictly crons & watchdogs only)
 
-Use local Codex whenever a worker genuinely requires VPS state, credentials, mail,
-tenders, 1C, local browser automation or scheduled checks:
-
-- `luna` (`gpt-6-luna`): frequent scheduled jobs, watchdogs (`*-cron`, `*-watch*`),
-  periodic digests, alerts, triage, data collection and local VPS tasks outside
-  SkillCache. Set `model_reason` to the cron, watchdog or local-processing requirement.
+- `luna` (`gpt-6-luna`): **STRICTLY for crons, watchdogs (`*-cron`, `*-watch*`), periodic digests and trivial alerts** (owner decision, 2026-12-08: NEVER spawn `gpt-6-luna` for complex, multi-step, engineering, analytical or creative tasks!). Set `model_reason` to the cron or watchdog requirement.
 - **Local `gpt-6.2-sol` (`sol`) is banned for agent workers** (owner decision, 2026-12-07;
-  hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Send all Sol coding,
-  refactoring and engineering to the Hub (`hubsol` = `hub-gpt-6.2-sol`, `$0` local quota);
-  use `gpt-6-luna` for local VPS tasks.
+  hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Send all coding,
+  refactoring, audits and complex engineering to the Hub (`hubsol` / `hubneon` / `hubhydrogen` / `hubastra`, `$0` local quota); for complex local VPS tasks requiring VPS files/credentials, use `agy-sonnet` (while `3p < 70%`) or handle cleanly via Hub without secrets.
 
 ### Local Antigravity · $100/month · 5× quota (orchestrators & Kesha priority)
 
