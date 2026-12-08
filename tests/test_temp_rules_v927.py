@@ -8,6 +8,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -98,14 +99,30 @@ def test_agent_and_role_targets(env):
     assert "ONLY-REVIEWER" in block(role="reviewer") and "ONLY-REVIEWER" not in block()
 
 
-def test_expired_rule_drops_without_cleanup_and_notify_rule_stays(env, monkeypatch):
-    temp_rules.add_rule(env["orch"], "GONE", "why", ["all"], "expires", iso(1))
-    temp_rules.add_rule(env["orch"], "STAYS", "why", ["all"], "review", iso(1))
-    assert "GONE" in block() and "STAYS" in block()
-    later = datetime.now(timezone.utc) + timedelta(hours=2)
-    monkeypatch.setattr(temp_rules, "_now", lambda: later)
-    assert "GONE" not in block()
-    assert "STAYS" in block()
+def _legacy(actor, text, *, mode="permanent", deadline=None, project="this", targets=None):
+    """Seed old storage without using the new admission API."""
+    scope = actor["scope"]
+    row = {"id": f"legacy-{text.lower()}", "mode": mode, "text": text, "reason": "legacy audit reason",
+           "created_at": iso(-12), "author": actor["name"], "project": project,
+           "targets": targets or ["all"], "expires_at": deadline}
+    path = rules_file(scope)
+    path.write_text(temp_rules._dump([*temp_rules._read(scope), row]))
+    git(scope, "add", ".orchestra/temp-rules.yaml")
+    git(scope, "commit", "-qm", "seed legacy rules")
+    return row
+
+
+def test_all_dated_rules_drop_at_deadline_without_cleanup(env, monkeypatch):
+    end = iso(1)
+    temp_rules.add_rule(env["orch"], "DATED", "why", ["all"], expires_at=end)
+    legacy = _legacy(env["orch"], "LEGACY-REVIEW", mode="review", deadline=end)
+    assert "DATED" in block() and "LEGACY-REVIEW" in block()
+    monkeypatch.setattr(temp_rules, "_now", lambda: datetime.fromisoformat(end))
+    assert block() == ""
+    assert temp_rules.list_rules(env["orch"]) == []
+    listed = temp_rules.list_rules(env["orch"], include_inactive=True)
+    assert len(listed) == 2 and all(r["status"] == "expired" for r in listed)
+    assert legacy["id"] in rules_file(ORCH_SCOPE).read_text()
 
 
 def test_invalid_rules_rejected(env):
@@ -131,7 +148,7 @@ def test_permissions(env):
     own = temp_rules.add_rule(env["orch"], "mine", "why", ["all"], "expires", iso(1))
     assert own["project"] == ORCH_SCOPE
     refused(lambda: temp_rules.remove_rule(env["other"], own["id"]))
-    refused(lambda: temp_rules.update_rule(env["other"], own["id"], keep=True))
+    refused(lambda: temp_rules.update_rule(env["other"], own["id"], ttl="1d"))
     everywhere = temp_rules.add_rule(env["root"], "global", "why", ["orchestrators"], "expires", iso(1), project="*")
     refused(lambda: temp_rules.remove_rule(env["orch"], everywhere["id"]))
     assert "global" in block("orchestrator", True, scope="/proj/b", name="orch-b")
@@ -153,8 +170,8 @@ def test_block_is_last_and_order_is_stable(env):
     assert "FIRST" not in temp_rules.with_block(prompt, **agent)
 
 
-def test_notice_sent_once_survives_restart_and_rearms_on_extend(env, monkeypatch):
-    rule = temp_rules.add_rule(env["orch"], "R", "why", ["all"], "review", iso(1))
+def test_legacy_review_notice_sent_once_and_renewal_switches_to_ttl(env, monkeypatch):
+    rule = _legacy(env["orch"], "R", mode="review", deadline=iso(1))
     sender = MagicMock(send=AsyncMock())
     assert asyncio.run(temp_rules.notify_due(sender)) == 0
     later = datetime.now(timezone.utc) + timedelta(hours=2)
@@ -164,14 +181,16 @@ def test_notice_sent_once_survives_restart_and_rearms_on_extend(env, monkeypatch
     assert rule["id"] in sender.send.await_args.args[1]
     # a fresh process reads the same DB mark → no second notice
     assert asyncio.run(temp_rules.notify_due(MagicMock(send=AsyncMock()))) == 0
-    temp_rules.update_rule(env["orch"], rule["id"], expires_at=(later + timedelta(hours=1)).isoformat())
+    assert "no longer in force" in sender.send.await_args.args[1]
+    renewed = temp_rules.update_rule(env["orch"], rule["id"], ttl="1h")
+    assert renewed["mode"] == "expires" and renewed["active"]
     monkeypatch.setattr(temp_rules, "_now", lambda: later + timedelta(hours=2))
-    assert asyncio.run(temp_rules.notify_due(sender)) == 1
+    assert asyncio.run(temp_rules.notify_due(sender)) == 0
 
 
 def test_failed_delivery_backs_off_and_quarantines_after_three_failures(env, monkeypatch):
     from app import db
-    rule = temp_rules.add_rule(env["orch"], "R", "why", ["all"], "review", iso(1))
+    rule = _legacy(env["orch"], "R", mode="review", deadline=iso(1))
     now = datetime.now(timezone.utc) + timedelta(hours=2)
     monkeypatch.setattr(temp_rules, "_now", lambda: now)
     sender = MagicMock(send=AsyncMock(side_effect=RuntimeError("down")))
@@ -191,15 +210,6 @@ def test_failed_delivery_backs_off_and_quarantines_after_three_failures(env, mon
         now = retry_at + timedelta(seconds=1)
     assert asyncio.run(temp_rules.notify_due(MagicMock(send=AsyncMock()))) == 0
     assert sender.send.await_count == 3
-
-def test_keep_removes_deadline_and_stops_notices(env, monkeypatch):
-    rule = temp_rules.add_rule(env["orch"], "K", "why", ["all"], "review", iso(1))
-    kept = temp_rules.update_rule(env["orch"], rule["id"], keep=True)
-    assert kept["expires_at"] is None
-    monkeypatch.setattr(temp_rules, "_now", lambda: datetime.now(timezone.utc) + timedelta(days=30))
-    assert "K" in block()
-    assert asyncio.run(temp_rules.notify_due(MagicMock(send=AsyncMock()))) == 0
-
 
 @pytest.mark.asyncio
 async def test_live_session_gets_and_loses_rule(env, monkeypatch):
@@ -230,6 +240,32 @@ async def test_live_session_gets_and_loses_rule(env, monkeypatch):
     assert "role instructions were updated" not in again
 
 
+@pytest.mark.asyncio
+async def test_first_native_turn_after_expiry_starts_with_a_clean_system_prompt(env, monkeypatch):
+    from app.temp_rules import with_block
+
+    monkeypatch.setattr("app.session.save_session", MagicMock())
+    monkeypatch.setattr("app.session.add_log", MagicMock(return_value=1))
+    monkeypatch.setattr("app.bg_jobs.bg_manager", None)
+    rule = temp_rules.add_rule(env["orch"], "EXPIRES-BEFORE-FIRST-TURN", "audit", ["workers"], ttl="1h")
+    session = _worker(prompt_overlay=None)
+    session.scope = ORCH_SCOPE
+    session.session_id = None
+    session._current_prompt = session.system_prompt = with_block(
+        "BASE", role="worker", is_orch=False, scope=ORCH_SCOPE, name="w1",
+    )
+    assert rule["text"] in session.system_prompt
+    monkeypatch.setattr(temp_rules, "_now", lambda: datetime.fromisoformat(rule["expires_at"]))
+    backend = _MockBackend()
+
+    async def connect():
+        assert rule["text"] not in session.system_prompt
+
+    backend.connect = connect
+    assert await _run_one_turn(session, backend) == "do the thing"
+    assert rule["text"] not in session._current_prompt
+
+
 def test_http_route_enforces_proof_and_scope(env, monkeypatch):
     from app.mcp_proof import issue_mcp_proof
     from app.routes.temp_rules import router
@@ -251,37 +287,43 @@ def test_http_route_enforces_proof_and_scope(env, monkeypatch):
     assert client.post("/api/temp-rules", json={**body, "expires_at": iso(-1)}, headers=headers(env["orch"])).status_code == 422
     listed = client.get("/api/temp-rules", headers=headers(env["other"])).json()
     assert [r["text"] for r in listed] == ["HTTP-RULE"]
+    assert client.get("/api/temp-rules?all_projects=true", headers=headers(env["orch"])).status_code == 403
+    assert client.get("/api/temp-rules?all_projects=true", headers=headers(env["root"])).status_code == 200
 
 
-def test_reason_is_mandatory_in_every_mode(env):
-    for mode, date in (("expires", iso(1)), ("review", iso(1)), ("permanent", "")):
-        with pytest.raises(temp_rules.RuleError, match="reason"):
-            temp_rules.add_rule(env["orch"], "x", "  ", ["all"], mode, date)
+def test_reason_is_mandatory(env):
+    with pytest.raises(temp_rules.RuleError, match="reason"):
+        temp_rules.add_rule(env["orch"], "x", "  ", ["all"])
 
 
-def test_permanent_mode_has_no_date_and_never_ends(env, monkeypatch):
-    with pytest.raises(temp_rules.RuleError, match="no expires_at"):
-        temp_rules.add_rule(env["orch"], "x", "why", ["all"], "permanent", iso(1))
-    with pytest.raises(temp_rules.RuleError, match="required"):
-        temp_rules.add_rule(env["orch"], "x", "why", ["all"], "review")
-    with pytest.raises(temp_rules.RuleError, match="mode"):
-        temp_rules.add_rule(env["orch"], "x", "why", ["all"], "forever", iso(1))
-    rule = temp_rules.add_rule(env["orch"], "FOREVER", "why", ["all"], "permanent")
-    assert rule["mode"] == "permanent" and rule["expires_at"] is None
+@pytest.mark.parametrize("mode", ["permanent", "review", "forever"])
+def test_only_expiring_mode_can_be_created(env, mode):
+    with pytest.raises(temp_rules.RuleError, match="only mode=expires"):
+        temp_rules.add_rule(env["orch"], "x", "why", ["all"], mode)
+    assert not rules_file(ORCH_SCOPE).exists()
+
+
+def test_legacy_permanent_is_delivered_flagged_and_not_collected(env, monkeypatch):
+    rule = _legacy(env["orch"], "FOREVER")
+    before = rules_file(ORCH_SCOPE).read_bytes()
     monkeypatch.setattr(temp_rules, "_now", lambda: datetime.now(timezone.utc) + timedelta(days=900))
-    assert "FOREVER" in block()
+    [entry] = temp_rules.list_rules(env["orch"])
+    assert entry["id"] == rule["id"] and entry["expires_at"] is None
+    assert entry["active"] and entry["legacy_permanent"] and entry["overdue"]
+    assert entry["status"] == "legacy_permanent"
+    assert "FOREVER" in block() and "overdue" in block()
+    assert temp_rules.gc_expired() == 0
+    assert rules_file(ORCH_SCOPE).read_bytes() == before
     assert asyncio.run(temp_rules.notify_due(MagicMock(send=AsyncMock()))) == 0
 
 
-def test_block_shows_mode_date_reason_and_author(env):
-    temp_rules.add_rule(env["orch"], "T1", "REASON-ONE", ["all"], "expires", iso(1))
-    temp_rules.add_rule(env["orch"], "T2", "REASON-TWO", ["all"], "review", iso(1))
-    temp_rules.add_rule(env["orch"], "T3", "REASON-THREE", ["all"], "permanent")
-    lines = {l.split()[1]: l for l in block().splitlines() if l.startswith("- ")}
-    assert "expires" in lines["T1"] and "REASON-ONE" in lines["T1"]
-    assert "review" in lines["T2"] and "REASON-TWO" in lines["T2"]
-    assert "permanent" in lines["T3"] and "REASON-THREE" in lines["T3"]
-    assert all("orch-a" in l for l in lines.values())
+def test_prompt_only_gets_text_id_deadline_but_list_retains_audit_reason(env):
+    rule = temp_rules.add_rule(env["orch"], "SHORT-RULE", "REASON-ONE", ["all"], ttl="14d")
+    prompt = block()
+    assert rule["id"] in prompt and rule["expires_at"][:10] in prompt
+    assert "SHORT-RULE" in prompt
+    assert "REASON-ONE" not in prompt and "orch-a" not in prompt
+    assert temp_rules.list_rules(env["orch"])[0]["reason"] == "REASON-ONE"
 
 
 def test_orchestrator_module_reaches_orchestrators_not_workers():
@@ -296,7 +338,7 @@ def test_orchestrator_module_reaches_orchestrators_not_workers():
 
 
 def _due_review_rule(env, monkeypatch, **kw):
-    rule = temp_rules.add_rule(env["orch"], "R", "why", ["all"], "review", iso(1), **kw)
+    rule = _legacy(env["orch"], "R", mode="review", deadline=iso(1), **kw)
     monkeypatch.setattr(temp_rules, "_now", lambda: datetime.now(timezone.utc) + timedelta(hours=2))
     return rule
 
@@ -319,7 +361,7 @@ def test_archived_author_notice_goes_to_live_project_orchestrator(env, monkeypat
 
 def test_global_rule_notice_of_gone_author_goes_to_orchestra_project_orchestrator(env, monkeypatch):
     from app import db
-    temp_rules.add_rule(env["root"], "G", "why", ["all"], "review", iso(1), project="*")
+    _legacy(env["root"], "G", mode="review", deadline=iso(1), project="*")
     db.save_session(session_row("root-successor", scope=ROOT))
     monkeypatch.setattr(temp_rules, "_now", lambda: datetime.now(timezone.utc) + timedelta(hours=2))
     _archive(db, env["root"])
@@ -370,7 +412,7 @@ def test_global_rule_lives_in_the_orchestra_repository(env):
     assert "EVERYWHERE" in block(scope=B_SCOPE)
 
 
-def test_two_calls_in_a_row_both_land(env):
+def test_concurrent_calls_admit_at_most_five_without_lost_writes(env):
     errors = []
 
     def put(n):
@@ -382,10 +424,11 @@ def test_two_calls_in_a_row_both_land(env):
     threads = [threading.Thread(target=put, args=(n,)) for n in range(6)]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    assert not errors
-    text = block()
-    assert all(f"RACE-{n}" in text for n in range(6))
-    assert git(ORCH_SCOPE, "log", "--format=%s").count("temp-rules: set") == 6
+    assert len(errors) == 1 and isinstance(errors[0], temp_rules.RuleError) and errors[0].status_code == 409
+    listed = temp_rules.list_rules(env["orch"])
+    assert len(listed) == 5 and len({r["id"] for r in listed}) == 5
+    assert all(r["text"] in block() for r in listed)
+    assert git(ORCH_SCOPE, "log", "--format=%s").count("temp-rules: set") == 5
 
 
 def test_hand_edit_is_honoured_and_bad_entries_are_skipped_once(env, caplog):
@@ -439,9 +482,10 @@ def test_failed_commit_restores_the_file(env):
 
 
 def test_update_and_remove_are_committed_and_take_effect(env):
-    rule = temp_rules.add_rule(env["orch"], "LIVE", "why", ["all"], "review", iso(1))
-    temp_rules.update_rule(env["orch"], rule["id"], keep=True)
-    assert "permanent" in rules_file(ORCH_SCOPE).read_text() and "permanent" in block()
+    rule = temp_rules.add_rule(env["orch"], "LIVE", "why", ["all"], expires_at=iso(1))
+    updated = temp_rules.update_rule(env["orch"], rule["id"], ttl="7d")
+    assert updated["expires_at"] > rule["expires_at"] and updated["expires_at"] in rules_file(ORCH_SCOPE).read_text()
+    assert updated["expires_at"][:10] in block()
     temp_rules.remove_rule(env["orch"], rule["id"])
     assert "LIVE" not in block() and "remove" in git(ORCH_SCOPE, "log", "-1", "--format=%s")
 
@@ -466,7 +510,8 @@ def test_database_table_is_moved_into_files_without_a_gap(env):
     first = block("orchestrator", True, name="orch-a")
     assert "OLD-GLOBAL" in first and "OLD-LOCAL" in first
     assert "OLD-REMOVED" not in first and "OLD-EXPIRED" not in first
-    assert "old reason" in first and "OLD-GLOBAL" in rules_file(ROOT).read_text()
+    assert "old reason" not in first and "OLD-GLOBAL" in rules_file(ROOT).read_text()
+    assert "old reason" in rules_file(ROOT).read_text()
     assert "move rules from the database" in git(ROOT, "log", "-1", "--format=%s")
     with db._conn() as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -484,7 +529,7 @@ def test_project_without_orchestra_layout_is_refused_not_broken(env):
 
 
 def test_update_text_preserves_identity_and_refreshes_next_assembly(env):
-    rule = temp_rules.add_rule(env["orch"], "BEFORE-EDIT", "original reason", ["all"], "review", iso(1))
+    rule = temp_rules.add_rule(env["orch"], "BEFORE-EDIT", "original reason", ["all"], expires_at=iso(1))
     agent = dict(role="worker", is_orch=False, scope=ORCH_SCOPE, name="w1")
     before = temp_rules.with_block("BASE", **agent)
     old_fingerprint = temp_rules.block_fingerprint(before)
@@ -506,16 +551,18 @@ def test_update_text_preserves_identity_and_refreshes_next_assembly(env):
     ({"targets": [" "]}, "targets"),
     ({"mode": "unknown"}, "mode"),
     ({"mode": ""}, "mode"),
-    ({"mode": "permanent", "expires_at": iso(1)}, "permanent"),
-    ({"keep": True, "expires_at": iso(1)}, "permanent"),
-    ({"keep": True, "mode": "review"}, "keep"),
+    ({"mode": "permanent", "expires_at": iso(1)}, "only mode=expires"),
+    ({"mode": "review"}, "only mode=expires"),
+    ({"ttl": "15d"}, "14 days"),
+    ({"ttl": "1d", "expires_at": iso(1)}, "not both"),
+    ({"text": "x" * 351}, "350"),
     ({"expires_at": iso(-1)}, "past"),
     ({"expires_at": "2099-01-01T00:00:00"}, "timezone"),
     ({"expires_at": "bad-date"}, "ISO"),
     ({}, "pass"),
 ])
 def test_invalid_update_is_atomic(env, changes, message):
-    rule = temp_rules.add_rule(env["orch"], "ORIGINAL", "why", ["all"], "review", iso(1))
+    rule = temp_rules.add_rule(env["orch"], "ORIGINAL", "why", ["all"], expires_at=iso(1))
     original = rules_file(ORCH_SCOPE).read_bytes()
     head = git(ORCH_SCOPE, "rev-parse", "HEAD")
     with pytest.raises(temp_rules.RuleError, match=message) as caught:
@@ -525,35 +572,36 @@ def test_invalid_update_is_atomic(env, changes, message):
     assert git(ORCH_SCOPE, "rev-parse", "HEAD") == head
 
 
-def test_update_reason_targets_and_modes(env, monkeypatch):
-    rule = temp_rules.add_rule(env["orch"], "EDITABLE", "why", ["all"], "review", iso(1))
+def test_edit_targets_and_reason_does_not_renew_an_expired_rule(env, monkeypatch):
+    rule = temp_rules.add_rule(env["orch"], "EDITABLE", "why", ["all"], expires_at=iso(1))
     updated = temp_rules.update_rule(env["orch"], rule["id"], reason="  revised  ", targets=[" agent:w2 "])
     assert updated["reason"] == "revised" and updated["targets"] == ["agent:w2"]
     assert "EDITABLE" not in block(name="w1")
-    assert "EDITABLE" in block(name="w2") and "revised" in block(name="w2")
-    expiring = temp_rules.update_rule(env["orch"], rule["id"], mode="expires")
-    assert expiring["expires_at"] == rule["expires_at"]
-    reviewing = temp_rules.update_rule(env["orch"], rule["id"], mode="review", expires_at=iso(2))
-    assert reviewing["mode"] == "review" and reviewing["expires_at"] != rule["expires_at"]
-    permanent = temp_rules.update_rule(env["orch"], rule["id"], mode="permanent")
-    assert permanent["expires_at"] is None and "expires_at" not in temp_rules._read(ORCH_SCOPE)[0]
-    for mode in ("review", "expires"):
-        with pytest.raises(temp_rules.RuleError, match="required"):
-            temp_rules.update_rule(env["orch"], rule["id"], mode=mode)
-    with pytest.raises(temp_rules.RuleError, match="permanent"):
-        temp_rules.update_rule(env["orch"], rule["id"], expires_at=iso(1))
-    resumed = temp_rules.update_rule(env["orch"], rule["id"], mode="review", expires_at=iso(1))
-    later = datetime.now(timezone.utc) + timedelta(hours=2)
+    assert "EDITABLE" in block(name="w2") and "revised" not in block(name="w2")
+    later = datetime.fromisoformat(rule["expires_at"]) + timedelta(seconds=1)
     monkeypatch.setattr(temp_rules, "_now", lambda: later)
-    assert "EDITABLE" in block(name="w2")  # overdue review still applies
-    edited = temp_rules.update_rule(env["orch"], rule["id"], text="OVERDUE-EDIT")
-    assert edited["expires_at"] == resumed["expires_at"]
-    assert "OVERDUE-EDIT" in block(name="w2")
+    assert block(name="w2") == ""
+    edited = temp_rules.update_rule(env["orch"], rule["id"], text="EXPIRED-EDIT")
+    assert edited["expires_at"] == rule["expires_at"] and not edited["active"]
+    assert block(name="w2") == ""
+    renewed = temp_rules.update_rule(env["orch"], rule["id"], ttl="14d")
+    assert renewed["expires_at"] == (later + timedelta(days=14)).isoformat()
+    assert "EXPIRED-EDIT" in block(name="w2")
+
+
+def test_legacy_permanent_can_be_replaced_in_place_without_retaining_permanence(env):
+    rule = _legacy(env["orch"], "OLD")
+    with pytest.raises(temp_rules.RuleError, match="convert a legacy rule"):
+        temp_rules.update_rule(env["orch"], rule["id"], text="NEW")
+    updated = temp_rules.update_rule(env["orch"], rule["id"], text="NEW", ttl="72h")
+    assert updated["id"] == rule["id"] and updated["mode"] == "expires"
+    assert not updated["legacy_permanent"] and not updated["overdue"]
+    assert "NEW" in block() and "OLD" not in block()
 
 
 def test_update_permissions_and_global_authority(env):
-    local = temp_rules.add_rule(env["orch"], "LOCAL", "why", ["all"], "permanent")
-    global_rule = temp_rules.add_rule(env["root"], "GLOBAL", "why", ["all"], "permanent", project="*")
+    local = temp_rules.add_rule(env["orch"], "LOCAL", "why", ["all"])
+    global_rule = temp_rules.add_rule(env["root"], "GLOBAL", "why", ["all"], project="*")
     for actor, rule in ((env["other"], local), (env["root"], local),
                         (env["worker"], local), (env["orch"], global_rule),
                         (env["other"], global_rule)):
@@ -568,14 +616,14 @@ def test_update_permissions_and_global_authority(env):
 
 
 def test_update_commits_only_rules_and_failed_commit_restores_bytes(env):
-    rule = temp_rules.add_rule(env["orch"], "ORIGINAL", "why", ["all"], "permanent")
+    rule = temp_rules.add_rule(env["orch"], "ORIGINAL", "why", ["all"])
     (Path(ORCH_SCOPE) / "README").write_text("foreign staged change")
     git(ORCH_SCOPE, "add", "README")
     count = int(git(ORCH_SCOPE, "rev-list", "--count", "HEAD"))
     temp_rules.update_rule(env["orch"], rule["id"], text="COMMITTED")
     assert int(git(ORCH_SCOPE, "rev-list", "--count", "HEAD")) == count + 1
     assert git(ORCH_SCOPE, "show", "--format=", "--name-only", "HEAD").strip() == ".orchestra/temp-rules.yaml"
-    assert git(ORCH_SCOPE, "log", "-1", "--format=%s").startswith("V-1037:")
+    assert git(ORCH_SCOPE, "log", "-1", "--format=%s").startswith("temp-rules: update")
     assert "M  README" in git(ORCH_SCOPE, "status", "--porcelain")
     original = rules_file(ORCH_SCOPE).read_bytes()
     head = git(ORCH_SCOPE, "rev-parse", "HEAD")
@@ -590,7 +638,7 @@ def test_update_commits_only_rules_and_failed_commit_restores_bytes(env):
 
 
 def test_concurrent_partial_updates_preserve_both_fields(env):
-    rule = temp_rules.add_rule(env["orch"], "ORIGINAL", "why", ["all"], "permanent")
+    rule = temp_rules.add_rule(env["orch"], "ORIGINAL", "why", ["all"])
     errors = []
 
     def update(**fields):
@@ -618,7 +666,7 @@ def test_http_update_forwards_new_fields_and_enforces_scope(env, monkeypatch):
     app = FastAPI()
     app.include_router(router)
     client = TestClient(app)
-    rule = temp_rules.add_rule(env["orch"], "HTTP-BEFORE", "why", ["all"], "permanent")
+    rule = temp_rules.add_rule(env["orch"], "HTTP-BEFORE", "why", ["all"])
     url = f"/api/temp-rules/{rule['id']}"
 
     def headers(actor):
@@ -626,7 +674,7 @@ def test_http_update_forwards_new_fields_and_enforces_scope(env, monkeypatch):
                 "x-orchestra-mcp-proof": issue_mcp_proof(actor["id"])}
 
     fields = {"text": "HTTP-AFTER", "reason": "revised", "targets": ["workers"],
-              "mode": "review", "expires_at": iso(1)}
+              "mode": "expires", "expires_at": iso(1)}
     assert client.put(url, json=fields).status_code == 403
     assert client.put(url, json=fields, headers=headers(env["other"])).status_code == 404
     response = client.put(url, json=fields, headers=headers(env["orch"]))
@@ -637,3 +685,214 @@ def test_http_update_forwards_new_fields_and_enforces_scope(env, monkeypatch):
     assert "HTTP-AFTER" in block() and "HTTP-BEFORE" not in block()
     assert client.put(url, json={"reason": ""}, headers=headers(env["orch"])).status_code == 422
     assert client.put(url, json={"targets": []}, headers=headers(env["orch"])).status_code == 422
+
+    assert client.put(url, json={"keep": True, "text": "IGNORE-ME"}, headers=headers(env["orch"])).status_code == 422
+    assert "IGNORE-ME" not in block()
+
+
+def test_ttl_defaults_limits_and_no_implicit_renewal(env, monkeypatch):
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(temp_rules, "_now", lambda: now)
+    rule = temp_rules.add_rule(env["orch"], "x" * 350, "why", ["workers"])
+    assert rule["expires_at"] == (now + timedelta(hours=72)).isoformat()
+    edited = temp_rules.update_rule(env["orch"], rule["id"], text="edited")
+    assert edited["id"] == rule["id"] and edited["expires_at"] == rule["expires_at"]
+    head = git(ORCH_SCOPE, "rev-parse", "HEAD")
+    assert temp_rules.update_rule(env["orch"], rule["id"], text="edited") == edited
+    assert git(ORCH_SCOPE, "rev-parse", "HEAD") == head
+    boundary = temp_rules.add_rule(env["orch"], "exact boundary", "why", ["workers"], ttl="336h")
+    assert boundary["expires_at"] == (now + timedelta(days=14)).isoformat()
+    for fields, pattern in [
+        ({"ttl": "337h"}, "14 days"),
+        ({"expires_at": (now + timedelta(days=14, microseconds=1)).isoformat()}, "14 days"),
+        ({"ttl": "0h"}, "positive"),
+        ({"ttl": "tomorrow"}, "positive number"),
+        ({"expires_at": now.isoformat(), "ttl": "1d"}, "not both"),
+    ]:
+        with pytest.raises(temp_rules.RuleError, match=pattern) as error:
+            temp_rules.add_rule(env["orch"], "invalid TTL", "why", ["all"], **fields)
+        assert error.value.status_code == 422
+    with pytest.raises(temp_rules.RuleError, match="350"):
+        temp_rules.add_rule(env["orch"], "x" * 351, "why", ["all"])
+
+
+def test_global_count_capped_and_expired_rule_frees_slot(env, monkeypatch):
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(temp_rules, "_now", lambda: now)
+    for index in range(3):
+        temp_rules.add_rule(env["root"], f"global-{index}", "why", ["all"], project="*", ttl=f"{index + 1}h")
+    with pytest.raises(temp_rules.RuleError, match="3 active global"):
+        temp_rules.add_rule(env["root"], "fourth", "why", ["all"], project="*")
+    now += timedelta(hours=1)
+    temp_rules.add_rule(env["root"], "new third", "why", ["all"], project="*")
+    assert len(temp_rules.list_rules(env["root"])) == 3
+    assert len(temp_rules.list_rules(env["root"], include_inactive=True)) == 4
+
+
+def test_combined_budget_applies_in_both_write_directions_by_recipient(env):
+    def add(actor, marker, targets, **kwargs):
+        return temp_rules.add_rule(actor, marker.ljust(350, marker[-1]), "audit", targets, **kwargs)
+
+    add(env["root"], "GLOBAL-A", ["workers"], project="*")
+    add(env["root"], "GLOBAL-B", ["workers"], project="*")
+    add(env["orch"], "LOCAL-W1", ["agent:w1"])
+    disjoint = add(env["orch"], "LOCAL-ORCH", ["orchestrators"])
+    assert "LOCAL-ORCH" in block(role="orchestrator", is_orch=True, name="orch-a")
+    with pytest.raises(temp_rules.RuleError, match="1500") as local_rejected:
+        add(env["orch"], "LOCAL-D", ["agent:w1"])
+    assert local_rejected.value.status_code == 409
+    with pytest.raises(temp_rules.RuleError, match="1500") as global_rejected:
+        add(env["root"], "GLOBAL-C", ["workers"], project="*")
+    assert global_rejected.value.status_code == 409
+    with pytest.raises(temp_rules.RuleError, match="1500"):
+        temp_rules.update_rule(env["orch"], disjoint["id"], targets=["all"])
+    assert "LOCAL-ORCH" not in block() and len(block()) <= 1500
+
+
+def test_runtime_budget_keeps_whole_rules_after_manual_edit(env, caplog):
+    for marker in ("FIRST", "SECOND", "THIRD"):
+        _legacy(env["orch"], marker)
+    rows = temp_rules._read(ORCH_SCOPE)
+    for row in rows:
+        row["text"] = row["text"] + "x" * 640
+    rules_file(ORCH_SCOPE).write_text(temp_rules._dump(rows))
+    with caplog.at_level("WARNING", logger="app.temp_rules"):
+        prompt = block()
+        assert prompt == block()
+    assert len(prompt) <= 1500 and len(prompt.splitlines()) == 4
+    for row in rows:
+        assert row["text"] in prompt or row["id"] not in prompt
+    assert sum("does not fit" in record.message for record in caplog.records) == 1
+
+
+def test_all_projects_includes_catalog_only_and_archived_scopes_without_duplication(env, tmp_path):
+    from app import db, project_catalog
+
+    sessionless = tmp_path / "sessionless"
+    (sessionless / ".orchestra").mkdir(parents=True)
+    catalog = project_catalog.own_catalog_path(ROOT)
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(
+        f"version: 1\ninclude_scopes: [{sessionless}, {ORCH_SCOPE}]\nprojects: []\n")
+    rules_file(sessionless).write_text(temp_rules._dump([{
+        "id": "catalog-only", "mode": "permanent", "text": "only-catalog", "reason": "audit",
+        "author": "catalog-orch", "targets": ["all"],
+    }]))
+    (Path(B_SCOPE) / ".orchestra").mkdir()
+    known = _legacy(env["other"], "ARCHIVED")
+    _archive(db, env["other"])
+    local = temp_rules.add_rule(env["orch"], "local", "audit", ["all"])
+    everywhere = temp_rules.add_rule(env["root"], "global", "audit", ["all"], project="*")
+    assert [r["id"] for r in temp_rules.list_rules(env["root"])] == [everywhere["id"]]
+    with pytest.raises(temp_rules.RuleError) as error:
+        temp_rules.list_rules(env["orch"], all_projects=True)
+    assert error.value.status_code == 403
+    rows = temp_rules.list_rules(env["root"], all_projects=True)
+    assert {r["id"]: r["project"] for r in rows} == {
+        "catalog-only": str(sessionless), local["id"]: ORCH_SCOPE, known["id"]: B_SCOPE, everywhere["id"]: "*",
+    }
+    assert len(rows) == 4
+    with pytest.raises(temp_rules.RuleError) as denied:
+        temp_rules.remove_rule(env["root"], local["id"])
+    assert denied.value.status_code == 404
+
+
+def test_gc_commits_exactly_old_rules_after_grace_and_is_idempotent(env, monkeypatch):
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(temp_rules, "_now", lambda: now)
+    old = temp_rules.add_rule(env["orch"], "DATED", "why", ["all"], ttl="1h")
+    _legacy(env["orch"], "LEGACY-REVIEW", mode="review", deadline=old["expires_at"])
+    _legacy(env["orch"], "LEGACY-PERMANENT")
+    recent = temp_rules.add_rule(env["orch"], "RECENT", "why", ["all"], ttl="2h")
+    live = temp_rules.add_rule(env["orch"], "LIVE", "why", ["all"], ttl="14d")
+    now += timedelta(days=7, hours=1) - timedelta(microseconds=1)
+    assert temp_rules.gc_expired() == 0
+    now += timedelta(microseconds=1)
+    assert temp_rules.gc_expired() == 2 and temp_rules.gc_expired() == 0
+    assert {r["id"] for r in temp_rules.list_rules(env["orch"], include_inactive=True)} == {
+        recent["id"], live["id"], "legacy-legacy-permanent",
+    }
+    assert git(ORCH_SCOPE, "show", "--format=", "--name-only", "HEAD").strip() == ".orchestra/temp-rules.yaml"
+    assert old["id"] in git(ORCH_SCOPE, "log", "-1", "--format=%s")
+    assert not git(ORCH_SCOPE, "status", "--porcelain")
+
+
+@pytest.mark.parametrize("blocker", ["dirty", "side-branch", "invalid-entry", "hook"])
+def test_gc_does_not_destroy_rules_when_git_or_file_is_unsafe(env, monkeypatch, blocker):
+    deadline = datetime.now(timezone.utc) - timedelta(days=8)
+    _legacy(env["orch"], "OLD", mode="expires", deadline=deadline)
+    if blocker == "dirty":
+        (Path(ORCH_SCOPE) / "README").write_text("leave this change untouched")
+    elif blocker == "side-branch":
+        git(ORCH_SCOPE, "checkout", "-qb", "side")
+    elif blocker == "invalid-entry":
+        path = rules_file(ORCH_SCOPE)
+        path.write_text(path.read_text() + "- id: missing-required-fields\n")
+        git(ORCH_SCOPE, "commit", "-qam", "manual malformed entry")
+    elif blocker == "hook":
+        hook = Path(ORCH_SCOPE) / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    prior = rules_file(ORCH_SCOPE).read_bytes()
+    head = git(ORCH_SCOPE, "rev-parse", "HEAD")
+    assert temp_rules.gc_expired() == 0
+    assert rules_file(ORCH_SCOPE).read_bytes() == prior and git(ORCH_SCOPE, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.asyncio
+async def test_hub_initial_resume_expiry_and_replacement_use_matching_rules_only(env, tmp_path, monkeypatch):
+    from app import backend_hub as hub, hub_workspace as hw
+    from app.hub_outbox import HubBridge, Identity
+    from app.multicode_client import MultiCodeError
+
+    monkeypatch.setattr(hw, "STATE_DIR", tmp_path / "hub-state")
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(temp_rules, "_now", lambda: now)
+    temp_rules.add_rule(env["orch"], "FOR-THIS-HUB", "ONLY-IN-AUDIT", ["agent:w1"], ttl="1h")
+    temp_rules.add_rule(env["orch"], "NOT-FOR-THIS-HUB", "audit", ["agent:w2"])
+    who = Identity(session_id="test", name="w1", scope=ORCH_SCOPE, role="worker")
+    bridge = HubBridge(lambda: who)
+    backend = hub.HubBackend("hub-gpt-6.2-sol", ORCH_SCOPE, bridge=bridge)
+    state = hw.WorkspaceState(hw.WorkspaceState.new_id(), ORCH_SCOPE, "/synthetic", project_id="p")
+    api = AsyncMock(return_value={"runId": "r", "threadId": "t"})
+    mc = SimpleNamespace(tool_call=api)
+    await backend._start(mc, state, backend._prompt("task", first=True))
+    launch = api.await_args.args[1]["message"]
+    assert "FOR-THIS-HUB" in launch and "NOT-FOR-THIS-HUB" not in launch and "ONLY-IN-AUDIT" not in launch
+    assert launch.count("<temporary-rules>") == 1
+    new = temp_rules.add_rule(env["root"], "GLOBAL-NEXT", "audit", ["workers"], ttl="1h", project="*")
+    await backend._start(mc, state, backend._prompt("next", first=False))
+    assert "GLOBAL-NEXT" in api.await_args.args[1]["message"]
+    now += timedelta(hours=1)
+    # A completely reconstructed backend does not need the previous snapshot to revoke it.
+    backend = hub.HubBackend("hub-gpt-6.2-sol", ORCH_SCOPE, bridge=bridge)
+    state = hw.WorkspaceState.load(state.ws_id)
+    await backend._start(mc, state, backend._prompt("continue", first=False))
+    withdrawn = api.await_args.args[1]["message"]
+    assert "replaces all earlier" in withdrawn and "(no active temporary rules)" in withdrawn
+    assert "FOR-THIS-HUB" not in withdrawn and new["id"] not in withdrawn
+    temp_rules.add_rule(env["orch"], "FOR-REPLACEMENT", "audit", ["workers"])
+    api.side_effect = [MultiCodeError("thread not found"), {"runId": "r2", "threadId": "t2"}]
+    await backend._start(mc, state, backend._prompt("replace", first=False))
+    replacement = api.await_args.args[1]["message"]
+    assert "FOR-REPLACEMENT" in replacement and replacement.count("<temporary-rules>") == 1
+    assert state.thread_id == "t2"
+
+
+@pytest.mark.asyncio
+async def test_hub_checks_temp_rule_secrets_before_launch_or_resume(env, monkeypatch):
+    from app import backend_hub as hub, hub_workspace as hw
+    from app.hub_outbox import HubBridge, Identity
+
+    credential = "synthetic-entry-that-is-treated-as-a-secret"
+    temp_rules.add_rule(env["orch"], "Do not repeat " + credential, "audit", ["workers"])
+    monkeypatch.setattr(hw, "known_secret_values", lambda extra=None: [credential])
+    who = Identity(session_id="test", name="w1", scope=ORCH_SCOPE, role="worker")
+    backend = hub.HubBackend("hub-gpt-6.2-sol", ORCH_SCOPE, bridge=HubBridge(lambda: who))
+    api = AsyncMock()
+    for thread_id in ("", "existing"):
+        state = SimpleNamespace(thread_id=thread_id)
+        with pytest.raises(hw.HubWorkspaceError, match="refusing to send"):
+            await backend._start(SimpleNamespace(tool_call=api), state,
+                                 backend._prompt("task", first=not thread_id))
+    api.assert_not_awaited()

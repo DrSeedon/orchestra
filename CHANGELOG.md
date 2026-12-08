@@ -26,6 +26,12 @@
   guard can recover the exact last-known-good tree after failed readiness while
   preserving Git history and runtime data. Activation requires the operator
   to install the supplied guard and drop-in.
+- **Temporary rules expire by default and reach Hub sessions.** New rules last
+  72 hours unless given a deadline within 14 days. Prompt budgets limit their
+  size and keep audit reasons out of prompts. Expired rules are collected after
+  seven days on clean mainline checkouts. Dated legacy review rules now stop
+  applying at their deadline. Undated legacy rules keep working and are flagged
+  for review. The Orchestra orchestrator can list rules across projects.
 
 - **Antigravity releases steered turns when the provider stops responding.** A
   replacement prompt that produces no activity within 45 seconds is cancelled.

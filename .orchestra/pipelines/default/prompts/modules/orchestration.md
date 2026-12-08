@@ -26,7 +26,7 @@ Orchestrators report to the user; sub-orchestrators report to their parent. Use 
 - `merge_worker(name, expected_head=..., acceptance_note=..., task_outcome=...)` / `resolve_merge_operation`: squash-merge reviewed clean worker state at exact `expected_head`.
 - `bind_worker_task` / `switch_worker_branch` / `change_worker_model`: manage task bindings, fresh branches from `main` after squash merges, and idle model retargeting.
 - `stop_worker` / `kill_worker` / `get_worker_logs` / `compact_worker`: pause, archive (after `worker_wip`), diagnose errors (never poll) or manually compact stuck sessions.
-- `temp_rule_set` / `temp_rule_list` / `temp_rule_update` / `temp_rule_remove`: manage expiring scoped rules; remove superseded temporary rules once permanent ones land.
+- `temp_rule_set` / `temp_rule_list` / `temp_rule_update` / `temp_rule_remove`: use scoped rules for temporary measures (72h by default, at most 14 days). Put durable policy in the project's instruction files and remove superseded temporary rules.
 </tools>
 
 <worker-management>

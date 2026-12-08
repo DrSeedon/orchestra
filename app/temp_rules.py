@@ -7,8 +7,8 @@
 каждом вызове: ручная правка или `git pull` вступают в силу со следующего хода, истёкшее
 правило пропадает само. В БД остаётся только изменяемое состояние напоминаний.
 
-Режимы: `expires` — снимается само в срок; `review` — остаётся в силе, автору один раз
-приходит «пора пересмотреть»; `permanent` — без даты.
+Все новые правила имеют TTL. Старые `permanent` продолжают действовать до явного
+решения оркестратора и помечаются как просроченный долг, а не получают выдуманную дату.
 """
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 
@@ -34,13 +36,22 @@ ORCHESTRA_SCOPE = str(db._REPO_ROOT)
 ORCHESTRA_ORCHESTRATOR = "Orchestra-orchestrator"
 GLOBAL = "*"
 THIS = "this"  # stored in the file instead of a machine-specific path
-MODES = ("expires", "review", "permanent")
+STORED_MODES = ("expires", "review", "permanent")
+DEFAULT_TTL = timedelta(hours=72)
+MAX_TTL = timedelta(days=14)
+GC_GRACE = timedelta(days=7)
+GC_INTERVAL_SECONDS = 3600
+MAX_TEXT = 350
+MAX_REASON = 400
+MAX_PROJECT_RULES = 5
+MAX_GLOBAL_RULES = 3
+MAX_BLOCK = 1500
 FAILURE_BUCKETS = frozenset({"model", "skill_or_rules", "tool_or_harness", "test_or_fixture", "infra"})
 NON_PROMPT_FAILURE_BUCKETS = frozenset({"tool_or_harness", "test_or_fixture", "infra"})
 
 
 def check_failure_bucket(bucket: str) -> str:
-    if bucket not in FAILURE_BUCKETS:
+    if not isinstance(bucket, str) or bucket not in FAILURE_BUCKETS:
         raise RuleError(422, "failure_bucket must be model|skill_or_rules|tool_or_harness|test_or_fixture|infra")
     if bucket in NON_PROMPT_FAILURE_BUCKETS:
         raise RuleError(422, "Do not create prompt rules for this failure_bucket; fix code/fixture or file report_bug")
@@ -48,12 +59,18 @@ def check_failure_bucket(bucket: str) -> str:
 
 RULES_FILE = Path(".orchestra") / "temp-rules.yaml"
 _BLOCK = re.compile(r"\n*(<temporary-rules>.*?</temporary-rules>)", re.DOTALL)
+_OPEN = "<temporary-rules>\n"
+_CLOSE = "\n</temporary-rules>"
+_RULE_TAGS = ("<temporary-rules>", "</temporary-rules>")
 _FILE_HEADER = (
     "# Temporary agent rules, managed by the temp_rule_* tools; hand edits and git pulls are honoured.\n"
-    "# An entry without a reason, or without a date in mode expires/review, is skipped with a warning.\n"
+    "# New rules expire; undated legacy permanent entries require explicit review.\n"
 )
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
+# HTTP mutations execute in worker threads. A global addition and a local addition
+# must not both admit themselves against the same combined prompt budget.
+_budget_lock = threading.Lock()
 _warned: set[tuple[str, str]] = set()
 
 
@@ -78,7 +95,10 @@ def _parse_utc(value) -> datetime:
             raise RuleError(422, "expires_at must be an ISO UTC timestamp, e.g. 2026-10-20T07:00Z")
     if moment.tzinfo is None:
         raise RuleError(422, "expires_at must carry a timezone (use Z for UTC)")
-    return moment.astimezone(timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc)
+    except OverflowError as error:
+        raise RuleError(422, "expires_at is out of range") from error
 
 
 def _norm(scope: str) -> str:
@@ -102,8 +122,12 @@ def _validate(entry) -> str:
     if not isinstance(entry, dict):
         return "entry is not a mapping"
     for key in ("id", "text", "reason", "author"):
-        if not str(entry.get(key) or "").strip():
+        if not isinstance(entry.get(key), str) or not entry[key].strip():
             return f"missing {key}"
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", entry["id"]):
+        return "invalid rule id"
+    if any(tag in entry["text"] for tag in _RULE_TAGS):
+        return "text contains a temporary-rules tag"
     try:
         check_failure_bucket(entry.get("failure_bucket", "skill_or_rules"))
     except RuleError as error:
@@ -111,8 +135,8 @@ def _validate(entry) -> str:
     targets = entry.get("targets")
     if not isinstance(targets, list) or not targets or not all(isinstance(t, str) and t.strip() for t in targets):
         return "targets must be a non-empty list"
-    if entry.get("mode") not in MODES:
-        return f"mode must be {'|'.join(MODES)}"
+    if entry.get("mode") not in STORED_MODES:
+        return f"mode must be {'|'.join(STORED_MODES)}"
     if entry.get("project", THIS) not in (THIS, GLOBAL):
         return f"project must be {THIS} or {GLOBAL}"
     if entry["mode"] != "permanent":
@@ -126,39 +150,54 @@ def _validate(entry) -> str:
 def _read(scope: str, *, strict: bool = False) -> list[dict]:
     """Valid entries of the scope's file; broken ones are skipped with one warning each."""
     path = _path(scope)
+    if strict and (path.is_symlink() or path.parent.is_symlink()):
+        raise RuleError(409, f"refusing to write a rules file through a symlink: {path}")
     try:
         raw = path.read_text()
     except FileNotFoundError:
         return []
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
+        if strict:
+            raise RuleError(409, f"cannot read {path}: {error}") from error
         _warn_once(path, "unreadable", f"unreadable, ignored: {error}")
         return []
     try:
-        data = yaml.safe_load(raw) or {}
-        entries = data.get("rules") or []
+        data = yaml.safe_load(raw)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict) or (strict and data.keys() - {"rules"}):
+            raise ValueError("expected a mapping containing only a rules list")
+        entries = data.get("rules", [])
         if not isinstance(entries, list):
             raise ValueError("`rules` must be a list")
-    except (yaml.YAMLError, ValueError, AttributeError) as error:
+    except (yaml.YAMLError, ValueError) as error:
         if strict:
             raise RuleError(409, f"{path} is not valid YAML with a rules list: {error}")
         _warn_once(path, "parse", f"not valid, all its rules ignored: {error}")
         return []
     good = []
+    seen = set()
     for entry in entries:
         problem = _validate(entry)
+        if not problem and entry["id"] in seen:
+            problem = "duplicate id"
         if problem:
             name = entry.get("id", "?") if isinstance(entry, dict) else "?"
+            if strict:
+                raise RuleError(409, f"{path}: fix invalid entry {name} before editing: {problem}")
             _warn_once(path, f"{name}:{problem}", f"entry {name} skipped: {problem}")
             continue
-        good.append({**entry, "project": entry.get("project", THIS), "id": str(entry["id"])})
+        seen.add(entry["id"])
+        good.append({**entry, "project": entry.get("project", THIS)})
     return good
 
 
 def _dump(entries: list[dict]) -> str:
     plain = []
     for e in entries:
-        item = {k: e[k] for k in ("id", "project", "mode", "expires_at", "targets", "author", "created_at", "text", "reason", "failure_bucket")
-                if e.get(k) not in (None, "")}
+        item = dict(e)
+        if item.get("expires_at") is None:
+            item.pop("expires_at", None)
         for key in ("expires_at", "created_at"):
             if isinstance(item.get(key), datetime):
                 item[key] = item[key].isoformat()
@@ -207,6 +246,20 @@ def _lock_for(scope: str) -> threading.Lock:
         return _locks.setdefault(_norm(scope), threading.Lock())
 
 
+def _replace_bytes(path: Path, data: bytes) -> None:
+    """Keep simultaneous turn assembly from reading a partially written YAML file."""
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.close()
+            tmp.chmod(mode)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def _write_and_commit(scope: str, entries: list[dict], message: str, *, strict: bool = True) -> None:
     """Replace the file and commit exactly it; on failure restore the original bytes.
 
@@ -224,7 +277,7 @@ def _write_and_commit(scope: str, entries: list[dict], message: str, *, strict: 
     path = _path(scope)
     original = path.read_bytes() if path.exists() else None
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_dump(entries))
+    _replace_bytes(path, _dump(entries).encode())
     if blocker or not _is_repo(scope):
         return
 
@@ -232,7 +285,7 @@ def _write_and_commit(scope: str, entries: list[dict], message: str, *, strict: 
         if original is None:
             path.unlink(missing_ok=True)
         else:
-            path.write_bytes(original)
+            _replace_bytes(path, original)
         _git(scope, "reset", "-q", "--", str(RULES_FILE))
 
     added = _git(scope, "add", "--", str(RULES_FILE))
@@ -250,10 +303,13 @@ def _write_and_commit(scope: str, entries: list[dict], message: str, *, strict: 
 def _mutate(scope: str, change, message_of) -> dict:
     """Read-modify-write-commit under one lock; `change(entries)` returns the touched entry."""
     scope = _norm(scope)
-    with _lock_for(scope):
+    ensure_migrated()
+    with _budget_lock, _lock_for(scope):
         entries = _read(scope, strict=True)
+        original = list(entries)
         touched = change(entries)
-        _write_and_commit(scope, entries, message_of(touched))
+        if entries != original:
+            _write_and_commit(scope, entries, message_of(touched))
     return touched
 
 
@@ -283,18 +339,19 @@ def _authorize(actor: dict, entry_project: str, file_scope: str) -> None:
         raise RuleError(403, "an orchestrator can manage rules of its own project only")
 
 
-def _mode(row: dict) -> str:
-    return row["mode"]
-
-
-def _view(row: dict, scope: str) -> dict:
-    return {**row, "targets": list(row["targets"]), "expires_at": _iso(row.get("expires_at")),
+def _view(row: dict, scope: str, now: datetime) -> dict:
+    legacy = row["mode"] == "permanent"
+    active = _is_active(row, now)
+    return {**{k: row[k] for k in ("id", "mode", "text", "reason", "author", "failure_bucket") if k in row},
+            "targets": list(row["targets"]), "expires_at": _iso(row.get("expires_at")),
             "created_at": _iso(row.get("created_at")), "author_name": row["author"],
-            "project": GLOBAL if row["project"] == GLOBAL else _norm(scope)}
+            "project": GLOBAL if row["project"] == GLOBAL else _norm(scope),
+            "active": active, "status": "legacy_permanent" if legacy else "active" if active else "expired",
+            "legacy_permanent": legacy, "overdue": legacy}
 
 
 def _iso(value):
-    return value.isoformat() if isinstance(value, datetime) else value
+    return value.isoformat() if isinstance(value, date) else value
 
 
 def _check_targets(targets: list[str]) -> list[str]:
@@ -308,8 +365,10 @@ def _check_text(text: str) -> str:
     text = (text or "").strip()
     if not text:
         raise RuleError(422, "rule text is required")
-    if "</temporary-rules>" in text or "<temporary-rules>" in text:
+    if any(tag in text for tag in _RULE_TAGS):
         raise RuleError(422, "rule text must not contain the temporary-rules tag")
+    if len(text) > MAX_TEXT:
+        raise RuleError(422, f"rule text must be at most {MAX_TEXT} characters; put details in project docs")
     return text
 
 
@@ -317,34 +376,45 @@ def _check_reason(reason: str) -> str:
     reason = (reason or "").strip()
     if not reason:
         raise RuleError(422, "reason is required: why the rule exists and what caused it")
+    if len(reason) > MAX_REASON:
+        raise RuleError(422, f"reason must be at most {MAX_REASON} characters")
     return reason
 
 
-def _check_deadline(mode: str, expires_at, *, future: bool = True) -> str | None:
-    if mode not in MODES:
-        raise RuleError(422, f"mode must be {'|'.join(MODES)}")
-    if mode == "permanent":
-        if expires_at:
-            raise RuleError(422, "a permanent rule has no expires_at")
-        return None
-    else:
-        if not expires_at:
-            raise RuleError(422, f"expires_at is required for mode {mode}")
+def _check_mode(mode: str) -> None:
+    if mode != "expires":
+        raise RuleError(422, "only mode=expires is supported; put durable rules in project instructions")
+
+
+def _deadline(now: datetime, ttl: str, expires_at: str) -> str:
+    if ttl and expires_at:
+        raise RuleError(422, "pass ttl or expires_at, not both")
+    if expires_at:
         deadline = _parse_utc(expires_at)
-        if future and deadline <= _now():
-            raise RuleError(422, "expires_at is already in the past")
-        return deadline.isoformat()
+    elif ttl:
+        match = re.fullmatch(r"([0-9]{1,3})([hd])", ttl.strip())
+        if not match:
+            raise RuleError(422, "ttl must be a positive number of hours or days (e.g. 72h or 14d)")
+        amount = int(match[1])
+        deadline = now + (timedelta(days=amount) if match[2] == "d" else timedelta(hours=amount))
+    else:
+        deadline = now + DEFAULT_TTL
+    if deadline <= now:
+        raise RuleError(422, "expires_at is in the past or now (ttl must be positive)")
+    if deadline - now > MAX_TTL:
+        raise RuleError(422, "temporary rule TTL cannot exceed 14 days")
+    return deadline.isoformat()
 
 
 def add_rule(
-    actor: dict | None, text: str, reason: str, targets: list[str], mode: str,
-    expires_at: str = "", *, project: str = "", failure_bucket: str = "skill_or_rules",
+    actor: dict | None, text: str, reason: str, targets: list[str], mode: str = "expires",
+    expires_at: str = "", *, ttl: str = "", project: str = "", failure_bucket: str = "skill_or_rules",
 ) -> dict:
     actor = _require_orchestrator(actor)
     failure_bucket = check_failure_bucket(failure_bucket)
     text = _check_text(text)
     reason = _check_reason(reason)
-    deadline = _check_deadline(mode, expires_at)
+    _check_mode(mode)
     project = (project or actor.get("scope") or "").strip()
     stored_project = GLOBAL if project == GLOBAL else THIS
     if project != GLOBAL and _norm(project) != _norm(actor.get("scope")):
@@ -352,22 +422,25 @@ def add_rule(
     _authorize(actor, stored_project, actor["scope"])
     file_scope = ORCHESTRA_SCOPE if project == GLOBAL else actor["scope"]
     created = _now()
+    deadline = _deadline(created, ttl, expires_at)
     entry = {
-        "id": f"rule-{hashlib.sha1(f'{created.isoformat()}{text}'.encode()).hexdigest()[:10]}",
+        "id": f"rule-{uuid4().hex[:12]}",
         "project": stored_project, "mode": mode,
         "expires_at": deadline,
         "targets": _check_targets(targets), "author": actor["name"],
         "created_at": created.isoformat(), "text": text, "reason": reason, "failure_bucket": failure_bucket,
     }
-    _mutate(
-        file_scope, lambda entries: entries.append(entry) or entry,
-        lambda e: f"temp-rules: set {e['id']} ({mode}, {', '.join(e['targets'])}) — {reason[:100]}",
-    )
-    return _view(entry, file_scope)
+    def change(entries):
+        _check_budgets(file_scope, entries, entry, _now())
+        entries.append(entry)
+        return entry
+
+    _mutate(file_scope, change, lambda e: f"temp-rules: set {e['id']} ({e['mode']})")
+    return _view(entry, file_scope, created)
 
 
 def _is_active(row: dict, now: datetime) -> bool:
-    return row["mode"] != "expires" or _parse_utc(row["expires_at"]) > now
+    return row["mode"] == "permanent" or _parse_utc(row["expires_at"]) > now
 
 
 def _file_scopes(scope: str) -> list[str]:
@@ -377,31 +450,43 @@ def _file_scopes(scope: str) -> list[str]:
     return scopes
 
 
+def _owned(scope: str, entries: list[dict]):
+    for row in entries:
+        if row["project"] == THIS or scope == _norm(ORCHESTRA_SCOPE):
+            yield row
+        else:
+            _warn_once(_path(scope), f"{row['id']}:foreign-global",
+                       f"entry {row['id']} is global but not in the Orchestra repository; ignored")
+
+
+def _sorted_pairs(pairs):
+    return sorted(pairs, key=lambda p: (str(_iso(p[1].get("created_at"))), p[1]["id"], p[0]))
+
+
 def _visible(scope: str) -> list[tuple[str, dict]]:
     """(file scope, entry) pairs that apply to a project, ordered by creation time then id."""
-    pairs = []
-    for file_scope in _file_scopes(scope):
-        for entry in _read(file_scope):
-            if (entry["project"] == THIS and file_scope == _norm(scope)) or (
-                entry["project"] == GLOBAL and file_scope == _norm(ORCHESTRA_SCOPE)
-            ):
-                pairs.append((file_scope, entry))
-            elif entry["project"] == GLOBAL:
-                _warn_once(_path(file_scope), f"{entry['id']}:foreign-global",
-                           f"entry {entry['id']} is for all projects but this is not the Orchestra repository; ignored")
-    return sorted(pairs, key=lambda p: (str(_iso(p[1].get("created_at"))), p[1]["id"]))
+    return _sorted_pairs(
+        (fs, row) for fs in _file_scopes(scope) for row in _owned(fs, _read(fs))
+        if row["project"] == GLOBAL or fs == _norm(scope)
+    )
 
 
-def list_rules(actor: dict | None, *, include_inactive: bool = False) -> list[dict]:
+def list_rules(
+    actor: dict | None, *, include_inactive: bool = False, all_projects: bool = False,
+) -> list[dict]:
     actor = _require_orchestrator(actor)
+    if all_projects and not _is_orchestra_orchestrator(actor):
+        raise RuleError(403, "only the Orchestra project orchestrator may list rules of all projects")
+    ensure_migrated()
     now = _now()
-    return [
-        {**_view(e, fs), "active": _is_active(e, now)} for fs, e in _visible(actor["scope"])
-        if include_inactive or _is_active(e, now)
-    ]
+    pairs = _sorted_pairs(
+        (fs, row) for fs in _project_scopes() for row in _owned(fs, _read(fs))
+    ) if all_projects else _visible(actor["scope"])
+    return [_view(row, fs, now) for fs, row in pairs if include_inactive or _is_active(row, now)]
 
 
 def _locate(actor: dict, rule_id: str) -> tuple[str, dict]:
+    ensure_migrated()
     for file_scope, entry in _visible(actor["scope"]):
         if entry["id"] == rule_id:
             return file_scope, entry
@@ -415,7 +500,8 @@ def remove_rule(actor: dict | None, rule_id: str) -> dict:
 
     def change(entries):
         for i, e in enumerate(entries):
-            if str(e.get("id")) == rule_id:
+            if e["id"] == rule_id:
+                _authorize(actor, e["project"], file_scope)
                 return entries.pop(i)
         raise RuleError(404, f"no such rule: {rule_id}")
 
@@ -424,60 +510,116 @@ def remove_rule(actor: dict | None, rule_id: str) -> dict:
 
 
 def update_rule(
-    actor: dict | None, rule_id: str, *, expires_at: str = "", keep: bool = False,
+    actor: dict | None, rule_id: str, *, ttl: str = "", expires_at: str = "",
     text: str | None = None, reason: str | None = None,
     targets: list[str] | None = None, mode: str | None = None,
 ) -> dict:
-    """Edit supplied fields in place; a new date re-arms the one-time notice."""
+    """Edit supplied fields in place; only an explicit TTL/date changes the deadline."""
     actor = _require_orchestrator(actor)
-    if not (expires_at or keep or any(v is not None for v in (text, reason, targets, mode))):
-        raise RuleError(422, "pass a field to update, expires_at (extend), or keep=true")
-    if keep and mode not in (None, "permanent"):
-        raise RuleError(422, "keep=true requires mode permanent")
+    if mode is not None:
+        _check_mode(mode)
+    renew = bool(ttl or expires_at)
+    if not (renew or any(v is not None for v in (text, reason, targets))):
+        raise RuleError(422, "pass a field to update, ttl, or expires_at")
     file_scope, found = _locate(actor, rule_id)
     _authorize(actor, found["project"], file_scope)
 
     def change(entries):
-        for e in entries:
-            if str(e.get("id")) == rule_id:
-                _authorize(actor, e["project"], file_scope)
-                new_mode = "permanent" if keep else mode if mode is not None else e["mode"]
-                # An explicit transition to permanent clears the inherited date,
-                # but a caller-supplied date is always forbidden in that mode.
-                date = expires_at or (e.get("expires_at") if new_mode != "permanent" else None)
-                updated = {
-                    "text": _check_text(e["text"] if text is None else text),
-                    "reason": _check_reason(e["reason"] if reason is None else reason),
-                    "targets": _check_targets(e["targets"] if targets is None else targets),
-                    "mode": new_mode,
-                }
-                deadline = _check_deadline(new_mode, date, future=bool(expires_at) or mode is not None)
-                e.update(updated)
-                if deadline is None:
-                    e.pop("expires_at", None)
-                else:
-                    e["expires_at"] = deadline
-                return e
+        for i, row in enumerate(entries):
+            if row["id"] != rule_id:
+                continue
+            _authorize(actor, row["project"], file_scope)
+            now = _now()
+            if not renew and (row["mode"] == "permanent" or (mode is not None and row["mode"] != mode)):
+                raise RuleError(422, "supply ttl or expires_at to convert a legacy rule")
+            updated = {
+                **row,
+                "text": _check_text(row["text"] if text is None else text),
+                "reason": row["reason"] if reason is None else _check_reason(reason),
+                "targets": row["targets"] if targets is None else _check_targets(targets),
+            }
+            if renew:
+                updated.update(mode="expires", expires_at=_deadline(now, ttl, expires_at))
+            if any(row.get(k) != updated.get(k) for k in ("text", "targets", "expires_at", "mode")):
+                _check_budgets(file_scope, entries, updated, now)
+            entries[i] = updated
+            return updated
         raise RuleError(404, f"no such rule: {rule_id}")
 
     entry = _mutate(
         file_scope, change,
-        lambda e: f"V-1037: temp-rules: update {rule_id} ({e['mode']})",
+        lambda e: f"temp-rules: update {rule_id} ({e['mode']})",
     )
-    return _view(entry, file_scope)
+    return _view(entry, file_scope, _now())
 
 
 def _applies(row: dict, *, role: str, is_orch: bool, name: str) -> bool:
     for target in row["targets"]:
-        if (
-            target == "all"
-            or (target == "orchestrators" and is_orch)
-            or (target == "workers" and not is_orch)
-            or target == role
-            or target == f"agent:{name}"
-        ):
+        if target == "all":
+            return True
+        if target == "orchestrators":
+            if is_orch:
+                return True
+        elif target == "workers":
+            if not is_orch:
+                return True
+        elif target.startswith("agent:"):
+            if target == f"agent:{name}":
+                return True
+        elif target == role:
             return True
     return False
+
+
+def _prompt_line(row: dict) -> str:
+    label = ("legacy_permanent / overdue" if row["mode"] == "permanent"
+             else f"expires {_parse_utc(row['expires_at']).date()}")
+    return f"- [{row['id']} | {label}] {row['text'].strip()}"
+
+
+def _check_budgets(scope: str, entries: list[dict], candidate: dict, now: datetime) -> None:
+    if not _is_active(candidate, now):
+        return
+    own = [r for r in _owned(scope, entries) if r["id"] != candidate["id"] and _is_active(r, now)]
+    own.append(candidate)
+    kind = candidate["project"]
+    limit = MAX_GLOBAL_RULES if kind == GLOBAL else MAX_PROJECT_RULES
+    same = [r for r in own if r["project"] == kind]
+    if len(same) > limit:
+        raise RuleError(409, f"at most {limit} active {'global' if kind == GLOBAL else 'project'} rules; remove or promote an existing rule")
+
+    root = _norm(ORCHESTRA_SCOPE)
+    if kind == GLOBAL:
+        globals_ = [r for r in own if r["project"] == GLOBAL]
+        scopes = _project_scopes()
+    else:
+        globals_ = [r for r in (own if scope == root else _read(root))
+                    if r["project"] == GLOBAL and _is_active(r, now)]
+        scopes = [scope]
+    for project_scope in scopes:
+        local = [r for r in (own if project_scope == scope else _read(project_scope))
+                 if r["project"] == THIS and _is_active(r, now)]
+        rows = [*globals_, *local]
+        sizes = [len(_prompt_line(r)) + 1 for r in rows]  # 1 for the separator
+        overhead = len(_OPEN) + len(_CLOSE) - 1
+        if sum(sizes) + overhead <= MAX_BLOCK:
+            continue
+        # A target is a disjunction over role, agent name and orchestrator status.
+        # One representative for each named role/name plus an unmatched one covers
+        # every possible recipient, including agents not yet spawned.
+        targets = {t for r in rows for t in r["targets"]}
+        roles = {t for t in targets if not t.startswith("agent:")} - {"all", "workers", "orchestrators"}
+        names = {t[6:] for t in targets if t.startswith("agent:")}
+        for role in roles | {""}:
+            for name in names | {""}:
+                for is_orch in (False, True):
+                    identity = dict(role=role, name=name, is_orch=is_orch)
+                    if not _applies(candidate, **identity):
+                        continue
+                    matched = [(r, size) for r, size in zip(rows, sizes) if _applies(r, **identity)]
+                    if sum(size for _, size in matched) + overhead > MAX_BLOCK:
+                        ids = ", ".join(r["id"] for r, _ in matched if r is not candidate)
+                        raise RuleError(409, f"temporary-rules block would exceed {MAX_BLOCK} characters; shorten or remove existing rules: {ids}")
 
 
 def active_block(*, role: str, is_orch: bool, scope: str, name: str) -> str:
@@ -491,21 +633,26 @@ def active_block(*, role: str, is_orch: bool, scope: str, name: str) -> str:
         return ""
     now = _now()
     lines = []
-    for _, row in visible:
-        if _is_active(row, now) and _applies(row, role=role, is_orch=is_orch, name=name):
-            when = {"expires": "expires", "review": "review due", "permanent": "permanent"}[row["mode"]]
-            if row["mode"] != "permanent":
-                when += f" {_iso(row['expires_at'])}"
-            lines.append(
-                f"- {row['text'].strip()} Reason: {row['reason'].strip()}. "
-                f"[{when}; set by {row['author']} on {str(_iso(row['created_at']))[:10]}]")
-    if not lines:
-        return ""
-    return (
-        "<temporary-rules>\nTemporary rules currently in force; a rule marked "
-        "expires drops out of this prompt by itself; the others stay until their author changes them.\n"
-        + "\n".join(lines) + "\n</temporary-rules>"
-    )
+    counts = {THIS: 0, GLOBAL: 0}
+    size = len(_OPEN) + len(_CLOSE)
+    for fs, row in visible:
+        if not _is_active(row, now):
+            continue
+        kind = row["project"]
+        counts[kind] += 1
+        if counts[kind] > (MAX_GLOBAL_RULES if kind == GLOBAL else MAX_PROJECT_RULES):
+            _warn_once(_path(fs), f"{row['id']}:rule-budget", f"entry {row['id']} exceeds the active rule count; not delivered")
+            continue
+        if not _applies(row, role=role, is_orch=is_orch, name=name):
+            continue
+        line = _prompt_line(row)
+        addition = len(line) + bool(lines)
+        if size + addition > MAX_BLOCK:
+            _warn_once(_path(fs), f"{row['id']}:block-budget", f"entry {row['id']} does not fit in the prompt budget; not delivered")
+            continue
+        lines.append(line)
+        size += addition
+    return _OPEN + "\n".join(lines) + _CLOSE if lines else ""
 
 
 def strip_block(prompt: str) -> str:
@@ -532,6 +679,56 @@ def current_block(prompt: str) -> str:
     """The `<temporary-rules>` block of an assembled prompt, or "" when it has none."""
     found = _BLOCK.search(prompt or "")
     return found.group(1) if found else ""
+
+
+def _project_scopes() -> list[str]:
+    from app.project_catalog import CatalogError, configured_scopes
+
+    root = _norm(ORCHESTRA_SCOPE)
+    scopes = {root} | {_norm(scope) for scope in db.get_session_scopes()}
+    try:
+        scopes.update(configured_scopes(root))
+    except (CatalogError, yaml.YAMLError, OSError, UnicodeError) as error:
+        _warn_once(Path(root) / ".orchestra" / "projects.yaml", "catalog", f"could not discover project scopes: {error}")
+    return sorted(s for s in scopes if os.path.isabs(s))
+
+
+def gc_expired() -> int:
+    """Commit old dated rules out of clean mainline checkouts; never collect legacy permanent."""
+    ensure_migrated()
+    cutoff = _now() - GC_GRACE
+    total = 0
+    for scope in _project_scopes():
+        with _lock_for(scope):
+            try:
+                # Check that a manual edit or a concurrent external commit has
+                # not changed the file between selecting victims and Git admission.
+                path = _path(scope)
+                if not path.is_file():
+                    continue
+                original = path.read_bytes()
+                entries = _read(scope, strict=True)
+                expired = {
+                    row["id"] for row in _owned(scope, entries)
+                    if row["mode"] != "permanent" and _parse_utc(row["expires_at"]) <= cutoff
+                }
+                if not expired or not _is_repo(scope) or _git_blocker(scope):
+                    continue
+                clean = _git(scope, "status", "--porcelain", "--untracked-files=normal")
+                if clean.returncode or clean.stdout:
+                    continue
+                if _git(scope, "ls-files", "--error-unmatch", "--", str(RULES_FILE)).returncode:
+                    continue
+                if path.read_bytes() != original:
+                    continue
+                _write_and_commit(
+                    scope, [r for r in entries if r["id"] not in expired],
+                    "temp-rules: gc expired (" + ", ".join(sorted(expired)) + ")",
+                )
+                total += len(expired)
+            except (RuleError, OSError) as error:
+                _warn_once(_path(scope), f"gc:{error}", f"expired-rule cleanup skipped: {error}")
+    return total
 
 
 # ── reminder state (the only thing kept in the database) ──
@@ -576,28 +773,25 @@ def _notice_failed(row: dict) -> int:
     return attempts
 
 
-def _project_scopes() -> list[str]:
-    scopes = {_norm(r.get("scope")) for r in db.get_all_sessions()} | {_norm(ORCHESTRA_SCOPE)}
-    return sorted(s for s in scopes if s)
-
-
 def claim_due_notices() -> list[dict]:
-    """Review rules past their date whose current date has not been announced yet."""
+    """Legacy review rules whose recent expiry has not been announced yet."""
     now = _now()
     due = []
     with db._conn() as conn:
         _state_schema(conn)
         for scope in _project_scopes():
-            for entry in _read(scope):
-                owned = (entry["project"] == THIS) or scope == _norm(ORCHESTRA_SCOPE)
-                if entry["mode"] != "review" or not owned or _parse_utc(entry["expires_at"]) > now:
+            for entry in _owned(scope, _read(scope)):
+                if entry["mode"] != "review":
                     continue
-                due_at = _parse_utc(entry["expires_at"]).isoformat()
+                deadline = _parse_utc(entry["expires_at"])
+                if not now - GC_GRACE < deadline <= now:
+                    continue
+                due_at = deadline.isoformat()
                 seen = conn.execute(
                     "SELECT 1 FROM temp_rule_notices WHERE scope=? AND rule_id=? AND due_at=?",
                     (scope, entry["id"], due_at)).fetchone()
                 if not seen:
-                    due.append({**_view(entry, scope), "scope": scope, "due_at": due_at})
+                    due.append({**_view(entry, scope, now), "scope": scope, "due_at": due_at})
     return due
 
 
@@ -612,10 +806,9 @@ def mark_notified(scope: str, rule_id: str, due_at: str) -> bool:
 
 def notice_text(row: dict) -> str:
     return (
-        f"Temporary rule {row['id']} reached its review date ({row['expires_at']}) and is STILL IN FORCE "
+        f"Temporary rule {row['id']} expired ({row['expires_at']}) and is no longer in force "
         f"for project {row['project']}, targets {row['targets']}: «{row['text']}». "
-        f"Decide: extend (temp_rule_update with expires_at), keep without a deadline "
-        f"(temp_rule_update keep=true) or remove (temp_rule_remove). This notice is sent once."
+        f"If needed, renew with temp_rule_update (ttl or expires_at), or put durable policy in the project instructions."
     )
 
 
@@ -729,7 +922,7 @@ def _migrate_table() -> None:
             seen_notices.append((scope, row["id"], _parse_utc(row["expires_at"]).isoformat(), row["notified_at"]))
     for scope, fresh in by_scope.items():
         with _lock_for(scope):
-            entries = _read(scope)
+            entries = _read(scope, strict=True)
             known = {e["id"] for e in entries}
             added = [e for e in fresh if e["id"] not in known]
             if added:

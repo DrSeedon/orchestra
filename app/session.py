@@ -1844,17 +1844,19 @@ class AgentSession:
             templates_changed = False
             inject_prefix = ""
             prompt_started = time.monotonic()
-            rules_now = temp_rules.fingerprint(
-                role=self.role, is_orch=self.is_orchestrator, scope=self.scope, name=self.name)
-            if self._temp_rules_fp is None:
-                self._temp_rules_fp = temp_rules.block_fingerprint(self._current_prompt or "")
-            rules_changed = rules_now != self._temp_rules_fp
+            rules_changed = False
             if self.backend_type == "hub":
                 # HubBackend owns its compact sandbox preamble; the native CLI
                 # prompt must never be replayed into a Hub worker's user turn.
                 self._prompt_injected = True
-            if self.backend_type != "hub" and self.session_id and self._current_prompt and (
-                not self._prompt_injected or rules_changed
+            else:
+                rules_now = temp_rules.fingerprint(
+                    role=self.role, is_orch=self.is_orchestrator, scope=self.scope, name=self.name)
+                if self._temp_rules_fp is None:
+                    self._temp_rules_fp = temp_rules.block_fingerprint(self._current_prompt or "")
+                rules_changed = rules_now != self._temp_rules_fp
+            if self.backend_type != "hub" and self._current_prompt and (
+                rules_changed or (self.session_id and not self._prompt_injected)
             ):
                 # Inject updated system prompt once per session — workers list, role
                 # catalog, and template content drift as other agents spawn/die.
@@ -1943,11 +1945,11 @@ class AgentSession:
                     )
                 else:
                     inject_prefix = f"[Orchestra platform note: {'your role instructions were updated.' if templates_changed else 'refreshed context (worker list, etc.).'} This is from the server, not another agent.]\n{self._current_prompt}\n\n---\n\n"
-                if self.backend_type == "claude":
-                    # A CLI that (re)connects on this turn reads `system_prompt` from
-                    # --append-system-prompt-file (resume included): give it the rebuilt
-                    # prompt instead of the one assembled at startup.
-                    self.system_prompt = self._current_prompt
+                # Any runtime that connects on this turn must start with the rebuilt
+                # snapshot, even if its first turn was delayed past a rule's expiry.
+                self.system_prompt = self._current_prompt
+                if not self.session_id and self._backend is None:
+                    inject_prefix = ""
                 did_inject = True
             self._log_codex_connect_stage("prompt_assembly", prompt_started)
 

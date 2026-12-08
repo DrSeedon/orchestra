@@ -440,6 +440,9 @@ class OrchestraMCP(FastMCP):
             if (name not in _META_ORCHESTRA_TOOLS and self._tool_manager.get_tool(name) is not None
                     and name not in self._offered_names({name})):
                 raise ApiToolError(code="tool_not_allowed", message=f"Orchestra tool {name!r} is not allowed")
+            if name in {"temp_rule_set", "temp_rule_update"} and "keep" in arguments:
+                raise ApiToolError(code="invalid_argument",
+                                   message="keep is no longer supported; put durable rules in project instructions")
             converted = await super().call_tool(name, arguments)
         except Exception as exc:
             error = _find_api_tool_error(exc)
@@ -2335,27 +2338,28 @@ async def compact_worker(name: str) -> str:
 
 @mcp.tool()
 async def temp_rule_set(
-    text: str, reason: str, targets: list[str], mode: str,
-    expires_at: str = "", project: str = "", failure_bucket: str = "skill_or_rules",
+    text: str, reason: str, targets: list[str], mode: str = "expires",
+    expires_at: str = "", project: str = "", failure_bucket: str = "skill_or_rules", ttl: str = "",
 ) -> str:
-    """Orchestrators only. Set a temporary rule that enters the system prompt of the targeted agents from their next turn, with no restart. failure_bucket: model|skill_or_rules|tool_or_harness|test_or_fixture|infra. Only model and skill_or_rules may create prompt rules; fix code/fixtures or report_bug for other buckets. reason (required): why the rule exists and what caused it; the agents see it. targets: "all", "orchestrators", "workers", a role name, or "agent:<name>". mode: "expires" (the rule drops out by itself at expires_at), "review" (it stays in force and you are told once at expires_at that it is time to review it; then extend with temp_rule_update expires_at, make it permanent with keep=true, or remove it), "permanent" (no date, stays until removed). expires_at: ISO UTC with timezone, e.g. 2026-10-20T07:00Z; required for expires and review, forbidden for permanent. project: empty = your own project (scope); "*" = every project, allowed only for the Orchestra project orchestrator."""
+    """Orchestrators only. Set a rule (max 350 characters) for the next turn of matching agents, including Hub. Targets: all, orchestrators, workers, a role, or agent:<name>. Expires automatically after 72h by default; pass ttl (e.g. 7d) OR a timezone-aware ISO expires_at, at most 14 days from now. The only mode is expires. Reason is required and kept for audit, not injected into prompts. Only model or skill_or_rules failures may create prompt rules; fix code/fixtures or report_bug for other buckets. Set project="*" for every project (Orchestra project orchestrator only); empty means your own project."""
     from app.temp_rules import check_failure_bucket
     check_failure_bucket(failure_bucket)
     result = await _api("POST", "/api/temp-rules", json={
         "text": text, "reason": reason, "targets": targets, "mode": mode,
-        "expires_at": expires_at, "project": project, "failure_bucket": failure_bucket})
-    return (f"Rule {result['id']} set ({result['mode']}, {result['expires_at'] or 'no date'}) "
+        "ttl": ttl, "expires_at": expires_at, "project": project, "failure_bucket": failure_bucket})
+    return (f"Rule {result['id']} set (expires {result['expires_at']}) "
             f"for {result['targets']} in {result['project']}")
 
 
 @mcp.tool()
-async def temp_rule_list(include_inactive: bool = False) -> str:
-    """Orchestrators only. List temporary rules of your project plus all-project rules (the Orchestra orchestrator sees all)."""
-    result = await _api("GET", "/api/temp-rules", params={"include_inactive": include_inactive})
+async def temp_rule_list(include_inactive: bool = False, all_projects: bool = False) -> str:
+    """Orchestrators only. List local and global rules. The Orchestra project orchestrator may set all_projects=True to include every configured or known project. include_inactive=True also shows expired rules before cleanup. Legacy permanent rules are flagged as overdue."""
+    result = await _api("GET", "/api/temp-rules", params={
+        "include_inactive": include_inactive, "all_projects": all_projects})
     if not result:
         return "No temporary rules"
     return "\n".join(
-        f"{r['id']} [{'active' if r['active'] else 'ended'}] project={r['project']} targets={r['targets']} "
+        f"{r['id']} [{r['status']}{' / overdue' if r['overdue'] else ''}] project={r['project']} targets={r['targets']} "
         f"mode={r['mode']} date={r['expires_at'] or 'none'} by={r['author_name']}: {r['text']} (reason: {r['reason'] or '-'})"
         for r in result)
 
@@ -2373,14 +2377,14 @@ def _rule_identifier(rule_id: str | None, alias: str | None) -> str:
 
 @mcp.tool()
 async def temp_rule_update(
-    rule_id: str | None = None, expires_at: str = "", keep: bool = False,
+    rule_id: str | None = None, expires_at: str = "",
     text: str | None = None, reason: str | None = None,
     targets: list[str] | None = None, mode: str | None = None,
-    id: str | None = None,
+    id: str | None = None, ttl: str = "",
 ) -> str:
-    """Orchestrators only. Edit a rule in place, preserving its id. Omitted text, reason, targets and mode stay unchanged. Text and reason must be non-empty; targets follow temp_rule_set. Extend expires_at (ISO UTC), or use keep=true / mode=permanent to clear its deadline. Modes expires/review require a date (the existing date is reused when available); permanent forbids a supplied date. Only your project's rules may be edited; only the Orchestra project orchestrator may edit all-project rules."""
+    """Orchestrators only. Edit text, reason or targets without changing the existing deadline, or renew with ttl or expires_at (at most 14 days from now). Renewing a legacy rule converts it to a regular expiring rule. Only your project may be edited; global edits require the Orchestra project orchestrator."""
     rule_id = _rule_identifier(rule_id, id)
-    fields = {"expires_at": expires_at, "keep": keep}
+    fields = {key: value for key, value in {"ttl": ttl, "expires_at": expires_at}.items() if value}
     fields.update({key: value for key, value in {
         "text": text, "reason": reason, "targets": targets, "mode": mode,
     }.items() if value is not None})

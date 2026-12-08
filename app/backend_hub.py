@@ -177,12 +177,30 @@ def orchestrator_workers_snapshot(who) -> str:
     return f"<orchestra-workers scope=\"{scope}\">\n{body}\n</orchestra-workers>\n\n"
 
 
+def _hub_rule_scope(who, context: dict) -> str:
+    return getattr(who, "scope", "") or context.get("scope", "")
+
+
+def _hub_rule_block(who, context: dict) -> str:
+    from app.prompting import is_orchestrator_role
+    from app.temp_rules import active_block
+
+    scope = _hub_rule_scope(who, context)
+    if not scope:
+        return ""
+    role = getattr(who, "role", "") or context.get("role") or "worker"
+    return active_block(role=role, is_orch=is_orchestrator_identity(who) or is_orchestrator_role(role),
+                        scope=scope, name=getattr(who, "name", "") or "")
+
+
 def hub_preamble(who, task_ref: str = "", *, has_link: bool = False, specialist_context=None) -> str:
     """The trimmed prompt a hub model gets: role, task rules, the outbox tools, the report
     contract. It leaves out everything that assumes native MCP tools or the full pipeline."""
     from app.pipeline import DEFAULT_PIPELINE, prompt_path
     from app.prompting import safe_format_prompt
 
+    rules = _hub_rule_block(who, specialist_context or {})
+    rules = f"{rules}\n\n" if rules else ""
     if is_orchestrator_identity(who) or (
         isinstance(specialist_context, dict) and specialist_context.get("role") == "orchestrator"
     ):
@@ -193,7 +211,7 @@ def hub_preamble(who, task_ref: str = "", *, has_link: bool = False, specialist_
                  "(create it); nowhere else outside the source tree.\n\n") if task_ref else ""
         link = ORCHESTRATOR_OUTBOX_SECTION.format(outbox=OUTBOX_NAME, scope=scope) if has_link else ""
         workers = orchestrator_workers_snapshot(who)
-        return f"{role_block}{hw.HUB_UV_INSTRUCTIONS}{where}{link}{workers}Task:\n"
+        return f"{role_block}{hw.HUB_UV_INSTRUCTIONS}{where}{link}{workers}{rules}Task:\n"
 
     parent = getattr(who, "parent_name", "") or ""
     try:
@@ -215,7 +233,7 @@ def hub_preamble(who, task_ref: str = "", *, has_link: bool = False, specialist_
                 f'{parent} only; any "to" is ignored\n') if parent else ""
         link = OUTBOX_SECTION.replace("{{", "{").replace("}}", "}").replace("{send_line}", send)
     specialist = _specialist_instructions(who if specialist_context is None else specialist_context)
-    return f"{role}{specialist}{hw.HUB_UV_INSTRUCTIONS}{where}{link}Task:\n"
+    return f"{role}{specialist}{hw.HUB_UV_INSTRUCTIONS}{where}{link}{rules}Task:\n"
 
 
 _slots: asyncio.Semaphore | None = None
@@ -709,7 +727,8 @@ class HubBackend:
             for note in await self._provision(mc, ssh, root, state, plan, options, fresh, scratch):
                 yield AgentEvent("status", note)
             steer_count = len(self._early_steer)
-            prompt = self._prompt(message, first=not state.thread_id)
+            first = not state.thread_id
+            prompt = self._prompt(message, first=first)
             self._prompt_chars += len(prompt)
             async with _turn_slots():
                 try:
@@ -723,7 +742,7 @@ class HubBackend:
                                    state.ws_id, exc)
                     yield AgentEvent("status", "hub: the project is gone on the hub; recreating it and "
                                                "uploading again")
-                    first_prompt = prompt if prompt.startswith(self._preamble()) else self._preamble() + prompt
+                    first_prompt = prompt if first else self._preamble() + prompt
                     state.project_id = state.thread_id = ""
                     state.manifest, state.hub_made, state.uploaded = {}, [], False
                     await ssh.remove(state.remote_dir)
@@ -943,7 +962,18 @@ class HubBackend:
         selection = await self._model_selection(mc, self.model, self._effort)
         if state.thread_id:
             try:
-                wire = await self._wire_message(mc, state, prompt)
+                who = self._bridge.identity() if self._bridge is not None else None
+                context = self._worker_context()
+                resumed = prompt
+                if _hub_rule_scope(who, context):
+                    rules = _hub_rule_block(who, context) or (
+                        "<temporary-rules>\n(no active temporary rules)\n</temporary-rules>"
+                    )
+                    # The prior thread may have received a rule before a backend
+                    # restart. An empty snapshot must revoke it just like a new one.
+                    resumed = ("[Orchestra: this temporary-rules block replaces all earlier "
+                               "temporary-rules blocks.]\n" + rules + "\n\n" + prompt)
+                wire = await self._wire_message(mc, state, resumed)
                 if self._effort is not None:
                     await mc.tool_call("t3_thread_configure", {
                         "threadId": state.thread_id, "modelSelection": selection})
@@ -960,6 +990,7 @@ class HubBackend:
             else:
                 if not isinstance(sent, dict) or not sent.get("runId"):
                     raise MultiCodeError("MultiCode send returned no runId")
+                self._prompt_chars += len(resumed) - len(prompt)
                 return sent["runId"]
         wire = await self._wire_message(mc, state, prompt)
         launch_args = {
