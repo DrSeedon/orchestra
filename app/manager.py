@@ -3124,9 +3124,8 @@ class SessionManager:
 
     async def _periodic_hub_sweep(self) -> None:
         """Observe retained Hub records; absence/age never authorizes purge."""
-        from app.backend_hub import sweep_orphans
-
         await asyncio.sleep(120)
+        from app.backend_hub import sweep_orphans
         while True:
             try:
                 rows = await asyncio.to_thread(get_all_sessions)   # archived rows are excluded

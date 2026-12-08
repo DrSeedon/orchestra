@@ -1,6 +1,7 @@
 """Orchestra — AI Agent Orchestrator. App factory: lifespan, middleware, routers."""
 
 import asyncio
+import importlib
 import logging
 import os
 import time
@@ -53,7 +54,9 @@ async def _start_bridge_background(manager) -> None:
     """
     logger.info("TG bridge: starting in background (HTTP is already serving)")
     try:
-        from app import tg_bridge
+        # Merely creating a task does not make a synchronous import nonblocking:
+        # aiogram's module initialization must not pin the HTTP event loop.
+        tg_bridge = await asyncio.to_thread(importlib.import_module, "app.tg_bridge")
         await tg_bridge.start_bridge(manager)
         if tg_bridge.bot is not None:
             from app.tg_file_deliveries import start_file_delivery_service
@@ -265,11 +268,13 @@ def schedule_file_failure_notice_recovery() -> None:
         and not _file_failure_notice_recovery.done()
     ):
         return
-    from app.tg_file_deliveries import recover_file_delivery_failure_notices
+    async def recover():
+        # This module imports tg_bridge/aiogram too. Keep both the cold import
+        # and the recovery coroutine off the synchronous startup path.
+        deliveries = await asyncio.to_thread(importlib.import_module, "app.tg_file_deliveries")
+        await deliveries.recover_file_delivery_failure_notices(manager)
 
-    _file_failure_notice_recovery = asyncio.create_task(
-        recover_file_delivery_failure_notices(manager)
-    )
+    _file_failure_notice_recovery = asyncio.create_task(recover())
     _file_failure_notice_recovery.add_done_callback(
         _log_file_failure_notice_recovery
     )
@@ -654,21 +659,11 @@ async def lifespan(app: FastAPI):
                         exc_info=True,
                     )
 
-            schedule_message_failure_notice_recovery()
-            schedule_file_failure_notice_recovery()
             from app.fan_barrier import recover_deadlines
             recover_deadlines()
             from app.bootstrap import ensure_bootstrap
             with _timed_startup_phase("ensure_bootstrap"):
                 await ensure_bootstrap()
-            manager.start_background_tasks()
-            # #269: messages accepted while the previous process was restarting. In the background —
-            # a delivery runs the agent's turn, and startup must not wait for it.
-            schedule_restart_inbox_drain()
-            from app import turn_signals
-            turn_signals.start_sweeper(manager)
-            from app import message_deliveries as _md
-            _md.start_sweeper(manager)
             from app.bg_jobs import bg_manager
             bg_manager.set_session_manager(manager)
             with _timed_startup_phase("bg_restore_from_db"):
@@ -681,6 +676,25 @@ async def lifespan(app: FastAPI):
                         await sync_antigravity_limit_wakes()
             except Exception as exc:
                 logger.warning("Antigravity quota wake restore failed: %s", exc)
+            from app.merge_operations import restore_merge_operations
+            with _timed_startup_phase("restore_merge_operations"):
+                await restore_merge_operations()
+            if "pytest" not in _sys.modules:
+                with _timed_startup_phase("start_embedded_acp_mux"):
+                    mux = await _start_embedded_acp_mux()
+            # Only schedule optional work after critical awaited gates. Otherwise a
+            # synchronous import or DB read in the first background tick can dominate
+            # the time attributed to restore_merge_operations (even with no active rows).
+            schedule_message_failure_notice_recovery()
+            schedule_file_failure_notice_recovery()
+            manager.start_background_tasks()
+            # #269: messages accepted while the previous process was restarting. In the background —
+            # a delivery runs the agent's turn, and startup must not wait for it.
+            schedule_restart_inbox_drain()
+            from app import turn_signals
+            turn_signals.start_sweeper(manager)
+            from app import message_deliveries as _md
+            _md.start_sweeper(manager)
             from app.limit_wake import request_marks_refresh
             request_marks_refresh(force=True)  # warm the limit-wake marks off the request path (V-955)
             # TG-мост поднимаем фоном. Замер (.orchestra/tasks/15/research.md): один только импорт
@@ -697,19 +711,19 @@ async def lifespan(app: FastAPI):
             quota_release_task = asyncio.create_task(quota_release_loop())
             from app.runaway_guard import ensure_task as ensure_runaway_guard
             ensure_runaway_guard(app)
-            from app.merge_operations import restore_merge_operations
-            with _timed_startup_phase("restore_merge_operations"):
-                await restore_merge_operations()
             from app.timers import start_scheduler
             from app.outbox import start_outbox_dispatcher
             from app.dreaming import start_dreaming_loop
             always_on_tasks = [
                 start_scheduler(manager), start_outbox_dispatcher(manager), start_dreaming_loop(manager),
             ]
-            if "pytest" not in _sys.modules:
-                with _timed_startup_phase("start_embedded_acp_mux"):
-                    mux = await _start_embedded_acp_mux()
-            if "pytest" not in _sys.modules:
+            notified = _fdstore.notify_ready()
+            if notified:
+                logger.info("systemd readiness published after application startup gates")
+            # Older installations retain their tag marker. With the independent
+            # guard installed, only its post-readiness HTTP check may promote HEAD.
+            if (notified and "pytest" not in _sys.modules
+                    and os.environ.get("ORCHESTRA_STARTUP_GUARD") != "1"):
                 try:
                     import subprocess as _sp
                     _repo_root = Path(__file__).resolve().parents[1]
@@ -720,8 +734,6 @@ async def lifespan(app: FastAPI):
                         )
                 except Exception as _tag_exc:
                     logger.debug("last-known-good tag update skipped: %s", _tag_exc)
-            if _fdstore.notify_ready():
-                logger.info("systemd readiness published after application startup gates")
             manager.schedule_deferred_restart_wakes()
             yield
         finally:

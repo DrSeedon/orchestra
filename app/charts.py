@@ -16,7 +16,10 @@ import os
 import uuid
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1200, 750
 PL, PR, PT, PB = 40, 40, 210, 96          # поле графика
@@ -46,6 +49,8 @@ class ChartError(ValueError):
 
 
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    from PIL import ImageFont
+
     path = _BOLD if bold else _REG
     if not path.exists():
         raise ChartError(f"нет файла шрифта {path} — без него подписи не нарисовать")
@@ -227,6 +232,8 @@ def _title_lines(d: ImageDraw.ImageDraw, title: str, width: float):
 
 def _canvas(title: str, fact: str) -> tuple[Image.Image, ImageDraw.ImageDraw, int]:
     """Возвращает холст и Y, ниже которого можно рисовать: шапка бывает разной высоты."""
+    from PIL import Image, ImageDraw
+
     img = Image.new("RGB", (W, H), PALETTE["bg"])
     d = ImageDraw.Draw(img)
     f, lines = _title_lines(d, title, W - 88)

@@ -409,6 +409,15 @@ def _ensure_dashboard_sessions_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_merge_recovery_index(connection: sqlite3.Connection) -> None:
+    # The historical result JSON can be very large. Startup needs only runnable rows.
+    connection.execute(
+        """CREATE INDEX IF NOT EXISTS idx_merge_operations_recovery
+           ON merge_operations(state, operation_id)
+           WHERE state IN ('PENDING','RUNNING')"""
+    )
+
+
 def init_db(path: Path | None = None) -> None:
     with _conn(path) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
@@ -423,6 +432,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_tool_raw_input_schema(connection)
             _ensure_skillcache_schema(connection)
             _ensure_dashboard_sessions_schema(connection)
+            _ensure_merge_recovery_index(connection)
             return
         if version or connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
             raise RuntimeError('database schema needs offline migration before starting Orchestra')

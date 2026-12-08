@@ -355,3 +355,34 @@ async def test_manager_auto_resume_without_lifespan_preserves_immediate_wake_spa
     mgr._spawn_restart_wake(session, {"id": "s1"}, {"wake_id": "w1"}, was_cut=False, cut_rows=[])
     assert len(spawned) == 1
     await spawned[0][0]
+
+
+@pytest.mark.asyncio
+async def test_merge_recovery_precedes_optional_background_ticks(tmp_path, monkeypatch):
+    _patch_minimal_lifespan(monkeypatch, tmp_path)
+    from app import catalog_migration_v621, merge_operations, orchestra_layout, quota_gate
+
+    monkeypatch.setattr(db, "ensure_owner_activity_schema", lambda: {"inserted": 0, "scanned": 0})
+    monkeypatch.setattr(quota_gate, "initialize_quota_policy_history", lambda: 0)
+    monkeypatch.setattr(db, "correct_v745_quota_policy_history_effective_from", lambda: "table_absent")
+    monkeypatch.setattr(catalog_migration_v621, "migrate_v621", lambda *_: {"state": "already"})
+    monkeypatch.setattr(orchestra_layout, "migrate_registered_project_layouts", lambda: {})
+    monkeypatch.setattr(app_main.manager, "auto_resume_all", AsyncMock())
+    order = []
+
+    async def restore():
+        await asyncio.sleep(0)
+        assert not order
+        order.append("merge")
+
+    async def bridge(_manager):
+        order.append("bridge")
+
+    monkeypatch.setattr(merge_operations, "restore_merge_operations", restore)
+    monkeypatch.setattr(app_main.manager, "start_background_tasks", lambda: order.append("manager"))
+    monkeypatch.setattr(app_main, "_start_bridge_background", bridge)
+    monkeypatch.setattr(app_main, "recover_initial_deliveries", AsyncMock())
+    monkeypatch.setattr(app_main, "recover_message_deliveries", AsyncMock())
+    async with app_main.lifespan(FastAPI()):
+        await asyncio.sleep(0)
+        assert order == ["merge", "manager", "bridge"]

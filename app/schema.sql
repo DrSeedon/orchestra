@@ -689,6 +689,10 @@ CREATE UNIQUE INDEX idx_merge_operations_active_session
                 WHERE resolved_at IS NULL
                   AND state IN ('PENDING','RUNNING','PARTIAL','UNKNOWN');
 
+CREATE INDEX idx_merge_operations_recovery
+                ON merge_operations(state, operation_id)
+                WHERE state IN ('PENDING','RUNNING');
+
 CREATE INDEX idx_merge_operations_fingerprint
                 ON merge_operations(dedupe_fingerprint);
 

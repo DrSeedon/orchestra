@@ -20,6 +20,12 @@
   Orchestra orchestrator can request a service restart. Antigravity and Claude
   defer ordinary agent and background input until the current orchestrator
   turn ends. Long root turns now generate an early advisory, not a hard stop.
+- **Faster startup and staged automatic code rollback.** Merge recovery reads
+  indexed runnable operations before starting optional background loops; Codex,
+  image and HTML rendering imports are deferred. An independent systemd startup
+  guard can recover the exact last-known-good tree after failed readiness while
+  preserving Git history and runtime data. Activation requires the operator
+  to install the supplied guard and drop-in.
 
 - **Antigravity releases steered turns when the provider stops responding.** A
   replacement prompt that produces no activity within 45 seconds is cancelled.
