@@ -1431,8 +1431,12 @@ async def _push_kesha_inbox_if_subscribed(
     import os
     import sys
     try:
-        from app.db import kv_get
+        from app.db import get_session, kv_delete, kv_get
         if kv_get(f"kesha_notify:{session_id}") != "1":
+            return
+        row = get_session(session_id)
+        if row and (row.get("is_orchestrator") or row.get("role") in {"orchestrator", "sub-orchestrator"}):
+            kv_delete(f"kesha_notify:{session_id}")
             return
     except Exception:
         return
@@ -1463,6 +1467,12 @@ async def _push_kesha_inbox_if_subscribed(
             ) as resp:
                 if resp.status >= 400:
                     logger.warning(f"[{session_name}] Kesha inbox push HTTP {resp.status} -> {inbox_url}")
+                else:
+                    try:
+                        from app.db import kv_delete
+                        kv_delete(f"kesha_notify:{session_id}")
+                    except Exception:
+                        pass
     except Exception as exc:
         logger.warning(f"[{session_name}] Kesha inbox push failed: {type(exc).__name__}: {exc}")
 
