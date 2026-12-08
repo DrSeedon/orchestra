@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import random
@@ -22,6 +23,17 @@ import signal
 import sqlite3
 import uuid
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+_TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_OPEN_TOOL_STATUSES = frozenset({"in_progress", "pending"})
+
+
+def _sid_hash(sid: str | None) -> str:
+    if not isinstance(sid, str) or not sid:
+        return "none"
+    return hashlib.sha256(sid.encode()).hexdigest()[:12]
 
 
 class AcpError(RuntimeError):
@@ -35,9 +47,23 @@ class AcpSessionError(AcpError):
 class AcpRPCRejected(AcpSessionError):
     """A definitive negative response, distinct from an ambiguous transport loss."""
 
+    terminal_confirmed = True
+
     def __init__(self, code=None):
         super().__init__("ACP RPC rejected; operator recovery required")
         self.code = code
+
+
+class AcpCancelledAfterDeadline(AcpSessionError):
+    """Prompt hit deadline/watchdog, and session/cancel received a confirmed terminal reply."""
+
+    terminal_confirmed = True
+
+    def __init__(self, message: str, *, result: dict | None = None, rpc_error: AcpRPCRejected | None = None):
+        super().__init__(message)
+        self.terminal_confirmed = True
+        self.result = result
+        self.rpc_error = rpc_error
 
 
 class AcpQuotaCooldownError(AcpRPCRejected):
@@ -131,6 +157,8 @@ class AcpProfile:
         self.prompt_max_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_MAX_TIMEOUT", 3600)
         self.steer_first_response_timeout = _timeout_seconds("ORCHESTRA_ACP_STEER_FIRST_RESPONSE_TIMEOUT_S", 180)
         self._prompt_deadlines: dict[str, tuple[asyncio.Timeout, float, bool]] = {}
+        self._open_tools: dict[str, set[str]] = {}
+        self._late_terminal_callbacks: list = []
         try:
             max_turns = max(0, int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "0")))
         except ValueError:
@@ -220,6 +248,20 @@ class AcpProfile:
             if self.active_orchestra_mcp_sessions.get(app_id) == token:
                 # Reserve the slot until the turn exits, while denying HTTP.
                 self.active_orchestra_mcp_sessions[app_id] = ""
+
+    def add_late_terminal_callback(self, callback):
+        if callback not in self._late_terminal_callbacks:
+            self._late_terminal_callbacks.append(callback)
+
+    def _notify_late_terminal(self, sid: str, *, generation: str):
+        for callback in list(self._late_terminal_callbacks):
+            try:
+                callback(self, sid, generation)
+            except Exception as exc:
+                logger.warning(
+                    "ACP late terminal callback failed sid_hash=%s err=%s: %s",
+                    _sid_hash(sid), type(exc).__name__, exc,
+                )
 
     def _release_turn_slot(self):
         if self.turn_semaphore is not None:
@@ -319,6 +361,7 @@ class AcpProfile:
                 self.usage_totals.clear()
                 self.uncertain_sessions.clear()
                 self._late_prompts.clear()
+                self._open_tools.clear()
                 self.recovery_cleanup_needed = False
                 self._client_request_ids.clear()
                 self._client_responses.clear()
@@ -430,6 +473,8 @@ class AcpProfile:
         def mark_started():
             nonlocal started
             started = True
+            if prompt:
+                self._open_tools.pop(sid, None)
             if start_interval:
                 self._next_prompt_start = self.loop.time() + start_interval + random.uniform(0, start_interval / 3)
 
@@ -466,8 +511,10 @@ class AcpProfile:
             idle_timeout = self.prompt_idle_timeout
             if steered:
                 idle_timeout = min(idle_timeout, self.steer_first_response_timeout)
-            async with asyncio.timeout_at(min(hard_deadline, self.loop.time() + idle_timeout)) as watchdog:
-                self._prompt_deadlines[sid] = (watchdog, hard_deadline, steered)
+            has_open_tool = bool(self._open_tools.get(sid))
+            initial_deadline = hard_deadline if has_open_tool else min(hard_deadline, self.loop.time() + idle_timeout)
+            async with asyncio.timeout_at(initial_deadline) as watchdog:
+                self._prompt_deadlines[sid] = (watchdog, hard_deadline, steered and not has_open_tool)
                 return await asyncio.shield(future)
         except AcpSessionError:
             raise
@@ -493,19 +540,35 @@ class AcpProfile:
             )
             # Keep the original response future registered while cancelling.
             # A late success/negative RPC is terminal and releases the slot.
+            cancel_result = None
+            cancel_rpc_error = None
             try:
                 async with asyncio.timeout(self.prompt_cancel_timeout):
                     if not future.done():
                         await self.notify("session/cancel", {"sessionId": sid})
-                    await asyncio.shield(future)
-            except AcpRPCRejected:
-                pass
-            except (TimeoutError, AcpError, OSError):
+                    cancel_result = await asyncio.shield(future)
+            except AcpRPCRejected as rpc_exc:
+                cancel_rpc_error = rpc_exc
+            except (TimeoutError, AcpError, OSError) as cancel_exc:
                 self.quarantine_session(sid)
                 if not future.done() and not self.failure:
                     self._late_prompts[request_id] = sid
+                logger.warning(
+                    "ACP prompt reason=cancel_unconfirmed sid_hash=%s req_id=%s err=%s: %s",
+                    _sid_hash(sid), request_id, type(cancel_exc).__name__, timeout_error,
+                )
                 raise AcpSessionError(f"{timeout_error}; cancellation unconfirmed") from None
-            raise AcpSessionError(f"{timeout_error}; terminal response received after deadline") from None
+            logger.warning(
+                "ACP prompt reason=deadline_cancelled sid_hash=%s req_id=%s rpc_code=%s: %s",
+                _sid_hash(sid), request_id,
+                getattr(cancel_rpc_error, "code", None) if cancel_rpc_error is not None else None,
+                timeout_error,
+            )
+            raise AcpCancelledAfterDeadline(
+                f"{timeout_error}; terminal response received after deadline",
+                result=cancel_result if isinstance(cancel_result, dict) else None,
+                rpc_error=cancel_rpc_error,
+            ) from None
         except (BrokenPipeError, ConnectionResetError, OSError):
             if prompt and started:
                 self.quarantine_session(sid)
@@ -514,6 +577,7 @@ class AcpProfile:
         finally:
             if prompt:
                 self._prompt_deadlines.pop(sid, None)
+                self._open_tools.pop(sid, None)
             self._pending.pop(request_id, None)
             self._pending_sessions.pop(request_id, None)
             if not future.done():
@@ -521,9 +585,32 @@ class AcpProfile:
             elif not future.cancelled():
                 future.exception()  # retrieve exceptions when timeout raced EOF
 
+    def _track_open_tool(self, sid: str, method: str, params: dict) -> None:
+        if method != "session/update":
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        kind = update.get("sessionUpdate")
+        if kind not in {"tool_call", "tool_call_update"}:
+            return
+        tid = update.get("toolCallId")
+        if not isinstance(tid, str) or not tid:
+            return
+        status = update.get("status")
+        if status in _TERMINAL_TOOL_STATUSES:
+            open_set = self._open_tools.get(sid)
+            if open_set is not None:
+                open_set.discard(tid)
+                if not open_set:
+                    self._open_tools.pop(sid, None)
+        elif kind == "tool_call" or status in _OPEN_TOOL_STATUSES:
+            self._open_tools.setdefault(sid, set()).add(tid)
+
     def _note_prompt_activity(self, sid, method, params):
         if not isinstance(sid, str):
             return
+        self._track_open_tool(sid, method, params)
         active = self._prompt_deadlines.get(sid)
         if active is not None:
             watchdog, hard_deadline, waiting_for_first_response = active
@@ -540,9 +627,14 @@ class AcpProfile:
                 ):
                     return
                 self._prompt_deadlines[sid] = (watchdog, hard_deadline, False)
-            watchdog.reschedule(min(hard_deadline, self.loop.time() + self.prompt_idle_timeout))
+            if self._open_tools.get(sid):
+                # Suspend idle watchdog while native tool call(s) are open; keep hard cap.
+                watchdog.reschedule(hard_deadline)
+            else:
+                watchdog.reschedule(min(hard_deadline, self.loop.time() + self.prompt_idle_timeout))
 
     async def _read(self):
+        eof = False
         try:
             while line := await self.process.stdout.readline():
                 message = json.loads(line)
@@ -624,6 +716,7 @@ class AcpProfile:
                         if late in self._quarantined_slots:
                             self._quarantined_slots.remove(late)
                             self._release_turn_slot()
+                        self._notify_late_terminal(late, generation=self.transport_generation)
                         continue
                     future = self._pending.get(message.get("id"))
                     if future is None or future.done():
@@ -664,10 +757,19 @@ class AcpProfile:
                         future.set_result(message["result"])
                     else:
                         raise AcpError("Invalid ACP response")
+            eof = True
             raise AcpError("ACP daemon EOF; operator recovery required")
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            pending_sids = sorted({_sid_hash(s) for s in self._pending_sessions.values()})
+            logger.warning(
+                "ACP profile reader exit reason=%s err=%s gen=%s sid_hash=%s",
+                "transport_eof" if eof else "stream_invalid",
+                type(exc).__name__,
+                self.transport_generation[:12],
+                ",".join(pending_sids) or "none",
+            )
             await self.close("ACP stream ended/invalid; operator recovery required")
 
     async def _relay_fs(self, relay, message):
@@ -766,6 +868,7 @@ class AcpProfile:
             self.session_locks.pop(sid, None)
             self.cost_totals.pop(sid, None)
             self.usage_totals.pop(sid, None)
+            self._open_tools.pop(sid, None)
             if sid not in self._quarantined_slots:
                 self.uncertain_sessions.discard(sid)
             self.models = set().union(*(self.published_models(v) for v in self.model_states.values()))
@@ -781,9 +884,21 @@ class AcpProfile:
     async def close(self, reason):
         if not self.failure:
             self.failure = reason
+            pending_sids = sorted({_sid_hash(s) for s in self._pending_sessions.values()})
+            close_reason = (
+                "transport_eof"
+                if ("EOF" in str(reason) or "stream ended" in str(reason))
+                else "close"
+            )
+            logger.warning(
+                "ACP profile close reason=%s detail=%s gen=%s sid_hash=%s uncertain_count=%d",
+                close_reason, reason, self.transport_generation[:12],
+                ",".join(pending_sids) or "none", len(self.uncertain_sessions),
+            )
             # A late exit from the dead transport may only revoke its own grants.
             self.active_orchestra_mcp_sessions = {}
             self.orchestra_mcp_registrations.clear()
+        self._open_tools.clear()
         for task in tuple(self.mux_idle_tasks.values()):
             if task is not asyncio.current_task():
                 task.cancel()
@@ -935,6 +1050,27 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                         (session_id,),
                     ).fetchone()
                 if row is not None:
+                    return
+            except (sqlite3.Error, ValueError, TypeError, AttributeError):
+                pass
+    if (
+        allow_child_agent
+        and origin == "platform"
+        and getattr(provenance, "senders", ()) == ("Orchestra",)
+        and subtype == "message_delivery_failed"
+    ):
+        session_id = field(target_session, "id")
+        ref = getattr(provenance, "ref", "")
+        if session_id and ref:
+            try:
+                from app.message_deliveries import has_verified_delivery_failure
+
+                if has_verified_delivery_failure(
+                    session_id,
+                    ref,
+                    target_name=field(target_session, "name"),
+                    target_scope=field(target_session, "scope"),
+                ):
                     return
             except (sqlite3.Error, ValueError, TypeError, AttributeError):
                 pass

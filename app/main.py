@@ -3,8 +3,9 @@
 import asyncio
 import logging
 import os
+import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote
@@ -88,7 +89,33 @@ _mutating_admission_open = True
 _restart_inbox_drain: "asyncio.Task | None" = None
 _message_failure_notice_recovery: "asyncio.Task | None" = None
 _file_failure_notice_recovery: "asyncio.Task | None" = None
+_delivery_recovery_task: "asyncio.Task | None" = None
 _restart_failure = ""
+_STARTUP_MIGRATION_DONE = "v1"
+_STARTUP_PHASE_LOG_THRESHOLD_S = 0.5
+
+
+def _run_once_startup_migration(key: str, fn, *, default=None):
+    """Run a historical startup backfill/migration once and persist a kv completion marker."""
+    from app import db as database
+
+    if database.kv_get(key) == _STARTUP_MIGRATION_DONE:
+        return default
+    result = fn()
+    database.kv_set(key, _STARTUP_MIGRATION_DONE)
+    return result
+
+
+@contextmanager
+def _timed_startup_phase(phase: str):
+    """Log startup steps that take >= 0.5s so slow phases are visible in journalctl."""
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed = time.monotonic() - started
+        if elapsed >= _STARTUP_PHASE_LOG_THRESHOLD_S:
+            logger.info("startup_phase phase=%s elapsed=%.3fs", phase, elapsed)
 _PROCESS_GENERATION = uuid.uuid4().hex
 _PROCESS_STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -419,6 +446,8 @@ async def _shutdown_runtime(
         task for task in (
             restart_inbox_drain,
             _message_failure_notice_recovery,
+            _file_failure_notice_recovery,
+            _delivery_recovery_task,
             snapshot_task,
         )
         if task is not None and not task.done()
@@ -509,35 +538,64 @@ async def lifespan(app: FastAPI):
     # этом требуется один рестарт и ни одной команды на остановленной системе.
     from app.startup_migration import migrate_v576
     from app.task_runtime import task_repository_path
-    app.state.v576_migration = migrate_v576(database.DB_PATH, task_repository_path())
-    init_db()
+    with _timed_startup_phase("migrate_v576"):
+        app.state.v576_migration = migrate_v576(database.DB_PATH, task_repository_path())
+    with _timed_startup_phase("init_db"):
+        init_db()
     from app.routes.system import hydrate_antigravity_quota
 
-    hydrate_antigravity_quota()
-    from app.quota_gate import initialize_gate_override
-    initialize_gate_override()
-    from app import checklists as _checklists
-    _checklists.ensure_schema()
-    with database._conn() as connection:
-        connection.execute("DROP TABLE IF EXISTS task_proposals")
-    app.state.turn_usage_timing_schema_columns_added = database.ensure_turn_usage_timing_schema()
-    app.state.owner_activity_backfill = database.ensure_owner_activity_schema()
+    with _timed_startup_phase("hydrate_and_schema"):
+        hydrate_antigravity_quota()
+        from app.quota_gate import initialize_gate_override
+        initialize_gate_override()
+        from app import checklists as _checklists
+        _checklists.ensure_schema()
+        with database._conn() as connection:
+            connection.execute("DROP TABLE IF EXISTS task_proposals")
+        app.state.turn_usage_timing_schema_columns_added = database.ensure_turn_usage_timing_schema()
+    with _timed_startup_phase("owner_activity_backfill"):
+        app.state.owner_activity_backfill = _run_once_startup_migration(
+            "startup_migration:owner_activity_backfill",
+            database.ensure_owner_activity_schema,
+            default={"inserted": 0, "scanned": 0, "skipped": True},
+        )
     from app.quota_gate import initialize_quota_policy_history
-    app.state.quota_policy_history_backfill = initialize_quota_policy_history()
-    app.state.v745_quota_history_correction = database.correct_v745_quota_policy_history_effective_from()
+    with _timed_startup_phase("quota_policy_history_backfill"):
+        app.state.quota_policy_history_backfill = _run_once_startup_migration(
+            "startup_migration:quota_policy_history",
+            initialize_quota_policy_history,
+            default=0,
+        )
+    with _timed_startup_phase("v745_quota_history_correction"):
+        app.state.v745_quota_history_correction = _run_once_startup_migration(
+            "startup_migration:v745_quota_history_correction",
+            database.correct_v745_quota_policy_history_effective_from,
+            default="skipped",
+        )
     # V-621 идёт ДО sync_catalog: тот читает `catalog()`, а до миграции общий файл
     # ещё не несёт `include_scopes` — sync_catalog должен увидеть уже разбитый вид.
     from app.catalog_migration_v621 import migrate_v621
     from app.project_catalog import catalog_path as _project_catalog_path
-    app.state.v621_migration = migrate_v621(_project_catalog_path())
+    with _timed_startup_phase("migrate_v621"):
+        app.state.v621_migration = _run_once_startup_migration(
+            "startup_migration:v621",
+            lambda: migrate_v621(_project_catalog_path()),
+            default={"state": "already"},
+        )
     # Каталог проектов раньше разметки: она ходит по зарегистрированным scope,
     # а регистрирует их теперь файл `.orchestra/projects.yaml`, а не строка БД.
     from app.tm import sync_catalog
     from app.db import _conn as _database_connection
-    with _database_connection() as connection:
-        app.state.project_catalog = sync_catalog(connection)
+    with _timed_startup_phase("sync_catalog"):
+        with _database_connection() as connection:
+            app.state.project_catalog = sync_catalog(connection)
     from app.orchestra_layout import migrate_registered_project_layouts
-    layout_migrations = migrate_registered_project_layouts()
+    with _timed_startup_phase("migrate_registered_project_layouts"):
+        layout_migrations = _run_once_startup_migration(
+            "startup_migration:project_layouts",
+            lambda: migrate_registered_project_layouts(),
+            default={},
+        )
     app.state.layout_migrations = layout_migrations
     for project_id, result in layout_migrations.items():
         if result.get("status") == "failed":
@@ -547,13 +605,16 @@ async def lifespan(app: FastAPI):
                 result.get("code", "ORCHESTRA_LAYOUT_GIT_ERROR"),
                 result.get("error", "unknown migration error"),
             )
+    global _delivery_recovery_task
     from app.task_runtime import task_runtime_mode, production_runtime
     with task_runtime_mode(production_runtime()) as task_owner:
         app.state.task_runtime = task_owner
         from app.artifacts import cleanup_expired
-        cleanup_expired()
+        with _timed_startup_phase("cleanup_expired"):
+            cleanup_expired()
         from app.models import refresh_models, is_proxy_connected
-        await refresh_models()
+        with _timed_startup_phase("refresh_models"):
+            await refresh_models()
         if is_auth_enabled() and not is_proxy_connected():
             async def _proxy_retry_loop():
                 while not is_proxy_connected():
@@ -564,81 +625,119 @@ async def lifespan(app: FastAPI):
                         break
             asyncio.create_task(_proxy_retry_loop())
         from app import checklists
-        await asyncio.to_thread(checklists.drop_open_clocks)
-        await manager.auto_resume_all()
-        from app.routes.tg import resume_dashboard_voice_transcriptions
-        await resume_dashboard_voice_transcriptions()
-        await recover_initial_deliveries()
-        await recover_message_deliveries()
-        schedule_message_failure_notice_recovery()
-        schedule_file_failure_notice_recovery()
-        from app.fan_barrier import recover_deadlines
-        recover_deadlines()
-        from app.bootstrap import ensure_bootstrap
-        await ensure_bootstrap()
-        manager.start_background_tasks()
-        # #269: messages accepted while the previous process was restarting. In the background —
-        # a delivery runs the agent's turn, and startup must not wait for it.
-        schedule_restart_inbox_drain()
-        from app import turn_signals
-        turn_signals.start_sweeper(manager)
-        from app import message_deliveries as _md
-        _md.start_sweeper(manager)
-        from app.bg_jobs import bg_manager
-        bg_manager.set_session_manager(manager)
-        await bg_manager.restore_from_db()
-        try:
-            from app.db import list_antigravity_quota_wakes
-            if list_antigravity_quota_wakes():
-                from app.limit_wake import sync_antigravity_limit_wakes
-                await sync_antigravity_limit_wakes()
-        except Exception as exc:
-            logger.warning("Antigravity quota wake restore failed: %s", exc)
-        from app.limit_wake import request_marks_refresh
-        request_marks_refresh(force=True)  # warm the limit-wake marks off the request path (V-955)
-        # TG-мост поднимаем фоном. Замер (.orchestra/tasks/15/research.md): один только импорт
-        # app.tg_bridge стоит 4.05 с, из них 3.72 с — aiogram, и всё это время uvicorn не
-        # принимает запросы, а nginx отдаёт 502. Старт сервиса был 4.3-13.9 с; для приёма
-        # HTTP мост не нужен. Плата: polling TG стартует на несколько секунд позже, и команда
-        # из TG в это окно выполнится с задержкой (Telegram её не теряет).
-        bridge_task = asyncio.create_task(_start_bridge_background(manager))
-        from app.routes.system import _usage_snapshot_loop
-        snapshot_task = asyncio.create_task(_usage_snapshot_loop())
-        from app.quota_queue import quota_release_loop
-        quota_release_task = asyncio.create_task(quota_release_loop())
-        from app.runaway_guard import ensure_task as ensure_runaway_guard
-        ensure_runaway_guard(app)
-        from app.merge_operations import restore_merge_operations
-        await restore_merge_operations()
-        from app.timers import start_scheduler
-        from app.outbox import start_outbox_dispatcher
-        from app.dreaming import start_dreaming_loop
-        always_on_tasks = [
-            start_scheduler(manager), start_outbox_dispatcher(manager), start_dreaming_loop(manager),
-        ]
+        with _timed_startup_phase("drop_open_clocks"):
+            await asyncio.to_thread(checklists.drop_open_clocks)
+        manager.set_defer_restart_wake(True)
+        delivery_recovery_task: asyncio.Task | None = None
         mux = None
+        always_on_tasks: list[asyncio.Task] = []
         try:
+            with _timed_startup_phase("auto_resume_all"):
+                await manager.auto_resume_all()
+            from app.routes.tg import resume_dashboard_voice_transcriptions
+            with _timed_startup_phase("resume_dashboard_voice_transcriptions"):
+                await resume_dashboard_voice_transcriptions()
+
+            async def _recover_deliveries_background() -> None:
+                try:
+                    with _timed_startup_phase("recover_initial_deliveries"):
+                        await recover_initial_deliveries()
+                    with _timed_startup_phase("recover_message_deliveries"):
+                        await recover_message_deliveries()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "Background delivery recovery failed: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                        exc_info=True,
+                    )
+
+            schedule_message_failure_notice_recovery()
+            schedule_file_failure_notice_recovery()
+            from app.fan_barrier import recover_deadlines
+            recover_deadlines()
+            from app.bootstrap import ensure_bootstrap
+            with _timed_startup_phase("ensure_bootstrap"):
+                await ensure_bootstrap()
+            manager.start_background_tasks()
+            # #269: messages accepted while the previous process was restarting. In the background —
+            # a delivery runs the agent's turn, and startup must not wait for it.
+            schedule_restart_inbox_drain()
+            from app import turn_signals
+            turn_signals.start_sweeper(manager)
+            from app import message_deliveries as _md
+            _md.start_sweeper(manager)
+            from app.bg_jobs import bg_manager
+            bg_manager.set_session_manager(manager)
+            with _timed_startup_phase("bg_restore_from_db"):
+                await bg_manager.restore_from_db()
+            try:
+                from app.db import list_antigravity_quota_wakes
+                if list_antigravity_quota_wakes():
+                    from app.limit_wake import sync_antigravity_limit_wakes
+                    with _timed_startup_phase("sync_antigravity_limit_wakes"):
+                        await sync_antigravity_limit_wakes()
+            except Exception as exc:
+                logger.warning("Antigravity quota wake restore failed: %s", exc)
+            from app.limit_wake import request_marks_refresh
+            request_marks_refresh(force=True)  # warm the limit-wake marks off the request path (V-955)
+            # TG-мост поднимаем фоном. Замер (.orchestra/tasks/15/research.md): один только импорт
+            # app.tg_bridge стоит 4.05 с, из них 3.72 с — aiogram, и всё это время uvicorn не
+            # принимает запросы, а nginx отдаёт 502. Старт сервиса был 4.3-13.9 с; для приёма
+            # HTTP мост не нужен. Плата: polling TG стартует на несколько секунд позже, и команда
+            # из TG в это окно выполнится с задержкой (Telegram её не теряет).
+            bridge_task = asyncio.create_task(_start_bridge_background(manager))
+            delivery_recovery_task = asyncio.create_task(_recover_deliveries_background())
+            _delivery_recovery_task = delivery_recovery_task
+            from app.routes.system import _usage_snapshot_loop
+            snapshot_task = asyncio.create_task(_usage_snapshot_loop())
+            from app.quota_queue import quota_release_loop
+            quota_release_task = asyncio.create_task(quota_release_loop())
+            from app.runaway_guard import ensure_task as ensure_runaway_guard
+            ensure_runaway_guard(app)
+            from app.merge_operations import restore_merge_operations
+            with _timed_startup_phase("restore_merge_operations"):
+                await restore_merge_operations()
+            from app.timers import start_scheduler
+            from app.outbox import start_outbox_dispatcher
+            from app.dreaming import start_dreaming_loop
+            always_on_tasks = [
+                start_scheduler(manager), start_outbox_dispatcher(manager), start_dreaming_loop(manager),
+            ]
             if "pytest" not in _sys.modules:
-                mux = await _start_embedded_acp_mux()
+                with _timed_startup_phase("start_embedded_acp_mux"):
+                    mux = await _start_embedded_acp_mux()
             if "pytest" not in _sys.modules:
                 try:
                     import subprocess as _sp
                     _repo_root = Path(__file__).resolve().parents[1]
-                    _sp.run(
-                        ["git", "-C", str(_repo_root), "tag", "-f", "last-known-good", "HEAD"],
-                        check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5,
-                    )
+                    with _timed_startup_phase("last_known_good_tag"):
+                        _sp.run(
+                            ["git", "-C", str(_repo_root), "tag", "-f", "last-known-good", "HEAD"],
+                            check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5,
+                        )
                 except Exception as _tag_exc:
                     logger.debug("last-known-good tag update skipped: %s", _tag_exc)
             if _fdstore.notify_ready():
                 logger.info("systemd readiness published after application startup gates")
+            manager.schedule_deferred_restart_wakes()
             yield
         finally:
+            await manager.cancel_restart_wake_tasks()
+            if delivery_recovery_task is not None and not delivery_recovery_task.done():
+                delivery_recovery_task.cancel()
+            if delivery_recovery_task is not None:
+                await asyncio.gather(delivery_recovery_task, return_exceptions=True)
+            if _delivery_recovery_task is delivery_recovery_task:
+                _delivery_recovery_task = None
             if mux is not None:
                 await mux.close()
             for task in always_on_tasks:
                 task.cancel()
-            await asyncio.gather(*always_on_tasks, return_exceptions=True)
+            if always_on_tasks:
+                await asyncio.gather(*always_on_tasks, return_exceptions=True)
             from app.mailbox import stop_wakes
             await stop_wakes()
     quota_release_task.cancel()

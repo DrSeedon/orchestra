@@ -810,6 +810,7 @@ class AntigravityBackend:
         self._cost_baseline = None
         self._instructions_sent = False
         self._submission = None
+        self._pending_submissions = []
         self._before_submit = None
         self._stream_finished = True
         self._steer_queue = []
@@ -973,8 +974,13 @@ class AntigravityBackend:
         while self._steer_queue:
             item = self._steer_queue.pop(0)
             fut = item.get("future")
-            if fut is not None and not fut.done():
-                fut.set_exception(error)
+            if fut is not None:
+                if not fut.done():
+                    fut.set_exception(error)
+                try:
+                    self._pending_submissions.remove(fut)
+                except ValueError:
+                    pass
 
     async def send_turn_guard_hint(self, message: str) -> None:
         # A platform hint may only join an admitted active turn; it cannot start one.
@@ -1006,6 +1012,7 @@ class AntigravityBackend:
             steer_fut = asyncio.get_running_loop().create_future()
             steer_fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             self._submission = steer_fut
+            self._pending_submissions.append(steer_fut)
             self._steer_queue.append({
                 "text": msg_text,
                 "before_submit": before_submit,
@@ -1041,18 +1048,36 @@ class AntigravityBackend:
         self._turn_start_seven_day_pct = _current_seven_day_utilization(self.model)
         from app.acp_tools import ToolReducer
         self._tools = ToolReducer()
+        initial_fut = asyncio.get_running_loop().create_future()
+        initial_fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
         self._before_submit = before_submit
-        self._submission = asyncio.get_running_loop().create_future()
-        self._submission.add_done_callback(lambda f: None if f.cancelled() else f.exception())
-        self._task = asyncio.create_task(self._run(msg_text, explicit=msg_explicit, event_id=msg_event_id, origin=origin))
+        self._submission = initial_fut
+        self._pending_submissions = [initial_fut]
+        initial_entry = {
+            "text": msg_text,
+            "before_submit": before_submit,
+            "future": initial_fut,
+            "explicit": msg_explicit,
+            "event_id": msg_event_id,
+            "origin": origin,
+        }
+        self._task = asyncio.create_task(self._run(
+            msg_text, explicit=msg_explicit, event_id=msg_event_id, origin=origin,
+            initial_entry=initial_entry,
+        ))
         self._task.add_done_callback(self._cancelled_before_run)
 
     def _settle_submission(self, error=None):
-        if self._submission is not None and not self._submission.done():
-            if error is None:
-                self._submission.set_result(None)
-            else:
-                self._submission.set_exception(error)
+        futures = list(self._pending_submissions)
+        self._pending_submissions.clear()
+        if self._submission is not None and self._submission not in futures:
+            futures.append(self._submission)
+        for fut in futures:
+            if fut is not None and not fut.done():
+                if error is None:
+                    fut.set_result(None)
+                else:
+                    fut.set_exception(error)
 
     def _prompt_submitted(self):
         self._instructions_sent = True
@@ -1060,8 +1085,11 @@ class AntigravityBackend:
 
     async def wait_for_submission(self):
         """Wait only for prompt write+drain, never for inference or terminal output."""
+        submission = self._submission
+        if submission is None:
+            return
         try:
-            await asyncio.shield(self._submission)
+            await asyncio.shield(submission)
         except asyncio.CancelledError:
             # A cancelled waiter cannot leave a known-not-submitted prompt running.
             await self.interrupt()
@@ -1070,7 +1098,9 @@ class AntigravityBackend:
     def _cancelled_before_run(self, task):
         if task is self._task and task.cancelled() and not self._stream_finished:
             self._stream_finished = True
-            self._settle_submission(RuntimeError("ACP submission cancelled before task start"))
+            err = RuntimeError("ACP submission cancelled before task start")
+            self._settle_submission(err)
+            self._fail_pending_steers(err)
             self._queue.put_nowait(self._end(reason="interrupt", error="interrupted"))
             self._queue.put_nowait(None)
 
@@ -1248,7 +1278,7 @@ class AntigravityBackend:
                     return event.result
                 self._update(event)
 
-    async def _run(self, message, *, explicit=False, event_id="", origin="interactive"):
+    async def _run(self, message, *, explicit=False, event_id="", origin="interactive", initial_entry=None):
         from app.provider_safety import (
             get_antigravity_cooldown,
             is_antigravity_quota_banner,
@@ -1430,12 +1460,14 @@ class AntigravityBackend:
                 step_index = 0
                 mux_logical_id = self._turn_id
                 mux_steered = False
-                current_batch = [{
-                    "text": message,
-                    "before_submit": self._before_submit,
-                    "future": self._submission,
-                    "origin": origin,
-                }]
+                current_batch = [
+                    initial_entry if initial_entry is not None else {
+                        "text": message,
+                        "before_submit": self._before_submit,
+                        "future": self._submission,
+                        "origin": origin,
+                    }
+                ]
                 if self._steer_queue:
                     current_batch.extend(self._steer_queue)
                     self._steer_queue.clear()
@@ -1490,12 +1522,18 @@ class AntigravityBackend:
                             batch_started = True
 
                         def _batch_on_written(items=batch_ref):
-                            batch_written.set_result(None)
+                            if not batch_written.done():
+                                batch_written.set_result(None)
                             self._instructions_sent = True
                             for item in items:
                                 fut = item.get("future")
-                                if fut is not None and not fut.done():
-                                    fut.set_result(None)
+                                if fut is not None:
+                                    if not fut.done():
+                                        fut.set_result(None)
+                                    try:
+                                        self._pending_submissions.remove(fut)
+                                    except ValueError:
+                                        pass
 
                         step_id = f"{self._turn_id}:{step_index}"
                         if external:
@@ -1588,8 +1626,13 @@ class AntigravityBackend:
                                             self._owner.quarantine_session(self.session_id)
                             for item in batch_ref:
                                 fut = item.get("future")
-                                if fut is not None and not fut.done():
-                                    fut.set_exception(AcpError("ACP submission cancelled"))
+                                if fut is not None:
+                                    if not fut.done():
+                                        fut.set_exception(AcpError("ACP submission cancelled"))
+                                    try:
+                                        self._pending_submissions.remove(fut)
+                                    except ValueError:
+                                        pass
                             if (not prompt_task.done() or prompt_task.cancelled()
                                     or prompt_task.exception() is not None):
                                 raise
@@ -1600,8 +1643,13 @@ class AntigravityBackend:
                             err = step_exc if isinstance(step_exc, AcpError) else AcpError("ACP submission failed")
                             for item in batch_ref:
                                 fut = item.get("future")
-                                if fut is not None and not fut.done():
-                                    fut.set_exception(err)
+                                if fut is not None:
+                                    if not fut.done():
+                                        fut.set_exception(err)
+                                    try:
+                                        self._pending_submissions.remove(fut)
+                                    except ValueError:
+                                        pass
                             raise
 
                         last_result = result

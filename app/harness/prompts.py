@@ -62,8 +62,20 @@ def project_instructions(cwd: str) -> str:
     return "\n\n".join(parts)
 
 
+def transcript_edit_guidance(session_dir: str | Path) -> str:
+    path = Path(session_dir).resolve() / "transcript.json"
+    return (
+        f"Editable conversation transcript: {path}. You may use read/edit/write on this file "
+        "to shorten, remove or reorganize stale context. Keep system instructions unchanged, "
+        "keep active instructions, and preserve complete assistant tool_calls plus matching tool "
+        "results. If the file changes, the edited version is sent on the next model call; "
+        "invalid edits are automatically reverted. New messages since the snapshot are retained."
+    )
+
+
 def build_system_prompt(base: str, has_own_tools: bool = True, *, cwd: str = "",
-                        single_call: bool = False) -> str:
+                        single_call: bool = False, self_edit_transcript: bool = False,
+                        session_dir: str | Path | None = None) -> str:
     """base = Orchestra role prompt; then project rules; then concise tool guidelines."""
     parts = [base.strip()] if base and base.strip() else []
     project = project_instructions(cwd)
@@ -79,6 +91,10 @@ def build_system_prompt(base: str, has_own_tools: bool = True, *, cwd: str = "",
         if cwd:
             guidelines += f"\nWorkspace directory (cwd of every tool): {cwd}"
         parts.append(guidelines)
+    if self_edit_transcript:
+        if session_dir is None:
+            raise ValueError("self_edit_transcript requires session_dir")
+        parts.append(transcript_edit_guidance(session_dir))
     return "\n\n".join(parts)
 
 

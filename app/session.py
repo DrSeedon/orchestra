@@ -4045,15 +4045,23 @@ class AgentSession:
         )
 
     async def _agentic_audit_summary(
-        self, draft: str, stop_gen: int, backend, compact_id: str,
+        self,
+        draft: str,
+        stop_gen: int,
+        backend,
+        compact_id: str,
+        provenance: MessageProvenance | None = None,
     ) -> tuple[str, bool, float]:
-        """Run AUDIT and FINAL as subsequent turns in the draft's Claude session."""
-        if self.backend_type != "claude" or not agentic_compact.enabled():
+        """Run AUDIT and FINAL as subsequent turns in the draft's backend session."""
+        if not agentic_compact.enabled():
             return draft, False, 0.0
         started = time.monotonic()
         cost = 0.0
         directory = None
-        events = backend.events().__aiter__()
+        persistent_stream = (
+            get_runtime(self.backend_type).capabilities.event_stream == "persistent"
+        )
+        shared_events = backend.events().__aiter__() if persistent_stream else None
 
         async def run_pass(phase: str, prompt: str, deadline: float) -> None:
             nonlocal cost
@@ -4062,51 +4070,74 @@ class AgentSession:
             pass_started = time.monotonic()
             pass_cost = cost
             self._log_compact_event(compact_id, action="step_start", phase=phase)
-            await backend.send(prompt)
+            pass_message = (
+                InjectedMessage(prompt, provenance, "")
+                if self.backend_type == "antigravity"
+                else prompt
+            )
+            await backend.send(pass_message)
+            events = shared_events if shared_events is not None else backend.events().__aiter__()
             end_event = None
             next_event = None
-            while end_event is None:
-                if self._turn_start_cancel_gen != stop_gen:
-                    await backend.interrupt()
-                    if next_event is not None:
-                        next_event.cancel()
-                        await asyncio.gather(next_event, return_exceptions=True)
-                    raise RuntimeError("stopped")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    await backend.interrupt()
-                    if next_event is not None:
-                        next_event.cancel()
-                        await asyncio.gather(next_event, return_exceptions=True)
-                    raise TimeoutError("timeout")
-                if next_event is None:
-                    next_event = asyncio.create_task(events.__anext__())
-                done, _ = await asyncio.wait({next_event}, timeout=min(1, remaining))
-                if not done:
-                    continue
-                event = next_event.result()
-                next_event = None
-                if event.type == "turn_end":
-                    end_event = event
-                    self._cost.apply_turn_result(event.metadata, event.usage)
-                    cost += self._turn_cost
-                elif event.type in {"tool", "tool_result"}:
-                    self._log_compact_event(
-                        compact_id,
-                        action="tool",
-                        phase=phase,
-                        kind=event.type,
-                        content=event.content,
-                        tool_use_id=event.metadata.get("tool_use_id", ""),
-                        tool_name=event.metadata.get("tool_name", ""),
-                        is_error=bool(event.metadata.get("is_error")),
-                    )
-                elif event.type == "error":
-                    raise RuntimeError(event.content or "provider error during compact audit")
-                elif event.type == "provider_limit":
-                    self._handle_event(event)
-                    if event.metadata.get("status") == "rejected":
-                        raise RuntimeError("provider limit during compact audit")
+            try:
+                while end_event is None or not persistent_stream:
+                    if self._turn_start_cancel_gen != stop_gen:
+                        await backend.interrupt()
+                        if next_event is not None:
+                            next_event.cancel()
+                            await asyncio.gather(next_event, return_exceptions=True)
+                        raise RuntimeError("stopped")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        await backend.interrupt()
+                        if next_event is not None:
+                            next_event.cancel()
+                            await asyncio.gather(next_event, return_exceptions=True)
+                        raise TimeoutError("timeout")
+                    if next_event is None:
+                        next_event = asyncio.create_task(events.__anext__())
+                    done, _ = await asyncio.wait({next_event}, timeout=min(1, remaining))
+                    if not done:
+                        continue
+                    try:
+                        event = next_event.result()
+                    except StopAsyncIteration:
+                        next_event = None
+                        if end_event is not None:
+                            break
+                        raise RuntimeError("compact audit stream ended without turn_end")
+                    next_event = None
+                    if end_event is not None:
+                        continue
+                    if event.type == "turn_end":
+                        end_event = event
+                        self._cost.apply_turn_result(event.metadata, event.usage)
+                        cost += self._turn_cost
+                    elif event.type in {"tool", "tool_result"}:
+                        self._log_compact_event(
+                            compact_id,
+                            action="tool",
+                            phase=phase,
+                            kind=event.type,
+                            content=event.content,
+                            tool_use_id=event.metadata.get("tool_use_id", ""),
+                            tool_name=event.metadata.get("tool_name", ""),
+                            is_error=bool(event.metadata.get("is_error")),
+                        )
+                    elif event.type == "error":
+                        raise RuntimeError(event.content or "provider error during compact audit")
+                    elif event.type == "provider_limit":
+                        self._handle_event(event)
+                        if event.metadata.get("status") == "rejected":
+                            raise RuntimeError("provider limit during compact audit")
+            finally:
+                if not persistent_stream:
+                    aclose = getattr(events, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
             if end_event.metadata.get("ok") is not True:
                 raise RuntimeError("compact audit turn failed")
             self._log_compact_event(
@@ -4285,7 +4316,12 @@ class AgentSession:
                     await backend.send(summary_message)
 
                 await self._run_compaction_start(permit, start_summary_turn)
+                persistent_stream = (
+                    get_runtime(self.backend_type).capabilities.event_stream == "persistent"
+                )
                 async for event in backend.events():
+                    if summary_turn is not None:
+                        continue
                     if event.type == "text":
                         summary_parts.append(event.content)
                     elif event.type in {"tool", "tool_result"}:
@@ -4313,7 +4349,8 @@ class AgentSession:
                         self._last_turn_api_calls = max(
                             1, int(event.metadata.get("num_turns") or 1),
                         )
-                        break
+                        if persistent_stream:
+                            break
             except QuotaGateError:
                 abort_compact("weekly quota blocked compact summary", flush_pending=False)
                 raise
@@ -4337,8 +4374,7 @@ class AgentSession:
                 return abort_compact(last_error)
             finally:
                 keep_backend_open = bool(
-                    self.backend_type == "claude"
-                    and agentic_compact.enabled()
+                    agentic_compact.enabled()
                     and summary_turn is not None
                     and summary_turn.metadata.get("ok") is True
                     and not summary_error
@@ -4402,6 +4438,7 @@ class AgentSession:
             try:
                 summary, audit_fallback, audit_cost = await self._agentic_audit_summary(
                     summary, compact_stop_gen, backend, compact_id,
+                    provenance=provenance,
                 )
                 compact_cost += audit_cost
             finally:
