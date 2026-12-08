@@ -658,7 +658,11 @@ function _analyticsRenderReliability(body) {
     if (!errors.collector_ready) {
         errorBlock = '<div class="analytics-collector-gap"><strong>' + T('no collector') + '</strong><span>' + T('Past tool failures not observed structurally; showing zero would be a lie.') + '</span></div>';
     } else if (errorItems.length) {
-        errorBlock = `<div class="analytics-error-list">${errorItems.map(item => `<div><strong>${_analyticsEsc(item.tool_name || item.tool || T('unknown'))}</strong><span>${T('failures: {n}', {n: _analyticsNumber(item.count)})}</span><p>${_analyticsEsc(item.last_error || item.error || '')}</p></div>`).join('')}${errors.coverage_complete ? '' : '<div class="analytics-collector-gap"><strong>' + T('partial coverage') + '</strong><span>' + T('Rating includes only events after collector start.') + '</span></div>'}</div>`;
+        errorBlock = `<div class="analytics-error-list">${errorItems.map(item => {
+            const rawTool = item.tool_name || item.tool || '';
+            const toolLabel = rawTool ? (typeof toolShortName === 'function' ? toolShortName(rawTool) : rawTool) : T('unknown');
+            return `<div><strong>${_analyticsEsc(toolLabel)}</strong><span>${T('failures: {n}', {n: _analyticsNumber(item.count)})}</span><p>${_analyticsEsc(item.last_error || item.error || '')}</p></div>`;
+        }).join('')}${errors.coverage_complete ? '' : '<div class="analytics-collector-gap"><strong>' + T('partial coverage') + '</strong><span>' + T('Rating includes only events after collector start.') + '</span></div>'}</div>`;
     } else if (errors.coverage_complete) {
         errorBlock = '<div class="analytics-error-list"><span class="analytics-text-ok">' + T('No errors in fully collected window.') + '</span></div>';
     } else {

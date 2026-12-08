@@ -36,7 +36,9 @@ const ORCHESTRA_MCP_TOOL_NAMES = new Set([
     'eval_grant_issue', 'dynamic_workflow', 'bg_create', 'bg_list', 'bg_cancel',
     'codex_review', 'set_timer', 'list_timers', 'cancel_timer', 'request_approval',
     'list_approvals', 'cancel_approval', 'outbox_enqueue', 'outbox_list',
-    'kb_search', 'restart_orchestra',
+    'kb_search', 'restart_orchestra', 'orchestra_tool_call',
+    'orchestra_tool_describe', 'skill_search', 'skill_get', 'skill_papercut',
+    'capsule_run', 'read_log_result_page',
 ]);
 
 // Harness runtime (#369) ships its own lowercase tool names with slightly different
@@ -54,6 +56,27 @@ const HARNESS_TOOL_ALIASES = {
     'write_stdin': 'TerminalInput', 'apply_patch': 'FileChange',
     'todo_write': 'TodoWrite', 'review': 'Review', 'manage_task': 'Task',
 };
+
+function _sameToolText(a, b) {
+    return typeof a === 'string' && typeof b === 'string' && a.trim() !== '' && a.trim() === b.trim();
+}
+
+function splitToolCallContent(content) {
+    const text = String(content || '');
+    const full = text.trim();
+    if (/^(?:(?:default_api|orchestra):)+[A-Za-z0-9_.-]+$/i.test(full)) {
+        return {name: full, body: ''};
+    }
+    const sep = text.match(/^((?:(?:default_api|orchestra):)*[A-Za-z0-9_.-]+)\s*:\s*([\s\S]*)$/i);
+    if (sep) {
+        return {name: sep[1].trim(), body: sep[2].trim()};
+    }
+    const colonIdx = text.indexOf(':');
+    if (colonIdx > 0) {
+        return {name: text.slice(0, colonIdx).trim(), body: text.slice(colonIdx + 1).trim()};
+    }
+    return {name: full, body: ''};
+}
 
 // Keep provider argument differences at one boundary, shared by cards and live clocks.
 function normalizeToolInput(input) {
@@ -78,6 +101,9 @@ function normalizeToolInput(input) {
         const source = sources.find(source => data[source] !== undefined);
         if (source) data[key] = data[source];
     }
+    if (data.toolSummary !== undefined && _sameToolText(data.toolSummary, data.description)) {
+        delete data.toolSummary;
+    }
     if (Array.isArray(data.ReplacementChunks) && data.ReplacementChunks.length) {
         if (data.old_string === undefined) {
             data.old_string = data.ReplacementChunks.map(c => c?.TargetContent ?? '').join('\n...\n');
@@ -95,38 +121,84 @@ function normalizeToolInput(input) {
 }
 
 function normalizeToolCall(name, body) {
+    name = String(name || '').trim().replace(/^(?:default_api:)+/i, '').trim();
     let input = body;
     if (typeof body === 'string') {
-        try { input = JSON.parse(body); } catch { return {name: canonicalToolName(name), body, input: null}; }
+        try { input = JSON.parse(body); } catch { return {name: canonicalToolName(name), body, input: null, summary: ''}; }
     }
+    let wrapperSummary = '';
     if (name === 'call_mcp_tool' && input && !Array.isArray(input) &&
         typeof input.ServerName === 'string' && input.ServerName.trim() &&
         typeof input.ToolName === 'string' && input.ToolName.trim() &&
         input.Arguments && typeof input.Arguments === 'object' && !Array.isArray(input.Arguments)) {
+        if (typeof input.toolSummary === 'string' && input.toolSummary.trim()) {
+            wrapperSummary = input.toolSummary.trim();
+        }
         name = `mcp__${input.ServerName.trim()}__${input.ToolName.trim()}`;
-        input = input.Arguments;
+        input = {...input.Arguments};
     }
     name = canonicalToolName(name);
-    if (!name.startsWith('mcp__orchestra__') && input && typeof input === 'object' && !Array.isArray(input)) {
-        input = normalizeToolInput(input);
+    if (name === 'mcp__orchestra__orchestra_tool_call' && input && typeof input === 'object' && !Array.isArray(input) &&
+        typeof input.tool === 'string' && input.tool.trim()) {
+        let innerArgs = input.arguments;
+        if (typeof innerArgs === 'string') {
+            try {
+                const parsedInner = JSON.parse(innerArgs);
+                if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) {
+                    innerArgs = parsedInner;
+                }
+            } catch {}
+        }
+        const validInner = innerArgs === undefined || innerArgs === null
+            || (typeof innerArgs === 'object' && !Array.isArray(innerArgs));
+        const innerTarget = canonicalToolName(input.tool.trim());
+        if (validInner && innerTarget && innerTarget !== 'mcp__orchestra__orchestra_tool_call') {
+            if (!wrapperSummary && typeof input.toolSummary === 'string' && input.toolSummary.trim()) {
+                wrapperSummary = input.toolSummary.trim();
+            } else if (!wrapperSummary && typeof input.description === 'string' && input.description.trim()) {
+                wrapperSummary = input.description.trim();
+            }
+            name = innerTarget.startsWith('mcp__') ? innerTarget : `mcp__orchestra__${innerTarget}`;
+            input = innerArgs ? {...innerArgs} : {};
+        }
     }
-    return {name, input, body: JSON.stringify(input)};
+    let summary = '';
+    if (input && typeof input === 'object' && !Array.isArray(input)) {
+        const ownSummary = typeof input.toolSummary === 'string' ? input.toolSummary.trim() : '';
+        const ownDesc = typeof input.description === 'string' ? input.description.trim() : '';
+        summary = ownSummary || wrapperSummary || ownDesc;
+        if (name.startsWith('mcp__orchestra__')) {
+            if (Object.hasOwn(input, 'toolSummary')) {
+                input = {...input};
+                delete input.toolSummary;
+            }
+        } else {
+            input = normalizeToolInput(input);
+        }
+    } else {
+        summary = wrapperSummary;
+    }
+    return {name, input, body: JSON.stringify(input), summary};
 }
 
 function canonicalToolName(name) {
-    const clean = String(name || '').trim();
+    const clean = String(name || '').trim().replace(/^(?:default_api:)+/i, '').trim();
     if (!clean) return '';
     if (HARNESS_TOOL_ALIASES[clean]) return HARNESS_TOOL_ALIASES[clean];
     const lower = clean.toLowerCase();
     if (HARNESS_TOOL_ALIASES[lower]) return HARNESS_TOOL_ALIASES[lower];
     if (clean.startsWith('mcp__')) {
-        const dyn = clean.match(/^mcp__orchestra_[0-9a-f]{4,16}__([A-Za-z0-9_]+)$/);
-        if (dyn && ORCHESTRA_MCP_TOOL_NAMES.has(dyn[1])) return `mcp__orchestra__${dyn[1]}`;
+        const dyn = clean.match(/^mcp__([A-Za-z][A-Za-z0-9_-]*?)(?:_(?:(?=[0-9a-f]*[0-9])[0-9a-f]{4,16}|[0-9a-f]{8,16}))+__([A-Za-z0-9_]+)$/i);
+        if (dyn) return `mcp__${dyn[1].toLowerCase()}__${dyn[2]}`;
         return clean;
     }
-    const wire = clean.match(/^(?:mcp_orchestra(?:_[0-9a-f]{4,16})?_|orchestra[:._])([A-Za-z0-9_]+)$/);
+    const wire = clean.match(/^(?:mcp_orchestra(?:_[0-9a-f]{4,16})*_|orchestra[:._])([A-Za-z0-9_]+)$/i);
     if (wire && ORCHESTRA_MCP_TOOL_NAMES.has(wire[1])) {
         return `mcp__orchestra__${wire[1]}`;
+    }
+    const hexWire = clean.match(/^mcp_([A-Za-z][A-Za-z0-9-]*?)(?:_(?:(?=[0-9a-f]*[0-9])[0-9a-f]{4,16}|[0-9a-f]{8,16}))+_([A-Za-z0-9_]+)$/i);
+    if (hexWire) {
+        return `mcp__${hexWire[1].toLowerCase()}__${hexWire[2]}`;
     }
     if (ORCHESTRA_MCP_TOOL_NAMES.has(clean)) {
         return `mcp__orchestra__${clean}`;
@@ -140,9 +212,11 @@ function isAcpToolPlaceholderResult(text, toolRawName = '') {
     if (!/^Run\s+/i.test(trimmed)) return false;
     const rest = trimmed.slice(4).trim();
     if (!rest) return false;
-    const m = rest.match(/^mcp_orchestra(?:_[0-9a-f]{4,16})?_([a-z0-9_]+)$/i);
+    const canonicalRest = canonicalToolName(rest);
+    if (canonicalRest.startsWith('mcp__orchestra__')) return true;
+    const m = rest.replace(/^(?:default_api:)+/i, '').match(/^mcp_orchestra(?:_[0-9a-f]{4,16})*_([a-z0-9_]+)$/i);
     if (m && ORCHESTRA_MCP_TOOL_NAMES.has(m[1])) return true;
-    if (toolRawName && canonicalToolName(rest) === canonicalToolName(toolRawName)) return true;
+    if (toolRawName && canonicalRest === canonicalToolName(toolRawName)) return true;
     return false;
 }
 
@@ -178,8 +252,9 @@ function renderAcpDiffList(diffs) {
 function toolIcon(name) {
     name = canonicalToolName(name);
     if (name.startsWith('mcp__')) {
-        const server = name.split('__')[1];
-        return MCP_ICONS[server] || '🔌';
+        const server = name.split('__')[1] || '';
+        const baseServer = server.replace(/(?:_(?:(?=[0-9a-f]*[0-9])[0-9a-f]{4,16}|[0-9a-f]{8,16}))+$/i, '');
+        return MCP_ICONS[server] || MCP_ICONS[baseServer] || '🔌';
     }
     for (const [key, icon] of Object.entries(TOOL_ICONS)) {
         if (name === key || name.startsWith(key)) return icon;
@@ -191,7 +266,7 @@ function toolShortName(name) {
     name = canonicalToolName(name);
     if (name.startsWith('mcp__')) {
         const parts = name.split('__');
-        return parts.length >= 3 ? parts[2] : name;
+        return parts.length >= 3 ? parts.slice(2).join('__') : name;
     }
     return {call_mcp_tool: 'MCP', list_resources: 'MCP resources', read_resource: 'MCP resource'}[name] || name;
 }
