@@ -60,3 +60,12 @@ async def test_push_kesha_inbox_if_subscribed_posts_with_bearer(tmp_path, monkey
     assert url == "http://127.0.0.1:18081/inbox"
     assert headers == {"Authorization": "Bearer tok-123"}
     assert body["sender"] == "worker-1" and "All green!" in body["message"]
+
+    # Base URL without /inbox suffix must normalize to /inbox
+    posted.clear()
+    monkeypatch.setenv("KESHA_INBOX_URL", "http://127.0.0.1:18081")
+    await session_turns._push_kesha_inbox_if_subscribed(
+        "sid-1", "worker-1", "/home/kesha/proj", ok=True, stop_reason="end_turn", summary_text="Normalized!"
+    )
+    assert len(posted) == 1
+    assert posted[0][0] == "http://127.0.0.1:18081/inbox"

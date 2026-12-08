@@ -1441,11 +1441,13 @@ async def _push_kesha_inbox_if_subscribed(
     token = (os.environ.get("KESHA_INBOX_TOKEN") or os.environ.get("INTERNAL_TOKEN") or "").strip()
     if not token:
         return
-    inbox_url = os.environ.get("KESHA_INBOX_URL", "http://127.0.0.1:18081/inbox").strip()
+    inbox_url = os.environ.get("KESHA_INBOX_URL", "http://127.0.0.1:18081/inbox").strip().rstrip("/")
+    if not inbox_url.endswith("/inbox"):
+        inbox_url += "/inbox"
     status_emoji = "✅" if ok else "⚠️"
     clean_text = (summary_text or "").strip()
-    if len(clean_text) > 1200:
-        clean_text = clean_text[:1197].rstrip() + "..."
+    if len(clean_text) > 3500:
+        clean_text = clean_text[:3497].rstrip() + "..."
     body_msg = (
         f"{status_emoji} Воркер `{session_name}` ({scope or '?'}) завершил ход ({stop_reason})."
         + (f"\n\n{clean_text}" if clean_text else "")
@@ -1460,7 +1462,7 @@ async def _push_kesha_inbox_if_subscribed(
                 headers={"Authorization": f"Bearer {token}"},
             ) as resp:
                 if resp.status >= 400:
-                    logger.debug(f"[{session_name}] Kesha inbox push HTTP {resp.status}")
+                    logger.warning(f"[{session_name}] Kesha inbox push HTTP {resp.status} -> {inbox_url}")
     except Exception as exc:
-        logger.debug(f"[{session_name}] Kesha inbox push skipped: {type(exc).__name__}: {exc}")
+        logger.warning(f"[{session_name}] Kesha inbox push failed: {type(exc).__name__}: {exc}")
 
