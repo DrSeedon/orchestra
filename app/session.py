@@ -2981,8 +2981,15 @@ class AgentSession:
                 if self.backend_type == "antigravity" and event.type == "turn_end" and self._acp_log_tail is not None:
                     # Foreground ACP journal barrier: final state cannot overtake its
                     # ordered completed text/tool records on the shared executor.
-                    async with asyncio.timeout(5):
-                        await asyncio.shield(self._acp_log_tail)
+                    # Never abort a completed turn_end on slow SQLite flush.
+                    try:
+                        async with asyncio.timeout(15):
+                            await asyncio.shield(self._acp_log_tail)
+                    except TimeoutError:
+                        logger.warning(
+                            "[%s] ACP journal barrier timed out after 15s on turn_end; proceeding without failing turn",
+                            self.name,
+                        )
                 self._handle_event(event)
                 if native_loop_guard:
                     meta = event.metadata
