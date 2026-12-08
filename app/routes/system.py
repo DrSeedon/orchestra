@@ -3934,14 +3934,15 @@ async def restart_server(
 
 
 def _restart_wake_actor(request: Request) -> dict | None:
-    from app.prompting import is_orchestrator_role
     from app.routes.temp_rules import _actor
     from app.temp_rules import _is_orchestra_orchestrator
 
     actor = _actor(request)
     if (
         actor
-        and (actor.get("is_orchestrator") or is_orchestrator_role(actor.get("role") or ""))
+        and actor.get("role") == "orchestrator"
+        and actor.get("is_orchestrator")
+        and not (actor.get("parent_name") or actor.get("parent_id"))
         and _is_orchestra_orchestrator(actor)
     ):
         return actor

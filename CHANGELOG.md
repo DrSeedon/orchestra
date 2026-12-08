@@ -15,6 +15,11 @@
 - **Orchestrator Telegram topics show incoming messages as expandable quotes.**
   Messages from agents, scheduled jobs and bug reports show who sent them
   without reposting the owner's own Telegram or dashboard input.
+- **Orchestra can delegate technical work to a sub-orchestrator.** Parented
+  orchestrators report unreported turn endings to their parent; only the root
+  Orchestra orchestrator can request a service restart. Antigravity and Claude
+  defer ordinary agent and background input until the current orchestrator
+  turn ends. Long root turns now generate an early advisory, not a hard stop.
 
 - **Antigravity releases steered turns when the provider stops responding.** A
   replacement prompt that produces no activity within 45 seconds is cancelled.

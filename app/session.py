@@ -64,6 +64,7 @@ from app.session_state import (  # noqa: F401 — re-exported: importers use app
 )
 from app.session_turns import (
     CRITICAL_AUTO_COMPACT_PCT,
+    TURN_END_HOLD_STRICT_RUNTIMES,
     injection_overflows_context,
     TurnManager,
     _auto_compact_threshold_pct,
@@ -956,6 +957,10 @@ class AgentSession:
     def is_orchestrator(self, value: bool) -> None:
         self._is_orchestrator = value
 
+    @property
+    def is_root_orchestrator(self) -> bool:
+        return self.is_orchestrator and not (self.parent_name or self.parent_id)
+
     def _hub_bridge(self):
         """The hub runtime's only link back to Orchestra: this worker's identity and outbox executor."""
         from app.hub_outbox import HubBridge, Identity
@@ -1442,7 +1447,7 @@ class AgentSession:
         `require_submit` raises `DeliveryDeferred` instead of queueing the text in
         memory, for callers whose copy stays durable until a real submission.
         `message_kind` is the sender's message class (a worker's escalation is not
-        held for a Codex orchestrator's turn end).
+        held for an orchestrator's turn end).
         """
         if isinstance(message, InjectedMessage) and message.provenance != provenance:
             raise ValueError("injected message provenance mismatch")
@@ -1629,6 +1634,11 @@ class AgentSession:
                 log_user_message(message)
                 self._log("status", f"message queued (compact in progress, {len(self._pending_messages)} pending)")
                 return
+            # The owner may start or stop a turn before the after-turn mailbox drain
+            # acquires the lock. Do not turn that replay into an ACP cancel or a wake.
+            if (require_submit and self.is_orchestrator and self.backend_type in TURN_END_HOLD_STRICT_RUNTIMES
+                    and (self.status == AgentStatus.RUNNING or self._mailbox_held_after_stop)):
+                raise DeliveryDeferred("mailbox drain requires a turn to end normally")
             if self.status == AgentStatus.RUNNING:
                 if delivery is not None:
                     if (
@@ -2916,20 +2926,26 @@ class AgentSession:
         shared_wrap_up = getattr(backend, "turn_wrap_up", None)
         wrap_up = (shared_wrap_up if isinstance(shared_wrap_up, runaway_guard.WrapUpAtLimits)
                    else runaway_guard.WrapUpAtLimits())
+        root_wrap_up = runaway_guard.RootOrchestratorWrapUp() if self.is_root_orchestrator else None
         pending = {}
         tools = 0
 
-        def guard_notice(kind, message, **fields):
+        def guard_notice(kind, message, *, inject=True, **fields):
             logger.warning("[%s] %s %s", self.name, kind, fields)
             self._log(kind, json.dumps({"message": message, **fields}, ensure_ascii=False))
             send_hint = getattr(backend, "send_turn_guard_hint", None)
-            if send_hint is not None:
+            if inject and send_hint is not None:
                 self._spawn_bg(self._send_turn_guard_hint(send_hint, message, backend, my_gen))
 
         def warn_budget():
             if self.status != AgentStatus.RUNNING:
                 return
             elapsed = clock() - started
+            if root_wrap_up is not None and root_wrap_up.check(tools, elapsed):
+                # ACP emulates steer via session/cancel; this advisory must not interrupt tools.
+                guard_notice("root_orchestrator_soft_limit", root_wrap_up.reminder(),
+                             inject=self.backend_type != "antigravity",
+                             tools=tools, elapsed_seconds=round(elapsed, 3))
             if wrap_up.check((tools, tool_limit), (elapsed, wall_limit)):
                 guard_notice("turn_wrap_up_warned", wrap_up.reminder(),
                              calls_remaining=max(0, tool_limit - tools),
@@ -2941,9 +2957,13 @@ class AgentSession:
                 warn_budget()
 
         event_loop = asyncio.get_running_loop()
-        warning_at = started + wrap_up.threshold(wall_limit)
-        warning_timer = (event_loop.call_at(warning_at + 0.000001, wall_warning)
-                         if warning_at < started + wall_limit else None)
+        thresholds = {wrap_up.threshold(wall_limit)}
+        if root_wrap_up is not None:
+            thresholds.add(root_wrap_up.wall_seconds)
+        warning_timers = [
+            event_loop.call_at(started + threshold + 0.000001, wall_warning)
+            for threshold in thresholds if threshold < wall_limit
+        ]
         native_loop_guard = detector.enabled and self.backend_type != "harness"
         iterator = backend.events().__aiter__()
         try:
@@ -3046,7 +3066,7 @@ class AgentSession:
             )
             self._log("error", f"{self.backend_type} turn error: {err_detail}")
         finally:
-            if warning_timer is not None:
+            for warning_timer in warning_timers:
                 warning_timer.cancel()
             close = getattr(iterator, "aclose", None)
             if close is not None:
@@ -3796,6 +3816,8 @@ class AgentSession:
             self._turns.cancel_auto_report()
             self._cancel_precompact_timer("interrupt")
             self._manually_interrupted = True
+            if self.is_orchestrator and self.backend_type in TURN_END_HOLD_STRICT_RUNTIMES:
+                self._mailbox_held_after_stop = True
             if getattr(self, "_restart_cut_pending", False):
                 from app.db import acknowledge_restart_cut_turns
                 acknowledge_restart_cut_turns([self.id])

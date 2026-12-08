@@ -462,9 +462,11 @@ class TestDefaultValidateSpawn:
         assert P.validate_spawn(PIPELINE, "orchestrator", "full-cycle") is None
 
     def test_orchestrator_spawns_v216_roles_ok(self):
-        """Роли-исполнители спавнятся оркестратором; sub-orchestrator заморожен (#V-598)."""
         for child in ("worker", "full-cycle", "reducer"):
             assert P.validate_spawn(PIPELINE, "orchestrator", child) is None
+
+    def test_orchestrator_can_delegate_to_sub_orchestrator(self):
+        assert P.validate_spawn(PIPELINE, "orchestrator", "sub-orchestrator") is None
 
     def test_sub_orchestrator_spawns_worker_ok(self):
         """sub-orchestrator тоже can_spawn=['*'] — делегирует вниз."""

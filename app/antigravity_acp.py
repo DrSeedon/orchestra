@@ -1169,6 +1169,25 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                     return
             except (sqlite3.Error, ValueError, TypeError, AttributeError):
                 pass
+    if allow_child_agent and origin == "background_task":
+        # Turn-end replay keeps the mailbox/receipt subtype for acknowledgement.
+        # Recheck the underlying job against the normal ownership policy.
+        from app.events import MessageProvenance
+
+        if subtype == "codex_turn_end_hold" and getattr(provenance, "orig_subtype", ""):
+            provenance = MessageProvenance(origin, provenance.senders, provenance.orig_subtype, provenance.ref)
+            subtype = provenance.subtype
+        elif subtype == "direct_message_recovery" and provenance.ref:
+            from app.message_deliveries import _held_for_turn_end, _row
+
+            try:
+                row = _row(provenance.ref)
+                if (_held_for_turn_end(row) and row["origin"] == origin
+                        and row["target_session_id"] == field(target_session, "id")):
+                    provenance = MessageProvenance.from_storage(origin, row["origin_detail"])
+                    subtype = provenance.subtype
+            except (sqlite3.Error, ValueError, TypeError):
+                pass
     scheduled_wake = subtype == "timer" or subtype in _CRON_WAKE_JOB_TYPES
     if allow_child_agent and origin == "platform" and scheduled_wake:
         return

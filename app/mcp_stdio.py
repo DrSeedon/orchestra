@@ -281,7 +281,7 @@ ORCHESTRA_SCOPE = str(Path(__file__).resolve().parents[1])
 
 
 def _is_orchestra_orchestrator_caller() -> bool:
-    if ROLE != "orchestrator" or WORKER_NAME != ORCHESTRA_ORCHESTRATOR:
+    if ROLE != "orchestrator" or PARENT_NAME or WORKER_NAME != ORCHESTRA_ORCHESTRATOR:
         return False
     scope = (SCOPE or "").rstrip("/")
     expected = (ORCHESTRA_SCOPE or "").rstrip("/")

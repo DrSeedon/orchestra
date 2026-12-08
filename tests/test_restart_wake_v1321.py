@@ -174,8 +174,15 @@ async def test_auto_resume_all_wakes_only_cut_antigravity_orchestrator_and_worke
         orch_session = mgr.sessions["agy-orch"]
         if getattr(mgr.sessions["agy-worker"], "_auto_report_task", None) is not None:
             await asyncio.wait_for(mgr.sessions["agy-worker"]._auto_report_task, timeout=4)
+        # A report held during the restart turn gets its own listener only after
+        # the durable mailbox drain submits it. Settle that turn before simulating startup.
+        drains = [task for task in orch_session._background_tasks
+                  if task.get_coro().__qualname__ == "TurnManager._deliver_mailbox"]
+        if drains:
+            await asyncio.wait_for(asyncio.gather(*drains), timeout=4)
         if orch_session._listen_task is not None:
             await asyncio.wait_for(orch_session._listen_task, timeout=4)
+        await orch_session._drain_persist()
 
         prompts = [r for r in stand.trace() if r["method"] == "prompt_start"]
         prompt_texts = [p["text"] for p in prompts]
@@ -206,19 +213,23 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
     monkeypatch.setattr(m, "_api", api)
     monkeypatch.setattr(m, "ACCESS_MODE", "full")
     monkeypatch.setattr(m, "DISABLED_TOOLS", [])
+    monkeypatch.setattr(m, "LOOP_DETECT_ENABLED", False)
 
-    # Hidden & blocked for workers, full-cycle workers, and non-Orchestra orchestrators.
+    # Hidden & blocked for workers, the technical lead and non-root orchestrators.
     cases = [
-        ("worker", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE),
-        ("full-cycle", "full-worker", m.ORCHESTRA_SCOPE),
-        ("orchestrator", "seedon-orchestrator", "/home/kesha/projects/seedon"),
-        ("orchestrator", "other-orch", m.ORCHESTRA_SCOPE),
-        ("orchestrator", "Orchestra-orchestrator", "/home/kesha/projects/seedon"),
+        ("worker", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE, ""),
+        ("full-cycle", "full-worker", m.ORCHESTRA_SCOPE, ""),
+        ("sub-orchestrator", "orchestra-cto", m.ORCHESTRA_SCOPE, "Orchestra-orchestrator"),
+        ("orchestrator", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE, "parent"),
+        ("orchestrator", "seedon-orchestrator", "/home/kesha/projects/seedon", ""),
+        ("orchestrator", "other-orch", m.ORCHESTRA_SCOPE, ""),
+        ("orchestrator", "Orchestra-orchestrator", "/home/kesha/projects/seedon", ""),
     ]
-    for role, name, scope in cases:
+    for role, name, scope, parent_name in cases:
         monkeypatch.setattr(m, "ROLE", role)
         monkeypatch.setattr(m, "WORKER_NAME", name)
         monkeypatch.setattr(m, "SCOPE", scope)
+        monkeypatch.setattr(m, "PARENT_NAME", parent_name)
         for compact in ("1", "0"):
             monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", compact)
             tools = {tool.name: tool for tool in await m.mcp.list_tools()}
@@ -235,6 +246,7 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
     monkeypatch.setattr(m, "ROLE", "orchestrator")
     monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
     monkeypatch.setattr(m, "SCOPE", m.ORCHESTRA_SCOPE)
+    monkeypatch.setattr(m, "PARENT_NAME", "")
     monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", "1")
     compact_tools = {t.name: t for t in await m.mcp.list_tools()}
     assert "restart_orchestra" not in compact_tools
@@ -255,6 +267,31 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
         json={"force": True, "cancel": False, "reason": "apply V-1321"},
         timeout=90,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,parent_name,parent_id", [
+    ("sub-orchestrator", "", ""),
+    ("orchestrator", "parent", ""),
+    ("orchestrator", "", "parent-id"),
+])
+async def test_restart_http_rejects_non_root_even_with_ceo_name(monkeypatch, role, parent_name, parent_id):
+    db.init_db()
+    row = _save_agy_session(
+        Path(temp_rules.ORCHESTRA_SCOPE), sid="lookalike", name="Orchestra-orchestrator",
+        is_orchestrator=True, parent_name=parent_name, parent_id=parent_id,
+    )
+    db.save_session({**row, "role": role})
+    restart = AsyncMock()
+    monkeypatch.setattr(system_routes, "_request_wake_restart", restart)
+    app = FastAPI()
+    app.include_router(system_routes.router)
+    headers = {"x-orchestra-session-id": row["id"], "x-orchestra-mcp-proof": issue_mcp_proof(row["id"])}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for path in ("/api/system/restart-orchestra", "/api/restart"):
+            response = await client.post(path, headers=headers)
+            assert response.status_code == 403
+    restart.assert_not_awaited()
 
 
 @pytest.mark.asyncio

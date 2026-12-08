@@ -32,6 +32,8 @@ MAX_TOOLS_PER_TURN = int(os.getenv("ORCHESTRA_MAX_TOOLS_PER_TURN", "250"))
 MAX_ORCHESTRATOR_TOOLS_PER_TURN = int(os.getenv("ORCHESTRA_MAX_ORCHESTRATOR_TOOLS_PER_TURN", "250"))
 MAX_TURN_WALL_SECONDS = float(os.getenv("ORCHESTRA_MAX_TURN_WALL_SECONDS", "3600"))
 WRAPUP_RATIO = float(os.getenv("ORCHESTRA_TURN_WRAPUP_RATIO", "0.85"))
+ROOT_ORCH_SOFT_TOOLS = int(os.getenv("ORCHESTRA_ROOT_ORCH_SOFT_TOOLS", "15"))
+ROOT_ORCH_SOFT_WALL_S = float(os.getenv("ORCHESTRA_ROOT_ORCH_SOFT_WALL_S", "120"))
 
 
 class WrapUpAtLimits:
@@ -51,6 +53,26 @@ class WrapUpAtLimits:
     def reminder(self) -> str:
         return (f"Достигнуто {self.ratio:.0%} лимита хода. Прекрати новые правки и верни "
                 "структурированный итог: сделано / проверено / осталось.")
+
+
+class RootOrchestratorWrapUp:
+    """An early advisory only; leaves the shared hard limits unchanged."""
+
+    def __init__(self):
+        self.tools = max(1, ROOT_ORCH_SOFT_TOOLS)
+        self.wall_seconds = max(1, ROOT_ORCH_SOFT_WALL_S)
+        self.warned = False
+
+    def check(self, tools: int, elapsed: float) -> bool:
+        if self.warned or (tools < self.tools and elapsed < self.wall_seconds):
+            return False
+        self.warned = True
+        return True
+
+    @staticmethod
+    def reminder() -> str:
+        return ("Ход корневого оркестратора затянулся. Передай продолжение CTO "
+                "или воркеру и ответь владельцу.")
 
 
 def turn_tool_limit(*, orchestrator: bool) -> int:

@@ -1019,7 +1019,7 @@ class SessionManager:
                 repository_path=session.worktree_path or "",
                 parent_name=parent_name,
             )
-            if not is_orch:
+            if not session.is_root_orchestrator:
                 session.on_idle = self._make_idle_callback(scope)
                 session.on_turn_blocked = self._make_quota_blocked_callback(scope)
 
@@ -2572,7 +2572,7 @@ class SessionManager:
             session.last_summary = ""
         session._current_prompt = current_prompt
         session._template_hash = db_row.get("template_hash") or prompt_template_hash(role)
-        if not is_orch:
+        if not session.is_root_orchestrator:
             session.on_idle = self._make_idle_callback(db_row["scope"])
             session.on_turn_blocked = self._make_quota_blocked_callback(db_row["scope"])
         confirmed_attempt = get_confirmed_runtime_handoff_attempt(
@@ -2610,7 +2610,8 @@ class SessionManager:
         return session
 
     def _find_orchestrator_name(self, scope: str) -> str | None:
-        names = [s.name for s in self.sessions.values() if s.is_orchestrator and s.scope == scope]
+        names = [s.name for s in self.sessions.values()
+                 if s.is_root_orchestrator and s.scope == scope]
         if len(names) > 1:
             raise ValueError("multiple orchestrators in this project; specify the worker's parent")
         return names[0] if names else None
@@ -2638,17 +2639,19 @@ class SessionManager:
             """
             from app import turn_signals
 
-            worker_session = next((s for s in self.sessions.values() if s.name == worker_name), None)
+            worker_scope = (worker_scope or scope).rstrip("/")
+            worker_session = next((s for s in self.sessions.values()
+                                   if s.name == worker_name and s.scope == worker_scope), None)
             worker_id = worker_session.id if worker_session else ""
             if not worker_id:
-                row = get_session_by_name(worker_name, (worker_scope or scope).rstrip("/"))
+                row = get_session_by_name(worker_name, worker_scope)
                 worker_id = row["id"] if row else ""
             if not worker_id:
                 return
             signal_id = turn_signals.record(
                 key=turn_signals.make_key(worker_session, worker_name),
                 worker_session_id=worker_id, worker_name=worker_name,
-                scope=(worker_scope or scope), turn_ok=turn_ok,
+                scope=worker_scope, turn_ok=turn_ok,
                 stop_reason=stop_reason,
                 summary="\n".join(last_texts[-3:]) if last_texts else "(no output)",
             )

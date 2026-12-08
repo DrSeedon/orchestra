@@ -1,12 +1,12 @@
-"""#V-598 — роль sub-orchestrator заморожена: её нельзя заспавнить ни одной ролью."""
+"""V-1380: one tier of sub-orchestrators, without recursive delegation."""
 import pytest
 from app.pipeline import validate_spawn, load_pipeline
 
 
-def test_nobody_can_spawn_a_sub_orchestrator():
-    for parent in ("orchestrator", "sub-orchestrator", "full-cycle", "worker", "reducer"):
-        with pytest.raises(ValueError):
-            validate_spawn("default", parent, "sub-orchestrator")
+@pytest.mark.parametrize("parent", sorted(set(load_pipeline("default").roles) - {"orchestrator"}))
+def test_other_roles_cannot_spawn_a_sub_orchestrator(parent):
+    with pytest.raises(ValueError):
+        validate_spawn("default", parent, "sub-orchestrator")
 
 
 def test_ordinary_roles_are_still_spawnable():

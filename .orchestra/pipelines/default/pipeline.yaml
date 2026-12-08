@@ -73,7 +73,7 @@ roles:
     effort: &effort_policy {gpt-6.2-sol: high, gpt-6.2-astra: high, gpt-6.1-terra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-claude-opus-5-5: xhigh, hub-claude-sonnet-5-5: high, gpt-6-luna: high, harness: medium, default: high}
     skills: [grill-me, orchestra-agents, laptop-access, edo-1c, vps-deploy]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
-    can_spawn: [worker, full-cycle, reducer, specialist]
+    can_spawn: [worker, full-cycle, reducer, specialist, sub-orchestrator]
     allow_unrouted_workers: true
     tg: {emoji: "👑"}
     when: Managing a team of workers, decomposing tasks, approving plans
@@ -89,8 +89,7 @@ roles:
     effort: *effort_policy
     skills: [orchestra-agents, laptop-access, edo-1c, vps-deploy]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
-    # Роль sub-orchestrator ЗАМОРОЖЕНА решением владельца 18.09.2026: её нельзя
-    # заспавнить ни одной роли.
+    # V-1380: подчинённый оркестратор делегирует исполнителям, но не создаёт ещё один уровень.
     can_spawn: [worker, full-cycle, reducer, specialist]
     allow_unrouted_workers: true
     tg: {emoji: "🎯"}

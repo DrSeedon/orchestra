@@ -32,11 +32,11 @@ _CHAT_SHOWN_RECOVERY_SUBTYPES = frozenset({
     "codex_turn_end_hold",
 })
 # 02.11 (research: steers stretch a turn from ~15 s to 600-3500 s and delay the owner's
-# reply): a Codex orchestrator's running turn does not take agent and background input
+# reply): an orchestrator's running turn does not take agent and background input
 # (cron included) as steers; the mailbox gives it to the turn end. Escapes keep anything
-# from starving: a worker's escalation kind, a turn this old, or this many waiting rows
-# steer the held block first.
+# from starving on Codex: escalation, age, or backlog steer the held block first.
 TURN_END_HOLD_ORIGINS = frozenset({"agent", "background_task"})
+TURN_END_HOLD_STRICT_RUNTIMES = frozenset({"antigravity", "claude"})
 TURN_END_HOLD_MAX_TURN_SECONDS = 600
 TURN_END_HOLD_MAX_WAITING = 8
 
@@ -395,7 +395,7 @@ class TurnManager:
 
     def fire_auto_report(self, *, include_owner_initiated: bool = False) -> None:
         """Send auto-report to parent immediately when worker goes idle.
-        Orchestrators don't auto-report — they reply to user directly.
+        Root orchestrators don't auto-report — they reply to user directly.
         Workers that finish without calling send_message rely on this report
         to notify their parent.
         """
@@ -404,7 +404,7 @@ class TurnManager:
         def skipped(reason: str) -> None:
             s._log("status", f"auto-report skipped: {reason}")
 
-        if s.is_orchestrator or not s.on_idle:
+        if s.is_root_orchestrator or not s.on_idle:
             return
         if s._manually_interrupted:
             skipped("manual interrupt")
@@ -875,16 +875,19 @@ class TurnManager:
 
         self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
 
-    def hold_mailbox_after_stop(self) -> bool:
-        """After the owner's Stop a Codex turn end does not replay its mailbox (02.11).
+    def _holds_mailbox_on_manual_stop(self) -> bool:
+        s = self.s
+        runtime = getattr(s, "backend_type", "")
+        return runtime == "codex" or (runtime in TURN_END_HOLD_STRICT_RUNTIMES and s.is_orchestrator)
 
-        The rows stay in the mailbox and go out with the next turn that a new message
-        or wake starts (`claim_mailbox_held_after_stop`). A non-manual interruption keeps
-        the replay; restart-cli has no turn end and is not affected.
+    def hold_mailbox_after_stop(self) -> bool:
+        """Do not restart a turn solely to replay held messages after the owner's Stop.
+
+        Codex folds the rows into the next input; other orchestrators wait for that
+        turn to finish, then recheck the original senders before replaying.
         """
         s = self.s
-        if (getattr(s, "backend_type", "") != "codex"
-                or not getattr(s, "_manually_interrupted", False)):
+        if not self._holds_mailbox_on_manual_stop() or not getattr(s, "_manually_interrupted", False):
             return False
         from app import mailbox
 
@@ -907,7 +910,7 @@ class TurnManager:
         """Pure check for automatic claimants (defer waiter, delivery sweeper): after the
         owner's Stop only a turn that a new message or wake starts may take the mailbox."""
         s = self.s
-        return getattr(s, "backend_type", "") == "codex" and (
+        return self._holds_mailbox_on_manual_stop() and (
             getattr(s, "_manually_interrupted", False) is True
             or getattr(s, "_mailbox_held_after_stop", False) is True
         )
@@ -941,6 +944,8 @@ class TurnManager:
     def complete_mailbox_held_after_stop(self, held: list[dict], backend) -> None:
         """The starting turn was submitted: acknowledge the held rows it carried."""
         if not held:
+            if self.s.backend_type in TURN_END_HOLD_STRICT_RUNTIMES and not self.s._manually_interrupted:
+                self.s._mailbox_held_after_stop = False
             return
         started_turn = getattr(backend, "active_turn_id", None)
         self.complete_mailbox(held, (
@@ -1005,12 +1010,18 @@ class TurnManager:
                       message_kind: str | None = None) -> tuple[str | None, str]:
         """Where a running turn takes this input (02.11): (None, "") steers it as before;
         ("hold", "") keeps it for the turn end; ("flush", reason) steers the held block
-        first, then this message. Only a Codex orchestrator holds."""
+        first, then this message. Only Codex uses the flush escapes."""
         s = self.s
-        if (getattr(s, "backend_type", "") != "codex" or not s.is_orchestrator
-                or provenance.origin not in TURN_END_HOLD_ORIGINS):
+        if not s.is_orchestrator or provenance.origin not in TURN_END_HOLD_ORIGINS:
             return None, ""
-        from app import fan_barrier, mailbox
+        from app import fan_barrier
+
+        if s.backend_type in TURN_END_HOLD_STRICT_RUNTIMES:
+            blocker = provenance.origin == "agent" and fan_barrier.is_blocker_kind(message_kind)
+            return (None, "") if blocker else ("hold", "")
+        if s.backend_type != "codex":
+            return None, ""
+        from app import mailbox
 
         if provenance.origin == "background_task":
             return "hold", ""  # Cron completion never extends a running orchestrator turn.
@@ -1042,7 +1053,7 @@ class TurnManager:
             f"message held for the turn end ({provenance.origin}; {waiting} waiting): "
             "an orchestrator's running turn takes agent and background input when it ends",
         )
-        if getattr(s, "_turn_end_hold_timer_gen", None) != s._turn_gen:
+        if s.backend_type == "codex" and getattr(s, "_turn_end_hold_timer_gen", None) != s._turn_gen:
             s._turn_end_hold_timer_gen = s._turn_gen
             s._spawn_bg(self._steer_turn_end_holds_when_turn_ages(s._turn_gen))
 
@@ -1118,7 +1129,7 @@ class TurnManager:
         # really "done", so reporting now spams a half-status to the orchestrator.
         if allow_auto_report and s.status != AgentStatus.WAITING:
             self.fire_auto_report()
-        elif s.on_idle and not s.is_orchestrator:
+        elif s.on_idle and not s.is_root_orchestrator:
             reason = "background jobs pending" if s.status == AgentStatus.WAITING else "server error retry pending"
             s._log("status", f"auto-report skipped: {reason}")
 
