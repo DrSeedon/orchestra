@@ -3859,6 +3859,120 @@ def test_unmatched_tool_result_is_visible_and_never_attaches_to_another_call(
 
 
 @pytest.mark.parametrize("compact_mode", [False, True], ids=["normal", "compact"])
+def test_v1392_acp_orphan_placeholder_is_hidden_and_real_output_is_readable(
+    dashboard_browser: Browser, compact_mode: bool,
+):
+    page = _open_tool_correlation_page(dashboard_browser, compact_mode, language="ru")
+    state = page.evaluate("""() => {
+        const chat = document.querySelector('#chat');
+        const prefix = 'acp:12345678-1234-1234-1234-123456789abc:0123456789abcdef0123456789abcdef:';
+        const toolId = prefix + 'call_12345678901234567890';
+        const placeholders = ['', '  \\n', '📎', '{"output": ""}', 'Tool execution was canceled.'];
+        placeholders.forEach((text, i) => addChatEntry('tool_result', text, null, null, {
+            id: 33001 + i, tool_use_id: i ? prefix + 'call_' + i : toolId,
+            tool_is_error: i === placeholders.length - 1,
+        }));
+        const before = chat.innerText.trim();
+        const anchor = chat.querySelector('[data-chat-log-id="33001"]');
+
+        addChatEntry('tool_result', 'USEFUL-OUTPUT\\nsecond line <sample>', null, null,
+            {id: 33006, tool_use_id: prefix + 'call_6'});
+        addChatEntry('tool_result', 'Tool execution was canceled: user requested a stop', null, null,
+            {id: 33007, tool_use_id: prefix + 'call_7', tool_is_error: true});
+        const text = chat.innerText;
+        const useful = chat.querySelector('[data-chat-log-id="33006"]');
+        const remainsExpandable = useful.querySelector('summary')?.textContent.includes('USEFUL-OUTPUT')
+            && useful.querySelector('details').textContent.includes('second line <sample>');
+
+        // A hidden screenshot-shaped row still completes a call on an older page.
+        addChatEntry('tool', 'fixture: {}', null, anchor, {id: 33000, tool_use_id: toolId});
+        const call = chat.querySelector('[data-chat-log-id="33000"]');
+        return {
+            before, text, remainsExpandable,
+            usefulCount: chat.querySelectorAll('[data-unmatched-tool-result]').length,
+            adopted: anchor.isConnected && !anchor.dataset.orphanResultFor
+                && (window.compactMode ? call.dataset.resultContent === '' : !call.dataset.lastTool),
+        };
+    }""")
+    page.close()
+
+    assert state["before"] == ""
+    assert "acp:" not in state["text"]
+    assert "Результат без вызова" not in state["text"]
+    assert "Результат инструмента — USEFUL-OUTPUT" in state["text"]
+    assert "user requested a stop" in state["text"]
+    assert state["remainsExpandable"]
+    assert state["usefulCount"] == 2
+    assert state["adopted"]
+
+
+@pytest.mark.parametrize("compact_mode", [False, True], ids=["normal", "compact"])
+def test_v1392_acp_call_suffix_pairs_in_both_orders_without_crossing_turns(
+    dashboard_browser: Browser, compact_mode: bool,
+):
+    page = _open_tool_correlation_page(dashboard_browser, compact_mode)
+    state = page.evaluate("""() => {
+        const chat = document.querySelector('#chat');
+        const scope = 'acp:session:turn:';
+        const otherTurn = 'acp:session:other-turn:';
+        const call = (id, toolId, anchor = null) =>
+            addChatEntry('tool', 'fixture: {}', null, anchor, {id, tool_use_id: toolId});
+        const result = (id, toolId, text) =>
+            addChatEntry('tool_result', text, null, null, {id, tool_use_id: toolId});
+        const card = id => chat.querySelector(`[data-chat-log-id="${id}"]`);
+        const output = id => window.compactMode ? card(id).dataset.resultContent || '' : card(id).innerText;
+
+        result(34002, scope + 'call_late', 'LATE-RESULT');
+        const anchor = card(34002);
+        call(34001, 'call_late', anchor);
+        result(34002, scope + 'call_late', 'LATE-RESULT');
+
+        call(34003, scope + 'call_early');
+        result(34004, 'call_early', 'EARLY-RESULT');
+
+        result(34006, 'call_raw', 'RAW-RESULT');
+        call(34005, scope + 'call_raw');
+
+        call(34007, scope + 'native:call_nested');
+        result(34008, scope + 'call_nested', 'NESTED-RESULT');
+
+        call(34009, otherTurn + 'call_scoped');
+        result(34010, scope + 'call_scoped', 'SCOPED-RESULT');
+        const crossTurnOrphan = Boolean(card(34010)?.dataset.orphanResultFor);
+        call(34011, scope + 'native:call_scoped');
+
+        call(34012, scope + 'call_exact');
+        call(34013, scope + 'native:call_exact');
+        result(34014, scope + 'call_exact', 'EXACT-RESULT');
+
+        call(34015, scope + 'call_ambiguous');
+        call(34016, otherTurn + 'call_ambiguous');
+        result(34017, 'call_ambiguous', 'AMBIGUOUS-RESULT');
+        if (window.compactMode) card(34015).click();
+
+        return {
+            outputs: [34001, 34003, 34005, 34007, 34009, 34011, 34012, 34013, 34015, 34016].map(output),
+            anchorKept: anchor.isConnected && !anchor.dataset.orphanResultFor,
+            crossTurnOrphan,
+            orphans: [...chat.querySelectorAll('[data-unmatched-tool-result]')].map(node => node.innerText),
+        };
+    }""")
+    page.close()
+
+    expected = [
+        "LATE-RESULT", "EARLY-RESULT", "RAW-RESULT", "NESTED-RESULT", None,
+        "SCOPED-RESULT", "EXACT-RESULT", None, None, None,
+    ]
+    for output, marker in zip(state["outputs"], expected, strict=True):
+        hits = [value for value in expected if value and value in output]
+        assert hits == ([marker] if marker else [])
+        if marker:
+            assert output.count(marker) == 1
+    assert state["anchorKept"] and state["crossTurnOrphan"]
+    assert len(state["orphans"]) == 1 and "AMBIGUOUS-RESULT" in state["orphans"][0]
+
+
+@pytest.mark.parametrize("compact_mode", [False, True], ids=["normal", "compact"])
 def test_load_more_keeps_tool_use_id_for_old_parallel_calls(
     dashboard_browser: Browser,
     compact_mode: bool,

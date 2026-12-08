@@ -10,6 +10,8 @@
   received during a tool call are acknowledged from the durable mailbox. A dropped
   mux client releases its lease, and reconnects reuse the MCP credential for the
   same native session. A replacement native session receives a fresh credential.
+- **Late Antigravity tool results rejoin their calls.** Empty unmatched results
+  stay hidden, and useful unmatched output appears without internal IDs.
 
 - **Nano Banana 3 standalone image CLI** (V-1384). Supports text prompts, reference
   images, size and aspect ratio, verified transparent PNG, and self-contained SVG

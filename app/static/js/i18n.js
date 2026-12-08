@@ -939,6 +939,8 @@
     '⚠️ Chart unavailable: invalid file — {path}': '⚠️ График недоступен: некорректный файл — {path}',
     '⚠️ Result without call{toolId}': '⚠️ Результат без вызова{toolId}',
     '⚠️ Result without call{toolUseId} — {content}': '⚠️ Результат без вызова{toolUseId} — {content}',
+    'Tool result': 'Результат инструмента',
+    'Tool result — {content}': 'Результат инструмента — {content}',
     '⚡ Skill: {skill}': '⚡ Skill: {skill}',
     '⚡ limit!': '⚡ лимит!',
     '✅ Bug reported': '✅ Ошибка зарегистрирована',

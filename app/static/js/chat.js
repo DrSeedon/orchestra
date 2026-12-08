@@ -1890,14 +1890,14 @@ function buildCompactToolLine(type, content, ts, payload) {
             line.after(fullBubble);
         });
     } else {
-        line.dataset.unmatchedToolResult = '1';
-        line.style.color = '#f59e0b';
         const toolUseId = payload?.tool_use_id;
-        if (toolUseId) {
-            line.dataset.orphanResultFor = toolUseId;
-            line._orphanResult = {content, ts, payload};
+        _rememberOrphanResult(line, content, ts, payload, true);
+        if (_isAcpToolId(toolUseId)) {
+            _renderAcpOrphanResult(line, content, payload);
+        } else {
+            line.style.color = '#f59e0b';
+            line.textContent = T('⚠️ Result without call{toolUseId} — {content}', {toolUseId: toolUseId ? ` · ${toolUseId}` : '', content: content.slice(0, 100)});
         }
-        line.textContent = T('⚠️ Result without call{toolUseId} — {content}', {toolUseId: toolUseId ? ` · ${toolUseId}` : '', content: content.slice(0, 100)});
     }
 
     return line;
@@ -1910,6 +1910,20 @@ function _findLastBefore(parent, selector, anchor) {
         node = node.previousElementSibling;
     }
     return null;
+}
+
+function _isAcpToolId(id) {
+    return typeof id === 'string' && id.startsWith('acp:');
+}
+
+function _acpCallIdentity(id) {
+    const match = /^(?:acp:([^:]+:[^:]+):(?:.*:)?)?(call_[\w-]+)$/.exec(id);
+    return match && {scope: match[1], suffix: match[2]};
+}
+
+function _sameAcpCall(a, b) {
+    return Boolean(a && b && a.suffix === b.suffix && (a.scope || b.scope)
+        && (!a.scope || !b.scope || a.scope === b.scope));
 }
 
 // У результата без tool_use_id связать его с вызовом можно только соседством: поле
@@ -1927,19 +1941,71 @@ function _toolForResult(chat, payload, anchor, compact) {
     // истории разрезает параллельный блок, и вызов приезжает ПОЗЖЕ своего результата;
     // у Codex вызов и вовсе попадает в журнал после него.
     const idSelector = `[data-tool-use-id="${CSS.escape(String(toolUseId))}"]`;
-    return chat.querySelector(compact
-        ? `${idSelector}[data-compact-tool]`
-        : `${idSelector}:not([data-compact-tool])`);
+    const modeSelector = compact ? '[data-compact-tool]' : ':not([data-compact-tool])';
+    const exact = chat.querySelector(idSelector + modeSelector);
+    if (exact) return exact;
+
+    // A native call_<id> may appear bare or with an extra ACP prefix. Keep the
+    // session/turn boundary when both sides carry it and reject ambiguous aliases.
+    const identity = _acpCallIdentity(toolUseId);
+    if (!identity) return null;
+    const matches = [...chat.querySelectorAll('[data-tool-use-id]' + modeSelector)]
+        .filter(node => _sameAcpCall(identity, _acpCallIdentity(node.dataset.toolUseId)));
+    return matches.length === 1 ? matches[0] : null;
+}
+
+function _rememberOrphanResult(node, content, ts, payload, compact = false) {
+    node.dataset.unmatchedToolResult = '1';
+    if (!payload?.tool_use_id) return;
+    node.dataset.orphanResultFor = payload.tool_use_id;
+    node._orphanResult = {content, ts, payload, compact};
+}
+
+function _renderAcpOrphanResult(node, content, payload) {
+    const text = content.trim().replace(/^<tool_use_error>([\s\S]*)<\/tool_use_error>$/, '$1').trim();
+    const placeholder = /^(?:📎|null|""|\{\s*\}|\[\s*\]|\{\s*"output"\s*:\s*""\s*\}|Tool execution was cancel(?:l)?ed[.!]?)?$/i;
+    if (!payload?.trunc && placeholder.test(text)) {
+        // Keep a hidden log node so a later call can still consume the result.
+        node.hidden = true;
+        node.style.display = 'none';
+        delete node.dataset.unmatchedToolResult;
+        return;
+    }
+    node.className = 'text-xs py-0.5 px-2 break-words';
+    node.style.color = 'var(--ink-dim)';
+    const singleLine = text.replace(/\s+/g, ' ');
+    const preview = singleLine.length > 100 ? `${singleLine.slice(0, 100)}…` : singleLine;
+    const label = preview ? T('Tool result — {content}', {content: preview}) : T('Tool result');
+    if (preview === text) {
+        node.textContent = label;
+        return;
+    }
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.className = 'cursor-pointer';
+    summary.textContent = label;
+    const body = document.createElement('div');
+    body.className = 'whitespace-pre-wrap';
+    body.textContent = text;
+    details.append(summary, body);
+    node.appendChild(details);
 }
 
 // Вызова ещё не было в DOM, когда рисовался результат — он стал сиротой. Как только
 // вызов появился, забираем сироту к нему: перерисовываем результат на прежнем месте.
-function _adoptOrphanResults(chat, toolUseId) {
+function _adoptOrphanResults(chat, card) {
+    const toolUseId = card.dataset.toolUseId;
     if (!toolUseId) return;
-    const selector = `[data-orphan-result-for="${CSS.escape(String(toolUseId))}"]`;
-    for (const node of [...chat.querySelectorAll(selector)]) {
+    const compact = Boolean(card.dataset.compactTool);
+    const identity = _acpCallIdentity(toolUseId);
+    const selector = identity ? '[data-orphan-result-for]' : `[data-orphan-result-for="${CSS.escape(toolUseId)}"]`;
+    for (const node of chat.querySelectorAll(selector)) {
         const saved = node._orphanResult;
-        if (!saved) continue;
+        // Expanding a compact card temporarily draws a second, full-mode card.
+        if (!saved || saved.compact !== compact) continue;
+        const orphanId = node.dataset.orphanResultFor;
+        if (orphanId !== toolUseId && !_sameAcpCall(identity, _acpCallIdentity(orphanId))) continue;
+        if (_toolForResult(chat, saved.payload, node, compact) !== card) continue;
         // Узел НЕ удаляем: он может быть якорем текущей пачки истории или load-more;
         // удаление роняет вставку следующей строки
         // с NotFoundError. Гасим его и перерисовываем результат ровно на его месте.
@@ -1948,6 +2014,9 @@ function _adoptOrphanResults(chat, toolUseId) {
         node._orphanResult = null;
         node.textContent = '';
         node.style.display = 'none';
+        // The orphan already claimed its log ID. Allow the same row to render
+        // against the call once and keep deduplicating future history/SSE copies.
+        if (saved.payload.id != null) _renderedLogIds.delete(saved.payload.id);
         addChatEntry('tool_result', saved.content, saved.ts, node, saved.payload);
     }
 }
@@ -3085,7 +3154,7 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
     insertAndFollow(line, () => {
         _trimChatNodes(chat);
         if (type === 'tool' && line.dataset.compactTool) liveStartToolClock(line, line.dataset.toolRaw, content, ts);
-        if (type === 'tool') _adoptOrphanResults(chat, line.dataset.toolUseId);
+        if (type === 'tool') _adoptOrphanResults(chat, line);
     });
     return true;
 }
@@ -3653,7 +3722,7 @@ function _updateAcpToolInput(content, payload) {
     replacement.className = host.className;
     for (const [key, value] of Object.entries(host.dataset)) replacement.dataset[key] = value;
     host.replaceWith(replacement);
-    _renderFullToolCall(content, payload, replacement);
+    _renderFullToolCall(content, {...payload, tool_use_id: host.dataset.toolUseId}, replacement);
     _stampChatLogNode(replacement, payload);
     if (result) {
         _renderFullToolResult(result.content, result.ts, result.payload, null,
@@ -4428,18 +4497,27 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
     const toolErrorMatch = content.match(/<tool_use_error>([\s\S]*?)<\/tool_use_error>/);
     const isToolError = Boolean(toolErrorMatch) || payload?.tool_is_error === true || payload?.tool_is_error === 1;
     if (!lastTool) {
-        div.dataset.unmatchedToolResult = '1';
-        if (resultToolId) {
-            div.dataset.orphanResultFor = resultToolId;
-            div._orphanResult = {content, ts, payload};
+        _rememberOrphanResult(div, content, ts, payload);
+        if (_isAcpToolId(resultToolId) && (!isBase64Image || isToolError)) {
+            _renderAcpOrphanResult(div, content, payload);
+            if (div.hidden) {
+                _insertAndFollow(div);
+                return;
+            }
+            return div;
         }
         const warning = document.createElement('div');
-        warning.className = 'text-amber-400 text-xs font-medium mb-1';
-        warning.textContent = T('⚠️ Result without call{toolId}', {toolId: resultToolId ? ` · ${resultToolId}` : ''});
+        if (_isAcpToolId(resultToolId)) {
+            warning.className = 'text-xs';
+            warning.textContent = T('Tool result');
+        } else {
+            warning.className = 'text-amber-400 text-xs font-medium mb-1';
+            warning.textContent = T('⚠️ Result without call{toolId}', {toolId: resultToolId ? ` · ${resultToolId}` : ''});
+        }
         div.appendChild(warning);
     }
     if (lastTool) {
-        if (String(payload?.tool_use_id || '').startsWith('acp:')) lastTool._acpResult = {content, ts, payload};
+        if (_isAcpToolId(resultToolId) || _isAcpToolId(lastTool.dataset.toolUseId)) lastTool._acpResult = {content, ts, payload};
         liveStopToolClock(lastTool);
         const liveOutput = lastTool.querySelector('.codex-live-output');
         if (liveOutput) liveOutput.remove();
@@ -6271,6 +6349,6 @@ function addChatEntry(type, content, ts, anchor, payload) {
     _insertAndFollow(div, () => {
         _trimChatNodes(chat);
         if (type === 'tool' && div.dataset.lastTool) liveStartToolClock(div, div.dataset.toolRawName, content, ts);
-        if (type === 'tool') _adoptOrphanResults(chat, div.dataset.toolUseId);
+        if (type === 'tool') _adoptOrphanResults(chat, div);
     });
 }
