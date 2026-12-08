@@ -458,6 +458,11 @@ async def test_job_creation_keeps_acp_timer_and_cron_bound_to_trusted_creator(mo
     assert db.bg_claim_trigger(timer["id"])
     provenance = MessageProvenance("background_task", (timer["id"],), "completed", timer["id"])
     ensure_interactive_input(session["model"], provenance, target_session=session)
+    run_job = await create("run", {"command": "true"}, session["id"])
+    assert "id" in run_job
+    db.bg_expire_job(run_job["id"])
+    timeout_prov = MessageProvenance("background_task", (run_job["id"],), "timed_out", run_job["id"])
+    ensure_interactive_input(session["model"], timeout_prov, target_session=session)
 
     cron = await create("cron", {"cron_expr": "0 9 * * 1"}, session["id"])
     assert "id" in cron

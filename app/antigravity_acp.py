@@ -1019,7 +1019,7 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                             and job["target_scope"] == parent["scope"]
                             and config.get("_creator_session_id") == parent["id"]
                             and job["status"] in {"triggering", "triggered", "failed", "expired"}
-                            and subtype in {"completed", "success", "failed", "timeout", "expired", "triggered"}):
+                            and subtype in {"completed", "success", "failed", "timeout", "timed_out", "expired", "triggered"}):
                         return
                 elif not parent.get("is_orchestrator") and subtype in {"initial_delivery", "direct_message", "direct_message_recovery", "http_send"}:
                     # Foreground delegated worker input is not a scheduled wake.
