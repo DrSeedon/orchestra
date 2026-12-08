@@ -1763,11 +1763,12 @@ def _mark_terminal_snapshot_failure(
 
 
 def recover_orphan_operations() -> list[str]:
-    """Reconcile orphaned Git commits before falling back to UNKNOWN."""
+    """Reconcile only runnable rows; terminal history is never inspected."""
     now = _now()
     with _conn() as connection:
         running = list(connection.execute(
-            "SELECT * FROM merge_operations WHERE state='RUNNING'"
+            "SELECT * FROM merge_operations WHERE state IN ('PENDING','RUNNING') "
+            "AND state='RUNNING'"
         ).fetchall())
 
     pending: list[str] = []
@@ -1870,7 +1871,8 @@ def recover_orphan_operations() -> list[str]:
     with _conn() as connection:
         queued = [
             row["operation_id"] for row in connection.execute(
-                "SELECT operation_id FROM merge_operations WHERE state='PENDING'"
+                "SELECT operation_id FROM merge_operations "
+                "WHERE state IN ('PENDING','RUNNING') AND state='PENDING'"
             ).fetchall()
         ]
     return list(dict.fromkeys([*pending, *queued]))
@@ -2678,7 +2680,23 @@ async def accept_merge_operation(
 
 
 async def restore_merge_operations() -> None:
-    pending = await asyncio.to_thread(recover_orphan_operations)
+    # The recovery transaction/Git evidence is deliberately serial: two operations
+    # may share a target, and a partial checkpoint must never be replayed as a new merge.
+    # Distinguish actual work from time lost to a busy event loop/executor.
+    started = time.monotonic()
+
+    def recover() -> tuple[list[str], float]:
+        worker_started = time.monotonic()
+        pending = recover_orphan_operations()
+        return pending, time.monotonic() - worker_started
+
+    pending, work_seconds = await asyncio.to_thread(recover)
+    elapsed = time.monotonic() - started
+    if elapsed >= 0.5:
+        logger.info(
+            "merge startup recovery pending=%d work=%.3fs scheduling=%.3fs",
+            len(pending), work_seconds, max(0.0, elapsed - work_seconds),
+        )
     for operation_id in pending:
         ensure_operation_runner(operation_id)
 

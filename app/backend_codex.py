@@ -25,6 +25,7 @@ from app.backend_jsonrpc import (
     bounded_tool_arguments,
 )
 from app.events import AgentEvent
+from app.backend_protocol import CodexWriterConflictError
 from app.runtime_history import (
     CODEX_CLI_HISTORY_VERSION,
     HISTORICAL_TOOL_INSTRUCTION,
@@ -601,23 +602,6 @@ class CodexSubmissionRejectedError(CodexProtocolError):
             "retryable": True,
             "outcome_unknown": False,
             "details": {"provider": "codex", "method": self.method},
-        }
-
-
-class CodexWriterConflictError(RuntimeError):
-    """The native thread has an owner this session cannot submit through."""
-
-    def __init__(self, thread_id: str):
-        self.thread_id = thread_id
-        super().__init__(f"Codex thread {thread_id} already has an active writer")
-
-    def envelope(self) -> dict:
-        return {
-            "code": "CODEX_WRITER_CONFLICT",
-            "message": str(self),
-            "retryable": True,
-            "outcome_unknown": False,
-            "details": {"thread_id": self.thread_id},
         }
 
 

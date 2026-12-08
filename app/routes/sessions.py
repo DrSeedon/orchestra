@@ -40,7 +40,7 @@ from app.db import (
 )
 from app.auth import is_owner_mode
 from app.deps import manager
-from app.backend_codex import CodexWriterConflictError
+from app.backend_protocol import CodexWriterConflictError
 from app.errtext import err_text
 from app.events import MessageProvenance
 from app.models import ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS

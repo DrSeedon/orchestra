@@ -1,14 +1,12 @@
 """Shared dependencies for routers — avoids importing from main."""
 
 import hashlib
+from functools import lru_cache
 from pathlib import Path
-
-from fastapi.templating import Jinja2Templates
 
 from app.manager import SessionManager
 
 manager = SessionManager()
-templates = Jinja2Templates(directory="app/templates")
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
@@ -54,5 +52,19 @@ def build_id() -> str:
     return hashlib.blake2s("|".join(parts).encode(), digest_size=8).hexdigest()
 
 
-templates.env.globals["static_url"] = static_url
-templates.env.globals["build_id"] = build_id
+@lru_cache(maxsize=1)
+def _get_templates():
+    # Only HTML routes need Jinja; API clients and agents can begin serving without it.
+    from fastapi.templating import Jinja2Templates
+
+    result = Jinja2Templates(directory="app/templates")
+    result.env.globals.update(static_url=static_url, build_id=build_id)
+    return result
+
+
+class _DeferredTemplates:
+    def __getattr__(self, name):
+        return getattr(_get_templates(), name)
+
+
+templates = _DeferredTemplates()
