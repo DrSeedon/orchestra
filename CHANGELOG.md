@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Nano Banana 3 standalone image CLI** (V-1384). Supports text prompts, reference
+  images, size and aspect ratio, verified transparent PNG, and self-contained SVG
+  containing the generated raster. Uses an explicitly selected proxy with no automatic
+  retry or fallback. Live Free Tier generation was refused with zero quota; no
+  billing changes or relay integration were made.
+
 - **Orchestrator Telegram topics show incoming messages as expandable quotes.**
   Messages from agents, scheduled jobs and bug reports show who sent them
   without reposting the owner's own Telegram or dashboard input.
