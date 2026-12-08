@@ -21,6 +21,7 @@ import random
 import re
 import signal
 import sqlite3
+import sys
 import uuid
 from pathlib import Path
 
@@ -109,11 +110,13 @@ def orchestra_mcp_turn_active(session_id: str, token: str) -> bool:
     )
 
 
-def get_profile(home: Path):
+def get_profile(home: Path, *, relay_spec: dict | None = None):
     home = Path(home).resolve()
     owner = _owners.get(home)
     if owner is None:
-        owner = _owners[home] = AcpProfile(home)
+        owner = _owners[home] = AcpProfile(home, relay_spec=relay_spec)
+    elif (relay_spec is not None) != (owner.relay_spec is not None):
+        raise AcpError("ACP profile home cannot be shared between relay and local profiles")
     if owner.loop is not asyncio.get_running_loop():
         raise AcpError("ACP profile belongs to another event loop")
     return owner
@@ -135,8 +138,9 @@ class AcpProfile:
     request_timeout = 20.0
     prompt_cancel_timeout = 2.5
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, *, relay_spec: dict | None = None):
         self.home = home
+        self.relay_spec = dict(relay_spec) if relay_spec is not None else None
         from app.native_requests import profile_epoch
         self.epoch = profile_epoch(home)
         self.transport_generation = uuid.uuid4().hex
@@ -368,35 +372,71 @@ class AcpProfile:
             if self.process is not None:
                 return
             try:
-                self._check_settings()
-                if not backend._has_cached_credentials(self.home):
-                    raise AcpError("ACP requires an existing cached login; interactive login is not supported")
-                # Lifetime lock; no polling, busy wait, token locks or token copies.
-                self._lock_fd = os.open(self.home / ".orchestra-acp.lock",
-                                        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if before_spawn is not None:
-                    await before_spawn()
-                from app.antigravity_auth import prepare_acp_token_store
-                prepare_acp_token_store(self.home)
-                # One Go tokenSource/mutex, not independently refreshing subprocesses.
-                from app.provider_safety import verify_provider_egress
-                env = backend.cli_environment(self.home)
-                if not os.environ.get("PYTEST_CURRENT_TEST"):
-                    launcher = Path.home() / ".local/bin/agy.real"
-                    if launcher.resolve() != Path("/usr/local/libexec/orchestra-agy-ipc.py"):
-                        raise AcpError("ACP IPC launcher unavailable")
-                    env.update(ALLOW_DATACENTER_OAUTH_EGRESS="0", AGY_ALLOW_WHEN_DISABLED="0",
-                               ORCHESTRA_AGY_SPAWNER_SOCK="/run/orchestra-agy/spawner.sock")
-                    await verify_provider_egress("antigravity", env=env, enforce_in_tests=True)
-                    executable = str(launcher)
-                cmd = [executable or backend.ANTIGRAVITY_BIN, "acp", "--disable-telemetry"]
-                if auto_approve_enabled():
-                    cmd.append("--dangerously-skip-permissions")
-                cmd.extend([
-                    "--gemini-dir", str(self.home / ".gemini"),
-                    "--app-data-dir", "antigravity-acp",
-                ])
+                if self.relay_spec is not None:
+                    if self.home.resolve() == Path(backend.ANTIGRAVITY_AUTH_HOME).resolve():
+                        raise AcpError("ACP relay profile must not use personal auth home")
+                    backend._ensure_relay_profile(self.home)
+                    self._check_settings()
+                    self._lock_fd = os.open(self.home / ".orchestra-acp.lock",
+                                            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if before_spawn is not None:
+                        await before_spawn()
+                    env = backend.relay_cli_environment(self.home, self.relay_spec)
+                    target_bin = executable or self.relay_spec["binary_path"]
+                    use_par_server = Path(target_bin).name.endswith(".par")
+                    if use_par_server:
+                        cmd = [target_bin]
+                        if sys.platform == "linux":
+                            cmd.append("--uid=")
+                    else:
+                        env.pop("AGY_LLM_GATEWAY_URL", None)
+                        env.pop("AGY_ACP_ENABLE_GATEWAY_AUTH", None)
+                        cmd = [target_bin, "acp", "--disable-telemetry"]
+                        if auto_approve_enabled():
+                            cmd.append("--dangerously-skip-permissions")
+                        cmd.extend([
+                            "--gemini-dir", str(self.home / ".gemini"),
+                            "--app-data-dir", "antigravity-acp",
+                            f"--cloud_code_endpoint={self.relay_spec['gateway_url']}",
+                        ])
+                    client_info = (
+                        {"name": "zed", "version": "0.0.0"}
+                        if use_par_server
+                        else {"name": "orchestra", "version": "1"}
+                    )
+                else:
+                    self._check_settings()
+                    if not backend._has_cached_credentials(self.home):
+                        raise AcpError("ACP requires an existing cached login; interactive login is not supported")
+                    # Lifetime lock; no polling, busy wait, token locks or token copies.
+                    self._lock_fd = os.open(self.home / ".orchestra-acp.lock",
+                                            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if before_spawn is not None:
+                        await before_spawn()
+                    from app.antigravity_auth import prepare_acp_token_store
+                    prepare_acp_token_store(self.home)
+                    # One Go tokenSource/mutex, not independently refreshing subprocesses.
+                    from app.provider_safety import verify_provider_egress
+                    env = backend.cli_environment(self.home)
+                    if not os.environ.get("PYTEST_CURRENT_TEST"):
+                        launcher = Path.home() / ".local/bin/agy.real"
+                        if launcher.resolve() != Path("/usr/local/libexec/orchestra-agy-ipc.py"):
+                            raise AcpError("ACP IPC launcher unavailable")
+                        env.update(ALLOW_DATACENTER_OAUTH_EGRESS="0", AGY_ALLOW_WHEN_DISABLED="0",
+                                   ORCHESTRA_AGY_SPAWNER_SOCK="/run/orchestra-agy/spawner.sock")
+                        await verify_provider_egress("antigravity", env=env, enforce_in_tests=True)
+                        executable = str(launcher)
+                    cmd = [executable or backend.ANTIGRAVITY_BIN, "acp", "--disable-telemetry"]
+                    if auto_approve_enabled():
+                        cmd.append("--dangerously-skip-permissions")
+                    cmd.extend([
+                        "--gemini-dir", str(self.home / ".gemini"),
+                        "--app-data-dir", "antigravity-acp",
+                    ])
+                    use_par_server = False
+                    client_info = {"name": "orchestra", "version": "1"}
                 self.process = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(self.home), env=env,
@@ -408,18 +448,26 @@ class AcpProfile:
                 self._stderr = asyncio.create_task(self._drain_stderr())
                 initialized = await self.request("initialize", {
                     "protocolVersion": 1,
-                    "clientInfo": {"name": "orchestra", "version": "1"},
+                    "clientInfo": client_info,
                     "clientCapabilities": {},
                 })
-                if initialized.get("protocolVersion") != 1:
+                if initialized.get("protocolVersion") not in ((1, 2) if self.relay_spec is not None else (1,)):
                     raise AcpError("Unsupported ACP protocol version")
                 self.capabilities = initialized.get("agentCapabilities") or {}
                 methods = initialized.get("authMethods") or []
                 if methods:
-                    oauth = next((m for m in methods if m.get("id") == "oauth-personal"), None)
-                    if oauth is None:
-                        raise AcpError("ACP cached personal OAuth method unavailable; no auth fallback")
-                    await self.request("authenticate", {"methodId": oauth["id"]})
+                    if self.relay_spec is not None and use_par_server:
+                        chosen = (
+                            next((m for m in methods if m.get("id") == "gateway"), None)
+                            or next((m for m in methods if m.get("id") == "oauth-personal"), None)
+                        )
+                        if chosen is None:
+                            raise AcpError("ACP relay gateway auth method unavailable; no auth fallback")
+                    else:
+                        chosen = next((m for m in methods if m.get("id") == "oauth-personal"), None)
+                        if chosen is None:
+                            raise AcpError("ACP cached personal OAuth method unavailable; no auth fallback")
+                    await self.request("authenticate", {"methodId": chosen["id"]})
             except BaseException as exc:
                 reason = str(exc) if isinstance(exc, AcpError) else "ACP startup failed; operator recovery required"
                 await self.close(reason)
@@ -482,10 +530,11 @@ class AcpProfile:
             from app.models import is_provider_disabled
             from app.provider_safety import get_antigravity_cooldown
 
+            provider_key = "hub" if self.relay_spec is not None else "antigravity"
             if (self.failure or generation != self.transport_generation
-                    or sid in self.uncertain_sessions or is_provider_disabled("antigravity")):
+                    or sid in self.uncertain_sessions or is_provider_disabled(provider_key)):
                 raise AcpSessionError("ACP session unavailable; no prompt submission")
-            if (cooldown := get_antigravity_cooldown()) is not None:
+            if self.relay_spec is None and (cooldown := get_antigravity_cooldown()) is not None:
                 raise AcpQuotaCooldownError(message=cooldown["message"], until_ts=cooldown["until"])
             if before_write is not None:
                 await before_write()
@@ -698,7 +747,7 @@ class AcpProfile:
                         if "error" in message:
                             from app import backend_antigravity as backend
                             from app.provider_safety import parse_antigravity_quota_cooldown, trip_antigravity_cooldown
-                            if backend._is_account_disabled_payload(message["error"]):
+                            if self.relay_spec is None and backend._is_account_disabled_payload(message["error"]):
                                 self._permanent_failure = True
                                 reason = "ACP confirmed account-disabled/Terms-of-Service refusal"
                                 backend._trip_antigravity_circuit_breaker(reason)
@@ -710,7 +759,7 @@ class AcpProfile:
                             )
                             late_model = (self.model_states.get(late) or {}).get("current")
                             is_quota, until_ts, _ = parse_antigravity_quota_cooldown(raw_err, model=late_model)
-                            if is_quota:
+                            if is_quota and self.relay_spec is None:
                                 trip_antigravity_cooldown(raw_err, until_ts=until_ts, model=late_model)
                         self.uncertain_sessions.discard(late)
                         if late in self._quarantined_slots:
@@ -726,7 +775,7 @@ class AcpProfile:
                         from app import backend_antigravity as backend
                         from app.provider_safety import parse_antigravity_quota_cooldown, trip_antigravity_cooldown
                         error = message["error"]
-                        banned = backend._is_account_disabled_payload(error)
+                        banned = self.relay_spec is None and backend._is_account_disabled_payload(error)
                         if banned:
                             self._permanent_failure = True
                             backend._trip_antigravity_circuit_breaker("ACP confirmed account-disabled/Terms-of-Service refusal")
@@ -739,7 +788,10 @@ class AcpProfile:
                             req_model = (self.model_states.get(req_sid) or {}).get("current") if req_sid else None
                             is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_err, model=req_model)
                             if is_quota:
-                                info = trip_antigravity_cooldown(raw_err, until_ts=until_ts, model=req_model)
+                                if self.relay_spec is not None:
+                                    info = {"message": "Hub relay Antigravity limit reached", "until": until_ts}
+                                else:
+                                    info = trip_antigravity_cooldown(raw_err, until_ts=until_ts, model=req_model)
                                 refusal = AcpQuotaCooldownError(
                                     code,
                                     message=info["message"],

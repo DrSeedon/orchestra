@@ -1574,7 +1574,7 @@ class AgentSession:
             if provenance.subtype != "server_error_retry":
                 self._session_limit_hit = False
 
-            if self.backend_type == "antigravity":
+            if self.backend_type == "antigravity" and not self.model.startswith("hub-"):
                 from app.provider_safety import get_antigravity_cooldown
 
                 cooldown = get_antigravity_cooldown()
@@ -3387,6 +3387,10 @@ class AgentSession:
                 self._persist()
             self._active_delivery_context = None
         elif event.type == "error":
+            if event.metadata.get("antigravity_quota_cooldown") and self.model.startswith("hub-"):
+                self._session_limit_hit = True
+                self._log("error", "Hub relay Antigravity limit — waiting for hub pool capacity")
+                return
             if event.metadata.get("antigravity_quota_cooldown"):
                 self._session_limit_hit = True
                 self._rate_limit_retries = self.RATE_LIMIT_MAX_RETRIES
@@ -3633,7 +3637,7 @@ class AgentSession:
             acp_inputs = list(self._pending_acp_provenance)
             self._pending_acp_provenance.clear()
             acp_provenance = None
-            if self.backend_type == "antigravity":
+            if self.backend_type == "antigravity" and not self.model.startswith("hub-"):
                 from app.antigravity_acp import ensure_interactive_input
                 if len(acp_inputs) != len(msgs):
                     raise ValueError("antigravity_interactive_only: pending provenance missing")
@@ -4930,7 +4934,12 @@ class AgentSession:
         return pending[1] if pending and pending[0] == self.model else self.model_reason
 
     async def change_model(self, new_model: str, model_reason: str = "", clean_handoff: bool = False) -> dict:
-        from app.models import validate_model_reason, HUB_SOL_ONLY_RULE
+        from app.models import (
+            HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE,
+            HUB_SOL_ONLY_RULE,
+            ensure_hub_orchestrator_allowed,
+            validate_model_reason,
+        )
 
         async with self._lifecycle_lock:
             if self._compacting:
@@ -4939,8 +4948,16 @@ class AgentSession:
                 from app.models import ensure_project_model_allowed
                 ensure_project_model_allowed(new_model, self.scope or self.cwd)
                 reason = validate_model_reason(new_model, model_reason, **hub_worker_context(self))
+                ensure_hub_orchestrator_allowed(
+                    new_model, is_orchestrator=self.is_orchestrator, role=self.role,
+                )
             except ValueError as exc:
-                return {"ok": False, "error": str(exc), "error_code": HUB_SOL_ONLY_RULE}
+                error_code = (
+                    HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE
+                    if HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE in str(exc)
+                    else HUB_SOL_ONLY_RULE
+                )
+                return {"ok": False, "error": str(exc), "error_code": error_code}
             self._pending_model_reason = (new_model, reason)
             try:
                 use_clean_handoff = clean_handoff or not self._last_turn_ok or bool(self._runtime_error)

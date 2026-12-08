@@ -54,12 +54,28 @@ def relay_effort(model_id: str, effort: str | None) -> str:
     return effort or ("xhigh" if model_id == "hub-claude-opus-5-5" else "high")
 
 
+def relay_root() -> Path:
+    return Path(os.environ.get("T3_VPS_ROOT", "/home/kesha/.local/share/t3-vps"))
+
+
+def relay_codex_home() -> Path:
+    return relay_root() / "codex-home"
+
+
+def relay_agy_proxy_port() -> str:
+    return os.environ.get("T3_VPS_AGY_PROXY_PORT", "").strip() or "18186"
+
+
+def relay_agy_proxy_url() -> str:
+    return f"http://127.0.0.1:{relay_agy_proxy_port()}"
+
+
 def relay_cli_spec(provider: str) -> dict:
-    root = Path(os.environ.get("T3_VPS_ROOT", "/home/kesha/.local/share/t3-vps"))
+    root = relay_root()
     base = relay_base_url()
     if provider == "codex":
         binary = "codex"
-        env = {"CODEX_HOME": str(root / "codex-home"),
+        env = {"CODEX_HOME": str(relay_codex_home()),
                "PATH": str(root / "bin") + os.pathsep + os.environ.get("PATH", "")}
     elif provider == "claude":
         binary = "claude"
@@ -74,9 +90,42 @@ def relay_cli_spec(provider: str) -> dict:
                "GROK_XAI_API_BASE_URL": f"{base}/grok-media/v1",
                "GROK_DISABLE_AUTOUPDATER": "1"}
     elif provider == "antigravity":
-        # Wave 2 will wire this into the ACP backend.
-        binary = "agy_acp_server.par"
-        env = {}
+        proxy_port = relay_agy_proxy_port()
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+        gateway_url = f"{base}/p/antigravity"
+        wrapper_path = root / "bin" / "agy-wrapper"
+        server_path = root / "bin" / "agy_acp_server.par"
+        harness_path = root / "bin" / "localharness_external"
+        relay_home = root / "antigravity-home"
+        binary_path = (
+            wrapper_path
+            if wrapper_path.is_file() or not server_path.is_file()
+            else server_path
+        )
+        env = {
+            "T3_VPS_ROOT": str(root),
+            "T3_VPS_AGY_PROXY_PORT": proxy_port,
+            "HTTPS_PROXY": proxy_url,
+            "https_proxy": proxy_url,
+            "SSL_CERT_FILE": str(root / "config" / "ca-bundle.pem"),
+            "NODE_EXTRA_CA_CERTS": str(root / "config" / "antigravity-ca.pem"),
+            "AGY_ACP_ENABLE_GATEWAY_AUTH": "1",
+            "AGY_LLM_GATEWAY_URL": gateway_url,
+            "ANTIGRAVITY_HARNESS_PATH": str(harness_path),
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            "AGY_ACP_FORCE_FILE_STORAGE": "1",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+        }
+        return {
+            "binary_path": str(binary_path),
+            "wrapper_path": str(wrapper_path),
+            "acp_server_path": str(server_path),
+            "harness_path": str(harness_path),
+            "relay_home": str(relay_home),
+            "gateway_url": gateway_url,
+            "proxy_url": proxy_url,
+            "env_overrides": env,
+        }
     else:
         raise ValueError(f"unknown relay provider {provider!r}")
     return {"binary_path": str(root / "bin" / binary), "env_overrides": env}
