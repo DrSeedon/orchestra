@@ -227,7 +227,7 @@ async def _fetch_relay_limits() -> dict:
     relay_base = os.environ.get("MULTICODE_RELAY_BASE", "").strip().rstrip("/")
     if not relay_base:
         from app.hub_relay import enabled_providers, relay_base_url
-        if enabled_providers().intersection({"codex", "claude", "grok"}):
+        if enabled_providers():
             relay_base = relay_base_url()
     if relay_base:
         return await _fetch_relay_limits_http(relay_base)

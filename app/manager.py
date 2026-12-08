@@ -46,6 +46,7 @@ from app.models import (
     cache_policy_for_runtime,
     ensure_dashboard_visible,
     ensure_spawn_allowed,
+    ensure_hub_orchestrator_allowed,
     ensure_hub_worker_allowed, hub_worker_context,
     get_model_spec,
     resolve_model,
@@ -895,6 +896,7 @@ class SessionManager:
         # Recheck the effective inherited identity before quota, task or worktree
         # allocation; the early request check used only the requested pipeline.
         ensure_hub_worker_allowed(model, role=role, pipeline=pipeline, scope=scope, task_id=task_id)
+        ensure_hub_orchestrator_allowed(model, is_orchestrator=is_orch, role=role)
 
         # Idle creation is a control action; gate only a planned initial turn.
         # Refuse before allocating a task, session or worktree (V-1036).
@@ -1648,7 +1650,13 @@ class SessionManager:
         elif getattr(session, "backend_type", "") == "antigravity" and session.session_id:
             from app.backend_antigravity import canonical_profile
             from app.antigravity_acp import cached_profile
-            owner = cached_profile(canonical_profile(session.profile))
+            from app.hub_relay import direct_backend_type, relay_cli_spec
+            profile_home = (
+                Path(relay_cli_spec("antigravity")["relay_home"]).resolve()
+                if direct_backend_type(getattr(session, "model", "") or "") == "antigravity"
+                else canonical_profile(session.profile)
+            )
+            owner = cached_profile(profile_home)
             if owner is not None:
                 await owner.release_session(session.session_id)
         self.sessions.pop(session_id, None)

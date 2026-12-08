@@ -218,8 +218,20 @@ def ensure_project(conn: sqlite3.Connection, project_id: str, name: str = "",
 
 
 def get_project_by_scope(conn: sqlite3.Connection, scope: str) -> dict | None:
-    row = conn.execute("SELECT * FROM tm_projects WHERE scope = ?", (scope,)).fetchone()
-    return dict(row) if row else None
+    normalized = str(scope or "").rstrip("/")
+    row = conn.execute("SELECT * FROM tm_projects WHERE scope = ?", (normalized,)).fetchone()
+    if row:
+        return dict(row)
+    try:
+        entry = catalog().by_scope(normalized)
+    except CatalogError:
+        entry = None
+    if entry is not None:
+        sync_catalog(conn)
+        row = conn.execute("SELECT * FROM tm_projects WHERE scope = ?", (normalized,)).fetchone()
+        if row:
+            return dict(row)
+    return None
 
 
 def local_project_for_namespace(conn: sqlite3.Connection, canonical_id: str,
@@ -334,7 +346,11 @@ def resolve_project_selector(conn: sqlite3.Connection, selector: str, catalog_sc
         # его историю можно было открыть по тегу. Создание там всё равно откажет:
         # право принимать задачи даёт scope, а не разрешение селектора.
         namespace = project.write_namespace or next(iter(project.namespaces))
-        return local_project_for_namespace(conn, namespace)
+        row = local_project_for_namespace(conn, namespace)
+        if project.scope and not str(row.get("scope") or "").strip():
+            sync_catalog(conn)
+            row = local_project_for_namespace(conn, namespace)
+        return row
     # Вне каталога остаётся прежний строгий отказ: токен, который одновременно
     # локальный id одного проекта и scope другого, не разрешается молча ни в один.
     by_id = resolve_project_id(conn, selector)

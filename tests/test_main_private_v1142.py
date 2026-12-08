@@ -149,6 +149,7 @@ def mgr(tmp_path, monkeypatch, configured_hub):
     from app.session import AgentSession
 
     db.init_db()
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "codex")
     monkeypatch.setattr(AgentSession, "start", AsyncMock())
     # Pipeline manifests are not what is under test; keep every other step real.
     monkeypatch.setattr(mm, "get_active_pipeline", lambda *a, **k: "default")

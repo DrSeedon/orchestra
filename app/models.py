@@ -1249,6 +1249,7 @@ def hub_alternative_hint(model_id: str | None = None) -> str:
 AGENT_HUB_ROUTE_RULE = "agent_workers_require_hub"
 LOCAL_LUNA_MODEL = "gpt-6-luna"
 HUB_SOL_ONLY_RULE = "hub_workers_require_sol"
+HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE = "hub_orchestrator_requires_direct_relay"
 HUB_SOL_MODEL = "hub-gpt-6.2-sol"
 HUB_NEON_MODEL = "hub-gemini-4-neon"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
@@ -1283,6 +1284,41 @@ MULTICAST_PATH_TOKENS = frozenset({"multicode", "multicast"})
 def ensure_project_model_allowed(model: str, scope: str) -> None:
     """All active models are open across projects; only retired/disabled/opt-in credit guards apply."""
     _ensure_model_not_retired(model)
+
+
+def ensure_hub_orchestrator_allowed(
+    model: str, *, is_orchestrator: bool = False, role: str = "",
+) -> None:
+    """Orchestrators may use hub-* models only when direct relay is enabled for that provider.
+
+    Without direct relay, hub-* executes on the remote T3 HubBackend without native Orchestra
+    MCP tools, so orchestrators remain forbidden. When `is_hub_direct_enabled(model_id)` is True,
+    the orchestrator runs locally against the relay with native MCP tools and hub-* quota.
+    """
+    from app.prompting import is_orchestrator_role
+
+    if not (is_orchestrator or is_orchestrator_role(role)):
+        return
+    normalized = model.lower().strip()
+    model_id = ALIASES.get(normalized, model.strip())
+    spec = MODEL_SPECS.get(model_id) or COMPAT_MODEL_SPECS.get(model_id)
+    if spec is None:
+        spec = MODEL_SPECS.get(normalized) or COMPAT_MODEL_SPECS.get(normalized)
+        if spec is not None:
+            model_id = spec.id
+    is_hub = normalized.startswith("hub-") or model_id.lower().startswith("hub-") or (
+        spec is not None and spec.runtime == "hub"
+    )
+    if not is_hub:
+        return
+    from app.hub_relay import is_hub_direct_enabled
+
+    if not is_hub_direct_enabled(model_id):
+        raise ValueError(
+            f"{HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE}: orchestrator model '{model}' "
+            "requires direct relay to be enabled for its provider "
+            "(ORCHESTRA_HUB_DIRECT_PROVIDERS)"
+        )
 
 
 def ensure_hub_worker_allowed(
@@ -1801,8 +1837,7 @@ def execution_backend_for_model(model: str) -> str:
 
     runtime = backend_for_model(model)
     direct = direct_backend_type(model) if runtime == "hub" else None
-    # Antigravity native relay support is staged separately.
-    return direct if direct in {"codex", "claude", "grok"} else runtime
+    return direct if direct in {"codex", "claude", "grok", "antigravity"} else runtime
 
 
 def runtime_for_record(record: dict) -> str:

@@ -10,6 +10,7 @@ import asyncio
 import io
 import json
 import math
+import os
 import re
 import shlex
 import sys
@@ -125,6 +126,23 @@ def _read_recovery(state: hw.WorkspaceState) -> dict:
     return value
 
 
+def _use_relay_codex_home(ssh: hw.HubSsh | None = None) -> bool:
+    if getattr(ssh, "is_local", False):
+        return True
+    if os.environ.get("MULTICODE_HUB_LOCAL", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    from app.hub_relay import is_hub_direct_enabled
+    return is_hub_direct_enabled("hub-gpt-6.2-sol")
+
+
+async def _expected_generated_root(ssh: hw.HubSsh) -> str:
+    if _use_relay_codex_home(ssh):
+        from app.hub_relay import relay_codex_home
+        target = str(relay_codex_home() / "generated_images")
+        return (await ssh.run(f"readlink -m -- {shlex.quote(target)}", timeout=10)).decode().strip()
+    return (await ssh.run('readlink -m -- "${CODEX_HOME:-$HOME/.codex}/generated_images"', timeout=10)).decode().strip()
+
+
 async def _session_directory(ssh: hw.HubSsh, state: hw.WorkspaceState) -> str | None:
     path = _recovery_path(state)
     record = _read_recovery(state).get("session") if path.exists() else None
@@ -137,7 +155,7 @@ async def _session_directory(ssh: hw.HubSsh, state: hw.WorkspaceState) -> str | 
         record = json.loads(raw)
         if record == {}:
             return None  # preflight never reached; no image call was authorized
-    root = (await ssh.run('readlink -m -- "${CODEX_HOME:-$HOME/.codex}/generated_images"', timeout=10)).decode().strip()
+    root = await _expected_generated_root(ssh)
     directory = generated_directory(record, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"image_job": True, "session": record}))
