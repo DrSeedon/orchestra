@@ -3327,6 +3327,8 @@ async def acp_mcp_turn_active(session_id: str, token: str, *, proof_verified: bo
 
     if not external_acp_mux_enabled():
         return orchestra_mcp_turn_active(session_id, token)
+    if orchestra_mcp_turn_active(session_id, token):
+        return True
     if not session_id or (not token and not proof_verified):
         return False
 
