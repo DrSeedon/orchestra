@@ -1076,8 +1076,10 @@ async def _update_progress(
         else:
             state.msg_id = getattr(sent, "message_id", None)
     else:
+        exp_text, exp_entities = _expandable_message(head, body)
         await _tg_edit_message_safe(
-            config["group_id"], state.msg_id, text,
+            config["group_id"], state.msg_id, exp_text,
+            entities=exp_entities,
             telemetry_key=("progress-edit", thread_id, orch_name, state.block_seq),
         )
     state.last_edit = now
