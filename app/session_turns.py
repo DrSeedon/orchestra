@@ -174,6 +174,8 @@ def _cached_quota_snapshot(
     now: float | None = None,
 ) -> dict:
     """Select one fresh runtime cache for both DB columns and turn-end text."""
+    if model.startswith("hub-"):
+        return _unknown_quota_snapshot()
     from app.routes import system
 
     if runtime in {"claude", "anthropic"}:

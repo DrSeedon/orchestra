@@ -290,6 +290,12 @@ class GrokBackend(JsonRpcStdioTransport):
                  reasoning_effort: str = "high",
                  is_orchestrator: bool = False,
                  validation_profile: bool = False):
+        from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
+
+        self._relay_spec = relay_cli_spec("grok") if direct_backend_type(model) == "grok" else None
+        if self._relay_spec:
+            reasoning_effort = relay_effort(model, reasoning_effort)
+            model = relay_underlying_model(model)
         self.model = model
         self.cwd = cwd
         self.system_prompt = system_prompt
@@ -358,6 +364,10 @@ class GrokBackend(JsonRpcStdioTransport):
 
     async def retarget_model(self, model: str) -> None:
         """Switch the active ACP session without replacing its native history."""
+        if self._relay_spec:
+            from app.hub_relay import relay_underlying_model
+            model = relay_underlying_model(model)
+
         if not self.is_alive or not self._session_id:
             raise RuntimeError("Grok backend is not connected")
         if self._active_prompts or self._events_active:
@@ -421,9 +431,10 @@ class GrokBackend(JsonRpcStdioTransport):
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
         await verify_provider_egress("grok")
-        record_provider_activity("grok")
+        if not self._relay_spec:
+            record_provider_activity("grok")
 
-        cmd = [GROK_BIN, "agent"]
+        cmd = [self._relay_spec["binary_path"] if self._relay_spec else GROK_BIN, "agent"]
         # The ONLY delivery route for a system prompt. ACP session/new has no such field:
         # systemPrompt / _meta.systemPrompt / instructions are all accepted and SILENTLY
         # ignored (measured) — a worker would run with no prompt and nobody would notice.
@@ -689,7 +700,8 @@ class GrokBackend(JsonRpcStdioTransport):
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
         await verify_provider_egress("grok")
-        record_provider_activity("grok")
+        if not self._relay_spec:
+            record_provider_activity("grok")
         if not self.is_alive:
             await self.connect()
         if not self._session_id:
@@ -1502,7 +1514,15 @@ class GrokBackend(JsonRpcStdioTransport):
         })
         # Point the CLI at Orchestra's config dir so it cannot pick up the user's
         # Claude-compat MCP servers. Set last: nothing inherited may override isolation.
-        env["GROK_HOME"] = str(ensure_grok_home())
+        if self._relay_spec:
+            from app.hub_relay import apply_relay_env
+            apply_relay_env(env, self._relay_spec)
+            home = GROK_HOME_DIR.with_name("grok-relay-home")
+            home.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _write_sandbox_config(home / "config.toml")
+            env["GROK_HOME"] = str(home)
+        else:
+            env["GROK_HOME"] = str(ensure_grok_home())
         if self._is_orchestrator:
             env["GROK_SUBAGENTS"] = "0"
         return env

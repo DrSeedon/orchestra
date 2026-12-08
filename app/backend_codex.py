@@ -546,9 +546,9 @@ def _configured_compaction_window(path: Path) -> tuple[int | None, int | None]:
     return positive("model_auto_compact_token_limit"), positive("model_context_window")
 
 
-def _carried_base_scalars() -> str:
+def _carried_base_scalars(base_home: Path | None = None) -> str:
     """Разрешённые скаляры из базового config.toml (потолок обрезки AGENTS.md и т.п.)."""
-    base = _base_codex_home() / "config.toml"
+    base = (base_home or _base_codex_home()) / "config.toml"
     if not base.is_file():
         return ""
     try:
@@ -662,6 +662,12 @@ class CodexBackend(JsonRpcStdioTransport):
                  validation_profile: bool = False,
                  evaluation_actor_id: str = "",
                  speed_source: Callable[[], CodexSpeed] | None = None):
+        from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
+
+        self._relay_spec = relay_cli_spec("codex") if direct_backend_type(model) == "codex" else None
+        if self._relay_spec:
+            reasoning_effort = relay_effort(model, reasoning_effort)
+            model = relay_underlying_model(model)
         self.model = model
         if reasoning_effort is None:
             from app.pipeline import default_codex_effort
@@ -796,10 +802,11 @@ class CodexBackend(JsonRpcStdioTransport):
         if self.is_alive or fallback != CODEX_CONTEXT_LIMITS.get(self.model, 258400):
             return fallback
         try:
-            configured = tomllib.loads(_carried_base_scalars()).get("model_context_window")
+            carried = _carried_base_scalars(self._base_home()) if self._relay_spec else _carried_base_scalars()
+            configured = tomllib.loads(carried).get("model_context_window")
             if type(configured) is not int or configured <= 0:
                 return fallback
-            catalog = json.loads((_base_codex_home() / "models_cache.json").read_text())
+            catalog = json.loads((self._base_home() / "models_cache.json").read_text())
             entry = next((m for m in catalog["models"] if m.get("slug") == self.model), None)
             if entry is None:
                 return fallback
@@ -884,6 +891,10 @@ class CodexBackend(JsonRpcStdioTransport):
 
     def retarget_model(self, model: str) -> None:
         """Use app-server's per-turn model override without replacing the thread."""
+        if self._relay_spec:
+            from app.hub_relay import relay_underlying_model
+            model = relay_underlying_model(model)
+
         if self._active_turn_id or self._events_active:
             raise RuntimeError("cannot retarget Codex model while a turn is active")
         # Preserve a runtime-reported window (for example 828400 for GPT-5.6) across
@@ -899,7 +910,7 @@ class CodexBackend(JsonRpcStdioTransport):
             return
         try:
             returncode, stdout, stderr = await _run_process(
-                CODEX_BIN,
+                self._relay_spec["binary_path"] if self._relay_spec else CODEX_BIN,
                 "--version",
                 timeout=10,
                 orchestrator=self._is_orchestrator,
@@ -923,7 +934,7 @@ class CodexBackend(JsonRpcStdioTransport):
         if home is None:
             await self._connect_unlocked()
             self._loaded_auto_compact_limit, self._loaded_context_window = (
-                _configured_compaction_window(_base_codex_home() / "config.toml")
+                _configured_compaction_window(self._base_home() / "config.toml")
             )
             return
         async with _managed_home_lock(home):
@@ -957,7 +968,8 @@ class CodexBackend(JsonRpcStdioTransport):
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
         await verify_provider_egress("codex")
-        record_provider_activity("codex")
+        if not self._relay_spec:
+            record_provider_activity("codex")
 
         codex_cmd = self._codex_command()
 
@@ -1111,7 +1123,8 @@ class CodexBackend(JsonRpcStdioTransport):
         if self._evaluation_actor_id and self._evaluation_stopped:
             raise RuntimeError("evaluation backend stopped; generation is forbidden")
         await verify_provider_egress("codex")
-        record_provider_activity("codex")
+        if not self._relay_spec:
+            record_provider_activity("codex")
         if self._teardown_error or not self.is_alive or self._stdout_closed:
             await self.connect()
         if not self._thread_id:
@@ -1415,7 +1428,8 @@ class CodexBackend(JsonRpcStdioTransport):
 
         observer, self._compact_reconciler = self._compact_reconciler, None
         await verify_provider_egress("codex")
-        record_provider_activity("codex")
+        if not self._relay_spec:
+            record_provider_activity("codex")
         if not self.is_alive or self._reader_failure is not None or self._stdout_closed:
             raise RuntimeError("Codex app-server is not running or its transport is closed")
         if not self._thread_id:
@@ -2551,7 +2565,8 @@ class CodexBackend(JsonRpcStdioTransport):
         try:
             from app.provider_safety import record_provider_activity
 
-            record_provider_activity("codex")
+            if not self._relay_spec:
+                record_provider_activity("codex")
         except Exception:
             pass
         measured = _usage_delta(totals, self._usage_baseline)
@@ -2854,7 +2869,7 @@ class CodexBackend(JsonRpcStdioTransport):
             # дочерний env отдаётся только в create_subprocess_exec. Спрашивать надо
             # собственный каталог бэкенда, иначе rollout не находится и учёт токенов с
             # context% ломаются МОЛЧА (None неотличим от «данных ещё нет»).
-            root = Path(self._codex_home or _base_codex_home()).expanduser()
+            root = Path(self._codex_home or self._base_home()).expanduser()
             sessions = root / "sessions"
             try:
                 matches = list(sessions.glob(f"**/*{self._thread_id}.jsonl"))
@@ -2922,6 +2937,8 @@ class CodexBackend(JsonRpcStdioTransport):
 
     def _publish_rollout_rate_limits(self) -> None:
         """Piggyback Codex subscription quota windows directly from local rollout JSONL."""
+        if self._relay_spec:
+            return
         path = self._locate_rollout()
         if path is None:
             return
@@ -2961,6 +2978,28 @@ class CodexBackend(JsonRpcStdioTransport):
         а имена серверов и переменных мы не контролируем."""
         return cls._toml_str(s)
 
+    def _base_home(self) -> Path:
+        if self._relay_spec:
+            return Path(self._relay_spec["env_overrides"]["CODEX_HOME"])
+        return _base_codex_home()
+
+    def _relay_provider_config(self) -> tuple[str, str]:
+        """Carry only provisioned model routing, never foreign MCP/skills/hooks."""
+        data = tomllib.loads((self._base_home() / "config.toml").read_text())
+        name = data.get("model_provider")
+        config = data.get("model_providers", {}).get(name)
+        if not isinstance(name, str) or not isinstance(config, dict):
+            raise RuntimeError("Codex relay home lacks explicit model provider routing")
+        from urllib.parse import urlsplit
+        url = urlsplit(config.get("base_url", ""))
+        if url.scheme not in {"http", "https"} or url.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise RuntimeError("Codex relay provider must use a loopback endpoint")
+        # Provisioned scalar routing fields only; fail closed on unsupported nested settings.
+        if any(not isinstance(v, (str, int, float, bool)) for v in config.values()):
+            raise RuntimeError("Codex relay provider has unsupported nested configuration")
+        table = "\n".join(f"{self._toml_key(k)} = {json.dumps(v)}" for k, v in config.items())
+        return f"model_provider = {self._toml_str(name)}", f"[model_providers.{self._toml_key(name)}]\n{table}"
+
     def _codex_command(self) -> list[str]:
         """Полная командная строка Codex — отдельным методом, чтобы её можно было
         проверить тестом целиком (#224). argv публичен: `/proc/<pid>/cmdline` читает
@@ -2969,7 +3008,7 @@ class CodexBackend(JsonRpcStdioTransport):
         from app.provider_safety import SHELL_TOOL_EXCLUDED_PROXY_VARS
 
         exclude_toml = "[" + ",".join(self._toml_str(v) for v in SHELL_TOOL_EXCLUDED_PROXY_VARS) + "]"
-        cmd = [CODEX_BIN]
+        cmd = [self._relay_spec["binary_path"] if self._relay_spec else CODEX_BIN]
         cmd += ["-c", f"model_reasoning_effort={self._toml_str(self.reasoning_effort)}"]
         # Every CodexBackend here is Orchestra-managed. Delegation must use the tracked
         # Orchestra spawn_worker path, never invisible native agents in this checkout.
@@ -2988,7 +3027,7 @@ class CodexBackend(JsonRpcStdioTransport):
         # Native clock.sleep runs inside Codex before Orchestra can inspect an item.
         # Keep this override last so user/project config cannot restore the tool.
         cmd += ["-c", "features.sleep_tool=false"]
-        if not self._evaluation_actor_id and (_base_codex_home() / "hooks.json").is_file():
+        if not self._evaluation_actor_id and (self._base_home() / "hooks.json").is_file():
             cmd += ["--dangerously-bypass-hook-trust"]
         cmd += ["app-server", "--stdio"]
         return cmd
@@ -3065,7 +3104,7 @@ class CodexBackend(JsonRpcStdioTransport):
     def _managed_codex_home_path(self) -> Path | None:
         if self._evaluation_actor_id:
             return _CODEX_HOME_ROOT / self._evaluation_actor_id
-        if not self._mcp_servers:
+        if not self._mcp_servers and not self._relay_spec:
             return None
         session_id = (self._mcp_servers.get("orchestra", {}).get("env") or {}).get(
             "ORCHESTRA_SESSION_ID"
@@ -3077,7 +3116,8 @@ class CodexBackend(JsonRpcStdioTransport):
                 "CodexBackend requires a well-formed ORCHESTRA_SESSION_ID in the trusted "
                 f"'orchestra' MCP server env; got {session_id!r}"
             )
-        return _CODEX_HOME_ROOT / session_id
+        home = _CODEX_HOME_ROOT / session_id
+        return home / "relay" if self._relay_spec else home
 
     def _prepare_codex_home(self) -> Path:
         """Собрать приватный `CODEX_HOME` этого агента и вернуть путь.
@@ -3094,7 +3134,7 @@ class CodexBackend(JsonRpcStdioTransport):
             # глобальные серверы из ~/.codex/config.toml. Managed-путь сюда не приходит —
             # `_make_mcp_config` всегда кладёт сервер `orchestra`, — поэтому ветка
             # достижима только при конструировании бэкенда в обход менеджера.
-            self._codex_home = _base_codex_home()
+            self._codex_home = self._base_home()
             return self._codex_home
         home.mkdir(parents=True, exist_ok=True)
         os.chmod(_CODEX_HOME_ROOT, 0o700)
@@ -3114,7 +3154,7 @@ class CodexBackend(JsonRpcStdioTransport):
         # Подписочная авторизация: СИМЛИНК на боевой auth.json. Копия протухнет при
         # перелогине, а без него app-server не авторизуется вовсе (проверено прогоном).
         auth = home / "auth.json"
-        base_auth = _base_codex_home() / "auth.json"
+        base_auth = self._base_home() / "auth.json"
         if not auth.is_symlink() and base_auth.exists():
             auth.unlink(missing_ok=True)
             auth.symlink_to(base_auth)
@@ -3122,7 +3162,7 @@ class CodexBackend(JsonRpcStdioTransport):
         # User-managed hooks and global skills symlinked into non-eval managed homes.
         for entry_name, is_dir in (("hooks.json", False), ("skills", True)):
             dst = home / entry_name
-            src_entry = _base_codex_home() / entry_name
+            src_entry = self._base_home() / entry_name
             valid = (src_entry.is_dir() if is_dir else src_entry.is_file()) and not self._evaluation_actor_id
             if valid:
                 if dst.is_symlink():
@@ -3142,10 +3182,15 @@ class CodexBackend(JsonRpcStdioTransport):
 
         exclude_toml = "[" + ", ".join(self._toml_str(v) for v in SHELL_TOOL_EXCLUDED_PROXY_VARS) + "]"
         parts = []
-        carried = _carried_base_scalars()
+        carried = _carried_base_scalars(self._base_home()) if self._relay_spec else _carried_base_scalars()
         if carried:
             parts.append(carried)
+        if self._relay_spec:
+            routing, provider = self._relay_provider_config()
+            parts.append(routing)
         parts.append("check_for_update_on_startup = false")
+        if self._relay_spec:
+            parts.append(provider)
         parts.append(self._trusted_project_toml())
         if self._evaluation_actor_id:
             # Built-in apps register MCP servers even without caller-supplied MCP.
@@ -3201,6 +3246,9 @@ class CodexBackend(JsonRpcStdioTransport):
         from app.provider_safety import build_provider_env
 
         env = build_provider_env("codex", os.environ, extra_env=self._mcp_env)
+        if self._relay_spec:
+            from app.hub_relay import apply_relay_env
+            apply_relay_env(env, self._relay_spec)
         # #224: процесс обязан стартовать в ТОМ ЖЕ home, для которого собран config.toml.
         # Иначе argv чист, конфиг верен, а воркер работает на общем каталоге — тихий отказ.
         env["CODEX_HOME"] = str(self._codex_home or self._prepare_codex_home())

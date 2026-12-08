@@ -697,6 +697,12 @@ class ClaudeBackend:
                  effort: str | None = None,
                  history_import: object | None = None,
                  validation_profile: bool = False):
+        from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
+
+        self._relay_spec = relay_cli_spec("claude") if direct_backend_type(model) == "claude" else None
+        if self._relay_spec:
+            effort = relay_effort(model, effort)
+            model = relay_underlying_model(model)
         self.model = model
         self.cwd = cwd
         self.system_prompt = system_prompt
@@ -708,7 +714,7 @@ class ClaudeBackend:
         self._cli_disallowed_tools = _disallowed_tools(is_orchestrator)
         # Профиль Claude (F1/F4 резолвятся против него): пустой → env процесса
         # orchestra (back-compat, 1:1 upstream).
-        self._config_dir = config_dir
+        self._config_dir = self._relay_spec["env_overrides"]["CLAUDE_CONFIG_DIR"] if self._relay_spec else config_dir
         # F4: наследовать ли user/project CLAUDE.md + настройки профиля.
         self._inherit_claude_md = inherit_claude_md
         # F2: user-MCP из профильного .claude.json (базовый слой merge).
@@ -756,6 +762,10 @@ class ClaudeBackend:
 
     async def retarget_model(self, model: str) -> None:
         """Switch the persistent SDK conversation at a native turn boundary."""
+        if self._relay_spec:
+            from app.hub_relay import relay_underlying_model
+            model = relay_underlying_model(model)
+
         if self._client is None:
             raise RuntimeError("Claude backend is not connected")
         await self._client.set_model(model)
@@ -764,12 +774,12 @@ class ClaudeBackend:
         self._client.options.model = model
 
     def build_handoff_manifest(self, prepared, *, validation_profile: bool):
-        from app.models import get_model_spec
+        from app.models import get_model_spec, resolve_model
 
         return build_model_visible_manifest(
             runtime="claude",
             model=self.model,
-            effective_window=get_model_spec(self.model).context_length,
+            effective_window=get_model_spec(resolve_model(self.model) if self._relay_spec else self.model).context_length,
             system_prompt=self.system_prompt,
             prepared=prepared,
             validation_profile=validation_profile,
@@ -782,13 +792,13 @@ class ClaudeBackend:
         )
 
     def handoff_expected_capabilities(self) -> dict:
-        from app.models import get_model_spec
+        from app.models import get_model_spec, resolve_model
 
         tool_material = self._expected_normal_tool_material()
         return {
             "runtime": "claude",
             "model": self.model,
-            "effective_window": get_model_spec(self.model).context_length,
+            "effective_window": get_model_spec(resolve_model(self.model) if self._relay_spec else self.model).context_length,
             "cli_version": CLAUDE_CLI_HISTORY_VERSION,
             "sdk_version": CLAUDE_SDK_HISTORY_VERSION,
             "system_prompt_sha256": hashlib.sha256(
@@ -1137,9 +1147,13 @@ class ClaudeBackend:
     def _make_client(self) -> ClaudeSDKClient:
         from app.provider_safety import build_claude_sdk_env_overlay
 
-        cli = shutil.which("claude") or os.environ.get("CLAUDE_CLI_PATH", "claude")
+        cli = self._relay_spec["binary_path"] if self._relay_spec else (shutil.which("claude") or os.environ.get("CLAUDE_CLI_PATH", "claude"))
         resume_id = self._session_id or self._resume_id
         env = build_claude_sdk_env_overlay(config_dir=self._config_dir)
+        if self._relay_spec:
+            from app.hub_relay import apply_relay_env
+            apply_relay_env(env, self._relay_spec)
+            Path(env["CLAUDE_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True, mode=0o700)
         cli_path = cli
         if not self._is_orchestrator:
             cli_path = str(Path(__file__).with_name("agent_cli_exec.py"))
@@ -1164,6 +1178,8 @@ class ClaudeBackend:
             options.allowed_tools = []
             options.disallowed_tools = ["*"]
         thinking = _thinking_config(self.model, self._effort)
+        if self._relay_spec and self._effort == "max" and not thinking:
+            thinking = {"type": "adaptive"}
         if thinking:
             options.thinking = thinking
         if self._effort:
@@ -1214,7 +1230,7 @@ class ClaudeBackend:
                 "native Claude history requires claude-agent-sdk "
                 f"{CLAUDE_SDK_HISTORY_VERSION}, got {sdk_version}"
             )
-        cli = shutil.which("claude") or os.environ.get("CLAUDE_CLI_PATH", "claude")
+        cli = self._relay_spec["binary_path"] if self._relay_spec else (shutil.which("claude") or os.environ.get("CLAUDE_CLI_PATH", "claude"))
         try:
             from app.agent_cgroups import agent_process_options
 
@@ -1284,7 +1300,8 @@ class ClaudeBackend:
         self.resume_failed = False
         self._stderr_tail = ""
         await verify_provider_egress("claude")
-        record_provider_activity("claude")
+        if not self._relay_spec:
+            record_provider_activity("claude")
         await self._verify_history_versions()
         self._client = self._make_client()
         try:
@@ -1361,7 +1378,8 @@ class ClaudeBackend:
         if not self._client:
             raise RuntimeError("ClaudeBackend not connected")
         await verify_provider_egress("claude")
-        record_provider_activity("claude")
+        if not self._relay_spec:
+            record_provider_activity("claude")
         self._assistant_usage_by_message_id.clear()
         self._assistant_usage_incomplete = False
         await self._client.query(message)
@@ -1445,7 +1463,8 @@ class ClaudeBackend:
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
         await verify_provider_egress("claude")
-        record_provider_activity("claude")
+        if not self._relay_spec:
+            record_provider_activity("claude")
         try:
             await self._verify_history_versions()
         finally:
@@ -1800,6 +1819,9 @@ class ClaudeBackend:
 
                 from app.models import CONTEXT_LIMITS, calculate_cached_cost_usd
                 max_tokens = CONTEXT_LIMITS.get(self.model, 200000)
+                if self._relay_spec:
+                    from app.models import resolve_model
+                    max_tokens = CONTEXT_LIMITS.get(resolve_model(self.model), max_tokens)
                 cache_hit = int(cache_read * 100 / cache_total) if cache_total else 0
                 from app.models import TOKEN_PRICES
                 prices = TOKEN_PRICES.get(self.model) or {}

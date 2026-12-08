@@ -206,6 +206,10 @@ def _claude_factory(context: BackendBuildContext) -> BackendLike:
         profile = get_profile(context.profile)
         profile_config_dir = profile["config_dir"] if profile else ""
     config_dir = context.config_dir_override or profile_config_dir
+    from app.hub_relay import direct_backend_type, relay_cli_spec
+    if direct_backend_type(context.model) == "claude":
+        profile_config_dir = relay_cli_spec("claude")["env_overrides"]["CLAUDE_CONFIG_DIR"]
+        config_dir = profile_config_dir
     user_mcp = (
         _load_user_mcp_servers(profile_config_dir)
         if not context.validation_profile
@@ -300,7 +304,7 @@ def _codex_factory(context: BackendBuildContext) -> BackendLike:
 def _grok_factory(context: BackendBuildContext) -> BackendLike:
     from app.backend_grok import GrokBackend
     from app.db import get_profile
-    from app.pipeline import get_role
+    from app.pipeline import default_codex_effort, get_role
 
     try:
         role = get_role(context.pipeline, context.role)
