@@ -5789,6 +5789,28 @@ class TestSendMessageOwnBubble:
         head, body = shown[0]
         assert head.startswith("⚙️ 1 ") and len(body.splitlines()) == 1
 
+    @pytest.mark.asyncio
+    async def test_progress_edit_preserves_expandable_blockquote(self, tb, monkeypatch):
+        from aiogram.enums import MessageEntityType
+
+        state = tb._TurnState()
+        state.msg_id = 777
+        state.add(1, "📖 a.py")
+        state.add(2, "✏️ b.py")
+        edits = []
+
+        async def fake_edit(chat_id, msg_id, text, entities=None, **kw):
+            edits.append((msg_id, text, entities))
+
+        monkeypatch.setattr(tb, "_tg_edit_message_safe", fake_edit)
+        monkeypatch.setattr(tb, "config", {"group_id": -100})
+        await tb._update_progress(state, 42, "orch", force=True)
+        assert len(edits) == 1
+        msg_id, text, entities = edits[0]
+        assert msg_id == 777
+        assert text.startswith("⚙️ 2 ")
+        assert entities and entities[0].type == MessageEntityType.EXPANDABLE_BLOCKQUOTE
+
 
 # ── V-681: MP4 уходит видео (проигрывается в ленте), отказ → документ ───────
 
