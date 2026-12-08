@@ -192,13 +192,16 @@ function liveRenderToolInput(payload, content, insert) {
         dot.className = 'live-dot';
         const title = document.createElement('span');
         const name = payload.short_name || payload.tool_name || 'tool';
-        title.textContent = T('✍ {tool} · writing call', {tool: typeof toolShortName === 'function' ? T(toolShortName(canonicalToolName(name))) : name});
+        const canonName = typeof canonicalToolName === 'function' ? canonicalToolName(name) : name;
+        title.textContent = T('✍ {tool} · writing call', {tool: typeof toolShortName === 'function' ? T(toolShortName(canonName)) : name});
         const stats = document.createElement('span');
         stats.className = 'live-tool-input-stats';
         head.append(dot, title, stats);
         const body = document.createElement('pre');
         body.className = 'live-tool-input-body';
         card.append(head, body);
+        card._titleEl = title;
+        card._canonToolName = canonName;
         card._decoder = new LiveArgsDecoder();
         card._pacer = new LivePacer();
         card._chars = 0;
@@ -212,6 +215,13 @@ function liveRenderToolInput(payload, content, insert) {
         else card._decoder.feed(content);
     } else if (content) {
         card._decoder.feed(content);
+    }
+    if (card._canonToolName === 'mcp__orchestra__orchestra_tool_call' && card._titleEl) {
+        const m = card._decoder.text.match(/(?:^|\n)tool:\s*([A-Za-z0-9_.:-]+)(?:\n|$)/);
+        if (m && m[1]) {
+            const inner = typeof toolShortName === 'function' ? T(toolShortName(canonicalToolName(m[1]))) : m[1];
+            card._titleEl.textContent = T('✍ {tool} · writing call', {tool: inner});
+        }
     }
     card._chars = payload.chars ?? (card._chars + content.length);
     card._elapsedMs = payload.elapsed_ms ?? card._elapsedMs;
@@ -250,6 +260,9 @@ const _LIVE_CLOCK_MAX_AGE_MS = 2 * 3600 * 1000;
 let _liveAgentStatus = '';
 
 function _liveToolInput(content) {
+    if (typeof splitToolCallContent === 'function') {
+        try { return JSON.parse(splitToolCallContent(content).body); } catch { return null; }
+    }
     const colon = content.indexOf(':');
     try { return JSON.parse(colon > 0 ? content.slice(colon + 1).trim() : ''); } catch { return null; }
 }

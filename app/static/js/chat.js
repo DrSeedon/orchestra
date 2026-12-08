@@ -1553,13 +1553,16 @@ function _streamFlush() {
     _streamPacer.flush();
 }
 
-function _renderJsonGrid(obj, container, maxDepth) {
+function _renderJsonGrid(obj, container, maxDepth, options) {
     if (maxDepth === undefined) maxDepth = 2;
+    const headerDesc = options?.headerDesc || '';
     const grid = document.createElement('div');
     grid.style.cssText = 'display:grid;grid-template-columns:auto 1fr;gap:1px 10px;font-size:10px;align-items:baseline';
     const entries = Object.entries(obj);
     for (const [key, val] of entries) {
         if (key === 'system_prompt' || key === 'error_trace' || key === '_codex_item_id') continue;
+        if (options && key === 'toolSummary' && (_sameToolText(val, headerDesc) || _sameToolText(val, obj.description))) continue;
+        if (options && key === 'description' && _sameToolText(val, headerDesc)) continue;
         const keyEl = document.createElement('span');
         keyEl.style.cssText = 'color:var(--ink-dim);white-space:nowrap;font-family:monospace';
         keyEl.textContent = key;
@@ -1664,12 +1667,19 @@ function buildCompactToolLine(type, content, ts, payload) {
     line.style.color = '#64748b';
 
     if (type === 'tool') {
-        const colonIdx = content.indexOf(':');
-        const {name: rawName, body} = normalizeToolCall(
-            payload?.tool_name || (colonIdx > 0 ? content.slice(0, colonIdx).trim() : content.trim()),
-            colonIdx > 0 ? content.slice(colonIdx + 1).trim() : '');
+        const split = splitToolCallContent(content);
+        const rawArgSource = (payload?.raw_input && typeof payload.raw_input === 'object' && !Array.isArray(payload.raw_input) && (payload?.trunc || payload?.projection))
+            ? payload.raw_input
+            : split.body;
+        const {name: rawName, body, summary} = normalizeToolCall(
+            payload?.tool_name || split.name,
+            rawArgSource);
         let icon = toolIcon(rawName);
         const short = toolShortName(rawName);
+        let desc = summary || '';
+        if (!desc) {
+            try { desc = JSON.parse(body).description || ''; } catch {}
+        }
 
         let preview = body;
         const _safeTaskFilter = (value) => typeof value === 'string' && value.length <= 32 && !/[<>\"'`]/.test(value);
@@ -1752,7 +1762,15 @@ function buildCompactToolLine(type, content, ts, payload) {
             else if (parsed.path) preview = parsed.path;
             else if (parsed.message) preview = parsed.message;
             else if (parsed.content) preview = parsed.content.slice(0, 80);
-            else preview = body.slice(0, 80);
+            else {
+                const rest = {};
+                for (const [k, v] of Object.entries(parsed)) {
+                    if (k === 'toolSummary' && (_sameToolText(v, desc) || _sameToolText(v, parsed.description))) continue;
+                    if (k === 'description' && _sameToolText(v, desc)) continue;
+                    rest[k] = v;
+                }
+                preview = Object.keys(rest).length ? JSON.stringify(rest).slice(0, 80) : '';
+            }
         } catch {
             preview = rawName === 'WebSearch'
                 ? `🌐 "${body.slice(0, 120)}"`
@@ -1782,7 +1800,7 @@ function buildCompactToolLine(type, content, ts, payload) {
     }
     if (isOrch) {
             icon = '🎼';
-            try { preview = _orchestraCompactPreview(rawName, JSON.parse(body)); }
+            try { preview = _orchestraCompactPreview(rawName, JSON.parse(body), desc); }
             catch { preview = _orchestraToolTitle(rawName); }
         }
         const nameColor = isOrch ? '#a78bfa' : '#38bdf8';
@@ -1795,9 +1813,6 @@ function buildCompactToolLine(type, content, ts, payload) {
         nameSpan.textContent = isOrch ? T('Orchestra') : short;
         nameSpan.style.color = nameColor;
         nameSpan.style.minWidth = 'max-content';
-
-        let desc = '';
-        try { desc = JSON.parse(body).description || ''; } catch {}
 
         const descSpan = document.createElement('span');
         descSpan.className = 'shrink-0';
@@ -1975,7 +1990,8 @@ function appendSubagentLog(subId, evType, content, payload) {
         if (live._decoder) live._decoder.feed(content);
         else if (payload && payload.replace) live._text = content;
         else live._text += content;
-        const name = (payload && payload.tool_name) || '';
+        const rawName = (payload && payload.tool_name) || '';
+        const name = rawName ? toolShortName(rawName) : '';
         const text = live._decoder ? live._decoder.text : live._text;
         live.textContent = `${live._decoder ? `✍ ${name}` : '💭'} ${text.slice(-600)}`;
     } else if (evType === 'stream') {
@@ -2000,9 +2016,18 @@ function appendSubagentLog(subId, evType, content, payload) {
             body.querySelectorAll('.sa-stream').forEach(el => el.remove());
         }
         const line = document.createElement('div');
-        const icon = evType === 'tool_use' ? '🔧' : evType === 'tool_result' ? '↳' : evType === 'thinking' ? '💭' : '';
+        let icon = evType === 'tool_use' ? '🔧' : evType === 'tool_result' ? '↳' : evType === 'thinking' ? '💭' : '';
+        let displayContent = content;
+        if (evType === 'tool_use') {
+            const split = splitToolCallContent(content);
+            const norm = normalizeToolCall(payload?.tool_name || split.name, split.body);
+            icon = toolIcon(norm.name);
+            const shortName = toolShortName(norm.name);
+            const detail = norm.summary || norm.body || '';
+            displayContent = detail ? `${shortName}: ${detail}` : shortName;
+        }
         line.style.cssText = 'margin-top:2px;color:' + (evType === 'tool_use' ? '#c4b5fd' : '#94a3b8');
-        const short = content.length > 300 ? content.slice(0, 300) + '…' : content;
+        const short = displayContent.length > 300 ? displayContent.slice(0, 300) + '…' : displayContent;
         line.textContent = `${icon} ${short}`;
         body.appendChild(line);
     }
@@ -2472,6 +2497,13 @@ const ORCHESTRA_TOOL_TITLES = {
     cancel_approval: 'Cancel approval', outbox_enqueue: 'Enqueue outbox message',
     outbox_list: 'Outbox queue', kb_search: 'Knowledge search',
     restart_orchestra: 'Restart Orchestra',
+    orchestra_tool_call: 'Orchestra tool call',
+    orchestra_tool_describe: 'Describe Orchestra tool',
+    skill_search: 'Search skills',
+    skill_get: 'Read skill',
+    skill_papercut: 'Report skill issue',
+    capsule_run: 'Run capsule',
+    read_log_result_page: 'Read log result page',
 };
 
 const ORCHESTRA_FIELD_LABELS = {
@@ -2498,6 +2530,12 @@ const ORCHESTRA_FIELD_LABELS = {
     clear_acceptance_command: 'Clear acceptance command', clear_acceptance_oracle: 'Clear acceptance oracle',
     tags: 'Tags', budget_usd: 'Budget in dollars', max_calls: 'Call limit', max_concurrency: 'Concurrency limit',
     repo: 'Repository', tasks: 'Tasks', stages: 'Stages', steps: 'Steps',
+    tool: 'Tool', query: 'Query', skill: 'Skill', result_id: 'Result ID',
+    cursor: 'Cursor', limit: 'Limit', request: 'Request', body: 'Message',
+    action: 'Action', summary: 'Summary', timer_id: 'Timer ID',
+    approval_id: 'Approval ID', risk_level: 'Risk level', context_note: 'Context note',
+    log_id: 'Log ID', date_from: 'From date', date_to: 'To date',
+    agent: 'Agent', all_projects: 'All projects', cancel: 'Cancel',
 };
 
 function _orchestraToolTitle(rawName) {
@@ -2622,7 +2660,7 @@ function _appendOrchestraObjectList(host, items, data) {
     host.appendChild(list);
 }
 
-function _orchestraCompactPreview(rawName, data) {
+function _orchestraCompactPreview(rawName, data, headerDesc = '') {
     const important = ['to', 'name', 'worker', 'project', 'task_id', 'operation_id', 'branch', 'model', 'par', 'title', 'type', 'status', 'delivery_id', 'reason', 'path'];
     const previewValue = value => {
         let text = typeof value === 'string' ? value : String(value);
@@ -2639,11 +2677,16 @@ function _orchestraCompactPreview(rawName, data) {
     for (const key of important) {
         const value = data?.[key];
         if (value == null || value === '') continue;
+        if (_sameToolText(value, headerDesc)) continue;
         fields.push(`${_orchestraFieldLabel(key)}: ${previewValue(value)}`);
         if (fields.length === 2) break;
     }
     if (!fields.length && data && typeof data === 'object') {
-        const entry = Object.entries(data).find(([, value]) => typeof value === 'string' && value.trim());
+        const entry = Object.entries(data).find(([key, value]) =>
+            !key.startsWith('_')
+            && key !== 'toolSummary'
+            && !_sameToolText(value, headerDesc)
+            && typeof value === 'string' && value.trim());
         if (entry) fields.push(`${_orchestraFieldLabel(entry[0])}: ${previewValue(entry[1])}`);
     }
     const action = String(rawName || '').split('__').pop() || 'tool';
@@ -2654,7 +2697,7 @@ function _orchestraCompactPreview(rawName, data) {
     return `${title}${fields.length ? ` · ${fields.join(' · ')}` : ''}`;
 }
 
-function _appendOrchestraCallDetails(card, rawName, data, {includeFields = false} = {}) {
+function _appendOrchestraCallDetails(card, rawName, data, {includeFields = false, headerDesc = ''} = {}) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return;
     if (includeFields) {
         const longKeys = new Set(['message', 'task', 'task_description', 'system_prompt', 'prompt', 'description', 'reason', 'purpose', 'text', 'caption', 'comment', 'acceptance_note', 'owned_dirs']);
@@ -2664,6 +2707,8 @@ function _appendOrchestraCallDetails(card, rawName, data, {includeFields = false
         const checklistKeys = new Set(['items', 'completed', 'current', 'estimates_minutes']);
         for (const [key, value] of Object.entries(data)) {
             if (key.startsWith('_') || value == null || value === '') continue;
+            if (key === 'toolSummary' && (_sameToolText(value, headerDesc) || _sameToolText(value, data.description))) continue;
+            if (key === 'description' && _sameToolText(value, headerDesc)) continue;
             if (rawName === 'mcp__orchestra__update_checklist' && checklistKeys.has(key)) continue;
             const field = document.createElement('div');
             field.className = 'tool-argument-field';
@@ -2996,7 +3041,7 @@ function _updateCompactToolResult(card, content, isBase64Image, isError = false)
         let toolName = '';
         try { toolName = JSON.parse(content).tool_name || ''; } catch {}
         if (!toolName) toolName = clean.match(/tool_name['":\s]+(\w+)/)?.[1] || '';
-        resultSpan.textContent = toolName ? `✅ ${toolName}` : T('✅ loaded');
+        resultSpan.textContent = toolName ? `✅ ${toolShortName(toolName)}` : T('✅ loaded');
     } else if (['mcp__websearch__search', 'mcp__websearch__search_web', 'WebSearch'].includes(rawName)) {
         const spec = codexWebSearchSpec(content);
         const preview = card.querySelector('.compact-preview');
@@ -3013,9 +3058,8 @@ function _updateCompactToolResult(card, content, isBase64Image, isError = false)
     } else if (rawName === 'Read') {
         let readShort = 'OK';
         try {
-            const colon = card.dataset.toolContent.indexOf(':');
-            const args = colon > 0 ? card.dataset.toolContent.slice(colon + 1).trim() : '';
-            const filePath = normalizeToolCall(rawName, args).input?.file_path;
+            const split = splitToolCallContent(card.dataset.toolContent);
+            const filePath = normalizeToolCall(rawName, split.body).input?.file_path;
             if (filePath) readShort = displayRepoPath(filePath) || filePath;
         } catch {}
         resultSpan.textContent = '📖 ' + (_parseReadResult(content).stat || readShort);
@@ -3219,7 +3263,7 @@ function _renderSubagentLifecycleEntry(type, content, ts, payload, chat, insertA
     } else if (type === 'subagent_progress') {
         const tokenCount = parseInt(meta.tokens || '0');
         const tokens = meta.tokens ? (tokenCount >= 1000 ? (tokenCount / 1000).toFixed(1) + 'k' : meta.tokens) : '';
-        const line = `⏳ ${meta.tool ? T('using {tool}', {tool: meta.tool}) : T('working')}`
+        const line = `⏳ ${meta.tool ? T('using {tool}', {tool: toolShortName(meta.tool)}) : T('working')}`
             + (tokens ? ` | ${T('{n} tokens', {n: tokens})}` : '');
         const host = subagentId ? chat.querySelector(`[data-subagent-id="${CSS.escape(subagentId)}"]`) : null;
         if (host) {
@@ -3623,12 +3667,12 @@ function _renderFullToolCall(content, payload, div) {
         _pendingAcpToolInputs.delete(payload.tool_use_id);
         content = pendingInput.content; payload = {...payload, ...pendingInput.payload};
     }
-    const colonIdx = content.indexOf(':');
+    const split = splitToolCallContent(content);
     const rawArgSource = (payload?.raw_input && typeof payload.raw_input === 'object' && !Array.isArray(payload.raw_input) && (payload?.trunc || payload?.projection))
         ? payload.raw_input
-        : (colonIdx > 0 ? content.slice(colonIdx + 1).trim() : content);
-    const {name: rawName, body} = normalizeToolCall(
-        payload?.tool_name || (colonIdx > 0 ? content.slice(0, colonIdx).trim() : content.trim()),
+        : (split.body || content);
+    const {name: rawName, body, summary} = normalizeToolCall(
+        payload?.tool_name || split.name,
         rawArgSource);
     // V-636: the harness logs a file change as a pseudo-call "file: add <path>"; the Write/Edit
     // card above already shows the content, so this is one localized line, not an English card.
@@ -3661,8 +3705,10 @@ function _renderFullToolCall(content, payload, div) {
     const header = document.createElement('div');
     header.className = 'flex items-center gap-1.5 text-xs font-medium mb-1';
     header.style.color = isOrch ? '#a78bfa' : '#38bdf8';
-    let toolDesc = '';
-    try { toolDesc = JSON.parse(body).description || ''; } catch {}
+    let toolDesc = summary || '';
+    if (!toolDesc) {
+        try { toolDesc = JSON.parse(body).description || ''; } catch {}
+    }
     const toolTitle = isOrch ? _orchestraToolTitle(rawName) : T(short);
     header.innerHTML = `${icon} ${DOMPurify.sanitize(toolTitle)}${toolDesc ? ` <span style="color:var(--ink-dim);font-weight:normal">— ${DOMPurify.sanitize(toolDesc)}</span>` : ''}`;
     div.appendChild(header);
@@ -4316,8 +4362,10 @@ function _renderFullToolCall(content, payload, div) {
                     const gridWrap = document.createElement('div');
                     gridWrap.className = 'text-xs opacity-80 tool-body';
                     gridWrap.style.cssText = 'margin-top:2px';
-                    _renderJsonGrid(_inputParsed, gridWrap);
-                    div.appendChild(gridWrap);
+                    _renderJsonGrid(_inputParsed, gridWrap, undefined, {headerDesc: toolDesc});
+                    if (gridWrap.firstElementChild?.childElementCount) {
+                        div.appendChild(gridWrap);
+                    }
                     _inputJsonRendered = true;
                 }
             } catch {}
@@ -4359,7 +4407,7 @@ function _renderFullToolCall(content, payload, div) {
             const args = JSON.parse(body);
             const dedicated = isNotify || isSendMsg || isDynamicWorkflow || isAgentTool || isSpawnWorker || isBugReport
                 || isSendFile || isSendFiles || isSendChart || isOrchSimple;
-            _appendOrchestraCallDetails(div, rawName, args, {includeFields: !dedicated});
+            _appendOrchestraCallDetails(div, rawName, args, {includeFields: !dedicated, headerDesc: toolDesc});
         } catch {
             const fallback = document.createElement('div');
             fallback.className = 'text-xs opacity-70';
@@ -4615,7 +4663,7 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
             try { const d = JSON.parse(content); toolName = d.tool_name || ''; } catch {}
             if (!toolName) { const m = content.match(/tool_name['":\s]+(\w+)/); toolName = m ? m[1] : ''; }
             const hdr = lastTool.querySelector('.flex.items-center');
-            if (hdr && toolName) hdr.textContent = `✅ ${T('Loaded')}: ${toolName}`;
+            if (hdr && toolName) hdr.textContent = `✅ ${T('Loaded')}: ${toolShortName(toolName)}`;
             else if (hdr) hdr.textContent = T('✅ Tool loaded');
             addTimestamp(lastTool, ts);
             return;
@@ -4966,7 +5014,7 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
             }
             if (lastTool.dataset.toolRawName === 'mcp__orchestra__compact_worker') {
                 let workerName = '';
-                try { const ci = lastTool.dataset.toolContent.indexOf(':'); const cd = JSON.parse(lastTool.dataset.toolContent.slice(ci+1)); workerName = cd.name || ''; } catch {}
+                try { const sp = splitToolCallContent(lastTool.dataset.toolContent); workerName = normalizeToolCall(sp.name, sp.body).input?.name || ''; } catch {}
                 const pctMatch = clean.match(/(\d+)%\s*→\s*(\d+)%/);
                 const sumMatch = clean.match(/Summary \((\d+) chars?\):\s*([\s\S]*)/);
                 if (hdr && pctMatch) { hdr.textContent = `🗜 ${workerName ? workerName+': ' : ''}${pctMatch[1]}% → ${pctMatch[2]}%`; hdr.style.color = '#22c55e'; }
@@ -5083,7 +5131,7 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
             if (lastTool.dataset.toolRawName === 'mcp__orchestra__get_worker_logs') {
                 const lines = clean.split('\n').filter(l => l.trim());
                 let workerName = '';
-                try { const ci = lastTool.dataset.toolContent.indexOf(':'); const cd = JSON.parse(lastTool.dataset.toolContent.slice(ci+1)); workerName = cd.name || ''; } catch {}
+                try { const sp = splitToolCallContent(lastTool.dataset.toolContent); workerName = normalizeToolCall(sp.name, sp.body).input?.name || ''; } catch {}
                 if (hdr) { hdr.textContent = T('📋 {name}{count} log entries', {name: workerName ? workerName + ': ' : '', count: lines.length}); hdr.style.color = '#a78bfa'; }
                 if (lines.length > 0) {
                     const PREVIEW_LOG = 6;
@@ -5148,7 +5196,11 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
         }
         if (lastTool.dataset.toolRawName === 'Glob') {
             let _globPattern = '';
-            try { const _gp = JSON.parse(lastTool.dataset.toolContent.slice(lastTool.dataset.toolContent.indexOf(':') + 1)); _globPattern = _gp.pattern || ''; } catch {}
+            try {
+                const sp = splitToolCallContent(lastTool.dataset.toolContent);
+                const _gp = normalizeToolCall(sp.name, sp.body).input || {};
+                _globPattern = _gp.pattern || _gp.path || '';
+            } catch {}
             const globEl = renderGlobView(_globPattern, clean);
             if (globEl) {
                 lastTool.appendChild(globEl);
@@ -5634,7 +5686,12 @@ function _renderCompactEvent(type, content, ts, anchor, insertAndFollow, payload
             tool.className = 'ml-2 rounded bg-slate-950/70 px-2 py-1';
             const toolSummary = document.createElement('summary');
             toolSummary.className = 'cursor-pointer text-xs';
-            const name = pair.call?.tool_name || pair.result?.tool_name || T('Tool');
+            let rawCompactTool = pair.call?.tool_name || pair.result?.tool_name || '';
+            if (rawCompactTool && pair.call?.content) {
+                const sp = splitToolCallContent(pair.call.content);
+                rawCompactTool = normalizeToolCall(rawCompactTool, sp.body || pair.call.content).name;
+            }
+            const name = rawCompactTool ? toolShortName(rawCompactTool) : T('Tool');
             const marker = pair.call && pair.result ? '✓' : pair.call ? '…' : '↳';
             toolSummary.textContent = `${marker} ${name}`;
             tool.appendChild(toolSummary);

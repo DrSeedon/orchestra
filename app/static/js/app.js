@@ -444,6 +444,10 @@ function _isNotifyUserNode(node) {
 
 function _notifyUserReason(node) {
     const content = node?.dataset.toolContent || '';
+    if (typeof splitToolCallContent === 'function' && typeof normalizeToolCall === 'function') {
+        const sp = splitToolCallContent(content);
+        return normalizeToolCall(sp.name, sp.body).input?.reason || '';
+    }
     const colonIdx = content.indexOf(':');
     if (colonIdx < 0) return '';
     try { return JSON.parse(content.slice(colonIdx + 1)).reason || ''; } catch { return ''; }
@@ -453,6 +457,12 @@ function _notifyUserReason(node) {
 function _callRowReason(row) {
     if (row?.type !== 'tool') return null;
     const content = typeof row.content === 'string' ? row.content : '';
+    if (typeof splitToolCallContent === 'function' && typeof normalizeToolCall === 'function') {
+        const sp = splitToolCallContent(content);
+        const norm = normalizeToolCall(row.tool_name || sp.name, sp.body);
+        if (norm.name !== NOTIFY_USER_TOOL) return null;
+        return norm.input?.reason || '';
+    }
     const colonIdx = content.indexOf(':');
     if (colonIdx < 0) return null;
     if (canonicalToolName(content.slice(0, colonIdx).trim()) !== NOTIFY_USER_TOOL) return null;
@@ -4802,7 +4812,10 @@ function manager_session_id_for(name) {
 // (possibly huge multiline bash) command — stop at first ; << newline, cap length.
 function _subagentTitle(s) {
     let t = (s.description || '').trim();
-    if (!t) t = (s.last_tool_name || 'Sub-agent');
+    if (!t) {
+        const rawTool = s.last_tool_name || '';
+        t = rawTool ? (typeof toolShortName === 'function' ? toolShortName(rawTool) : rawTool) : 'Sub-agent';
+    }
     // If it's a long command dump, take up to the first structural boundary
     const boundary = t.search(/[;\n]|<</);
     if (boundary > 0 && boundary < 80) t = t.slice(0, boundary);
@@ -4844,7 +4857,10 @@ function _renderSubagentCard(s, idx) {
     if (s.tool_uses) metrics.push(`🔧 ${s.tool_uses}`);
     const duration = _subagentDuration(s);
     if (duration) metrics.push(`⏱️ ${duration}`);
-    if (s.last_tool_name) metrics.push(`⚙️ ${_escHtml(s.last_tool_name)}`);
+    if (s.last_tool_name) {
+        const cleanTool = typeof toolShortName === 'function' ? toolShortName(s.last_tool_name) : s.last_tool_name;
+        metrics.push(`⚙️ ${_escHtml(cleanTool)}`);
+    }
 
     let summaryBlock = '';
     const summary = _meaningfulSummary(s);
@@ -4993,11 +5009,16 @@ function _renderTranscriptMsg(m) {
                     push(T('🤖 sub-agent'), '#a78bfa', _saCollapsible(block.text));
                 }
             } else if (block.type === 'tool_use') {
-                const name = block.name || 'tool';
+                const rawName = block.name || 'tool';
+                const norm = typeof normalizeToolCall === 'function'
+                    ? normalizeToolCall(rawName, block.input || {})
+                    : {name: rawName, input: block.input || {}, body: JSON.stringify(block.input || {})};
+                const name = typeof toolShortName === 'function' ? toolShortName(norm.name) : norm.name;
                 const isNested = /^(Task|Agent)$/i.test(name);
-                const args = JSON.stringify(block.input || {});
+                const args = norm.body || JSON.stringify(norm.input || {});
                 const bodyHtml = _saCollapsible(args, 120);
-                push(`${isNested ? '🤖' : '🔧'} ${_escHtml(name)}`, isNested ? '#c4b5fd' : '#eab308', bodyHtml, isNested);
+                const icon = isNested ? '🤖' : (typeof toolIcon === 'function' ? toolIcon(norm.name) : '🔧');
+                push(`${icon} ${_escHtml(name)}`, isNested ? '#c4b5fd' : '#eab308', bodyHtml, isNested);
             } else if (block.type === 'tool_result') {
                 const rc = block.content;
                 const txt = typeof rc === 'string' ? rc : JSON.stringify(rc);
