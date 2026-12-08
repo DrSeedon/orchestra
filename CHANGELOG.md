@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Orchestrator Telegram topics show incoming messages as expandable quotes.**
+  Messages from agents, scheduled jobs and bug reports show who sent them
+  without reposting the owner's own Telegram or dashboard input.
+
 - **Antigravity releases steered turns when the provider stops responding.** A
   replacement prompt that produces no activity within 45 seconds is cancelled.
   If cancellation cannot be confirmed, the conversation is quarantined so the

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.enums import MessageEntityType
 from aiogram.types import LinkPreviewOptions
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import SendMessage
@@ -1638,6 +1639,26 @@ class TestFormattedChunks:
 
 
 class TestIncomingExpandableMessages:
+    @pytest.mark.asyncio
+    async def test_returned_bot_message_does_not_reenter_agent_ingress(self, tb, monkeypatch):
+        manager = SimpleNamespace(ensure_loaded_any=AsyncMock())
+        monkeypatch.setattr(tb, "_manager", manager)
+        monkeypatch.setattr(tb, "bot", SimpleNamespace(id=17))
+        tb.config["topics"] = {"orch": 42}
+        send_to_agent = AsyncMock()
+        monkeypatch.setattr(tb, "_send_to_agent", send_to_agent)
+
+        await tb.handle_group_message(SimpleNamespace(
+            from_user=SimpleNamespace(id=17, first_name="Bridge"),
+            chat=SimpleNamespace(id=tb.config["group_id"]),
+            message_thread_id=42,
+            text="📨 от worker-a\nотчёт",
+            reply_to_message=None,
+        ))
+
+        manager.ensure_loaded_any.assert_not_awaited()
+        send_to_agent.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_expandable_message_is_one_utf16_bounded_send(self, tb, monkeypatch):
         tb.bot = AsyncMock()
@@ -5415,7 +5436,7 @@ class TestTurnFoldStream:
         assert any(item['text'] == '💬\n' + text for item in sent)
 
     @pytest.mark.asyncio
-    async def test_agent_incoming_message_is_one_collapsed_message(self, tb, monkeypatch):
+    async def test_agent_input_to_worker_stays_in_progress(self, tb, monkeypatch):
         sent, expandables, _ = await self._run(tb, monkeypatch, [[
             {
                 "id": 1,
@@ -5427,7 +5448,7 @@ class TestTurnFoldStream:
                     "subtype": "auto_report",
                 },
             },
-        ]])
+        ]], role="worker")
 
         # V-1323: отчёт воркера не шлёт отдельное сообщение — строка в ⚙️.
         assert not sent
@@ -5454,7 +5475,7 @@ class TestTurnFoldStream:
         assert len(expandables) == 1 and expandables[0].startswith("⚙️ 1 действие")
 
     @pytest.mark.asyncio
-    async def test_owner_message_is_not_collapsed(self, tb, monkeypatch):
+    async def test_owner_message_in_worker_topic_is_not_collapsed(self, tb, monkeypatch):
         sent, expandables, _ = await self._run(tb, monkeypatch, [[
             {
                 "id": 1,
@@ -5463,16 +5484,123 @@ class TestTurnFoldStream:
                 "origin": "user",
                 "origin_detail": {"senders": ["user"], "subtype": "dashboard"},
             },
-        ]])
+        ]], role="worker")
 
         assert len(sent) == 1
         assert not expandables
         assert sent[0]["text"].startswith("👤")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("role", "origin", "subtype", "sender", "body", "badge"), [
+        ("orchestrator", "agent", "auto_report", "worker-a", "отчёт агента", "автоотчёт"),
+        ("orchestrator", "agent", "http_send", "worker-a", "[from:worker-a] DONE: отчёт", "DONE"),
+        ("sub-orchestrator", "agent", "direct_message", "other-orch", "соседний проект", ""),
+        ("orchestrator", "background_task", "cron", "job-a", "[Cron job fired] проверка", "крон"),
+        ("orchestrator", "background_task", "cron_command", "job-a", "результат", "крон"),
+        ("orchestrator", "background_task", "cron_command_timeout", "job-a", "таймаут", "таймаут крона"),
+        ("orchestrator", "platform", "bug_report", "Orchestra", "BUG REPORT: пример", "баг-репорт"),
+    ])
+    async def test_orchestrator_gets_one_incoming_quote(
+        self, tb, monkeypatch, role, origin, subtype, sender, body, badge,
+    ):
+        mirrored = []
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "content": body, "origin": origin,
+             "origin_detail": {"senders": [sender], "subtype": subtype}},
+        ]], role=role, mirror_output=mirrored)
+
+        assert not expandables  # no second progress-only copy
+        assert len(sent) == 1
+        message = sent[0]
+        header = f"📨 от {sender}" + (f" · {badge}" if badge else "")
+        assert message["text"] == f"{header}\n{body}"
+        assert (message["chat_id"], message["thread_id"]) == (tb.config["group_id"], 42)
+        assert message["important"]
+        quote, = message["entities"]
+        assert quote.type == MessageEntityType.EXPANDABLE_BLOCKQUOTE
+        assert quote.offset == tb._utf16_len(header) + 1
+        assert quote.length == tb._utf16_len(body)
+        assert mirrored == [message["text"]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("origin", "subtype"), [
+        ("user", "telegram"), ("user", "telegram_fallback"),
+        ("user", "tg_restart_inbox"), ("user", "dashboard"),
+        ("user", "telegram_project_owner"), ("user", "direct_message"),
+        ("unknown", "dashboard"),
+    ])
+    async def test_orchestrator_does_not_echo_owner_input(self, tb, monkeypatch, origin, subtype):
+        body = "📨 от worker-a\n[from:worker-a] DONE: цитата владельца"
+        mirrored = []
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "content": body, "origin": origin,
+             "origin_detail": {"senders": ["user"], "subtype": subtype}},
+        ]], mirror_output=mirrored)
+
+        assert not sent
+        assert not mirrored
+        assert not expandables
+
+    @pytest.mark.asyncio
+    async def test_kesha_handoff_keeps_its_existing_delivery(self, tb, monkeypatch):
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "origin": "user", "content": "передаю задачу",
+             "origin_detail": {"senders": ["kesha"], "subtype": "kesha_handoff"}},
+        ]])
+
+        assert not expandables
+        message, = sent
+        assert message["text"] == "🦜 kesha → orch\nпередаю задачу"
+        assert message["entities"][0].type == MessageEntityType.EXPANDABLE_BLOCKQUOTE
+
+    @pytest.mark.asyncio
+    async def test_incoming_quote_is_literal_utf16_bounded_and_not_mirrored_to_same_topic(
+        self, tb, monkeypatch,
+    ):
+        sender = "🦊" * 300 + "\nnever a second header line"
+        raw = "> **bold?** <b>HTML?</b> & [link](https://example.test/)\n"
+        row = {
+            "id": 1, "type": "user_message", "origin": "agent",
+            "origin_detail": {"senders": [sender], "subtype": "direct_message"},
+            "content": raw + "🚀" * 5000,
+        }
+        tb.config["mirrors"] = {"orch": {"chat_id": tb.config["group_id"], "topic_id": 42}}
+        mirrored = []
+        sent, _, _ = await self._run(tb, monkeypatch, [[row], [row]], mirror_output=mirrored)
+
+        assert not mirrored
+        message, = sent
+        assert message["disable_link_preview"]
+        header, body = message["text"].split("\n", 1)
+        assert header.startswith("📨 от 🦊") and header.endswith("…")
+        assert body.startswith(raw)
+        assert body.endswith("[… полный текст в дашборде …]")
+        assert tb._utf16_len(message["text"]) <= tb.TG_MSG_LIMIT
+        quote, = message["entities"]
+        assert quote.type == MessageEntityType.EXPANDABLE_BLOCKQUOTE
+        assert quote.offset == tb._utf16_len(header) + 1
+        assert quote.length == tb._utf16_len(body)
+
+    @pytest.mark.asyncio
+    async def test_overloaded_incoming_quote_is_retried_without_duplicate(self, tb, monkeypatch):
+        row = {
+            "id": 1, "type": "user_message", "origin": "agent", "content": "отчёт",
+            "origin_detail": {"senders": ["worker-a"], "subtype": "direct_message"},
+        }
+        mirrored = []
+        sent, _, _ = await self._run(
+            tb, monkeypatch, [[row], [row], [row]],
+            overload_first_incoming=True, mirror_output=mirrored,
+        )
+
+        assert [message["text"] for message in sent] == ["📨 от worker-a\nотчёт"]
+        assert mirrored == [sent[0]["text"]]
+
     async def _run(self, tb, monkeypatch, batches, overload_first_anchor=False,
-                   overload_after_anchor=False, mirror_output=None):
+                   overload_after_anchor=False, mirror_output=None, *,
+                   role="orchestrator", overload_first_incoming=False):
         sent, expandables, edits = [], [], []
-        calls = {"n": 0, "anchor": 0}
+        calls = {"n": 0, "anchor": 0, "incoming": 0}
 
         def get_logs(session_id, after_id=0, conn=None):
             # Первый вызов stream_logs делает ДО цикла — им он берёт стартовый курсор.
@@ -5482,14 +5610,18 @@ class TestTurnFoldStream:
                 return []
             if i >= len(batches):
                 raise asyncio.CancelledError
-            return [dict(r) for r in batches[i]]
+            return [dict(r) for r in batches[i] if r["id"] > after_id]
 
         async def send_safe(chat_id, text, thread_id=None, **kw):
             if text.startswith("━"):
                 calls["anchor"] += 1
                 if overload_first_anchor and calls["anchor"] == 1:
                     raise tb._TgDeliveryOverloaded("full")
-            sent.append({"text": text, "important": kw.get("important", False)})
+            if text.startswith("📨 от "):
+                calls["incoming"] += 1
+                if overload_first_incoming and calls["incoming"] == 1:
+                    raise tb._TgDeliveryOverloaded("full")
+            sent.append({"text": text, "chat_id": chat_id, "thread_id": thread_id, **kw})
             return SimpleNamespace(message_id=len(sent))
 
         async def send_expandable(chat_id, thread_id, header, body, **kw):
@@ -5501,7 +5633,7 @@ class TestTurnFoldStream:
             return True
 
         monkeypatch.setattr("app.db.get_all_sessions",
-                            lambda: [{"name": "orch", "scope": "/s", "role": "orchestrator"}])
+                            lambda: [{"name": "orch", "scope": "/s", "role": role}])
         monkeypatch.setattr("app.db.get_session_by_name", lambda n, s: {"id": "sid"})
         monkeypatch.setattr("app.db.get_logs", get_logs)
         monkeypatch.setattr("app.db._conn", lambda: SimpleNamespace(close=lambda: None))
