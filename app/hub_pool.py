@@ -89,6 +89,10 @@ def provider_for_model(model: str) -> str | None:
         instance = HUB_MODELS.get(resolve_model(model), (None, None))[0]
     except (AttributeError, TypeError, ValueError):
         return None
+    if instance == "grok":
+        from app.hub_relay import is_hub_direct_enabled
+        if is_hub_direct_enabled(resolve_model(model)):
+            return "grok"
     return {"claudeAgent": "claude", "codex": "codex", "antigravity": "antigravity"}.get(instance)
 
 
@@ -221,6 +225,10 @@ async def _fetch_relay_limits_http(relay_base: str) -> dict:
 
 async def _fetch_relay_limits() -> dict:
     relay_base = os.environ.get("MULTICODE_RELAY_BASE", "").strip().rstrip("/")
+    if not relay_base:
+        from app.hub_relay import enabled_providers, relay_base_url
+        if enabled_providers().intersection({"codex", "claude", "grok"}):
+            relay_base = relay_base_url()
     if relay_base:
         return await _fetch_relay_limits_http(relay_base)
     hub = HubSsh.from_env()

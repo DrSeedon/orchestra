@@ -42,6 +42,7 @@ from app.models import (
     COMPAT_MODEL_SPECS,
     CONTEXT_LIMITS,
     backend_for_model,
+    execution_backend_for_model,
     cache_policy_for_runtime,
     ensure_dashboard_visible,
     ensure_spawn_allowed,
@@ -946,7 +947,7 @@ class SessionManager:
             tg_topic = True
 
         custom_mcp = _parse_custom_mcp(mcp_servers)
-        bt = backend_for_model(model)
+        bt = execution_backend_for_model(model)
         _rr_effort = get_role(pipeline, role)
         raw_effort = getattr(_rr_effort, "effort", None) if _rr_effort else None
         effort = effort_override or resolve_effort(raw_effort, model, bt)
@@ -2450,8 +2451,9 @@ class SessionManager:
             stored_model if stored_model in COMPAT_MODEL_SPECS
             else resolve_model(stored_model)
         )
-        expected_bt = backend_for_model(model)
+        expected_bt = execution_backend_for_model(model)
         stored_bt = db_row.get("backend_type") or expected_bt
+        relay_runtime_changed = model.startswith("hub-") and stored_bt != expected_bt
         if stored_bt != expected_bt:
             logger.warning(f"backend mismatch for {db_row['name']}: stored={stored_bt}, model implies={expected_bt}. Using {expected_bt}.")
             stored_bt = expected_bt
@@ -2540,6 +2542,26 @@ class SessionManager:
         if pct or tokens:
             max_t = get_model_spec(model).context_length
             session._last_context = {"percentage": pct, "total_tokens": tokens, "max_tokens": max_t}
+        if relay_runtime_changed and recovery_handoff is not None:
+            # Do not rewrite the source of an unfinished durable handoff. Recovery
+            # must resolve the old route before a flag transition can retire it.
+            session.backend_type = db_row.get("backend_type") or "hub"
+        elif relay_runtime_changed and session.session_id:
+            session.runtime_handoff = await session._build_runtime_handoff()
+            session.session_id_history.append({
+                "session_id": session.session_id,
+                "runtime": db_row.get("backend_type") or "hub",
+                "model": model,
+                "switched_at": datetime.now(timezone.utc).isoformat(),
+                "handoff_mode": "relay_runtime_switch",
+            })
+            session.session_id_history = session.session_id_history[-10:]
+            session.session_id = ""
+            session.history_import_source = None
+            session._last_cost = 0.0
+            from app.session_state import empty_context
+            session._last_context = empty_context()
+            session.last_summary = ""
         session._current_prompt = current_prompt
         session._template_hash = db_row.get("template_hash") or prompt_template_hash(role)
         if not is_orch:
@@ -2564,7 +2586,13 @@ class SessionManager:
                     "recovery_required",
                     failure_code="handoff_confirmed_target_store_missing",
                 )
-        if recovery_handoff is not None:
+        if recovery_handoff is not None and relay_runtime_changed:
+            session._handoff_recovery_required = True
+            update_runtime_handoff_status(
+                str(recovery_handoff["handoff_id"]), "recovery_required",
+                failure_code="relay_runtime_changed_during_handoff",
+            )
+        elif recovery_handoff is not None:
             await session.recover_runtime_handoff(
                 recovery_handoff,
                 list_runtime_handoff_attempts(recovery_handoff["handoff_id"]),

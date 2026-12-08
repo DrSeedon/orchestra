@@ -16,8 +16,8 @@ from app.usage_contract import AggregateUsage, usage_for_runtime
 # for cold-start scoring. Both used to be hand-written binaries ending in `ELSE 'claude'`, so
 # a new runtime silently joined the Claude Max pool and was scored against Claude's TTL —
 # which would have hidden the whole point of running Grok on a separate quota.
-# Explicit runtime ids win. Model prefixes are used only for legacy rows whose
-# runtime column is empty; anything else is accounted as unknown.
+# Hub identity is independent of its execution runtime. Otherwise explicit runtime ids
+# win; model prefixes are only used for legacy rows whose runtime column is empty.
 _PROVIDERS = tuple(PROVIDER_METADATA)
 _FALLBACK_PROVIDER = "unknown"
 
@@ -36,7 +36,7 @@ def _provider_case(runtime_col: str, model_col: str) -> str:
         for prefix in metadata.legacy_model_prefixes
     )
     return (
-        f"CASE {runtime_branches} {legacy_branches} "
+        f"CASE WHEN {model_col} LIKE 'hub-%' THEN 'hub' {runtime_branches} {legacy_branches} "
         f"ELSE '{_FALLBACK_PROVIDER}' END"
     )
 

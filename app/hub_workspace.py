@@ -768,6 +768,10 @@ class HubSsh:
         per-thread provider log directory is deployment-specific: MULTICODE_HUB_PROVIDER_LOG_DIR."""
         if not _WS_ID.match(ws_id) or (thread_id and not _THREAD_ID.match(thread_id)):
             raise HubWorkspaceError("invalid workspace or thread id")
+        if self.is_local:
+            # The remote cleanup script searches provider homes under HOME. In local
+            # transport those belong to Orchestra, not the disposable hub workspace.
+            return
         script = Path(tempfile.mkstemp(prefix="hub-scrub-")[1])
         try:
             script.write_text(_SCRUB_SCRIPT)

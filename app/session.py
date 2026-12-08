@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from app import agentic_compact, temp_rules
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
-from app.models import backend_for_model, get_model_spec, ensure_hub_worker_allowed, hub_worker_context
+from app.models import execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed, hub_worker_context
 from app.prompting import (
     codex_project_doc_preflight, inject_skills_to_worktree,
     inject_skills_to_worktree_report, is_orchestrator_role,
@@ -938,6 +938,8 @@ class AgentSession:
     def __post_init__(self) -> None:
         # Systems over state (ECS): cost/turn/hibernate methods live in systems,
         # all fields stay on the session (persistence reads them directly)
+        if self.loaded and self.model.startswith("hub-"):
+            self.backend_type = execution_backend_for_model(self.model)
         self._cost = CostTracker(self)
         self._turns = TurnManager(self)
         self._hibernate = HibernateManager(self)
@@ -979,7 +981,7 @@ class AgentSession:
         resume_session_id: str | None = None,
     ):
         model = model_override or self.model
-        runtime = get_model_spec(model).runtime
+        runtime = execution_backend_for_model(model)
         spec = get_model_spec(model)
         system_prompt = self.system_prompt
         from app.pipeline import provider_prompt_overlay
@@ -998,7 +1000,7 @@ class AgentSession:
         context = BackendBuildContext(
             model=model,
             provider=spec.provider,
-            cwd=self.cwd,
+            cwd=(self.worktree_path or self.cwd) if model.startswith("hub-") and runtime != "hub" else self.cwd,
             system_prompt=system_prompt,
             resume_session_id=(
                 None if force_fresh
@@ -2350,7 +2352,7 @@ class AgentSession:
         describe = getattr(backend, "handoff_expected_capabilities", None)
         if not callable(describe):
             return {
-                "runtime": get_model_spec(target_model).runtime,
+                "runtime": execution_backend_for_model(target_model),
                 "model": target_model,
                 "supported": False,
                 "raw_ref_runtime_tool": False,
@@ -2378,7 +2380,7 @@ class AgentSession:
                 error_code="handoff_log_persistence_failed",
                 handoff_id=None,
             )
-        target_runtime = get_model_spec(target_model).runtime
+        target_runtime = execution_backend_for_model(target_model)
         source_runtime = self.backend_type or backend_for_model(self.model)
         expected_capability = self._expected_handoff_capability(target_model)
         capability_sha = hashlib.sha256(json.dumps(
@@ -3289,7 +3291,7 @@ class AgentSession:
             self._last_text_output = event.content
         elif event.type == "provider_limit":
             # This event is produced by the provider adapter, never assistant prose.
-            if event.metadata.get("raw"):
+            if event.metadata.get("raw") and not self.model.startswith("hub-"):
                 from app.routes.system import record_claude_rate_limit_event
                 record_claude_rate_limit_event(event.metadata)
             self._log("provider_limit", json.dumps(event.metadata, ensure_ascii=False))
@@ -3405,6 +3407,10 @@ class AgentSession:
                     limit_record["resets_at"] = float(reset_ts)
                 self._log("provider_limit", json.dumps(limit_record, ensure_ascii=False))
                 self._log("error", event.content)
+                return
+            if event.metadata.get("codex_quota_exhausted") and self.model.startswith("hub-"):
+                self._session_limit_hit = True
+                self._log("error", "Hub relay subscription limit — waiting for hub pool capacity")
                 return
             if event.metadata.get("codex_quota_exhausted"):
                 self._session_limit_hit = True
@@ -4228,7 +4234,7 @@ class AgentSession:
             return {"ok": False, "error": "compact already in progress"}
         if self.status == AgentStatus.RUNNING:
             return {"ok": False, "error": "cannot compact while agent is running"}
-        if self.backend_type == "claude" and _claude_subscription_limit_active():
+        if self.backend_type == "claude" and not self.model.startswith("hub-") and _claude_subscription_limit_active():
             error = "Claude subscription limit active; compact postponed until quota reset"
             self._log("error", error)
             return {"ok": False, "error": error}
@@ -4985,10 +4991,17 @@ class AgentSession:
             })
             new_history = new_history[-10:]
 
-        new_runtime = get_model_spec(new_model).runtime
+        new_runtime = execution_backend_for_model(new_model)
+        target_effort = self.effort
+        if new_model.startswith("hub-") and new_runtime != "hub":
+            from app.hub_relay import relay_effort
+            from app.pipeline import get_role, resolve_effort
+            rr = get_role(self.pipeline, self.role) if self.pipeline and self.role else None
+            target_effort = relay_effort(new_model, resolve_effort(rr.effort, new_model, new_runtime) if rr else None)
         snapshot = self._to_db_dict()
         snapshot.update({
             "model": new_model,
+            "effort": target_effort or "",
             "backend_type": new_runtime,
             "session_id": "",
             "provider_cost_baseline_usd": 0.0,
@@ -5012,6 +5025,7 @@ class AgentSession:
             }
 
         self.model = new_model
+        self.effort = target_effort
         self.backend_type = new_runtime
         self.session_id = ""
         self._last_cost = 0.0
@@ -5257,9 +5271,11 @@ class AgentSession:
             return {"ok": False, "error": str(exc), "error_code": "hub_pool_exhausted"}
 
         old_runtime = self.backend_type or backend_for_model(old_model)
-        new_runtime = get_model_spec(new_model).runtime
+        new_runtime = execution_backend_for_model(new_model)
         runtime_changed = old_runtime != new_runtime
-        if runtime_changed or clean_handoff:
+        relay_model_change = new_runtime == "claude" and new_model.startswith("hub-")
+        if (runtime_changed or clean_handoff or relay_model_change
+                or old_model.startswith("hub-") != new_model.startswith("hub-")):
             return await self._change_runtime_chat_locked(new_model, old_model, old_runtime, clean_handoff=clean_handoff)
         runtime_capabilities = get_runtime(new_runtime).capabilities
         if runtime_capabilities.model_retarget:
@@ -5535,7 +5551,7 @@ class AgentSession:
                 },
             }
         target_effort = self.effort
-        if runtime == "codex" and new_model in {"gpt-6.2-sol", "gpt-6.2-astra"}:
+        if runtime == "codex" and new_model in {"gpt-6.2-sol", "gpt-6.2-astra", "hub-gpt-6.2-sol", "hub-gpt-6.2-astra"}:
             from app.pipeline import get_role, resolve_effort, default_codex_effort
             rr = get_role(self.pipeline, self.role) if self.pipeline and self.role else None
             target_effort = (resolve_effort(rr.effort, new_model, runtime) if rr else None) or default_codex_effort(

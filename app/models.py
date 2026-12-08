@@ -1380,7 +1380,7 @@ def ensure_spawn_allowed(
         )
     if model_id in FREE_POOL_MODEL_IDS or model_id in PAID_HARNESS_ROUTES:
         validate_harness_model_spec(spec)
-    if spec.runtime == "hub":
+    if spec.runtime == "hub" and execution_backend_for_model(model_id) == "hub":
         from app.backend_hub import hub_configured
 
         problem = hub_configured()
@@ -1793,6 +1793,16 @@ def recommend_task_route(task_text: str, role: str, current_model: str, *,
 
 def backend_for_model(model: str) -> str:
     return get_model_spec(model).runtime
+
+
+def execution_backend_for_model(model: str) -> str:
+    """Actual harness; the catalog runtime remains authoritative for admission."""
+    from app.hub_relay import direct_backend_type
+
+    runtime = backend_for_model(model)
+    direct = direct_backend_type(model) if runtime == "hub" else None
+    # Antigravity native relay support is staged separately.
+    return direct if direct in {"codex", "claude", "grok"} else runtime
 
 
 def runtime_for_record(record: dict) -> str:
