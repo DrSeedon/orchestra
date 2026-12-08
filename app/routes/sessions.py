@@ -1510,6 +1510,15 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 if _target_sid:
                     from app.db import kv_set as _kv_set
                     await asyncio.to_thread(_kv_set, f"kesha_notify:{_target_sid}", "1")
+                if "reply_kesha.py" not in (req.message or ""):
+                    _reply_hint = (
+                        "\n\n[Инструкция ответа Кеше: твой итоговый ответ автоматически "
+                        "улетит Кеше в инбокс по завершении хода; если нужно отправить "
+                        "ответ или досыл Кеше напрямую командой, выполни:\n"
+                        f"/home/kesha/orchestra/.venv/bin/python /home/kesha/orchestra/scripts/reply_kesha.py "
+                        f"--sender {name} --message \"<твой ответ>\"]"
+                    )
+                    req = req.model_copy(update={"message": (req.message or "") + _reply_hint})
                 provenance = MessageProvenance(
                     origin="user",
                     senders=("kesha",),
