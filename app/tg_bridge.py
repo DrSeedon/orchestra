@@ -355,6 +355,9 @@ def _forward_meta(msg: types.Message) -> str:
 
 
 async def _resolve_orch(msg: types.Message) -> tuple[str | None, object | None]:
+    sender_id = getattr(msg.from_user, "id", None)
+    if sender_id is not None and sender_id == getattr(bot, "id", None):
+        return None, None
     sender = msg.from_user.first_name if msg.from_user else "?"
     logger.debug(f"TG incoming: chat={msg.chat.id} thread={msg.message_thread_id} from={sender} text={str(msg.text or '')[:50]}")
     if not msg.message_thread_id or not _manager:
@@ -1125,14 +1128,14 @@ def _truncate_utf16(text: str, limit: int) -> str:
     return text[:lo]
 
 
-def _expandable_message(header: str, body: str) -> tuple[str, list]:
+def _expandable_message(header: str, body: str, *, markdown: bool = True) -> tuple[str, list]:
     """Build one Telegram-sized message with a collapsed body quote."""
     from aiogram.types import MessageEntity
     from aiogram.enums import MessageEntityType
 
     body = body.rstrip()
     body_offset = _utf16_len(header) + 1
-    conv_body, body_ents = _md_entities(body, body_offset)
+    conv_body, body_ents = _md_entities(body, body_offset) if markdown else (body, [])
     body_limit = TG_MSG_LIMIT - body_offset
     if _utf16_len(conv_body) > body_limit:
         notice = "\n\n[… полный текст в дашборде …]"
@@ -1153,6 +1156,48 @@ def _expandable_message(header: str, body: str) -> tuple[str, list]:
         length=_utf16_len(conv_body),
     )] + body_ents
     return text, entities
+
+
+_INCOMING_BADGES = {
+    ("agent", "auto_report"): "автоотчёт",
+    ("background_task", "cron"): "крон",
+    ("background_task", "cron_command"): "крон",
+    ("background_task", "cron_command_timeout"): "таймаут крона",
+    ("platform", "bug_report"): "баг-репорт",
+}
+_INCOMING_STATUS_RE = re.compile(
+    r"^(RESEARCH DONE|DONE|WIP|STOPPED|BLOCKED|FAILED)\b", re.IGNORECASE,
+)
+
+
+def _incoming_notice_parts(log: dict) -> tuple[str, str] | None:
+    """Classify a recipient's input by journal provenance, never by body markup."""
+    origin = log.get("origin")
+    detail = log.get("origin_detail") or {}
+    subtype = detail.get("subtype", "")
+    badge = _INCOMING_BADGES.get((origin, subtype))
+    if origin != "agent" and badge is None:
+        return None
+    senders = detail.get("senders")
+    body = user_message_display_content(log)
+    if not senders or not body.strip():
+        return None
+    preview = body.removeprefix(f"[from:{senders[0]}] ").lstrip()
+    status = _INCOMING_STATUS_RE.match(preview)
+    if status:
+        badge = status[1].upper()
+    header = _shorten(f"📨 от {', '.join(senders)}", _ACTION_LINE_MAX)
+    return (f"{header} · {badge}" if badge else header), body
+
+
+def _is_owner_input(log: dict) -> bool:
+    origin = log.get("origin")
+    subtype = (log.get("origin_detail") or {}).get("subtype")
+    # Kesha and bridge handoffs already have their own presentation.
+    return (
+        (origin == "user" and subtype not in {"kesha_handoff", "kesha_worker", "bridge"})
+        or (origin == "unknown" and subtype == "dashboard")
+    )
 
 
 def _is_internal_chatter(log: dict, header: str | None) -> bool:
@@ -3854,6 +3899,29 @@ async def stream_logs(orch_name: str, thread_id: int):
                     if t == "user_message":
                         await _update_progress(turn, thread_id, orch_name, force=True)
                         turn.new_block()
+                        if is_orch:
+                            if _is_owner_input(log):
+                                continue
+                            notice = _incoming_notice_parts(log)
+                            if notice is not None:
+                                # One recipient-side notification; tool calls in the
+                                # sender's topic still appear only as progress.
+                                # Explicit entities + parse_mode=None preserve literal
+                                # Markdown/HTML and prevent nested quote entities.
+                                text, entities = _expandable_message(*notice, markdown=False)
+                                chat_id = config["group_id"]
+                                await _tg_send_safe(
+                                    chat_id, text, thread_id, entities=entities,
+                                    important=True, disable_link_preview=True,
+                                )
+                                mirror = config.get("mirrors", {}).get(orch_name) or {}
+                                if (mirror.get("chat_id"), mirror.get("topic_id")) != (
+                                    chat_id, thread_id,
+                                ):
+                                    await _mirror_send(
+                                        orch_name, text, entities=entities, important=True,
+                                    )
+                                continue
                         c = user_message_display_content(log)
                         img_match = re.search(r'(/\S+\.(?:png|jpg|jpeg|gif|webp))', c, re.IGNORECASE)
                         if img_match and Path(img_match.group(1)).is_file():
