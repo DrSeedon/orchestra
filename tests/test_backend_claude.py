@@ -6,7 +6,7 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from claude_agent_sdk import (
@@ -257,6 +257,72 @@ async def test_connect_cancelled_disconnects_client():
             await b.connect()
     client.disconnect.assert_awaited_once()
     assert b._client is None
+
+
+@pytest.mark.asyncio
+async def test_cold_starts_share_slots_and_queue_time_is_outside_deadline(monkeypatch):
+    from app import backend_claude as claude
+
+    monkeypatch.setattr(claude, "_CLAUDE_STARTUP_TIMEOUT", 0.25)
+    monkeypatch.setattr(claude, "_CLAUDE_CONTENDED_STARTUP_TIMEOUT", 2.0)
+    real_wait_for = asyncio.wait_for
+    deadlines = []
+
+    async def record_deadline(awaitable, timeout):
+        deadlines.append(timeout)
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(claude.asyncio, "wait_for", record_deadline)
+    first, second, cancelled, queued = [_backend() for _ in range(4)]
+    entered = [asyncio.Event() for _ in range(4)]
+    release = [asyncio.Event() for _ in range(4)]
+
+    def fake_client(index):
+        async def connect():
+            entered[index].set()
+            await release[index].wait()
+
+        return AsyncMock(connect=AsyncMock(side_effect=connect), _transport=SimpleNamespace(is_ready=lambda: True))
+
+    clients = [fake_client(index) for index in range(4)]
+    for backend, client in zip((first, second, cancelled, queued), clients):
+        monkeypatch.setattr(backend, "_make_client", lambda client=client: client)
+
+    async with asyncio.TaskGroup() as group:
+        first_call = group.create_task(first.connect())
+        await entered[0].wait()
+        second_call = group.create_task(second.connect())
+        await entered[1].wait()
+        cancelled_call = group.create_task(cancelled.connect())
+        queued_call = group.create_task(queued.connect())
+        await asyncio.sleep(0)
+        assert not entered[2].is_set() and not entered[3].is_set()
+        assert deadlines == [0.25, 2.0]
+        cancelled_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_call
+        clients[2].disconnect.assert_not_awaited()
+
+        # A simultaneous call for the warm instance shares its first result.
+        warm_call = group.create_task(second.connect())
+        second_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_call
+        clients[1].disconnect.assert_awaited_once()
+        await entered[3].wait()
+        release[0].set()
+        await first_call
+        release[1].set()
+        await warm_call
+        await asyncio.sleep(0.3)
+        assert not queued_call.done()
+        release[3].set()
+        await queued_call
+
+    await second.connect()
+    clients[1].connect.assert_has_awaits([call(), call()])
+    assert clients[1].connect.await_count == 2
+    clients[3].connect.assert_awaited_once()
 
 
 @pytest.mark.asyncio

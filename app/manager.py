@@ -989,7 +989,9 @@ class SessionManager:
                 except FileNotFoundError:
                     worktree_cfg = None
                 wt = await asyncio.to_thread(
-                    create_worktree, repo_path, name, task_id, base_branch, worktree_cfg)
+                    create_worktree, repo_path, name, task_id, base_branch, worktree_cfg,
+                    include_dotenv=backend_for_model(model) != "hub",
+                )
                 prepared_worktree = wt
                 session.cwd = wt.path
                 session.worktree_path = wt.path

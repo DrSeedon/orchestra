@@ -13,6 +13,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import AsyncIterator, Optional
+from weakref import WeakValueDictionary
 
 from claude_agent_sdk import (
     Transport,
@@ -61,6 +62,10 @@ from app.usage_contract import AggregateUsage, TurnUsage, deferred_context
 logger = logging.getLogger(__name__)
 
 CLAUDE_INTERRUPT_TIMEOUT = 5.0
+_CLAUDE_STARTUP_TIMEOUT = 60.0
+_CLAUDE_CONTENDED_STARTUP_TIMEOUT = 90.0
+_CLAUDE_STARTUP_SLOTS = 2
+_startup_slots = WeakValueDictionary()
 _BASH_CLASSIFIER_MAX_BYTES = 1_048_576
 
 _BLOCKED_TOOLS = {"AskUserQuestion", "Monitor"}
@@ -725,6 +730,7 @@ class ClaudeBackend:
         self._history_import = history_import
         self._validation_profile = validation_profile
         self._client: Optional[ClaudeSDKClient] = None
+        self._connect_lock = asyncio.Lock()
         self._session_id: str | None = resume_session_id
         self.resume_failed = False
         self._stderr_tail = ""
@@ -1149,15 +1155,21 @@ class ClaudeBackend:
 
         cli = self._relay_spec["binary_path"] if self._relay_spec else (shutil.which("claude") or os.environ.get("CLAUDE_CLI_PATH", "claude"))
         resume_id = self._session_id or self._resume_id
-        env = build_claude_sdk_env_overlay(config_dir=self._config_dir)
         if self._relay_spec:
-            from app.hub_relay import apply_relay_env
-            apply_relay_env(env, self._relay_spec)
+            from app.hub_relay import relay_cli_env
+
+            env = relay_cli_env("claude", self._relay_spec)
             Path(env["CLAUDE_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True, mode=0o700)
+        else:
+            env = build_claude_sdk_env_overlay(config_dir=self._config_dir)
         cli_path = cli
         if not self._is_orchestrator:
             cli_path = str(Path(__file__).with_name("agent_cli_exec.py"))
             env["ORCHESTRA_AGENT_CLI"] = cli
+            if self._relay_spec:
+                for name in ("ORCHESTRA_AGENT_CGROUP", "ORCHESTRA_AGENT_CGROUP_REQUIRED"):
+                    if name in os.environ:
+                        env[name] = os.environ[name]
         agent_uid = os.environ.get("ORCHESTRA_AGENT_UID")
         pretooluse_hooks = _make_pretooluse_hooks(_classify_bash_payload, cwd=self.cwd)
         options = ClaudeAgentOptions(
@@ -1221,6 +1233,10 @@ class ClaudeBackend:
         # skills-списки, но скиллы инъектятся через _inject_skills_to_worktree,
         # не через options.skills). Единственное действие F1 — gating инъекции
         # в manager.create_session при skills=="all".
+        if self._relay_spec:
+            from app.claude_relay_transport import RelayClaudeSDKClient
+
+            return RelayClaudeSDKClient(options=options)
         return ClaudeSDKClient(options=options)
 
     async def _verify_pinned_versions(self) -> dict[str, str]:
@@ -1233,12 +1249,14 @@ class ClaudeBackend:
         cli = self._relay_spec["binary_path"] if self._relay_spec else (shutil.which("claude") or os.environ.get("CLAUDE_CLI_PATH", "claude"))
         try:
             from app.agent_cgroups import agent_process_options
+            from app.hub_relay import relay_cli_env
 
             process = await asyncio.create_subprocess_exec(
                 cli,
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=relay_cli_env("claude", self._relay_spec) if self._relay_spec else None,
                 **agent_process_options(self._is_orchestrator),
             )
         except OSError as error:
@@ -1247,9 +1265,12 @@ class ClaudeBackend:
             ) from error
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10)
-        except asyncio.TimeoutError as error:
-            process.kill()
-            await process.wait()
+        except (asyncio.TimeoutError, asyncio.CancelledError) as error:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise NativeHistoryUnsupported(
                 f"cannot verify Claude CLI history version: {err_text(error)}"
             ) from error
@@ -1289,8 +1310,39 @@ class ClaudeBackend:
             except BaseException:
                 pass
             self._client = None
+        self._remove_mcp_config()
+        self._remove_append_prompt()
 
     async def connect(self) -> None:
+        async with self._connect_lock:
+            if self._client is not None:
+                transport = self._client._transport
+                process = getattr(transport, "_process", None)
+                if transport is not None and transport.is_ready() and getattr(process, "returncode", None) is None:
+                    return
+                await self.disconnect()
+            await self._connect()
+
+    async def _launch_client(self, *, verify_history: bool = False) -> None:
+        loop = asyncio.get_running_loop()
+        slots = _startup_slots.get(loop)
+        if slots is None:
+            slots = asyncio.Semaphore(_CLAUDE_STARTUP_SLOTS)
+            _startup_slots[loop] = slots
+        queued = slots.locked()
+        async with slots:
+            timeout = (_CLAUDE_CONTENDED_STARTUP_TIMEOUT
+                       if queued or slots.locked() else _CLAUDE_STARTUP_TIMEOUT)
+            if verify_history:
+                await self._verify_history_versions()
+            try:
+                self._client = self._make_client()
+                await asyncio.wait_for(self._client.connect(), timeout=timeout)
+            except BaseException:
+                await self._cleanup_failed_client()
+                raise
+
+    async def _connect(self) -> None:
         from app.provider_safety import (
             classify_and_trip_if_banned,
             record_provider_activity,
@@ -1302,12 +1354,11 @@ class ClaudeBackend:
         if not self._relay_spec:
             await verify_provider_egress("claude")
             record_provider_activity("claude")
-        await self._verify_history_versions()
-        self._client = self._make_client()
         try:
-            await asyncio.wait_for(self._client.connect(), timeout=60)
+            await self._launch_client(verify_history=True)
+        except asyncio.CancelledError:
+            raise
         except BaseException as e:
-            await self._cleanup_failed_client()
             classify_and_trip_if_banned("claude", payload=f"{err_text(e)}\n{self._stderr_tail}")
             history_rejection = self._history_rejection(e)
             if history_rejection:
@@ -1320,8 +1371,7 @@ class ClaudeBackend:
                 )
                 raise
             if (
-                not isinstance(e, asyncio.CancelledError)
-                and (self._session_id or self._resume_id)
+                (self._session_id or self._resume_id)
                 and not self._resume_transcript_exists()
             ):
                 stale_id = self._session_id or self._resume_id
@@ -1332,12 +1382,10 @@ class ClaudeBackend:
                 self._session_id = None
                 self._resume_id = None
                 self.resume_failed = True
-                self._client = self._make_client()
                 try:
-                    await asyncio.wait_for(self._client.connect(), timeout=60)
+                    await self._launch_client()
                     return
                 except BaseException as fresh_error:
-                    await self._cleanup_failed_client()
                     logger.error(
                         "ClaudeBackend fresh connect after stale resume failed: %s%s",
                         err_text(fresh_error),
@@ -1460,6 +1508,10 @@ class ClaudeBackend:
             return None
 
     async def reconnect(self) -> None:
+        async with self._connect_lock:
+            await self._reconnect()
+
+    async def _reconnect(self) -> None:
         from app.provider_safety import record_provider_activity, verify_provider_egress
 
         if not self._relay_spec:
@@ -1470,12 +1522,10 @@ class ClaudeBackend:
         finally:
             await self.disconnect()
         await asyncio.sleep(2)
-        self._client = self._make_client()
         try:
-            await asyncio.wait_for(self._client.connect(), timeout=60)
+            await self._launch_client()
         except BaseException as e:
             logger.error(f"ClaudeBackend reconnect failed: {e}")
-            await self._cleanup_failed_client()
             raise
 
     @staticmethod

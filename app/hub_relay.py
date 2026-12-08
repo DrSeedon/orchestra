@@ -128,13 +128,15 @@ def relay_cli_spec(provider: str) -> dict:
         }
     else:
         raise ValueError(f"unknown relay provider {provider!r}")
+    env["T3_VPS_ROOT"] = str(root)
     return {"binary_path": str(root / "bin" / binary), "env_overrides": env}
 
 
-def apply_relay_env(env: dict, spec: dict) -> dict:
-    from app.provider_safety import sanitize_no_proxy
+def relay_cli_env(provider: str, spec: dict) -> dict[str, str]:
+    from app.provider_safety import build_provider_env, sanitize_no_proxy
 
+    env = build_provider_env(provider, relay=True)
     env.update(spec["env_overrides"])
-    no_proxy = sanitize_no_proxy(env.get("NO_PROXY") or env.get("no_proxy") or "")
+    no_proxy = sanitize_no_proxy("")
     env.update(NO_PROXY=no_proxy, no_proxy=no_proxy)
     return env

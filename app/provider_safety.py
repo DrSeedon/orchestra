@@ -518,18 +518,30 @@ def ensure_claude_bash_clean_script() -> str:
         return ""
 
 
+# Relay CLI children inherit only these operator runtime settings. Authenticated
+# MCP servers get their own explicit environment in the server configuration.
+_RELAY_CLI_ENV = frozenset({
+    "HOME", "USER", "LOGNAME", "PATH", "SHELL", "TERM", "COLORTERM", "TZ", "TMPDIR",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_ADDRESS", "LC_COLLATE", "LC_CTYPE",
+    "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MESSAGES", "LC_MONETARY", "LC_NAME",
+    "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME",
+})
+
+
 def build_provider_env(
     provider: str,
     base_env: Mapping[str, str] | None = None,
     *,
     extra_env: Mapping[str, str] | None = None,
+    relay: bool = False,
 ) -> dict[str, str]:
     """Construct a sanitized, proxy-pinned subprocess environment for an OAuth CLI."""
     key = normalize_provider_key(provider)
     if key not in SUBSCRIPTION_OAUTH_RUNTIMES:
         raise ValueError(f"Unsupported subscription OAuth provider: {provider!r}")
 
-    source_env = dict(os.environ if base_env is None else base_env)
+    base = os.environ if base_env is None else base_env
+    source_env = {name: base[name] for name in _RELAY_CLI_ENV if name in base} if relay else dict(base)
     trusted_no_proxy = source_env.get("NO_PROXY") or source_env.get("no_proxy") or ""
     proxy_url = resolve_provider_proxy(key, source_env)
 
@@ -537,7 +549,8 @@ def build_provider_env(
     for var in (*PROXY_ENV_VARS, *NO_PROXY_ENV_VARS):
         source_env.pop(var, None)
 
-    source_env.update(sanitize_extra_env(extra_env))
+    if not relay:
+        source_env.update(sanitize_extra_env(extra_env))
 
     if key == "antigravity":
         for forbidden in (

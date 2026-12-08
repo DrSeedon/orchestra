@@ -1437,7 +1437,7 @@ class GrokBackend(JsonRpcStdioTransport):
             if not command and not url:
                 continue
             if command:
-                env = dict(self._mcp_env)
+                env = {} if self._relay_spec else dict(self._mcp_env)
                 env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
                 if name == "orchestra" and self._mcp_canary:
                     env[ORCHESTRA_MCP_CANARY_ENV] = self._mcp_canary
@@ -1497,7 +1497,11 @@ class GrokBackend(JsonRpcStdioTransport):
 
         # Subscription Grok rides the verified residential proxy (never raw datacenter egress)
         # while sanitizing untrusted `.mcp.json` overrides before applying Grok isolation.
-        env = build_provider_env("grok", os.environ, extra_env=self._mcp_env)
+        if self._relay_spec:
+            from app.hub_relay import relay_cli_env
+            env = relay_cli_env("grok", self._relay_spec)
+        else:
+            env = build_provider_env("grok", extra_env=self._mcp_env)
         # Product analytics, trace/feedback upload, crash reporting, and external OTEL are
         # independent channels in Grok 1.x. Pin every one closed in the process environment:
         # env wins over user/managed config and protects workers from inherited host settings.
@@ -1515,8 +1519,6 @@ class GrokBackend(JsonRpcStdioTransport):
         # Point the CLI at Orchestra's config dir so it cannot pick up the user's
         # Claude-compat MCP servers. Set last: nothing inherited may override isolation.
         if self._relay_spec:
-            from app.hub_relay import apply_relay_env
-            apply_relay_env(env, self._relay_spec)
             home = GROK_HOME_DIR.with_name("grok-relay-home")
             home.mkdir(parents=True, exist_ok=True, mode=0o700)
             _write_sandbox_config(home / "config.toml")
