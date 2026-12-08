@@ -3030,8 +3030,12 @@ class AgentSession:
             cancelled = True
             return
         except Exception as e:
-            logger.error(f"[{self.name}] {self.backend_type} turn error: {e}")
-            self._log("error", f"{self.backend_type} turn error: {e}")
+            err_detail = f"{type(e).__name__}: {e}" if str(e) else repr(e)
+            logger.error(
+                f"[{self.name}] {self.backend_type} turn error: {err_detail}",
+                exc_info=True,
+            )
+            self._log("error", f"{self.backend_type} turn error: {err_detail}")
         finally:
             if warning_timer is not None:
                 warning_timer.cancel()
