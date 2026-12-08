@@ -29,7 +29,7 @@ STEER_RECOVERY_RETRY_DELAYS = (1.0, 5.0, 30.0)
 MAILBOX_DEFER_POLLS = 900
 _CHAT_SHOWN_RECOVERY_SUBTYPES = frozenset({
     "direct_message_recovery", "codex_steer_backup", "codex_steer_backup_pending",
-    "codex_turn_end_hold",
+    "codex_turn_end_hold", "acp_steer_backup_pending",
 })
 # 02.11 (research: steers stretch a turn from ~15 s to 600-3500 s and delay the owner's
 # reply): an orchestrator's running turn does not take agent and background input
@@ -37,6 +37,10 @@ _CHAT_SHOWN_RECOVERY_SUBTYPES = frozenset({
 # from starving on Codex: escalation, age, or backlog steer the held block first.
 TURN_END_HOLD_ORIGINS = frozenset({"agent", "background_task"})
 TURN_END_HOLD_STRICT_RUNTIMES = frozenset({"antigravity", "claude"})
+ACP_PLATFORM_TURN_END_HOLD = frozenset({
+    "bug_report", "undelivered", "message_delivery_failed", "timer",
+    "cron", "cron_command", "cron_command_timeout",
+})
 TURN_END_HOLD_MAX_TURN_SECONDS = 600
 TURN_END_HOLD_MAX_WAITING = 8
 
@@ -108,7 +112,7 @@ def _render_mailbox(items: list[dict]) -> str:
     subtypes = {item["provenance"].subtype for item in items}
     legacy_replay = bool(subtypes & {
         "codex_steer_backup", "codex_steer_backup_pending",
-        "direct_message_recovery", "codex_turn_end_hold",
+        "direct_message_recovery", "codex_turn_end_hold", "acp_steer_backup_pending",
     }) and not bool(subtypes & {"timer", "approval", "inbox_event"})
     return format_event_batch(items, structured=not legacy_replay)
 
@@ -878,7 +882,7 @@ class TurnManager:
     def _holds_mailbox_on_manual_stop(self) -> bool:
         s = self.s
         runtime = getattr(s, "backend_type", "")
-        return runtime == "codex" or (runtime in TURN_END_HOLD_STRICT_RUNTIMES and s.is_orchestrator)
+        return runtime in {"codex", "antigravity"} or (runtime == "claude" and s.is_orchestrator)
 
     def hold_mailbox_after_stop(self) -> bool:
         """Do not restart a turn solely to replay held messages after the owner's Stop.
@@ -1012,10 +1016,16 @@ class TurnManager:
         ("hold", "") keeps it for the turn end; ("flush", reason) steers the held block
         first, then this message. Only Codex uses the flush escapes."""
         s = self.s
-        if not s.is_orchestrator or provenance.origin not in TURN_END_HOLD_ORIGINS:
-            return None, ""
         from app import fan_barrier
 
+        if s.backend_type == "antigravity" and (
+            provenance.origin == "background_task" or (
+                provenance.origin == "platform" and provenance.subtype in ACP_PLATFORM_TURN_END_HOLD
+            )
+        ):
+            return "hold", ""
+        if not s.is_orchestrator or provenance.origin not in TURN_END_HOLD_ORIGINS:
+            return None, ""
         if s.backend_type in TURN_END_HOLD_STRICT_RUNTIMES:
             blocker = provenance.origin == "agent" and fan_barrier.is_blocker_kind(message_kind)
             return (None, "") if blocker else ("hold", "")
@@ -1050,8 +1060,7 @@ class TurnManager:
             waiting = 0
         s._log(
             "status",
-            f"message held for the turn end ({provenance.origin}; {waiting} waiting): "
-            "an orchestrator's running turn takes agent and background input when it ends",
+            f"message held for the turn end ({provenance.origin}; {waiting} waiting)",
         )
         if s.backend_type == "codex" and getattr(s, "_turn_end_hold_timer_gen", None) != s._turn_gen:
             s._turn_end_hold_timer_gen = s._turn_gen

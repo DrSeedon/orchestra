@@ -45,6 +45,10 @@ class AcpSessionError(AcpError):
     """Refused operation, with no corruption of the shared profile transport."""
 
 
+class _SoftCancelDeferred(Exception):
+    pass
+
+
 class AcpRPCRejected(AcpSessionError):
     """A definitive negative response, distinct from an ambiguous transport loss."""
 
@@ -92,6 +96,10 @@ def _timeout_seconds(name: str, default: float) -> float:
     except ValueError:
         return default
     return seconds if math.isfinite(seconds) and seconds > 0 else default
+
+
+def mcp_config_hash(cwd, servers):
+    return hashlib.sha256(json.dumps([str(cwd), servers], sort_keys=True).encode()).digest()
 
 
 _owners: dict[Path, "AcpProfile"] = {}
@@ -146,7 +154,7 @@ class AcpProfile:
         self.transport_generation = uuid.uuid4().hex
         self.permission_handlers = {}
         self.client_request_handlers = {}
-        self.mux_leases = set()
+        self.mux_leases = {}
         self.mux_config_hashes = {}
         self.mux_idle_tasks = {}
         self._client_tasks = set()
@@ -503,6 +511,18 @@ class AcpProfile:
 
     async def notify(self, method, params):
         await self._write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def cancel_prompt_at_tool_boundary(self, sid, ready):
+        async def before_write():
+            if self._open_tools.get(sid) or not ready():
+                raise _SoftCancelDeferred
+
+        try:
+            await self._write({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}},
+                              before_write=before_write)
+        except _SoftCancelDeferred:
+            return False
+        return True
 
     async def request(self, method, params, *, timeout=None, before_write=None, on_written=None,
                       prompt_deadline=None, steered=False):
@@ -1072,8 +1092,30 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
     """Admit durable event ownership; provenance labels alone are never authority."""
     if not is_consumer_model(model):
         return
+
+    def field(value, name):
+        return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+
     origin = getattr(provenance, "origin", None)
     subtype = getattr(provenance, "subtype", "")
+    if (allow_child_agent and origin in {"background_task", "platform"} and subtype == "codex_turn_end_hold"
+            and getattr(provenance, "orig_subtype", "")):
+        from app.events import MessageProvenance
+
+        subtype = provenance.orig_subtype
+        provenance = MessageProvenance(origin, provenance.senders, subtype, provenance.ref)
+    if allow_child_agent and origin in {"background_task", "platform"} and subtype == "direct_message_recovery":
+        from app.events import MessageProvenance
+        from app.message_deliveries import _held_for_turn_end, _row
+
+        try:
+            row = _row(provenance.ref) if provenance.ref else None
+            if (_held_for_turn_end(row) and row["origin"] == origin
+                    and row["target_session_id"] == field(target_session, "id")):
+                provenance = MessageProvenance.from_storage(origin, row["origin_detail"])
+                subtype = provenance.subtype
+        except (sqlite3.Error, ValueError, TypeError):
+            pass
     blocked = {"system", "platform", "unknown", "cron", "cron_command", "cron_command_timeout",
                "timer", "dreaming", "scheduler", "limit_wake", "rate_limit_retry", "server_error_retry",
                "restart", "restart_wake"}
@@ -1081,8 +1123,6 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
         return
     if origin == "platform" and subtype in {"bug_report", "undelivered"}:
         return
-    def field(value, name):
-        return value.get(name) if isinstance(value, dict) else getattr(value, name, None)
     if (
         allow_child_agent
         and origin == "system"
@@ -1168,25 +1208,6 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                 if db.has_verified_antigravity_quota_wake(session_id, ref):
                     return
             except (sqlite3.Error, ValueError, TypeError, AttributeError):
-                pass
-    if allow_child_agent and origin == "background_task":
-        # Turn-end replay keeps the mailbox/receipt subtype for acknowledgement.
-        # Recheck the underlying job against the normal ownership policy.
-        from app.events import MessageProvenance
-
-        if subtype == "codex_turn_end_hold" and getattr(provenance, "orig_subtype", ""):
-            provenance = MessageProvenance(origin, provenance.senders, provenance.orig_subtype, provenance.ref)
-            subtype = provenance.subtype
-        elif subtype == "direct_message_recovery" and provenance.ref:
-            from app.message_deliveries import _held_for_turn_end, _row
-
-            try:
-                row = _row(provenance.ref)
-                if (_held_for_turn_end(row) and row["origin"] == origin
-                        and row["target_session_id"] == field(target_session, "id")):
-                    provenance = MessageProvenance.from_storage(origin, row["origin_detail"])
-                    subtype = provenance.subtype
-            except (sqlite3.Error, ValueError, TypeError):
                 pass
     scheduled_wake = subtype == "timer" or subtype in _CRON_WAKE_JOB_TYPES
     if allow_child_agent and origin == "platform" and scheduled_wake:

@@ -2,9 +2,10 @@
 import asyncio
 import hashlib
 import json
+import secrets
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from app import db
 
 TTL=120.0
@@ -17,6 +18,10 @@ def schema():
           profile_key TEXT PRIMARY KEY, epoch TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS acp_session_bindings (
           profile_key TEXT, native_id TEXT, owner_id TEXT, epoch TEXT,
+          PRIMARY KEY(profile_key,native_id));
+        CREATE TABLE IF NOT EXISTS acp_mcp_credentials (
+          profile_key TEXT NOT NULL, native_id TEXT NOT NULL, token TEXT NOT NULL,
+          legacy_proof INTEGER NOT NULL, replacement INTEGER NOT NULL,
           PRIMARY KEY(profile_key,native_id));
         CREATE TABLE IF NOT EXISTS acp_native_requests (
           id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, native_id TEXT NOT NULL,
@@ -37,7 +42,19 @@ def profile_epoch(home):
         return c.execute("SELECT epoch FROM acp_profile_epochs WHERE profile_key=?",(key,)).fetchone()[0]
 
 
-def bind_session(owner,native_id,app_id,resume=False,*,require_unbound=False):
+@dataclass(frozen=True)
+class AcpMcpCredential:
+    token: str = field(repr=False)
+    legacy_proof: bool = False
+    replacement: bool = False
+
+
+def orchestra_mcp_name(app_id, token, *, replacement=False):
+    seed = f"{app_id}:{token}" if replacement else app_id or token
+    return "orchestra_" + hashlib.sha256(seed.encode()).hexdigest()[:12]
+
+
+def bind_session(owner,native_id,app_id,resume=False,*,require_unbound=False,mcp_credential=None):
     schema()
     if profile_epoch(owner.home)!=owner.epoch:raise ValueError("ACP profile epoch changed; explicit new profile required")
     if not app_id:return  # Backend-only synthetic clients have no UI callbacks.
@@ -48,6 +65,37 @@ def bind_session(owner,native_id,app_id,resume=False,*,require_unbound=False):
         if row and (require_unbound or row["epoch"]!=owner.epoch or row["owner_id"]!=app_id):raise ValueError("Stale or foreign ACP session binding")
         if resume and row is None:raise ValueError("Unbound ACP resume requires explicit new session")
         c.execute("INSERT OR IGNORE INTO acp_session_bindings VALUES (?,?,?,?)",(key,native_id,app_id,owner.epoch))
+        if mcp_credential is not None:
+            c.execute("INSERT INTO acp_mcp_credentials VALUES (?,?,?,0,?)",
+                      (key, native_id, mcp_credential.token, mcp_credential.replacement))
+
+
+def acp_mcp_credential(owner, native_id, app_id):
+    """Use the same credential for a native identity across both ACP transports."""
+    if native_id is None:
+        schema()
+        with db._conn() as c:
+            prior = c.execute("SELECT 1 FROM acp_session_bindings WHERE owner_id=? LIMIT 1", (app_id,)).fetchone()
+        # A quarantined native session can still have a mounted MCP server. Give
+        # its replacement a distinct name as well as a distinct credential.
+        return AcpMcpCredential(secrets.token_hex(32), replacement=prior is not None)
+    bind_session(owner, native_id, app_id, resume=True)
+    key = profile_key(owner.home)
+    with db._conn() as c:
+        c.execute("INSERT OR IGNORE INTO acp_mcp_credentials VALUES (?,?,?,1,0)",
+                  (key, native_id, secrets.token_hex(32)))
+        row = c.execute("""SELECT token, legacy_proof, replacement FROM acp_mcp_credentials
+                           WHERE profile_key=? AND native_id=?""", (key, native_id)).fetchone()
+        return AcpMcpCredential(row["token"], bool(row["legacy_proof"]), bool(row["replacement"]))
+
+
+def acp_legacy_proof_available(owner, native_id, app_id):
+    """Retire the proof-only compatibility path once another credential exists."""
+    with db._conn() as c:
+        return c.execute("""SELECT 1 FROM acp_mcp_credentials AS m
+                           JOIN acp_session_bindings AS b USING (profile_key, native_id)
+                           WHERE b.owner_id=? AND (b.profile_key!=? OR b.native_id!=?) LIMIT 1""",
+                         (app_id, profile_key(owner.home), native_id)).fetchone() is None
 
 
 def validate_payload(params):

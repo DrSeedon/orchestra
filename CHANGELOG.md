@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Antigravity steer waits for the current tool batch** (V-1394). Owner messages
+  received during a tool call are acknowledged from the durable mailbox. A dropped
+  mux client releases its lease, and reconnects reuse the MCP credential for the
+  same native session. A replacement native session receives a fresh credential.
+
 - **Nano Banana 3 standalone image CLI** (V-1384). Supports text prompts, reference
   images, size and aspect ratio, verified transparent PNG, and self-contained SVG
   containing the generated raster. Uses an explicitly selected proxy with no automatic

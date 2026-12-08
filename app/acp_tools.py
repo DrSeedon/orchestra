@@ -30,9 +30,11 @@ _ORCHESTRA_MCP_TOOLS = frozenset({
     "update_worker_description", "set_worker_owned_dirs",
     "get_worker_info", "task_create", "task_update", "task_list", "task_get",
     "bg_create", "bg_list", "bg_cancel",
-    "codex_review", "set_timer", "list_timers", "cancel_timer",
+    "set_timer", "list_timers", "cancel_timer",
     "request_approval", "list_approvals", "cancel_approval",
     "outbox_list", "kb_search", "restart_orchestra",
+    "orchestra_tool_call", "orchestra_tool_describe", "read_log_result_page",
+    "skill_search", "skill_get", "skill_papercut", "capsule_run",
 })
 
 
@@ -42,7 +44,7 @@ def canonical_orchestra_tool_name(name: str) -> str | None:
         return None
     import re as _re
     m = _re.fullmatch(
-        r"(?:mcp__orchestra(?:_[0-9a-f]{4,16})?__|mcp_orchestra(?:_[0-9a-f]{4,16})?_|orchestra(?:__|[:._]))([A-Za-z0-9_]+)",
+        r"(?:mcp__orchestra(?:_[0-9a-f]{4,16})*__|mcp_orchestra(?:_[0-9a-f]{4,16})*_|orchestra(?:__|[:._]))([A-Za-z0-9_]+)",
         clean,
     )
     if m and m.group(1) in _ORCHESTRA_MCP_TOOLS:
@@ -68,7 +70,7 @@ def canonical_name(state):
         server = raw["ServerName"].strip()
         tool = raw["ToolName"].strip()
         import re as _re
-        if _re.fullmatch(r"orchestra(?:_[0-9a-f]{4,16})?", server) and tool in _ORCHESTRA_MCP_TOOLS:
+        if _re.fullmatch(r"orchestra(?:_[0-9a-f]{4,16})*", server) and tool in _ORCHESTRA_MCP_TOOLS:
             server = "orchestra"
         return "mcp__"+server+"__"+tool
     if isinstance(state.get("name"),str) and state["name"].strip():

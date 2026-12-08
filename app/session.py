@@ -1636,7 +1636,10 @@ class AgentSession:
                 return
             # The owner may start or stop a turn before the after-turn mailbox drain
             # acquires the lock. Do not turn that replay into an ACP cancel or a wake.
-            if (require_submit and self.is_orchestrator and self.backend_type in TURN_END_HOLD_STRICT_RUNTIMES
+            strict_mailbox = self.backend_type == "antigravity" or (
+                self.is_orchestrator and self.backend_type in TURN_END_HOLD_STRICT_RUNTIMES
+            )
+            if (require_submit and strict_mailbox
                     and (self.status == AgentStatus.RUNNING or self._mailbox_held_after_stop)):
                 raise DeliveryDeferred("mailbox drain requires a turn to end normally")
             if self.status == AgentStatus.RUNNING:
@@ -1759,12 +1762,36 @@ class AgentSession:
                         self._turns.note_turn_end_hold(provenance)
                         return
                 mailbox_id = None
+                durable_acp_steer = False
                 try:
                     backend = await self._ensure_backend()
                     if hold == "flush":
                         await self._turns.steer_turn_end_holds(backend, hold_reason)
                     injected, fact_keys = self._attach_pending_facts(message)
                     turn_id = getattr(backend, "active_turn_id", None)
+                    if not require_submit and self.backend_type == "antigravity" and provenance.origin == "user":
+                        active_tool_turn_id = getattr(backend, "active_tool_turn_id", None)
+                        durable_acp_steer = isinstance(active_tool_turn_id, str) and bool(active_tool_turn_id)
+                    if durable_acp_steer:
+                        from app import mailbox
+
+                        mailbox_id = mailbox.enqueue(
+                            self.name, self.scope, provenance.senders[0], message,
+                            provenance=MessageProvenance(
+                                "user", provenance.senders, "acp_steer_backup_pending", active_tool_turn_id,
+                            ),
+                        )
+
+                        def submitted():
+                            mailbox.mark_delivered([mailbox_id])
+                            self._ack_pending_facts(fact_keys)
+
+                        self._exclude_skillcache_turn("steered")
+                        self._log("status", "message accepted and queued until the current tool batch finishes")
+                        await backend.send(
+                            InjectedMessage(injected, provenance, message_event_id), on_submitted=submitted,
+                        )
+                        return
                     if (
                         self.backend_type == "codex"
                         and provenance.origin not in {"platform", "system"}
@@ -1815,6 +1842,8 @@ class AgentSession:
                         mailbox_id is not None,
                     )
                 except Exception as e:
+                    if durable_acp_steer and mailbox_id is None:
+                        raise
                     if require_submit and mailbox_id is None:
                         raise DeliveryDeferred(f"mid-turn inject failed: {e}") from e
                     logger.warning(f"[{self.name}] mid-turn inject failed, queueing: {e}")
@@ -3818,7 +3847,9 @@ class AgentSession:
             self._turns.cancel_auto_report()
             self._cancel_precompact_timer("interrupt")
             self._manually_interrupted = True
-            if self.is_orchestrator and self.backend_type in TURN_END_HOLD_STRICT_RUNTIMES:
+            if self.backend_type == "antigravity" or (
+                self.is_orchestrator and self.backend_type in TURN_END_HOLD_STRICT_RUNTIMES
+            ):
                 self._mailbox_held_after_stop = True
             if getattr(self, "_restart_cut_pending", False):
                 from app.db import acknowledge_restart_cut_turns

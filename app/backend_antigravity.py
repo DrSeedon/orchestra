@@ -954,6 +954,7 @@ class AntigravityBackend:
         self._steer_queue = []
         self._steer_event = None
         self._tool_idle_event = None
+        self._tool_settle_at = 0.0
         self._accepting_steer = False
 
     @property
@@ -1104,9 +1105,57 @@ class AntigravityBackend:
         if tools is None:
             return False
         return any(
-            state.get("status") not in {"completed", "failed"}
+            state.get("status") not in {"completed", "failed", "cancelled"}
             for state in tools.states.values()
         )
+
+    @property
+    def active_tool_turn_id(self) -> str | None:
+        if self._accepting_steer and (
+            self._has_open_tool() or self._tool_settle_at > asyncio.get_running_loop().time()
+        ):
+            return self._turn_id
+        return None
+
+    def _reset_tool_step(self, step_index):
+        from app.acp_tools import ToolReducer
+        from app.antigravity_acp import _timeout_seconds
+
+        self._tools = ToolReducer()
+        self._tool_step_index = step_index
+        self._tool_idle_event = asyncio.Event()
+        self._tool_idle_event.set()
+        self._post_tool_phase_event = asyncio.Event()
+        self._tool_settle_seconds = _timeout_seconds("ORCHESTRA_ACP_TOOL_BATCH_SETTLE_MS", 400) / 1000
+        self._tool_settle_at = 0.0
+
+    async def _wait_for_steer_boundary(self, prompt_task, deadline, not_before):
+        loop = asyncio.get_running_loop()
+        while not prompt_task.done():
+            now = loop.time()
+            if now >= deadline:
+                break
+            ready_at = max(not_before, self._tool_settle_at)
+            if self._has_open_tool():
+                event = self._tool_idle_event
+                timeout = deadline - now
+            elif now >= ready_at:
+                return True
+            else:
+                # The phase update can happen before the last parallel tool frame.
+                # Keep the quiet period even when generation has already resumed.
+                timeout = min(deadline, ready_at) - now
+                event = None if self._post_tool_phase_event.is_set() else self._post_tool_phase_event
+            if event is None:
+                await asyncio.wait({prompt_task}, timeout=timeout)
+            else:
+                waiter = asyncio.create_task(event.wait())
+                try:
+                    await asyncio.wait({prompt_task, waiter}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+        return False
 
     def _fail_pending_steers(self, error: BaseException) -> None:
         while self._steer_queue:
@@ -1128,7 +1177,7 @@ class AntigravityBackend:
         self._steer_queue.append({"text": message})
         self._steer_event.set()
 
-    async def send(self, message, *, before_submit=None):
+    async def send(self, message, *, before_submit=None, on_submitted=None):
         from app.antigravity_acp import AcpSessionError, ensure_interactive_input
         from app.provider_safety import get_antigravity_cooldown
         from app.session_state import DeliveryDeferred
@@ -1156,6 +1205,7 @@ class AntigravityBackend:
             self._steer_queue.append({
                 "text": msg_text,
                 "before_submit": before_submit,
+                "on_submitted": on_submitted,
                 "future": steer_fut,
                 "explicit": msg_explicit,
                 "event_id": msg_event_id,
@@ -1176,8 +1226,7 @@ class AntigravityBackend:
         self._stream_finished = False
         self._steer_queue = []
         self._steer_event = asyncio.Event()
-        self._tool_idle_event = asyncio.Event()
-        self._tool_idle_event.set()
+        self._reset_tool_step(0)
         self._accepting_steer = True
         self._turn_id = uuid.uuid4().hex
         self._segment = None
@@ -1186,8 +1235,6 @@ class AntigravityBackend:
         self._turn_thinking_chars = 0
         self._turn_tool_calls = 0
         self._turn_start_seven_day_pct = None if self._relay_spec else _current_seven_day_utilization(self.model)
-        from app.acp_tools import ToolReducer
-        self._tools = ToolReducer()
         initial_fut = asyncio.get_running_loop().create_future()
         initial_fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
         self._before_submit = before_submit
@@ -1196,6 +1243,7 @@ class AntigravityBackend:
         initial_entry = {
             "text": msg_text,
             "before_submit": before_submit,
+            "on_submitted": on_submitted,
             "future": initial_fut,
             "explicit": msg_explicit,
             "event_id": msg_event_id,
@@ -1255,6 +1303,8 @@ class AntigravityBackend:
         if kind in {"agent_message_chunk","agent_thought_chunk"} and content.get("type")=="text":
             text=content.get("text")
             if not isinstance(text,str):return
+            if getattr(self, "_tool_settle_at", 0) and not self._has_open_tool():
+                self._post_tool_phase_event.set()
             target="text" if kind=="agent_message_chunk" else "thinking"
             if self._segment is not None and self._segment[0]!=target:self._flush_segment()
             if self._segment is None:
@@ -1294,7 +1344,9 @@ class AntigravityBackend:
                 if "acp_error_text" in meta:
                     meta["acp_error_text"] = self._redact(meta["acp_error_text"])
                 meta["native_tool_call_id"]=meta["tool_use_id"]
-                meta["tool_use_id"]="acp:"+str(self.session_id)+":"+self._turn_id+":"+meta["tool_use_id"]
+                step = getattr(self, "_tool_step_index", 0)
+                tool_id = f"{step}:{meta['tool_use_id']}" if step else meta["tool_use_id"]
+                meta["tool_use_id"]="acp:"+str(self.session_id)+":"+self._turn_id+":"+tool_id
                 meta["item_id"]="acp:"+str(self.session_id)+":"+self._turn_id+":tool:"+str(meta["tool_use_id"])+":"+str(meta["acp_revision"])+":"+event
                 if event == "tool_result" and not meta.get("guard_output_truncated"):
                     from app.harness_guards import result_fingerprint
@@ -1303,8 +1355,10 @@ class AntigravityBackend:
                 meta["raw_input"] = json.loads(self._redact(json.dumps(meta["raw_input"],ensure_ascii=False)))
                 self._queue.put_nowait(AgentEvent(event,self._redact(body),metadata=meta))
             if getattr(self, "_tool_idle_event", None) is not None:
+                self._tool_settle_at = asyncio.get_running_loop().time() + self._tool_settle_seconds
                 if self._has_open_tool():
                     self._tool_idle_event.clear()
+                    self._post_tool_phase_event.clear()
                 else:
                     self._tool_idle_event.set()
 
@@ -1333,7 +1387,8 @@ class AntigravityBackend:
     async def _prepare_mux(self, *, new=False):
         if self._mux.connected and self._mux_lease is not None and not new:
             return
-        self._mux_lease = None
+        if self._mux_lease is not None:
+            await self._disconnect_mux()
         await self._mux.connect()
         servers = []
         for name, config in self.mcp_servers.items():
@@ -1365,6 +1420,10 @@ class AntigravityBackend:
         if token not in self._secrets:
             self._secrets.append(token)
         self._instructions_sent = False
+
+    async def _disconnect_mux(self):
+        self._mux_lease = None
+        await self._mux.disconnect()
 
     async def _mux_permission(self, params):
         from app import native_requests
@@ -1428,7 +1487,8 @@ class AntigravityBackend:
             verify_provider_egress,
         )
         from app.antigravity_acp import AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpSessionError
-        from app.native_requests import bind_session, profile_epoch
+        from app.antigravity_acp import _timeout_seconds, mcp_config_hash
+        from app.native_requests import acp_mcp_credential, bind_session, profile_epoch
         prompt_task = None
         held_session_lock = None
         owns_session_lock = False
@@ -1479,6 +1539,7 @@ class AntigravityBackend:
                         await self._owner.close("recovering uncertain ACP session")
             has_orchestra_mcp = bool(self.app_session_id and "orchestra" in self.mcp_servers)
             mcp_token = ""
+            credential = None
             registered_mcp = False
             async with (nullcontext() if external else self._owner.turn_slot(self)) as authorize_mcp:
                 if external:
@@ -1510,19 +1571,21 @@ class AntigravityBackend:
                         if not self._relay_spec:
                             record_provider_activity("antigravity")
                         replace_session = recovering and self.session_id in self._owner.uncertain_sessions
+                        cwd = Path(self.cwd).resolve()
                         if has_orchestra_mcp:
-                            registration = self._owner.orchestra_mcp_registrations.get(self.session_id)
-                            if registration and registration[0] == self.app_session_id:
-                                mcp_token = registration[1]
-                                if mcp_token not in self._secrets:
-                                    self._secrets.append(mcp_token)
+                            credential_sid = None if replace_session else self.session_id or None
+                            credential = acp_mcp_credential(
+                                self._owner, credential_sid, self.app_session_id,
+                            )
+                            mcp_token = credential.token
+                            if mcp_token not in self._secrets:
+                                self._secrets.append(mcp_token)
+                        servers = self._acp_mcp_servers(mcp_token, replacement=bool(credential and credential.replacement))
+                        config_hash = mcp_config_hash(cwd, servers)
                         if (replace_session or self.session_id not in self._owner.sessions
-                                or (has_orchestra_mcp and not mcp_token)):
-                            if has_orchestra_mcp:
-                                mcp_token = self._new_orchestra_mcp_token()
-                                registered_mcp = True
-                            params = {"cwd": str(Path(self.cwd).resolve()),
-                                      "mcpServers": self._acp_mcp_servers(mcp_token)}
+                                or (self.mcp_servers and self._owner.mux_config_hashes.get(self.session_id) != config_hash)):
+                            registered_mcp = has_orchestra_mcp
+                            params = {"cwd": str(cwd), "mcpServers": servers}
                             method = "session/new"
                             if self.session_id and not replace_session:
                                 caps = self._owner.capabilities.get("sessionCapabilities", {})
@@ -1544,11 +1607,14 @@ class AntigravityBackend:
                                     replace_session = True
                                     method = "session/new"
                                     params.pop("sessionId")
-                                    if has_orchestra_mcp:
-                                        mcp_token = self._new_orchestra_mcp_token()
-                                        params["mcpServers"] = self._acp_mcp_servers(mcp_token)
                             if method == "session/new":
                                 if replace_session:
+                                    if has_orchestra_mcp and credential_sid is not None:
+                                        credential = acp_mcp_credential(self._owner, None, self.app_session_id)
+                                        mcp_token = credential.token
+                                        self._secrets.append(mcp_token)
+                                        params["mcpServers"] = self._acp_mcp_servers(mcp_token, replacement=credential.replacement)
+                                        config_hash = mcp_config_hash(cwd, params["mcpServers"])
                                     fresh_context = self._recovery_context(message, event_id)
                                     held_session_lock.release()
                                     owns_session_lock = False
@@ -1572,11 +1638,15 @@ class AntigravityBackend:
                                 raise AcpError("ACP resumed session ID mismatch")
                             if replace_session and self.session_id in self._owner.uncertain_sessions:
                                 self._owner.recovery_cleanup_needed = True
+                            bind_session(
+                                self._owner, session_id, self.app_session_id, resume=method != "session/new",
+                                require_unbound=method == "session/new",
+                                mcp_credential=credential if method == "session/new" else None,
+                            )
                             self.session_id = session_id
-                            bind_session(self._owner,session_id,self.app_session_id,resume=(method!="session/new"))
                             self._owner.sessions.add(session_id)
-                            if has_orchestra_mcp:
-                                self._owner.orchestra_mcp_registrations[session_id] = (self.app_session_id, mcp_token)
+                            if self.mcp_servers:
+                                self._owner.mux_config_hashes[session_id] = config_hash
                             self._owner.remember_model_state(session_id, result)
                             if method == "session/new":
                                 self._owner.cost_totals[session_id] = 0.0
@@ -1585,23 +1655,27 @@ class AntigravityBackend:
                                 )
                         await self._select_model()
                         if has_orchestra_mcp:
+                            self._owner.orchestra_mcp_registrations[self.session_id] = (self.app_session_id, mcp_token)
                             authorize_mcp()
                         self._cost_baseline = self._owner.cost_totals.get(self.session_id)
                         self._owner.listeners[self.session_id] = self._update
                         self._owner.permission_handlers[self.session_id] = self
-                    mcp_server_name = self._orchestra_mcp_name(mcp_token) if has_orchestra_mcp else None
+                    mcp_server_name = self._orchestra_mcp_name(mcp_token, replacement=credential.replacement) if credential else None
                 if self._steer_event is None:
                     self._steer_event = asyncio.Event()
-                if self._tool_idle_event is None:
-                    self._tool_idle_event = asyncio.Event()
-                    if not self._has_open_tool():
-                        self._tool_idle_event.set()
+                prompt_max_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_MAX_TIMEOUT", 3600)
+                if external:
+                    prompt_max_timeout = self._mux_lease.get("promptMaxTimeout", prompt_max_timeout)
+                else:
+                    prompt_max_timeout = getattr(self._owner, "prompt_max_timeout", prompt_max_timeout)
+                drain_timeout = _timeout_seconds("ORCHESTRA_ACP_STEER_TOOL_DRAIN_TIMEOUT_S", 600)
+                loop = asyncio.get_running_loop()
                 self._accepting_steer = True
                 last_reason = "error"
                 last_result = None
                 step_index = 0
                 mux_logical_id = self._turn_id
-                mux_steered = False
+                steered = False
                 current_batch = [
                     initial_entry if initial_entry is not None else {
                         "text": message,
@@ -1653,7 +1727,7 @@ class AntigravityBackend:
                         self._reported_usage = None
                         batch_ref = current_batch
                         batch_started = False
-                        batch_written = asyncio.get_running_loop().create_future()
+                        batch_written = loop.create_future()
 
                         async def _batch_before_write(items=batch_ref):
                             nonlocal batch_started
@@ -1664,10 +1738,17 @@ class AntigravityBackend:
                             batch_started = True
 
                         def _batch_on_written(items=batch_ref):
-                            if not batch_written.done():
-                                batch_written.set_result(None)
+                            if batch_written.done():
+                                return
+                            batch_written.set_result(loop.time())
                             self._instructions_sent = True
                             for item in items:
+                                callback = item.get("on_submitted")
+                                if callback is not None:
+                                    try:
+                                        callback()
+                                    except Exception as exc:
+                                        logger.warning("ACP submission acknowledgement failed (%s)", type(exc).__name__)
                                 fut = item.get("future")
                                 if fut is not None:
                                     if not fut.done():
@@ -1679,16 +1760,16 @@ class AntigravityBackend:
 
                         step_id = f"{self._turn_id}:{step_index}"
                         if external:
-                            prompt = self._mux_prompt(blocks, mux_logical_id, step_id, mux_steered,
+                            prompt = self._mux_prompt(blocks, mux_logical_id, step_id, steered,
                                                       current_batch[0].get("origin", origin),
                                                       _batch_before_write, _batch_on_written)
                         else:
                             prompt = self._owner.request("session/prompt", {
                                 "sessionId": self.session_id, "prompt": blocks},
                                 before_write=_batch_before_write, on_written=_batch_on_written,
-                                steered=step_index > 0)
+                                steered=steered)
                         prompt_task = asyncio.create_task(prompt)
-                        mux_steered = False
+                        steered = False
                         cancelled_step = False
                         try:
                             if not self._steer_queue:
@@ -1703,41 +1784,48 @@ class AntigravityBackend:
                             if self._steer_queue and not prompt_task.done() and not batch_written.done():
                                 await asyncio.wait({prompt_task, batch_written}, return_when=asyncio.FIRST_COMPLETED)
 
-                            if self._steer_queue and not prompt_task.done():
-                                # Brief grace for an open tool call to finish before issuing session/cancel.
-                                if self._has_open_tool() and self._tool_idle_event is not None:
-                                    tool_waiter = asyncio.create_task(self._tool_idle_event.wait())
-                                    try:
-                                        await asyncio.wait({prompt_task, tool_waiter}, timeout=3.0, return_when=asyncio.FIRST_COMPLETED)
-                                    finally:
-                                        if not tool_waiter.done():
-                                            tool_waiter.cancel()
-                                        await asyncio.gather(tool_waiter, return_exceptions=True)
-
-                            if not prompt_task.done():
-                                self._flush_segment()
+                            deadline = loop.time()
+                            if batch_written.done():
+                                deadline = min(deadline + drain_timeout, batch_written.result() + prompt_max_timeout)
+                            not_before = 0.0
+                            while self._steer_queue and await self._wait_for_steer_boundary(prompt_task, deadline, not_before):
                                 from app.native_requests import cancel_turn
-                                cancel_turn(self._mux if external else self._owner, self._turn_id)
-                                await asyncio.sleep(0)
+
+                                def ready():
+                                    if (prompt_task.done() or self._has_open_tool()
+                                            or loop.time() < self._tool_settle_at or loop.time() >= deadline):
+                                        return False
+                                    self._flush_segment()
+                                    cancel_turn(self._owner, self._turn_id)
+                                    return True
+
                                 try:
                                     async with asyncio.timeout(_steer_cancel_settle_s()):
                                         if external:
-                                            ack = await self._mux.cancel_turn(self.session_id, step_id)
-                                            mux_steered = ack.get("submitted") is True
+                                            ack = await self._mux.cancel_turn(self.session_id, step_id, soft=True)
+                                            if ack.get("deferred") is True:
+                                                not_before = loop.time() + self._tool_settle_seconds
+                                                continue
+                                            steered = ack.get("submitted") is True
+                                            if steered:
+                                                self._flush_segment()
+                                                cancel_turn(self._mux, self._turn_id)
                                         else:
-                                            await self._owner.notify("session/cancel", {"sessionId": self.session_id})
-                                        result = await asyncio.shield(prompt_task)
+                                            if not await self._owner.cancel_prompt_at_tool_boundary(self.session_id, ready):
+                                                not_before = loop.time() + self._tool_settle_seconds
+                                                continue
+                                            steered = True
+                                        await asyncio.shield(prompt_task)
                                 except Exception as exc:
-                                    if not prompt_task.done():
-                                        if external:
-                                            await self._mux.disconnect()
-                                        else:
-                                            self._owner.quarantine_session(self.session_id)
+                                    if external:
+                                        await self._disconnect_mux()
+                                    elif not prompt_task.done():
+                                        self._owner.quarantine_session(self.session_id)
                                     if isinstance(exc, TimeoutError):
                                         raise AcpSessionError("ACP steer cancellation unconfirmed") from None
                                     raise
-                            else:
-                                result = await asyncio.shield(prompt_task)
+                                break
+                            result = await asyncio.shield(prompt_task)
                         except asyncio.CancelledError:
                             self._interrupted = True
                             self._accepting_steer = False
@@ -1760,7 +1848,7 @@ class AntigravityBackend:
                                 except (Exception, asyncio.CancelledError):
                                     if not prompt_task.done():
                                         if external:
-                                            await self._mux.disconnect()
+                                            await self._disconnect_mux()
                                         elif not batch_written.done():
                                             # An unconfirmed pipe write can block all sessions.
                                             await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
@@ -1848,7 +1936,8 @@ class AntigravityBackend:
                             self._steer_queue.clear()
                             self._steer_event.clear()
                             step_index += 1
-                            if external and not mux_steered:
+                            self._reset_tool_step(step_index)
+                            if external and not steered:
                                 # The preceding native step ended before cancel arrived.
                                 mux_logical_id = uuid.uuid4().hex
                             continue
@@ -1935,8 +2024,7 @@ class AntigravityBackend:
         except Exception as exc:
             self._accepting_steer = False
             if external and (self._mux_lease is None or isinstance(exc, MuxRefused)):
-                await self._mux.disconnect()
-                self._mux_lease = None
+                await self._disconnect_mux()
             raw_exc = str(exc)
             is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_exc, model=self.model)
             if is_quota:
@@ -1991,21 +2079,12 @@ class AntigravityBackend:
             self._stream_finished = True
             self._queue.put_nowait(None)
 
-    def _new_orchestra_mcp_token(self):
-        token = uuid.uuid4().hex
-        self._secrets.append(token)
-        return token
+    def _orchestra_mcp_name(self, token, *, replacement=False):
+        from app.native_requests import orchestra_mcp_name
 
-    def _orchestra_mcp_name(self, token):
-        # Keep the 12-hex suffix derived from app_session_id so resumed ACP
-        # conversations match their original session/new server entry instead of
-        # mounting a duplicate orchestra_<hash> server and overflowing the Eager
-        # MCP tool schema budget.
-        seed = getattr(self, "app_session_id", "") or token
-        suffix = hashlib.sha256(seed.encode()).hexdigest()[:12]
-        return f"orchestra_{suffix}"
+        return orchestra_mcp_name(getattr(self, "app_session_id", ""), token, replacement=replacement)
 
-    def _acp_mcp_servers(self, mcp_token=""):
+    def _acp_mcp_servers(self, mcp_token="", *, replacement=False):
         servers = []
         for name, config in self.mcp_servers.items():
             if "command" not in config:
@@ -2021,7 +2100,7 @@ class AntigravityBackend:
                 if getattr(self, "app_session_id", ""):
                     if not mcp_token:
                         raise ValueError("ACP MCP registration requires an instance token")
-                    name = self._orchestra_mcp_name(mcp_token)
+                    name = self._orchestra_mcp_name(mcp_token, replacement=replacement)
                     env_dict = {**env_dict, ACP_MCP_TOKEN_ENV: mcp_token}
                     args_in.append("--require-active-acp-turn")
                 _scope = str(env_dict.get("ORCHESTRA_SCOPE") or "").strip()
@@ -2037,7 +2116,7 @@ class AntigravityBackend:
             args = [config["command"], *args_in] if clean else args_in
             servers.append({"name": name, "command": command,
                 "args": args, "env": [
-                    {"name": key, "value": str(value)} for key, value in env_dict.items()]})
+                    {"name": key, "value": str(value)} for key, value in sorted(env_dict.items())]})
         return servers
 
     async def events(self):

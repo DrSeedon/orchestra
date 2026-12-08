@@ -4,7 +4,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app import acp_tools, backend_antigravity as agy, db, mailbox, runtime_registry
@@ -75,6 +75,12 @@ class _FakeSteerOwner:
             fut = self.step_futures.get(idx)
             if fut and not fut.done():
                 fut.set_result({"stopReason": "cancelled", "usage": {"input_tokens": 100, "output_tokens": 20}})
+
+    async def cancel_prompt_at_tool_boundary(self, sid, ready):
+        if not ready():
+            return False
+        await self.notify("session/cancel", {"sessionId": sid})
+        return True
 
     async def request(self, method, params, *, before_write=None, on_written=None, steered=False):
         if method == "session/prompt":
@@ -508,3 +514,187 @@ async def test_quarantined_session_recovers_on_verified_child_report(stand, monk
     await wait_prompt(stand, 2)
     assert backend._task is not None and not backend._task.done()  # prompt started, no recovery error
     await backend.interrupt()
+
+
+@pytest.fixture
+def tool_steer_backend(monkeypatch):
+    from app import native_requests, provider_safety
+
+    monkeypatch.setattr(provider_safety, "verify_provider_egress", AsyncMock())
+    monkeypatch.setattr(provider_safety, "record_provider_activity", lambda *_: None)
+    monkeypatch.setattr(native_requests, "profile_epoch", lambda _h: 1)
+    owner = _FakeSteerOwner()
+    return owner, _make_backend(owner)
+
+
+def update_tool(backend, tool_id, status, *, start=False):
+    backend._update({
+        "sessionUpdate": "tool_call" if start else "tool_call_update",
+        "toolCallId": tool_id, "name": "run_command", "status": status,
+    })
+
+
+async def start_tool_turn(owner, backend):
+    await backend.send(InjectedMessage("initial", USER, "first"))
+    await backend.wait_for_submission()
+    await owner.step_started.setdefault(0, asyncio.Event()).wait()
+    update_tool(backend, "t1", "in_progress", start=True)
+
+
+@pytest.mark.asyncio
+async def test_long_tool_and_late_parallel_frames_delay_steer(tool_steer_backend, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_ACP_TOOL_BATCH_SETTLE_MS", "150")
+    owner, backend = tool_steer_backend
+    async with asyncio.timeout(7):
+        await start_tool_turn(owner, backend)
+        await backend.send(InjectedMessage("next", USER, "steer"))
+        await asyncio.sleep(3.1)
+        assert owner.cancels == 0
+        update_tool(backend, "t1", "completed")
+        backend._update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "next"}})
+        await asyncio.sleep(.075)
+        update_tool(backend, "t2", "pending", start=True)
+        update_tool(backend, "t2", "completed")
+        # t2 opens and closes before the original settle window expires.
+        await asyncio.sleep(.10)
+        assert owner.cancels == 0
+        update_tool(backend, "t3", "in_progress", start=True)
+        await asyncio.sleep(.16)
+        assert owner.cancels == 0
+        update_tool(backend, "t3", "cancelled")
+        await backend.wait_for_submission()
+        assert owner.cancels == 1
+        assert backend._tools.states == {}
+        owner.step_futures[1].set_result({"stopReason": "end_turn"})
+        await backend._task
+
+
+@pytest.mark.asyncio
+async def test_drain_cap_waits_for_natural_terminal_without_cancel(tool_steer_backend, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_ACP_STEER_TOOL_DRAIN_TIMEOUT_S", ".03")
+    owner, backend = tool_steer_backend
+    async with asyncio.timeout(2):
+        await start_tool_turn(owner, backend)
+        await backend.send(InjectedMessage("next", USER, "steer"))
+        await asyncio.sleep(.08)
+        assert owner.cancels == 0
+        # Terminal can arrive without a last tool update. The next step is clean.
+        owner.step_futures[0].set_result({"stopReason": "end_turn"})
+        await backend.wait_for_submission()
+        assert backend._tools.states == {} and owner.cancels == 0
+        owner.step_futures[1].set_result({"stopReason": "end_turn"})
+        await backend._task
+
+
+@pytest.mark.asyncio
+async def test_explicit_interrupt_immediately_cancels_open_tool(tool_steer_backend):
+    owner, backend = tool_steer_backend
+    await start_tool_turn(owner, backend)
+    await backend.send(InjectedMessage("next", USER, "steer"))
+    assert await asyncio.wait_for(backend.interrupt(), .5)
+    assert owner.cancels == 1 and len(owner.prompts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_before_submit", [False, True])
+async def test_open_tool_user_ack_and_mailbox_recovery(tool_steer_backend, tmp_path, fail_before_submit):
+    from app.session import AgentSession, AgentStatus
+
+    db.init_db()
+    owner, backend = tool_steer_backend
+    session = AgentSession(id="test-acp", name="test-acp", scope=str(tmp_path), cwd=str(tmp_path),
+                           backend_type="antigravity", model="antigravity/gemini-4-neon-high")
+    session.status = AgentStatus.RUNNING
+    session._ensure_backend = AsyncMock(return_value=backend)
+    session._log = MagicMock()
+    async with asyncio.timeout(3):
+        await start_tool_turn(owner, backend)
+        await asyncio.wait_for(session.send("owner follow-up", provenance=USER), .5)
+        queued, = mailbox.pending(session.name, session.scope)
+        assert queued["body"] == "owner follow-up"
+        assert queued["provenance"].subtype == "acp_steer_backup_pending"
+        assert queued["provenance"].ref == backend.active_tool_turn_id
+        assert any("message accepted" in args[1] for args, _ in session._log.call_args_list)
+        assert not mailbox.cancel(queued["id"], session.name, session.scope)
+        assert owner.cancels == 0 and len(owner.prompts) == 1
+
+        if not fail_before_submit:
+            update_tool(backend, "t1", "completed")
+            backend._update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}})
+            owner.step_futures[0].set_result({"stopReason": "end_turn"})
+            await backend.wait_for_submission()
+            assert mailbox.pending(session.name, session.scope) == []
+            assert owner.cancels == 0 and len(owner.prompts) == 2
+            owner.step_futures[1].set_result({"stopReason": "end_turn"})
+            await backend._task
+        else:
+            owner.step_futures[0].set_exception(AcpSessionError("synthetic failure before steer write"))
+            await backend._task
+            assert (session.name, session.scope) in mailbox.stale_turn_end_hold_recipients(0)
+            session.send = AsyncMock(return_value=("turn", "recovery", False))
+            await session._turns._deliver_mailbox(mailbox.claim(session.name, session.scope))
+            args, kwargs = session.send.call_args
+            assert "owner follow-up" in args[0] and kwargs["require_submit"] and kwargs["chat_text"] == ""
+            assert mailbox.pending(session.name, session.scope) == []
+
+
+@pytest.mark.asyncio
+async def test_receipt_waits_for_actual_steer_submission(tool_steer_backend, tmp_path):
+    from app.session import AgentSession, AgentStatus
+
+    db.init_db()
+    owner, backend = tool_steer_backend
+    session = AgentSession(id="receipt-target", name="receipt-target", scope=str(tmp_path), cwd=str(tmp_path),
+                           backend_type="antigravity", model="antigravity/gemini-4-neon-high")
+    session.status = AgentStatus.RUNNING
+    session._ensure_backend = AsyncMock(return_value=backend)
+    session._log = MagicMock()
+    order = []
+    delivery = SimpleNamespace(allow_running=True, dispatched=False,
+                               mark_running_steer=MagicMock(), mark_unknown=AsyncMock())
+
+    async def before_submit():
+        order.append("dispatching")
+        delivery.dispatched = True
+
+    async def mark_submitted(**_):
+        order.append("submitted")
+
+    delivery.before_submit = before_submit
+    delivery.mark_submitted = mark_submitted
+    async with asyncio.timeout(3):
+        await start_tool_turn(owner, backend)
+        sending = asyncio.create_task(session.send("delivery message", provenance=USER, delivery=delivery))
+        await backend._steer_event.wait()
+        assert order == [] and not sending.done()
+        assert mailbox.pending(session.name, session.scope) == []
+        update_tool(backend, "t1", "completed")
+        owner.step_futures[0].set_result({"stopReason": "end_turn"})
+        await sending
+        assert order == ["dispatching", "submitted"] and owner.cancels == 0
+        delivery.mark_running_steer.assert_called_once()
+        delivery.mark_unknown.assert_not_awaited()
+        owner.step_futures[1].set_result({"stopReason": "end_turn"})
+        await backend._task
+
+
+@pytest.mark.parametrize("is_orchestrator", [False, True])
+def test_antigravity_defers_background_and_platform_input(is_orchestrator):
+    turns = TurnManager(SimpleNamespace(backend_type="antigravity", is_orchestrator=is_orchestrator))
+    for provenance in (
+        MessageProvenance("background_task", ("job",), "completed"),
+        MessageProvenance("platform", ("Orchestra",), "bug_report"),
+        MessageProvenance("platform", ("Orchestra",), "message_delivery_failed"),
+        MessageProvenance("platform", ("Orchestra",), "timer"),
+    ):
+        assert turns.turn_end_hold(provenance) == ("hold", "")
+    assert turns.turn_end_hold(USER) == (None, "")
+    assert turns.turn_end_hold(MessageProvenance("agent", ("parent",)), message_kind="blocked") == (None, "")
+
+
+def test_duplicate_mcp_names_normalize_to_current_tools():
+    server = "orchestra_123456789abc_1234abcd"
+    for name in ("send_message", "capsule_run", "skill_get", "orchestra_tool_call", "read_log_result_page"):
+        expected = f"mcp__orchestra__{name}"
+        assert acp_tools.canonical_orchestra_tool_name(f"mcp_{server}_{name}") == expected
+        assert acp_tools.canonical_name({"rawInput": {"ServerName": server, "ToolName": name}}) == expected

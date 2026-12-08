@@ -93,15 +93,19 @@ async def vendor(monkeypatch, tmp_path):
     monkeypatch.setattr(acp_mux, "record_provider_activity", lambda _: None)
     monkeypatch.setattr(acp_mux, "profile_epoch", lambda _: "epoch")
     monkeypatch.setattr(native_requests, "profile_epoch", lambda _: "epoch")
-    monkeypatch.setattr(acp_mux, "bind_session", bind_test_sessions())
     monkeypatch.setattr("app.models.is_provider_disabled", lambda _: False)
     monkeypatch.setattr(owner_class, "_check_settings", lambda self: None)
     monkeypatch.setattr(owner_class, "start", lambda self: fake.start(self))
     monkeypatch.setattr(owner_class, "request", lambda self, *a, **k: fake.request(self, *a, **k))
     monkeypatch.setattr(owner_class, "notify", lambda self, *a: fake.notify(self, *a))
 
-    async def write(owner, frame):
-        fake.replies.put_nowait(frame)
+    async def write(owner, frame, *, before_write=None):
+        if before_write is not None:
+            await before_write()
+        if frame.get("method") == "session/cancel":
+            await fake.notify(owner, "session/cancel", frame["params"])
+        else:
+            fake.replies.put_nowait(frame)
 
     async def close(owner, reason):
         owner.failure = reason
@@ -118,17 +122,6 @@ async def vendor(monkeypatch, tmp_path):
             yield fake, socket_home / home.name
         finally:
             await antigravity_acp.shutdown_profiles()
-
-
-def bind_test_sessions():
-    bindings = {}
-
-    def bind(owner, sid, app_id, *, resume=False, require_unbound=False):
-        if (resume and bindings.get(sid) != app_id) or (require_unbound and sid in bindings):
-            raise antigravity_acp.AcpSessionError("wrong durable owner")
-        bindings[sid] = app_id
-
-    return bind
 
 
 class Client:
@@ -461,7 +454,7 @@ async def test_resume_rejects_foreign_or_unsettled_sid(vendor):
             assert "error" in await client.call("session/prepare", appSessionId="foreign", **req)
             attached = await client.prepare(home, resumeSessionId=sid)
             assert attached["status"] == "attached"
-            assert attached["mcpGrantToken"] != prepared["mcpGrantToken"]
+            assert attached["mcpGrantToken"] == prepared["mcpGrantToken"]
         step = ("orch", "logical", "previous-step", prepared["generation"])
         acp_mux._record_step(home, "epoch", sid, step)
         with pytest.raises(antigravity_acp.AcpSessionError, match="already submitted"):
