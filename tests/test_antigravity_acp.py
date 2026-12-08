@@ -917,3 +917,34 @@ async def test_acp_reasoning_reset_does_not_repeat_primary_tokens_or_cost(stand)
     assert (second["input_tokens"], second["output_tokens"], second["reasoning_tokens"]) == (0, 0, 3)
     assert second["cache_read"] == 0
     assert second["cost_usd"] == 0 and not second["cost_unaccounted"]
+
+
+@pytest.mark.asyncio
+async def test_direct_mcp_registration_survives_native_process_restart(stand, monkeypatch):
+    from app import acp_mux, db
+    from app.mcp_proof import ACP_MCP_TOKEN_ENV
+
+    db.init_db()
+    monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "0")
+    first = stand.backend()
+    first.app_session_id = "persistent-app"
+    assert end(await turn(first, "first")).metadata["ok"]
+    sid = first.session_id
+    attached = stand.backend(resume=sid)
+    attached.app_session_id = first.app_session_id
+    assert end(await turn(attached, "reattach")).metadata["ok"]
+    assert [row["method"] for row in stand.trace() if row["method"] in {"session/new", "session/resume"}] == ["session/new"]
+
+    await acp.shutdown_profiles()
+    restarted = stand.backend(resume=sid)
+    restarted.app_session_id = first.app_session_id
+    assert end(await turn(restarted, "restart")).metadata["ok"]
+    created, resumed = [row for row in stand.trace() if row["method"] in {"session/new", "session/resume"}]
+    assert created["pid"] != resumed["pid"]
+    assert resumed["params"]["sessionId"] == sid
+    assert created["params"]["mcpServers"] == resumed["params"]["mcpServers"]
+    token = next(item["value"] for item in created["params"]["mcpServers"][0]["env"]
+                 if item["name"] == ACP_MCP_TOKEN_ENV)
+    assert len(token) == 64
+    # The mux and direct paths both load the native credential from its binding.
+    assert acp_mux.acp_mcp_credential(restarted._owner, sid, first.app_session_id).token == token

@@ -31,9 +31,12 @@ if __name__ == "__main__":
 from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_acp_mux_enabled
 from app.backend_antigravity import _cumulative_value
 from app.antigravity_acp import (
-    AcpCancelledAfterDeadline, AcpError, AcpRPCRejected, AcpSessionError, cached_profile, get_profile, select_model,
+    AcpCancelledAfterDeadline, AcpError, AcpRPCRejected, AcpSessionError, cached_profile, get_profile,
+    _timeout_seconds, mcp_config_hash, select_model,
 )
-from app.native_requests import bind_session, profile_epoch
+from app.native_requests import (
+    acp_legacy_proof_available, acp_mcp_credential, bind_session, orchestra_mcp_name, profile_epoch,
+)
 from app.provider_safety import record_provider_activity, verify_provider_egress
 
 logger = logging.getLogger(__name__)
@@ -172,7 +175,7 @@ def _model_request(model, effort):
     return model, wanted
 
 
-def _orchestra_mcp_servers(configs, app_sid, token):
+def _orchestra_mcp_servers(configs, app_sid, token, *, replacement=False):
     from app.mcp_proof import ACP_MCP_TOKEN_ENV
 
     if not isinstance(configs, list) or len(configs) > 32:
@@ -217,7 +220,7 @@ def _orchestra_mcp_servers(configs, app_sid, token):
             for key, flag in (("ORCHESTRA_SCOPE", "--scope"), ("WORKER_NAME", "--sender")):
                 if env.get(key):
                     args.append(f"{flag}={env[key]}")
-            mcp_name = name = "orchestra_" + hashlib.sha256(app_sid.encode()).hexdigest()[:12]
+            mcp_name = name = orchestra_mcp_name(app_sid, token, replacement=replacement)
             from app.mcp_proof import PROOF_ENV, issue_mcp_proof
 
             extra = {
@@ -250,6 +253,7 @@ def _orchestra_mcp_servers(configs, app_sid, token):
             "name": name, "command": command, "args": args, "env": {},
         }])[0]
         server["env"].extend({"name": k, "value": v} for k, v in extra.items())
+        server["env"].sort(key=lambda entry: entry["name"])
         servers.append(server)
     return servers, mcp_name
 
@@ -616,6 +620,7 @@ class Connection:
         self.version = 1
         self.app_session_id = ""
         self.grant_token = None
+        self.allow_legacy_proof = False
         self.lease_epoch = None
         self.step = {}
         self.unsettled_step = False
@@ -627,9 +632,12 @@ class Connection:
         self.prompt = None
         self.submitted = asyncio.Event()
         self.cancel_sent = False
+        self.tool_settle_at = 0.0
+        self.tool_settle_seconds = _timeout_seconds("ORCHESTRA_ACP_TOOL_BATCH_SETTLE_MS", 400) / 1000
         self.prompt_generation = None
         self.pending = {}
         self.disconnected = False
+        self.retirement = None
         self.closed_session = False
         self.origin = None
         self.steps = 0
@@ -658,8 +666,10 @@ class Connection:
             text = (update.get("content") or {}).get("text")
             if isinstance(text, str):
                 self.turn_output_chars = int(getattr(self, "turn_output_chars", 0) or 0) + len(text)
-        elif kind == "tool_call":
-            self.turn_tool_calls = int(getattr(self, "turn_tool_calls", 0) or 0) + 1
+        elif kind in {"tool_call", "tool_call_update"}:
+            self.tool_settle_at = asyncio.get_running_loop().time() + self.tool_settle_seconds
+            if kind == "tool_call":
+                self.turn_tool_calls = int(getattr(self, "turn_tool_calls", 0) or 0) + 1
         if kind == "usage_update":
             if isinstance(update.get("used"), (int, float)) and not isinstance(update.get("used"), bool):
                 self.turn_context_used = int(update["used"])
@@ -738,7 +748,7 @@ class Connection:
         if self.fallback and external_acp_mux_enabled():
             raise AcpSessionError("Local ACP fallback is disabled in external mux mode")
         sid, owner_id = self.session_id, self.owner_id
-        cwd, servers = self.cwd, self.servers
+        cwd = self.cwd
         owner = self.owner = get_profile(self.home)
         lock = owner.session_lock(sid) if self.version == 2 and sid is not None else nullcontext()
         async with lock, owner._setup_lock:
@@ -757,6 +767,14 @@ class Connection:
                     raise AcpSessionError("uncertain_session")
                 if sid in owner.mux_leases:
                     raise AcpSessionError("ACP session busy")
+            if self.version == 2:
+                credential = acp_mcp_credential(owner, sid, owner_id)
+                servers, self.mcp_name = _orchestra_mcp_servers(
+                    self.servers, owner_id, credential.token, replacement=credential.replacement,
+                )
+            else:
+                credential = None
+                servers = self.servers
             owner._check_settings()
             if self.fallback:
                 executable = Path.home() / ".local/bin/agy.real"
@@ -766,7 +784,7 @@ class Connection:
             else:
                 await _egress()
                 await owner.start()
-            config_hash = hashlib.sha256(json.dumps([str(cwd), servers], sort_keys=True).encode()).digest()
+            config_hash = mcp_config_hash(cwd, servers)
             status = "attached"
             if sid is None or sid not in owner.sessions or owner.mux_config_hashes.get(sid) != config_hash:
                 native_params = {"cwd": str(cwd), "mcpServers": servers}
@@ -776,7 +794,8 @@ class Connection:
                     sid = result.get("sessionId")
                     if not isinstance(sid, str) or not sid or len(sid) > 256 or sid in owner.sessions:
                         raise AcpSessionError("ACP new session identity invalid")
-                    bind_session(owner, sid, owner_id, require_unbound=True)
+                    bind_session(owner, sid, owner_id, require_unbound=True,
+                                 mcp_credential=credential)
                     owner.usage_totals[sid] = dict.fromkeys(
                         ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"), 0)
                     if self.version == 2:
@@ -800,7 +819,15 @@ class Connection:
             timer = owner.mux_idle_tasks.pop(sid, None)
             if timer:
                 timer.cancel()
-            owner.mux_leases.add(sid)
+            if credential is not None:
+                self.allow_legacy_proof = not credential.replacement and (
+                    credential.legacy_proof or self.mcp_name is None
+                ) and (
+                    acp_legacy_proof_available(owner, sid, owner_id)
+                )
+                owner.orchestra_mcp_registrations[sid] = (owner_id, credential.token)
+                self.grant_token = credential.token
+            owner.mux_leases[sid] = self
             self.session_id = sid
             self.prompt_generation = owner.transport_generation
             if self.version == 1:
@@ -1020,7 +1047,7 @@ class Connection:
 
     def _lease_current(self):
         owner = self.owner
-        return bool(owner and self.session_id in owner.mux_leases and not owner.failure
+        return bool(owner and owner.mux_leases.get(self.session_id) is self and not owner.failure
                     and self.prompt_generation == owner.transport_generation
                     and self.lease_epoch == owner.epoch == profile_epoch(self.home))
 
@@ -1041,25 +1068,25 @@ class Connection:
                 return False
             if hmac.compare_digest(self.grant_token, token):
                 return True
-            # Resumed ACP sessions keep their persisted mcp_stdio process across
-            # restarts (older or absent ORCHESTRA_ACP_MCP_TOKEN). Accept only
-            # when HTTP ingress already verified X-Orchestra-Mcp-Proof for this
-            # exact session_id and the v2 ACP turn is active right now.
-            return bool(proof_verified)
-        return bool(proof_verified)
+        # A first, pre-migration native session may retain a legacy MCP process.
+        # Replacement sessions always require their own credential.
+        return self.allow_legacy_proof and proof_verified
 
     def _revoke_grant(self):
-        if self.grant_token and self.owner.active_orchestra_mcp_sessions.get(self.app_session_id) == self.grant_token:
+        owner = self.owner
+        if (owner and self.grant_token and owner.mux_leases.get(self.session_id) is self
+                and self.prompt_generation == owner.transport_generation
+                and owner.active_orchestra_mcp_sessions.get(self.app_session_id) == self.grant_token):
             # Keep turn_slot's reservation until native terminal or quarantine.
-            self.owner.active_orchestra_mcp_sessions[self.app_session_id] = ""
+            owner.active_orchestra_mcp_sessions[self.app_session_id] = ""
 
     async def prepare(self, params):
         if self.owner is not None:
             raise AcpSessionError("ACP lease already prepared")
         app_sid = _identity(params.get("appSessionId"))
-        if app_sid.startswith("kesha-mux:") or any(
-            conn is not self and conn.app_session_id == app_sid for conn in _active_mux_connections
-        ):
+        prior = [conn for conn in _active_mux_connections
+                 if conn is not self and conn.app_session_id == app_sid]
+        if app_sid.startswith("kesha-mux:") or any(not conn._peer_gone() for conn in prior):
             raise AcpSessionError("ACP application session unavailable")
         sid = params.get("resumeSessionId")
         if sid is not None and (not isinstance(sid, str) or not sid or len(sid) > 256):
@@ -1068,28 +1095,30 @@ class Connection:
         cwd = Path(params["cwd"]).resolve(strict=True)
         if not cwd.is_dir():
             raise AcpSessionError("Invalid ACP working directory")
-        token = uuid.uuid4().hex
-        servers, mcp_name = _orchestra_mcp_servers(params.get("mcpServers", []), app_sid, token)
         self.session_id, self.app_session_id = sid, app_sid
-        self.owner_id, self.cwd, self.servers = app_sid, cwd, servers
+        self.owner_id, self.cwd, self.servers = app_sid, cwd, params.get("mcpServers", [])
         self.origin = "orchestra"
         try:
+            for conn in prior:
+                await conn._retire_v2()
+            if self._peer_gone():
+                raise AcpSessionError("ACP client disconnected before setup")
             await _check_quota(model, standalone=self.standalone)
             status = await self.attach()
             self.lease_epoch = self.owner.epoch
             selected = await self._set_model(model, effort)
-            self.owner.orchestra_mcp_registrations[self.session_id] = (app_sid, token)
-            self.grant_token = token
             caps = self.owner.capabilities
             self.audio_allowed = caps.get("promptCapabilities", {}).get("audio") is True
             return {
                 "sessionId": self.session_id, "model": selected["model"], "effort": selected["effort"],
                 "capabilities": caps, "epoch": self.lease_epoch, "generation": self.prompt_generation,
-                "status": status, "mcpGrantToken": token, "mcpServerName": mcp_name,
+                "status": status, "mcpGrantToken": self.grant_token, "mcpServerName": self.mcp_name,
+                "promptMaxTimeout": self.owner.prompt_max_timeout,
             }
         except BaseException:
             self._detach()
             self.owner = self.session_id = self.prompt_generation = self.lease_epoch = None
+            self.grant_token = None
             self.app_session_id = ""
             raise
 
@@ -1312,6 +1341,7 @@ class Connection:
         self.submitted.clear()
         self.cancel_sent = False
         self.cancel_requested = False
+        self.tool_settle_at = 0.0
         self.prompt = asyncio.create_task(coroutine)
 
     def _admit(self):
@@ -1363,6 +1393,20 @@ class Connection:
             if (params.get("stepId") != self.step.get("stepId")
                     or self.prompt is None or self.prompt.done()):
                 return {"submitted": False}
+            if params.get("soft") is True:
+                if not self.submitted.is_set():
+                    return {"submitted": False, "deferred": True}
+
+                def ready():
+                    if (self.prompt.done() or asyncio.get_running_loop().time() < self.tool_settle_at
+                            or not self._lease_current() or self._peer_gone()):
+                        return False
+                    self.cancel_requested = self.cancel_sent = True
+                    self._cancel_callbacks()
+                    return True
+
+                sent = await self.owner.cancel_prompt_at_tool_boundary(self.session_id, ready)
+                return {"submitted": sent, **({"deferred": True} if not sent else {})}
             self.cancel_requested = True
             self._cancel_callbacks()
             await self.cancel()
@@ -1406,21 +1450,47 @@ class Connection:
         if self.owner is None or self.prompt_generation is None:
             return
         owner, sid = self.owner, self.session_id
-        owner.mux_leases.discard(sid)
-        if self.version == 2 and owner.orchestra_mcp_registrations.get(sid) == (
-            self.app_session_id, self.grant_token
-        ):
-            owner.orchestra_mcp_registrations.pop(sid, None)
-        if not self.fallback and not self.closed_session:
+        if owner.mux_leases.get(sid) is not self:
+            return
+        owner.mux_leases.pop(sid)
+        if not self.fallback and not self.closed_session and self.prompt_generation == owner.transport_generation:
             self.schedule_idle_release()
+
+    def _peer_gone(self):
+        return self.disconnected or self.writer.is_closing() or self.reader.at_eof()
+
+    async def _retire_v2(self):
+        if self.retirement is None:
+            self.disconnected = True
+            self._revoke_grant()
+            self._cancel_callbacks()
+            self.retirement = asyncio.create_task(self._finish_retiring_v2())
+        await asyncio.shield(self.retirement)
+
+    async def _finish_retiring_v2(self):
+        try:
+            if self.setup is not None and not self.setup.done():
+                await asyncio.gather(self.setup, return_exceptions=True)
+            if self.prompt is not None and not self.prompt.done():
+                # AcpProfile keeps an unconfirmed written request quarantined until
+                # its late terminal or transport exit, including its provider slot.
+                await self.cancel()
+                if not self.cancel_requested:
+                    await asyncio.wait({self.prompt}, timeout=3)
+                self.prompt.cancel()
+                await asyncio.gather(self.prompt, return_exceptions=True)
+        finally:
+            self._detach()
 
     def schedule_idle_release(self):
         owner, sid = self.owner, self.session_id
+        generation = self.prompt_generation
+
         async def release():
             await asyncio.sleep(300)
             while owner.mux_idle_tasks.get(sid) is asyncio.current_task():
                 async with owner._setup_lock:
-                    if sid in owner.mux_leases or sid not in owner.sessions:
+                    if generation != owner.transport_generation or sid in owner.mux_leases or sid not in owner.sessions:
                         return
                     if sid not in owner.uncertain_sessions:
                         await owner.release_session(sid)
@@ -1519,7 +1589,7 @@ class Connection:
                         if owner is not None and self.session_id is not None:
                             async with owner._setup_lock:
                                 bind_session(owner, self.session_id, self.owner_id, resume=True)
-                                if self.session_id not in owner.mux_leases or self.owner is owner:
+                                if owner.mux_leases.get(self.session_id) in (None, self):
                                     await owner.release_session(self.session_id)
                         self.closed_session = True
                         result = {}
@@ -1534,14 +1604,10 @@ class Connection:
             pass
         finally:
             self.disconnected = True
-            if self.version == 2:
-                self._revoke_grant()
-                self._cancel_callbacks()
             try:
-                if self.setup is not None and not self.setup.done():
-                    # Let a native setup RPC settle, then release the lease.
-                    await asyncio.shield(self.setup)
-                if self.prompt and not self.prompt.done():
+                if self.version == 2:
+                    await self._retire_v2()
+                elif self.prompt and not self.prompt.done():
                     await self.cancel()
                     try:
                         await asyncio.wait_for(asyncio.shield(self.prompt), 3)

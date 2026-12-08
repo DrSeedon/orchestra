@@ -161,7 +161,7 @@ def cancel(message_id: int, recipient: str, scope: str) -> bool:
                WHERE id = ? AND recipient = ? AND scope = ?
                  AND delivered_at IS NULL AND claimed_at IS NULL
                  AND COALESCE(json_extract(origin_detail, '$.subtype'), '')
-                     NOT IN ('codex_steer_backup', 'codex_steer_backup_pending')
+                     NOT IN ('codex_steer_backup', 'codex_steer_backup_pending', 'acp_steer_backup_pending')
                  AND (origin = 'user' OR origin_detail LIKE '%\"subtype\":\"dashboard\"%')""",
             (time.time(), int(message_id), recipient, scope),
         )
@@ -271,7 +271,7 @@ def release_claim(ids: list[int]) -> None:
 # 02.11: агентский и фоновый вход, который ход оркестратора Codex берёт в конце.
 # Копии получения (`direct_message_recovery`) тоже ждут следующего хода и выдаются вместе.
 _TURN_END_HOLD_SQL = """recipient = ? AND scope = ? AND delivered_at IS NULL
-    AND claimed_at IS NULL AND origin IN ('agent', 'background_task')
+    AND claimed_at IS NULL AND origin IN ('agent', 'background_task', 'platform')
     AND json_extract(origin_detail, '$.subtype')
         IN ('codex_turn_end_hold', 'direct_message_recovery')"""
 
@@ -291,7 +291,8 @@ def stale_turn_end_hold_recipients(older_than: float) -> list[tuple[str, str]]:
         rows = connection.execute(
             """SELECT DISTINCT recipient, scope FROM mailbox
                WHERE delivered_at IS NULL AND claimed_at IS NULL AND created_at <= ?
-                 AND json_extract(origin_detail, '$.subtype') = 'codex_turn_end_hold'""",
+                 AND json_extract(origin_detail, '$.subtype')
+                     IN ('codex_turn_end_hold', 'acp_steer_backup_pending')""",
             (time.time() - older_than,),
         ).fetchall()
     return [(row["recipient"], row["scope"]) for row in rows]

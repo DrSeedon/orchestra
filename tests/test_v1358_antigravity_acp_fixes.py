@@ -19,6 +19,7 @@ import pytest
 from app import acp_mux, antigravity_acp as acp, backend_antigravity as agy, db, message_deliveries
 from app.acp_mux_client import AcpMuxClient, MuxRefused
 from app.events import InjectedMessage, MessageProvenance
+from app.native_requests import bind_session
 from tests.test_acp_mux_v2_daemon_v1349 import MODEL, connect, listener, short_path, vendor  # noqa: F401
 
 USER = MessageProvenance("user", ("owner",))
@@ -132,7 +133,6 @@ async def test_rc1_deadline_cancel_confirmed_result_raises_typed_and_settles_mux
         owner.prompt_idle_timeout = 0.08
         owner.prompt_cancel_timeout = 1.0
         owner._prompt_start_interval = 0.0
-        owner.epoch = "epoch"
         owner.model_states["sid-live"] = {
             "config_id": None, "current": MODEL, "available": {MODEL},
             "thought_config_id": None, "current_thought": None,
@@ -145,20 +145,12 @@ async def test_rc1_deadline_cancel_confirmed_result_raises_typed_and_settles_mux
         monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
         monkeypatch.setattr(acp_mux, "_check_quota", AsyncMock())
         monkeypatch.setattr(acp_mux, "record_provider_activity", lambda _: None)
-        monkeypatch.setattr(acp_mux, "profile_epoch", lambda _: "epoch")
         monkeypatch.setattr("app.models.is_provider_disabled", lambda _: False)
         monkeypatch.setattr("app.provider_safety.get_antigravity_cooldown", lambda: None)
         monkeypatch.setattr(owner, "_check_settings", lambda: None)
         monkeypatch.setattr(owner, "start", AsyncMock())
 
-        bindings = {"sid-live": "app-rc1"}
-
-        def fake_bind(_owner, sid, app_id, *, resume=False, require_unbound=False):
-            if resume and bindings.get(sid) != app_id:
-                raise acp.AcpSessionError("wrong durable owner")
-            bindings[sid] = app_id
-
-        monkeypatch.setattr(acp_mux, "bind_session", fake_bind)
+        bind_session(owner, "sid-live", "app-rc1")
 
         async def respond_on_cancel():
             prompt_msg = await proc.wait_for_method("session/prompt")
@@ -310,7 +302,6 @@ async def test_rc2_late_terminal_in_profile_settles_mux_sqlite_step_row(tmp_path
         owner.prompt_idle_timeout = 0.06
         owner.prompt_cancel_timeout = 0.05
         owner._prompt_start_interval = 0.0
-        owner.epoch = "epoch"
         owner.model_states["sid-live"] = {
             "config_id": None, "current": MODEL, "available": {MODEL},
             "thought_config_id": None, "current_thought": None,
@@ -323,12 +314,11 @@ async def test_rc2_late_terminal_in_profile_settles_mux_sqlite_step_row(tmp_path
         monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
         monkeypatch.setattr(acp_mux, "_check_quota", AsyncMock())
         monkeypatch.setattr(acp_mux, "record_provider_activity", lambda _: None)
-        monkeypatch.setattr(acp_mux, "profile_epoch", lambda _: "epoch")
         monkeypatch.setattr("app.models.is_provider_disabled", lambda _: False)
         monkeypatch.setattr("app.provider_safety.get_antigravity_cooldown", lambda: None)
         monkeypatch.setattr(owner, "_check_settings", lambda: None)
         monkeypatch.setattr(owner, "start", AsyncMock())
-        monkeypatch.setattr(acp_mux, "bind_session", lambda *a, **k: None)
+        bind_session(owner, "sid-live", "app-late")
 
         try:
             async with listener(home, "orchestra"):
@@ -935,7 +925,6 @@ async def test_rc7_concrete_diagnostics_logged_for_eof_unconfirmed_and_sqlite_er
         home2 = sock_root / "profile-sql"
         home2.mkdir(mode=0o700, exist_ok=True)
         owner2 = acp.AcpProfile(home2)
-        owner2.epoch = "epoch"
         owner2.process = SimpleNamespace(returncode=None)
         owner2.sessions.add("sid-sql")
         owner2.capabilities = {"sessionCapabilities": {"resume": {}}}
@@ -950,8 +939,7 @@ async def test_rc7_concrete_diagnostics_logged_for_eof_unconfirmed_and_sqlite_er
         monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
         monkeypatch.setattr(acp_mux, "_check_quota", AsyncMock())
         monkeypatch.setattr(acp_mux, "record_provider_activity", lambda _: None)
-        monkeypatch.setattr(acp_mux, "profile_epoch", lambda _: "epoch")
-        monkeypatch.setattr(acp_mux, "bind_session", lambda *a, **k: None)
+        bind_session(owner2, "sid-sql", "app-sql")
         monkeypatch.setattr(owner2, "_check_settings", lambda: None)
         monkeypatch.setattr(owner2, "start", AsyncMock())
 

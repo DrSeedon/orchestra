@@ -17,10 +17,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app import acp_mux, antigravity_acp, native_requests
-from app.acp_mux_client import AcpMuxClient, MuxTurnEnd
+from app.acp_mux_client import AcpMuxClient, MuxRefused, MuxTurnEnd
 from tests.test_acp_mux_v2_daemon_v1349 import (
     MODEL, OTHER_MODEL, UPDATES, connect, listener, short_path, vendor,
 )
+from tests.test_antigravity_acp import stand
 
 BLOCKS = [{"type": "text", "text": "hello"}]
 
@@ -525,3 +526,129 @@ async def test_standalone_quota_snapshot_refresh_respects_ttl(vendor, monkeypatc
             assert snap2["ts"] == snap1["ts"]
     finally:
         await mux.close()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_steer_disconnect_reaps_old_lease_before_next_prepare(stand, monkeypatch):
+    from app import db
+    from tests.test_antigravity_acp import end, owner_message, wait_prompt
+
+    db.init_db()
+    stand.home.chmod(0o700)
+    monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "1")
+    monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", ".05")
+    monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "2")
+    monkeypatch.setattr(acp_mux, "_native_boundary", lambda: None)
+    monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
+    monkeypatch.setattr(acp_mux, "_check_quota", AsyncMock())
+    monkeypatch.setattr(acp_mux, "record_provider_activity", lambda _: None)
+    entered, finish_cleanup, prepare_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    retire = acp_mux.Connection._finish_retiring_v2
+    prepare = acp_mux.Connection.prepare
+
+    async def delayed_cleanup(conn):
+        if conn.app_session_id == "backend" and conn.cancel_requested:
+            entered.set()
+            await finish_cleanup.wait()
+        await retire(conn)
+
+    async def observed_prepare(conn, params):
+        if entered.is_set():
+            prepare_entered.set()
+        return await prepare(conn, params)
+
+    monkeypatch.setattr(acp_mux.Connection, "_finish_retiring_v2", delayed_cleanup)
+    monkeypatch.setattr(acp_mux.Connection, "prepare", observed_prepare)
+
+    with short_path(stand.home.parent) as root:
+        home = root / stand.home.name
+        async with listener(home, "orchestra"), mux_client(home) as checker:
+            backend = stand.backend()
+            backend.home = home
+            backend.app_session_id = "backend"
+            backend.mcp_servers = {"orchestra": {"command": sys.executable, "args": ["-m", "app.mcp_stdio"]}}
+            try:
+                async with asyncio.timeout(6):
+                    await backend.send(owner_message("IGNORE_CANCEL"))
+                    await backend.wait_for_submission()
+                    await wait_prompt(stand)
+                    old_sid = backend.session_id
+                    old_token = backend._mux_lease["mcpGrantToken"]
+                    owner = acp_mux.cached_profile(home)
+                    old = owner.mux_leases[old_sid]
+                    with pytest.raises(MuxRefused):
+                        await checker.prepare_session(app_session_id="backend", cwd=home, model=backend.model,
+                                                      resume_session_id=old_sid)
+                    assert owner.mux_leases[old_sid] is old
+
+                    await backend.send(owner_message("queued steer"))
+                    events = [event async for event in backend.events()]
+                    assert not end(events).metadata["ok"]
+                    assert any("cancellation unconfirmed" in event.content for event in events if event.type == "error")
+                    assert backend._mux_lease is None and not backend._mux.connected
+                    await entered.wait()
+
+                    await backend.send(owner_message("BLOCK"))
+                    await prepare_entered.wait()
+                    assert not backend._submission.done() and owner.mux_leases[old_sid] is old
+                    finish_cleanup.set()
+                    await backend.wait_for_submission()
+                    await wait_prompt(stand, 2)
+                    assert old_sid in owner.uncertain_sessions and old_sid not in owner.mux_leases
+                    assert backend.session_id != old_sid
+                    assert [row["text"] for row in stand.trace() if row["method"] == "prompt_start"] == ["IGNORE_CANCEL", "BLOCK"]
+                    assert not await checker.check_mcp_grant("backend", old_token, proof_verified=True)
+                    assert not await checker.check_mcp_grant("backend", "", proof_verified=True)
+                    assert await checker.check_mcp_grant("backend", backend._mux_lease["mcpGrantToken"], proof_verified=True)
+                    assert await backend.interrupt()
+            finally:
+                finish_cleanup.set()
+                await backend.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_mux_reattaches_same_config_and_persisted_credential(vendor):
+    from app.mcp_proof import ACP_MCP_TOKEN_ENV
+
+    fake, home = vendor
+    env = {"WORKER_NAME": "worker", "ORCHESTRA_ROLE": "worker", "ORCHESTRA_SCOPE": "/tmp"}
+    server = {"name": "orchestra", "command": sys.executable, "args": ["-m", "app.mcp_stdio"], "env": env}
+    params = {"app_session_id": "stable", "cwd": home, "model": MODEL, "mcp_servers": [server]}
+    async with listener(home, "orchestra"):
+        async with mux_client(home) as client:
+            initial = await client.prepare_session(**params)
+            sid = initial["sessionId"]
+            owner = acp_mux.cached_profile(home)
+            old = owner.mux_leases[sid]
+            config_hash = owner.mux_config_hashes[sid]
+        env_reordered = dict(reversed(list(env.items())))
+        params["mcp_servers"] = [{**server, "env": env_reordered}]
+        params["resume_session_id"] = sid
+        async with mux_client(home) as client, mux_client(home) as checker:
+            attached = await client.prepare_session(**params)
+            assert attached["status"] == "attached"
+            assert attached["mcpGrantToken"] == initial["mcpGrantToken"]
+            assert owner.mux_config_hashes[sid] == config_hash
+            assert not any(method == "session/resume" for method, _ in fake.requests)
+            submitted = asyncio.Event()
+            task = asyncio.create_task(collect(client, sid, "new-connection", on_submitted=submitted.set))
+            await asyncio.wait_for(submitted.wait(), 3)
+            old._revoke_grant()
+            old._detach()
+            assert owner.mux_leases[sid] is not old
+            assert await checker.check_mcp_grant("stable", attached["mcpGrantToken"])
+            fake.finish(sid)
+            await task
+
+    await antigravity_acp.shutdown_profiles()
+    async with listener(home, "orchestra"), mux_client(home) as client:
+        resumed = await client.prepare_session(**params)
+        assert resumed["status"] == "resumed" and resumed["sessionId"] == sid
+        assert len(resumed["mcpGrantToken"]) == 64
+        assert resumed["mcpGrantToken"] == initial["mcpGrantToken"]
+        assert resumed["mcpServerName"] == initial["mcpServerName"]
+        assert acp_mux.cached_profile(home).mux_config_hashes[sid] == config_hash
+    registrations = [params["mcpServers"] for method, params in fake.requests if method in {"session/new", "session/resume"}]
+    created, restarted = registrations
+    assert created == restarted and len(created) == 1
+    assert {item["name"]: item["value"] for item in created[0]["env"]}[ACP_MCP_TOKEN_ENV] == initial["mcpGrantToken"]

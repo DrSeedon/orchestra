@@ -215,8 +215,11 @@ class AcpMuxClient:
         result = await self._rpc("mcp/checkGrant", **params)
         return result.get("active") is True
 
-    async def cancel_turn(self, session_id, step_id):
-        return await self._rpc("session/cancel", sessionId=session_id, stepId=step_id)
+    async def cancel_turn(self, session_id, step_id, *, soft=False):
+        params = {"sessionId": session_id, "stepId": step_id}
+        if soft:
+            params["soft"] = True
+        return await self._rpc("session/cancel", **params)
 
     async def prompt_turn(self, *, session_id, logical_turn_id, step_id, blocks, model, effort=None,
                           origin="interactive", steered=False, before_write=None, on_submitted=None,
