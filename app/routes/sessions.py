@@ -1507,16 +1507,18 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                         bridge_handoff = _target_is_orch
             if kesha_handoff:
                 _target_sid = getattr(_live_target, "id", None) or (_row_target.get("id") if _row_target else None)
-                if _target_sid:
+                if _target_sid and _is_kesha_worker and not _target_is_orch:
                     from app.db import kv_set as _kv_set
                     await asyncio.to_thread(_kv_set, f"kesha_notify:{_target_sid}", "1")
                 if "reply_kesha.py" not in (req.message or ""):
                     _reply_hint = (
-                        "\n\n[Инструкция ответа Кеше: твой итоговый ответ автоматически "
-                        "улетит Кеше в инбокс по завершении хода; если нужно отправить "
-                        "ответ или досыл Кеше напрямую командой, выполни:\n"
+                        "\n\n[Инструкция ответа Кеше: автопуш ходов для оркестраторов отключён. "
+                        "Когда будет готов итоговый результат именно по ЭТОМУ запросу Кеши, "
+                        "отправь Кеше СТРОГО ОДИН финальный ответ командой:\n"
                         f"/home/kesha/orchestra/.venv/bin/python /home/kesha/orchestra/scripts/reply_kesha.py "
-                        f"--sender {name} --message \"<твой ответ>\"]"
+                        f"--sender {name} --message \"<итоговый ответ>\"\n"
+                        "НЕ отправляй в Кешу промежуточные статусы («запустил воркера») и ответы "
+                        "на личные сообщения владельца из TG-топиков.]"
                     )
                     req = req.model_copy(update={"message": (req.message or "") + _reply_hint})
                 provenance = MessageProvenance(
