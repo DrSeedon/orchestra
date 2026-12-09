@@ -222,6 +222,10 @@ async def release_waiting() -> int:
     """
     from app import deps, initial_deliveries, initial_delivery_events, message_deliveries
     from app import report_holds
+    from app.restart_drain import is_draining
+
+    if is_draining(deps.manager):
+        return 0
 
     report_holds.ensure_runner(deps.manager)
 

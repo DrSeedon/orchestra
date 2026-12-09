@@ -163,8 +163,11 @@ async def tick_timers(manager=None, *, now=None):
             addresses.add((row["recipient"],row["scope"]))
             fired += 1
     if manager is not None:
-        import asyncio
-        await asyncio.gather(*(mailbox.wake_recipient(r,s,manager=manager) for r,s in addresses))
+        from app.restart_drain import is_draining
+
+        if not is_draining(manager):
+            import asyncio
+            await asyncio.gather(*(mailbox.wake_recipient(r,s,manager=manager) for r,s in addresses))
     return fired
 
 

@@ -1920,11 +1920,23 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
         # когда сообщение написано, а не только от кого (28.08). Раньше метку получал
         # только он сам, и в ленте нельзя было отличить свежий отчёт от вчерашнего.
         msg = add_user_message_time_prefix(msg)
-        await manager.send(
+        send_result = await manager.send(
             session.id, msg, provenance=provenance,
             **({"message_kind": req.message_kind} if req.message_kind else {}),
         )
         pn = session.parent_name or ""
+        from app.restart_drain import Parked
+
+        if isinstance(send_result, Parked):
+            parked_resp = {
+                "ok": True,
+                "parked": True,
+                "delivery_id": send_result.delivery_id,
+                "parent_name": pn,
+            }
+            if task_state:
+                parked_resp["task"] = task_state
+            return JSONResponse(parked_resp, status_code=202)
         result = {"ok": True, "parent_name": pn}
         if task_state:
             result["task"] = task_state

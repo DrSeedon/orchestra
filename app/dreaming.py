@@ -80,6 +80,10 @@ def _write(path,text):
 
 
 def run_dreaming_pass(manager=None, *,now=None):
+    from app.restart_drain import is_draining
+
+    if is_draining(manager):
+        return {"worker_memories":0,"session_digests":0,"skipped_busy":True,"skipped_draining":True}
     if manager is not None and any(str(getattr(s.status,"value",s.status)) == "running"
                                    for s in manager.sessions.values()):
         return {"worker_memories":0,"session_digests":0,"skipped_busy":True}
@@ -159,6 +163,10 @@ def list_runs(limit=100):
 def start_dreaming_loop(manager):
     import asyncio
     async def run():
+        from app.restart_drain import is_draining
+
+        if is_draining(manager):
+            return
         if manager is not None and any(str(getattr(s.status,"value",s.status)) == "running"
                                        for s in manager.sessions.values()):
             return

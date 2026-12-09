@@ -587,8 +587,10 @@ class SessionManager:
         self._background_cleanup_tasks: set[asyncio.Task] = set()
         # wired callback (set by tg_bridge.start_bridge) — manager does not import tg_bridge
         self.tg_topics_remover: Optional[Callable[[list[str]], Awaitable[dict]]] = None
-        # #220 T2: рестарт закрывает приём новых ходов, пока дренажит уже идущие
-        self.draining = False
+        # #220 T2 / PR-1B: DrainController owns OPEN -> SOFT_DRAIN -> COMMITTING state.
+        from app.restart_drain import DrainController
+
+        self.drain = DrainController(self)
         # #237 T3: sessions this restart attempt already handed to systemd. Objects, not ids:
         # a rollback has to reach their backends, and an abandoned restart may leave them out
         # of `self.sessions`.
@@ -637,6 +639,17 @@ class SessionManager:
         self._restart_wake_tasks.clear()
 
 
+    @property
+    def draining(self) -> bool:
+        return self.drain.is_draining
+
+    @draining.setter
+    def draining(self, value: bool) -> None:
+        if value:
+            self.drain.begin_committing()
+        else:
+            self.drain.reset_to_open()
+
     def begin_drain(self) -> None:
         """Закрыть приём новых ходов. СИНХРОННО — в этом весь смысл.
 
@@ -645,21 +658,12 @@ class SessionManager:
         гейта, успеет присвоить себе RUNNING после того, как дренаж снял снимок
         живых ходов, и попадёт под сигнал как раз тот, кого дренаж защищал.
         """
-        self.draining = True
+        self.drain.begin_committing()
 
     def end_drain(self) -> None:
-        """Открыть приём обратно. Нужен тестам и отменённому рестарту."""
-        was_draining = self.draining
-        self.draining = False
-        if was_draining:
-            try:
-                from app.message_deliveries import resume_queued_message_deliveries
-
-                resume_queued_message_deliveries()
-            except Exception as error:
-                # Admission must reopen even if optional queue metadata is
-                # unavailable. Accepted payloads remain with their durable owner.
-                logger.warning("message delivery wake after drain aborted failed: %s", err_text(error))
+        """Открыть приём обратно. Нужен тестам, отмене soft-drain и отменённому рестарту."""
+        if self.drain.reset_to_open():
+            self.drain.rearm_durable_queues()
 
     def get_session_lock(self, session_id: str) -> asyncio.Lock:
         if session_id not in self._session_locks:
@@ -1294,14 +1298,37 @@ class SessionManager:
         session = self.sessions.get(session_id)
         if not session:
             raise KeyError(f"session not found: {session_id}")
+        origin_key = send_options.pop("origin_key", None)
+        explicit_chat_logged = bool(send_options.pop("chat_logged", False))
+        if origin_key is None and provenance.ref and provenance.subtype in {
+            "limit_wake", "restart_wake",
+        }:
+            origin_key = f"{provenance.subtype}:{session.id}:{provenance.ref}"
 
         async def deliver():
+            from app.restart_drain import DrainingRefused, park_execution
+
             async with self.get_session_lock(session_id):
                 if self.sessions.get(session_id) is not session:
                     raise KeyError(f"session changed before delivery: {session_id}")
                 ensure_hub_worker_allowed(session.model, **hub_worker_context(session))
-                await self._auto_switch_before_delivery(session)
-                return await session.send(message, provenance=provenance, **send_options)
+                try:
+                    await self._auto_switch_before_delivery(session)
+                    return await session.send(message, provenance=provenance, **send_options)
+                except DrainingRefused as refusal:
+                    if (
+                        send_options.get("delivery") is None
+                        and not send_options.get("require_submit", False)
+                    ):
+                        return await park_execution(
+                            session,
+                            message,
+                            provenance=provenance,
+                            chat_logged=bool(refusal.chat_logged or explicit_chat_logged),
+                            origin_key=origin_key,
+                            message_kind=send_options.get("message_kind"),
+                        )
+                    raise
 
         delivery_task = asyncio.create_task(deliver())
         await _wait_owned_task(delivery_task)
@@ -1318,9 +1345,12 @@ class SessionManager:
             raise KeyError(f"session not found: {session_id}")
 
         async def deliver() -> None:
+            from app.restart_drain import admit_execution
+
             async with self.get_session_lock(session_id):
                 if self.sessions.get(session_id) is not session:
                     raise KeyError(f"session changed before delivery: {session_id}")
+                admit_execution(session, kind="new", manager=self)
                 ensure_hub_worker_allowed(session.model, **hub_worker_context(session))
                 await self._auto_switch_before_delivery(session)
                 await session.send(
@@ -1356,13 +1386,17 @@ class SessionManager:
                 )
 
         async def deliver() -> None:
+            from app.restart_drain import admit_execution
+
             async with self.get_session_lock(session_id):
                 if self.sessions.get(session_id) is not session:
                     raise KeyError(f"session changed before delivery: {session_id}")
                 check_generation()
-                from app.session import _refuse_if_draining
-
-                _refuse_if_draining(session)
+                admit_execution(
+                    session,
+                    kind="substep" if getattr(session, "status", None) == AgentStatus.RUNNING else "new",
+                    manager=self,
+                )
                 if provenance.subtype in {"telegram_project_channel", "telegram_project_owner"}:
                     from app.tg_project_channels import session_binding
                     from app.message_deliveries import TargetTaskChangedError
@@ -1700,6 +1734,7 @@ class SessionManager:
             if owner is not None:
                 await owner.release_session(session.session_id)
         self.sessions.pop(session_id, None)
+        self.drain.notify_settled()
         await asyncio.to_thread(self._cleanup_cli_home, session_id)
         if getattr(session, "backend_type", "") == "hub":
             self._schedule_hub_orphan_cleanup()

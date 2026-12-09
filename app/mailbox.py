@@ -68,7 +68,13 @@ async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.0
     task = _wake_tasks.get(key)
     if task is None or task.done():
         async def deliver():
+            from app.restart_drain import is_draining
+
+            if is_draining(manager):
+                return False
             await asyncio.sleep(coalesce_delay_s)
+            if is_draining(manager):
+                return False
             session = manager.get_by_name(recipient, scope)
             if session is None:
                 return False
@@ -79,6 +85,8 @@ async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.0
             ):
                 return False
             session = await manager.ensure_loaded_by_id(session.id)
+            if is_draining(manager):
+                return False  # Return BEFORE claim() so rows stay durable for reopen/boot.
             if (session is None or session.status not in (AgentStatus.IDLE, AgentStatus.WAITING)
                     or getattr(session, "_compacting", False)):
                 return False  # Running turns drain their mailbox at turn end.
@@ -99,6 +107,10 @@ async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.0
 
 async def recover_event_wakes(manager):
     """Retry durable timer/approval/external events after restart or a failed wake."""
+    from app.restart_drain import is_draining
+
+    if is_draining(manager):
+        return
     with db._conn() as connection:
         rows = connection.execute(
             """SELECT DISTINCT recipient, scope FROM mailbox WHERE delivered_at IS NULL

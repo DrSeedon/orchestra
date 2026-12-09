@@ -1,4 +1,4 @@
-"""V-1344: the autonomous restart path never cuts an in-flight turn."""
+"""V-1344 + PR-1B: the autonomous soft-drain restart path never cuts an in-flight turn."""
 
 import asyncio
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 
 from app import db, main as app_main, manager as manager_module, mcp_stdio
+from app.restart_drain import DrainController, DrainState, get_drain_controller
 from app.routes import system
 from tests.test_restart_wake_v1321 import (
     _patch_fast_stagger_sleep,
@@ -22,50 +23,30 @@ OTHER = "seedon-orchestrator"
 REQUEST = {"session_id": "root", "session_name": ROOT, "scope": "/orchestra", "reason": "apply"}
 
 
-class PollClock:
-    """Advance the waiter's monotonic clock only after it reaches a poll boundary."""
-
-    def __init__(self):
-        self.now = 0.0
-        self.sleeps = asyncio.Queue()
-
-    def __getattr__(self, name):
-        return getattr(asyncio, name)
-
-    def get_running_loop(self):
-        return SimpleNamespace(time=lambda: self.now)
-
-    async def sleep(self, delay):
-        if delay != system.RESTART_IDLE_POLL_S:
-            await asyncio.sleep(delay)
-            return
-        tick = asyncio.Event()
-        self.sleeps.put_nowait(tick)
-        await tick.wait()
-
-    async def next_poll(self):
-        return await asyncio.wait_for(self.sleeps.get(), timeout=1)
-
-    def advance(self, tick):
-        self.now += system.RESTART_IDLE_POLL_S
-        tick.set()
-
-
 @pytest_asyncio.fixture
 async def fleet(monkeypatch):
     root = SimpleNamespace(id="root", name=ROOT, status="running", is_busy=False)
     other = SimpleNamespace(id="other", name=OTHER, status="running", is_busy=False)
     mgr = SimpleNamespace(sessions={s.id: s for s in (other, root)}, draining=False)
-    mgr.begin_drain = Mock(side_effect=lambda: setattr(mgr, "draining", True))
-    mgr.end_drain = Mock(side_effect=lambda: setattr(mgr, "draining", False))
-    clock = PollClock()
-    monkeypatch.setattr(system, "asyncio", clock)
+    drain = DrainController(mgr)
+    mgr.drain = drain
+
+    def _begin_drain():
+        mgr.draining = True
+        drain.begin_committing()
+
+    def _end_drain():
+        mgr.draining = False
+        drain.reset_to_open()
+
+    mgr.begin_drain = Mock(side_effect=_begin_drain)
+    mgr.end_drain = Mock(side_effect=_end_drain)
     monkeypatch.setattr(system, "manager", mgr)
-    monkeypatch.setattr(system, "_pending_idle_restart", None)
     monkeypatch.setattr(system, "_pending_restart_wake_id", None)
     monkeypatch.setattr(system, "_restart_tasks", set())
     monkeypatch.setattr(system, "_restart_attempt", 0)
     monkeypatch.setattr(system, "_last_restart_abort", None)
+    monkeypatch.setattr(system, "_force_wake_dispatching", False)
 
     save = Mock(side_effect=lambda payload: payload)
     monkeypatch.setattr(db, "save_restart_orchestra_wake", save)
@@ -85,9 +66,17 @@ async def fleet(monkeypatch):
     monkeypatch.setattr(app_main, "open_mutating_admission", Mock())
     monkeypatch.setattr(app_main, "inflight_mutating_count", lambda: 0)
     try:
-        yield SimpleNamespace(root=root, other=other, mgr=mgr, clock=clock, save=save,
-                              signal=signal, outcome=outcome)
+        yield SimpleNamespace(
+            root=root,
+            other=other,
+            mgr=mgr,
+            drain=drain,
+            save=save,
+            signal=signal,
+            outcome=outcome,
+        )
     finally:
+        drain.reset_to_open()
         tasks = list(system._restart_tasks)
         for task in tasks:
             task.cancel()
@@ -98,35 +87,28 @@ async def arm(reason="apply", **flags):
     return await system._request_wake_restart({**REQUEST, "reason": reason}, **flags)
 
 
-async def all_idle(fleet, tick):
-    fleet.root.status = fleet.other.status = "idle"
-    for _ in range(2):
-        fleet.clock.advance(tick)
-        tick = await fleet.clock.next_poll()
-    return tick  # still one sample short of the quiet deadline
-
-
 @pytest.mark.asyncio
 async def test_default_waits_for_both_orchestrators_and_saves_zero_cut_wake(fleet):
     result = await arm()
-    task = system._pending_idle_restart.task
+    task = fleet.drain.waiter_task
+    assert task is not None
     assert result["status"] == "waiting_for_idle"
+    assert result["state"] == DrainState.SOFT_DRAIN.value
     assert result["busy_agents"] == [ROOT, OTHER]
     assert result["wait_for_idle"] is True
     assert result["reason"] == "apply" and result["armed_at"]
-    tick = await fleet.clock.next_poll()
+
     fleet.other.status = "idle"
+    fleet.drain.notify_settled()
+    await asyncio.sleep(0.02)
     assert "your turn finishes" in (await arm())["message"]
-    fleet.clock.advance(tick)
-    tick = await fleet.clock.next_poll()
-    assert not fleet.mgr.draining
+    assert fleet.drain.state is DrainState.SOFT_DRAIN
     fleet.save.assert_not_called()
     fleet.signal.assert_not_awaited()
 
-    tick = await all_idle(fleet, tick)
-    fleet.save.assert_not_called()
-    fleet.clock.advance(tick)
-    await asyncio.wait_for(task, timeout=1)
+    fleet.root.status = "idle"
+    fleet.drain.notify_settled()
+    await asyncio.wait_for(task, timeout=0.5)
     fleet.save.assert_called_once()
     marker = fleet.save.call_args.args[0]
     assert marker["cut_names"] == marker["cut_ids"] == []
@@ -134,31 +116,26 @@ async def test_default_waits_for_both_orchestrators_and_saves_zero_cut_wake(flee
     assert fleet.outcome.call_args.args[0]["cut_turns"] == 0
     fleet.signal.assert_awaited_once()
     fleet.mgr.begin_drain.assert_called_once()
-    assert system._pending_idle_restart is None
+    assert fleet.drain.waiter_task is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("short_turn", [False, True])
-async def test_activity_during_debounce_resets_quiet_window(fleet, short_turn):
-    await arm()
-    task = system._pending_idle_restart.task
-    tick = await all_idle(fleet, await fleet.clock.next_poll())
-    if short_turn:
-        fleet.other._turn_gen = 1  # already finished before the next poll
-    else:
-        fleet.other.status = "running"
-    fleet.clock.advance(tick)
-    tick = await fleet.clock.next_poll()
-    fleet.save.assert_not_called()
-    if not short_turn:
-        tick = await all_idle(fleet, tick)
-    else:
-        fleet.clock.advance(tick)
-        tick = await fleet.clock.next_poll()
-    fleet.save.assert_not_called()
-    fleet.clock.advance(tick)
-    await asyncio.wait_for(task, timeout=1)
+async def test_event_driven_soft_drain_commits_immediately_on_notify_settled(fleet):
+    result = await arm()
+    task = fleet.drain.waiter_task
+    assert result["state"] == DrainState.SOFT_DRAIN.value
+    assert not hasattr(system, "_wait_for_idle_restart")
+    assert not hasattr(system, "RESTART_IDLE_POLL_S")
+    assert not hasattr(system, "RESTART_IDLE_QUIET_S")
+
+    fleet.root.status = fleet.other.status = "idle"
+    started = asyncio.get_running_loop().time()
+    fleet.drain.notify_settled()
+    await asyncio.wait_for(task, timeout=0.5)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert elapsed < 0.2
     fleet.save.assert_called_once()
+    fleet.signal.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -180,32 +157,38 @@ async def test_in_flight_work_is_busy_even_with_idle_status(fleet):
 @pytest.mark.asyncio
 async def test_rearm_keeps_waiter_and_saves_updated_reason(fleet):
     first = await arm()
-    task = system._pending_idle_restart.task
+    task = fleet.drain.waiter_task
     second = await arm("latest")
     assert second["armed_at"] == first["armed_at"]
+    assert second["drain_id"] == first["drain_id"]
     assert second["reason"] == "latest"
-    assert system._pending_idle_restart.task is task
+    assert fleet.drain.waiter_task is task
     assert system._restart_tasks == {task}
 
-    tick = await all_idle(fleet, await fleet.clock.next_poll())
-    fleet.clock.advance(tick)
-    await asyncio.wait_for(task, timeout=1)
+    fleet.root.status = fleet.other.status = "idle"
+    fleet.drain.notify_settled()
+    await asyncio.wait_for(task, timeout=0.5)
     fleet.save.assert_called_once()
     assert fleet.save.call_args.args[0]["reason"] == "latest"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_poll", [False, True])
-async def test_cancel_prevents_restart(fleet, first_poll):
+@pytest.mark.parametrize("yield_once", [False, True])
+async def test_cancel_prevents_restart(fleet, yield_once):
     await arm()
-    task = system._pending_idle_restart.task
-    if first_poll:
-        await fleet.clock.next_poll()
-    assert await arm(cancel=True, force=True) == {"ok": True, "cancelled": True, "status": "cancelled"}
+    task = fleet.drain.waiter_task
+    if yield_once:
+        await asyncio.sleep(0)
+    cancelled = await arm(cancel=True, force=True)
+    assert cancelled["ok"] is True
+    assert cancelled["cancelled"] is True
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["state"] == DrainState.OPEN.value
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert await arm(cancel=True) == {"ok": True, "cancelled": False, "status": "none"}
-    assert system._pending_idle_restart is None
+    repeat = await arm(cancel=True)
+    assert repeat == {"ok": True, "cancelled": False, "status": "none", "state": "open"}
+    assert fleet.drain.state is DrainState.OPEN
     fleet.save.assert_not_called()
     fleet.mgr.begin_drain.assert_not_called()
 
@@ -213,33 +196,39 @@ async def test_cancel_prevents_restart(fleet, first_poll):
 @pytest.mark.asyncio
 async def test_shutdown_cancellation_clears_pending_state(fleet):
     await arm()
-    task = system._pending_idle_restart.task
-    await fleet.clock.next_poll()
+    task = fleet.drain.waiter_task
+    await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert system._pending_idle_restart is None
+    assert fleet.drain.state is DrainState.OPEN
     assert not system._restart_tasks
     fleet.save.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_force_cancels_waiter_and_immediately_schedules_restart(fleet):
+async def test_force_cancels_waiter_and_immediately_schedules_restart(fleet, monkeypatch):
     await arm()
-    task = system._pending_idle_restart.task
-    await fleet.clock.next_poll()
+    task = fleet.drain.waiter_task
+    await asyncio.sleep(0)
     # Canonical force/cut path reports is_busy; simulate running turns.
     fleet.other.is_busy = fleet.root.is_busy = True
     response_flushed = asyncio.Event()
+    monkeypatch.setattr(system, "RESTART_WAKE_DELAY_S", 0.01)
 
-    async def wait_for_response_delay(_):
-        await response_flushed.wait()
+    orig_sleep = asyncio.sleep
 
-    fleet.clock.sleep = wait_for_response_delay
+    async def wait_for_response_delay(delay):
+        if delay == system.RESTART_WAKE_DELAY_S:
+            await response_flushed.wait()
+        else:
+            await orig_sleep(delay)
+
+    monkeypatch.setattr(system.asyncio, "sleep", wait_for_response_delay)
     result = await arm("emergency", force=True)
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert system._pending_idle_restart is None
+    assert fleet.drain.waiter_task is None
     assert result["status"] == "scheduled" and result["wake_scheduled"]
     assert set(result["cut_names"]) == {ROOT, OTHER}
     fleet.save.assert_called_once()
@@ -252,38 +241,13 @@ async def test_force_cancels_waiter_and_immediately_schedules_restart(fleet):
 
 
 @pytest.mark.asyncio
-async def test_post_preflight_activity_reopens_gates_and_retries(fleet):
-    async def enter_running_during_drain():
-        fleet.other.status = "running"
-
-    app_main.drain_mutating_requests.side_effect = enter_running_during_drain
-    await arm()
-    task = system._pending_idle_restart.task
-    tick = await all_idle(fleet, await fleet.clock.next_poll())
-    fleet.clock.advance(tick)
-    tick = await fleet.clock.next_poll()
-    assert not fleet.mgr.draining and not system._pending_idle_restart.committing
-    fleet.mgr.end_drain.assert_called_once()
-    app_main.open_mutating_admission.assert_called_once()
-    fleet.save.assert_not_called()
-    fleet.signal.assert_not_awaited()
-    system._arm_supervisor_exit_guard.assert_not_called()
-
-    app_main.drain_mutating_requests.side_effect = None
-    tick = await all_idle(fleet, tick)
-    fleet.clock.advance(tick)
-    await asyncio.wait_for(task, timeout=1)
-    fleet.signal.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_wake_write_failure_rolls_back_without_signalling(fleet):
     fleet.save.side_effect = RuntimeError("wake marker unavailable")
     await arm()
-    task = system._pending_idle_restart.task
-    tick = await all_idle(fleet, await fleet.clock.next_poll())
-    fleet.clock.advance(tick)
-    await asyncio.wait_for(task, timeout=1)
+    task = fleet.drain.waiter_task
+    fleet.root.status = fleet.other.status = "idle"
+    fleet.drain.notify_settled()
+    await asyncio.wait_for(task, timeout=0.5)
     system._arm_supervisor_exit_guard.assert_called_once()
     system.restart_guard.abort_guard.assert_awaited_once()
     fleet.mgr.end_drain.assert_called_once()
@@ -292,7 +256,8 @@ async def test_wake_write_failure_rolls_back_without_signalling(fleet):
     db.clear_restart_orchestra_wake.assert_called_once_with(
         expected_wake_id=fleet.save.call_args.args[0]["wake_id"],
     )
-    assert system._pending_idle_restart is system._pending_restart_wake_id is None
+    assert fleet.drain.state is DrainState.OPEN
+    assert system._pending_restart_wake_id is None
 
 
 @pytest.mark.asyncio
@@ -309,15 +274,18 @@ async def test_public_route_and_legacy_mcp_alias_are_safe_and_authorized(fleet, 
     ) as client:
         path = "/api/system/restart-orchestra"
         assert (await client.post(path, json={"force": True})).status_code == 403
-        assert system._pending_idle_restart is None
+        assert fleet.drain.state is DrainState.OPEN
         headers = {"x-test-as-root": "yes"}
         assert (await client.post(path, headers=headers, json={"force": "true"})).status_code == 422
         result = await client.post(path, headers=headers, json={"reason": "first"})
         assert result.json()["status"] == "waiting_for_idle"
+        assert result.json()["state"] == "soft_drain"
         legacy = await client.post("/api/restart", headers=headers, json={"wake_caller": True})
         assert legacy.json()["armed_at"] == result.json()["armed_at"]
         result = await client.post(path, headers=headers, json={"cancel": True})
-        assert result.json() == {"ok": True, "cancelled": True, "status": "cancelled"}
+        body = result.json()
+        assert body["ok"] is True and body["cancelled"] is True and body["status"] == "cancelled"
+        assert body["state"] == "open"
         fleet.save.assert_not_called()
 
 
@@ -325,11 +293,17 @@ async def test_public_route_and_legacy_mcp_alias_are_safe_and_authorized(fleet, 
 async def test_mcp_defaults_and_forwards_force_and_cancel(monkeypatch):
     api = AsyncMock(return_value={"ok": True, "status": "waiting_for_idle"})
     monkeypatch.setattr(mcp_stdio, "_api", api)
-    for flags in ({}, {"force": True}, {"cancel": True}):
+    for flags, expected_extra in (
+        ({}, {}),
+        ({"force": True}, {"force": True}),
+        ({"cancel": True}, {"cancel": True}),
+        ({"mode": "drain_then_force", "drain_timeout_s": 30}, {"mode": "drain_then_force", "drain_timeout_s": 30}),
+        ({"target": "runner"}, {"target": "runner"}),
+    ):
         assert await mcp_stdio.restart_orchestra("deploy", **flags) == api.return_value
         api.assert_awaited_with(
             "POST", "/api/system/restart-orchestra", timeout=90,
-            json={"reason": "deploy", "force": False, "cancel": False, **flags},
+            json={"reason": "deploy", "force": False, "cancel": False, **expected_extra},
         )
 
 

@@ -81,6 +81,8 @@ DRAIN_POLL_S = 0.05
 #: restart admission is closed. Neither endpoint joins the mutating census.
 _CENSUS_EXEMPT_PATHS = frozenset({
     "/api/restart",
+    "/api/restart/cancel",
+    "/api/system/restart-orchestra",
     "/api/sessions/{name}/stop",
 })
 #: Read-only by verb, but stated explicitly so a mutating GET can be added here instead of
@@ -377,6 +379,14 @@ def _check_killmode_bg_run_compatibility(
     return kill_mode or None
 
 
+def _drain_header_value() -> str | None:
+    drain = getattr(manager, "drain", None)
+    if drain is None:
+        return None
+    getter = getattr(drain, "drain_header_value", None)
+    return getter() if callable(getter) else None
+
+
 class RequestCensusMiddleware:
     """Counts in-flight mutating requests and long-lived streams (#230 T6).
 
@@ -396,6 +406,15 @@ class RequestCensusMiddleware:
             return
 
         if _expired_client_deadline(scope) is not None:
+            headers = {
+                "X-Orchestra-Restarting": "0" if _mutating_admission_open else "1",
+                "X-Orchestra-Restart-Error": restart_failure_header(),
+                "X-Orchestra-Generation": _PROCESS_GENERATION,
+                "X-Orchestra-Started-At": _PROCESS_STARTED_AT,
+            }
+            drain_hdr = _drain_header_value()
+            if drain_hdr is not None:
+                headers["X-Orchestra-Drain"] = drain_hdr
             response = JSONResponse(
                 {
                     "error": {
@@ -406,12 +425,7 @@ class RequestCensusMiddleware:
                     }
                 },
                 status_code=504,
-                headers={
-                    "X-Orchestra-Restarting": "0" if _mutating_admission_open else "1",
-                    "X-Orchestra-Restart-Error": restart_failure_header(),
-                    "X-Orchestra-Generation": _PROCESS_GENERATION,
-                    "X-Orchestra-Started-At": _PROCESS_STARTED_AT,
-                },
+                headers=headers,
             )
             await response(scope, receive, send)
             return
@@ -421,14 +435,18 @@ class RequestCensusMiddleware:
         if not verdict["allowed"]:
             # This branch answers WITHOUT reaching send_wrapper below, so it needs the header of
             # its own — a client that only saw the refusal would never learn the pause is over.
+            headers = {
+                "X-Orchestra-Restarting": "1",
+                "X-Orchestra-Restart-Error": restart_failure_header(),
+                "X-Orchestra-Generation": _PROCESS_GENERATION,
+                "X-Orchestra-Started-At": _PROCESS_STARTED_AT,
+            }
+            drain_hdr = _drain_header_value()
+            if drain_hdr is not None:
+                headers["X-Orchestra-Drain"] = drain_hdr
             response = JSONResponse(
                 {"error": verdict}, status_code=503,
-                headers={
-                    "X-Orchestra-Restarting": "1",
-                    "X-Orchestra-Restart-Error": restart_failure_header(),
-                    "X-Orchestra-Generation": _PROCESS_GENERATION,
-                    "X-Orchestra-Started-At": _PROCESS_STARTED_AT,
-                },
+                headers=headers,
             )
             await response(scope, receive, send)
             return
@@ -445,12 +463,18 @@ class RequestCensusMiddleware:
                 # On EVERY response, both values: a header that only ever says "1" cannot tell a
                 # client the pause ended, and a restart that never happens reopens admission
                 # silently (`restart_preflight`). Reading one bool costs nothing on the hot path.
-                message["headers"] = [
-                    *(message.get("headers") or []),
+                extra_headers = [
                     (b"x-orchestra-restarting", b"0" if _mutating_admission_open else b"1"),
                     (b"x-orchestra-restart-error", restart_failure_header().encode("ascii")),
                     (b"x-orchestra-generation", _PROCESS_GENERATION.encode("ascii")),
                     (b"x-orchestra-started-at", _PROCESS_STARTED_AT.encode("ascii")),
+                ]
+                drain_hdr = _drain_header_value()
+                if drain_hdr is not None:
+                    extra_headers.append((b"x-orchestra-drain", drain_hdr.encode("ascii")))
+                message["headers"] = [
+                    *(message.get("headers") or []),
+                    *extra_headers,
                 ]
                 headers = {k.lower(): v for k, v in message.get("headers") or []}
                 if headers.get(b"content-type", b"").startswith(b"text/event-stream"):
