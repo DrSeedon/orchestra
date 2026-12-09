@@ -491,12 +491,25 @@ async def _check_quota(model: str = "", *, standalone=False):
             raise AcpMuxQuotaStop(metric)
 
 
+_ACP_MUX_SQLITE_BUSY_TIMEOUT_MS = 30000
+
+
+def _open_acp_mux_sqlite(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=_ACP_MUX_SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={_ACP_MUX_SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA journal_mode=WAL")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def _reserve_turn(home, event_id, origin, *, owner, sid):
-    import sqlite3
     path = home / ".acp-mux-wakes.sqlite3"
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     os.close(fd)
-    conn = sqlite3.connect(path)
+    conn = _open_acp_mux_sqlite(path)
     try:
         with conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS turn_admission (
@@ -531,7 +544,7 @@ def _step_ledger(home):
     path = home / ".acp-mux-steps.sqlite3"
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     os.close(fd)
-    return sqlite3.connect(path, timeout=1)
+    return _open_acp_mux_sqlite(path)
 
 
 def _ensure_steps_schema(db):
