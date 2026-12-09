@@ -1,0 +1,48 @@
+# Pure-stdlib execution plane (CLI process host + per-turn JSONL spool + bg jobs).
+# Repo file only — install/enable via the Step 3 cutover runbook.
+# Deliberately NOT PartOf=orchestra.service so web restarts never interrupt running CLIs.
+[Unit]
+Description=Orchestra Execution Plane (Pure-Stdlib Process Runner)
+After=network-online.target
+Wants=network-online.target
+
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kesha
+Group=kesha
+WorkingDirectory=/home/kesha/orchestra
+Environment=PATH=/home/kesha/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=ORCHESTRA_RUNNER_SOCKET=/run/orchestra-runner/runner.sock
+Environment=ORCHESTRA_RUNNER_STATE_DIR=/var/lib/orchestra-runner
+
+StateDirectory=orchestra-runner
+StateDirectoryMode=0700
+RuntimeDirectory=orchestra-runner
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+
+# Direct python exec (no `uv run` wrapper) so MAINPID matches NOTIFY_SOCKET.
+# Compatible with 60-runtime-isolation.conf drop-ins resetting ExecStart= to a
+# pinned runtime under /opt/orchestra/runtimes/<pinned>/bin/python -m app.runner.
+ExecStart=/home/kesha/orchestra/.venv/bin/python -m app.runner
+
+Delegate=yes
+DelegateSubgroup=runner
+KillMode=mixed
+SendSIGKILL=yes
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=3s
+
+# Daemon stays in Orchestra's OOM class (800); agent children run at OOMScoreAdjust=1000.
+OOMScoreAdjust=800
+MemoryHigh=10G
+MemoryMax=12G
+
+[Install]
+WantedBy=multi-user.target
