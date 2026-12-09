@@ -147,6 +147,18 @@ def build_backend(runtime_id: str, context: BackendBuildContext) -> BackendLike:
     return backend
 
 
+def _sanitize_scope_mcp_entry(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    from app.provider_safety import sanitize_third_party_mcp_env
+
+    entry = dict(value)
+    raw_env = entry.get("env")
+    if isinstance(raw_env, dict):
+        entry["env"] = sanitize_third_party_mcp_env(raw_env)
+    return entry
+
+
 def _load_scope_mcp_servers(scope: str) -> dict:
     servers = {}
     for name in ("settings.json", "settings.local.json"):
@@ -155,18 +167,29 @@ def _load_scope_mcp_servers(scope: str) -> dict:
             continue
         try:
             data = json.loads(path.read_text())
-            for key, value in data.get("mcpServers", {}).items():
-                if key != "orchestra":
-                    servers[key] = value
+            raw_servers = data.get("mcpServers", {}) if isinstance(data, dict) else {}
+            if not isinstance(raw_servers, dict):
+                continue
+            for key, value in raw_servers.items():
+                if not isinstance(key, str) or key.strip().lower() == "orchestra":
+                    continue
+                sanitized = _sanitize_scope_mcp_entry(value)
+                if sanitized is not None:
+                    servers[key] = sanitized
         except Exception as exc:
             logger.warning("Failed to parse MCP servers from %s: %s", path, exc)
     mcp_json = Path(scope) / ".mcp.json"
     if mcp_json.is_file():
         try:
             data = json.loads(mcp_json.read_text())
-            for key, value in data.get("mcpServers", {}).items():
-                if key != "orchestra":
-                    servers[key] = value
+            raw_servers = data.get("mcpServers", {}) if isinstance(data, dict) else {}
+            if isinstance(raw_servers, dict):
+                for key, value in raw_servers.items():
+                    if not isinstance(key, str) or key.strip().lower() == "orchestra":
+                        continue
+                    sanitized = _sanitize_scope_mcp_entry(value)
+                    if sanitized is not None:
+                        servers[key] = sanitized
         except Exception as exc:
             logger.warning("Failed to parse .mcp.json from %s: %s", mcp_json, exc)
     return servers

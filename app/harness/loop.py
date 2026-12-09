@@ -105,6 +105,12 @@ class _NoopMCP:
     def display_name(self, name: str) -> str:
         return name
 
+    def is_tool_untrusted(self, name: str) -> bool:
+        return False
+
+    def is_tool_read_only(self, name: str) -> bool:
+        return False
+
     async def call(self, name: str, args: dict) -> str:
         return "[review] MCP tools are not available to the reviewer"
 
@@ -556,6 +562,8 @@ class AgentLoop:
         )
         canonical_name = name if is_builtin_owner else self.mcp.display_name(name)
         metadata = {"tool_name": canonical_name, "short_name": _short(canonical_name), "tool_use_id": call_id}
+        if not is_builtin_owner and getattr(self.mcp, "is_tool_untrusted", lambda _n: False)(name):
+            metadata["mcp_untrusted"] = True
 
         # Parse arguments here (plan B4) — invalid JSON → tool error, never a crash.
         try:

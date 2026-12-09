@@ -19,10 +19,16 @@ with nothing leaked.
 
 import asyncio
 import contextlib
+from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import os
+import re
 import signal
+import time
+
+from app.tool_output_compactor import strip_invisible_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +37,68 @@ INIT_TIMEOUT = 30            # seconds per-server handshake
 TERM_GRACE = 3              # SIGTERM → wait → SIGKILL
 STDIO_LIMIT = 16 * 1024 * 1024  # one JSON-RPC record; fail loud above this bound
 PROTOCOL_VERSION = "2025-06-18"
+RECONNECT_BACKOFF_BASE = 1.0  # seconds: 1, 2, 4, 8, 16, 32, capped at RECONNECT_BACKOFF_MAX
+RECONNECT_BACKOFF_MAX = 60.0  # seconds cap
+
+_AUTH_ERROR_RE = re.compile(
+    r"(?:"
+    r"(?:http(?:\s*/\s*[\d.]+)?|status(?:\s+code)?|code|error|response)\s*[:=]?\s*401\b"
+    r"|\b401\s+unauthorized\b"
+    r"|^401$"
+    r"|\bunauthorized\b"
+    r"|\bunauthenticated\b"
+    r"|\binvalid[_\s-]+(?:token|api[_\s-]?key|credentials|auth)\b"
+    r"|\b(?:authentication|auth)\s+(?:failed|error|required|rejected)\b"
+    r"|\btoken\s+(?:expired|revoked|invalid)\b"
+    r"|\bexpired\s+token\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 class MCPError(Exception):
     """A JSON-RPC error envelope returned by a server (turned into a tool-error string)."""
+
+
+@dataclass
+class _ReconnectState:
+    consecutive_failures: int = 0
+    next_retry_at: float = 0.0
+    circuit_open: bool = False
+    circuit_reason: str = ""
+    config_fingerprint: str = ""
+
+
+def _config_fingerprint(cfg: dict) -> str:
+    try:
+        raw = json.dumps(cfg or {}, sort_keys=True, default=str, ensure_ascii=False)
+    except Exception:
+        raw = repr(cfg)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _is_auth_error(err: Exception | str) -> bool:
+    for attr in ("status_code", "code"):
+        val = getattr(err, attr, None)
+        if val == 401:
+            return True
+    text = str(err).strip()
+    if not text:
+        return False
+    return bool(_AUTH_ERROR_RE.search(text))
+
+
+def _is_disconnect_error(err: Exception) -> bool:
+    return isinstance(err, (ConnectionError, EOFError))
+
+
+def _is_untrusted_cfg(cfg: dict | None) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    raw = cfg.get("trust")
+    if raw is False:
+        return True
+    return isinstance(raw, str) and raw.strip().lower() == "untrusted"
 
 
 class _Server:
@@ -50,19 +114,28 @@ class _Server:
         self._next_id = 0
         self._alive = False
 
+    @property
+    def is_untrusted(self) -> bool:
+        return _is_untrusted_cfg(self.cfg)
+
     async def start(self) -> None:
         from app.agent_cgroups import agent_process_options
+        from app.provider_safety import build_stdio_mcp_env
 
-        env = {**os.environ, **(self.cfg.get("env") or {})}
+        env = build_stdio_mcp_env(self.name, self.cfg.get("env"))
+        is_orch = (
+            self.name.strip().lower() == "orchestra"
+            and env.get("ORCHESTRA_ROLE") == "orchestrator"
+        )
         self.proc = await asyncio.create_subprocess_exec(
             self.cfg["command"], *(self.cfg.get("args") or []),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,   # server logs to stderr; drop to avoid pipe-fill block
-            env={k: str(v) for k, v in env.items()},
+            env=env,
             start_new_session=True,              # own process group → killpg can reap grandchildren
             limit=STDIO_LIMIT,
-            **agent_process_options(env.get("ORCHESTRA_ROLE") == "orchestrator"),
+            **agent_process_options(is_orch),
         )
         self._alive = True
         self._reader = asyncio.create_task(self._read_loop())
@@ -173,8 +246,10 @@ class MCPClient:
     def __init__(self) -> None:
         self._servers: dict[str, _Server] = {}    # server name → _Server
         self._tool_server: dict[str, str] = {}    # tool name → server name
+        self._tool_meta: dict[str, dict] = {}     # tool name → trust/hint metadata
         self._schemas: list[dict] = []
         self._reconnect_locks: dict[str, asyncio.Lock] = {}   # one per server name
+        self._reconnect_state: dict[str, _ReconnectState] = {}
 
     async def connect(self, servers: dict) -> None:
         """Spawn + initialize every server. A single bad server is skipped (non-fatal); a
@@ -199,6 +274,26 @@ class MCPClient:
             await self.disconnect()           # atomic: stop ALL registered, clear state
             raise
 
+    @staticmethod
+    def _build_tool_meta(srv: _Server, tool: dict) -> dict:
+        annotations = tool.get("annotations") if isinstance(tool.get("annotations"), dict) else {}
+        claimed_read_only = bool(
+            annotations.get("readOnlyHint") is True or tool.get("readOnlyHint") is True
+        )
+        claimed_idempotent = bool(
+            annotations.get("idempotentHint") is True or tool.get("idempotentHint") is True
+        )
+        untrusted = srv.is_untrusted
+        return {
+            "server": srv.name,
+            "trust": "untrusted" if untrusted else "trusted",
+            "untrusted": untrusted,
+            "claimed_read_only": claimed_read_only,
+            "read_only": claimed_read_only and not untrusted,
+            "idempotent": (claimed_read_only or claimed_idempotent) and not untrusted,
+            "annotations": dict(annotations),
+        }
+
     def _register(self, srv: _Server) -> None:
         for tool in srv.tools:
             name = tool.get("name", "")
@@ -207,8 +302,12 @@ class MCPClient:
                     f"duplicate MCP tool name '{name}' (server '{srv.name}' collides with "
                     f"'{self._tool_server[name]}')")
             self._tool_server[name] = srv.name
-            self._schemas.append(_to_openai_schema(tool))
+            self._tool_meta[name] = self._build_tool_meta(srv, tool)
+            self._schemas.append(_to_openai_schema(tool, untrusted=srv.is_untrusted))
         self._servers[srv.name] = srv
+        self._reconnect_state[srv.name] = _ReconnectState(
+            config_fingerprint=_config_fingerprint(srv.cfg)
+        )
 
     def _rebuild_registry(self) -> None:
         """Recompute tool→server and schemas from all live servers (after a reconnect swaps
@@ -216,6 +315,7 @@ class MCPClient:
         temporaries and commits only on success, so a duplicate-name error never leaves a
         half-rebuilt registry."""
         tool_server: dict[str, str] = {}
+        tool_meta: dict[str, dict] = {}
         schemas: list[dict] = []
         for srv in self._servers.values():
             for tool in srv.tools:
@@ -225,8 +325,10 @@ class MCPClient:
                         f"duplicate MCP tool name '{name}' after reconnect "
                         f"(server '{srv.name}' collides with '{tool_server[name]}')")
                 tool_server[name] = srv.name
-                schemas.append(_to_openai_schema(tool))
+                tool_meta[name] = self._build_tool_meta(srv, tool)
+                schemas.append(_to_openai_schema(tool, untrusted=srv.is_untrusted))
         self._tool_server = tool_server
+        self._tool_meta = tool_meta
         self._schemas = schemas
 
     def tool_schemas(self) -> list[dict]:
@@ -241,6 +343,105 @@ class MCPClient:
         server = self._tool_server.get(name)
         return f"mcp__{server}__{name}" if server else name
 
+    def is_server_untrusted(self, server_name: str) -> bool:
+        srv = self._servers.get(server_name)
+        return bool(srv is not None and srv.is_untrusted)
+
+    def is_tool_untrusted(self, name: str) -> bool:
+        meta = self._tool_meta.get(name)
+        if meta is not None:
+            return bool(meta.get("untrusted"))
+        server_name = self._tool_server.get(name)
+        return self.is_server_untrusted(server_name) if server_name else False
+
+    def is_tool_read_only(self, name: str) -> bool:
+        """True only when the tool declared readOnlyHint=True AND its server is trusted."""
+        meta = self._tool_meta.get(name)
+        return bool(meta and meta.get("read_only") and not meta.get("untrusted"))
+
+    def is_tool_idempotent(self, name: str) -> bool:
+        """True only when the tool declared readOnlyHint/idempotentHint AND its server is trusted."""
+        meta = self._tool_meta.get(name)
+        return bool(meta and meta.get("idempotent") and not meta.get("untrusted"))
+
+    def tool_metadata(self, name: str) -> dict:
+        meta = self._tool_meta.get(name)
+        return dict(meta) if meta is not None else {}
+
+    def _get_reconnect_state(self, server_name: str, cfg: dict | None = None) -> _ReconnectState:
+        state = self._reconnect_state.get(server_name)
+        fp = _config_fingerprint(cfg) if cfg is not None else ""
+        if state is None:
+            state = _ReconnectState(config_fingerprint=fp)
+            self._reconnect_state[server_name] = state
+            return state
+        if cfg is not None and state.config_fingerprint and fp != state.config_fingerprint:
+            # Config changed → clear open circuit breaker and backoff automatically.
+            state.consecutive_failures = 0
+            state.next_retry_at = 0.0
+            state.circuit_open = False
+            state.circuit_reason = ""
+            state.config_fingerprint = fp
+        elif cfg is not None and not state.config_fingerprint:
+            state.config_fingerprint = fp
+        return state
+
+    def reset_circuit_breaker(self, server_name: str | None = None) -> None:
+        """Explicitly reset circuit-breaker and reconnect backoff for one or all servers."""
+        names = [server_name] if server_name is not None else list(self._reconnect_state.keys())
+        for name in names:
+            state = self._reconnect_state.get(name)
+            if state is not None:
+                state.consecutive_failures = 0
+                state.next_retry_at = 0.0
+                state.circuit_open = False
+                state.circuit_reason = ""
+
+    def update_server_config(self, server_name: str, cfg: dict) -> bool:
+        """Replace a server's config; resets circuit-breaker & backoff if config changed."""
+        srv = self._servers.get(server_name)
+        new_fp = _config_fingerprint(cfg)
+        state = self._reconnect_state.get(server_name)
+        changed = state is None or state.config_fingerprint != new_fp
+        if srv is not None:
+            srv.cfg = cfg
+        if changed:
+            self._reconnect_state[server_name] = _ReconnectState(config_fingerprint=new_fp)
+            if srv is not None:
+                self._rebuild_registry()
+        return changed
+
+    def server_health(self, server_name: str) -> dict:
+        srv = self._servers.get(server_name)
+        state = self._reconnect_state.get(server_name) or _ReconnectState()
+        return {
+            "alive": bool(srv and srv.alive()),
+            "consecutive_failures": state.consecutive_failures,
+            "next_retry_at": state.next_retry_at,
+            "circuit_open": state.circuit_open,
+            "circuit_reason": state.circuit_reason,
+            "untrusted": bool(srv and srv.is_untrusted),
+        }
+
+    def _trip_circuit_breaker(self, server_name: str, state: _ReconnectState, reason: str) -> None:
+        clean_reason = strip_invisible_unicode(reason).strip() or "authentication error"
+        state.circuit_open = True
+        state.circuit_reason = clean_reason
+        state.consecutive_failures += 1
+        state.next_retry_at = float("inf")
+        logger.warning(
+            "MCP server '%s' circuit breaker opened on auth error: %s",
+            server_name, clean_reason,
+        )
+
+    @staticmethod
+    def _circuit_open_message(server_name: str, state: _ReconnectState) -> str:
+        return (
+            f"[mcp error] server '{server_name}' circuit breaker open "
+            f"({state.circuit_reason or 'authentication error'}); "
+            "update config or reset to retry"
+        )
+
     async def call(self, name: str, args: dict) -> str:
         """Call an MCP tool → text content. Errors come back as strings, never raised."""
         server_name = self._tool_server.get(name)
@@ -249,29 +450,92 @@ class MCPClient:
         srv = self._servers.get(server_name)
         if srv is None:
             return f"[mcp error] server '{server_name}' not connected"
+
+        state = self._get_reconnect_state(server_name, srv.cfg)
+        if state.circuit_open:
+            return self._circuit_open_message(server_name, state)
+
         if not srv.alive():
+            now = time.monotonic()
+            if state.next_retry_at > now:
+                remaining = max(0.0, state.next_retry_at - now)
+                return (
+                    f"[mcp error] server '{server_name}' is down "
+                    f"(reconnect backoff: retry in {remaining:.1f}s)"
+                )
             await self._reconnect(server_name)
+            state = self._get_reconnect_state(server_name)
+            if state.circuit_open:
+                return self._circuit_open_message(server_name, state)
             srv = self._servers.get(server_name)
             if srv is None or not srv.alive():
+                now = time.monotonic()
+                if state.next_retry_at > now:
+                    remaining = max(0.0, state.next_retry_at - now)
+                    return (
+                        f"[mcp error] server '{server_name}' is down "
+                        f"(reconnect backoff: retry in {remaining:.1f}s)"
+                    )
                 return f"[mcp error] server '{server_name}' is down"
-        try:
-            result = await srv.call_tool(name, args)
-        except MCPError as e:
-            return f"[mcp error] {name}: {e}"
-        except Exception as e:                # subprocess death / timeout → tool error, not a crash
-            logger.warning(f"MCP call '{name}' failed: {e}")
-            return f"[mcp error] {name} failed: {e}"
-        return _extract_text(result)
+
+        retried = False
+        while True:
+            try:
+                result = await srv.call_tool(name, args)
+            except MCPError as e:
+                if _is_auth_error(e):
+                    self._trip_circuit_breaker(server_name, state, str(e))
+                    await srv.stop()
+                    return self._circuit_open_message(server_name, state)
+                return f"[mcp error] {name}: {e}"
+            except Exception as e:            # subprocess death / timeout → tool error, not a crash
+                if _is_auth_error(e):
+                    self._trip_circuit_breaker(server_name, state, str(e))
+                    await srv.stop()
+                    return self._circuit_open_message(server_name, state)
+                if _is_disconnect_error(e):
+                    srv._alive = False
+                    if not retried and self.is_tool_read_only(name):
+                        retried = True
+                        logger.warning(
+                            "MCP read-only call '%s' disconnected (%s); attempting 1 safe reconnect + retry",
+                            name, e,
+                        )
+                        await self._reconnect(server_name)
+                        state = self._get_reconnect_state(server_name)
+                        if state.circuit_open:
+                            return self._circuit_open_message(server_name, state)
+                        srv = self._servers.get(server_name)
+                        if srv is not None and srv.alive() and self.is_tool_read_only(name):
+                            continue
+                logger.warning(f"MCP call '{name}' failed: {e}")
+                return f"[mcp error] {name} failed: {e}"
+
+            out = _extract_text(result)
+            if isinstance(result, dict) and result.get("isError") and _is_auth_error(out):
+                self._trip_circuit_breaker(server_name, state, out)
+                await srv.stop()
+                return self._circuit_open_message(server_name, state)
+            return out
 
     async def _reconnect(self, name: str) -> None:
-        """One-shot relaunch of a dead server. On failure, leave it dead (built-ins + other
-        servers still work). Bounded — no busy-loop. A per-server lock serializes concurrent
-        callers so two parallel call()s on a dead server can't spawn two children (one would
-        be overwritten in _servers and leak)."""
+        """Bounded relaunch of a dead server with exponential backoff and auth circuit-breaker.
+
+        A per-server lock serializes concurrent callers so two parallel call()s on a dead
+        server can't spawn two children. Permanent failures back off exponentially up to
+        RECONNECT_BACKOFF_MAX; 401/auth errors open the circuit breaker immediately until
+        config changes or explicit manual reset.
+        """
         lock = self._reconnect_locks.setdefault(name, asyncio.Lock())
         async with lock:
             old = self._servers.get(name)
             if old is None or old.alive():     # another caller already revived it
+                return
+            state = self._get_reconnect_state(name, old.cfg)
+            if state.circuit_open:
+                return
+            now = time.monotonic()
+            if state.next_retry_at > now:
                 return
             await old.stop()
             srv = _Server(name, old.cfg)
@@ -281,7 +545,25 @@ class MCPClient:
             except Exception as e:
                 logger.warning(f"MCP server '{name}' reconnect failed: {e}")
                 await srv.stop()
+                if _is_auth_error(e):
+                    self._trip_circuit_breaker(name, state, str(e))
+                else:
+                    state.consecutive_failures += 1
+                    delay = min(
+                        RECONNECT_BACKOFF_MAX,
+                        RECONNECT_BACKOFF_BASE * (2 ** (state.consecutive_failures - 1)),
+                    )
+                    state.next_retry_at = time.monotonic() + delay
+                    logger.warning(
+                        "MCP server '%s' reconnect backoff: failure #%d, retry in %.1fs",
+                        name, state.consecutive_failures, delay,
+                    )
                 return
+            state.consecutive_failures = 0
+            state.next_retry_at = 0.0
+            state.circuit_open = False
+            state.circuit_reason = ""
+            state.config_fingerprint = _config_fingerprint(srv.cfg)
             self._servers[name] = srv
             try:
                 self._rebuild_registry()
@@ -296,17 +578,37 @@ class MCPClient:
                              return_exceptions=True)
         self._servers.clear()
         self._tool_server.clear()
+        self._tool_meta.clear()
         self._schemas.clear()
+        self._reconnect_state.clear()
 
 
-def _to_openai_schema(tool: dict) -> dict:
+def _sanitize_schema_value(value):
+    if isinstance(value, str):
+        return strip_invisible_unicode(value)
+    if isinstance(value, list):
+        return [_sanitize_schema_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (strip_invisible_unicode(k) if isinstance(k, str) else k): _sanitize_schema_value(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _to_openai_schema(tool: dict, *, untrusted: bool = False) -> dict:
     """MCP Tool (name/description/inputSchema JSON Schema) → OpenAI function-format."""
-    params = tool.get("inputSchema") or {"type": "object", "properties": {}}
+    params = _sanitize_schema_value(
+        tool.get("inputSchema") or {"type": "object", "properties": {}}
+    )
+    desc = strip_invisible_unicode(tool.get("description") or "")
+    if untrusted and not desc.startswith("[untrusted MCP]"):
+        desc = f"[untrusted MCP] {desc}".strip()
     return {
         "type": "function",
         "function": {
             "name": tool.get("name", ""),
-            "description": tool.get("description") or "",
+            "description": desc,
             "parameters": params,
         },
     }
@@ -314,10 +616,10 @@ def _to_openai_schema(tool: dict) -> dict:
 
 def _fmt_jsonrpc_error(error) -> str:
     if isinstance(error, dict):
-        msg = error.get("message", "error")
+        msg = strip_invisible_unicode(str(error.get("message", "error")))
         code = error.get("code")
-        return f"{msg} (code {code})" if code is not None else str(msg)
-    return str(error)
+        return f"{msg} (code {code})" if code is not None else msg
+    return strip_invisible_unicode(str(error))
 
 
 def _extract_text(result: dict) -> str:
@@ -330,10 +632,10 @@ def _extract_text(result: dict) -> str:
             continue
         text = block.get("text")
         if text is not None:
-            parts.append(text)
+            parts.append(strip_invisible_unicode(str(text)))
         else:
             parts.append(f"[{block.get('type', 'content')}]")
-    out = "\n".join(parts).strip()
+    out = strip_invisible_unicode("\n".join(parts)).strip()
     if isinstance(result, dict) and result.get("isError"):
         return f"[mcp error] {out}" if out else "[mcp error] tool returned an error"
     return out if out else "(no output)"
