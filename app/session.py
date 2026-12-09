@@ -1026,12 +1026,7 @@ class AgentSession:
             ),
         )
         backend = build_backend(runtime, context)
-        if runtime == "antigravity":
-            backend.app_session_id = self.id
-            set_hook = getattr(backend, "set_attachment_hook", None)
-            if callable(set_hook):
-                set_hook(self._on_runtime_attachment_change)
-        if runtime == "hub":
+        if runtime in ("antigravity", "hub", "codex", "grok"):
             backend.app_session_id = self.id
             set_hook = getattr(backend, "set_attachment_hook", None)
             if callable(set_hook):
@@ -1070,6 +1065,13 @@ class AgentSession:
                 elif runtime_kind == "acp_mux" and native_sid and not self.session_id:
                     self.session_id = native_sid
                     self._persist()
+                elif runtime_kind == "runner_jsonrpc":
+                    runner_native = str(
+                        (payload or {}).get("thread_id") or (payload or {}).get("session_id") or ""
+                    )
+                    if runner_native and not self.session_id:
+                        self.session_id = runner_native
+                        self._persist()
             elif action == "clear":
                 runtime_attachment_delete(self.id, turn_ref=turn_ref or None)
         except Exception as exc:
@@ -1128,16 +1130,21 @@ class AgentSession:
 
                 ws_id = str(payload.get("ws_id") or self.session_id or "")
                 backend = self._backend
-                if backend is None:
-                    candidate = self._make_backend(
-                        resume_session_id=(ws_id or None) if runtime_kind == "hub" else None,
-                    )
-                    await asyncio.wait_for(candidate.connect(), timeout=budget)
-                    self._backend = backend = candidate
-
-                if runtime_kind == "acp_mux":
-                    acp_reattach_fn = getattr(backend, "reattach", None)
-                    if not callable(acp_reattach_fn):
+                created_runner_candidate = None
+                if runtime_kind == "runner_jsonrpc":
+                    if backend is None:
+                        runner_resume = str(
+                            payload.get("thread_id")
+                            or payload.get("session_id")
+                            or self.session_id
+                            or ""
+                        ) or None
+                        created_runner_candidate = self._make_backend(
+                            resume_session_id=runner_resume,
+                        )
+                        backend = created_runner_candidate
+                    runner_reattach_fn = getattr(backend, "reattach_turn_from_runner", None)
+                    if not callable(runner_reattach_fn):
                         return {
                             "reattached": False,
                             "status": "unsupported_runtime",
@@ -1145,41 +1152,82 @@ class AgentSession:
                             "runtime_kind": runtime_kind,
                             "turn_ref": turn_ref,
                         }
-                    acp_att = {
+                    runner_att = {
                         "session_id": self.id,
                         "runtime_kind": runtime_kind,
                         "turn_ref": turn_ref,
                         "phase": phase,
                         "payload": payload,
                     }
+                    raw_after_seq = payload.get("after_seq")
+                    eff_after_seq = (
+                        max(0, int(raw_after_seq))
+                        if isinstance(raw_after_seq, int) and not isinstance(raw_after_seq, bool)
+                        else 0
+                    )
                     result = await asyncio.wait_for(
-                        acp_reattach_fn(acp_att, probe_timeout_s=budget),
+                        runner_reattach_fn(
+                            runner_att,
+                            after_seq=eff_after_seq,
+                            probe_timeout_s=budget,
+                        ),
                         timeout=budget,
                     )
+                    if isinstance(result, dict) and result.get("reattached") and created_runner_candidate is not None:
+                        self._backend = created_runner_candidate
                 else:
-                    reattach_fn = getattr(backend, "reattach_active_run", None)
-                    if not callable(reattach_fn):
-                        return {
-                            "reattached": False,
-                            "status": "unsupported_runtime",
+                    if backend is None:
+                        candidate = self._make_backend(
+                            resume_session_id=(ws_id or None) if runtime_kind == "hub" else None,
+                        )
+                        await asyncio.wait_for(candidate.connect(), timeout=budget)
+                        self._backend = backend = candidate
+
+                    if runtime_kind == "acp_mux":
+                        acp_reattach_fn = getattr(backend, "reattach", None)
+                        if not callable(acp_reattach_fn):
+                            return {
+                                "reattached": False,
+                                "status": "unsupported_runtime",
+                                "session_id": self.id,
+                                "runtime_kind": runtime_kind,
+                                "turn_ref": turn_ref,
+                            }
+                        acp_att = {
                             "session_id": self.id,
                             "runtime_kind": runtime_kind,
                             "turn_ref": turn_ref,
+                            "phase": phase,
+                            "payload": payload,
                         }
+                        result = await asyncio.wait_for(
+                            acp_reattach_fn(acp_att, probe_timeout_s=budget),
+                            timeout=budget,
+                        )
+                    else:
+                        reattach_fn = getattr(backend, "reattach_active_run", None)
+                        if not callable(reattach_fn):
+                            return {
+                                "reattached": False,
+                                "status": "unsupported_runtime",
+                                "session_id": self.id,
+                                "runtime_kind": runtime_kind,
+                                "turn_ref": turn_ref,
+                            }
 
-                    sidecar_hint = {
-                        **payload,
-                        "phase": phase or payload.get("phase") or "",
-                        "turn_id": payload.get("turn_id") or turn_ref,
-                        "session_id": self.id,
-                    }
-                    if ws_id and not sidecar_hint.get("ws_id"):
-                        sidecar_hint["ws_id"] = ws_id
+                        sidecar_hint = {
+                            **payload,
+                            "phase": phase or payload.get("phase") or "",
+                            "turn_id": payload.get("turn_id") or turn_ref,
+                            "session_id": self.id,
+                        }
+                        if ws_id and not sidecar_hint.get("ws_id"):
+                            sidecar_hint["ws_id"] = ws_id
 
-                    result = await asyncio.wait_for(
-                        reattach_fn(sidecar=sidecar_hint, probe_timeout_s=budget),
-                        timeout=budget,
-                    )
+                        result = await asyncio.wait_for(
+                            reattach_fn(sidecar=sidecar_hint, probe_timeout_s=budget),
+                            timeout=budget,
+                        )
                 if not isinstance(result, dict):
                     return {
                         "reattached": False,
@@ -1192,10 +1240,13 @@ class AgentSession:
                 if result.get("reattached"):
                     eff_ws_id = str(result.get("ws_id") or ws_id or "")
                     eff_native_sid = str(result.get("native_session_id") or "")
+                    eff_runner_sid = str(result.get("thread_id") or result.get("session_id") or "")
                     if runtime_kind == "hub" and eff_ws_id and not self.session_id:
                         self.session_id = eff_ws_id
                     elif runtime_kind == "acp_mux" and eff_native_sid and not self.session_id:
                         self.session_id = eff_native_sid
+                    elif runtime_kind == "runner_jsonrpc" and eff_runner_sid and not self.session_id:
+                        self.session_id = eff_runner_sid
                     self._manually_interrupted = False
                     self._did_report = False
                     self._report_calls.clear()
@@ -1226,6 +1277,8 @@ class AgentSession:
                                 "ws_id", "thread_id", "run_id", "phase",
                                 "step_id", "logical_turn_id", "native_session_id",
                                 "mux_home", "after_seq", "instance_id",
+                                "proc_id", "turn_id", "backend_type",
+                                "provider_turn_id", "session_id", "socket_path",
                             )
                         },
                     }
@@ -1234,7 +1287,11 @@ class AgentSession:
                             self.id,
                             runtime_kind,
                             turn_ref,
-                            str(result.get("phase") or phase or ("active" if runtime_kind == "acp_mux" else "watching")),
+                            str(
+                                result.get("phase")
+                                or phase
+                                or ("active" if runtime_kind in ("acp_mux", "runner_jsonrpc") else "watching")
+                            ),
                             updated_payload,
                         )
                     except Exception as exc:

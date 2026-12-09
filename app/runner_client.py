@@ -2,21 +2,33 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import suppress
 import inspect
+import json
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
+import uuid
+import weakref
 
 from app.runner.protocol import (
     ERR_CONFLICT,
+    ERR_DIGEST_MISMATCH,
+    ERR_PROC_DEAD,
+    ERR_SPOOL_GAP,
     ERR_STALE_CONTROLLER,
     ERR_UNKNOWN_JOB,
+    ERR_UNKNOWN_PROC,
+    ERR_UNKNOWN_TURN,
     MAX_FRAME_BYTES,
     PROTOCOL_VERSION,
     RpcError,
+    b64_decode,
+    b64_encode,
     decode_message,
     encode_message,
 )
@@ -27,6 +39,8 @@ DEFAULT_RUNNER_SOCKET = "/run/orchestra-runner/runner.sock"
 DEFAULT_RPC_TIMEOUT_S = 10.0
 DEFAULT_CONNECT_TIMEOUT_S = 5.0
 DEFAULT_CLOSE_TIMEOUT_S = 1.0
+DEFAULT_RUNNER_TURN_DEADLINE_S = 3600.0
+_SAFE_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 
 
 def runner_socket_path(override: str | Path | None = None) -> Path:
@@ -35,6 +49,41 @@ def runner_socket_path(override: str | Path | None = None) -> Path:
         return Path(override)
     raw = os.environ.get("ORCHESTRA_RUNNER_SOCKET", "").strip()
     return Path(raw or DEFAULT_RUNNER_SOCKET)
+
+
+def runner_runtime_enabled(runtime: str) -> bool:
+    """Return True iff `runtime` is explicitly enabled in ORCHESTRA_RUNNER_RUNTIMES."""
+    name = (runtime or "").strip().lower()
+    if not name:
+        return False
+    raw = os.environ.get("ORCHESTRA_RUNNER_RUNTIMES", "")
+    if not raw.strip():
+        return False
+    enabled = {token.strip().lower() for token in raw.split(",") if token.strip()}
+    return name in enabled
+
+
+def runner_turn_deadline_s() -> float:
+    """Wall-clock deadline budget (seconds) enforced by orchestra-runner when web is absent."""
+    raw = os.environ.get("ORCHESTRA_RUNNER_TURN_DEADLINE_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_RUNNER_TURN_DEADLINE_S
+
+
+def sanitize_runner_id(value: str, *, prefix: str = "id") -> str:
+    """Produce a protocol-valid runner identifier matching `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`."""
+    cleaned = _SAFE_ID_SANITIZE_RE.sub("-", str(value or "")).replace("..", "-").strip("._:-")
+    if not cleaned:
+        cleaned = f"{prefix}-{uuid.uuid4().hex[:12]}"
+    if not cleaned[0].isalnum():
+        cleaned = f"{prefix}-{cleaned}"
+    return cleaned[:128]
 
 
 class RunnerError(Exception):
@@ -78,6 +127,26 @@ class RunnerRpcError(RunnerError):
     @property
     def is_stale_controller(self) -> bool:
         return self.code == ERR_STALE_CONTROLLER
+
+    @property
+    def is_unknown_proc(self) -> bool:
+        return self.code == ERR_UNKNOWN_PROC
+
+    @property
+    def is_proc_dead(self) -> bool:
+        return self.code == ERR_PROC_DEAD
+
+    @property
+    def is_unknown_turn(self) -> bool:
+        return self.code == ERR_UNKNOWN_TURN
+
+    @property
+    def is_digest_mismatch(self) -> bool:
+        return self.code == ERR_DIGEST_MISMATCH
+
+    @property
+    def is_spool_gap(self) -> bool:
+        return self.code == ERR_SPOOL_GAP
 
 
 NotificationHandler = Callable[[dict[str, Any]], Any]
@@ -460,6 +529,161 @@ class RunnerClient:
     async def bg_list(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         return await self.call("bg/list", {}, timeout_s=timeout_s, retry_on_disconnect=True)
 
+    # ── Process & turn RPCs (PR-3C1) ──
+
+    async def proc_spawn(
+        self,
+        *,
+        proc_id: str,
+        cmd: list[str],
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        cgroup_leaf: str = "workers",
+        limits: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "proc_id": proc_id,
+            "cmd": list(cmd),
+            "cgroup_leaf": cgroup_leaf,
+        }
+        if cwd is not None:
+            params["cwd"] = str(cwd)
+        if env is not None:
+            params["env"] = {str(k): str(v) for k, v in env.items()}
+        if limits is not None:
+            params["limits"] = dict(limits)
+        return await self.call("proc/spawn", params, timeout_s=timeout_s, retry_on_disconnect=True)
+
+    async def proc_write(
+        self,
+        *,
+        proc_id: str,
+        command_id: str,
+        data: bytes | str | None = None,
+        data_b64: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        if data_b64 is None:
+            if data is None:
+                raw = b""
+            elif isinstance(data, bytes):
+                raw = data
+            else:
+                raw = str(data).encode("utf-8")
+            encoded = b64_encode(raw)
+        else:
+            encoded = str(data_b64)
+        return await self.call(
+            "proc/write",
+            {"proc_id": proc_id, "command_id": command_id, "data_b64": encoded},
+            timeout_s=timeout_s,
+            retry_on_disconnect=True,
+        )
+
+    async def turn_write(
+        self,
+        *,
+        proc_id: str,
+        command_id: str,
+        data: bytes | str | None = None,
+        data_b64: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Write a keyed stdin frame to a runner-hosted turn's process (`proc/write`)."""
+        return await self.proc_write(
+            proc_id=proc_id,
+            command_id=command_id,
+            data=data,
+            data_b64=data_b64,
+            timeout_s=timeout_s,
+        )
+
+    async def proc_kill(
+        self,
+        proc_id: str,
+        *,
+        signal: str | int = "SIGTERM",
+        grace_s: float = 5.0,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        effective_timeout = (
+            float(timeout_s)
+            if timeout_s is not None
+            else max(self.timeout_s, float(grace_s) + 5.0)
+        )
+        return await self.call(
+            "proc/kill",
+            {"proc_id": proc_id, "signal": signal, "grace_s": float(grace_s)},
+            timeout_s=effective_timeout,
+            retry_on_disconnect=True,
+        )
+
+    async def proc_list(self, *, timeout_s: float | None = None) -> dict[str, Any]:
+        return await self.call("proc/list", {}, timeout_s=timeout_s, retry_on_disconnect=True)
+
+    async def turn_start(
+        self,
+        *,
+        turn_id: str,
+        proc_id: str,
+        command_id: str | None = None,
+        stdin_frame: bytes | str | None = None,
+        stdin_frame_b64: str = "",
+        deadline_at: float | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        if stdin_frame is not None and not stdin_frame_b64:
+            raw = stdin_frame if isinstance(stdin_frame, bytes) else str(stdin_frame).encode("utf-8")
+            stdin_frame_b64 = b64_encode(raw)
+        params: dict[str, Any] = {
+            "turn_id": turn_id,
+            "proc_id": proc_id,
+            "stdin_frame_b64": stdin_frame_b64,
+        }
+        if command_id is not None:
+            params["command_id"] = command_id
+        if deadline_at is not None:
+            params["deadline_at"] = float(deadline_at)
+        return await self.call("turn/start", params, timeout_s=timeout_s, retry_on_disconnect=True)
+
+    async def turn_attach(
+        self,
+        *,
+        turn_id: str,
+        after_seq: int = 0,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return await self.call(
+            "turn/attach",
+            {"turn_id": turn_id, "after_seq": int(after_seq)},
+            timeout_s=timeout_s,
+            retry_on_disconnect=True,
+        )
+
+    async def turn_ack(
+        self,
+        *,
+        turn_id: str,
+        through_seq: int,
+        terminal_digest: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "turn_id": turn_id,
+            "through_seq": int(through_seq),
+        }
+        if terminal_digest is not None:
+            params["terminal_digest"] = terminal_digest
+        return await self.call("turn/ack", params, timeout_s=timeout_s, retry_on_disconnect=True)
+
+    async def turn_list_active(self, *, timeout_s: float | None = None) -> dict[str, Any]:
+        return await self.call("turn/list_active", {}, timeout_s=timeout_s, retry_on_disconnect=True)
+
+    async def turn_list(self, *, timeout_s: float | None = None) -> dict[str, Any]:
+        """Alias for `turn/list_active`."""
+        return await self.turn_list_active(timeout_s=timeout_s)
+
     async def _close_transport(self) -> None:
         writer = self._writer
         reader_task = self._reader_task
@@ -505,3 +729,401 @@ class RunnerClient:
                 )
         self._notification_tasks.clear()
         await self._close_transport()
+
+
+_SHARED_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, RunnerClient]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def get_shared_runner_client(socket_path: str | Path | None = None) -> RunnerClient:
+    """Return a loop-scoped shared RunnerClient so sessions do not preempt each other."""
+    loop = asyncio.get_running_loop()
+    resolved = str(runner_socket_path(socket_path))
+    by_socket = _SHARED_CLIENTS.get(loop)
+    if by_socket is None:
+        by_socket = {}
+        _SHARED_CLIENTS[loop] = by_socket
+    client = by_socket.get(resolved)
+    if client is None:
+        client = RunnerClient(socket_path=resolved)
+        by_socket[resolved] = client
+    return client
+
+
+async def close_shared_runner_client(socket_path: str | Path | None = None) -> None:
+    """Close and forget shared RunnerClient(s) on the current loop (does NOT kill remote procs)."""
+    loop = asyncio.get_running_loop()
+    by_socket = _SHARED_CLIENTS.get(loop)
+    if not by_socket:
+        return
+    if socket_path is not None:
+        resolved = str(runner_socket_path(socket_path))
+        client = by_socket.pop(resolved, None)
+        if client is not None:
+            await client.close()
+        return
+    clients = list(by_socket.values())
+    by_socket.clear()
+    for client in clients:
+        await client.close()
+
+
+class _RemoteStdinWriter:
+    """StreamWriter-compatible stdin facade that sends keyed `proc/write` RPCs."""
+
+    def __init__(self, remote_proc: "RemoteProcess") -> None:
+        self._remote_proc = remote_proc
+        self._buffer = bytearray()
+        self._closing = False
+
+    def write(self, data: bytes) -> None:
+        if self._closing:
+            raise RuntimeError("remote process stdin is closing")
+        self._buffer.extend(data)
+
+    async def drain(self, *, command_id: str | None = None) -> None:
+        if not self._buffer:
+            return
+        payload = bytes(self._buffer)
+        self._buffer.clear()
+        await self._remote_proc.write(payload, command_id=command_id)
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def close(self) -> None:
+        self._closing = True
+        self._buffer.clear()
+
+
+class RemoteProcess:
+    """Stdio-like handle backed by `RunnerClient` (`proc/*`, `turn/*`, `turn/frame`).
+
+    Feeds decoded stdout/stderr frames into `asyncio.StreamReader` instances while
+    preserving exact `(turn_id, seq, sha256)` attribution for every stdout line.
+    `detach()` closes the local subscription cleanly WITHOUT killing the remote CLI.
+    `ack(seq)` is invoked strictly by the caller after SQLite receipt commit.
+    """
+
+    def __init__(
+        self,
+        client: RunnerClient,
+        *,
+        proc_id: str,
+        pid: int = 0,
+        stream_limit: int = 16 * 1024 * 1024,
+    ) -> None:
+        self.client = client
+        self.proc_id = proc_id
+        self.pid = int(pid or 0)
+        self.returncode: int | None = None
+        self.stdout = asyncio.StreamReader(limit=stream_limit)
+        self.stderr = asyncio.StreamReader(limit=stream_limit)
+        self.stdin = _RemoteStdinWriter(self)
+
+        self.turn_id: str | None = None
+        self.last_seen_seq: int = 0
+        self.acked_seq: int = 0
+        self.terminal_seq: int | None = None
+        self.terminal_digest: str | None = None
+        self.spool_gap: bool = False
+        self.gap_reason: str | None = None
+        self.attached_info: dict[str, Any] = {}
+
+        self._detached = False
+        self._exit_event = asyncio.Event()
+        self._write_seq = 0
+        self._subscribed = False
+        self._max_fed_seq_by_turn: dict[str, int] = {}
+        self._stdout_fed_bytes = 0
+        self._stdout_read_bytes = 0
+        self._stdout_seq_spans: deque[tuple[int, str, int, str]] = deque()
+        self._frame_handler: NotificationHandler = self._on_turn_frame
+
+    @classmethod
+    async def spawn(
+        cls,
+        client: RunnerClient,
+        *,
+        proc_id: str,
+        cmd: list[str],
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        cgroup_leaf: str = "workers",
+        limits: dict[str, Any] | None = None,
+        stream_limit: int = 16 * 1024 * 1024,
+        bootstrap_turn_id: str | None = None,
+    ) -> "RemoteProcess":
+        """Spawn a remote CLI process and open a bootstrap turn so handshake stdout streams."""
+        info = await client.proc_spawn(
+            proc_id=proc_id,
+            cmd=cmd,
+            cwd=cwd,
+            env=env,
+            cgroup_leaf=cgroup_leaf,
+            limits=limits,
+        )
+        remote = cls(
+            client,
+            proc_id=proc_id,
+            pid=int(info.get("pid") or 0),
+            stream_limit=stream_limit,
+        )
+        boot_id = bootstrap_turn_id or sanitize_runner_id(f"boot-{proc_id}", prefix="boot")
+        await remote.begin_turn(turn_id=boot_id, stdin_frame=b"", deadline_at=None)
+        return remote
+
+    @classmethod
+    async def attach(
+        cls,
+        client: RunnerClient,
+        *,
+        proc_id: str,
+        turn_id: str,
+        after_seq: int = 0,
+        pid: int = 0,
+        stream_limit: int = 16 * 1024 * 1024,
+        timeout_s: float | None = None,
+    ) -> "RemoteProcess":
+        """Attach to an already-running or terminal-unacked runner turn at `after_seq`."""
+        remote = cls(client, proc_id=proc_id, pid=pid, stream_limit=stream_limit)
+        await remote.attach_turn(turn_id=turn_id, after_seq=after_seq, timeout_s=timeout_s)
+        return remote
+
+    def _ensure_subscribed(self) -> None:
+        if not self._subscribed:
+            self.client.add_notification_handler("turn/frame", self._frame_handler)
+            self._subscribed = True
+
+    def _unsubscribe(self) -> None:
+        if self._subscribed:
+            self.client.remove_notification_handler("turn/frame", self._frame_handler)
+            self._subscribed = False
+
+    async def begin_turn(
+        self,
+        *,
+        turn_id: str,
+        command_id: str | None = None,
+        stdin_frame: bytes | str | None = None,
+        deadline_at: float | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Start a new runner turn on this process and subscribe to its frames from seq 0."""
+        if self._detached:
+            raise RuntimeError("RemoteProcess is detached")
+        self._ensure_subscribed()
+        self.turn_id = turn_id
+        self.last_seen_seq = 0
+        self.acked_seq = 0
+        self.terminal_seq = None
+        self.terminal_digest = None
+        self.spool_gap = False
+        self.gap_reason = None
+        self._max_fed_seq_by_turn.setdefault(turn_id, 0)
+        await self.client.turn_start(
+            turn_id=turn_id,
+            proc_id=self.proc_id,
+            command_id=command_id,
+            stdin_frame=stdin_frame,
+            deadline_at=deadline_at,
+            timeout_s=timeout_s,
+        )
+        info = await self.client.turn_attach(
+            turn_id=turn_id,
+            after_seq=0,
+            timeout_s=timeout_s,
+        )
+        self._apply_attach_info(info)
+        return info
+
+    async def attach_turn(
+        self,
+        *,
+        turn_id: str,
+        after_seq: int = 0,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Register the frame listener BEFORE sending `turn/attach` so replay frames are never missed."""
+        if self._detached:
+            raise RuntimeError("RemoteProcess is detached")
+        self.turn_id = turn_id
+        self.last_seen_seq = max(0, int(after_seq))
+        self.acked_seq = max(0, int(after_seq))
+        self.terminal_seq = None
+        self.terminal_digest = None
+        self._max_fed_seq_by_turn[turn_id] = max(0, int(after_seq))
+        self._ensure_subscribed()
+        try:
+            info = await self.client.turn_attach(
+                turn_id=turn_id,
+                after_seq=int(after_seq),
+                timeout_s=timeout_s,
+            )
+        except BaseException:
+            self._unsubscribe()
+            raise
+        self._apply_attach_info(info)
+        return info
+
+    def _apply_attach_info(self, info: dict[str, Any]) -> None:
+        self.attached_info = dict(info)
+        self.spool_gap = bool(info.get("spool_gap"))
+        self.gap_reason = str(info.get("gap_reason") or "") or None
+        if info.get("terminal_digest"):
+            self.terminal_digest = str(info["terminal_digest"])
+        last_seq = info.get("last_seq")
+        if isinstance(last_seq, int) and last_seq > self.last_seen_seq:
+            self.last_seen_seq = last_seq
+        acked_seq = info.get("acked_seq")
+        if isinstance(acked_seq, int) and acked_seq > self.acked_seq:
+            self.acked_seq = acked_seq
+
+    def _on_turn_frame(self, params: dict[str, Any]) -> None:
+        if self._detached:
+            return
+        tid = str(params.get("turn_id") or "")
+        if not tid or tid != self.turn_id:
+            return
+        seq = params.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+            return
+        prev = self._max_fed_seq_by_turn.get(tid, 0)
+        if seq <= prev:
+            return
+        self._max_fed_seq_by_turn[tid] = seq
+        if seq > self.last_seen_seq:
+            self.last_seen_seq = seq
+
+        stream = str(params.get("stream") or "")
+        data_b64 = str(params.get("data_b64") or "")
+        sha = str(params.get("sha256") or "")
+        try:
+            raw = b64_decode(data_b64) if data_b64 else b""
+        except RpcError:
+            logger.warning("RemoteProcess %s received invalid base64 on seq=%s", self.proc_id, seq)
+            return
+
+        if stream == "stdout":
+            if raw:
+                self._stdout_fed_bytes += len(raw)
+                self._stdout_seq_spans.append((self._stdout_fed_bytes, tid, seq, sha))
+                self.stdout.feed_data(raw)
+        elif stream == "stderr":
+            if raw:
+                self.stderr.feed_data(raw)
+        elif stream == "terminal":
+            self.terminal_seq = seq
+            if params.get("terminal_digest"):
+                self.terminal_digest = str(params["terminal_digest"])
+            rc: int | None = None
+            try:
+                payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+                if isinstance(payload, dict) and payload.get("exit_code") is not None:
+                    rc = int(payload["exit_code"])
+            except (ValueError, TypeError):
+                rc = None
+            self.returncode = rc if rc is not None else -1
+            self._finish_streams()
+
+    def _finish_streams(self) -> None:
+        if not self.stdout.at_eof():
+            self.stdout.feed_eof()
+        if not self.stderr.at_eof():
+            self.stderr.feed_eof()
+        self._exit_event.set()
+
+    def consume_stdout_line(self, nbytes: int) -> tuple[str | None, int | None, str | None]:
+        """Advance stdout byte cursor by `nbytes` and return `(turn_id, seq, sha256)` for the line."""
+        if nbytes <= 0:
+            return None, None, None
+        self._stdout_read_bytes += nbytes
+        last_tid: str | None = None
+        last_seq: int | None = None
+        last_sha: str | None = None
+        while self._stdout_seq_spans and self._stdout_seq_spans[0][0] <= self._stdout_read_bytes:
+            _, last_tid, last_seq, last_sha = self._stdout_seq_spans.popleft()
+        if last_tid is None and self._stdout_seq_spans:
+            _, last_tid, last_seq, last_sha = self._stdout_seq_spans[0]
+        return last_tid, last_seq, last_sha
+
+    async def write(self, data: bytes | str, *, command_id: str | None = None) -> dict[str, Any]:
+        """Write raw bytes to the remote process stdin via keyed `proc/write`."""
+        if self._detached:
+            raise RuntimeError("RemoteProcess is detached")
+        if command_id is None:
+            self._write_seq += 1
+            command_id = sanitize_runner_id(
+                f"w-{self.turn_id or self.proc_id}-{self._write_seq}-{uuid.uuid4().hex[:8]}",
+                prefix="w",
+            )
+        else:
+            command_id = sanitize_runner_id(command_id, prefix="w")
+        return await self.client.turn_write(
+            proc_id=self.proc_id,
+            command_id=command_id,
+            data=data,
+        )
+
+    async def ack(
+        self,
+        through_seq: int,
+        *,
+        turn_id: str | None = None,
+        terminal_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Acknowledge committed frames ONLY after SQLite receipt commit."""
+        target_turn = turn_id or self.turn_id
+        if not target_turn:
+            return {"released": False}
+        seq = max(0, int(through_seq))
+        effective_digest = (
+            terminal_digest
+            if terminal_digest is not None
+            else (self.terminal_digest if (self.terminal_seq is not None and seq >= self.terminal_seq) else None)
+        )
+        res = await self.client.turn_ack(
+            turn_id=target_turn,
+            through_seq=seq,
+            terminal_digest=effective_digest,
+        )
+        if seq > self.acked_seq:
+            self.acked_seq = seq
+        return res
+
+    async def detach(self) -> None:
+        """Close local subscription cleanly WITHOUT killing or signalling the remote CLI process."""
+        if self._detached:
+            return
+        self._detached = True
+        self._unsubscribe()
+        self.stdin.close()
+        self._finish_streams()
+
+    async def kill(self, *, signal: str | int = "SIGTERM", grace_s: float = 5.0) -> dict[str, Any] | None:
+        """Explicitly terminate the remote process via `proc/kill` (used on disconnect/recycle)."""
+        self._unsubscribe()
+        self.stdin.close()
+        try:
+            res = await self.client.proc_kill(self.proc_id, signal=signal, grace_s=grace_s)
+            exit_code = res.get("exit_code") if isinstance(res, dict) else None
+            self.returncode = int(exit_code) if exit_code is not None else 0
+            return res
+        except RunnerRpcError as exc:
+            if exc.is_unknown_proc or exc.is_proc_dead:
+                if self.returncode is None:
+                    self.returncode = 0
+                return None
+            raise
+        finally:
+            self._finish_streams()
+
+    def terminate(self) -> None:
+        """Best-effort non-async compatibility hook; prefer `await remote_proc.kill()`."""
+        self.stdin.close()
+
+    async def wait(self) -> int | None:
+        """Wait for remote process exit (returns None immediately if detached)."""
+        await self._exit_event.wait()
+        return self.returncode
