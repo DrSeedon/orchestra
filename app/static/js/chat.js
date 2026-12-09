@@ -275,7 +275,12 @@ function _isNativeAudioTarget(target = _voiceTarget) {
         model = (typeof document !== 'undefined' ? document.querySelector?.('#ai-model')?.textContent : '') || '';
     }
     const normalized = String(model || '').trim().toLowerCase();
-    return normalized.startsWith('antigravity/gemini-') || /^agy-(?:neon|hydrogen|argon|flash)\b/.test(normalized);
+    return (
+        normalized.startsWith('antigravity/gemini-')
+        || /^agy-(?:neon|hydrogen|argon|flash)\b/.test(normalized)
+        || /^(?:hub-gemini-4-(?:neon|hydrogen)|hubneon|hubhydrogen)\b/.test(normalized)
+        || /^hub:\s*gemini\s+4\s+(?:neon|hydrogen)\b/.test(normalized)
+    );
 }
 
 function _voiceDraftPanel(state = 'idle', detail = '') {
