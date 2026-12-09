@@ -15,7 +15,7 @@ from app.task_refs import task_ref as public_task_ref
 
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Optional, Literal
+from typing import Any, Optional, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
@@ -282,6 +282,9 @@ class CreateSessionRequest(BaseModel):
     planned_initial_turn: bool = False
     initial_task_title: str = ""
     initial_delivery_id: str = ""
+    auto_task_title: str = ""
+    auto_task_priority: int = 2
+    auto_task_acceptance_command: str = ""
     model_policy_override_reason: str = ""
     model_reason: str = ""
     kesha_worker: bool = False
@@ -445,8 +448,26 @@ def _conditional(request: Request, payload) -> Response:
     return JSONResponse(payload, headers=headers)
 
 
+def _resolve_authorized_scope(
+    request: Request | None,
+    raw_scope: str | None,
+) -> tuple[str, JSONResponse | None]:
+    from app.mcp_proof import resolve_and_authorize_scope
+
+    resolved, status_code, error_payload = resolve_and_authorize_scope(request, raw_scope)
+    if error_payload is not None:
+        return "", JSONResponse(error_payload, status_code=status_code)
+    return resolved, None
+
+
 @router.get("/api/sessions")
 async def list_sessions(request: Request, scope: Optional[str] = None):
+    resolved_scope, error_response = await asyncio.to_thread(
+        _resolve_authorized_scope, request, scope,
+    )
+    if error_response is not None:
+        return error_response
+    query_scope = resolved_scope or None
     # Snapshotting 80+ live/persisted sessions performs two SQLite reads and JSON-ready
     # projection. Keep that work off the event loop so one cold disk/swap page cannot freeze
     # SSE and make every browser retry the same request at once.
@@ -455,7 +476,7 @@ async def list_sessions(request: Request, scope: Optional[str] = None):
 
         from app.limit_wake import safe_limit_wake_marks
 
-        rows = manager.list_sessions(scope)
+        rows = manager.list_sessions(query_scope)
         summaries = summaries_for_sessions(rows)
         marks = safe_limit_wake_marks()
         for row in rows:
@@ -545,12 +566,43 @@ async def update_session_checklist(name: str, req: ChecklistUpdateRequest, reque
 
 
 @router.post("/api/sessions", status_code=201)
-async def create_session(req: CreateSessionRequest):
+async def create_session(req: CreateSessionRequest, request: Request = None):
     from app.routes.system import _is_safe_path
+    if (req.task_id or "").strip() and (req.auto_task_title or "").strip():
+        return JSONResponse(
+            {"error": "task_id and auto_task_title are mutually exclusive", "code": "invalid_argument"},
+            status_code=400,
+        )
+    if not (0 <= req.auto_task_priority <= 3):
+        return JSONResponse(
+            {"error": "auto_task_priority must be between 0 and 3", "code": "invalid_argument"},
+            status_code=400,
+        )
+    auto_acceptance_command = (req.auto_task_acceptance_command or "").strip()
+    if auto_acceptance_command and request is not None:
+        from app.mcp_proof import caller_may_use_orchestrator_privilege
+        if not caller_may_use_orchestrator_privilege(request):
+            return JSONResponse(
+                {"error": "auto_task_acceptance_command is orchestrator-only"},
+                status_code=403,
+            )
     if not _is_safe_path(req.cwd):
         return JSONResponse({"error": f"cwd not in allowed paths: {req.cwd}"}, status_code=403)
     scope = req.scope or req.cwd
     try:
+        create_kwargs: dict[str, Any] = {}
+        if req.standalone:
+            create_kwargs["standalone"] = True
+        if req.effort is not None:
+            create_kwargs["effort_override"] = req.effort
+        if req.initial_delivery_id:
+            create_kwargs["initial_delivery_id"] = req.initial_delivery_id
+        if req.auto_task_title.strip():
+            create_kwargs["auto_task_title"] = req.auto_task_title.strip()
+        if req.auto_task_priority != 2:
+            create_kwargs["auto_task_priority"] = req.auto_task_priority
+        if auto_acceptance_command:
+            create_kwargs["auto_task_acceptance_command"] = auto_acceptance_command
         session = await manager.create_session(
             name=req.name,
             scope=scope,
@@ -565,8 +617,7 @@ async def create_session(req: CreateSessionRequest):
             description=req.description,
             base_branch=req.base_branch,
             parent_name=req.parent_name,
-            **({"standalone": True} if req.standalone else {}),
-            **({"effort_override": req.effort} if req.effort is not None else {}),
+            **create_kwargs,
             mcp_servers=req.mcp_servers,
             disabled_tools=req.disabled_tools,
             pipeline=req.pipeline,
@@ -605,7 +656,10 @@ async def create_session(req: CreateSessionRequest):
                     if project else None
                 )
             if task_row:
-                d["task"] = _tm.task_dto(task_row)
+                d["task"] = _tm.task_dto(
+                    task_row,
+                    auto_created=bool(getattr(session, "_auto_created_task", False)),
+                )
         if req.use_worktree:
             d["repo_path"] = session._spawn_repo_path
             d["git_common_dir"] = session._spawn_git_common_dir
@@ -622,6 +676,12 @@ async def create_session(req: CreateSessionRequest):
     except sqlite3.IntegrityError:
         return JSONResponse({"error": f"session '{req.name}' already exists"}, status_code=409)
     except Exception as e:
+        from app.tm import TaskCreateRequestError
+        if isinstance(e, TaskCreateRequestError):
+            return JSONResponse(
+                {"error": str(e), "reason": e.reason, "request_key": e.request_key},
+                status_code=409,
+            )
         import traceback
         logger.error(f"spawn failed: {traceback.format_exc()}")
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -653,23 +713,40 @@ async def spawn_resume(name: str, req: SpawnResumeRequest):
         common = str(Path(out).resolve())
     except (OSError, subprocess.SubprocessError):
         pass
-    return {
+    res: dict[str, Any] = {
         "worktree_path": worktree_path,
         "branch": str(info.get("branch") or ""),
         "repo_path": str(Path(common).parent) if common else "",
         "git_common_dir": common,
     }
+    if info.get("task_id"):
+        from app import tm as _tm
+        res["task_id"] = str(info["task_id"])
+        with _tm._conn() as connection:
+            project = _tm.get_project_by_scope(connection, req.scope)
+            task_row = (
+                _tm.resolve_task_ref(connection, str(info["task_id"]), project["id"])
+                if project else None
+            )
+        if task_row:
+            res["task"] = _tm.task_dto(task_row)
+    return res
 
 
 @router.get("/api/sessions/{name}")
-async def get_session(name: str, scope: str):
-    found = manager.get_by_name(name, scope)
+async def get_session(name: str, scope: str, request: Request = None):
+    resolved_scope, error_response = await asyncio.to_thread(
+        _resolve_authorized_scope, request, scope,
+    )
+    if error_response is not None:
+        return error_response
+    found = manager.get_by_name(name, resolved_scope)
     if not found:
         return JSONResponse({"error": "not found"}, status_code=404)
     # detached: raw DB row keeps legacy response shape (richer than to_dict)
     info = found.to_dict() if found.loaded else dict(found.db_row)
     from app.work_review import assignment
-    if assignment(scope, str(info.get("id") or ""), str(info.get("task_id") or "")) is not None:
+    if assignment(resolved_scope, str(info.get("id") or ""), str(info.get("task_id") or "")) is not None:
         info["work_review_version"] = 3
     return info
 
@@ -986,6 +1063,11 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
 async def get_session_logs(name: str, request: Request, scope: str,
                            after_id: int = 0, before_id: int = 0,
                            limit: int | None = None, max_bytes: int = 0, cap: int = 0):
+    resolved_scope, error_response = await asyncio.to_thread(
+        _resolve_authorized_scope, request, scope,
+    )
+    if error_response is not None:
+        return error_response
     # Live chat snapshots are authoritative state, not an asset. A browser/intermediary
     # replaying an older 200 here recreates the exact "old messages, then SSE catches up"
     # staircase that the network-first client is designed to eliminate.
@@ -993,7 +1075,7 @@ async def get_session_logs(name: str, request: Request, scope: str,
         limit = max(0, min(limit, 1000))
     elif before_id > 0:
         limit = 500
-    session_id = manager.get_session_id(name, scope)
+    session_id = manager.get_session_id(name, resolved_scope)
     if not session_id:
         return JSONResponse({"error": "not found"}, status_code=404)
 
@@ -2054,9 +2136,14 @@ async def list_pending_deliveries(target: str = "", request: Request = None):
 
 @router.post("/api/sessions/{name}/compact")
 async def compact_session(name: str, req: ScopeRequest, request: Request = None):
-    session = await manager.ensure_loaded(name, req.scope)
+    resolved_scope, error_response = await asyncio.to_thread(
+        _resolve_authorized_scope, request, req.scope,
+    )
+    if error_response is not None:
+        return error_response
+    session = await manager.ensure_loaded(name, resolved_scope)
     if not session:
-        return _worker_not_found(name, req.scope)
+        return _worker_not_found(name, resolved_scope)
     if session.status.value == "running":
         return JSONResponse({"error": "agent is running, wait for idle"}, status_code=400)
     try:
@@ -2193,8 +2280,13 @@ async def interrupt_session(name: str, req: ScopeRequest):
 
 
 @router.post("/api/sessions/{name}/stop")
-async def stop_session(name: str, req: ScopeRequest):
-    found = manager.get_by_name(name, req.scope)
+async def stop_session(name: str, req: ScopeRequest, request: Request = None):
+    resolved_scope, error_response = await asyncio.to_thread(
+        _resolve_authorized_scope, request, req.scope,
+    )
+    if error_response is not None:
+        return error_response
+    found = manager.get_by_name(name, resolved_scope)
     if not found or not found.loaded:
         return JSONResponse({"error": "agent not running"}, status_code=404)
     await manager.stop_worker(found.id)
@@ -2329,8 +2421,13 @@ async def set_codex_speed(name: str, req: CodexSpeedRequest, request: Request):
 
 
 @router.post("/api/sessions/{name}/change-model")
-async def change_model(name: str, req: dict):
-    scope = req.get("scope", "")
+async def change_model(name: str, req: dict, request: Request = None):
+    raw_scope = req.get("scope", "")
+    scope, error_response = await asyncio.to_thread(
+        _resolve_authorized_scope, request, raw_scope,
+    )
+    if error_response is not None:
+        return error_response
     new_model = req.get("model", "").strip()
     # #366: the level depends on WHO changes. MCP tool calls act as an agent and
     # are gated by the `agents` level; UI calls by the `dashboard` level.
@@ -2525,7 +2622,13 @@ async def rename_session(name: str, req: dict):
 
 
 @router.delete("/api/sessions/{name}")
-async def delete_session(name: str, scope: str, force: bool = False):
+async def delete_session(name: str, scope: str, force: bool = False, request: Request = None):
+    resolved_scope, error_response = await asyncio.to_thread(
+        _resolve_authorized_scope, request, scope,
+    )
+    if error_response is not None:
+        return error_response
+    scope = resolved_scope
     started = time.monotonic()
     try:
         found = manager.get_by_name(name, scope)

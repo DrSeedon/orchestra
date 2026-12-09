@@ -293,6 +293,7 @@ def normalize_request(
     merge_schema_version: int | None = None,
     expected_head: str = "",
     acceptance_note: str = "",
+    auto_archive: bool = False,
 ) -> dict[str, Any]:
     request = {
         "name": name.strip(),
@@ -312,6 +313,8 @@ def normalize_request(
         request["expected_head"] = expected_head.strip()
     if acceptance_note:
         request["acceptance_note"] = acceptance_note.strip()
+    if auto_archive:
+        request["auto_archive"] = True
     return request
 
 
@@ -1215,6 +1218,15 @@ def _replay_drift(record: dict[str, Any]) -> dict[str, Any] | None:
     Fail-closed в обе стороны: расхождение — отказ, и невозможность опросить воркер —
     тоже отказ. «Не смог проверить» не имеет права читаться как «всё хорошо».
     """
+    if (
+        record.get("state") == "SUCCEEDED"
+        and isinstance(record.get("result"), dict)
+        and isinstance(record["result"].get("archive"), dict)
+        and record["result"]["archive"].get("status") == "ARCHIVED"
+    ):
+        row = get_session(record["session_id"])
+        if row is None or row.get("status") == "archived":
+            return None
     operation_id = record["operation_id"]
     try:
         current = _session_snapshot(record["session_id"])
@@ -1626,6 +1638,8 @@ def normalize_merge_result(
 
 def _hub_archive_action(record: dict, result: dict, terminal: dict) -> dict:
     """Expose conditional archive only for a finalized exact accepted Hub task."""
+    if (result.get("archive") or {}).get("status") == "ARCHIVED":
+        return {}
     request = record["request"]
     git = result.get("git") or {}
     if (result.get("operation_state") != "SUCCEEDED" or result.get("error")
@@ -1955,6 +1969,8 @@ async def _resume_finalization(record: dict[str, Any]) -> dict[str, Any]:
             "NONE", "Merge operation completed; no retry is required.",
         ),
     )
+    if isinstance(result.get("git"), dict):
+        result["git"]["status"] = "SUCCEEDED"
     result["task_links"] = {"status": link_status, "items": link_items}
     result["warnings"] = list(result.get("warnings") or []) + [
         {"code": "TASK_LINK_NOT_FOUND", "message": text} for text in link_warnings
@@ -1988,6 +2004,8 @@ async def _run_operation(operation_id: str) -> None:
                 )
             except Exception as exc:
                 _mark_terminal_snapshot_failure(result, operation_id, exc)
+            if _can_auto_archive(record, result):
+                result["archive"] = await _auto_archive_after_merge(record, result)
             await asyncio.to_thread(
                 finish_operation, operation_id, owner_token, result, terminal,
             )
@@ -2310,12 +2328,17 @@ async def _run_operation(operation_id: str) -> None:
         except Exception as exc:
             terminal = None
             _mark_terminal_snapshot_failure(result, operation_id, exc)
+        if _can_auto_archive(record, result):
+            result["archive"] = await _auto_archive_after_merge(record, result)
         stored = await asyncio.to_thread(
             finish_operation, operation_id, owner_token, result, terminal,
         )
         if not stored:
             logger.error("merge operation result CAS failed operation_id=%s", operation_id)
-        elif result.get("operation_state") == "SUCCEEDED":
+        elif (
+            result.get("operation_state") == "SUCCEEDED"
+            and (result.get("archive") or {}).get("status") != "ARCHIVED"
+        ):
             await _clean_worktree_after_merge(record, result)
     except asyncio.CancelledError:
         logger.warning(
@@ -2338,6 +2361,140 @@ async def _run_operation(operation_id: str) -> None:
         await asyncio.to_thread(
             finish_operation, operation_id, owner_token, result, terminal,
         )
+
+
+def _can_auto_archive(record: dict[str, Any], result: dict[str, Any]) -> bool:
+    """Allow post-commit auto_archive strictly after SUCCEEDED + REACHED + applied finalization."""
+    request = record.get("request") or {}
+    if not request.get("auto_archive"):
+        return False
+    if result.get("operation_state") != "SUCCEEDED":
+        return False
+    if result.get("commit_point") != "REACHED":
+        return False
+    if (result.get("git") or {}).get("status") != "SUCCEEDED":
+        return False
+    if result.get("error"):
+        return False
+    finalization = result.get("finalization")
+    if isinstance(finalization, dict) and finalization.get("stage") != "APPLIED":
+        return False
+    if (
+        record.get("finalization_stage") in {"PENDING", "PREPARED"}
+        and not (isinstance(finalization, dict) and finalization.get("stage") == "APPLIED")
+    ):
+        return False
+    return True
+
+
+async def _auto_archive_after_merge(
+    record: dict[str, Any],
+    result: dict[str, Any],
+) -> dict[str, str]:
+    """Post-commit non-fatal worker archive reusing delete_session safety invariants."""
+    from app.deps import manager
+    from app.private_folder import filter_worktree_status
+    from app.workspace import branch_content_status
+
+    session_id = record["session_id"]
+    try:
+        live = manager.get(session_id)
+        row = await asyncio.to_thread(get_session, session_id)
+        if row is None or row.get("status") == "archived":
+            return {"status": "ARCHIVED"}
+        name = str(row.get("name") or record.get("worker_name") or "")
+        scope = str(row.get("scope") or record.get("scope") or "")
+        status_val = (
+            getattr(live.status, "value", live.status)
+            if live is not None else row.get("status")
+        )
+        if status_val == "running":
+            return {
+                "status": "FAILED",
+                "error": "worker is running — stop first and call kill_worker",
+            }
+        children = manager._live_children(name, scope)
+        if children:
+            return {
+                "status": "FAILED",
+                "error": (
+                    f"worker has {len(children)} live child worker(s): "
+                    f"{', '.join(children)}; archive with kill_worker"
+                ),
+            }
+        wt = (live.worktree_path if live is not None else None) or row.get("worktree_path") or ""
+        if wt and Path(wt).is_dir():
+            status_proc = await asyncio.create_subprocess_exec(
+                "git", "status", "--porcelain", "--untracked-files=all", cwd=wt,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(status_proc.communicate(), timeout=5)
+            except asyncio.TimeoutError:
+                status_proc.kill()
+                return {
+                    "status": "FAILED",
+                    "error": "git status timed out in worktree; archive with kill_worker",
+                }
+            if status_proc.returncode != 0:
+                return {
+                    "status": "FAILED",
+                    "error": f"git status failed: {stderr.decode().strip()}; archive with kill_worker",
+                }
+            dirty = await asyncio.to_thread(filter_worktree_status, wt, stdout.decode())
+            if dirty:
+                files = [line[3:] for line in dirty.splitlines()[:10]]
+                return {
+                    "status": "FAILED",
+                    "error": f"worker has uncommitted changes: {', '.join(files)}; archive with kill_worker",
+                }
+            current_head = await asyncio.to_thread(_worker_head, wt)
+            merged_worker_head = str(
+                (result.get("git") or {}).get("worker_head")
+                or record.get("accepted_worker_head")
+                or ""
+            )
+            same_merged_head = bool(
+                current_head
+                and merged_worker_head
+                and current_head.lower() == merged_worker_head.lower()
+            )
+            if not same_merged_head:
+                base_branch = (
+                    str(row.get("base_branch") or "").strip()
+                    or str((result.get("git") or {}).get("target_branch") or "").strip()
+                    or str(record.get("accepted_base_branch") or "").strip()
+                    or "main"
+                )
+                content_status = await asyncio.to_thread(
+                    branch_content_status, wt, base_branch,
+                )
+                if content_status.get("error"):
+                    return {
+                        "status": "FAILED",
+                        "error": f"worker content check failed: {content_status['error']}; archive with kill_worker",
+                    }
+                if not content_status.get("content_merged"):
+                    n = content_status.get("commits_ahead", 0)
+                    reason = content_status.get("reason", "")
+                    return {
+                        "status": "FAILED",
+                        "error": (
+                            f"worker has {n} commit(s) not verified in {base_branch} "
+                            f"({reason}); archive with kill_worker"
+                        ),
+                    }
+        await manager.remove(session_id, force=False)
+        return {"status": "ARCHIVED"}
+    except Exception as exc:
+        logger.warning(
+            "post-merge auto_archive failed operation_id=%s session_id=%s: %s",
+            record.get("operation_id"), session_id, err_text(exc),
+        )
+        return {
+            "status": "FAILED",
+            "error": f"{err_text(exc)} (call kill_worker manually)",
+        }
 
 
 async def _clean_worktree_after_merge(record: dict[str, Any], result: dict[str, Any]) -> None:
@@ -2489,7 +2646,16 @@ async def accept_merge_operation(
     expected_head: str = "",
     acceptance_note: str = "",
     accepting_actor: str = "",
+    auto_archive: bool = False,
 ) -> tuple[dict[str, Any], int]:
+    if auto_archive and (next_task_id.strip() or task_outcome.strip().lower() == "continue"):
+        error = _error(
+            "INVALID_AUTO_ARCHIVE",
+            "auto_archive cannot be combined with next_task_id or task_outcome='continue'",
+            operation_id=operation_id,
+            status=400,
+        )
+        return _base_result(operation_id, "FAILED", error=error), 400
     request = normalize_request(
         name=name,
         scope=scope,
@@ -2502,6 +2668,7 @@ async def accept_merge_operation(
         merge_schema_version=merge_schema_version,
         expected_head=expected_head,
         acceptance_note=acceptance_note,
+        auto_archive=auto_archive,
     )
     try:
         canonical_id = _operation_id(operation_id)

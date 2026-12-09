@@ -51,6 +51,26 @@ async def create_merge_operation(req: dict, request: Request = None):
     from app.diff_budget import request_may_waive_diff_budget
 
     waive = bool(req.get("waive_diff_budget"))
+    auto_archive = bool(req.get("auto_archive"))
+    if auto_archive and (
+        str(req.get("next_task_id") or "").strip()
+        or str(req.get("task_outcome") or "").strip().lower() == "continue"
+    ):
+        return _response(
+            {
+                "operation_id": str(req.get("operation_id") or ""),
+                "operation_state": "FAILED",
+                "commit_point": "NOT_REACHED",
+                "retryable": False,
+                "error": {
+                    "code": "INVALID_AUTO_ARCHIVE",
+                    "message": "auto_archive cannot be combined with next_task_id or task_outcome='continue'",
+                    "status": 400,
+                    "retryable": False,
+                },
+            },
+            400,
+        )
     if waive and (request is None or not request_may_waive_diff_budget(request)):
         return _response(
             {
@@ -157,6 +177,7 @@ async def create_merge_operation(req: dict, request: Request = None):
         waive_diff_budget=waive,
         waived_by=str(req.get("waived_by") or ""),
         task_outcome=str(req.get("task_outcome") or ""),
+        auto_archive=auto_archive,
         merge_schema_version=(
             int(req["merge_schema_version"])
             if req.get("merge_schema_version") is not None else None

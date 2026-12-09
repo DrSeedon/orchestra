@@ -373,14 +373,28 @@ def resolve_project_selector(conn: sqlite3.Connection, selector: str, catalog_sc
 
 # --- Tasks ---
 
-def create_task_for_scope(scope: str, title: str) -> dict:
+def create_task_for_scope(
+    scope: str,
+    title: str,
+    *,
+    priority: int = 2,
+    acceptance_command: str = "",
+    request_key: str = "",
+) -> dict:
     """Create through the Git owner using the scope's registered project."""
     with _conn() as conn:
         project = get_project_by_scope(conn, scope.rstrip("/"))
         if not project:
             raise ValueError(f"scope '{scope}' has no task project")
         project_id = project["id"]
-    created = api_create_task(project_id, title, status="new")
+    created = api_create_task(
+        project_id,
+        title,
+        status="new",
+        priority=priority,
+        acceptance_command=acceptance_command,
+        request_key=request_key,
+    )
     return created
 
 
