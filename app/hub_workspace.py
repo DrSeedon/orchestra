@@ -29,7 +29,8 @@ import tarfile
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
+from datetime import datetime, timezone
 from pathlib import Path
 
 from app.hub_turn_usage import validated_context
@@ -1302,6 +1303,130 @@ def refresh_source(root: Path, branch: str, base: str) -> str:
 # ── persistent record (resume after restart, release by worktree) ────────────────────
 
 
+ACTIVE_RUN_SCHEMA_VERSION = 1
+ACTIVE_RUN_PHASES = ("prepared", "may_have_sent", "watching", "finalizing")
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _atomic_write_json(target: Path, payload: dict, *, mode: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+    open_mode = 0o600 if mode is None else mode
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, open_mode)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+        _fsync_dir(target.parent)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def active_run_path(ws_id: str) -> Path:
+    if not _WS_ID.fullmatch(ws_id or ""):
+        raise ValueError(f"invalid hub workspace id: {ws_id!r}")
+    return STATE_DIR / f"{ws_id}.active-run.json"
+
+
+def read_active_run(ws_id: str) -> dict | None:
+    if not _WS_ID.fullmatch(ws_id or ""):
+        return None
+    try:
+        data = json.loads((STATE_DIR / f"{ws_id}.active-run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("phase") not in ACTIVE_RUN_PHASES:
+        return None
+    return dict(data)
+
+
+def write_active_run(
+    ws_id: str,
+    record: dict | None = None,
+    *,
+    turn_id: str | None = None,
+    session_id: str | None = None,
+    thread_id: str | None = None,
+    run_id: str | None = None,
+    phase: str | None = None,
+    prompt_sha256: str | None = None,
+    pre_cursor: int | None = None,
+    started_at: str | None = None,
+    updated_at: str | None = None,
+) -> dict:
+    target = active_run_path(ws_id)
+    base = dict(record) if isinstance(record, dict) else {}
+    existing = read_active_run(ws_id)
+    eff_phase = phase if phase is not None else base.get("phase", "prepared")
+    if eff_phase not in ACTIVE_RUN_PHASES:
+        raise ValueError(f"invalid active-run phase: {eff_phase!r}")
+    eff_turn_id = str(turn_id if turn_id is not None else base.get("turn_id", ""))
+    if not eff_turn_id:
+        raise ValueError("active-run sidecar requires non-empty turn_id")
+    now = datetime.now(timezone.utc).isoformat()
+    eff_started = started_at if started_at is not None else base.get("started_at")
+    if not eff_started:
+        if existing and existing.get("turn_id") == eff_turn_id and existing.get("started_at"):
+            eff_started = existing["started_at"]
+        else:
+            eff_started = now
+    eff_updated = updated_at if updated_at is not None else base.get("updated_at") or now
+    eff_session_id = session_id if session_id is not None else base.get("session_id", "")
+    eff_thread_id = thread_id if thread_id is not None else base.get("thread_id", "")
+    eff_run_id = run_id if run_id is not None else base.get("run_id", "")
+    eff_prompt_sha = prompt_sha256 if prompt_sha256 is not None else base.get("prompt_sha256", "")
+    eff_pre_cursor = pre_cursor if pre_cursor is not None else base.get("pre_cursor", 0)
+    payload = {
+        "schema_version": ACTIVE_RUN_SCHEMA_VERSION,
+        "turn_id": eff_turn_id,
+        "session_id": str(eff_session_id or ""),
+        "thread_id": str(eff_thread_id or ""),
+        "run_id": str(eff_run_id or ""),
+        "phase": eff_phase,
+        "prompt_sha256": str(eff_prompt_sha or ""),
+        "pre_cursor": int(eff_pre_cursor or 0),
+        "started_at": str(eff_started),
+        "updated_at": str(eff_updated),
+    }
+    _atomic_write_json(target, payload, mode=0o600)
+    return payload
+
+
+def clear_active_run(ws_id: str) -> bool:
+    if not _WS_ID.fullmatch(ws_id or ""):
+        return False
+    target = STATE_DIR / f"{ws_id}.active-run.json"
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        return False
+    _fsync_dir(target.parent)
+    return True
+
+
 @dataclass
 class WorkspaceState:
     ws_id: str
@@ -1342,14 +1467,11 @@ class WorkspaceState:
         return STATE_DIR / f"{self.ws_id}.json"
 
     def save(self) -> None:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = self.path().with_suffix(".tmp")
         payload = {
             k: v for k, v in self.__dict__.items()
             if not (k == "ephemeral_project" and v is None)
         }
-        tmp.write_text(json.dumps(payload, sort_keys=True))
-        os.replace(tmp, self.path())
+        _atomic_write_json(self.path(), payload)
 
     @classmethod
     def load(cls, ws_id: str) -> "WorkspaceState | None":
@@ -1357,7 +1479,10 @@ class WorkspaceState:
             return None
         try:
             data = json.loads((STATE_DIR / f"{ws_id}.json").read_text())
-            return cls(**data)
+            if not isinstance(data, dict):
+                return None
+            known = {f.name for f in dataclass_fields(cls)}
+            return cls(**{k: v for k, v in data.items() if k in known})
         except (OSError, ValueError, TypeError):
             return None
 
@@ -1375,16 +1500,17 @@ class BaseState:
         return STATE_DIR / f"base-{self.base_id}.json"
 
     def save(self) -> None:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = self.path().with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.__dict__, sort_keys=True))
-        os.replace(tmp, self.path())
+        _atomic_write_json(self.path(), dict(self.__dict__))
 
     @classmethod
     def load(cls, scope: str) -> "BaseState":
         base_id = base_id_for(scope)
         try:
-            return cls(**json.loads((STATE_DIR / f"base-{base_id}.json").read_text()))
+            data = json.loads((STATE_DIR / f"base-{base_id}.json").read_text())
+            if not isinstance(data, dict):
+                return cls(base_id=base_id, scope=os.path.realpath(scope))
+            known = {f.name for f in dataclass_fields(cls)}
+            return cls(**{k: v for k, v in data.items() if k in known})
         except (OSError, ValueError, TypeError):
             return cls(base_id=base_id, scope=os.path.realpath(scope))
 
@@ -1840,6 +1966,7 @@ async def release_workspace(state: WorkspaceState, ssh: HubSsh | None = None, mc
     state.path().unlink(missing_ok=True)
     state.path().with_suffix(".sync.tar").unlink(missing_ok=True)
     state.path().with_suffix(".sync.tmp").unlink(missing_ok=True)
+    clear_active_run(state.ws_id)
 
 
 def local_scratch() -> Path:

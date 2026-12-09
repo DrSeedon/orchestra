@@ -267,6 +267,61 @@ class HubProviderLimit(hw.HubWorkspaceError):
     """Provider refused this turn because a usage or rate limit was reached."""
 
 
+UNKNOWN_SUBMISSION_CODE = "UNKNOWN_SUBMISSION"
+
+
+class HubUnknownSubmissionError(hw.HubWorkspaceError):
+    """Previous Hub T3 submission outcome could not be proven; never blind-resend."""
+
+    code = UNKNOWN_SUBMISSION_CODE
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        ws_id: str = "",
+        thread_id: str = "",
+        turn_id: str = "",
+        prompt_sha256: str = "",
+        pre_cursor: int = 0,
+    ):
+        super().__init__(message)
+        self.ws_id = ws_id
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.prompt_sha256 = prompt_sha256
+        self.pre_cursor = pre_cursor
+
+
+def _extract_item_text(item: dict) -> str:
+    text = item.get("text")
+    if isinstance(text, str) and text:
+        return text
+    content = item.get("content")
+    if isinstance(content, list):
+        parts = [
+            part["text"] for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts)
+    return ""
+
+
+def _is_user_message_item(item: dict) -> bool:
+    item_type = str(item.get("type") or "").lower()
+    if item_type == "assistant_message":
+        return False
+    if item_type in {"user_message", "user", "prompt", "input"}:
+        return True
+    return item.get("role") == "user" or item.get("createdBy") == "user"
+
+
+def _prompt_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 class _RunEvidence:
     """Run-scoped evidence; incomplete activity must never authorize replaying work."""
 
@@ -421,6 +476,86 @@ class HubBackend:
         self._recovering_sync = False
         self._finalizing_turn = False
         self._uv_ready = False
+        self.app_session_id: str = ""
+        self._attachment_hook = None
+        self._reattach_context: dict | None = None
+        self._active_turn_id: str = ""
+        self._active_prompt_sha256: str = ""
+        self._active_pre_cursor: int = 0
+        self._active_phase: str = ""
+
+    def set_attachment_hook(self, hook) -> None:
+        self._attachment_hook = hook
+
+    def _orchestra_session_id(self) -> str:
+        if self.app_session_id:
+            return self.app_session_id
+        if self._bridge is not None:
+            try:
+                return str(getattr(self._bridge.identity(), "session_id", "") or "")
+            except Exception:
+                return ""
+        return ""
+
+    def _notify_attachment(self, action: str, *, turn_id: str, phase: str, payload: dict) -> None:
+        hook = self._attachment_hook
+        if not callable(hook):
+            return
+        try:
+            hook(
+                action,
+                runtime_kind="hub",
+                turn_ref=turn_id,
+                phase=phase,
+                payload=payload,
+            )
+        except Exception as exc:
+            logger.warning("hub attachment hook (%s) failed: %s", action, exc)
+
+    def _write_sidecar(
+        self,
+        state: hw.WorkspaceState,
+        *,
+        turn_id: str,
+        phase: str,
+        thread_id: str | None = None,
+        run_id: str = "",
+        prompt_sha256: str = "",
+        pre_cursor: int | None = None,
+    ) -> dict | None:
+        ws_id = str(getattr(state, "ws_id", "") or "")
+        eff_thread_id = str(getattr(state, "thread_id", "") or "") if thread_id is None else str(thread_id or "")
+        eff_pre_cursor = (
+            int(getattr(state, "activity_pos", 0) or 0)
+            if pre_cursor is None
+            else int(pre_cursor or 0)
+        )
+        self._active_turn_id = turn_id
+        self._active_prompt_sha256 = prompt_sha256
+        self._active_pre_cursor = eff_pre_cursor
+        self._active_phase = phase
+        if not hw._WS_ID.fullmatch(ws_id):
+            return None
+        record = hw.write_active_run(
+            ws_id,
+            turn_id=turn_id,
+            session_id=self._orchestra_session_id(),
+            thread_id=eff_thread_id,
+            run_id=run_id,
+            phase=phase,
+            prompt_sha256=prompt_sha256,
+            pre_cursor=eff_pre_cursor,
+        )
+        self._notify_attachment("upsert", turn_id=turn_id, phase=phase, payload={**record, "ws_id": ws_id})
+        return record
+
+    def _clear_sidecar(self, state: hw.WorkspaceState | None, *, turn_id: str = "") -> None:
+        ws_id = str(getattr(state, "ws_id", "") or "") if state is not None else ""
+        eff_turn_id = turn_id or self._active_turn_id
+        self._active_phase = ""
+        if hw._WS_ID.fullmatch(ws_id):
+            hw.clear_active_run(ws_id)
+            self._notify_attachment("clear", turn_id=eff_turn_id, phase="cleared", payload={"ws_id": ws_id})
 
     @property
     def session_id(self) -> Optional[str]:
@@ -579,12 +714,357 @@ class HubBackend:
         await self.disconnect()
         await self.connect()
 
-    # ── turn ──
+    # ── turn & reattach ──
+
+    def can_reattach(self, attachment: dict | None = None) -> dict | None:
+        """Inspect persisted active-run sidecar for this Hub workspace without side effects."""
+        ws_id = (self._state.ws_id if self._state is not None else "") or self._resume or ""
+        if not ws_id and isinstance(attachment, dict):
+            payload = attachment.get("payload") if isinstance(attachment.get("payload"), dict) else {}
+            ws_id = str(payload.get("ws_id") or attachment.get("ws_id") or "")
+        if not hw._WS_ID.fullmatch(ws_id or ""):
+            return None
+        sidecar = hw.read_active_run(ws_id)
+        if sidecar is None:
+            return None
+        return {**sidecar, "ws_id": ws_id}
+
+    async def _correlate_may_have_sent(
+        self,
+        mc: MultiCodeClient,
+        sidecar: dict,
+        *,
+        timeout_s: float = 3.0,
+    ) -> tuple[str | None, str]:
+        """Bounded correlation on the exclusive thread for a `may_have_sent` crash without `run_id`.
+
+        Returns `(adopted_run_id, reason)`. Only returns a run_id when a user message
+        after `pre_cursor` matches `prompt_sha256` and links unambiguously to exactly one run.
+        """
+        thread_id = str(sidecar.get("thread_id") or "").strip()
+        prompt_sha = str(sidecar.get("prompt_sha256") or "").strip()
+        pre_cursor = int(sidecar.get("pre_cursor") or 0)
+        if not thread_id:
+            return None, "missing thread_id for may_have_sent correlation"
+        if not prompt_sha:
+            return None, "missing prompt_sha256 for may_have_sent correlation"
+
+        def _collect_from_page(page: object, *, allow_unpositioned: bool) -> tuple[set[str], bool]:
+            if not isinstance(page, dict):
+                return set(), False
+            runs = [
+                run for run in ((page.get("recentRuns") or []) + (page.get("runs") or []))
+                if isinstance(run, dict)
+            ]
+            run_by_msg_id: dict[str, set[str]] = {}
+            run_status_by_id: dict[str, str] = {}
+            for run in runs:
+                rid = str(run.get("runId") or run.get("id") or "").strip()
+                if not rid:
+                    continue
+                run_status_by_id[rid] = str(run.get("status") or "").lower()
+                for key in ("userMessageId", "messageId", "inputMessageId", "promptItemId"):
+                    mid = str(run.get(key) or "").strip()
+                    if mid:
+                        run_by_msg_id.setdefault(mid, set()).add(rid)
+            items = page.get("items", page.get("messages", []))
+            if isinstance(items, dict):
+                items = items.get("items", [])
+            if not isinstance(items, list):
+                return set(), False
+            candidates: set[str] = set()
+            matched_unlinked = False
+            thread_info = page.get("thread") if isinstance(page.get("thread"), dict) else {}
+            latest_run_id = str(thread_info.get("latestRunId") or "").strip()
+            thread_status = str(thread_info.get("status") or "").lower()
+            for item in items:
+                if not isinstance(item, dict) or not _is_user_message_item(item):
+                    continue
+                pos_raw = item.get("position")
+                if pos_raw is not None:
+                    try:
+                        if pre_cursor > 0 and int(pos_raw) <= pre_cursor:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                item_sha = str(item.get("promptSha256") or item.get("sha256") or "").strip()
+                if not item_sha:
+                    text = _extract_item_text(item)
+                    if not text:
+                        continue
+                    item_sha = _prompt_sha256(text)
+                if item_sha != prompt_sha:
+                    continue
+                linked: set[str] = set()
+                for key in ("runId", "triggeredRunId", "turnRunId"):
+                    rid = str(item.get(key) or "").strip()
+                    if rid:
+                        linked.add(rid)
+                for key in ("itemId", "id", "messageId"):
+                    mid = str(item.get(key) or "").strip()
+                    if mid and mid in run_by_msg_id:
+                        linked.update(run_by_msg_id[mid])
+                if not linked:
+                    matched_unlinked = True
+                    continue
+                if pos_raw is None and pre_cursor > 0 and not allow_unpositioned:
+                    # Without a position cursor on an existing thread, only trust a run
+                    # that is still non-terminal; terminal runs could belong to an earlier turn.
+                    active_linked = {
+                        rid for rid in linked
+                        if (run_status_by_id.get(rid) and run_status_by_id[rid] not in TERMINAL)
+                        or (rid == latest_run_id and thread_status and thread_status not in TERMINAL)
+                    }
+                    if not active_linked:
+                        continue
+                    linked = active_linked
+                candidates.update(linked)
+            return candidates, matched_unlinked
+
+        matched_runs: set[str] = set()
+        saw_unlinked_match = False
+        try:
+            async with asyncio.timeout(max(0.05, float(timeout_s))):
+                activity_args: dict[str, object] = {
+                    "threadId": thread_id, "view": "activity", "limit": 100, "maxCharsPerItem": 6000,
+                }
+                if pre_cursor > 0:
+                    activity_args["afterPosition"] = pre_cursor
+                try:
+                    activity_page = await mc.tool_call("t3_thread_read", activity_args)
+                    found, unlinked = _collect_from_page(activity_page, allow_unpositioned=True)
+                    matched_runs.update(found)
+                    saw_unlinked_match = saw_unlinked_match or unlinked
+                except MultiCodeError:
+                    activity_page = None
+                if not matched_runs:
+                    messages_page = await mc.tool_call("t3_thread_read", {
+                        "threadId": thread_id, "view": "messages", "limit": 100,
+                    })
+                    found, unlinked = _collect_from_page(
+                        messages_page, allow_unpositioned=(pre_cursor == 0),
+                    )
+                    matched_runs.update(found)
+                    saw_unlinked_match = saw_unlinked_match or unlinked
+        except TimeoutError:
+            return None, f"correlation timed out after {timeout_s:.1f}s"
+        except MultiCodeError as exc:
+            return None, f"correlation read failed: {exc}"
+
+        if len(matched_runs) == 1:
+            return next(iter(matched_runs)), "correlated_unique_run"
+        if len(matched_runs) > 1:
+            return None, f"ambiguous correlation: {len(matched_runs)} candidate runs"
+        if saw_unlinked_match:
+            return None, "matched prompt in t3_thread_read without runId linkage"
+        return None, "no matching user message found after pre_cursor"
+
+    async def reattach_active_run(
+        self,
+        *,
+        sidecar: dict | None = None,
+        probe_timeout_s: float = 3.0,
+    ) -> dict:
+        """Safely reconcile/reattach an interrupted Hub T3 turn from its active-run sidecar.
+
+        - `prepared`: crash before send -> clears sidecar cleanly (0 resends).
+        - `may_have_sent` without `run_id`: runs bounded correlation; adopts unique match or
+          escalates `UNKNOWN_SUBMISSION` (0 blind resends / relaunches).
+        - `watching` / `finalizing` with `run_id`: probes via `t3_thread_wait(timeoutMs=0)` and
+          arms `events()` to finish watching + final sync (NEVER calls `t3_thread_send`).
+        """
+        self._ensure_model_allowed()
+        if self._ssh is None:
+            self._ssh = hw.HubSsh.from_env()
+        ws_id = ""
+        if isinstance(sidecar, dict):
+            ws_id = str(sidecar.get("ws_id") or "")
+        if not ws_id and self._state is not None:
+            ws_id = self._state.ws_id
+        if not ws_id and self._resume:
+            ws_id = self._resume
+        if self._state is None and hw._WS_ID.fullmatch(ws_id or ""):
+            self._state = hw.WorkspaceState.load(ws_id)
+
+        disk_sidecar = hw.read_active_run(ws_id) if hw._WS_ID.fullmatch(ws_id or "") else None
+        if disk_sidecar is not None:
+            active = {**disk_sidecar, "ws_id": ws_id}
+        elif isinstance(sidecar, dict) and sidecar.get("phase") == "unknown_submission":
+            return {
+                "reattached": False,
+                "status": "unknown_submission",
+                "code": UNKNOWN_SUBMISSION_CODE,
+                "phase": "unknown_submission",
+                "ws_id": ws_id,
+                "turn_id": str(sidecar.get("turn_id") or ""),
+                "thread_id": str(sidecar.get("thread_id") or ""),
+                "run_id": "",
+                "reason": "submission already escalated as UNKNOWN_SUBMISSION",
+            }
+        elif isinstance(sidecar, dict) and sidecar.get("phase") in hw.ACTIVE_RUN_PHASES:
+            active = {**sidecar, "ws_id": ws_id}
+        else:
+            return {"reattached": False, "status": "absent", "ws_id": ws_id}
+
+        phase = str(active.get("phase") or "")
+        turn_id = str(active.get("turn_id") or "")
+        thread_id = str(active.get("thread_id") or (self._state.thread_id if self._state else "") or "")
+        run_id = str(active.get("run_id") or "")
+        prompt_sha256 = str(active.get("prompt_sha256") or "")
+        pre_cursor = int(active.get("pre_cursor") or 0)
+
+        if phase == "prepared":
+            if hw._WS_ID.fullmatch(ws_id or ""):
+                hw.clear_active_run(ws_id)
+                self._notify_attachment("clear", turn_id=turn_id, phase="cleared", payload={"ws_id": ws_id})
+            return {
+                "reattached": False,
+                "status": "not_submitted",
+                "phase": "prepared",
+                "ws_id": ws_id,
+                "turn_id": turn_id,
+                "thread_id": thread_id,
+                "run_id": "",
+            }
+
+        adopted = False
+        mc = await self._client()
+        if phase == "may_have_sent" and not run_id:
+            adopted_run_id, reason = await self._correlate_may_have_sent(
+                mc, active, timeout_s=probe_timeout_s,
+            )
+            if not adopted_run_id:
+                return {
+                    "reattached": False,
+                    "status": "unknown_submission",
+                    "code": UNKNOWN_SUBMISSION_CODE,
+                    "phase": "may_have_sent",
+                    "ws_id": ws_id,
+                    "turn_id": turn_id,
+                    "thread_id": thread_id,
+                    "run_id": "",
+                    "reason": reason,
+                }
+            run_id = adopted_run_id
+            phase = "watching"
+            adopted = True
+            if self._state is not None:
+                self._write_sidecar(
+                    self._state,
+                    turn_id=turn_id,
+                    phase="watching",
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    prompt_sha256=prompt_sha256,
+                    pre_cursor=pre_cursor,
+                )
+            elif hw._WS_ID.fullmatch(ws_id or ""):
+                rec = hw.write_active_run(
+                    ws_id,
+                    turn_id=turn_id,
+                    session_id=self._orchestra_session_id(),
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    phase="watching",
+                    prompt_sha256=prompt_sha256,
+                    pre_cursor=pre_cursor,
+                )
+                self._notify_attachment("upsert", turn_id=turn_id, phase="watching", payload={**rec, "ws_id": ws_id})
+
+        if phase not in ("watching", "finalizing") or not run_id or not thread_id:
+            return {
+                "reattached": False,
+                "status": "unknown_submission",
+                "code": UNKNOWN_SUBMISSION_CODE,
+                "phase": phase,
+                "ws_id": ws_id,
+                "turn_id": turn_id,
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "reason": "incomplete sidecar metadata for Hub reattach",
+            }
+
+        waited = None
+        remote_status = ""
+        remote_terminal = phase == "finalizing"
+        try:
+            async with asyncio.timeout(max(0.05, float(probe_timeout_s))):
+                waited = await mc.tool_call("t3_thread_wait", {
+                    "threadId": thread_id, "runId": run_id, "timeoutMs": 0,
+                })
+            if isinstance(waited, dict):
+                remote_status = str(waited.get("status") or "")
+                status_limit = _provider_limit(remote_status)
+                remote_terminal = (
+                    phase == "finalizing"
+                    or (not waited.get("timedOut") and (remote_status in TERMINAL or status_limit is not None))
+                )
+        except TimeoutError:
+            return {
+                "reattached": False,
+                "status": "retry_later",
+                "phase": phase,
+                "ws_id": ws_id,
+                "turn_id": turn_id,
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "error": f"t3_thread_wait probe timed out after {probe_timeout_s:.1f}s",
+            }
+        except MultiCodeError as exc:
+            if phase == "finalizing" and self._state is not None and self._state.pending_sync:
+                remote_status = str(self._state.pending_sync.get("provider_status") or "completed")
+                remote_terminal = True
+            else:
+                return {
+                    "reattached": False,
+                    "status": "retry_later" if exc.retryable else "failed",
+                    "phase": phase,
+                    "ws_id": ws_id,
+                    "turn_id": turn_id,
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "error": str(exc),
+                }
+
+        self._abort = False
+        self._pending = None
+        self._turn_active = True
+        self._run_id = run_id
+        self._finalizing_turn = phase == "finalizing"
+        self._active_turn_id = turn_id
+        self._active_prompt_sha256 = prompt_sha256
+        self._active_pre_cursor = pre_cursor
+        self._active_phase = phase
+        self._reattach_context = {
+            "ws_id": ws_id,
+            "turn_id": turn_id,
+            "thread_id": thread_id,
+            "run_id": run_id,
+            "phase": phase,
+            "prompt_sha256": prompt_sha256,
+            "pre_cursor": pre_cursor,
+            "remote_status": remote_status,
+            "remote_terminal": remote_terminal,
+            "waited": waited,
+        }
+        return {
+            "reattached": True,
+            "status": "reattached",
+            "adopted": adopted,
+            "phase": phase,
+            "ws_id": ws_id,
+            "turn_id": turn_id,
+            "thread_id": thread_id,
+            "run_id": run_id,
+            "remote_status": remote_status,
+            "remote_terminal": remote_terminal,
+        }
 
     async def events(self) -> AsyncIterator[AgentEvent]:
-        if not self._turn_active or self._pending is None or self._ssh is None:
+        if not self._turn_active or self._ssh is None or (self._pending is None and self._reattach_context is None):
             return
         self._ensure_model_allowed()
+        reattach_ctx, self._reattach_context = self._reattach_context, None
         message, self._pending = self._pending, None
         self._turn_started = time.perf_counter()
         self._usage_runs = []
@@ -595,7 +1075,12 @@ class HubBackend:
         ok, stop_reason, detail = True, "end_turn", ""
         reply = ""
         try:
-            async for event in self._run_turn(message):
+            turn_iter = (
+                self._run_reattached_turn(reattach_ctx)
+                if reattach_ctx is not None
+                else self._run_turn(message)
+            )
+            async for event in turn_iter:
                 if event.type == "text":
                     self._response_chars += len(event.content)
                     reply = event.content
@@ -637,6 +1122,110 @@ class HubBackend:
         if self._abort:
             ok, stop_reason = False, "interrupted"
         yield self._turn_end(ok, stop_reason, detail, telemetry, ended=ended)
+
+    async def _run_reattached_turn(self, ctx: dict) -> AsyncIterator[AgentEvent]:
+        """Finish watching and syncing an already-submitted Hub T3 run without ever re-sending."""
+        self._ensure_model_allowed()
+        ssh = self._ssh
+        assert ssh is not None
+        mc = await self._client()
+        root = Path(self.cwd)
+        ws_id = str(ctx.get("ws_id") or "")
+        state = self._state
+        if state is None and hw._WS_ID.fullmatch(ws_id):
+            state = self._state = hw.WorkspaceState.load(ws_id)
+        if state is None:
+            raise hw.HubWorkspaceError(f"Hub reattach failed: workspace record {ws_id or '(unknown)'} is unavailable")
+        thread_id = str(ctx.get("thread_id") or state.thread_id or "")
+        run_id = str(ctx.get("run_id") or "")
+        turn_id = str(ctx.get("turn_id") or "")
+        phase = str(ctx.get("phase") or "watching")
+        prompt_sha256 = str(ctx.get("prompt_sha256") or "")
+        if not thread_id or not run_id:
+            raise HubUnknownSubmissionError(
+                "Hub reattach missing thread_id or run_id",
+                ws_id=state.ws_id, thread_id=thread_id, turn_id=turn_id,
+            )
+
+        self._watch_limit = None
+        self._run_id = run_id
+        self._usage_thread_id = thread_id
+        self._usage_runs.append(run_id)
+        evidence = self._run_evidence = _RunEvidence(run_id)
+        stream = HubActivityStream(run_id, state.activity_pos or None)
+        scratch = hw.local_scratch()
+        try:
+            async with _turn_slots():
+                if phase == "watching" and not ctx.get("remote_terminal"):
+                    async for event in self._watch(mc, thread_id, run_id, stream):
+                        yield _relative(event, state.remote_dir)
+                    status = self._watch_status
+                else:
+                    waited = ctx.get("waited")
+                    status = (
+                        str(ctx.get("remote_status") or "")
+                        or (str(state.pending_sync.get("provider_status") or "") if state.pending_sync else "")
+                        or "completed"
+                    )
+                    self._watch_status = status
+                    if waited is not None:
+                        evidence.failure(waited)
+                        self._watch_limit = self._watch_limit or _provider_limit(status) or _provider_limit(waited)
+                    if phase != "finalizing":
+                        for event in await self._poll(mc, thread_id, stream):
+                            yield _relative(event, state.remote_dir)
+
+                reply = ""
+                try:
+                    reply = await self._read_reply(mc, thread_id, run_id)
+                except MultiCodeError:
+                    if not (phase == "finalizing" and state.pending_sync):
+                        raise
+                for event in stream.finish(reply):
+                    yield _relative(event, state.remote_dir)
+                state.activity_pos = stream.cursor or 0
+                state.save()
+                self._run_id = None
+                self._finalizing_turn = True
+                self._sync_no_work = False
+                self._write_sidecar(
+                    state,
+                    turn_id=turn_id,
+                    phase="finalizing",
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    prompt_sha256=prompt_sha256,
+                    pre_cursor=state.activity_pos,
+                )
+                sync_error = None
+                try:
+                    sync = await self._sync_back(ssh, state, root, scratch)
+                    sync_error = self._sync_failure or None
+                except (hw.HubWorkspaceError, OSError, tarfile.TarError) as exc:
+                    sync = f"[hub sync FAILED: {exc}] the hub copy {state.ws_id} is kept for a retry"
+                    sync_error = sync
+                failure = f"hub thread ended with status {status}; {evidence.description()}"
+                text = reply or f"(hub thread ended with status {status} without a reply)"
+                if not reply and status in {"failed", "cancelled", "rolled_back"}:
+                    text += f"\n{evidence.description()}"
+                for outbox_ev in getattr(self, "_pending_outbox_events", []):
+                    yield outbox_ev
+                self._pending_outbox_events = []
+                yield AgentEvent("text", text)
+                if sync and sync.strip():
+                    yield AgentEvent("status", sync.strip())
+                limit = self._watch_limit or evidence.limit or _provider_limit(reply, failed=status == "failed")
+                if not sync_error:
+                    self._clear_sidecar(state, turn_id=turn_id)
+                if limit:
+                    raise HubProviderLimit(limit)
+                if sync_error:
+                    raise hw.HubWorkspaceError(sync_error)
+                if status in {"failed", "cancelled", "interrupted", "rolled_back"}:
+                    raise hw.HubWorkspaceError(failure)
+        finally:
+            self._run_id = None
+            hw.rmtree_quiet(scratch)
 
     async def _run_turn(self, message: str) -> AsyncIterator[AgentEvent]:
         from app.hub_pool import require_hub_capacity
@@ -730,10 +1319,11 @@ class HubBackend:
             first = not state.thread_id
             prompt = self._prompt(message, first=first)
             self._prompt_chars += len(prompt)
+            turn_id = f"hubturn-{uuid4().hex[:16]}"
             async with _turn_slots():
                 try:
                     await hw.check_workspace_file_policy(ssh, state)
-                    run_id = await self._start(mc, state, prompt)
+                    run_id = await self._start(mc, state, prompt, turn_id=turn_id)
                 except MultiCodeError as exc:
                     if not _workspace_lost(exc):
                         raise
@@ -750,7 +1340,7 @@ class HubBackend:
                     for note in await self._provision(mc, ssh, root, state, plan, options, True, scratch):
                         yield AgentEvent("status", note)
                     prompt = first_prompt
-                    run_id = await self._start(mc, state, prompt)
+                    run_id = await self._start(mc, state, prompt, turn_id=turn_id)
                 # Only acknowledge the snapshot included in the accepted turn. Steers
                 # arriving during upload/start belong to the following turn.
                 del self._early_steer[:steer_count]
@@ -772,6 +1362,15 @@ class HubBackend:
                     self._run_id = None
                     self._finalizing_turn = True
                     self._sync_no_work = False
+                    self._write_sidecar(
+                        state,
+                        turn_id=turn_id,
+                        phase="finalizing",
+                        thread_id=state.thread_id,
+                        run_id=run_id,
+                        prompt_sha256=self._active_prompt_sha256,
+                        pre_cursor=state.activity_pos,
+                    )
                     sync_error = None
                     try:
                         sync = await self._sync_back(ssh, state, root, scratch)
@@ -791,8 +1390,12 @@ class HubBackend:
                         yield AgentEvent("status", sync.strip())
                     limit = self._watch_limit or evidence.limit or _provider_limit(reply, failed=status == "failed")
                     if limit:
+                        if not sync_error:
+                            self._clear_sidecar(state, turn_id=turn_id)
                         raise HubProviderLimit(limit)
                     if sync_error:
+                        if not state.pending_sync:
+                            self._clear_sidecar(state, turn_id=turn_id)
                         raise hw.HubWorkspaceError(sync_error)
                     if (status in {"failed", "cancelled"} and not reply and not self._abort
                             and not evidence.tool_activity and evidence.activity_complete
@@ -804,18 +1407,49 @@ class HubBackend:
                         yield AgentEvent("status", note)
                         await asyncio.sleep(delay)
                         if self._abort:
+                            self._clear_sidecar(state, turn_id=turn_id)
                             return
                         # Never use _start here: its refused-thread fallback can change threads.
                         # An uncertain send is propagated, never replayed.
                         await hw.check_workspace_file_policy(ssh, state)
                         wire = await self._wire_message(mc, state, prompt)
+                        retry_sha = _prompt_sha256(wire)
+                        retry_cursor = int(getattr(state, "activity_pos", 0) or 0)
+                        self._write_sidecar(
+                            state,
+                            turn_id=turn_id,
+                            phase="prepared",
+                            thread_id=state.thread_id,
+                            run_id="",
+                            prompt_sha256=retry_sha,
+                            pre_cursor=retry_cursor,
+                        )
+                        self._write_sidecar(
+                            state,
+                            turn_id=turn_id,
+                            phase="may_have_sent",
+                            thread_id=state.thread_id,
+                            run_id="",
+                            prompt_sha256=retry_sha,
+                            pre_cursor=retry_cursor,
+                        )
                         sent = await mc.tool_call("t3_thread_send", {
                             "threadId": state.thread_id, "message": wire, "mode": "auto"})
                         if not isinstance(sent, dict) or not sent.get("runId"):
                             raise MultiCodeError("MultiCode retry send returned no runId")
                         self._finalizing_turn = False
                         run_id = sent["runId"]
+                        self._write_sidecar(
+                            state,
+                            turn_id=turn_id,
+                            phase="watching",
+                            thread_id=state.thread_id,
+                            run_id=run_id,
+                            prompt_sha256=retry_sha,
+                            pre_cursor=retry_cursor,
+                        )
                         continue
+                    self._clear_sidecar(state, turn_id=turn_id)
                     if status in {"failed", "cancelled", "interrupted", "rolled_back"}:
                         raise hw.HubWorkspaceError(failure)
                     break
@@ -956,11 +1590,20 @@ class HubBackend:
             "instructions and preserve their order. Do not edit this broker input file."
         )
 
-    async def _start(self, mc: MultiCodeClient, state: hw.WorkspaceState, prompt: str) -> str:
+    async def _start(
+        self,
+        mc: MultiCodeClient,
+        state: hw.WorkspaceState,
+        prompt: str,
+        *,
+        turn_id: str | None = None,
+    ) -> str:
         self._ensure_model_allowed()
+        eff_turn_id = turn_id or f"hubturn-{uuid4().hex[:16]}"
         # A reconstructed backend can resume a thread created with an older effort.
         selection = await self._model_selection(mc, self.model, self._effort)
         if state.thread_id:
+            sent_crossed_transport = False
             try:
                 who = self._bridge.identity() if self._bridge is not None else None
                 context = self._worker_context()
@@ -974,14 +1617,37 @@ class HubBackend:
                     resumed = ("[Orchestra: this temporary-rules block replaces all earlier "
                                "temporary-rules blocks.]\n" + rules + "\n\n" + prompt)
                 wire = await self._wire_message(mc, state, resumed)
+                prompt_sha = _prompt_sha256(wire)
+                pre_cursor = int(getattr(state, "activity_pos", 0) or 0)
+                self._write_sidecar(
+                    state,
+                    turn_id=eff_turn_id,
+                    phase="prepared",
+                    thread_id=state.thread_id,
+                    run_id="",
+                    prompt_sha256=prompt_sha,
+                    pre_cursor=pre_cursor,
+                )
                 if self._effort is not None:
                     await mc.tool_call("t3_thread_configure", {
                         "threadId": state.thread_id, "modelSelection": selection})
+                self._write_sidecar(
+                    state,
+                    turn_id=eff_turn_id,
+                    phase="may_have_sent",
+                    thread_id=state.thread_id,
+                    run_id="",
+                    prompt_sha256=prompt_sha,
+                    pre_cursor=pre_cursor,
+                )
+                sent_crossed_transport = True
                 sent = await mc.tool_call("t3_thread_send", {
                     "threadId": state.thread_id, "message": wire, "mode": "auto"})
             except MultiCodeError as exc:
                 # Delivery is uncertain on transport errors. Launching again can duplicate work.
                 if exc.retryable or exc.invalid_params:
+                    if exc.invalid_params or not sent_crossed_transport:
+                        self._clear_sidecar(state, turn_id=eff_turn_id)
                     raise
                 logger.warning("hub thread %s unusable (%s); starting a new one", state.thread_id, exc)
                 preamble = self._preamble()
@@ -990,9 +1656,29 @@ class HubBackend:
             else:
                 if not isinstance(sent, dict) or not sent.get("runId"):
                     raise MultiCodeError("MultiCode send returned no runId")
+                run_id = sent["runId"]
+                self._write_sidecar(
+                    state,
+                    turn_id=eff_turn_id,
+                    phase="watching",
+                    thread_id=state.thread_id,
+                    run_id=run_id,
+                    prompt_sha256=prompt_sha,
+                    pre_cursor=pre_cursor,
+                )
                 self._prompt_chars += len(resumed) - len(prompt)
-                return sent["runId"]
+                return run_id
         wire = await self._wire_message(mc, state, prompt)
+        launch_sha = _prompt_sha256(wire)
+        self._write_sidecar(
+            state,
+            turn_id=eff_turn_id,
+            phase="prepared",
+            thread_id="",
+            run_id="",
+            prompt_sha256=launch_sha,
+            pre_cursor=0,
+        )
         launch_args = {
             "title": self._worker_title() or state.ws_id, "projectId": state.project_id, "message": wire,
             "modelSelection": selection,
@@ -1001,14 +1687,46 @@ class HubBackend:
         # inherited mode; never force the other providers' full-access contract.
         if HUB_MODELS[self.model][0] != "antigravity":
             launch_args["runtimeMode"] = "full-access"
-        launched = await mc.tool_call("t3_thread_launch", launch_args)
+        self._write_sidecar(
+            state,
+            turn_id=eff_turn_id,
+            phase="may_have_sent",
+            thread_id="",
+            run_id="",
+            prompt_sha256=launch_sha,
+            pre_cursor=0,
+        )
+        try:
+            launched = await mc.tool_call("t3_thread_launch", launch_args)
+        except MultiCodeError as exc:
+            if exc.invalid_params:
+                self._clear_sidecar(state, turn_id=eff_turn_id)
+            raise
         if not isinstance(launched, dict) or not launched.get("threadId"):
             raise MultiCodeError("MultiCode launch returned no threadId")
         state.thread_id = launched["threadId"]
         state.save()
         run_id = launched.get("runId")
         if not run_id:
+            self._write_sidecar(
+                state,
+                turn_id=eff_turn_id,
+                phase="may_have_sent",
+                thread_id=state.thread_id,
+                run_id="",
+                prompt_sha256=launch_sha,
+                pre_cursor=0,
+            )
             raise MultiCodeError("MultiCode launch returned no runId")
+        self._write_sidecar(
+            state,
+            turn_id=eff_turn_id,
+            phase="watching",
+            thread_id=state.thread_id,
+            run_id=run_id,
+            prompt_sha256=launch_sha,
+            pre_cursor=0,
+        )
         return run_id
 
     async def _watch(self, mc: MultiCodeClient, thread_id: str, run_id: str,

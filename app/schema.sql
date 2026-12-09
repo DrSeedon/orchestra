@@ -856,3 +856,15 @@ CREATE TRIGGER IF NOT EXISTS always_on_cancel_message_deliveries AFTER INSERT ON
       instr(',' || replace(cancel_on_sender, ' ', '') || ',', ',' || NEW.source_name || ',') > 0)
  AND (cancel_on_scope IN ('', '*', 'any') OR cancel_on_scope=NEW.target_scope);
  END;
+
+CREATE TABLE IF NOT EXISTS runtime_attachments (
+ session_id TEXT PRIMARY KEY,
+ runtime_kind TEXT NOT NULL,
+ turn_ref TEXT NOT NULL,
+ phase TEXT NOT NULL,
+ payload_json TEXT NOT NULL DEFAULT '{}',
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runtime_attachments_kind_phase
+ ON runtime_attachments(runtime_kind, phase);

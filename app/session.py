@@ -1028,6 +1028,11 @@ class AgentSession:
         backend = build_backend(runtime, context)
         if runtime == "antigravity":
             backend.app_session_id = self.id
+        if runtime == "hub":
+            backend.app_session_id = self.id
+            set_hook = getattr(backend, "set_attachment_hook", None)
+            if callable(set_hook):
+                set_hook(self._on_runtime_attachment_change)
         if runtime == "claude" and not validation_profile:
             # ClaudeBackend hands this exact text to the CLI through
             # --append-system-prompt-file on every connect, resume included. `send`
@@ -1038,6 +1043,245 @@ class AgentSession:
             except AttributeError:
                 pass
         return backend
+
+    def _on_runtime_attachment_change(
+        self,
+        action: str,
+        *,
+        runtime_kind: str,
+        turn_ref: str,
+        phase: str,
+        payload: dict,
+    ) -> None:
+        """Persist or clear this session's runtime attachment row for restart reattach."""
+        try:
+            from app.db import runtime_attachment_delete, runtime_attachment_upsert
+
+            if action == "upsert":
+                runtime_attachment_upsert(self.id, runtime_kind, turn_ref, phase, payload)
+                ws_id = str((payload or {}).get("ws_id") or "")
+                if runtime_kind == "hub" and ws_id and not self.session_id:
+                    self.session_id = ws_id
+                    self._persist()
+            elif action == "clear":
+                runtime_attachment_delete(self.id, turn_ref=turn_ref or None)
+        except Exception as exc:
+            logger.warning("[%s] runtime_attachment %s failed: %s", self.name, action, exc)
+
+    async def reattach_turn(
+        self,
+        attachment: dict,
+        *,
+        probe_timeout_s: float = 3.0,
+    ) -> dict:
+        """Shared reattach seam for live runtime turns across Orchestra restarts.
+
+        Validates `attachment`, asks the runtime backend to probe/adopt the live turn,
+        restores `RUNNING` BEFORE returning so queued steers target the reattached turn
+        as steers (not new turns), attaches the event consumer, and cleans up on
+        completion or clean non-submission. Never calls `_start_turn_state` (reattach is
+        not a new provider start).
+        """
+        from app.db import runtime_attachment_delete, runtime_attachment_upsert
+
+        if not isinstance(attachment, dict):
+            return {"reattached": False, "status": "invalid_attachment", "session_id": self.id}
+        att_sid = str(attachment.get("session_id") or "")
+        if att_sid and att_sid != self.id:
+            return {"reattached": False, "status": "session_mismatch", "session_id": self.id}
+        runtime_kind = str(attachment.get("runtime_kind") or self.backend_type or "").strip()
+        turn_ref = str(attachment.get("turn_ref") or "").strip()
+        phase = str(attachment.get("phase") or "").strip()
+        if not runtime_kind or not turn_ref:
+            return {"reattached": False, "status": "invalid_attachment", "session_id": self.id}
+
+        raw_payload = attachment.get("payload")
+        if isinstance(raw_payload, dict):
+            payload = dict(raw_payload)
+        else:
+            try:
+                parsed = json.loads(attachment.get("payload_json") or "{}")
+                payload = parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                payload = {}
+
+        budget = max(0.05, float(probe_timeout_s))
+        try:
+            async with self._lifecycle_lock:
+                if self.status == AgentStatus.RUNNING or (
+                    self._listen_task is not None and not self._listen_task.done()
+                ):
+                    return {
+                        "reattached": False,
+                        "status": "already_running",
+                        "session_id": self.id,
+                        "runtime_kind": runtime_kind,
+                        "turn_ref": turn_ref,
+                    }
+
+                ws_id = str(payload.get("ws_id") or self.session_id or "")
+                backend = self._backend
+                if backend is None:
+                    candidate = self._make_backend(
+                        resume_session_id=(ws_id or None) if runtime_kind == "hub" else None,
+                    )
+                    await asyncio.wait_for(candidate.connect(), timeout=budget)
+                    self._backend = backend = candidate
+
+                reattach_fn = getattr(backend, "reattach_active_run", None)
+                if not callable(reattach_fn):
+                    return {
+                        "reattached": False,
+                        "status": "unsupported_runtime",
+                        "session_id": self.id,
+                        "runtime_kind": runtime_kind,
+                        "turn_ref": turn_ref,
+                    }
+
+                sidecar_hint = {
+                    **payload,
+                    "phase": phase or payload.get("phase") or "",
+                    "turn_id": payload.get("turn_id") or turn_ref,
+                    "session_id": self.id,
+                }
+                if ws_id and not sidecar_hint.get("ws_id"):
+                    sidecar_hint["ws_id"] = ws_id
+
+                result = await asyncio.wait_for(
+                    reattach_fn(sidecar=sidecar_hint, probe_timeout_s=budget),
+                    timeout=budget,
+                )
+                if not isinstance(result, dict):
+                    return {
+                        "reattached": False,
+                        "status": "failed",
+                        "session_id": self.id,
+                        "runtime_kind": runtime_kind,
+                        "turn_ref": turn_ref,
+                    }
+
+                if result.get("reattached"):
+                    eff_ws_id = str(result.get("ws_id") or ws_id or "")
+                    if runtime_kind == "hub" and eff_ws_id and not self.session_id:
+                        self.session_id = eff_ws_id
+                    self._manually_interrupted = False
+                    self._did_report = False
+                    self._report_calls.clear()
+                    self._turns.bump_turn_gen()
+                    self._turn_logs = []
+                    self._last_text_output = None
+                    self._turn_start = asyncio.get_running_loop().time()
+                    self._last_msg_time = self._turn_start
+                    self._restart_cut_pending = False
+                    self._reattached_turn_ref = turn_ref
+                    self.status = AgentStatus.RUNNING
+                    self._persist()
+
+                    capabilities = get_runtime(self.backend_type).capabilities
+                    if capabilities.event_stream == "per_turn":
+                        self._listen_task = asyncio.create_task(self._turn_event_loop())
+                        self._listen_task.add_done_callback(self._on_task_done)
+                    elif self._listen_task is None or self._listen_task.done():
+                        self._listen_task = asyncio.create_task(self._persistent_event_loop())
+                        self._listen_task.add_done_callback(self._on_task_done)
+
+                    updated_payload = {
+                        **payload,
+                        **{k: v for k, v in result.items() if k in ("ws_id", "thread_id", "run_id", "phase")},
+                    }
+                    try:
+                        runtime_attachment_upsert(
+                            self.id,
+                            runtime_kind,
+                            turn_ref,
+                            str(result.get("phase") or phase or "watching"),
+                            updated_payload,
+                        )
+                    except Exception as exc:
+                        logger.warning("[%s] reattach attachment update failed: %s", self.name, exc)
+                    self._log(
+                        "status",
+                        f"reattached to live {runtime_kind} turn ({result.get('run_id') or turn_ref})",
+                    )
+                    return {
+                        **result,
+                        "reattached": True,
+                        "session_id": self.id,
+                        "runtime_kind": runtime_kind,
+                        "turn_ref": turn_ref,
+                    }
+
+                status = str(result.get("status") or "")
+                code = str(result.get("code") or "")
+                if status in ("not_submitted", "absent", "stale"):
+                    try:
+                        runtime_attachment_delete(self.id, turn_ref=turn_ref)
+                    except Exception as exc:
+                        logger.warning("[%s] attachment cleanup failed: %s", self.name, exc)
+                    return {
+                        **result,
+                        "reattached": False,
+                        "session_id": self.id,
+                        "runtime_kind": runtime_kind,
+                        "turn_ref": turn_ref,
+                    }
+
+                if status == "unknown_submission" or code == "UNKNOWN_SUBMISSION":
+                    reason = str(result.get("reason") or "submission outcome unverified")
+                    updated_payload = {**payload, "reason": reason}
+                    try:
+                        runtime_attachment_upsert(
+                            self.id,
+                            runtime_kind,
+                            turn_ref,
+                            "unknown_submission",
+                            updated_payload,
+                        )
+                    except Exception as exc:
+                        logger.warning("[%s] unknown_submission attachment update failed: %s", self.name, exc)
+                    if phase != "unknown_submission":
+                        self._log(
+                            "error",
+                            f"[UNKNOWN_SUBMISSION] {runtime_kind} turn {turn_ref}: {reason}; "
+                            "automatic resend blocked pending reconciliation",
+                        )
+                    return {
+                        **result,
+                        "reattached": False,
+                        "status": "unknown_submission",
+                        "code": "UNKNOWN_SUBMISSION",
+                        "block_restart_notice": True,
+                        "session_id": self.id,
+                        "runtime_kind": runtime_kind,
+                        "turn_ref": turn_ref,
+                    }
+
+                return {
+                    **result,
+                    "reattached": False,
+                    "session_id": self.id,
+                    "runtime_kind": runtime_kind,
+                    "turn_ref": turn_ref,
+                }
+        except TimeoutError:
+            logger.warning("[%s] reattach_turn(%s) timed out after %.2fs", self.name, runtime_kind, budget)
+            return {
+                "reattached": False,
+                "status": "timeout",
+                "session_id": self.id,
+                "runtime_kind": runtime_kind,
+                "turn_ref": turn_ref,
+            }
+        except Exception as exc:
+            logger.warning("[%s] reattach_turn(%s) failed: %s", self.name, runtime_kind, err_text(exc))
+            return {
+                "reattached": False,
+                "status": "error",
+                "error": err_text(exc),
+                "session_id": self.id,
+                "runtime_kind": runtime_kind,
+                "turn_ref": turn_ref,
+            }
 
     def _log_codex_connect_stage(self, stage: str, started: float) -> None:
         if self.backend_type == "codex":
@@ -3147,6 +3391,17 @@ class AgentSession:
                         self._spawn_bg(self._flush_pending())
                     else:
                         self._hibernate.schedule()
+            reattached_ref = getattr(self, "_reattached_turn_ref", "")
+            if not cancelled and reattached_ref and self._turn_gen == my_gen:
+                self._reattached_turn_ref = ""
+                try:
+                    from app.db import runtime_attachment_delete, runtime_attachment_get
+
+                    existing_att = runtime_attachment_get(self.id)
+                    if existing_att is not None and existing_att.get("phase") != "unknown_submission":
+                        runtime_attachment_delete(self.id, turn_ref=reattached_ref)
+                except Exception as exc:
+                    logger.warning("[%s] reattached turn attachment cleanup failed: %s", self.name, exc)
             if not self._compacting:
                 self._wake_durable_message_deliveries()
 
