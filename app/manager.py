@@ -32,6 +32,11 @@ from app.prompting import (
 
 # Matches "task-42/worker-name" or "PAR-42/worker-name" — extracts task number from branch
 _TASK_BRANCH_RE = re.compile(r"^(?:task-)((?:V-)?\d+)/|^[A-Z]{2,5}-(\d+)/")
+
+#: Deterministic spacing (seconds) between cold Antigravity restart notices in
+#: `auto_resume_all()` so simultaneous Hub/local `agy` startups do not stampede
+#: CPU/disk and trigger 60s `ACP setup request timed out`.
+AUTO_RESUME_AGY_STAGGER_S = 2.5
 from app.workspace import (
     create_worktree, discard_prepared_worktree, remove_worktree,
     parse_owned_dirs,
@@ -3157,6 +3162,7 @@ class SessionManager:
             row for row in was_running_rows
             if row["id"] not in reattached_ids and row["id"] not in unknown_submission_ids
         ]
+        agy_restart_slot = 0
         for row, session in loaded_rows:
             sid = row["id"]
             if sid == wake_session_id and wake_payload:
@@ -3188,8 +3194,15 @@ class SessionManager:
                     session._persist()
             elif sid in was_running:
                 session._restart_cut_pending = True
+                stagger_s: float | None = None
+                if (
+                    getattr(session, "backend_type", "") == "antigravity"
+                    or str(getattr(session, "model", "") or "").startswith(("antigravity/", "hub-gemini-"))
+                ):
+                    stagger_s = AUTO_RESUME_AGY_STAGGER_S * (agy_restart_slot + 1)
+                    agy_restart_slot += 1
                 spawn_supervised(
-                    self._inject_restart_notice(session, row),
+                    self._inject_restart_notice(session, row, stagger_s=stagger_s),
                     f"уведомление о рестарте для {session.name}",
                 )
 
@@ -3275,12 +3288,22 @@ class SessionManager:
                 acknowledge_restart_cut_turns([session.id])
                 session._restart_cut_pending = False
 
-    async def _inject_restart_notice(self, session: AgentSession, row: dict) -> None:
+    async def _inject_restart_notice(
+        self,
+        session: AgentSession,
+        row: dict,
+        *,
+        stagger_s: float | None = None,
+    ) -> None:
         from app.db import acknowledge_restart_cut_turns
         import random
-        # Random stagger: if N agents resume simultaneously they'd all hit the SDK
-        # concurrently and cause a connection storm; spread them over 15s
-        await asyncio.sleep(3 + random.uniform(0, 12))
+        # Deterministic stagger for Antigravity cold starts avoids simultaneous
+        # `agy` spawn/setup stampedes (60s ACP setup timeout); non-Antigravity
+        # runtimes keep the existing random spread over 3..15s.
+        if stagger_s is not None:
+            await asyncio.sleep(max(0.0, float(stagger_s)))
+        else:
+            await asyncio.sleep(3 + random.uniform(0, 12))
         if getattr(session, "_manually_interrupted", False) is True:
             acknowledge_restart_cut_turns([session.id])
             session._restart_cut_pending = False

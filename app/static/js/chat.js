@@ -6993,6 +6993,224 @@ function _t3SealPrecedingGroup(chat, anchor, ts) {
     if (prev.dataset.expanded === '1') _t3ScheduleExpandedRender(prev);
 }
 
+// ── Quiet Collapsible Planned Server Restart Cluster ─────────────────────────
+function _t3ClassifyRestartEntry(type, content, payload, openCluster) {
+    const text = String(content || '').trim();
+    if (!text) return null;
+    const origin = payload && typeof payload.origin === 'string' ? payload.origin : '';
+    const subtype = payload && payload.origin_detail && typeof payload.origin_detail.subtype === 'string'
+        ? payload.origin_detail.subtype : '';
+
+    // 1. Explicit restart triggers (start a cluster or join an open one).
+    if (type === 'system' && (/рестарт:/i.test(text) || /Orchestra (?:server )?restart/i.test(text))) {
+        return { role: 'trigger', kind: 'shutdown' };
+    }
+    if (type === 'status' && /stopped\s*\(server shutdown\)/i.test(text)) {
+        return { role: 'trigger', kind: 'shutdown' };
+    }
+    if (
+        type === 'user_message'
+        && (
+            (origin === 'system' && subtype === 'restart')
+            || (origin === 'platform' && subtype === 'restart_wake')
+            || /^\[system\]\s*Orchestra server restarted while your turn was running/i.test(text)
+            || /^\[platform\]\s*Orchestra restart completed\./i.test(text)
+        )
+    ) {
+        return { role: 'trigger', kind: 'resume_notice' };
+    }
+
+    // 2. Follow-up entries folded ONLY while inside an open restart cluster!
+    if (!openCluster) return null;
+    const st = openCluster._t3RestartState;
+    if (type === 'tool_result' && st && !st.hasResumeNotice) {
+        return { role: 'member', kind: 'late_tool_result' };
+    }
+    if (type === 'error') {
+        if (/^turn FAILED:\s*interrupted\b/i.test(text)) {
+            return { role: 'member', kind: 'interrupted' };
+        }
+        // Strictly transient post-restart ACP setup/transport glitches (NEVER quota/429/auth!).
+        if (
+            /^Antigravity ACP failure:\s*(?:ACP setup request timed out|ACP mux is unavailable|ACP request timed out before prompt submission|ACP session closed)/i.test(text)
+            && !/quota|429|rate.?limit|auth|credential/i.test(text)
+        ) {
+            return { role: 'member', kind: 'transient_setup_error' };
+        }
+        if (st && st.hadTransientSetupError && /^turn FAILED:\s*protocol\b/i.test(text)) {
+            return { role: 'member', kind: 'transient_protocol_fail' };
+        }
+        return null;
+    }
+    if (type === 'status') {
+        if (/^turn ended\s*\(\s*interrupt\b/i.test(text)) {
+            return { role: 'member', kind: 'turn_end_interrupt' };
+        }
+        if (/^prompt updated\b/i.test(text)) {
+            return { role: 'member', kind: 'prompt_updated' };
+        }
+        if (/^context unknown\s*\(Antigravity did not report/i.test(text)) {
+            return { role: 'member', kind: 'context_unknown' };
+        }
+        if (st && st.hadTransientSetupError && /^turn ended\s*\(\s*error,\s*0 turns\b/i.test(text)) {
+            return { role: 'member', kind: 'transient_turn_end' };
+        }
+        return null;
+    }
+    return null;
+}
+
+function _t3UpdateRestartClusterHeader(cluster) {
+    const st = cluster?._t3RestartState;
+    if (!st || !cluster._t3Label) return;
+    const ru = _t3IsRu();
+    const resumed = st.resumed || st.hasResumeNotice;
+    if (resumed) {
+        cluster._t3Label.textContent = ru
+            ? 'Перезапуск сервера · сессия восстановлена'
+            : 'Server restart · session resumed';
+    } else {
+        cluster._t3Label.textContent = ru
+            ? 'Перезапуск сервера'
+            : 'Server restart';
+    }
+    if (cluster._t3Time) {
+        cluster._t3Time.textContent = _t3FormatTime(st.lastTs || '');
+    }
+}
+
+function _t3RenderRestartClusterBody(cluster) {
+    const st = cluster?._t3RestartState;
+    if (!st || !cluster._t3Body) return;
+    cluster._t3Body.replaceChildren();
+    for (const item of st.items) {
+        const row = document.createElement('div');
+        row.className = 't3-restart-item';
+        const txt = document.createElement('span');
+        txt.className = 't3-restart-item-text';
+        txt.textContent = item.text;
+        const tm = document.createElement('span');
+        tm.className = 't3-restart-item-time';
+        tm.textContent = _t3FormatTime(item.ts || '');
+        row.append(txt, tm);
+        cluster._t3Body.appendChild(row);
+    }
+}
+
+function _t3CreateRestartCluster(chat, anchor, ts) {
+    _t3SealPrecedingGroup(chat, anchor, ts);
+    const cluster = document.createElement('div');
+    cluster.className = 't3-restart-cluster';
+    cluster.dataset.t3RestartCluster = '1';
+    cluster.dataset.expanded = '0';
+    cluster.dataset.t3Sealed = '0';
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 't3-restart-toggle';
+    toggle.setAttribute('aria-expanded', 'false');
+
+    const main = document.createElement('span');
+    main.className = 't3-activity-main';
+
+    const icon = document.createElement('span');
+    icon.className = 't3-restart-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = '↻';
+
+    const label = document.createElement('span');
+    label.className = 't3-activity-label';
+
+    const chevron = document.createElement('span');
+    chevron.className = 't3-activity-chevron';
+    chevron.innerHTML = _T3_SVGS.chevron;
+
+    main.append(icon, label, chevron);
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 't3-activity-time';
+
+    toggle.append(main, timeEl);
+
+    const body = document.createElement('div');
+    body.className = 't3-restart-body';
+    body.hidden = true;
+
+    cluster.append(toggle, body);
+    cluster._t3Label = label;
+    cluster._t3Time = timeEl;
+    cluster._t3Body = body;
+    cluster._t3RestartState = {
+        items: [],
+        lastTs: ts || null,
+        hasResumeNotice: false,
+        hadTransientSetupError: false,
+        resumed: false,
+        sealed: false,
+    };
+
+    toggle.addEventListener('click', () => {
+        const nextExpanded = cluster.dataset.expanded !== '1';
+        cluster.dataset.expanded = nextExpanded ? '1' : '0';
+        toggle.setAttribute('aria-expanded', String(nextExpanded));
+        body.hidden = !nextExpanded;
+        if (nextExpanded) _t3RenderRestartClusterBody(cluster);
+        if (typeof _scheduleChatTimelineHeights === 'function') _scheduleChatTimelineHeights();
+    });
+
+    if (typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(cluster, 'status', ts);
+    const insertionPoint = _t3InsertionPoint(chat, anchor);
+    const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+    const wasAtBottom = replaying ? false : _chatAtBottom(chat);
+    if (insertionPoint) chat.insertBefore(cluster, insertionPoint);
+    else chat.appendChild(cluster);
+    if (!replaying && !anchor && wasAtBottom && !insertionPoint) chat.scrollTop = chat.scrollHeight;
+    else if (!replaying && !anchor && !wasAtBottom && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
+        _markChatHasNewBelow();
+    }
+    return cluster;
+}
+
+function _t3SealRestartCluster(cluster, markResumed = false) {
+    if (!cluster || cluster.dataset.t3RestartCluster !== '1') return;
+    const st = cluster._t3RestartState;
+    if (!st) return;
+    st.sealed = true;
+    if (markResumed) st.resumed = true;
+    cluster.dataset.t3Sealed = '1';
+    _t3UpdateRestartClusterHeader(cluster);
+}
+
+function _t3HandleRestartClusterEntry(chat, type, content, ts, anchor, payload) {
+    if (!chat) return false;
+    const insertionPoint = _t3InsertionPoint(chat, anchor);
+    const prev = _t3PrevMeaningfulSibling(chat, insertionPoint);
+    const openCluster = (prev && prev.dataset.t3RestartCluster === '1' && prev.dataset.t3Sealed !== '1')
+        ? prev : null;
+
+    const match = _t3ClassifyRestartEntry(type, content, payload, openCluster);
+    if (!match) {
+        // Late tool_result from a tool started before shutdown pairs into the preceding
+        // activity group and must not split the active restart cluster.
+        if (openCluster && type !== 'tool_result' && type !== 'tool_input_stream') {
+            const markResumed = type !== 'error';
+            _t3SealRestartCluster(openCluster, markResumed);
+        }
+        return false;
+    }
+
+    const cluster = openCluster || _t3CreateRestartCluster(chat, anchor, ts);
+    const st = cluster._t3RestartState;
+    st.items.push({ type, kind: match.kind, text: String(content || '').trim(), ts: ts || null });
+    if (ts) st.lastTs = ts;
+    if (match.kind === 'resume_notice') st.hasResumeNotice = true;
+    if (match.kind === 'transient_setup_error') st.hadTransientSetupError = true;
+    _t3UpdateRestartClusterHeader(cluster);
+    if (cluster.dataset.expanded === '1') _t3RenderRestartClusterBody(cluster);
+    _trimChatNodes(chat);
+    return true;
+}
+
 function _t3AddStep(group, item) {
     const state = group?._t3State;
     if (!state || (!item?.node && !item?.lazy)) return;
@@ -7548,6 +7766,8 @@ function addChatEntry(type, content, ts, anchor, payload) {
     };
 
     if (_renderCompactEvent(type, content, ts, anchor, _insertAndFollow, payload, chat)) return;
+
+    if (!_t3BypassCollapse && _t3HandleRestartClusterEntry(chat, type, content, ts, anchor, payload)) return;
 
     // Heuristic: detect base64 image payloads from tool results (e.g. screenshot tools)
     const _isBase64Image = content.includes("'type': 'image'") || content.includes('"type": "image"') || content.includes('"type":"image"') || /['"]?data['"]?\s*[:=]\s*['"][A-Za-z0-9+/=\s]{500,}['"]/.test(content);
