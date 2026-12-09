@@ -802,7 +802,8 @@ def test_live_stream_status_updates_selected_agent_badge(dashboard_page: Page):
         item = dashboard_page.locator(
             '.agent-item[data-agent-name="notify-268-probe"]'
         )
-        expect(item.locator('.agent-status')).to_have_text("⚡ running")
+        expect(item.locator('.agent-status')).to_have_text("running")
+        expect(item.locator('.agent-status svg[data-status-icon="running"]')).to_have_count(1)
         wakes = dashboard_page.evaluate("""() => {
             const seen = [];
             window._pollWake = key => seen.push(key);
@@ -1112,7 +1113,8 @@ def test_hidden_orchestrator_list_reuses_tab_status_and_cache(dashboard_browser:
                 );
                 const pill = tab.querySelector('.cache-pill');
                 return [row.name, {
-                    status: tab.querySelector('.tab-dot').textContent,
+                    status: tab.querySelector('.tab-dot').dataset.status,
+                    svgIcon: tab.querySelector('.tab-dot svg')?.dataset.statusIcon || '',
                     cache: pill.textContent,
                     cacheTier: pill.dataset.tier,
                     cacheExpires: pill.dataset.cacheExpires,
@@ -1128,7 +1130,8 @@ def test_hidden_orchestrator_list_reuses_tab_status_and_cache(dashboard_browser:
                 );
                 const pill = item.querySelector('.cache-pill');
                 return {
-                    status: item.querySelector('.hidden-tab-status').textContent,
+                    status: item.querySelector('.hidden-tab-status').dataset.status,
+                    svgIcon: item.querySelector('.hidden-tab-status svg')?.dataset.statusIcon || '',
                     cache: pill.textContent,
                     cacheTier: pill.dataset.tier,
                     cacheExpires: pill.dataset.cacheExpires,
@@ -1148,16 +1151,20 @@ def test_hidden_orchestrator_list_reuses_tab_status_and_cache(dashboard_browser:
         page.close()
 
     assert result["pinned"] == result["before"]
-    assert result["before"]["running-orchestrator"]["status"] == "⚡"
-    assert result["before"]["waiting-orchestrator"]["status"] == "📆"
-    assert result["before"]["idle-orchestrator"]["status"] == "☕️"
+    assert result["before"]["running-orchestrator"]["status"] == "running"
+    assert result["before"]["running-orchestrator"]["svgIcon"] == "running"
+    assert result["before"]["waiting-orchestrator"]["status"] == "waiting"
+    assert result["before"]["waiting-orchestrator"]["svgIcon"] == "waiting"
+    assert result["before"]["idle-orchestrator"]["status"] == "idle"
+    assert result["before"]["idle-orchestrator"]["svgIcon"] == "idle"
     assert "🔥" in result["before"]["idle-orchestrator"]["cache"]
-    assert result["afterLiveUpdate"]["status"] == "⚡"
+    assert result["afterLiveUpdate"]["status"] == "running"
+    assert result["afterLiveUpdate"]["svgIcon"] == "running"
     assert result["afterLiveUpdate"]["cache"] == "🔥"
 
 
 def test_unread_dot_survives_orchestrator_list_poll(dashboard_browser: Browser):
-    """V-863: the 60 s list poll replaces orchData; the dot must still appear and clear."""
+    """V-863 / V-1402: the 60 s list poll replaces orchData; unread state appears and clears with zero red dots."""
     source = (Path(__file__).parent.parent / "app/static/js/app.js").read_text()
 
     def function_source(name):
@@ -1179,20 +1186,32 @@ def test_unread_dot_survives_orchestrator_list_poll(dashboard_browser: Browser):
     result = page.evaluate("""() => {
         const o = (scope, status, ts) => ({name: scope.slice(1), scope, status, last_turn_ts: ts});
         const tab = document.getElementById('tab');
-        const dot = scope => { _syncUnreadDot(tab, scope); return tab.querySelectorAll('.tab-unread').length; };
+        const unreadFlag = scope => {
+            _syncUnreadDot(tab, scope);
+            return {
+                unread: tab.classList.contains('is-unread') && tab.dataset.unread === '1' ? 1 : 0,
+                redDots: tab.querySelectorAll('.tab-unread').length,
+            };
+        };
         _poll([o('/mine', 'idle', 't0'), o('/other', 'running', 't0'), o('/quick', 'idle', 't0')]);
-        const quiet = dot('/other');
+        const quiet = unreadFlag('/other');
         _poll([o('/mine', 'idle', 't1'), o('/other', 'idle', 't1'), o('/quick', 'idle', 't1')]);
         const finishedOther = _unreadTabs.has('/other');
         const shortTurn = _unreadTabs.has('/quick');
         const ownTab = _unreadTabs.has('/mine');
-        const shown = dot('/other');
+        const shown = unreadFlag('/other');
         _unreadTabs.delete('/other');
-        return {quiet, finishedOther, shortTurn, ownTab, shown, cleared: dot('/other')};
+        return {quiet, finishedOther, shortTurn, ownTab, shown, cleared: unreadFlag('/other')};
     }""")
     page.close()
-    assert result == {"quiet": 0, "finishedOther": True, "shortTurn": True,
-                      "ownTab": False, "shown": 1, "cleared": 0}
+    assert result == {
+        "quiet": {"unread": 0, "redDots": 0},
+        "finishedOther": True,
+        "shortTurn": True,
+        "ownTab": False,
+        "shown": {"unread": 1, "redDots": 0},
+        "cleared": {"unread": 0, "redDots": 0},
+    }
 
 
 def test_orchestrator_unread_tracks_own_turn_only(dashboard_browser: Browser):
@@ -1220,15 +1239,16 @@ def test_orchestrator_unread_tracks_own_turn_only(dashboard_browser: Browser):
         );
         const tab = document.getElementById('tab');
         _syncUnreadDot(tab, '/foreign');
-        const before = tab.querySelectorAll('.tab-unread').length;
+        const before = tab.classList.contains('is-unread') ? 1 : 0;
         _unreadTabs.add('/foreign');
         _syncUnreadDot(tab, '/foreign');
         _syncUnreadDot(tab, '/foreign');
-        const afterAdd = tab.querySelectorAll('.tab-unread').length;
+        const afterAdd = tab.classList.contains('is-unread') ? 1 : 0;
+        const redDots = tab.querySelectorAll('.tab-unread').length;
         _unreadTabs.delete('/foreign');
         _syncUnreadDot(tab, '/foreign');
-        const afterDelete = tab.querySelectorAll('.tab-unread').length;
-        return {workerFinished, orchestratorFinished, before, afterAdd, afterDelete};
+        const afterDelete = tab.classList.contains('is-unread') ? 1 : 0;
+        return {workerFinished, orchestratorFinished, before, afterAdd, afterDelete, redDots};
     }""")
     page.close()
 
@@ -1238,6 +1258,7 @@ def test_orchestrator_unread_tracks_own_turn_only(dashboard_browser: Browser):
         "before": 0,
         "afterAdd": 1,
         "afterDelete": 0,
+        "redDots": 0,
     }
 
 

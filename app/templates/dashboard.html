@@ -1,9 +1,10 @@
 {% import '_globals.html' as g -%}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="winter-town">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script>try{const t=localStorage.getItem('orchestra_theme');const n=t==='winter'?'winter-town':(t==='winter-town'||t==='winter-pines'||t==='classic'?t:'winter-town');document.documentElement.dataset.theme=n;}catch{}</script>
     <link rel="icon" href="{{ g.asset('favicon.svg') }}" type="image/svg+xml">
     <title>🎼 Orchestra</title>
     <!-- Первым: остальные сценарии зовут T() уже на разборе файла (подписи статусов). -->
@@ -37,6 +38,7 @@
         <button id="mobile-info-open" class="hidden px-2 py-1 bg-slate-800 border border-slate-700 rounded-lg text-[11px] text-slate-300 shrink-0" type="button" aria-controls="file-panel" aria-expanded="false" data-i18n>INFO</button>
         <select id="orch-picker" class="hidden"></select>
         <span class="flex-1"></span>
+        <button id="theme-toggle" class="strip-btn theme-toggle-btn" type="button" title="Switch theme" aria-label="Switch theme" data-i18n-title data-i18n-aria-label></button>
         <button id="inspector-toggle" class="strip-btn" type="button" aria-controls="right-panel" aria-expanded="true" title="Toggle session panel" aria-label="Toggle session panel" data-i18n-title data-i18n-aria-label>◨</button>
     </header>
 
@@ -205,6 +207,7 @@
                 <div id="settings-menu" class="settings-menu hidden" role="menu">
                     <div class="settings-row"><span class="settings-label">🌐 <span data-i18n>Language</span></span><span id="lang-switch"></span></div>
                     <div class="settings-row"><span class="settings-label">👁 <span data-i18n>View mode</span></span><span class="settings-ctl"><button id="compact-toggle-btn" class="settings-ctl-btn" title="Tool view: normal. Switch to compact view" data-i18n-title aria-pressed="false" data-i18n>📄 Normal</button></span></div>
+                    <div class="settings-row settings-row-theme"><span class="settings-label">❄ <span data-i18n>Theme</span></span><div id="theme-switcher" class="theme-switcher" role="group" aria-label="Theme" data-i18n-aria-label><button type="button" class="theme-choice-btn" data-theme-choice="winter-town"></button><button type="button" class="theme-choice-btn" data-theme-choice="winter-pines"></button><button type="button" class="theme-choice-btn" data-theme-choice="classic"></button></div></div>
                     <div class="settings-row" data-proxy="models-catalog-btn"><span class="settings-label">🧠 <span data-i18n>Model catalog</span></span><button id="models-catalog-btn" onclick="openCatalogModal()" class="settings-ctl-btn" title="Model catalog — availability for dashboard and agents" data-i18n-title>🧠</button></div>
                     <div class="settings-row" data-proxy="analytics-btn"><span class="settings-label">📊 <span data-i18n>Analytics</span></span><button id="analytics-btn" class="settings-ctl-btn" title="Usage analytics" data-i18n-title onclick="openAnalyticsModal()">📊</button></div>
                     {% if is_owner_mode %}

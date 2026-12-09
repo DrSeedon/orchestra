@@ -32,12 +32,20 @@
 
   /* Статусы агента. Иконка несёт смысл, цвет его дублирует (не наоборот) */
   --status-running: #22c55e; --status-running-bg: rgba(34,197,94,0.15);
+  --status-ready: #22c55e;   --status-ready-bg: rgba(34,197,94,0.15);
   --status-idle: #eab308;    --status-idle-bg: rgba(234,179,8,0.12);
   --status-waiting: #f59e0b; --status-waiting-bg: rgba(245,158,11,0.15);
   --status-broken: #ef4444;  --status-broken-bg: rgba(239,68,68,0.15);
   --status-error: #ef4444;   --status-error-bg: rgba(239,68,68,0.15);
   --status-stopped: #6b7280; --status-stopped-bg: rgba(107,114,128,0.1);
   --status-starting: #f97316; --status-starting-bg: rgba(249,115,22,0.15);
+
+  /* Сайдбар оркестраторов (T3 Code state machine) */
+  --sidebar-ink-muted: #8595ab;
+  --sidebar-ink-unread: #ffffff;
+  --sidebar-ink-active: #e2e8f0;
+  --sidebar-row-hover: rgba(148,163,184,0.09);
+  --sidebar-row-active: rgba(99,102,241,0.18);
 
   /* Модели: одна модель — один цвет на всех экранах (список агентов, «Инфо»,
      вкладки оркестраторов, карточки чата, графики лимитов). Семейство определяет
@@ -82,6 +90,57 @@
   --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
 }
 
+/* ── Зимняя тема (по умолчанию winter-town / winter-pines, V-1402) ──────────── */
+:root[data-theme^="winter"] {
+  --winter-bg-image: url('/static/img/winter-town.webp');
+  /* Глубокий хвойно-сланцевый фон + полупрозрачные поверхности */
+  --bg: #0b1215; --surface: #0e171b; --surface-2: #142126; --surface-3: #1d2e35;
+  --panel-bg: rgba(11, 18, 21, 0.78);
+  --panel-bg-strong: rgba(14, 23, 27, 0.92);
+  --card-bg: rgba(14, 23, 27, 0.86);
+  --border: rgba(148, 197, 208, 0.11);
+  --border-soft: rgba(148, 197, 208, 0.08);
+  --border-strong: rgba(148, 197, 208, 0.20);
+
+  /* Чёткая типографика на хвойно-сланцевой основе */
+  --ink-strong: #f8fafc; --ink: #e4eff1; --ink-body: #cce0e4;
+  --ink-soft: #9bb5bc; --ink-faint: #7a979f; --ink-faintest: #5e7c85;
+  --ink-muted: #8eaab2; --ink-dim: #6c8891; --ink-ghost: #476069;
+
+  /* Сайдбар оркестраторов */
+  --sidebar-ink-muted: #869ea6;
+  --sidebar-ink-unread: #ffffff;
+  --sidebar-ink-active: #e8f5f7;
+  --sidebar-row-hover: rgba(45, 212, 191, 0.07);
+  --sidebar-row-active: rgba(20, 48, 54, 0.72);
+
+  /* Спокойные полярные изумрудно-бирюзовые акценты + тёплый янтарь */
+  --ok: #10b981; --ok-soft: #34d399; --ok-ink: #6ee7b7;
+  --warn: #eab308; --warn-strong: #f59e0b; --warn-ink: #fbbf24;
+  --danger: #ef4444; --danger-soft: #f87171; --danger-ink: #fca5a5;
+  --info: #38bdf8;
+
+  --accent: #2dd4bf; --accent-strong: #14b8a6; --accent-ink: #ccfbf1; --accent-mute: #5eead4;
+  --accent-alt: #38bdf8; --accent-violet: #a78bfa;
+  --accent-soft: rgba(45, 212, 191, 0.14);
+
+  /* Статусы в зимней палитре */
+  --status-running: #2dd4bf;  --status-running-bg: rgba(45, 212, 191, 0.13);
+  --status-ready: #10b981;    --status-ready-bg: rgba(16, 185, 129, 0.14);
+  --status-idle: #6c8891;     --status-idle-bg: rgba(108, 136, 145, 0.12);
+  --status-waiting: #d4a756;  --status-waiting-bg: rgba(212, 167, 86, 0.14);
+  --status-broken: #f87171;   --status-broken-bg: rgba(248, 113, 113, 0.15);
+  --status-error: #f87171;    --status-error-bg: rgba(248, 113, 113, 0.15);
+  --status-stopped: #6c8891;  --status-stopped-bg: rgba(108, 136, 145, 0.10);
+  --status-starting: #f59e0b; --status-starting-bg: rgba(245, 158, 11, 0.15);
+}
+:root[data-theme="winter-town"] {
+  --winter-bg-image: url('/static/img/winter-town.webp');
+}
+:root[data-theme="winter-pines"] {
+  --winter-bg-image: url('/static/img/winter-pines.webp');
+}
+
 /* ── Бейдж модели ─────────────────────────────────────────────────────────────
    <span class="ds-model" style="--ds-c: var(--model-opus)">Opus 5.5</span>
    Создавать через theme.js → modelBadge(id) / modelBadgeHtml(id): он сам выберет цвет. */
@@ -102,19 +161,25 @@
 }
 
 /* ── Бейдж статуса агента ─────────────────────────────────────────────────────
-   <span class="ds-status" data-status="running">⚡ выполняется</span> */
+   <span class="ds-status" data-status="running"><svg .../> running</span> */
 .ds-status {
-  display: inline-flex; align-items: center; gap: 3px; flex: none;
-  padding: 1px 6px; border-radius: 4px; font-family: var(--font-mono);
-  font-size: 12px; line-height: 16px; font-weight: 700;
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 2px 7px; border-radius: 5px; font-family: var(--font-mono);
+  font-size: 11px; line-height: 15px; font-weight: 600;
   color: var(--status-stopped); background: var(--status-stopped-bg);
 }
 .ds-status[data-status="running"]  { color: var(--status-running);  background: var(--status-running-bg); }
+.ds-status[data-status="ready"]    { color: var(--status-ready);    background: var(--status-ready-bg); }
 .ds-status[data-status="idle"]     { color: var(--status-idle);     background: var(--status-idle-bg); }
 .ds-status[data-status="waiting"]  { color: var(--status-waiting);  background: var(--status-waiting-bg); }
 .ds-status[data-status="broken"]   { color: var(--status-broken);   background: var(--status-broken-bg); }
 .ds-status[data-status="error"]    { color: var(--status-error);    background: var(--status-error-bg); }
 .ds-status[data-status="starting"] { color: var(--status-starting); background: var(--status-starting-bg); }
+
+.status-svg { display: block; flex: none; }
+@keyframes status-spin { to { transform: rotate(360deg); } }
+.status-svg-running { animation: status-spin 1.15s linear infinite; transform-origin: center; }
+@media (prefers-reduced-motion: reduce) { .status-svg-running { animation: none; } }
 /* Точка статуса без подписи: карточки «Инфо» */
 .ds-status-dot { color: var(--status-stopped); }
 .ds-status-dot[data-status="running"]  { color: var(--status-running); }

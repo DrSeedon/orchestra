@@ -140,7 +140,8 @@ def test_agent_card_without_reason_preserves_layout_and_actions(browser: Browser
     )
     item = page.locator('.agent-item')
     assert item.get_attribute('data-session-id') == '1199'
-    assert item.locator('.agent-status').inner_text() == '⚡ running'
+    assert item.locator('.agent-status').inner_text() == 'running'
+    assert item.locator('.agent-status svg[data-status-icon="running"]').count() == 1
     assert item.locator('.agent-checklist-summary').inner_text() == '1 of 3'
     assert item.locator('.agent-report-hold').inner_text() == 'Report held by quota gate → owner'
     assert item.locator('.agent-limit-wake').inner_text() == 'Scheduled wake'

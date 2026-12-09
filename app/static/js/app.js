@@ -736,6 +736,7 @@ function _initChatTimelineTrack(chat, track) {
     const scrub = (clientY, offset) => {
         const rect = track.getBoundingClientRect();
         if (!rect.height) return;
+        _cancelFastScrollChat();
         _cancelChatTimelineFollow();
         chat.scrollTop = (clientY - rect.top) / rect.height * chat.scrollHeight - offset;
         _atBottomCache = null;
@@ -822,6 +823,47 @@ function _syncChatTimelineControls() {
     if (finalNav) finalNav.classList.toggle('hidden', !track?.querySelector('.is-final'));
 }
 
+let _chatFastScrollRaf = 0;
+
+function _cancelFastScrollChat() {
+    if (_chatFastScrollRaf) {
+        cancelAnimationFrame(_chatFastScrollRaf);
+        _chatFastScrollRaf = 0;
+    }
+}
+
+function _fastSmoothScrollChat(chat, targetTop, durationMs = 160) {
+    if (!chat) return;
+    _cancelFastScrollChat();
+    const maxTop = Math.max(0, chat.scrollHeight - chat.clientHeight);
+    const goal = Math.max(0, Math.min(maxTop, targetTop));
+    const start = chat.scrollTop;
+    const delta = goal - start;
+    const reduced = typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || durationMs <= 0 || Math.abs(delta) < 1) {
+        chat.scrollTop = goal;
+        _atBottomCache = null;
+        _syncChatJumpButton();
+        return;
+    }
+    const t0 = performance.now();
+    const step = (now) => {
+        const p = Math.min(1, (now - t0) / durationMs);
+        const eased = 1 - Math.pow(1 - p, 3);
+        chat.scrollTop = start + delta * eased;
+        _atBottomCache = null;
+        if (p < 1) {
+            _chatFastScrollRaf = requestAnimationFrame(step);
+        } else {
+            _chatFastScrollRaf = 0;
+            chat.scrollTop = goal;
+            _syncChatJumpButton();
+        }
+    };
+    _chatFastScrollRaf = requestAnimationFrame(step);
+}
+
 function _cancelChatTimelineFollow() {
     clearTimeout(window._scrollResetTimer);
     scrollAfterLoad = false;
@@ -835,7 +877,15 @@ function _jumpChatTimelineNode(node, marker) {
     _cancelChatTimelineFollow();
     $('#chat-timeline-track')?.querySelector('.is-active')?.classList.remove('is-active');
     marker?.classList.add('is-active');
-    node.scrollIntoView({block: 'center', behavior: 'smooth'});
+    const chat = $('#chat');
+    if (chat) {
+        const rect = node.getBoundingClientRect();
+        const top = rect.top - chat.getBoundingClientRect().top + chat.scrollTop;
+        const target = top + (rect.height - chat.clientHeight) / 2;
+        _fastSmoothScrollChat(chat, target, 160);
+    } else {
+        node.scrollIntoView({block: 'center', behavior: 'smooth'});
+    }
     _syncChatJumpButton();
 }
 
@@ -897,6 +947,9 @@ function initChatTimeline() {
         _chatTimelineSizeObserver.observe(track);
     }
     chat.addEventListener('load', _scheduleChatTimelineHeights, true);
+    chat.addEventListener('wheel', _cancelFastScrollChat, {passive: true});
+    chat.addEventListener('touchstart', _cancelFastScrollChat, {passive: true});
+    chat.addEventListener('pointerdown', _cancelFastScrollChat, {passive: true});
     for (const node of chat.children) {
         _addChatTimelineMarker(node);
         _chatTimelineSizeObserver.observe(node, {box: 'border-box'});
@@ -1378,7 +1431,11 @@ function connectSSE(fromHistoryLoad) {
             if (!chatLogs[selectedAgent]) chatLogs[selectedAgent] = _newChatLogState();
             // Live stream partials carry no id — skip id bookkeeping for them
             if (Number.isFinite(l.id)) {
-                if (l.id > chatLogs[selectedAgent].lastId) chatLogs[selectedAgent].lastId = l.id;
+                if (l.id > chatLogs[selectedAgent].lastId) {
+                    chatLogs[selectedAgent].lastId = l.id;
+                    const activeOrch = orchData.find(o => o.scope === currentScope && o.name === selectedAgent);
+                    if (activeOrch) _recordScopeSeen(currentScope, activeOrch, l.id);
+                }
                 if (chatLogs[selectedAgent].firstId === null || l.id < chatLogs[selectedAgent].firstId) {
                     chatLogs[selectedAgent].firstId = l.id;
                 }
@@ -2058,17 +2115,131 @@ async function restartServer() {
 
 // === Orchestrator Picker ===
 let orchData = [];
-const _unreadTabs = new Set();
+const _SEEN_ACTIVITY_KEY = 'orchestra_seen_activity_v1';
+const _UNREAD_SCOPES_KEY = 'orchestra_unread_scopes_v1';
 
-// A foreign tab turns red when its orchestrator finished a turn since the last list we
-// saw: status left 'running', or last_turn_ts moved (a turn shorter than the poll gap).
+function _loadSeenActivity() {
+    try {
+        const raw = localStorage.getItem(_SEEN_ACTIVITY_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+function _saveSeenActivity(map) {
+    try {
+        localStorage.setItem(_SEEN_ACTIVITY_KEY, JSON.stringify(map || {}));
+    } catch {}
+}
+
+function _loadUnreadScopes() {
+    try {
+        const raw = localStorage.getItem(_UNREAD_SCOPES_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed.filter(s => typeof s === 'string' && s) : [];
+    } catch {
+        return [];
+    }
+}
+
+function _saveUnreadScopes() {
+    try {
+        localStorage.setItem(_UNREAD_SCOPES_KEY, JSON.stringify([..._unreadTabs]));
+    } catch {}
+}
+
+function _isNewerTurnTs(freshTs, seenTs) {
+    if (!freshTs) return false;
+    if (!seenTs) return true;
+    if (freshTs === seenTs) return false;
+    const freshMs = Date.parse(freshTs);
+    const seenMs = Date.parse(seenTs);
+    if (Number.isFinite(freshMs) && Number.isFinite(seenMs)) return freshMs > seenMs;
+    return String(freshTs) > String(seenTs);
+}
+
+function _isNewerActivity(orch, seenEntry) {
+    if (!orch || !seenEntry) return false;
+    if (orch.last_turn_ts && _isNewerTurnTs(orch.last_turn_ts, seenEntry.lastTurnTs)) return true;
+    if (Number.isFinite(orch.last_log_id) && (!Number.isFinite(seenEntry.lastLogId) || orch.last_log_id > seenEntry.lastLogId)) {
+        return true;
+    }
+    return false;
+}
+
+function _recordScopeSeen(scope, orch = null, lastLogId = null) {
+    if (!scope) return;
+    const seenMap = _loadSeenActivity();
+    const prev = seenMap[scope] || {};
+    const liveOrch = orch || orchData.find(o => o.scope === scope) || null;
+    const nextTurnTs = liveOrch?.last_turn_ts || prev.lastTurnTs || null;
+    const candidateLogId = Number.isFinite(lastLogId) ? lastLogId
+        : (Number.isFinite(liveOrch?.last_log_id) ? liveOrch.last_log_id : null);
+    const nextLogId = candidateLogId !== null
+        ? (Number.isFinite(prev.lastLogId) ? Math.max(prev.lastLogId, candidateLogId) : candidateLogId)
+        : (Number.isFinite(prev.lastLogId) ? prev.lastLogId : null);
+    seenMap[scope] = {
+        lastTurnTs: nextTurnTs,
+        lastLogId: nextLogId,
+        seenAt: Date.now(),
+    };
+    _saveSeenActivity(seenMap);
+}
+
+const _unreadTabs = new Set(_loadUnreadScopes());
+
+// A foreign tab becomes unread (bright white + emerald check SVG) when its orchestrator
+// finished a turn since the last list we saw: status left 'running', last_turn_ts moved,
+// or on initial load when last_turn_ts / last_log_id is newer than persisted seenActivity.
 function _markUnreadTurns(previous, current) {
+    const seenMap = typeof _loadSeenActivity === 'function' ? _loadSeenActivity() : null;
+    let unreadDirty = false;
+    let seenDirty = false;
     for (const fresh of current) {
         const old = previous.find(o => o.name === fresh.name && o.scope === fresh.scope);
-        if (!old || fresh.scope === currentScope) continue;
-        const newTurn = fresh.last_turn_ts && fresh.last_turn_ts !== old.last_turn_ts;
-        if (_orchestratorTurnFinished(old, fresh) || newTurn) _unreadTabs.add(fresh.scope);
+        if (fresh.scope === currentScope) {
+            if (seenMap && fresh.last_turn_ts) {
+                const prevSeen = seenMap[fresh.scope];
+                if (!prevSeen || prevSeen.lastTurnTs !== fresh.last_turn_ts) {
+                    seenMap[fresh.scope] = {
+                        lastTurnTs: fresh.last_turn_ts,
+                        lastLogId: Number.isFinite(fresh.last_log_id) ? fresh.last_log_id : (prevSeen?.lastLogId ?? null),
+                        seenAt: Date.now(),
+                    };
+                    seenDirty = true;
+                }
+            }
+            continue;
+        }
+        let shouldMark = false;
+        if (old) {
+            const newTurn = Boolean(fresh.last_turn_ts && fresh.last_turn_ts !== old.last_turn_ts);
+            shouldMark = _orchestratorTurnFinished(old, fresh) || newTurn;
+        } else if (seenMap) {
+            const seen = seenMap[fresh.scope];
+            const isRunning = fresh.status === 'running' || Boolean(fresh.any_running);
+            if (seen) {
+                if (!isRunning && typeof _isNewerActivity === 'function' && _isNewerActivity(fresh, seen)) {
+                    shouldMark = true;
+                }
+            } else if (!_unreadTabs.has(fresh.scope) && (fresh.last_turn_ts || Number.isFinite(fresh.last_log_id))) {
+                seenMap[fresh.scope] = {
+                    lastTurnTs: fresh.last_turn_ts || null,
+                    lastLogId: Number.isFinite(fresh.last_log_id) ? fresh.last_log_id : null,
+                    seenAt: Date.now(),
+                };
+                seenDirty = true;
+            }
+        }
+        if (shouldMark) {
+            _unreadTabs.add(fresh.scope);
+            unreadDirty = true;
+        }
     }
+    if (unreadDirty && typeof _saveUnreadScopes === 'function') _saveUnreadScopes();
+    if (seenDirty && typeof _saveSeenActivity === 'function') _saveSeenActivity(seenMap);
 }
 
 function _renderOrchestrators(allOrchs) {
@@ -2174,27 +2345,39 @@ function _orchState(o) {
     return 'idle';
 }
 
-function _paintStatusDot(dot, o) {
+function _paintStatusDot(dot, o, opts = {}) {
     const state = _orchState(o);
-    dot.style.color = state === 'broken' ? statusColor('broken') : '';
-    dot.textContent = _STATUS_ICON[state];
-    dot.style.backgroundColor = _STATUS_BG[state];
-    dot.title = _STATUS_TITLE[state];
+    const isUnread = Boolean(opts.unread);
+    const visualState = (state === 'idle' || state === 'waiting') && isUnread ? 'ready' : state;
+    dot.dataset.status = visualState;
+    dot.style.color = typeof statusColor === 'function' ? statusColor(visualState) : '';
+    dot.style.backgroundColor = '';
+    if (typeof statusIconElement === 'function') {
+        dot.replaceChildren(statusIconElement(visualState, {size: opts.size || 16}));
+    } else {
+        dot.textContent = _STATUS_ICON[state] || '';
+    }
+    dot.title = _STATUS_TITLE[visualState] || _STATUS_TITLE[state] || '';
 }
 
 function _orchestratorTurnFinished(previous, current) {
     return previous.status === 'running' && current.status !== 'running';
 }
 
-function _syncUnreadDot(tab, scope) {
-    const existing = tab.querySelector('.tab-unread');
-    if (_unreadTabs.has(scope) && !existing) {
-        const unread = document.createElement('span');
-        unread.className = 'tab-unread';
-        unread.style.cssText = 'position:absolute;top:-2px;right:-2px;width:8px;height:8px;background:var(--danger);border-radius:50%;box-shadow:0 0 4px rgba(239,68,68,0.6)';
-        tab.appendChild(unread);
-    } else if (!_unreadTabs.has(scope) && existing) {
-        existing.remove();
+function _syncUnreadDot(tab, scope, orch = null) {
+    // Eliminate legacy red teardrop dots completely (V-1402 T3 Code sidebar).
+    tab.querySelectorAll('.tab-unread').forEach(node => node.remove());
+    const o = orch || (typeof orchData !== 'undefined' && Array.isArray(orchData)
+        ? orchData.find(x => x.scope === scope) : null);
+    const baseState = o && typeof _orchState === 'function' ? _orchState(o) : null;
+    const isActive = tab.classList.contains('active');
+    const isUnread = !isActive && baseState !== 'running' && baseState !== 'broken' && _unreadTabs.has(scope);
+    tab.classList.toggle('is-unread', isUnread);
+    tab.dataset.unread = isUnread ? '1' : '0';
+    if (baseState) tab.dataset.orchState = baseState;
+    const dot = tab.querySelector('.tab-dot');
+    if (dot && o && typeof _paintStatusDot === 'function') {
+        _paintStatusDot(dot, o, {unread: isUnread});
     }
 }
 
@@ -2219,33 +2402,44 @@ function renderOrchTabs(sorted) {
     for (const o of ordered) {
         if (hidden.has(o.name)) continue;
         const tab = document.createElement('button');
-        tab.className = `orch-tab ${o.name === selectedAgent && o.scope === currentScope ? 'active' : ''}`;
+        const isActive = o.name === selectedAgent && o.scope === currentScope;
+        const baseState = _orchState(o);
+        tab.className = `orch-tab${isActive ? ' active' : ''}`;
         tab.dataset.orchName = o.name;
+        tab.dataset.scope = o.scope;
+        tab.dataset.orchState = baseState;
         tab.draggable = true;
-        const dot = document.createElement('span');
-        dot.className = 'tab-dot';
-        _paintStatusDot(dot, o);
+
         const label = document.createElement('span');
+        label.className = 'orch-tab-label';
         const shortName = o.name.replace(/-orchestrator$/, '');
         label.textContent = shortName;
         label.dataset.i18nSkip = '1';  // имя оркестратора — данные, не надпись
-        tab.append(dot, label);
+        tab.appendChild(label);
+
+        const rightCluster = document.createElement('span');
+        rightCluster.className = 'orch-tab-right';
         if (o.model) {
-            // Точка модели — тот же токен --model-*, что у бейджа в списке агентов.
+            // Subtle model dot aligned cleanly on the right before status icon.
             const modelDot = document.createElement('span');
             modelDot.className = 'ds-model-dot orch-tab-model';
             modelDot.style.setProperty('--ds-c', modelColorVar(o.model));
             modelDot.title = _shortModel(o.model);
-            tab.appendChild(modelDot);
+            rightCluster.appendChild(modelDot);
         }
         // Cache indicator on orch tab — reuse _cachePill / _renderCachePill so countdown ticks them
         const orchPill = _orchCachePill(o);
         if (orchPill) {
-            tab.appendChild(orchPill);
+            rightCluster.appendChild(orchPill);
         }
+        const dot = document.createElement('span');
+        dot.className = 'tab-dot';
+        _paintStatusDot(dot, o);
+        rightCluster.appendChild(dot);
+        tab.appendChild(rightCluster);
+
         tab.title = o.scope;
-        tab.style.position = 'relative';
-        _syncUnreadDot(tab, o.scope);
+        _syncUnreadDot(tab, o.scope, o);
         tab.addEventListener('click', () => selectOrchestrator(o.name, o.scope));
         tab.addEventListener('dragstart', (e) => {
             dragTab = tab;
@@ -2255,33 +2449,33 @@ function renderOrchTabs(sorted) {
         tab.addEventListener('dragend', () => {
             tab.style.opacity = '';
             dragTab = null;
-            tabs.querySelectorAll('.orch-tab').forEach(t => t.style.borderLeft = '');
+            tabs.querySelectorAll('.orch-tab').forEach(t => { t.style.borderTop = ''; t.style.borderLeft = ''; });
         });
         tab.addEventListener('dragover', (e) => {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'move';
             if (!dragTab || dragTab === tab) return;
             const rect = tab.getBoundingClientRect();
-            const mid = rect.left + rect.width / 2;
-            tabs.querySelectorAll('.orch-tab').forEach(t => t.style.borderLeft = '');
-            if (e.clientX < mid) {
-                tab.style.borderLeft = '2px solid #6366f1';
+            const mid = rect.top + rect.height / 2;
+            tabs.querySelectorAll('.orch-tab').forEach(t => { t.style.borderTop = ''; t.style.borderLeft = ''; });
+            if (e.clientY < mid) {
+                tab.style.borderTop = '2px solid var(--accent)';
             } else {
                 const next = tab.nextElementSibling;
-                if (next) next.style.borderLeft = '2px solid #6366f1';
+                if (next) next.style.borderTop = '2px solid var(--accent)';
             }
         });
         tab.addEventListener('drop', (e) => {
             e.preventDefault();
             if (!dragTab || dragTab === tab) return;
             const rect = tab.getBoundingClientRect();
-            const mid = rect.left + rect.width / 2;
-            if (e.clientX < mid) {
+            const mid = rect.top + rect.height / 2;
+            if (e.clientY < mid) {
                 tabs.insertBefore(dragTab, tab);
             } else {
                 tabs.insertBefore(dragTab, tab.nextSibling);
             }
-            tabs.querySelectorAll('.orch-tab').forEach(t => t.style.borderLeft = '');
+            tabs.querySelectorAll('.orch-tab').forEach(t => { t.style.borderTop = ''; t.style.borderLeft = ''; });
             _saveTabOrder();
         });
         tabs.appendChild(tab);
@@ -2635,12 +2829,12 @@ function initHiddenTabsBtn() {
 function updateOrchTabDots() {
     const tabs = document.querySelectorAll('#orch-tabs .orch-tab');
     tabs.forEach(tab => {
-        const scope = tab.title;
+        const scope = tab.dataset.scope || tab.title;
         const o = orchData.find(x => x.scope === scope);
         if (!o) return;
         const dot = tab.querySelector('.tab-dot');
         if (dot) _paintStatusDot(dot, o);
-        _syncUnreadDot(tab, scope);
+        _syncUnreadDot(tab, scope, o);
     });
     _updateHiddenBtn();
 }
@@ -2691,6 +2885,10 @@ function _renderHistory(agent, rows) {
         if (chat) { chat.scrollTop = chat.scrollHeight; chat.style.visibility = ''; }
     }
     meta.canLoadOlder = rows.length > 0;
+    if (currentScope && Number.isFinite(meta.lastId) && meta.lastId > 0) {
+        const activeOrch = orchData.find(o => o.scope === currentScope && o.name === agent);
+        if (activeOrch) _recordScopeSeen(currentScope, activeOrch, meta.lastId);
+    }
     updateLoadMoreBtn();
     $('#chat').scrollTop = $('#chat').scrollHeight;
     _scheduleChatInitialSettle();
@@ -2834,6 +3032,8 @@ async function onOrchestratorChange() {
     // V-621: чипы тегов другого оркестратора не должны пережить переключение scope.
     _taskTagFilter.clear();
     const restoreUnreadAnchor = _unreadTabs.delete(currentScope);
+    _saveUnreadScopes();
+    _recordScopeSeen(currentScope, orchData.find(o => o.scope === currentScope) || null);
     chatLogs = {};
     currentSessions = [];
     resetChatTransientState();
@@ -3655,7 +3855,11 @@ function createAgentItem(s) {
     const statusEl = document.createElement('span');
     statusEl.className = 'agent-status ds-status';
     statusEl.dataset.status = s.status || '';
-    statusEl.textContent = `${_STATUS_ICON[s.status] || '●'} ${T(s.status)}`;
+    if (typeof setStatusBadgeContent === 'function') {
+        setStatusBadgeContent(statusEl, s.status, T(s.status), {size: 13});
+    } else {
+        statusEl.textContent = `${_STATUS_ICON[s.status] || '●'} ${T(s.status)}`;
+    }
     statusEl.title = [_STATUS_TITLE[s.status], _runtimeStatusDetail(s)].filter(Boolean).join(' · ');
     nameRow.append(nameEl, statusEl);
 
@@ -3743,8 +3947,28 @@ function _applyLiveAgentStatus(name, status) {
     const badge = item?.querySelector('.agent-status');
     if (badge) {
         badge.dataset.status = status;
-        badge.textContent = `${_STATUS_ICON[status]} ${T(status)}`;
+        if (typeof setStatusBadgeContent === 'function') {
+            setStatusBadgeContent(badge, status, T(status), {size: 13});
+        } else {
+            badge.textContent = `${_STATUS_ICON[status]} ${T(status)}`;
+        }
         badge.title = [_STATUS_TITLE[status], runtimeDetail].filter(Boolean).join(' · ');
+    }
+    if (currentScope) {
+        const orch = orchData.find(o => o.scope === currentScope && o.name === name);
+        if (orch) {
+            const wasRunning = orch.status === 'running';
+            orch.status = status;
+            if (status === 'running') orch.any_running = true;
+            else orch.any_running = currentSessions.some(s => s.name !== name && s.status === 'running');
+            if (status === 'waiting') orch.any_waiting = true;
+            else orch.any_waiting = currentSessions.some(s => s.name !== name && s.status === 'waiting');
+            if (wasRunning && status !== 'running') {
+                orch.last_turn_ts = new Date().toISOString();
+                _recordScopeSeen(currentScope, orch);
+            }
+            updateOrchTabDots();
+        }
     }
     if (name !== selectedAgent) return;
     _paintAiStatus(status, runtimeDetail);
@@ -3754,9 +3978,16 @@ function _applyLiveAgentStatus(name, status) {
 // Статус в шапке «Инфо» — тот же словарь (иконка + перевод), что у бейджа в списке агентов.
 function _paintAiStatus(status, runtimeDetail) {
     const el = $('#ai-status');
-    el.textContent = `${_STATUS_ICON[status] || '●'} ${T(status)}${runtimeDetail ? ' · ' + runtimeDetail : ''}`;
+    if (!el) return;
+    const label = `${T(status)}${runtimeDetail ? ' · ' + runtimeDetail : ''}`;
+    if (typeof setStatusBadgeContent === 'function') {
+        setStatusBadgeContent(el, status, label, {size: 13});
+    } else {
+        el.textContent = `${_STATUS_ICON[status] || '●'} ${label}`;
+    }
     el.title = runtimeDetail;
-    el.className = `text-xs font-mono status-${status}`;
+    el.dataset.status = status || '';
+    el.className = `ai-status-badge text-xs font-mono status-${status}`;
 }
 
 function _refreshContextAfterTurn(name, status) {
@@ -4015,10 +4246,14 @@ async function refreshSessions() {
             const freshOrchs = await api('/api/orchestrators', { signal });
             _markUnreadTurns(orchData, freshOrchs);
             for (const fo of freshOrchs) {
-                const existing = orchData.find(o => o.name === fo.name);
+                const existing = orchData.find(o => o.name === fo.name && o.scope === fo.scope) || orchData.find(o => o.name === fo.name);
                 if (existing) {
-                    existing.status = fo.status; existing.cost_usd = fo.cost_usd; existing.any_running = fo.any_running;
+                    existing.status = fo.status;
+                    existing.cost_usd = fo.cost_usd;
+                    existing.any_running = fo.any_running;
+                    existing.any_waiting = fo.any_waiting;
                     existing.last_turn_ts = fo.last_turn_ts;
+                    if ('last_log_id' in fo) existing.last_log_id = fo.last_log_id;
                 }
             }
             updateOrchTabDots();
