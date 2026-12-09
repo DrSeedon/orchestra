@@ -6,8 +6,10 @@ import json
 import logging
 import math
 from os import environ
+import random
 import re
 import sqlite3
+import time
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -65,13 +67,34 @@ def _conn(path: Path | None = None) -> sqlite3.Connection:
     )
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def _run_sqlite_write_with_lock_retry(
+    op,
+    *,
+    attempts: int = 4,
+    base_delay_s: float = 0.15,
+):
+    """Retry a short atomic SQLite write on transient database-is-locked errors."""
+    for attempt in range(attempts):
+        try:
+            return op()
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_lock_error(exc) or attempt + 1 >= attempts:
+                raise
+            delay = min(base_delay_s * (2 ** attempt) + random.uniform(0.0, 0.05), 1.5)
+            logger.warning(
+                "SQLite write hit lock/busy (%s); retrying %d/%d in %.2fs",
+                exc, attempt + 1, attempts - 1, delay,
+            )
+            time.sleep(delay)
 
 
 SCHEMA_VERSION = 3
@@ -1153,27 +1176,30 @@ def add_log(
         origin, origin_detail = "unknown", '{"senders":["unknown"]}'
     else:
         origin, origin_detail = provenance.to_storage()
-    with _conn() as c:
-        cur = c.execute(
-            """INSERT INTO logs (
-                   session_id, ts, type, content, event_id,
-                   tool_use_id, tool_name, tool_is_error, origin, origin_detail, tool_raw_input_json,
-                   invocation_id, invocation_seq
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                session_id, ts.isoformat(), type, content, event_id,
-                tool_use_id, tool_name,
-                None if tool_is_error is None else int(tool_is_error),
-                origin, origin_detail,
-                None if tool_raw_input is None else json.dumps(tool_raw_input, ensure_ascii=False),
-                invocation_id, invocation_seq,
-            ),
-        )
-        if type == "user_message" and provenance is not None and provenance.origin == "user":
-            _record_owner_message_activity(
-                c, int(cur.lastrowid), session_id, ts, len(content or ""), provenance,
+    def _insert_log() -> int:
+        with _conn() as c:
+            cur = c.execute(
+                """INSERT INTO logs (
+                       session_id, ts, type, content, event_id,
+                       tool_use_id, tool_name, tool_is_error, origin, origin_detail, tool_raw_input_json,
+                       invocation_id, invocation_seq
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id, ts.isoformat(), type, content, event_id,
+                    tool_use_id, tool_name,
+                    None if tool_is_error is None else int(tool_is_error),
+                    origin, origin_detail,
+                    None if tool_raw_input is None else json.dumps(tool_raw_input, ensure_ascii=False),
+                    invocation_id, invocation_seq,
+                ),
             )
-        return cur.lastrowid
+            if type == "user_message" and provenance is not None and provenance.origin == "user":
+                _record_owner_message_activity(
+                    c, int(cur.lastrowid), session_id, ts, len(content or ""), provenance,
+                )
+            return cur.lastrowid
+
+    return _run_sqlite_write_with_lock_retry(_insert_log)
 
 
 def dashboard_voice_enqueue(

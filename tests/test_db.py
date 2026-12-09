@@ -1120,3 +1120,94 @@ def test_database_upgrade_preserves_retired_rule_records(tmp_path, monkeypatch):
     with db._conn() as connection:
         assert [tuple(row) for row in connection.execute('SELECT * FROM improvement_rules')] == [(1, 'historical observation')]
 
+
+def test_add_log_retries_transient_sqlite_lock_and_fails_fast_on_other_errors(db, sample_session, monkeypatch):
+    from app import db as db_mod
+
+    db_mod.save_session(sample_session)
+    monkeypatch.setattr(db_mod.time, "sleep", lambda _s: None)
+    real_conn = db_mod._conn
+    attempts = {"count": 0}
+
+    def flaky_conn(path=None):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_conn(path)
+
+    monkeypatch.setattr(db_mod, "_conn", flaky_conn)
+    row_id = db_mod.add_log(
+        sample_session["id"],
+        datetime(2026, 12, 9, 10, 27, 17, tzinfo=timezone.utc),
+        "text",
+        "recovered after transient lock",
+    )
+    assert row_id > 0
+    assert attempts["count"] == 3
+
+    def fatal_conn(path=None):
+        raise sqlite3.OperationalError("no such table: logs")
+
+    monkeypatch.setattr(db_mod, "_conn", fatal_conn)
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        db_mod.add_log(
+            sample_session["id"],
+            datetime(2026, 12, 9, 10, 27, 18, tzinfo=timezone.utc),
+            "text",
+            "should not retry non-lock error",
+        )
+
+
+def test_acp_mux_sqlite_helpers_use_wal_and_30s_busy_timeout(tmp_path):
+    from app import acp_mux
+
+    conn = acp_mux._step_ledger(tmp_path)
+    try:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        conn.close()
+
+    acp_mux._reserve_turn(tmp_path, "evt-1", "user", owner="o", sid="s")
+    wakes_conn = sqlite3.connect(tmp_path / ".acp-mux-wakes.sqlite3")
+    try:
+        assert wakes_conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        wakes_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_turn_end_barrier_survives_locked_acp_log_tail(db, sample_session):
+    import asyncio
+    from app.events import AgentEvent
+    from app.session import AgentSession
+
+    s = AgentSession(
+        id=sample_session["id"],
+        name="u-orch",
+        scope=sample_session["scope"],
+        cwd=sample_session["cwd"],
+        model="hub-gemini-4-neon",
+    )
+    s.backend_type = "antigravity"
+    seen: list[str] = []
+    s._handle_event = lambda ev: seen.append(ev.type)
+    s._on_turn_ended = lambda *a, **kw: None
+    s._persist = lambda *a, **kw: None
+    s._log = lambda *a, **kw: None
+
+    async def failing_log_write():
+        raise sqlite3.OperationalError("database is locked")
+
+    s._acp_log_tail = asyncio.create_task(failing_log_write())
+    await asyncio.sleep(0)
+
+    class _FakeBackend:
+        async def events(self):
+            yield AgentEvent(type="turn_end", content="", metadata={"stop_reason": "end_turn"})
+
+    s._backend = _FakeBackend()
+    s._turn_gen = 1
+    await s._turn_event_loop()
+    assert "turn_end" in seen
+
