@@ -65,7 +65,7 @@ def mgr_and_target(isolated_db, monkeypatch):
     sm = MagicMock()
     sm.ensure_loaded_by_id = AsyncMock(return_value=session)
 
-    async def deliver(_session_id, message, *, provenance):
+    async def deliver(_session_id, message, *, provenance, **_kwargs):
         assert isinstance(provenance, MessageProvenance)
         await session.send(message)
 
