@@ -1,6 +1,7 @@
 """ClaudeBackend — wraps claude-agent-sdk for persistent agent sessions."""
 
 import asyncio
+import codecs
 import hashlib
 import importlib.metadata
 import json as _json
@@ -193,6 +194,411 @@ class InheritedFdTransport(Transport):
     async def end_input(self) -> None:
         if self._writer is not None:
             self._writer.write_eof()
+
+
+_RUNNER_WRITE_CHUNK_BYTES = 16 * 1024 * 1024
+
+
+class RunnerClaudeTransport(Transport):
+    """Host the Claude Code CLI inside orchestra-runner.service without raw-frame reattach.
+
+    PR-3C2 provides cgroup/process isolation via `RemoteProcess.spawn(...)` over the
+    loop-shared `RunnerClient`. Installed `claude-agent-sdk` `parse_message()` drops
+    all 3 control message types, so raw-frame reattach is intentionally disabled
+    (`ClaudeBackend.survives_restart(target="web") -> False`), and `close()` kills
+    the remote Claude CLI cleanly to guarantee zero orphaned processes.
+    """
+
+    def __init__(
+        self,
+        prompt,
+        options: ClaudeAgentOptions,
+        *,
+        cgroup_leaf: str = "agents/workers",
+        proc_key: str = "anon",
+        replace_env: bool = False,
+        socket_path: str | Path | None = None,
+        runner_client=None,
+    ) -> None:
+        self._prompt = prompt
+        self._options = options
+        self._cgroup_leaf = cgroup_leaf
+        self._proc_key = proc_key
+        self._replace_env = bool(replace_env)
+        self._socket_path = socket_path
+        self._runner_client = runner_client
+        self._cwd = str(options.cwd) if options.cwd else None
+        self._max_buffer_size = (
+            options.max_buffer_size
+            if options.max_buffer_size is not None
+            else 1024 * 1024
+        )
+        self._remote_proc = None
+        # Alias for ClaudeBackend.connect() `.returncode` liveness inspection.
+        self._process = None
+        self._stderr_task: asyncio.Task | None = None
+        self._ready = False
+        self._closing = False
+        self._input_ended = False
+        self._exit_error: Exception | None = None
+        self._write_lock = asyncio.Lock()
+
+    @property
+    def remote_proc(self):
+        return self._remote_proc
+
+    @property
+    def proc_id(self) -> str | None:
+        return self._remote_proc.proc_id if self._remote_proc is not None else None
+
+    @property
+    def cgroup_leaf(self) -> str:
+        return self._cgroup_leaf
+
+    def _build_process_env(self, sdk_version: str) -> dict[str, str]:
+        if self._replace_env:
+            process_env = {
+                "CLAUDE_CODE_ENTRYPOINT": "sdk-py",
+                "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1",
+                **self._options.env,
+                "CLAUDE_AGENT_SDK_VERSION": sdk_version,
+            }
+        else:
+            inherited_env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+            process_env = {
+                **inherited_env,
+                "CLAUDE_CODE_ENTRYPOINT": "sdk-py",
+                **self._options.env,
+                "CLAUDE_AGENT_SDK_VERSION": sdk_version,
+            }
+            if not any(
+                key.upper() == "CLAUDE_CODE_SDK_READS_SESSION_STATE"
+                for key in process_env
+            ):
+                process_env["CLAUDE_CODE_SDK_READS_SESSION_STATE"] = "1"
+        if self._options.enable_file_checkpointing:
+            process_env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "true"
+        if self._cwd:
+            process_env["PWD"] = self._cwd
+        return process_env
+
+    async def connect(self) -> None:
+        if self._remote_proc is not None and self._ready:
+            return
+
+        from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+        from claude_agent_sdk._version import __version__ as sdk_version
+        from app.runner_client import (
+            RemoteProcess,
+            RunnerError,
+            RunnerUnavailableError,
+            get_shared_runner_client,
+            sanitize_runner_id,
+        )
+
+        builder = SubprocessCLITransport(prompt=self._prompt, options=self._options)
+        if builder._cli_path is None:
+            builder._cli_path = await asyncio.to_thread(builder._find_cli)
+        cmd = builder._build_command()
+        process_env = self._build_process_env(sdk_version)
+
+        client = self._runner_client or get_shared_runner_client(self._socket_path)
+        proc_id = sanitize_runner_id(
+            f"claude-{self._proc_key[:24]}-{uuid.uuid4().hex[:12]}",
+            prefix="claude",
+        )
+        try:
+            remote = await RemoteProcess.spawn(
+                client,
+                proc_id=proc_id,
+                cmd=cmd,
+                cwd=self._cwd,
+                env=process_env,
+                cgroup_leaf=self._cgroup_leaf,
+                stream_limit=self._max_buffer_size,
+            )
+        except asyncio.CancelledError:
+            if client.ready:
+                try:
+                    await asyncio.wait_for(
+                        client.proc_kill(proc_id, signal="SIGTERM", grace_s=2.0),
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+            raise
+        except (RunnerError, OSError) as exc:
+            if not isinstance(exc, RunnerUnavailableError) and client.ready:
+                try:
+                    await asyncio.wait_for(
+                        client.proc_kill(proc_id, signal="SIGTERM", grace_s=2.0),
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+            error = CLIConnectionError(
+                f"Failed to start Claude Code via orchestra-runner: {exc}"
+            )
+            self._exit_error = error
+            raise error from exc
+
+        self._remote_proc = remote
+        self._process = remote
+        self._closing = False
+        self._input_ended = False
+        self._exit_error = None
+        if self._options.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._handle_stderr(remote))
+        self._ready = True
+
+    async def _handle_stderr(self, remote) -> None:
+        from claude_agent_sdk._internal.transport.subprocess_cli import _LineFramer
+
+        callback = self._options.stderr
+        if not callable(callback):
+            return
+
+        def _emit(line: str) -> None:
+            line = line.rstrip()
+            if not line:
+                return
+            try:
+                callback(line)
+            except Exception:
+                logger.debug("runner Claude stderr callback raised; continuing", exc_info=True)
+
+        framer = _LineFramer()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                raw = await remote.stderr.read(65536)
+                if not raw:
+                    break
+                chunk = decoder.decode(raw, final=False)
+                if not chunk:
+                    continue
+                for line in framer.push(chunk):
+                    _emit(line)
+                if framer.pending_len > self._max_buffer_size:
+                    _emit(framer.flush())
+            final_chunk = decoder.decode(b"", final=True)
+            if final_chunk:
+                for line in framer.push(final_chunk):
+                    _emit(line)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("runner Claude stderr stream read failed", exc_info=True)
+        finally:
+            _emit(framer.flush())
+
+    async def write(self, data: str) -> None:
+        async with self._write_lock:
+            if not self._ready or self._input_ended or self._remote_proc is None:
+                raise CLIConnectionError("RunnerClaudeTransport is not ready for writing")
+            if self._remote_proc.returncode is not None:
+                raise CLIConnectionError(
+                    f"Cannot write to terminated runner Claude process "
+                    f"(exit code: {self._remote_proc.returncode})"
+                )
+            if self._exit_error is not None:
+                raise CLIConnectionError(
+                    f"Cannot write to process that exited with error: {self._exit_error}"
+                ) from self._exit_error
+            try:
+                encoded = data.encode("utf-8")
+                if len(encoded) <= _RUNNER_WRITE_CHUNK_BYTES:
+                    await self._remote_proc.write(encoded)
+                else:
+                    for offset in range(0, len(encoded), _RUNNER_WRITE_CHUNK_BYTES):
+                        await self._remote_proc.write(
+                            encoded[offset:offset + _RUNNER_WRITE_CHUNK_BYTES]
+                        )
+            except Exception as exc:
+                self._ready = False
+                self._exit_error = CLIConnectionError(
+                    f"Failed to write to runner Claude process stdin: {exc}"
+                )
+                raise self._exit_error from exc
+
+    def read_messages(self) -> AsyncIterator[dict]:
+        return self._read_messages_impl()
+
+    async def _read_messages_impl(self) -> AsyncIterator[dict]:
+        from claude_agent_sdk._errors import (
+            CLIJSONDecodeError as SDKJSONDecodeError,
+            ProcessError,
+        )
+        from claude_agent_sdk._internal.transport.subprocess_cli import (
+            _LineFramer,
+            _parse_stdout_line,
+        )
+
+        remote = self._remote_proc
+        if remote is None:
+            raise CLIConnectionError("RunnerClaudeTransport is not connected")
+
+        framer = _LineFramer()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+        def _guard(length: int) -> None:
+            if length > self._max_buffer_size:
+                raise SDKJSONDecodeError(
+                    f"JSON message exceeded maximum buffer size of {self._max_buffer_size} bytes",
+                    ValueError(
+                        f"Buffer size {length} exceeds limit {self._max_buffer_size}"
+                    ),
+                )
+
+        try:
+            while True:
+                raw = await remote.stdout.read(65536)
+                if not raw:
+                    break
+                chunk = decoder.decode(raw, final=False)
+                if not chunk:
+                    continue
+                for line in framer.push(chunk):
+                    _guard(len(line))
+                    parsed = _parse_stdout_line(line)
+                    if parsed is not None:
+                        yield parsed
+                _guard(framer.pending_len)
+        except GeneratorExit:
+            return
+
+        final_chunk = decoder.decode(b"", final=True)
+        if final_chunk:
+            for line in framer.push(final_chunk):
+                _guard(len(line))
+                parsed = _parse_stdout_line(line)
+                if parsed is not None:
+                    yield parsed
+
+        tail = framer.flush()
+        try:
+            parsed = _parse_stdout_line(tail)
+        except SDKJSONDecodeError:
+            logger.debug(
+                "Dropping truncated JSON at end of runner Claude stdout: %s",
+                tail[:200],
+            )
+            parsed = None
+        if parsed is not None:
+            yield parsed
+
+        if self._closing:
+            return
+
+        try:
+            returncode = await asyncio.wait_for(remote.wait(), timeout=5.0)
+        except Exception:
+            returncode = remote.returncode if remote.returncode is not None else -1
+
+        if returncode is not None and returncode != 0:
+            self._exit_error = ProcessError(
+                f"Command failed with exit code {returncode}",
+                exit_code=returncode,
+                stderr="Check stderr output for details",
+            )
+            raise self._exit_error
+
+    async def end_input(self) -> None:
+        async with self._write_lock:
+            self._input_ended = True
+            if self._remote_proc is not None:
+                self._remote_proc.stdin.close()
+
+    async def close(self) -> None:
+        self._closing = True
+        self._ready = False
+        self._input_ended = True
+
+        stderr_task = self._stderr_task
+        self._stderr_task = None
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await asyncio.wait_for(stderr_task, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+        remote = self._remote_proc
+        self._remote_proc = None
+        self._process = None
+        if remote is not None:
+            try:
+                await asyncio.wait_for(
+                    remote.kill(signal="SIGTERM", grace_s=5.0),
+                    timeout=10.0,
+                )
+            except (asyncio.TimeoutError, Exception) as exc:
+                logger.warning(
+                    "RunnerClaudeTransport close: failed to kill remote proc %s (%s): %s",
+                    remote.proc_id, type(exc).__name__, exc,
+                )
+        self._exit_error = None
+
+    def is_ready(self) -> bool:
+        return bool(
+            self._ready
+            and self._remote_proc is not None
+            and self._remote_proc.returncode is None
+        )
+
+
+class _RunnerClaudeSDKClient(ClaudeSDKClient):
+    """ClaudeSDKClient wiring RunnerClaudeTransport after SDK option materialization."""
+
+    def __init__(
+        self,
+        options: ClaudeAgentOptions,
+        *,
+        cgroup_leaf: str,
+        proc_key: str,
+        replace_env: bool = False,
+        socket_path: str | Path | None = None,
+        runner_client=None,
+    ) -> None:
+        super().__init__(options=options)
+        self._runner_cgroup_leaf = cgroup_leaf
+        self._runner_proc_key = proc_key
+        self._runner_replace_env = replace_env
+        self._runner_socket_path = socket_path
+        self._runner_client = runner_client
+
+    async def _connect_inner(self, prompt, actual_prompt) -> None:
+        from dataclasses import replace
+        from claude_agent_sdk._internal.session_resume import apply_materialized_options
+
+        options = self.options
+        if options.can_use_tool:
+            options = replace(options, permission_prompt_tool_name="stdio")
+        if self._materialized is not None:
+            options = apply_materialized_options(options, self._materialized)
+        self._custom_transport = RunnerClaudeTransport(
+            prompt=actual_prompt,
+            options=options,
+            cgroup_leaf=self._runner_cgroup_leaf,
+            proc_key=self._runner_proc_key,
+            replace_env=self._runner_replace_env,
+            socket_path=self._runner_socket_path,
+            runner_client=self._runner_client,
+        )
+        try:
+            await super()._connect_inner(prompt, actual_prompt)
+        finally:
+            self._custom_transport = None
+
+    async def disconnect(self) -> None:
+        transport = self._transport
+        try:
+            await super().disconnect()
+        finally:
+            # If connect() failed after transport.connect() before self._query was built,
+            # ClaudeSDKClient.disconnect() skips transport.close(); kill the remote proc here.
+            if isinstance(transport, RunnerClaudeTransport) and transport.remote_proc is not None:
+                await transport.close()
 
 
 def _make_auto_approve(is_orchestrator: bool = False):
@@ -696,8 +1102,9 @@ def _oversized_ints(value, path: str = ""):
 
 
 class ClaudeBackend:
-    # Class-level default so disconnect() works on a backend built without __init__.
+    # Class-level defaults so disconnect() / helpers work on a backend built without __init__.
     _append_prompt_path: Path | None = None
+    _runner_socket_override: str | Path | None = None
 
     def __init__(self, model: str, cwd: str, system_prompt: str = "",
                  resume_session_id: str | None = None,
@@ -774,6 +1181,28 @@ class ClaudeBackend:
     @property
     def session_id(self) -> Optional[str]:
         return self._session_id
+
+    @property
+    def runner_proc_id(self) -> str | None:
+        transport = (
+            getattr(self._client, "_transport", None)
+            if self._client is not None
+            else None
+        )
+        return transport.proc_id if isinstance(transport, RunnerClaudeTransport) else None
+
+    def _use_runner(self) -> bool:
+        from app.runner_client import runner_runtime_enabled
+
+        return runner_runtime_enabled("claude")
+
+    def survives_restart(self, target: str = "web") -> bool:
+        """PR-3C2 hosts Claude CLI in orchestra-runner for isolation WITHOUT raw-frame reattach.
+
+        Claude turns MUST stay in DrainController's busy-set during web SOFT_DRAIN and
+        terminate cleanly on cut/shutdown until a pinned-SDK adapter follow-up lands.
+        """
+        return False
 
     async def retarget_model(self, model: str) -> None:
         """Switch the persistent SDK conversation at a native turn boundary."""
@@ -1171,8 +1600,9 @@ class ClaudeBackend:
             Path(env["CLAUDE_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True, mode=0o700)
         else:
             env = build_claude_sdk_env_overlay(config_dir=self._config_dir)
+        use_runner = self._use_runner()
         cli_path = cli
-        if not self._is_orchestrator:
+        if not self._is_orchestrator and not use_runner:
             cli_path = str(Path(__file__).with_name("agent_cli_exec.py"))
             env["ORCHESTRA_AGENT_CLI"] = cli
             if self._relay_spec:
@@ -1246,6 +1676,15 @@ class ClaudeBackend:
         # skills-списки, но скиллы инъектятся через _inject_skills_to_worktree,
         # не через options.skills). Единственное действие F1 — gating инъекции
         # в manager.create_session при skills=="all".
+        if use_runner:
+            cgroup_leaf = "orchestrators" if self._is_orchestrator else "agents/workers"
+            return _RunnerClaudeSDKClient(
+                options=options,
+                cgroup_leaf=cgroup_leaf,
+                proc_key=self._mcp_config_key,
+                replace_env=bool(self._relay_spec),
+                socket_path=self._runner_socket_override,
+            )
         if self._relay_spec:
             from app.claude_relay_transport import RelayClaudeSDKClient
 

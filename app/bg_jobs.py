@@ -35,6 +35,7 @@ from app.runner_client import (
     RunnerConnectionError,
     RunnerRpcError,
     RunnerUnavailableError,
+    get_shared_runner_client,
 )
 from app.session_state import AgentStatus
 from app.events import InjectedMessage, MessageProvenance
@@ -545,11 +546,18 @@ async def _communicate_cron_command(
 
 
 class BgJobManager:
-    def __init__(self, *, runner_client: RunnerClient | None = None):
+    def __init__(
+        self,
+        *,
+        runner_client: RunnerClient | None = None,
+        socket_path: str | Path | None = None,
+    ):
         self._tasks: dict[str, asyncio.Task] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._runner_jobs: dict[str, str] = {}
         self._runner_client: RunnerClient | None = runner_client
+        self._runner_socket_path: str | Path | None = socket_path
+        self._runner_client_is_shared: bool = False
         self._session_manager = None
         self._shutting_down = False
 
@@ -557,8 +565,18 @@ class BgJobManager:
         self._session_manager = mgr
 
     def _get_runner_client(self) -> RunnerClient:
-        if self._runner_client is None:
-            self._runner_client = RunnerClient()
+        if self._runner_client is not None:
+            if not self._runner_client_is_shared:
+                return self._runner_client
+            client = get_shared_runner_client()
+            self._runner_client = client
+            return client
+        if self._runner_socket_path is not None:
+            self._runner_client = RunnerClient(socket_path=self._runner_socket_path)
+            self._runner_client_is_shared = False
+            return self._runner_client
+        self._runner_client = get_shared_runner_client()
+        self._runner_client_is_shared = True
         return self._runner_client
 
     @staticmethod
@@ -987,14 +1005,17 @@ class BgJobManager:
         self._runner_jobs.clear()
         if self._runner_client is not None:
             client = self._runner_client
+            is_shared = self._runner_client_is_shared
             self._runner_client = None
-            try:
-                await client.close()
-            except Exception as e:
-                logger.warning(
-                    "bg_jobs: shutdown runner client close failed (%s): %s",
-                    type(e).__name__, e,
-                )
+            self._runner_client_is_shared = False
+            if not is_shared:
+                try:
+                    await client.close()
+                except Exception as e:
+                    logger.warning(
+                        "bg_jobs: shutdown runner client close failed (%s): %s",
+                        type(e).__name__, e,
+                    )
 
     def has_active_jobs(self, session_id: str) -> bool:
         return bool(jobs_holding_waiting(session_id))
