@@ -1497,6 +1497,11 @@ function _pollWakeAll() {
     if (selectedAgent && currentScope && !eventSource) connectSSE();
 }
 
+window._resetPollBackoff = function _resetPollBackoff() {
+    _pollFailures.clear();
+    _pollWakeAll();
+};
+
 function _initPollingVisibility() {
     const pause = () => {
         for (const timer of _pollTimers.values()) clearTimeout(timer);
@@ -1627,8 +1632,10 @@ function connectSSE(fromHistoryLoad) {
         } catch (e) { console.warn('SSE parse:', e); }
     };
     source.onopen = () => {
+        if (eventSource !== source) return;
         _sseErrorCount = 0;
         if (typeof Connection?.ok === 'function') Connection.ok(url);
+        if (window._hasActiveRestartPendingBanner?.()) void checkPendingRestart();
     };
     source.onerror = () => {
         source.close();
@@ -4439,11 +4446,14 @@ async function refreshSessions(opts = {}) {
 
         if (capturedScope !== currentScope || gen !== _refreshGeneration) return;
         _renderSessionsAndStats(sessions, stats);
-        if (stats && Object.hasOwn(stats, 'restart_pending')) {
-            renderRestartPendingBanner(stats.restart_pending);
-        }
+        renderRestartPendingBanner(
+            stats && Object.hasOwn(stats, 'restart_pending')
+                ? stats.restart_pending
+                : { pending: false, state: 'open' },
+        );
         snapshotSave(`sessions:${capturedScope}`, {sessions, stats});
         Connection.clear('sessions');
+        Connection.clear('stats');
 
         // Список оркестраторов нужен для меток непрочитанного по ЧУЖИМ вкладкам, но он
         // весит 55 КБ и раньше тянулся каждые 3 с вместе с сессиями — 1.1 МБ в минуту на
@@ -4501,6 +4511,16 @@ let _restartCountdownDeadlineMs = 0;
 let _restartCountdownDrainId = '';
 let _restartCountdownTimer = null;
 let _restartHeaderFetchAt = 0;
+let _restartPendingConfirmedAt = 0;
+let _restartZeroCheckAt = 0;
+const _RESTART_ZERO_RECHECK_MS = 2500;
+const _RESTART_ZERO_STALE_CLEAR_MS = 8000;
+
+window._hasActiveRestartPendingBanner = function _hasActiveRestartPendingBanner() {
+    if (_restartPendingInfo && _resolveDrainState(_restartPendingInfo) !== 'open') return true;
+    const banner = document.getElementById('restart-pending-banner');
+    return Boolean(banner && !banner.classList.contains('hidden'));
+};
 
 function _locUi(en, ru, params = null) {
     const isRu = typeof orchLang === 'function'
@@ -4546,9 +4566,22 @@ function _stopRestartCountdownTimer() {
 function _updateRestartCountdownBadge() {
     const badge = document.getElementById('restart-countdown-badge');
     if (!badge || !_restartCountdownDeadlineMs) return;
-    const remaining = Math.max(0, Math.ceil((_restartCountdownDeadlineMs - Date.now()) / 1000));
+    const now = Date.now();
+    const remaining = Math.max(0, Math.ceil((_restartCountdownDeadlineMs - now) / 1000));
     const nextText = _formatDrainRemaining(remaining);
     if (badge.textContent !== nextText) badge.textContent = nextText;
+    if (remaining === 0) {
+        if (now - _restartZeroCheckAt >= _RESTART_ZERO_RECHECK_MS) {
+            _restartZeroCheckAt = now;
+            void checkPendingRestart();
+        }
+        const stalePastZero = now - _restartCountdownDeadlineMs >= _RESTART_ZERO_STALE_CLEAR_MS
+            && now - _restartPendingConfirmedAt >= _RESTART_ZERO_STALE_CLEAR_MS;
+        const phase = typeof Connection !== 'undefined' ? Connection.state?.phase : 'online';
+        if (stalePastZero && phase === 'online') {
+            renderRestartPendingBanner({ pending: false, state: 'open' });
+        }
+    }
 }
 
 function _ensureRestartCountdownTimer() {
@@ -4570,6 +4603,12 @@ function renderRestartPendingBanner(info, opts = {}) {
     const fromHeader = Boolean(opts.fromHeader);
     const drainState = _resolveDrainState(info);
     const isPending = drainState === 'soft_drain' || drainState === 'committing';
+    if (isPending) {
+        _restartPendingConfirmedAt = Date.now();
+    } else {
+        _restartPendingConfirmedAt = 0;
+        _restartZeroCheckAt = 0;
+    }
     if (!fromHeader) {
         _restartPendingInfo = isPending ? { ...info, state: drainState, _headerOnly: false } : null;
     }
@@ -4743,6 +4782,8 @@ window.onOrchestraDrainHeader = function onOrchestraDrainHeader(parsed) {
 window.onOrchestraConnectionPhaseChange = function onOrchestraConnectionPhaseChange(phase) {
     if (phase === 'restarting') {
         renderRestartPendingBanner(_restartPendingInfo || { pending: false }, { fromHeader: true });
+    } else if ((phase === 'online' || phase === 'recovering') && window._hasActiveRestartPendingBanner?.()) {
+        void checkPendingRestart();
     }
 };
 

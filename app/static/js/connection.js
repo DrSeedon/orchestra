@@ -24,9 +24,88 @@ window.Connection = (() => {
     let suppressTransientUntil = 0;
     let lastGenerationRecoverAt = 0;
     const GENERATION_RECOVER_COOLDOWN_MS = 30000;
+    let lastDegradedHealAt = 0;
+    let degradedHealTimer = null;
+    const DEGRADED_HEAL_COOLDOWN_MS = 4000;
     let wasDown = false;
     let reconnecting = false;
     let recovering = false;
+
+    function _clearDegradedHealTimer() {
+        if (degradedHealTimer) {
+            clearTimeout(degradedHealTimer);
+            degradedHealTimer = null;
+        }
+    }
+
+    function _runDegradedSelfHeal() {
+        degradedHealTimer = null;
+        if (recovering || restartPending || state.phase === 'restarting' || state.phase === 'offline') return;
+        if (state.phase !== 'degraded' || state.reason === 'restart_failed') return;
+        if (!state.failures.size && !state.stale.size) {
+            set('online', {reason: '', path: '', message: ''});
+            return;
+        }
+        lastDegradedHealAt = Date.now();
+        try { window._resetPollBackoff?.(); } catch {}
+        const healStartedAt = Date.now();
+        const tasks = [];
+        if (
+            state.stale.has('sessions')
+            || state.failures.has('/api/stats')
+            || state.failures.has('/api/sessions')
+            || state.failures.has('recovery/sessions')
+            || state.failures.has('recovery/stats')
+        ) {
+            tasks.push(Promise.resolve().then(() => typeof refreshSessions === 'function' ? refreshSessions({force: true}) : null));
+        }
+        if (
+            state.stale.has('usage')
+            || state.failures.has('/api/usage')
+            || state.failures.has('recovery/usage')
+        ) {
+            tasks.push(Promise.resolve().then(() => typeof fetchUsage === 'function' ? fetchUsage() : null));
+        }
+        if (
+            state.stale.has('orchestrators')
+            || state.failures.has('/api/orchestrators')
+            || state.failures.has('recovery/orchestrators')
+        ) {
+            tasks.push(Promise.resolve().then(() => typeof loadOrchestrators === 'function' ? loadOrchestrators() : null));
+        }
+        if (typeof checkPendingRestart === 'function' && window._hasActiveRestartPendingBanner?.()) {
+            tasks.push(Promise.resolve().then(() => checkPendingRestart()));
+        }
+        if (!tasks.length) {
+            state.failures.clear();
+            if (!state.stale.size) set('online', {reason: '', path: '', message: ''});
+            return;
+        }
+        void Promise.allSettled(tasks).then(() => {
+            if (state.phase !== 'degraded' || state.reason === 'restart_failed') return;
+            if (!state.stale.size) {
+                for (const [key, entry] of [...state.failures.entries()]) {
+                    if (!entry || entry.at < healStartedAt) state.failures.delete(key);
+                }
+            }
+            if (!state.failures.size && !state.stale.size) {
+                set('online', {reason: '', path: '', message: ''});
+            }
+        });
+    }
+
+    function _scheduleDegradedSelfHeal() {
+        if (recovering || restartPending || state.phase !== 'degraded' || state.reason === 'restart_failed') return;
+        if (!state.failures.size && !state.stale.size) return;
+        const elapsed = Date.now() - lastDegradedHealAt;
+        if (elapsed >= DEGRADED_HEAL_COOLDOWN_MS) {
+            _runDegradedSelfHeal();
+            return;
+        }
+        if (!degradedHealTimer) {
+            degradedHealTimer = setTimeout(_runDegradedSelfHeal, DEGRADED_HEAL_COOLDOWN_MS - elapsed);
+        }
+    }
     const initialPageBuild = document.body?.dataset?.build || '';
     const getPageBuild = () => initialPageBuild || document.body?.dataset?.build || '';
     let dismissedBuild = '';
@@ -359,16 +438,22 @@ window.Connection = (() => {
 
     function ok(url) {
         consecutiveFailures = 0;
-        slowCounts.delete(pathOf(url));
+        const p = pathOf(url);
+        slowCounts.delete(p);
         state.lastOkAt = Date.now();
-        state.failures.delete(pathOf(url));
+        state.failures.delete(p);
         if (pendingTransient) {
             // Any healthy server response during the grace window proves the hiccup was transient.
             state.failures.clear();
             clearPendingTransient();
         }
-        if (state.phase === 'degraded' && state.reason !== 'restart_failed'
-            && !state.failures.size && !state.stale.size) set('online');
+        if (state.phase === 'degraded' && state.reason !== 'restart_failed') {
+            if (!state.failures.size && !state.stale.size) {
+                set('online', {reason: '', path: '', message: ''});
+            } else {
+                _scheduleDegradedSelfHeal();
+            }
+        }
         if (wasDown && !restartPending && state.phase !== 'restarting') {
             reconnecting = false;
             void recover();
@@ -419,7 +504,10 @@ window.Connection = (() => {
             drain.parkedCount = parsedDrain.parkedCount;
             drain.observedAt = parsedDrain.observedAt;
             try { window.onOrchestraDrainHeader?.(parsedDrain); } catch {}
-        } else if (drain.seenHeader && restarting === '0') {
+        } else if (
+            (restarting === '0' || changed)
+            && (drain.seenHeader || Boolean(window._hasActiveRestartPendingBanner?.()))
+        ) {
             drain.seenHeader = false;
             drain.state = 'open';
             drain.remainingS = null;
@@ -477,18 +565,27 @@ window.Connection = (() => {
     function clear(key) {
         state.stale.delete(key);
         state.failures.delete(`/api/${key}`);
-        if (state.phase === 'degraded' && !state.failures.size && !state.stale.size) {
-            set('online');
+        state.failures.delete(`recovery/${key}`);
+        if (key === 'sessions') {
+            state.failures.delete('/api/stats');
+            state.failures.delete('recovery/stats');
+        }
+        if (state.phase === 'degraded' && state.reason !== 'restart_failed'
+            && !state.failures.size && !state.stale.size) {
+            set('online', {reason: '', path: '', message: ''});
         } else render();
     }
 
     async function recover() {
         if (recovering) return;
         recovering = true;
+        _clearDegradedHealTimer();
         const reason = state.reason;
+        let scheduleSelfHeal = false;
         try {
             set('recovering', {reason});
             restartPending = false;
+            try { window._resetPollBackoff?.(); } catch {}
             const restartBtn = document.getElementById('restart-btn');
             if (restartBtn) { restartBtn.disabled = false; restartBtn.textContent = '⟳'; }
             // Defer invocation as well as awaiting: one synchronous renderer error
@@ -499,7 +596,8 @@ window.Connection = (() => {
                     return selectedAgent && currentScope
                         ? _showChatFor(selectedAgent, currentScope) : null;
                 }],
-                ['sessions', () => refreshSessions()],
+                ['sessions', () => refreshSessions({force: true})],
+                ['restart_pending', () => typeof checkPendingRestart === 'function' ? checkPendingRestart() : null],
                 ['orchestrators', () => loadOrchestrators()],
                 ['models', () => loadModels()],
                 ['files', () => refreshOpenFolders()],
@@ -524,6 +622,7 @@ window.Connection = (() => {
                     path: state.failures.keys().next().value || '',
                     message: errors.length ? T('Failed to update: {errors}', {errors: errors.join('; ')}) : '',
                 });
+                scheduleSelfHeal = true;
                 return;
             }
             const flash = reason === 'restart'
@@ -536,6 +635,7 @@ window.Connection = (() => {
             }, 5000);
         } finally {
             recovering = false;
+            if (scheduleSelfHeal) _scheduleDegradedSelfHeal();
         }
     }
 
@@ -591,11 +691,13 @@ window.Connection = (() => {
         showBuildBanner, hideBuildBanner, reloadPreservingDrafts, parseDrainHeader,
         resetForTest() {
             clearPendingTransient();
+            _clearDegradedHealTimer();
             suppressTransientUntil = 0;
             recovering = false;
             reconnecting = false;
             restartPending = false;
             wasDown = false;
+            lastDegradedHealAt = 0;
             dismissedBuild = '';
             hideBuildBanner();
             drain.state = 'open';
