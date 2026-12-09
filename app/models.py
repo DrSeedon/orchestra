@@ -1883,8 +1883,11 @@ def validate_model_reason(model: str, reason: str = "", **context) -> str:
     return ""
 
 
+HUB_NATIVE_AUDIO_MODELS = frozenset({HUB_NEON_MODEL, HUB_HYDROGEN_MODEL})
+
+
 def supports_native_audio_input(target: object) -> bool:
-    """Return True only for Antigravity Gemini models that listen to .ogg natively."""
+    """Return True for Antigravity Gemini and active Hub Gemini models that listen to .ogg natively."""
     if target is None:
         return False
     if isinstance(target, str):
@@ -1900,4 +1903,4 @@ def supports_native_audio_input(target: object) -> bool:
         resolved = resolve_model(m)
     except ValueError:
         resolved = ALIASES.get(m, m)
-    return resolved.startswith("antigravity/gemini-")
+    return resolved.startswith("antigravity/gemini-") or resolved in HUB_NATIVE_AUDIO_MODELS
