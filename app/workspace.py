@@ -191,7 +191,7 @@ def _git_cmd(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def _worktree_status(path: str | Path, *, nul: bool = False) -> subprocess.CompletedProcess:
     """One clean-check contract for WIP, merge, branch switch and recovery."""
-    args = ["git", "status", "--porcelain", "--untracked-files=all"]
+    args = ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"]
     if nul:
         args.append("-z")
     result = _git_cmd(args, cwd=str(path), capture_output=True, text=True)
