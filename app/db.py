@@ -472,6 +472,33 @@ def _ensure_runtime_attachments_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_runtime_sink_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_runtime_event
+           ON logs(session_id, event_id) WHERE event_id LIKE 'rt:%'"""
+    )
+    turn_usage_cols = {
+        row[1] for row in connection.execute("PRAGMA table_info(turn_usage)").fetchall()
+    }
+    if "runtime_turn_ref" not in turn_usage_cols:
+        connection.execute("ALTER TABLE turn_usage ADD COLUMN runtime_turn_ref TEXT")
+    connection.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_usage_runtime_ref
+           ON turn_usage(runtime_turn_ref)
+           WHERE runtime_turn_ref IS NOT NULL AND runtime_turn_ref != ''"""
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS runtime_event_receipts (
+               turn_ref TEXT NOT NULL,
+               seq INTEGER NOT NULL,
+               event_id TEXT NOT NULL,
+               payload_hash TEXT NOT NULL,
+               committed_at TEXT NOT NULL,
+               PRIMARY KEY (turn_ref, seq)
+           )"""
+    )
+
+
 def init_db(path: Path | None = None) -> None:
     with _conn(path) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
@@ -488,6 +515,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_dashboard_sessions_schema(connection)
             _ensure_merge_recovery_index(connection)
             _ensure_runtime_attachments_schema(connection)
+            _ensure_runtime_sink_schema(connection)
             return
         if version or connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
             raise RuntimeError('database schema needs offline migration before starting Orchestra')
@@ -506,6 +534,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_skillcache_schema(connection)
         _ensure_dashboard_sessions_schema(connection)
         _ensure_runtime_attachments_schema(connection)
+        _ensure_runtime_sink_schema(connection)
         connection.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
 
@@ -1196,10 +1225,13 @@ def add_log(
         origin, origin_detail = "unknown", '{"senders":["unknown"]}'
     else:
         origin, origin_detail = provenance.to_storage()
+    is_runtime_event = isinstance(event_id, str) and event_id.startswith("rt:")
+    insert_verb = "INSERT OR IGNORE" if is_runtime_event else "INSERT"
+
     def _insert_log() -> int:
         with _conn() as c:
             cur = c.execute(
-                """INSERT INTO logs (
+                f"""{insert_verb} INTO logs (
                        session_id, ts, type, content, event_id,
                        tool_use_id, tool_name, tool_is_error, origin, origin_detail, tool_raw_input_json,
                        invocation_id, invocation_seq
@@ -1213,11 +1245,18 @@ def add_log(
                     invocation_id, invocation_seq,
                 ),
             )
-            if type == "user_message" and provenance is not None and provenance.origin == "user":
+            if is_runtime_event and cur.rowcount == 0:
+                existing = c.execute(
+                    "SELECT id FROM logs WHERE session_id = ? AND event_id = ?",
+                    (session_id, event_id),
+                ).fetchone()
+                if existing is not None:
+                    return int(existing["id"])
+            if cur.rowcount == 1 and type == "user_message" and provenance is not None and provenance.origin == "user":
                 _record_owner_message_activity(
                     c, int(cur.lastrowid), session_id, ts, len(content or ""), provenance,
                 )
-            return cur.lastrowid
+            return int(cur.lastrowid)
 
     return _run_sqlite_write_with_lock_retry(_insert_log)
 
@@ -3087,6 +3126,7 @@ def turn_usage_add(
     provider_cost_usd: float | None = None,
     provider_source_records: list[dict] | None = None,
     normalized_usage: dict | None = None,
+    runtime_turn_ref: str | None = None,
     ts: str | None = None,
 ) -> bool:
     """Persist one provider-identified terminal turn; return false on replay."""
@@ -3133,6 +3173,9 @@ def turn_usage_add(
         raise ValueError("unsupported duration_basis")
     observed_at = ts or datetime.now(timezone.utc).isoformat()
     cost_unaccounted = cost_unaccounted or cost_usd is None
+    eff_runtime_turn_ref = (runtime_turn_ref or "").strip() or None
+    if eff_runtime_turn_ref is None and isinstance(event_id, str) and event_id.startswith("rt:") and event_id.endswith(":turn_end"):
+        eff_runtime_turn_ref = event_id[:-len(":turn_end")] or None
     with _conn() as c:
         cursor = c.execute(
             """INSERT OR IGNORE INTO turn_usage
@@ -3147,8 +3190,8 @@ def turn_usage_add(
                 tool_duration_sum_ms, tool_union_duration_ms,
                 tool_intervals_count, tool_intervals_missing, source_records_json,
                 quota_primary_pct, quota_sampled_at, invocation_id, invocation_events, invocation_exclusion,
-                codex_speed)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                codex_speed, runtime_turn_ref)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 event_id,
                 observed_at,
@@ -3183,6 +3226,7 @@ def turn_usage_add(
                 quota_sampled_at,
                 invocation_id, invocation_events, invocation_exclusion,
                 codex_speed,
+                eff_runtime_turn_ref,
             ),
         )
         inserted = cursor.rowcount == 1
@@ -3214,6 +3258,9 @@ def turn_usage_add(
                 ),
             )
         return inserted
+
+
+add_turn_usage = turn_usage_add
 
 
 # ── Usage Snapshots ──
@@ -3815,3 +3862,198 @@ def runtime_attachment_list_active(
     with _conn(path) as connection:
         rows = connection.execute(sql, params).fetchall()
     return [_format_runtime_attachment_row(row) for row in rows]
+
+
+class RuntimeReceiptConflictError(RuntimeError):
+    """Raised when a replayed `(turn_ref, seq)` carries a different `payload_hash`."""
+
+    def __init__(
+        self,
+        turn_ref: str,
+        seq: int,
+        *,
+        expected_hash: str,
+        actual_hash: str,
+    ) -> None:
+        self.turn_ref = turn_ref
+        self.seq = int(seq)
+        self.expected_hash = expected_hash
+        self.actual_hash = actual_hash
+        super().__init__(
+            f"Conflicting runtime event receipt for turn_ref={turn_ref!r} seq={seq}: "
+            f"expected payload_hash={expected_hash!r}, got {actual_hash!r}"
+        )
+
+
+def runtime_event_last_seq(turn_ref: str, *, path: Path | None = None) -> int:
+    """Return the highest committed `seq` for `turn_ref`, or 0 if none."""
+    if not turn_ref:
+        return 0
+    with _conn(path) as connection:
+        row = connection.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM runtime_event_receipts WHERE turn_ref = ?",
+            (turn_ref,),
+        ).fetchone()
+    return int(row["max_seq"]) if row is not None and row["max_seq"] is not None else 0
+
+
+def _insert_runtime_log_in_tx(
+    connection: sqlite3.Connection,
+    entry: dict,
+    default_event_id: str,
+    default_ts: datetime,
+) -> int:
+    from app.events import MessageProvenance
+
+    session_id = str(entry["session_id"])
+    log_type = str(entry["type"])
+    content = str(entry.get("content", ""))
+    event_id = str(entry.get("event_id") or default_event_id)
+    ts_val = entry.get("ts")
+    if isinstance(ts_val, datetime):
+        ts_dt = ts_val
+        ts_iso = ts_val.isoformat()
+    elif isinstance(ts_val, str) and ts_val:
+        ts_dt = default_ts
+        ts_iso = ts_val
+    else:
+        ts_dt = default_ts
+        ts_iso = default_ts.isoformat()
+    provenance = entry.get("provenance")
+    if log_type == "user_message" and provenance is None:
+        raise ValueError("user_message provenance is required")
+    if provenance is not None and not isinstance(provenance, MessageProvenance):
+        raise TypeError("provenance must be MessageProvenance")
+    if provenance is None:
+        origin, origin_detail = "unknown", '{"senders":["unknown"]}'
+    else:
+        origin, origin_detail = provenance.to_storage()
+    tool_use_id = entry.get("tool_use_id")
+    tool_name = entry.get("tool_name")
+    tool_is_error = entry.get("tool_is_error")
+    tool_raw_input = entry.get("tool_raw_input")
+    invocation_id = entry.get("invocation_id")
+    invocation_seq = entry.get("invocation_seq")
+    cur = connection.execute(
+        """INSERT OR IGNORE INTO logs (
+               session_id, ts, type, content, event_id,
+               tool_use_id, tool_name, tool_is_error, origin, origin_detail, tool_raw_input_json,
+               invocation_id, invocation_seq
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            session_id,
+            ts_iso,
+            log_type,
+            content,
+            event_id,
+            tool_use_id,
+            tool_name,
+            None if tool_is_error is None else int(tool_is_error),
+            origin,
+            origin_detail,
+            None if tool_raw_input is None else json.dumps(tool_raw_input, ensure_ascii=False),
+            invocation_id,
+            invocation_seq,
+        ),
+    )
+    if cur.rowcount == 0 and event_id:
+        existing = connection.execute(
+            "SELECT id FROM logs WHERE session_id = ? AND event_id = ?",
+            (session_id, event_id),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+    if cur.rowcount == 1 and log_type == "user_message" and provenance is not None and provenance.origin == "user":
+        _record_owner_message_activity(
+            connection, int(cur.lastrowid), session_id, ts_dt, len(content or ""), provenance,
+        )
+    return int(cur.lastrowid)
+
+
+def commit_runtime_event_receipt(
+    turn_ref: str,
+    seq: int,
+    event_id: str,
+    payload_hash: str,
+    log_kwargs: dict | list[dict] | None = None,
+    *,
+    path: Path | None = None,
+) -> dict:
+    """Atomically commit a runtime event receipt (and optional log row(s)) in one SQLite transaction.
+
+    - Existing `(turn_ref, seq)` with identical `payload_hash` -> idempotent `{"status": "duplicate", ...}`
+      (0 duplicate log inserts).
+    - Existing `(turn_ref, seq)` with divergent `payload_hash` -> raises `RuntimeReceiptConflictError`
+      (fail-closed, DB unchanged).
+    - New `(turn_ref, seq)` -> inserts receipt and optional `logs` row(s) via `INSERT OR IGNORE`
+      inside the same `BEGIN IMMEDIATE` transaction.
+    """
+    if not turn_ref or not event_id or not payload_hash:
+        raise ValueError("turn_ref, event_id, and payload_hash are required")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise ValueError("seq must be a non-negative integer")
+
+    def _op() -> dict:
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        with _conn(path) as c:
+            c.execute("BEGIN IMMEDIATE")
+            existing = c.execute(
+                """SELECT event_id, payload_hash
+                     FROM runtime_event_receipts
+                    WHERE turn_ref = ? AND seq = ?""",
+                (turn_ref, seq),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["payload_hash"]) != payload_hash:
+                    raise RuntimeReceiptConflictError(
+                        turn_ref,
+                        seq,
+                        expected_hash=str(existing["payload_hash"]),
+                        actual_hash=payload_hash,
+                    )
+                existing_log_id = None
+                if isinstance(log_kwargs, dict) and log_kwargs.get("session_id"):
+                    lookup_eid = str(log_kwargs.get("event_id") or existing["event_id"])
+                    row = c.execute(
+                        "SELECT id FROM logs WHERE session_id = ? AND event_id = ?",
+                        (str(log_kwargs["session_id"]), lookup_eid),
+                    ).fetchone()
+                    if row is not None:
+                        existing_log_id = int(row["id"])
+                return {
+                    "status": "duplicate",
+                    "seq": seq,
+                    "event_id": str(existing["event_id"]),
+                    "log_id": existing_log_id,
+                }
+
+            c.execute(
+                """INSERT INTO runtime_event_receipts
+                   (turn_ref, seq, event_id, payload_hash, committed_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (turn_ref, seq, event_id, payload_hash, now_iso),
+            )
+            log_id: int | None = None
+            log_ids: list[int] = []
+            if isinstance(log_kwargs, dict):
+                log_id = _insert_runtime_log_in_tx(c, log_kwargs, event_id, now_dt)
+                log_ids.append(log_id)
+            elif isinstance(log_kwargs, list):
+                for entry in log_kwargs:
+                    if isinstance(entry, dict):
+                        lid = _insert_runtime_log_in_tx(c, entry, event_id, now_dt)
+                        log_ids.append(lid)
+                if log_ids:
+                    log_id = log_ids[-1]
+            result: dict = {
+                "status": "committed",
+                "seq": seq,
+                "event_id": event_id,
+                "log_id": log_id,
+            }
+            if len(log_ids) > 1:
+                result["log_ids"] = log_ids
+            return result
+
+    return _run_sqlite_write_with_lock_retry(_op)
