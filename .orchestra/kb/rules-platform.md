@@ -8,3 +8,11 @@
 - **Kesha Inbox (`127.0.0.1:18081/inbox`):** принимает пуши от Orchestra строго с `Authorization: Bearer <INTERNAL_TOKEN>` (`hmac.compare_digest`). Сессии/воркеры, запущенные с `kesha_handoff` или `kesha_worker` (`kv` `kesha_notify:<session_id>`), при завершении хода отправляют компактное уведомление в `/inbox` fail-soft.
 - **ACP Mux (`.acp-mux.sock`):** Кеша подключается только как клиент к существующему UNIX-сокету, никогда не запускает `python -m app.acp_mux` из рабочего дерева Orchestra; при недоступности сокета или лимите — `1 с` авто-failover в `GPT-6.2-Sol`.
 - **Точка возврата:** при успешном старте lifespan Orchestra сдвигает git-тег `last-known-good` на `HEAD` для отката из карманного пульта `/orch rollback`.
+
+## Автономная чистка локального незапушенного хвоста при срабатывании `scripts/secret_scan.py` (решение владельца, 09.12.2026)
+- При срабатывании `scripts/secret_scan.py --pre-push` на реальном секрете или записи из стоп-листа `data/secrets/forbidden-strings.txt` в **локальных незапущенных коммитах** `ORCHESTRA_TASK_REPOSITORY` (`task_repo`) или внутренних локальных бэкап-репозиториев разрешено и предписано **автономно как security-фикс (без ожидания отдельного апрува)**:
+  1. Сделать локальный бэкап (`git bundle create` в `.orchestra/private/`).
+  2. Обезличить затронутую задачу/файл (включая живую БД, если это `task_repo`, значения секретов нигде не печатать).
+  3. Аккуратно переписать **только локальный незапущенный хвост** (`<remote_sha>..HEAD`), не трогая уже опубликованную на remote или чужую историю.
+  4. Подтвердить `scripts/secret_scan.py --pre-push` (`rc=0`) и выполнить штатный `scripts/orchestra_backup.py --push-task-store`.
+- Чужую историю и уже запушенные коммиты без прямого приказа владельца переписывать по-прежнему запрещено; обходить `scripts/secret_scan.py` запрещено.
