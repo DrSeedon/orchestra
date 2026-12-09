@@ -820,6 +820,7 @@ def _has_cached_credentials(home: Path) -> bool:
 
 
 async def antigravity_readiness(context):
+    from app.acp_mux_policy import hub_acp_mux_enabled, mux_home_for_session
     from app.models import is_provider_disabled
     from app.runtime_registry import RuntimeReadinessResult
     from app.antigravity_acp import cached_profile
@@ -829,12 +830,36 @@ async def antigravity_readiness(context):
         if is_provider_disabled("hub"):
             return RuntimeReadinessResult(False, False, "Hub provider is disabled")
         spec = relay_cli_spec("antigravity")
-        relay_home = Path(spec["relay_home"]).resolve()
+        relay_home = mux_home_for_session(context)
+        credentials = Path(spec["binary_path"]).is_file() or Path(spec["acp_server_path"]).is_file()
+        underlying = relay_underlying_model(context.model)
+        if hub_acp_mux_enabled():
+            from app.antigravity_acp import AcpError
+
+            client = AcpMuxClient(relay_home)
+            try:
+                await client.connect()
+                status = await client.profile_status()
+            except AcpError:
+                return RuntimeReadinessResult(False, False, "Hub ACP mux is unavailable")
+            finally:
+                await client.disconnect()
+            models = status.get("models") or ()
+            failure = status.get("failure") or ""
+            if failure:
+                available = False
+            elif models:
+                available = bool(status.get("ready") and underlying in models)
+            else:
+                available = credentials
+            return RuntimeReadinessResult(
+                credentials,
+                available,
+                failure or ("" if available else "Hub ACP mux catalog is not ready"),
+            )
         owner = cached_profile(relay_home)
         if owner and owner.failure and owner._permanent_failure:
             return RuntimeReadinessResult(False, False, owner.failure)
-        credentials = Path(spec["binary_path"]).is_file() or Path(spec["acp_server_path"]).is_file()
-        underlying = relay_underlying_model(context.model)
         available = bool(owner and underlying in owner.models) if owner and owner.models else credentials
         return RuntimeReadinessResult(
             credentials,
@@ -927,6 +952,7 @@ class AntigravityBackend:
         "telegram":"primary topic durable cursor; ambiguous sends block for operator reconciliation",
     }
     def __init__(self, context):
+        from app.acp_mux_policy import mux_home_for_session
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_effort, relay_underlying_model
 
         raw_model = context.model
@@ -935,11 +961,10 @@ class AntigravityBackend:
         if self._relay_spec:
             self.model = relay_underlying_model(raw_model)
             self.effort = getattr(context, "effort", None) or relay_effort(raw_model, None)
-            self.home = Path(self._relay_spec["relay_home"]).resolve()
         else:
             self.model = raw_model.removeprefix("antigravity/")
             self.effort = getattr(context, "effort", None)
-            self.home = canonical_profile(context.profile)
+        self.home = mux_home_for_session(context)
         self.cwd = context.cwd
         self.system_prompt = context.system_prompt
         self.mcp_servers = context.mcp_servers
@@ -1043,6 +1068,7 @@ class AntigravityBackend:
             "model": self.model,
             "effort": self.effort,
             "after_seq": int(after_seq),
+            "capabilities": lease.get("capabilities") or {},
         }
 
     def _refresh_has_db_session(self) -> bool:
@@ -1058,8 +1084,6 @@ class AntigravityBackend:
     def survives_restart(self, *, target: str = "web") -> bool:
         """Return True ONLY when this active ACP turn can safely detach across a web restart."""
         if target != "web":
-            return False
-        if self._relay_spec is not None:
             return False
         if acp_detach_grace_seconds() <= 0.0:
             return False
@@ -1141,7 +1165,10 @@ class AntigravityBackend:
         return re.sub(r"ya29\.[A-Za-z0-9_-]+", "[redacted]", result)
 
     async def connect(self):
-        if external_acp_mux_enabled() and not self._relay_spec:
+        from app.acp_mux_policy import hub_acp_mux_enabled
+
+        use_mux = hub_acp_mux_enabled() if self._relay_spec else external_acp_mux_enabled()
+        if use_mux:
             if self._mux is None:
                 self._mux = AcpMuxClient(self.home)
             return
@@ -2843,7 +2870,7 @@ class AntigravityBackend:
                 "instanceId": params.get("instanceId") or mux_instance_id,
                 "detachEligible": True,
                 "allowLegacyProof": False,
-                "capabilities": payload.get("capabilities") or {},
+                "capabilities": params.get("capabilities") or payload.get("capabilities") or {},
             }
             self._mux.epoch = self._mux_lease["epoch"]
             self._mux.transport_generation = self._mux_lease["generation"]

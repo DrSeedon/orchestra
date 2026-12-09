@@ -1,0 +1,45 @@
+# Dedicated ACP profile & Unix socket broker for Hub Gemini relay orchestrators
+# (`hub-gemini-4-neon`, `hub-gemini-4-hydrogen`).
+#
+# Repo file only — install/enable via `sudo scripts/cutover_hub_acp_mux.sh --apply`.
+#
+# Isolation guarantees:
+#   - Completely separate cgroup, socket, process, and state DB from personal/Kesha
+#     `agy-acp-mux.service` (`MemoryMax=768M`) and `kesha-bot-vps.service`.
+#   - Deliberately NOT `PartOf=orchestra.service` so web restarts never cut Hub Gemini turns.
+#   - Socket path matches `AcpMuxClient(relay_home)` (`<relay_home>/.acp-mux.sock`):
+#       /home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux.sock
+#   - Private state DB & safety file inside relay home (zero writes to data/orchestra.db).
+#   - `AGY_ACP_MUX_MODE=hub-relay` enforces `allow_kesha=False` and `publish_quota=False`.
+[Unit]
+Description=Antigravity ACP Hub Relay Unix socket broker (Hub Gemini)
+After=network-online.target orchestra-hub-tunnel.service
+Wants=network-online.target orchestra-hub-tunnel.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kesha
+Group=kesha
+WorkingDirectory=/home/kesha/orchestra
+EnvironmentFile=/home/kesha/orchestra/.env
+# `Environment=` lines after `EnvironmentFile=` take precedence over `.env`.
+Environment=AGY_ACP_MUX_MODE=hub-relay
+Environment=AGY_ACP_MUX_HOMES=/home/kesha/.local/share/t3-vps/antigravity-home
+Environment=AGY_ACP_MUX_STATE_DB=/home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux-state.db
+Environment=ORCHESTRA_DB_PATH=/home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux-state.db
+# Direct python exec (compatible with `60-runtime-isolation.conf` ExecStart= drop-ins).
+ExecStart=/home/kesha/orchestra/.venv/bin/python -m app.agy_acp_mux_daemon
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=75s
+KillMode=mixed
+OOMScoreAdjust=900
+MemoryHigh=3G
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target
