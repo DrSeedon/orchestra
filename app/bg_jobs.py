@@ -26,6 +26,7 @@ from app.db import (
     bg_cron_should_fire,
     bg_get_jobs, bg_get_job, bg_fail_job_if_active, bg_replace_job,
     bg_reset_wake_triggering, bg_record_process, bg_record_progress,
+    is_sqlite_lock_error,
 )
 from app import bg_progress
 from app.pidfd_exec import pidfd_send_group
@@ -39,6 +40,9 @@ MAX_JOBS_PER_SCOPE = 50
 MAX_TIMEOUT = 86400
 DEFAULT_TIMEOUT = 3600
 OUTPUT_PROGRESS_INTERVAL = 30
+_DB_LOCK_RETRY_ATTEMPTS = 6
+_DB_LOCK_RETRY_BASE_DELAY = 0.25
+_DB_LOCK_RETRY_MAX_DELAY = 4.0
 _CRON_COMMAND_TIMEOUT_SECONDS = 600
 _NO_EXPIRY_TYPES = frozenset({"file", "command", "ssh", "cron", "cron_command"})
 # A plain cron only sends the agent a recurring message and never completes, so it is a
@@ -52,6 +56,64 @@ def jobs_holding_waiting(session_id: str) -> list[dict]:
         job for job in bg_get_jobs(session_id=session_id, active_only=True)
         if job["type"] not in _RECURRING_REMINDER_TYPES
     ]
+
+
+async def _run_db_with_lock_retry(
+    fn,
+    *args,
+    attempts: int | None = None,
+    base_delay: float | None = None,
+    max_delay: float | None = None,
+    op_name: str = "",
+    job_id: str = "",
+    **kwargs,
+):
+    """Run a synchronous SQLite call off the event loop with bounded async backoff on lock/busy."""
+    total_attempts = max(1, _DB_LOCK_RETRY_ATTEMPTS if attempts is None else attempts)
+    delay_base = _DB_LOCK_RETRY_BASE_DELAY if base_delay is None else base_delay
+    delay_cap = _DB_LOCK_RETRY_MAX_DELAY if max_delay is None else max_delay
+    label = op_name or getattr(fn, "__name__", "db_op")
+    for attempt in range(1, total_attempts + 1):
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except Exception as exc:
+            if not is_sqlite_lock_error(exc) or attempt >= total_attempts:
+                raise
+            delay = min(delay_cap, delay_base * (2 ** (attempt - 1)))
+            logger.warning(
+                "bg_job %s: transient SQLite lock in %s (attempt %d/%d), retrying in %.2fs: %s",
+                job_id or "-",
+                label,
+                attempt,
+                total_attempts,
+                delay,
+                exc,
+            )
+            await asyncio.sleep(delay)
+
+
+async def _try_best_effort_db_write(
+    fn,
+    *args,
+    job_id: str = "",
+    op_name: str = "",
+    **kwargs,
+) -> bool:
+    """Run a best-effort telemetry DB write off the event loop; skip tick on SQLite lock/busy."""
+    label = op_name or getattr(fn, "__name__", "db_write")
+    try:
+        await asyncio.to_thread(fn, *args, **kwargs)
+        return True
+    except Exception as exc:
+        if is_sqlite_lock_error(exc):
+            logger.warning(
+                "bg_job %s: skipping telemetry write %s due to SQLite lock: %s",
+                job_id or "-",
+                label,
+                exc,
+            )
+            return False
+        raise
 _PIDFD_EXEC = str(Path(__file__).with_name("pidfd_exec.py"))
 _PIDFD_HANDSHAKE_TIMEOUT = 5
 _PIDFD_TERM_GRACE = 3
@@ -765,7 +827,7 @@ class BgJobManager:
                 continue
             remaining = (datetime.fromisoformat(row["expires_at"]) - datetime.now(timezone.utc)).total_seconds()
             if remaining <= 0:
-                bg_expire_job(row["id"])
+                await _run_db_with_lock_retry(bg_expire_job, row["id"], job_id=row["id"])
                 await self._job_ended(row["id"], "expired")
                 continue
             self._start_task(
@@ -823,7 +885,7 @@ class BgJobManager:
         (`rename_worker`) или уже принадлежать ДРУГОМУ агенту — разбудить по нему значит
         либо не разбудить никого молча, либо разбудить чужого. Имя оставлено для человека.
         """
-        row = bg_get_job(job_id) or {}
+        row = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id) or {}
         target_session_id = str(row.get("target_session_id") or "")
         if not target_session_id:
             logger.error(
@@ -884,7 +946,7 @@ class BgJobManager:
 
     async def _trigger(self, job_id: str, message: str,
                        target_name: str, target_scope: str, output: str = "") -> None:
-        claimed = bg_claim_trigger(job_id)
+        claimed = await _run_db_with_lock_retry(bg_claim_trigger, job_id, job_id=job_id)
         if not claimed:
             return
         body = f"[Background job completed] {message}"
@@ -894,21 +956,18 @@ class BgJobManager:
             job_id, "completed", body, target_name, target_scope,
         )
         if failure is None:
-            bg_finish_trigger(job_id, output)
+            await _run_db_with_lock_retry(bg_finish_trigger, job_id, output, job_id=job_id)
             logger.info(f"bg_job {job_id}: triggered → {target_name}")
         else:
-            bg_fail_job(job_id, failure)
-
-    def _expire(self, job_id: str) -> None:
-        bg_expire_job(job_id)
-        self._procs.pop(job_id, None)
+            await _run_db_with_lock_retry(bg_fail_job, job_id, failure, job_id=job_id)
 
     async def _expire_settle(self, job_id: str) -> None:
-        self._expire(job_id)
+        await _run_db_with_lock_retry(bg_expire_job, job_id, job_id=job_id)
+        self._procs.pop(job_id, None)
         await self._job_ended(job_id, "expired")
 
     async def _fail_settle(self, job_id: str, error: str) -> None:
-        self._fail_if_active(job_id, error)
+        await _run_db_with_lock_retry(bg_fail_job_if_active, job_id, error, job_id=job_id)
         await self._job_ended(job_id, "failed", error)
 
     async def _job_ended(self, job_id: str, outcome: str, detail: str = "") -> None:
@@ -920,10 +979,17 @@ class BgJobManager:
         it with the reason. Another active job keeps the session waiting, untouched.
         """
         try:
-            row = bg_get_job(job_id) or {}
+            row = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id) or {}
             sid = str(row.get("target_session_id") or "")
-            stored = get_session(sid) if sid else None
-            if not stored or stored.get("status") != AgentStatus.WAITING.value or self.has_active_jobs(sid):
+            stored = (
+                await _run_db_with_lock_retry(get_session, sid, job_id=job_id)
+                if sid else None
+            )
+            if (
+                not stored
+                or stored.get("status") != AgentStatus.WAITING.value
+                or await _run_db_with_lock_retry(self.has_active_jobs, sid, job_id=job_id)
+            ):
                 return
             session = await self._session_manager.ensure_loaded_by_id(sid)
             if session is None or session.status != AgentStatus.WAITING:
@@ -951,7 +1017,7 @@ class BgJobManager:
                              timeout, output=""):
         """Timeout for a `run` job: NOTIFY the worker instead of expiring silently.
         Without this, a hung process leaves the worker waiting forever."""
-        bg_expire_job(job_id)
+        await _run_db_with_lock_retry(bg_expire_job, job_id, job_id=job_id)
         self._procs.pop(job_id, None)
         dur = f"{round(timeout / 60, 1)} min" if timeout >= 60 else f"{int(timeout)}s"
         err = (f"{message}\n[TIMEOUT] killed after {dur} — no completion. "
@@ -969,7 +1035,7 @@ class BgJobManager:
     async def _fail_notify(self, job_id, message, target_name, target_scope,
                            error, output=""):
         """Persist a failed run and wake the waiting agent with an explicit failure."""
-        bg_fail_job(job_id, error)
+        await _run_db_with_lock_retry(bg_fail_job, job_id, error, job_id=job_id)
         body = f"[Background job FAILED] {message}\n{error}"
         if output:
             body += f"\n\nOutput (last 3000 chars):\n{output[-3000:]}"
@@ -984,7 +1050,7 @@ class BgJobManager:
         reason="Прерван рестартом сервиса, повторный запуск не выполнялся.",
         output="",
     ):
-        bg_fail_job(job_id, reason)
+        await _run_db_with_lock_retry(bg_fail_job, job_id, reason, job_id=job_id)
         body = f"[Background job INTERRUPTED] {message}\n{reason}"
         if output:
             body += f"\n\nPartial output (last 3000 chars):\n{output[-3000:]}"
@@ -996,9 +1062,6 @@ class BgJobManager:
                 "bg_job %s: interrupted → notified %s",
                 job_id, target_name,
             )
-
-    def _fail_if_active(self, job_id: str, error: str) -> None:
-        bg_fail_job_if_active(job_id, error)
 
     # ── Runners ──
 
@@ -1029,7 +1092,10 @@ class BgJobManager:
                             **({"archive": result["archive"]} if "archive" in result else {}),
                             "error": result.get("error"), "next_action": result.get("next_action"),
                         }, ensure_ascii=False)
-                        bg_update_output(job_id, output)
+                        await _try_best_effort_db_write(
+                            bg_update_output, job_id, output,
+                            job_id=job_id, op_name="bg_update_output",
+                        )
                         await self._trigger(
                             job_id, f"Merge operation {operation_id}: {state}. {message}\n"
                             "Inspect the state and any blocker before further work; "
@@ -1060,7 +1126,9 @@ class BgJobManager:
         except asyncio.CancelledError:
             pass
         except Exception as error:
-            bg_fail_job(job_id, str(error)[:500])
+            await _run_db_with_lock_retry(
+                bg_fail_job, job_id, str(error)[:500], job_id=job_id,
+            )
 
     async def _run_cron(
         self, job_id, cron_expr, message, target_name, target_scope, timeout,
@@ -1091,7 +1159,9 @@ class BgJobManager:
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            bg_fail_job(job_id, str(e)[:500])
+            await _run_db_with_lock_retry(
+                bg_fail_job, job_id, str(e)[:500], job_id=job_id,
+            )
             await self._job_ended(job_id, "failed", str(e)[:500])
 
     @staticmethod
@@ -1127,13 +1197,13 @@ class BgJobManager:
             raise RuntimeError(f"cron delivery acceptance failed: {receipt}")
 
     async def _fire_cron(self, job_id, message, target_name, target_scope, *, fire_at=None):
-        if not bg_cron_should_fire(job_id):
-            return
         try:
+            if not await _run_db_with_lock_retry(bg_cron_should_fire, job_id, job_id=job_id):
+                return
             from app.message_deliveries import _row
 
             delivery_id = self._cron_delivery_id(job_id, fire_at)
-            if _row(delivery_id) is not None:
+            if await _run_db_with_lock_retry(_row, delivery_id, job_id=job_id) is not None:
                 return
             session, _failure = await self._load_job_target(job_id, target_name)
             if not session:
@@ -1154,15 +1224,15 @@ class BgJobManager:
         self, job_id, command, pattern, message, target_name, target_scope,
         *, fire_at=None,
     ):
-        if not bg_cron_should_fire(job_id):
-            return
         proc = None
         output = ""
         try:
+            if not await _run_db_with_lock_retry(bg_cron_should_fire, job_id, job_id=job_id):
+                return
             from app.message_deliveries import _row
 
             delivery_id = self._cron_delivery_id(job_id, fire_at)
-            if _row(delivery_id) is not None:
+            if await _run_db_with_lock_retry(_row, delivery_id, job_id=job_id) is not None:
                 return
             proc = await self._spawn_managed_process(
                 job_id, command,
@@ -1174,7 +1244,7 @@ class BgJobManager:
             try:
                 stdout, stderr = await _communicate_cron_command(proc)
             except asyncio.TimeoutError:
-                previous = bg_get_job(job_id) or {}
+                previous = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id) or {}
                 already_notified = str(previous.get("last_output") or "").startswith(
                     "[command timed out after "
                 )
@@ -1182,13 +1252,18 @@ class BgJobManager:
                     f"[command timed out after "
                     f"{_CRON_COMMAND_TIMEOUT_SECONDS} seconds]"
                 )
-                bg_update_output(job_id, output)
+                await _try_best_effort_db_write(
+                    bg_update_output, job_id, output,
+                    job_id=job_id, op_name="bg_update_output",
+                )
                 logger.warning(
                     "cron_command %s: command timed out after %ss",
                     job_id,
                     _CRON_COMMAND_TIMEOUT_SECONDS,
                 )
-                if not already_notified and bg_cron_should_fire(job_id):
+                if not already_notified and await _run_db_with_lock_retry(
+                    bg_cron_should_fire, job_id, job_id=job_id,
+                ):
                     session, _failure = await self._load_job_target(job_id, target_name)
                     if session:
                         self._restore_report_provenance(session)
@@ -1215,10 +1290,13 @@ class BgJobManager:
             if proc.returncode:
                 output += f"\n[exit code {proc.returncode}]"
             output = output.strip()
-            bg_update_output(job_id, output)
+            await _try_best_effort_db_write(
+                bg_update_output, job_id, output,
+                job_id=job_id, op_name="bg_update_output",
+            )
             if not raw_output or re.search(pattern, raw_output) is None:
                 return
-            if not bg_cron_should_fire(job_id):
+            if not await _run_db_with_lock_retry(bg_cron_should_fire, job_id, job_id=job_id):
                 return
             session, _failure = await self._load_job_target(job_id, target_name)
             if not session:
@@ -1305,7 +1383,9 @@ class BgJobManager:
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            bg_fail_job(job_id, str(e)[:500])
+            await _run_db_with_lock_retry(
+                bg_fail_job, job_id, str(e)[:500], job_id=job_id,
+            )
             await self._job_ended(job_id, "failed", str(e)[:500])
 
     async def _run_ssh_watch(self, job_id, host, command, pattern, message,
@@ -1360,7 +1440,7 @@ class BgJobManager:
             proc._orchestra_survives_restart = True
             self._procs[job_id] = proc
             process.update(pid=proc.pid, start=_process_start_ticks(proc.pid))
-            bg_record_process(job_id, process)
+            await _run_db_with_lock_retry(bg_record_process, job_id, process, job_id=job_id)
             sampler = self._start_progress(
                 job_id, progress, out_path, host, cwd, agent_workload,
             )
@@ -1538,7 +1618,17 @@ class BgJobManager:
     async def _sample_progress_once(self, job_id, progress, out_path, host, cwd,
                                     agent_workload) -> None:
         mode, interval = progress["mode"], bg_progress.interval_of(progress)
-        row = bg_get_job(job_id) or {}
+        try:
+            row = await asyncio.to_thread(bg_get_job, job_id) or {}
+        except Exception as exc:
+            if is_sqlite_lock_error(exc):
+                logger.warning(
+                    "bg_job %s: skipping progress sample read due to SQLite lock: %s",
+                    job_id,
+                    exc,
+                )
+                return
+            raise
         if row.get("status") != "active":
             return
         try:
@@ -1570,7 +1660,10 @@ class BgJobManager:
             record = bg_progress.mark_error(
                 previous, f"sampler failed: {type(error).__name__}", mode, interval,
             )
-        bg_record_progress(job_id, record)
+        await _try_best_effort_db_write(
+            bg_record_progress, job_id, record,
+            job_id=job_id, op_name="bg_record_progress",
+        )
 
     async def _progress_loop(self, job_id, progress, out_path, host, cwd, agent_workload) -> None:
         """Durable sampling without the model: nothing here wakes or messages an agent."""
@@ -1618,7 +1711,10 @@ class BgJobManager:
             await asyncio.sleep(interval)
             now = time.time()
             if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
-                bg_update_output(job_id, _read_run_tail(out_path))
+                await _try_best_effort_db_write(
+                    bg_update_output, job_id, _read_run_tail(out_path),
+                    job_id=job_id, op_name="bg_update_output",
+                )
                 last_progress = now
 
     async def _finish_run(self, job_id, exit_code, full_output, message, target_name,

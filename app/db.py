@@ -43,17 +43,30 @@ def _db_path_from_env() -> Path:
 
 
 DB_PATH = _db_path_from_env()
+SQLITE_BUSY_TIMEOUT_MS = 30000
+
+
+def is_sqlite_lock_error(exc: BaseException) -> bool:
+    """Return True if exc is a transient SQLite lock/busy OperationalError."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 def _conn(path: Path | None = None) -> sqlite3.Connection:
     """Open an owned connection, closed by its context or explicitly by its caller."""
     path = DB_PATH if path is None else Path(path)
     path.parent.mkdir(exist_ok=True)
-    conn = sqlite3.connect(str(path), factory=OwnedConnection)
+    conn = sqlite3.connect(
+        str(path),
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        factory=OwnedConnection,
+    )
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()

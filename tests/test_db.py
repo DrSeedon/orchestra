@@ -130,7 +130,7 @@ class TestConnection:
         from app.db import _conn
         with _conn() as c:
             timeout = c.execute("PRAGMA busy_timeout").fetchone()[0]
-        assert timeout == 5000
+        assert timeout == 30000
 
     def test_foreign_keys_on(self, db):
         from app.db import _conn
