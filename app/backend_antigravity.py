@@ -36,6 +36,21 @@ from app.usage_contract import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Backoff (seconds) before the single pre-submission retry when cold ACP setup
+#: hits `ACP setup request timed out` (strictly `submission=none`; never quota/429).
+_SETUP_TIMEOUT_RETRY_DELAY_S = 1.5
+
+
+def _is_pre_submit_setup_timeout(exc: BaseException) -> bool:
+    """Match ONLY a pre-submission ACP setup timeout (never RPC/quota/429/cancel errors)."""
+    from app.antigravity_acp import AcpCancelledAfterDeadline, AcpRPCRejected, AcpSessionError
+
+    return (
+        isinstance(exc, AcpSessionError)
+        and not isinstance(exc, (AcpRPCRejected, AcpCancelledAfterDeadline))
+        and "ACP setup request timed out" in str(exc)
+    )
 ROOT = Path(__file__).resolve().parents[1]
 ANTIGRAVITY_BIN = os.environ.get("ANTIGRAVITY_BIN", "agy")
 ANTIGRAVITY_AUTH_HOME = Path(os.environ.get("ANTIGRAVITY_AUTH_HOME", str(ROOT / "data/antigravity-auth-home")))
@@ -1967,110 +1982,134 @@ class AntigravityBackend:
                             # Seamless 1-shot retry before any prompt is written (e.g. during a brief mux restart).
                             await asyncio.sleep(2.5)
                             await self._prepare_mux()
+                        elif _is_pre_submit_setup_timeout(exc):
+                            # Strictly 1-shot pre-submission retry on cold ACP setup timeout.
+                            logger.warning(
+                                "Antigravity mux setup timed out before prompt submission (session=%s); retrying once",
+                                self.app_session_id or self.session_id,
+                            )
+                            await asyncio.sleep(_SETUP_TIMEOUT_RETRY_DELAY_S)
+                            await self._prepare_mux()
                         else:
                             raise
                     mcp_server_name = self._mux_lease.get("mcpServerName")
                 else:
-                    async with self._owner._setup_lock:
-                        if self._owner.epoch!=profile_epoch(self.home):
-                            raise AcpSessionError("ACP profile epoch changed; explicit recovery required")
-                        if self.session_id:
-                            bind_session(self._owner,self.session_id,self.app_session_id,resume=True)
-                        if not self._relay_spec:
-                            await verify_provider_egress("antigravity")
-                        await self._owner.start()
-                        if not self._relay_spec:
-                            record_provider_activity("antigravity")
-                        replace_session = recovering and self.session_id in self._owner.uncertain_sessions
-                        cwd = Path(self.cwd).resolve()
-                        if has_orchestra_mcp:
-                            credential_sid = None if replace_session else self.session_id or None
-                            credential = acp_mcp_credential(
-                                self._owner, credential_sid, self.app_session_id,
-                            )
-                            mcp_token = credential.token
-                            if mcp_token not in self._secrets:
-                                self._secrets.append(mcp_token)
-                        servers = self._acp_mcp_servers(mcp_token, replacement=bool(credential and credential.replacement))
-                        config_hash = mcp_config_hash(cwd, servers)
-                        if (replace_session or self.session_id not in self._owner.sessions
-                                or (self.mcp_servers and self._owner.mux_config_hashes.get(self.session_id) != config_hash)):
-                            registered_mcp = has_orchestra_mcp
-                            params = {"cwd": str(cwd), "mcpServers": servers}
-                            method = "session/new"
-                            if self.session_id and not replace_session:
-                                caps = self._owner.capabilities.get("sessionCapabilities", {})
-                                if caps.get("resume") is not None:
-                                    params["sessionId"] = self.session_id
-                                    method = "session/resume"
-                                elif recovering:
-                                    replace_session = True
-                                else:
-                                    raise AcpSessionError("ACP resume unsupported; explicit new session required")
-                            if method == "session/resume":
-                                try:
-                                    result = await self._owner.request(method, params)
-                                except AcpRPCRejected as error:
-                                    # Only unsupported/missing checkpoint contracts allow
-                                    # a new native session. Auth/quota failures do not.
-                                    if not recovering or error.code not in (-32601, -32602):
-                                        raise
-                                    replace_session = True
-                                    method = "session/new"
-                                    params.pop("sessionId")
-                            if method == "session/new":
-                                if replace_session:
-                                    if has_orchestra_mcp and credential_sid is not None:
-                                        credential = acp_mcp_credential(self._owner, None, self.app_session_id)
-                                        mcp_token = credential.token
+                    for setup_attempt in range(2):
+                        try:
+                            async with self._owner._setup_lock:
+                                if self._owner.epoch!=profile_epoch(self.home):
+                                    raise AcpSessionError("ACP profile epoch changed; explicit recovery required")
+                                if self.session_id:
+                                    bind_session(self._owner,self.session_id,self.app_session_id,resume=True)
+                                if not self._relay_spec:
+                                    await verify_provider_egress("antigravity")
+                                await self._owner.start()
+                                if not self._relay_spec:
+                                    record_provider_activity("antigravity")
+                                replace_session = recovering and self.session_id in self._owner.uncertain_sessions
+                                cwd = Path(self.cwd).resolve()
+                                if has_orchestra_mcp:
+                                    credential_sid = None if replace_session else self.session_id or None
+                                    credential = acp_mcp_credential(
+                                        self._owner, credential_sid, self.app_session_id,
+                                    )
+                                    mcp_token = credential.token
+                                    if mcp_token not in self._secrets:
                                         self._secrets.append(mcp_token)
-                                        params["mcpServers"] = self._acp_mcp_servers(mcp_token, replacement=credential.replacement)
-                                        config_hash = mcp_config_hash(cwd, params["mcpServers"])
-                                    fresh_context = self._recovery_context(message, event_id)
-                                    held_session_lock.release()
-                                    owns_session_lock = False
-                                    self._instructions_sent = False
-                                result = await self._owner.request(method, params)
-                            session_id = result.get("sessionId", self.session_id if method == "session/resume" else None)
-                            if not isinstance(session_id, str) or not session_id:
-                                raise AcpError("ACP session response missing sessionId")
-                            if method == "session/new" and session_id in self._owner.sessions:
-                                await self._owner.close("ACP session ID collision; transport identity is corrupt")
-                                raise AcpError("ACP new session ID collision; refusing shared conversation")
-                            if not owns_session_lock:
-                                fresh_lock = self._owner.session_lock(session_id)
-                                if fresh_lock.locked():
-                                    raise AcpError("ACP new session lock already held")
-                                await fresh_lock.acquire()
-                                held_session_lock = fresh_lock
-                                owns_session_lock = True
-                            elif session_id != self.session_id:
-                                await self._owner.close("ACP resumed session identity is corrupt")
-                                raise AcpError("ACP resumed session ID mismatch")
-                            if replace_session and self.session_id in self._owner.uncertain_sessions:
-                                self._owner.recovery_cleanup_needed = True
-                            bind_session(
-                                self._owner, session_id, self.app_session_id, resume=method != "session/new",
-                                require_unbound=method == "session/new",
-                                mcp_credential=credential if method == "session/new" else None,
-                            )
-                            self.session_id = session_id
-                            self._owner.sessions.add(session_id)
-                            if self.mcp_servers:
-                                self._owner.mux_config_hashes[session_id] = config_hash
-                            self._owner.remember_model_state(session_id, result)
-                            if method == "session/new":
-                                self._owner.cost_totals[session_id] = 0.0
-                                self._owner.usage_totals[session_id] = dict.fromkeys(
-                                    (*_ACP_PRIMARY_COUNTERS, "thinking_tokens", "duration_seconds", "num_turns"), 0,
+                                servers = self._acp_mcp_servers(mcp_token, replacement=bool(credential and credential.replacement))
+                                config_hash = mcp_config_hash(cwd, servers)
+                                if (replace_session or self.session_id not in self._owner.sessions
+                                        or (self.mcp_servers and self._owner.mux_config_hashes.get(self.session_id) != config_hash)):
+                                    registered_mcp = has_orchestra_mcp
+                                    params = {"cwd": str(cwd), "mcpServers": servers}
+                                    method = "session/new"
+                                    if self.session_id and not replace_session:
+                                        caps = self._owner.capabilities.get("sessionCapabilities", {})
+                                        if caps.get("resume") is not None:
+                                            params["sessionId"] = self.session_id
+                                            method = "session/resume"
+                                        elif recovering:
+                                            replace_session = True
+                                        else:
+                                            raise AcpSessionError("ACP resume unsupported; explicit new session required")
+                                    if method == "session/resume":
+                                        try:
+                                            result = await self._owner.request(method, params)
+                                        except AcpRPCRejected as error:
+                                            # Only unsupported/missing checkpoint contracts allow
+                                            # a new native session. Auth/quota failures do not.
+                                            if not recovering or error.code not in (-32601, -32602):
+                                                raise
+                                            replace_session = True
+                                            method = "session/new"
+                                            params.pop("sessionId")
+                                    if method == "session/new":
+                                        if replace_session:
+                                            if has_orchestra_mcp and credential_sid is not None:
+                                                credential = acp_mcp_credential(self._owner, None, self.app_session_id)
+                                                mcp_token = credential.token
+                                                self._secrets.append(mcp_token)
+                                                params["mcpServers"] = self._acp_mcp_servers(mcp_token, replacement=credential.replacement)
+                                                config_hash = mcp_config_hash(cwd, params["mcpServers"])
+                                            fresh_context = self._recovery_context(message, event_id)
+                                            if owns_session_lock and held_session_lock is not None:
+                                                held_session_lock.release()
+                                                owns_session_lock = False
+                                            self._instructions_sent = False
+                                        result = await self._owner.request(method, params)
+                                    session_id = result.get("sessionId", self.session_id if method == "session/resume" else None)
+                                    if not isinstance(session_id, str) or not session_id:
+                                        raise AcpError("ACP session response missing sessionId")
+                                    if method == "session/new" and session_id in self._owner.sessions:
+                                        await self._owner.close("ACP session ID collision; transport identity is corrupt")
+                                        raise AcpError("ACP new session ID collision; refusing shared conversation")
+                                    if not owns_session_lock:
+                                        fresh_lock = self._owner.session_lock(session_id)
+                                        if fresh_lock.locked():
+                                            raise AcpError("ACP new session lock already held")
+                                        await fresh_lock.acquire()
+                                        held_session_lock = fresh_lock
+                                        owns_session_lock = True
+                                    elif session_id != self.session_id:
+                                        await self._owner.close("ACP resumed session identity is corrupt")
+                                        raise AcpError("ACP resumed session ID mismatch")
+                                    if replace_session and self.session_id in self._owner.uncertain_sessions:
+                                        self._owner.recovery_cleanup_needed = True
+                                    bind_session(
+                                        self._owner, session_id, self.app_session_id, resume=method != "session/new",
+                                        require_unbound=method == "session/new",
+                                        mcp_credential=credential if method == "session/new" else None,
+                                    )
+                                    self.session_id = session_id
+                                    self._owner.sessions.add(session_id)
+                                    if self.mcp_servers:
+                                        self._owner.mux_config_hashes[session_id] = config_hash
+                                    self._owner.remember_model_state(session_id, result)
+                                    if method == "session/new":
+                                        self._owner.cost_totals[session_id] = 0.0
+                                        self._owner.usage_totals[session_id] = dict.fromkeys(
+                                            (*_ACP_PRIMARY_COUNTERS, "thinking_tokens", "duration_seconds", "num_turns"), 0,
+                                        )
+                                await self._select_model()
+                                if has_orchestra_mcp:
+                                    self._owner.orchestra_mcp_registrations[self.session_id] = (self.app_session_id, mcp_token)
+                                    authorize_mcp()
+                                self._cost_baseline = self._owner.cost_totals.get(self.session_id)
+                                self._owner.listeners[self.session_id] = self._update
+                                self._owner.permission_handlers[self.session_id] = self
+                            break
+                        except AcpSessionError as setup_exc:
+                            if setup_attempt == 0 and _is_pre_submit_setup_timeout(setup_exc):
+                                logger.warning(
+                                    "Antigravity ACP setup timed out before prompt submission (session=%s); retrying once after %.1fs",
+                                    self.app_session_id or self.session_id,
+                                    _SETUP_TIMEOUT_RETRY_DELAY_S,
                                 )
-                        await self._select_model()
-                        if has_orchestra_mcp:
-                            self._owner.orchestra_mcp_registrations[self.session_id] = (self.app_session_id, mcp_token)
-                            authorize_mcp()
-                        self._cost_baseline = self._owner.cost_totals.get(self.session_id)
-                        self._owner.listeners[self.session_id] = self._update
-                        self._owner.permission_handlers[self.session_id] = self
+                                if getattr(self._owner, "active_turn_count", 0) <= 1 and not getattr(self._owner, "failure", None):
+                                    await self._owner.close("ACP setup request timed out; resetting idle transport before 1-shot retry")
+                                await asyncio.sleep(_SETUP_TIMEOUT_RETRY_DELAY_S)
+                                continue
+                            raise
                     mcp_server_name = self._orchestra_mcp_name(mcp_token, replacement=credential.replacement) if credential else None
                 if self._steer_event is None:
                     self._steer_event = asyncio.Event()

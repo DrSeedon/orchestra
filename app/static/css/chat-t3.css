@@ -703,7 +703,107 @@
     display: none;
 }
 
+/* ── Quiet Collapsible Planned Server Restart Cluster ───────────────────────── */
+.t3-restart-cluster {
+    margin: 6px 0 10px 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    max-width: 100%;
+    min-width: 0;
+}
+
+.t3-restart-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 6px 2px 7px 2px;
+    margin: 0;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    color: var(--ink-faint, #8595ab);
+    font-family: var(--font-sans, Inter, system-ui, sans-serif);
+    font-size: 13px;
+    line-height: 1.4;
+    font-weight: 450;
+    text-align: left;
+    cursor: pointer;
+    transition: color 140ms ease, border-color 140ms ease;
+    user-select: none;
+}
+
+.t3-restart-toggle:hover {
+    color: var(--ink, #e2e8f0);
+    border-bottom-color: rgba(148, 163, 184, 0.24);
+}
+
+.t3-restart-toggle:focus-visible {
+    outline: 1px solid var(--accent-alt, #38bdf8);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.t3-restart-cluster[data-expanded="1"] > .t3-restart-toggle {
+    color: var(--ink-soft, #cbd5e1);
+    border-bottom-color: rgba(148, 163, 184, 0.18);
+}
+
+.t3-restart-cluster[data-expanded="1"] > .t3-restart-toggle .t3-activity-chevron {
+    transform: rotate(90deg);
+    opacity: 0.92;
+}
+
+.t3-restart-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex: none;
+    color: var(--ink-faint, #8595ab);
+    opacity: 0.85;
+}
+
+.t3-restart-body {
+    padding: 6px 0 6px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.t3-restart-body[hidden] {
+    display: none;
+}
+
+.t3-restart-item {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--ink-muted, #94a3b8);
+}
+
+.t3-restart-item-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.t3-restart-item-time {
+    font-size: 11px;
+    color: var(--ink-faintest, #6b7c93);
+    white-space: nowrap;
+    flex: none;
+}
+
 /* Respect Orchestra's "AI replies only" mode cleanly */
-#chat.chat-answers-only .t3-activity-group {
+#chat.chat-answers-only .t3-activity-group,
+#chat.chat-answers-only .t3-restart-cluster {
     display: none;
 }

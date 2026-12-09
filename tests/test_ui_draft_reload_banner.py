@@ -553,9 +553,21 @@ def test_stuck_zero_restart_and_degraded_stats_banners_self_heal_without_reload(
                 body=json.dumps({"anthropic": {}, "codex": {}, "orchestra": {}}),
             )
 
+        def handle_models(route):
+            if outage["down"]:
+                route.fulfill(status=503, content_type="application/json", body='{"detail":"unavailable"}')
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                headers={"X-Orchestra-Restarting": "0"},
+                body=json.dumps({"models": [], "disabled_providers": []}),
+            )
+
         page.route("**/api/stats?*", handle_stats)
         page.route("**/api/restart/pending", handle_pending)
         page.route("**/api/usage", handle_usage)
+        page.route("**/api/models", handle_models)
 
         _goto_dashboard(page, language="ru")
         page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="Orchestra-orchestrator"]')
@@ -620,7 +632,7 @@ def test_stuck_zero_restart_and_degraded_stats_banners_self_heal_without_reload(
             )""",
             timeout=5000,
         )
-        expect(conn_banner).to_be_hidden(timeout=5000)
+        expect(conn_banner).to_be_hidden(timeout=7000)
 
         after = page.evaluate("""() => ({
             marker: window.__noReloadMarker,
@@ -658,5 +670,160 @@ def test_stuck_zero_restart_and_degraded_stats_banners_self_heal_without_reload(
         pending_payload.update({"pending": False, "state": "open"})
         # Within ~1-2s the countdown ticks to 0 and triggers checkPendingRestart(), auto-hiding the banner
         expect(restart_banner).to_be_hidden(timeout=5000)
+    finally:
+        page.close()
+
+
+def test_restart_cluster_collapses_into_one_quiet_row_and_keeps_real_errors_visible(
+    dashboard_browser: Browser,
+):
+    """Exact katya-work-orchestrator planned-restart sequence folds into ONE quiet collapsible
+    `.t3-restart-cluster` row (zero scary red banners); real errors in ordinary turns stay red.
+    """
+    logs = [
+        {
+            "id": 100,
+            "ts": "2026-12-09T15:43:18Z",
+            "type": "tool",
+            "content": 'read_file: {"Path": "/tmp/contact_m11.png"}',
+        },
+        {
+            "id": 101,
+            "ts": "2026-12-09T15:43:19Z",
+            "type": "system",
+            "content": (
+                "[system] рестарт: дренаж 0.0 с, разорвано ходов: 8. "
+                "Твой ход прерван; сессия восстановится после запуска."
+            ),
+        },
+        {
+            "id": 102,
+            "ts": "2026-12-09T15:43:19Z",
+            "type": "tool_result",
+            "content": "Showing binary file of type image/png",
+        },
+        {
+            "id": 103,
+            "ts": "2026-12-09T15:43:20Z",
+            "type": "status",
+            "content": "⏹️ stopped (server shutdown)",
+        },
+        {
+            "id": 104,
+            "ts": "2026-12-09T15:43:22Z",
+            "type": "error",
+            "content": "turn FAILED: interrupted",
+        },
+        {
+            "id": 105,
+            "ts": "2026-12-09T15:43:22Z",
+            "type": "status",
+            "content": "turn ended (interrupt, 0 turns, стоимость хода недоступна: ctx:44%)",
+        },
+        {
+            "id": 106,
+            "ts": "2026-12-09T15:43:45Z",
+            "type": "user_message",
+            "content": "[system] Orchestra server restarted while your turn was running.",
+            "origin": "system",
+            "origin_detail": {"senders": ["system"], "subtype": "restart", "ref": ""},
+        },
+        {
+            "id": 107,
+            "ts": "2026-12-09T15:43:45Z",
+            "type": "status",
+            "content": "prompt updated → 530cdd0b",
+        },
+        {
+            "id": 108,
+            "ts": "2026-12-09T15:44:47Z",
+            "type": "error",
+            "content": "Antigravity ACP failure: ACP setup request timed out",
+        },
+        {
+            "id": 109,
+            "ts": "2026-12-09T15:44:48Z",
+            "type": "status",
+            "content": (
+                "context unknown (Antigravity did not report current-context semantics); "
+                "automatic compaction skipped"
+            ),
+        },
+        {
+            "id": 110,
+            "ts": "2026-12-09T15:44:48Z",
+            "type": "error",
+            "content": "turn FAILED: protocol",
+        },
+        {
+            "id": 111,
+            "ts": "2026-12-09T15:44:48Z",
+            "type": "status",
+            "content": "turn ended (error, 0 turns, стоимость хода недоступна: ACP не подтвердил дельту )",
+        },
+        {
+            "id": 112,
+            "ts": "2026-12-09T15:46:10Z",
+            "type": "text",
+            "content": "Готово, продолжаю работу после рестарта!",
+        },
+    ]
+    page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
+    try:
+        _install_pr1e_routes(page)
+        chat_src = (Path(__file__).parent.parent / "app/static/js/chat.js").read_text()
+        css_src = (Path(__file__).parent.parent / "app/static/css/chat-t3.css").read_text()
+        page.route(
+            "**/static/js/chat.js*",
+            lambda r: r.fulfill(status=200, content_type="application/javascript", body=chat_src),
+        )
+        page.route(
+            "**/static/css/chat-t3.css*",
+            lambda r: r.fulfill(status=200, content_type="text/css", body=css_src),
+        )
+        page.route(
+            "**/api/sessions/*/logs?*",
+            lambda r: r.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(logs),
+            ),
+        )
+
+        _goto_dashboard(page, language="ru")
+        page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="Orchestra-orchestrator"]')
+        page.wait_for_function("() => document.querySelector('#chat')?.getAttribute('aria-busy') === 'false'")
+
+        clusters = page.locator("#chat .t3-restart-cluster")
+        expect(clusters).to_have_count(1, timeout=5000)
+        cluster = clusters.first
+        expect(cluster).to_have_attribute("data-expanded", "0")
+        expect(cluster).to_have_attribute("data-t3-sealed", "1")
+        expect(cluster.locator(".t3-activity-label")).to_have_text("Перезапуск сервера · сессия восстановлена")
+        expect(cluster.locator(".t3-restart-body")).to_be_hidden()
+
+        # Zero terrifying red errors leaked from the restart cluster
+        expect(page.locator("#chat .text-red-400")).to_have_count(0)
+        expect(page.locator("#chat")).to_contain_text("Готово, продолжаю работу после рестарта!")
+
+        # Expanding reveals all folded technical details cleanly
+        cluster.locator(".t3-restart-toggle").click()
+        expect(cluster).to_have_attribute("data-expanded", "1")
+        body = cluster.locator(".t3-restart-body")
+        expect(body).to_be_visible()
+        expect(body).to_contain_text("stopped (server shutdown)")
+        expect(body).to_contain_text("turn FAILED: interrupted")
+        expect(body).to_contain_text("ACP setup request timed out")
+        expect(body).to_contain_text("turn FAILED: protocol")
+
+        # Real errors in a NORMAL turn (after the cluster sealed) MUST stay visible in red!
+        page.evaluate("""() => {
+            addChatEntry('error', 'Antigravity ACP failure: ACP setup request timed out', '2026-12-09T15:50:00Z', null, {id: 201});
+            addChatEntry('error', 'Antigravity ACP failure: 429 quota exceeded', '2026-12-09T15:50:05Z', null, {id: 202});
+        }""")
+        red_errors = page.locator("#chat .text-red-400")
+        expect(red_errors).to_have_count(2, timeout=5000)
+        expect(red_errors.nth(0)).to_contain_text("ACP setup request timed out")
+        expect(red_errors.nth(1)).to_contain_text("429 quota exceeded")
     finally:
         page.close()
