@@ -3372,16 +3372,16 @@ async def mcp_guard_turn(request: Request):
 
 async def acp_mcp_turn_active(session_id: str, token: str, *, proof_verified: bool = False) -> bool:
     from app.acp_mux_client import AcpMuxClient, CONTROL_TIMEOUT, external_acp_mux_enabled
+    from app.acp_mux_policy import hub_acp_mux_enabled, mux_home_for_session, use_external_mux_for_model
     from app.antigravity_acp import AcpError, orchestra_mcp_turn_active
 
-    if not external_acp_mux_enabled():
-        return orchestra_mcp_turn_active(session_id, token)
     if orchestra_mcp_turn_active(session_id, token):
         return True
+    if not external_acp_mux_enabled() and not hub_acp_mux_enabled():
+        return False
     if not session_id or (not token and not proof_verified):
         return False
 
-    from app.backend_antigravity import canonical_profile
     from app.db import get_session
 
     client = None
@@ -3390,7 +3390,9 @@ async def acp_mcp_turn_active(session_id: str, token: str, *, proof_verified: bo
             session = get_session(session_id)
             if session is None:
                 return False
-            client = AcpMuxClient(canonical_profile(session.get("profile") or ""))
+            if not use_external_mux_for_model(session.get("model") or ""):
+                return False
+            client = AcpMuxClient(mux_home_for_session(session))
             await client.connect()
             return await client.check_mcp_grant(session_id, token, proof_verified=proof_verified)
     except (AcpError, OSError, TimeoutError, ValueError, sqlite3.Error):

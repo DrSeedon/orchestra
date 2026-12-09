@@ -31,6 +31,7 @@ if __name__ == "__main__":
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_acp_mux_enabled
+from app.acp_mux_policy import ProfilePolicy, oauth_policy, verify_relay_boundary
 from app.backend_antigravity import _cumulative_value
 from app.antigravity_acp import (
     AcpCancelledAfterDeadline, AcpError, AcpRPCRejected, AcpSessionError, cached_profile, get_profile,
@@ -199,6 +200,21 @@ async def _egress():
     _native_boundary()
     env = {**os.environ, "ALLOW_DATACENTER_OAUTH_EGRESS": "0", "AGY_ALLOW_WHEN_DISABLED": "0"}
     await verify_provider_egress("antigravity", env=env, enforce_in_tests=True)
+
+
+async def _check_egress_for_policy(policy: ProfilePolicy) -> None:
+    if policy.enforce_oauth_egress:
+        await _egress()
+    else:
+        await verify_relay_boundary(policy)
+
+
+def _check_provider_enabled(policy: ProfilePolicy) -> None:
+    from app.models import is_provider_disabled
+
+    if is_provider_disabled(policy.provider_name):
+        label = "Hub" if policy.provider_name == "hub" else "Antigravity"
+        raise AcpSessionError(f"{label} provider is disabled")
 
 
 def _mcp_servers(configs):
@@ -932,8 +948,10 @@ class StepRun:
         last_turn_at: float | None,
         audio_allowed: bool,
         unsettled_step: bool = False,
+        policy: ProfilePolicy | None = None,
     ):
         self.version = 2
+        self.policy = policy or oauth_policy()
         self.home = _home_key(home)
         self.raw_home = raw_home
         self.app_session_id = app_session_id
@@ -1117,7 +1135,7 @@ class StepRun:
             if isinstance(usage, dict):
                 self.reported_usage = usage
             quota = update.get("quota")
-            if isinstance(quota, dict):
+            if isinstance(quota, dict) and self.policy.publish_quota:
                 try:
                     from app.backend_antigravity import (
                         _publish_quota,
@@ -1466,7 +1484,8 @@ class StepRun:
             self.ready_to_write_passed = True
 
         try:
-            await _check_quota(model, standalone=self.standalone)
+            if self.policy.enforce_oauth_quota:
+                await _check_quota(model, standalone=self.standalone)
             blocks = params.get("blocks")
             _validate_prompt(blocks)
             if not any(block["type"] == "text" and block["text"].strip() for block in blocks):
@@ -1479,13 +1498,11 @@ class StepRun:
                     raise AcpSessionError("ACP session unavailable")
                 if self.unsettled_step:
                     raise AcpSessionError("uncertain_session")
-                from app.models import is_provider_disabled
-                if is_provider_disabled("antigravity"):
-                    raise AcpSessionError("Antigravity provider is disabled")
+                _check_provider_enabled(self.policy)
                 if owner.epoch != _cached_profile_epoch(self.raw_home):
                     raise AcpSessionError("ACP profile epoch changed")
                 owner._check_settings()
-                await _egress()
+                await _check_egress_for_policy(self.policy)
                 self.model = await select_model(owner, sid, model, effort)
                 self.effort = effort
                 if self.sink is not None:
@@ -1498,7 +1515,8 @@ class StepRun:
                 self.turn_model, self.turn_context_used = self.model, None
                 self.turn_output_chars = self.turn_thinking_chars = self.turn_tool_calls = 0
                 baseline_known = sid in owner.usage_totals
-                _record_activity(standalone=self.standalone)
+                if self.policy.publish_quota:
+                    _record_activity(standalone=self.standalone)
                 settle_dead = False
                 cancelling = False
                 try:
@@ -1548,7 +1566,8 @@ class StepRun:
                             )
                             if not cancelling:
                                 raise
-                    _record_activity(standalone=self.standalone)
+                    if self.policy.publish_quota:
+                        _record_activity(standalone=self.standalone)
                 timing = {"turn_duration_ms": max(1, round((time.monotonic() - started) * 1000)),
                           "duration_basis": "turn"}
                 reported = {}
@@ -1686,11 +1705,12 @@ def mux_turn_generation() -> int:
 
 
 class Connection:
-    def __init__(self, home, writer, *, fallback=False, mux=None):
+    def __init__(self, home, writer, *, fallback=False, mux=None, policy: ProfilePolicy | None = None):
         self.home = home
         self.writer = writer
         self.fallback = fallback
         self.mux = mux
+        self.policy = policy or (mux.policy if mux is not None else oauth_policy())
         self.standalone = mux is not None and mux.standalone
         self.peer_role = None
         self.peer_pid: int | None = None
@@ -1761,7 +1781,7 @@ class Connection:
             if isinstance(usage, dict):
                 self.reported_usage = usage
             quota = update.get("quota")
-            if isinstance(quota, dict):
+            if isinstance(quota, dict) and self.policy.publish_quota:
                 try:
                     from app.backend_antigravity import (
                         _publish_quota,
@@ -1808,6 +1828,8 @@ class Connection:
             self.pending.pop(rpc_id, None)
 
     async def open(self, params):
+        if not self.policy.allow_kesha:
+            raise AcpSessionError("ACP mux rejects Kesha v1 clients in this mode")
         if self.origin is not None or params.get("origin") not in ("telegram", "owned_reminder"):
             raise AcpSessionError("ACP mux requires an admitted Telegram turn or owned reminder")
         owner_id = _owned_token(params.get("token"))
@@ -1832,7 +1854,7 @@ class Connection:
             raise AcpSessionError("Local ACP fallback is disabled in external mux mode")
         sid, owner_id = self.session_id, self.owner_id
         cwd = self.cwd
-        owner = self.owner = get_profile(self.home)
+        owner = self.owner = get_profile(self.home, relay_spec=self.policy.relay_spec)
         lock = owner.session_lock(sid) if self.version == 2 and sid is not None else nullcontext()
         async with lock, owner._setup_lock:
             dead_transport = bool(owner.failure) or (
@@ -1858,6 +1880,9 @@ class Connection:
             else:
                 credential = None
                 servers = self.servers
+            if self.policy.is_hub_relay:
+                from app.backend_antigravity import _ensure_relay_profile
+                _ensure_relay_profile(self.home)
             owner._check_settings()
             if self.fallback:
                 executable = Path.home() / ".local/bin/agy.real"
@@ -1865,7 +1890,7 @@ class Connection:
                     raise AcpError("ACP IPC executable unavailable")
                 await owner.start(before_spawn=self._fallback_guard, executable=str(executable))
             else:
-                await _egress()
+                await _check_egress_for_policy(self.policy)
                 await owner.start()
             config_hash = mcp_config_hash(cwd, servers)
             status = "attached"
@@ -2070,10 +2095,7 @@ class Connection:
                 owner.client_request_handlers.pop(sid, None)
 
     def _check_v2_ready(self, owner):
-        from app.models import is_provider_disabled
-
-        if is_provider_disabled("antigravity"):
-            raise AcpSessionError("Antigravity provider is disabled")
+        _check_provider_enabled(self.policy)
         if owner.epoch != _cached_profile_epoch(self.home):
             raise AcpSessionError("ACP profile epoch changed")
 
@@ -2106,11 +2128,12 @@ class Connection:
         if self.owner is not None:
             raise AcpSessionError("ACP lease already prepared")
         app_sid = _identity(params.get("appSessionId"))
-        existing_run = _runs.get((_home_key(self.home), app_sid))
+        home_key = _home_key(self.home)
+        existing_run = _runs.get((home_key, app_sid))
         if existing_run is not None and existing_run.terminal is None and not existing_run.retiring:
             raise AcpSessionError("ACP application session unavailable")
         prior = [conn for conn in _active_mux_connections
-                 if conn is not self and conn.app_session_id == app_sid]
+                 if conn is not self and conn.app_session_id == app_sid and _home_key(conn.home) == home_key]
         if app_sid.startswith("kesha-mux:") or any(not conn._peer_gone() for conn in prior):
             raise AcpSessionError("ACP application session unavailable")
         sid = params.get("resumeSessionId")
@@ -2128,7 +2151,8 @@ class Connection:
                 await conn._retire_v2()
             if self._peer_gone():
                 raise AcpSessionError("ACP client disconnected before setup")
-            await _check_quota(model, standalone=self.standalone)
+            if self.policy.enforce_oauth_quota:
+                await _check_quota(model, standalone=self.standalone)
             status = await self.attach()
             self.lease_epoch = self.owner.epoch
             selected = await self._set_model(model, effort)
@@ -2158,7 +2182,7 @@ class Connection:
                 raise AcpSessionError("ACP session unavailable")
             self._check_v2_ready(owner)
             owner._check_settings()
-            await _egress()
+            await _check_egress_for_policy(self.policy)
             selected = await select_model(owner, sid, model, effort)
         self.model, self.effort = selected, effort
         return {"model": selected, "selectedModel": selected, "effort": effort}
@@ -2378,6 +2402,7 @@ class Connection:
                 "generation": run.prompt_generation,
                 "mcpGrantToken": run.grant_token,
                 "instanceId": _INSTANCE_ID,
+                "capabilities": run.owner.capabilities if run.owner else {},
                 "pendingPermissions": [
                     {"requestKey": p.request_key, "deadline": p.deadline, "epoch": p.epoch}
                     for p in live_perms
@@ -2461,6 +2486,7 @@ class Connection:
             return {
                 "version": 2,
                 "minor": 1,
+                "mode": self.policy.mode,
                 "instanceId": _INSTANCE_ID,
                 "build": _BUILD_REV,
                 "features": list(V21_FEATURES),
@@ -2478,6 +2504,15 @@ class Connection:
         if method == "profile/status":
             return _profile_status(self.home)
         if method == "profile/quotaSnapshot":
+            if not self.policy.publish_quota:
+                return {
+                    "data": {},
+                    "five_hour": {},
+                    "ts": 0.0,
+                    "cooldown": None,
+                    "mode": self.policy.mode,
+                    "publish_quota": False,
+                }
             if self.standalone and params.get("refresh") is True:
                 await _refresh_standalone_quota(force=params.get("force") is True)
             return _quota_snapshot(standalone=True) if self.standalone else _quota_snapshot()
@@ -2610,6 +2645,7 @@ class Connection:
                 last_turn_at=self.last_turn_at,
                 audio_allowed=self.audio_allowed,
                 unsettled_step=self.unsettled_step,
+                policy=self.policy,
             )
             _runs[(home_key, self.app_session_id)] = run
             self._start_run_prompt(run, params, model, effort)
@@ -2682,6 +2718,12 @@ class Connection:
             self.peer_role = await asyncio.to_thread(authenticate, self.writer, self.home)
             if self.peer_role not in ("kesha", "orchestra"):
                 logger.warning("ACP mux rejected untrusted peer connection")
+                return
+            if not self.policy.allows_peer_role(self.peer_role):
+                logger.warning(
+                    "ACP mux mode=%s rejected disallowed peer role=%s",
+                    self.policy.mode, self.peer_role,
+                )
                 return
             self.peer_pid = _get_peer_pid(self.writer)
             self.reader = reader
@@ -2834,7 +2876,9 @@ async def _inactive_socket(path):
 
 
 class AcpMux:
-    def __init__(self, home, *, peer_auth=None, standalone=False):
+    def __init__(self, home, *, peer_auth=None, standalone=False, policy: ProfilePolicy | None = None):
+        self.policy = policy or oauth_policy()
+        self.policy.validate_home(home)
         self.home = home
         self.standalone = standalone
         self.peer_auth = peer_auth or _trusted_peer
@@ -2845,6 +2889,7 @@ class AcpMux:
         self.connections = {}
 
     async def start(self):
+        self.policy.validate_home(self.home)
         _directory(self.home)
         # Python 3.12 does not unlink Unix server sockets on close. Binding a
         # stale path is serialized across Orchestra processes with a socket lock.
@@ -2884,7 +2929,7 @@ class AcpMux:
         if len(self.connections) >= 32:
             writer.close()
             return
-        task = asyncio.create_task(Connection(self.home, writer, mux=self).serve(reader))
+        task = asyncio.create_task(Connection(self.home, writer, mux=self, policy=self.policy).serve(reader))
         self.connections[task] = writer
         def done(finished):
             self.connections.pop(finished, None)
