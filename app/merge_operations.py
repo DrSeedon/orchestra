@@ -2435,7 +2435,7 @@ async def _auto_archive_after_merge(
         wt = (live.worktree_path if live is not None else None) or row.get("worktree_path") or ""
         if wt and Path(wt).is_dir():
             status_proc = await asyncio.create_subprocess_exec(
-                "git", "status", "--porcelain", "--untracked-files=all", cwd=wt,
+                "git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", cwd=wt,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             try:
@@ -2497,7 +2497,7 @@ async def _auto_archive_after_merge(
         await manager.remove(session_id, force=False)
         return {"status": "ARCHIVED"}
     except Exception as exc:
-        logger.warning(
+        logger.exception(
             "post-merge auto_archive failed operation_id=%s session_id=%s: %s",
             record.get("operation_id"), session_id, err_text(exc),
         )
