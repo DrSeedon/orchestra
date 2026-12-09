@@ -2933,9 +2933,89 @@ class SessionManager:
     # ── Startup / Shutdown ──
 
 
+    REATTACH_PER_SESSION_TIMEOUT_S = 3.0
+    REATTACH_TOTAL_BUDGET_S = 15.0
+
+    async def _reattach_active_attachments(
+        self,
+        active_attachments: dict[str, dict],
+        *,
+        per_session_timeout_s: float | None = None,
+        total_budget_s: float | None = None,
+    ) -> dict[str, dict]:
+        """Bounded reattach-first pass for active runtime attachments before delivery drains."""
+        if not active_attachments:
+            return {}
+        per_session = max(
+            0.05,
+            float(
+                self.REATTACH_PER_SESSION_TIMEOUT_S
+                if per_session_timeout_s is None
+                else per_session_timeout_s
+            ),
+        )
+        total_budget = max(
+            per_session,
+            float(
+                self.REATTACH_TOTAL_BUDGET_S
+                if total_budget_s is None
+                else total_budget_s
+            ),
+        )
+        outcomes: dict[str, dict] = {}
+        tasks: dict[str, asyncio.Task] = {}
+
+        async def _probe_one(sid: str, session: AgentSession, attachment: dict) -> tuple[str, dict]:
+            try:
+                res = await asyncio.wait_for(
+                    session.reattach_turn(attachment, probe_timeout_s=per_session),
+                    timeout=per_session,
+                )
+                return sid, res if isinstance(res, dict) else {"reattached": False, "status": "failed"}
+            except TimeoutError:
+                logger.warning("Reattach timed out after %.2fs for %s", per_session, session.name)
+                return sid, {"reattached": False, "status": "timeout", "session_id": sid}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Reattach failed for %s: %s", session.name, exc)
+                return sid, {"reattached": False, "status": "error", "error": str(exc), "session_id": sid}
+
+        for sid, attachment in active_attachments.items():
+            session = self.sessions.get(sid)
+            if session is None or not callable(getattr(session, "reattach_turn", None)):
+                continue
+            tasks[sid] = asyncio.create_task(_probe_one(sid, session, attachment))
+
+        if not tasks:
+            return outcomes
+
+        done, pending = await asyncio.wait(tasks.values(), timeout=total_budget)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for sid, task in tasks.items():
+            if task in done and not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    outcomes[sid] = {"reattached": False, "status": "error", "error": str(exc), "session_id": sid}
+                else:
+                    _, result = task.result()
+                    outcomes[sid] = result
+            else:
+                outcomes[sid] = {"reattached": False, "status": "timeout", "session_id": sid}
+        return outcomes
+
     async def auto_resume_all(self) -> None:
         self.reconcile_live_colors()
-        from app.db import _conn, clear_restart_orchestra_wake, get_restart_orchestra_wake
+        from app.db import (
+            _conn,
+            acknowledge_restart_cut_turns,
+            clear_restart_orchestra_wake,
+            get_restart_orchestra_wake,
+            runtime_attachment_list_active,
+        )
 
         wake_payload = get_restart_orchestra_wake()
         wake_session_id = (
@@ -2946,6 +3026,14 @@ class SessionManager:
             str(wake_payload.get("wake_id") or "")
             if isinstance(wake_payload, dict) else ""
         )
+        try:
+            active_attachments = {
+                row["session_id"]: row for row in runtime_attachment_list_active()
+            }
+        except Exception as exc:
+            logger.warning("Failed to list active runtime attachments: %s", exc)
+            active_attachments = {}
+
         with _conn() as c:
             # 'interrupted' — graceful shutdown успел пометить оборванный ход;
             # 'running' — не успел (SIGKILL/OOM). Оба означают одно: ход прерван
@@ -2973,31 +3061,31 @@ class SessionManager:
                 "SELECT id FROM sessions WHERE status = 'waiting'"
             ).fetchall()}
             # A turn cut before the runtime reported its native id (first turn, V-919) has no
-            # session_id, yet it is exactly the agent that must continue.
+            # session_id, yet it is exactly the agent that must continue. Sessions with an
+            # active runtime attachment must also load so reattach runs before delivery drains.
+            attachment_clause = ""
+            attachment_params: tuple[str, ...] = ()
+            if active_attachments:
+                placeholders = ",".join("?" for _ in active_attachments)
+                attachment_clause = f" OR (id IN ({placeholders}) AND status != 'archived')"
+                attachment_params = tuple(active_attachments.keys())
             if wake_session_id:
                 resumable = [dict(r) for r in c.execute(
                     "SELECT * FROM sessions WHERE (session_id IS NOT NULL "
                     "AND status IN ('running', 'interrupted', 'idle', 'waiting')) "
                     "OR id IN (SELECT session_id FROM restart_cut_turns) "
-                    "OR (id = ? AND status != 'archived')",
-                    (wake_session_id,),
+                    f"OR (id = ? AND status != 'archived'){attachment_clause}",
+                    (wake_session_id, *attachment_params),
                 ).fetchall()]
             else:
                 resumable = [dict(r) for r in c.execute(
                     "SELECT * FROM sessions WHERE (session_id IS NOT NULL "
                     "AND status IN ('running', 'interrupted', 'idle', 'waiting')) "
-                    "OR id IN (SELECT session_id FROM restart_cut_turns)"
+                    f"OR id IN (SELECT session_id FROM restart_cut_turns){attachment_clause}",
+                    attachment_params,
                 ).fetchall()]
             c.execute("UPDATE sessions SET status='idle' "
                       "WHERE status IN ('running', 'interrupted', 'waiting')")
-
-        # V-1160: a death before the cut turn's recovery intent left its steers SUBMITTED.
-        from app.message_deliveries import requeue_cut_turn_steers
-        for row in was_running_rows:
-            try:
-                await asyncio.to_thread(requeue_cut_turn_steers, row["id"])
-            except Exception as error:
-                logger.error("cut-turn steer recovery failed for %s: %s", row["name"], error)
 
         # R1: load orchestrators first — workers need their parent_name resolved,
         # and the orchestrator's on_idle callback registered before workers resume
@@ -3009,6 +3097,7 @@ class SessionManager:
 
         not_continued = []
         wake_handled = False
+        loaded_rows: list[tuple[dict, AgentSession]] = []
         for kind, rows in (("orchestrator", orchs), ("worker", workers)):
             for row in rows:
                 if row["id"] in self.sessions:
@@ -3027,30 +3116,7 @@ class SessionManager:
                         row, recovery_handoff=pending_handoffs.get(row["id"]),
                     )
                     logger.info("Resumed %s: %s", kind, row["name"])
-                    if row["id"] == wake_session_id and wake_payload:
-                        wake_handled = True
-                        if row["id"] in was_running:
-                            session._restart_cut_pending = True
-                        wake_args = (session, row, wake_payload)
-                        wake_kwargs = {
-                            "was_cut": (row["id"] in was_running),
-                            "cut_rows": was_running_rows,
-                        }
-                        if self._defer_restart_wake:
-                            self._deferred_restart_wakes.append((wake_args, wake_kwargs))
-                        else:
-                            self._spawn_restart_wake(*wake_args, **wake_kwargs)
-                    elif row["id"] in was_waiting:
-                        from app.bg_jobs import bg_manager
-                        if bg_manager and bg_manager.has_active_jobs(row["id"]):
-                            session.status = AgentStatus.WAITING
-                            session._persist()
-                    elif row["id"] in was_running:
-                        session._restart_cut_pending = True
-                        spawn_supervised(
-                            self._inject_restart_notice(session, row),
-                            f"уведомление о рестарте для {session.name}",
-                        )
+                    loaded_rows.append((row, session))
                 except Exception as e:
                     logger.error("Failed to resume %s %s: %s", kind, row["name"], e)
                     if row["id"] == wake_session_id and wake_id:
@@ -3058,6 +3124,75 @@ class SessionManager:
                         wake_handled = True
                     if row["id"] in was_running:
                         not_continued.append(row)
+
+        # Bounded reattach-first pass BEFORE message_deliveries / restart_inbox drains:
+        # sessions that reattach transition to RUNNING immediately so queued steers land
+        # on the live turn rather than starting duplicate turns.
+        reattach_outcomes = await self._reattach_active_attachments(active_attachments)
+        self._last_reattach_outcomes = reattach_outcomes
+        reattached_ids = {
+            sid for sid, res in reattach_outcomes.items() if res.get("reattached")
+        }
+        unknown_submission_ids = {
+            sid for sid, res in reattach_outcomes.items()
+            if res.get("block_restart_notice")
+            or res.get("status") == "unknown_submission"
+            or res.get("code") == "UNKNOWN_SUBMISSION"
+        }
+        if reattached_ids or unknown_submission_ids:
+            acknowledge_restart_cut_turns(sorted(reattached_ids | unknown_submission_ids))
+
+        # V-1160: a death before the cut turn's recovery intent left its steers SUBMITTED.
+        # Skip sessions that silently reattached to their still-live turn.
+        from app.message_deliveries import requeue_cut_turn_steers
+        for row in was_running_rows:
+            if row["id"] in reattached_ids:
+                continue
+            try:
+                await asyncio.to_thread(requeue_cut_turn_steers, row["id"])
+            except Exception as error:
+                logger.error("cut-turn steer recovery failed for %s: %s", row["name"], error)
+
+        remaining_cut_rows = [
+            row for row in was_running_rows
+            if row["id"] not in reattached_ids and row["id"] not in unknown_submission_ids
+        ]
+        for row, session in loaded_rows:
+            sid = row["id"]
+            if sid == wake_session_id and wake_payload:
+                wake_handled = True
+                was_cut = (
+                    sid in was_running
+                    and sid not in reattached_ids
+                    and sid not in unknown_submission_ids
+                )
+                if was_cut:
+                    session._restart_cut_pending = True
+                wake_args = (session, row, wake_payload)
+                wake_kwargs = {
+                    "was_cut": was_cut,
+                    "cut_rows": remaining_cut_rows,
+                }
+                if self._defer_restart_wake:
+                    self._deferred_restart_wakes.append((wake_args, wake_kwargs))
+                else:
+                    self._spawn_restart_wake(*wake_args, **wake_kwargs)
+            elif sid in reattached_ids:
+                continue
+            elif sid in unknown_submission_ids:
+                continue
+            elif sid in was_waiting:
+                from app.bg_jobs import bg_manager
+                if bg_manager and bg_manager.has_active_jobs(sid):
+                    session.status = AgentStatus.WAITING
+                    session._persist()
+            elif sid in was_running:
+                session._restart_cut_pending = True
+                spawn_supervised(
+                    self._inject_restart_notice(session, row),
+                    f"уведомление о рестарте для {session.name}",
+                )
+
         if wake_session_id and wake_id and not wake_handled:
             clear_restart_orchestra_wake(expected_wake_id=wake_id)
         # V-680 told the parent about every restart-cut turn, which read as a failure and
@@ -3065,7 +3200,6 @@ class SessionManager:
         # The continued turn reports its own end; only a turn that cannot continue is
         # signalled here.
         if self._signal_restart_cut_turns(not_continued) and not_continued:
-            from app.db import acknowledge_restart_cut_turns
             acknowledge_restart_cut_turns([row["id"] for row in not_continued])
 
     @staticmethod

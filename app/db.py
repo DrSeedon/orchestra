@@ -454,6 +454,24 @@ def _ensure_merge_recovery_index(connection: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_runtime_attachments_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS runtime_attachments (
+               session_id TEXT PRIMARY KEY,
+               runtime_kind TEXT NOT NULL,
+               turn_ref TEXT NOT NULL,
+               phase TEXT NOT NULL,
+               payload_json TEXT NOT NULL DEFAULT '{}',
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+           )"""
+    )
+    connection.execute(
+        """CREATE INDEX IF NOT EXISTS idx_runtime_attachments_kind_phase
+           ON runtime_attachments(runtime_kind, phase)"""
+    )
+
+
 def init_db(path: Path | None = None) -> None:
     with _conn(path) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
@@ -469,6 +487,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_skillcache_schema(connection)
             _ensure_dashboard_sessions_schema(connection)
             _ensure_merge_recovery_index(connection)
+            _ensure_runtime_attachments_schema(connection)
             return
         if version or connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
             raise RuntimeError('database schema needs offline migration before starting Orchestra')
@@ -486,6 +505,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_tool_raw_input_schema(connection)
         _ensure_skillcache_schema(connection)
         _ensure_dashboard_sessions_schema(connection)
+        _ensure_runtime_attachments_schema(connection)
         connection.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
 
@@ -3678,3 +3698,120 @@ def get_test_lock(scope: str) -> dict[str, str] | None:
             "SELECT * FROM test_lock WHERE scope = ?", (scope,),
         ).fetchone()
     return dict(found) if found is not None else None
+
+
+# ── Shared runtime reattach seam (PR-2A Hub T3, PR-2C Antigravity, PR-3C Runner) ──
+
+_INACTIVE_ATTACHMENT_PHASES = ("completed", "cleared", "closed", "cancelled")
+
+
+def _format_runtime_attachment_row(row) -> dict:
+    item = dict(row)
+    raw = item.get("payload_json") or "{}"
+    try:
+        parsed = json.loads(raw)
+        item["payload"] = parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        item["payload"] = {}
+    return item
+
+
+def runtime_attachment_upsert(
+    session_id: str,
+    runtime_kind: str,
+    turn_ref: str,
+    phase: str,
+    payload: dict | str | None = None,
+    *,
+    path: Path | None = None,
+) -> dict:
+    """Insert or update an active runtime attachment for `session_id`."""
+    if not session_id or not runtime_kind or not turn_ref or not phase:
+        raise ValueError("session_id, runtime_kind, turn_ref, and phase are required")
+    if payload is None:
+        payload_json = "{}"
+    elif isinstance(payload, str):
+        payload_json = payload
+    else:
+        payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    now = datetime.now(timezone.utc).isoformat()
+    with _conn(path) as connection:
+        connection.execute(
+            """INSERT INTO runtime_attachments
+               (session_id, runtime_kind, turn_ref, phase, payload_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(session_id) DO UPDATE SET
+                   runtime_kind = excluded.runtime_kind,
+                   turn_ref = excluded.turn_ref,
+                   phase = excluded.phase,
+                   payload_json = excluded.payload_json,
+                   created_at = CASE
+                       WHEN runtime_attachments.turn_ref = excluded.turn_ref
+                       THEN runtime_attachments.created_at
+                       ELSE excluded.created_at
+                   END,
+                   updated_at = excluded.updated_at""",
+            (session_id, runtime_kind, turn_ref, phase, payload_json, now, now),
+        )
+        row = connection.execute(
+            """SELECT session_id, runtime_kind, turn_ref, phase, payload_json, created_at, updated_at
+                 FROM runtime_attachments
+                WHERE session_id = ?""",
+            (session_id,),
+        ).fetchone()
+    return _format_runtime_attachment_row(row)
+
+
+def runtime_attachment_get(session_id: str, *, path: Path | None = None) -> dict | None:
+    if not session_id:
+        return None
+    with _conn(path) as connection:
+        row = connection.execute(
+            """SELECT session_id, runtime_kind, turn_ref, phase, payload_json, created_at, updated_at
+                 FROM runtime_attachments
+                WHERE session_id = ?""",
+            (session_id,),
+        ).fetchone()
+    return _format_runtime_attachment_row(row) if row is not None else None
+
+
+def runtime_attachment_delete(
+    session_id: str,
+    *,
+    turn_ref: str | None = None,
+    path: Path | None = None,
+) -> bool:
+    if not session_id:
+        return False
+    with _conn(path) as connection:
+        if turn_ref:
+            cur = connection.execute(
+                "DELETE FROM runtime_attachments WHERE session_id = ? AND turn_ref = ?",
+                (session_id, turn_ref),
+            )
+        else:
+            cur = connection.execute(
+                "DELETE FROM runtime_attachments WHERE session_id = ?",
+                (session_id,),
+            )
+        return cur.rowcount > 0
+
+
+def runtime_attachment_list_active(
+    *,
+    runtime_kind: str | None = None,
+    path: Path | None = None,
+) -> list[dict]:
+    placeholders = ",".join("?" for _ in _INACTIVE_ATTACHMENT_PHASES)
+    params: list[object] = list(_INACTIVE_ATTACHMENT_PHASES)
+    sql = (
+        "SELECT session_id, runtime_kind, turn_ref, phase, payload_json, created_at, updated_at "
+        f"FROM runtime_attachments WHERE phase NOT IN ({placeholders})"
+    )
+    if runtime_kind:
+        sql += " AND runtime_kind = ?"
+        params.append(runtime_kind)
+    sql += " ORDER BY updated_at ASC, session_id ASC"
+    with _conn(path) as connection:
+        rows = connection.execute(sql, params).fetchall()
+    return [_format_runtime_attachment_row(row) for row in rows]
