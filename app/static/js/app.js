@@ -2349,6 +2349,20 @@ function _isNewerTurnTs(freshTs, seenTs) {
 
 function _isNewerActivity(orch, seenEntry) {
     if (!orch || !seenEntry) return false;
+    if (Number.isFinite(orch.last_assistant_log_id)) {
+        if (Number.isFinite(seenEntry.lastAssistantLogId)) {
+            if (orch.last_assistant_log_id > seenEntry.lastAssistantLogId) return true;
+        } else if (!seenEntry.lastTurnTs) {
+            return true;
+        }
+    }
+    if (
+        Number.isFinite(orch.total_turns) && orch.total_turns > 0
+        && Number.isFinite(seenEntry.totalTurns)
+        && orch.total_turns > seenEntry.totalTurns
+    ) {
+        return true;
+    }
     if (orch.last_turn_ts && _isNewerTurnTs(orch.last_turn_ts, seenEntry.lastTurnTs)) return true;
     if (Number.isFinite(orch.last_log_id) && (!Number.isFinite(seenEntry.lastLogId) || orch.last_log_id > seenEntry.lastLogId)) {
         return true;
@@ -2356,30 +2370,57 @@ function _isNewerActivity(orch, seenEntry) {
     return false;
 }
 
+function _buildSeenEntry(orch, prev = null, explicitLastLogId = null) {
+    const p = prev || {};
+    const nextTurnTs = orch?.last_turn_ts || p.lastTurnTs || null;
+    const candidateLogId = Number.isFinite(explicitLastLogId) ? explicitLastLogId
+        : (Number.isFinite(orch?.last_log_id) ? orch.last_log_id : null);
+    const nextLogId = candidateLogId !== null
+        ? (Number.isFinite(p.lastLogId) ? Math.max(p.lastLogId, candidateLogId) : candidateLogId)
+        : (Number.isFinite(p.lastLogId) ? p.lastLogId : null);
+    const candidateAssistantId = Number.isFinite(orch?.last_assistant_log_id) ? orch.last_assistant_log_id : null;
+    const nextAssistantId = candidateAssistantId !== null
+        ? (Number.isFinite(p.lastAssistantLogId) ? Math.max(p.lastAssistantLogId, candidateAssistantId) : candidateAssistantId)
+        : (Number.isFinite(p.lastAssistantLogId) ? p.lastAssistantLogId : null);
+    const candidateTurns = Number.isFinite(orch?.total_turns) ? orch.total_turns : null;
+    const nextTurns = candidateTurns !== null
+        ? (Number.isFinite(p.totalTurns) ? Math.max(p.totalTurns, candidateTurns) : candidateTurns)
+        : (Number.isFinite(p.totalTurns) ? p.totalTurns : null);
+    return {
+        lastTurnTs: nextTurnTs,
+        lastLogId: nextLogId,
+        lastAssistantLogId: nextAssistantId,
+        totalTurns: nextTurns,
+        seenAt: Date.now(),
+    };
+}
+
 function _recordScopeSeen(scope, orch = null, lastLogId = null) {
     if (!scope) return;
     const seenMap = _loadSeenActivity();
     const prev = seenMap[scope] || {};
     const liveOrch = orch || orchData.find(o => o.scope === scope) || null;
-    const nextTurnTs = liveOrch?.last_turn_ts || prev.lastTurnTs || null;
-    const candidateLogId = Number.isFinite(lastLogId) ? lastLogId
-        : (Number.isFinite(liveOrch?.last_log_id) ? liveOrch.last_log_id : null);
-    const nextLogId = candidateLogId !== null
-        ? (Number.isFinite(prev.lastLogId) ? Math.max(prev.lastLogId, candidateLogId) : candidateLogId)
-        : (Number.isFinite(prev.lastLogId) ? prev.lastLogId : null);
-    seenMap[scope] = {
-        lastTurnTs: nextTurnTs,
-        lastLogId: nextLogId,
-        seenAt: Date.now(),
-    };
+    seenMap[scope] = _buildSeenEntry(liveOrch, prev, lastLogId);
     _saveSeenActivity(seenMap);
 }
 
 const _unreadTabs = new Set(_loadUnreadScopes());
 
+function _hasAnyActivityWatermark(orch) {
+    return Boolean(
+        orch && (
+            orch.last_turn_ts
+            || Number.isFinite(orch.last_assistant_log_id)
+            || Number.isFinite(orch.last_log_id)
+            || (Number.isFinite(orch.total_turns) && orch.total_turns > 0)
+        )
+    );
+}
+
 // A foreign tab becomes unread (bright white + emerald check SVG) when its orchestrator
-// finished a turn since the last list we saw: status left 'running', last_turn_ts moved,
-// or on initial load when last_turn_ts / last_log_id is newer than persisted seenActivity.
+// replied and is now idle: status left 'running', OR any reply/turn watermark
+// (last_assistant_log_id / total_turns / last_turn_ts / last_log_id) advanced beyond
+// either the previous poll or persisted localStorage seenActivity (catching fast idle->idle turns).
 function _markUnreadTurns(previous, current) {
     const seenMap = typeof _loadSeenActivity === 'function' ? _loadSeenActivity() : null;
     let unreadDirty = false;
@@ -2387,42 +2428,57 @@ function _markUnreadTurns(previous, current) {
     for (const fresh of current) {
         const old = previous.find(o => o.name === fresh.name && o.scope === fresh.scope);
         if (fresh.scope === currentScope) {
-            if (seenMap && fresh.last_turn_ts) {
+            if (seenMap && _hasAnyActivityWatermark(fresh)) {
                 const prevSeen = seenMap[fresh.scope];
-                if (!prevSeen || prevSeen.lastTurnTs !== fresh.last_turn_ts) {
-                    seenMap[fresh.scope] = {
-                        lastTurnTs: fresh.last_turn_ts,
-                        lastLogId: Number.isFinite(fresh.last_log_id) ? fresh.last_log_id : (prevSeen?.lastLogId ?? null),
-                        seenAt: Date.now(),
-                    };
+                const nextEntry = _buildSeenEntry(fresh, prevSeen);
+                if (
+                    !prevSeen
+                    || prevSeen.lastTurnTs !== nextEntry.lastTurnTs
+                    || prevSeen.lastAssistantLogId !== nextEntry.lastAssistantLogId
+                    || prevSeen.totalTurns !== nextEntry.totalTurns
+                    || prevSeen.lastLogId !== nextEntry.lastLogId
+                ) {
+                    seenMap[fresh.scope] = nextEntry;
                     seenDirty = true;
                 }
             }
             continue;
         }
+        const orchIsRunning = fresh.status === 'running';
+        const seen = seenMap ? seenMap[fresh.scope] : null;
         let shouldMark = false;
         if (old) {
-            const newTurn = Boolean(fresh.last_turn_ts && fresh.last_turn_ts !== old.last_turn_ts);
-            shouldMark = _orchestratorTurnFinished(old, fresh) || newTurn;
+            const newTurnTs = Boolean(fresh.last_turn_ts && fresh.last_turn_ts !== old.last_turn_ts);
+            const newAssistantLog = Number.isFinite(fresh.last_assistant_log_id)
+                && (!Number.isFinite(old.last_assistant_log_id)
+                    || fresh.last_assistant_log_id > old.last_assistant_log_id);
+            const newTotalTurns = Number.isFinite(fresh.total_turns)
+                && Number.isFinite(old.total_turns)
+                && fresh.total_turns > old.total_turns;
+            const newLogId = Number.isFinite(fresh.last_log_id)
+                && (!Number.isFinite(old.last_log_id) || fresh.last_log_id > old.last_log_id);
+            const newerThanSeen = Boolean(!orchIsRunning && seen && _isNewerActivity(fresh, seen));
+            shouldMark = _orchestratorTurnFinished(old, fresh)
+                || newTurnTs
+                || newAssistantLog
+                || newTotalTurns
+                || newLogId
+                || newerThanSeen;
         } else if (seenMap) {
-            const seen = seenMap[fresh.scope];
-            const isRunning = fresh.status === 'running' || Boolean(fresh.any_running);
             if (seen) {
-                if (!isRunning && typeof _isNewerActivity === 'function' && _isNewerActivity(fresh, seen)) {
+                if (!orchIsRunning && _isNewerActivity(fresh, seen)) {
                     shouldMark = true;
                 }
-            } else if (!_unreadTabs.has(fresh.scope) && (fresh.last_turn_ts || Number.isFinite(fresh.last_log_id))) {
-                seenMap[fresh.scope] = {
-                    lastTurnTs: fresh.last_turn_ts || null,
-                    lastLogId: Number.isFinite(fresh.last_log_id) ? fresh.last_log_id : null,
-                    seenAt: Date.now(),
-                };
+            } else if (!_unreadTabs.has(fresh.scope) && _hasAnyActivityWatermark(fresh)) {
+                seenMap[fresh.scope] = _buildSeenEntry(fresh, null);
                 seenDirty = true;
             }
         }
-        if (shouldMark) {
-            _unreadTabs.add(fresh.scope);
-            unreadDirty = true;
+        if (shouldMark && !orchIsRunning && fresh.status !== 'broken') {
+            if (!_unreadTabs.has(fresh.scope)) {
+                _unreadTabs.add(fresh.scope);
+                unreadDirty = true;
+            }
         }
     }
     if (unreadDirty && typeof _saveUnreadScopes === 'function') _saveUnreadScopes();
@@ -2535,7 +2591,8 @@ function _orchState(o) {
 function _paintStatusDot(dot, o, opts = {}) {
     const state = _orchState(o);
     const isUnread = Boolean(opts.unread);
-    const visualState = (state === 'idle' || state === 'waiting') && isUnread ? 'ready' : state;
+    const orchOwnIdle = o.status !== 'running' && o.status !== 'broken';
+    const visualState = orchOwnIdle && isUnread ? 'ready' : state;
     dot.dataset.status = visualState;
     dot.style.color = typeof statusColor === 'function' ? statusColor(visualState) : '';
     dot.style.backgroundColor = '';
@@ -2557,8 +2614,9 @@ function _syncUnreadDot(tab, scope, orch = null) {
     const o = orch || (typeof orchData !== 'undefined' && Array.isArray(orchData)
         ? orchData.find(x => x.scope === scope) : null);
     const baseState = o && typeof _orchState === 'function' ? _orchState(o) : null;
+    const orchOwnRunning = Boolean(o && o.status === 'running');
     const isActive = tab.classList.contains('active');
-    const isUnread = !isActive && baseState !== 'running' && baseState !== 'broken' && _unreadTabs.has(scope);
+    const isUnread = !isActive && !orchOwnRunning && baseState !== 'broken' && _unreadTabs.has(scope);
     tab.classList.toggle('is-unread', isUnread);
     tab.dataset.unread = isUnread ? '1' : '0';
     if (baseState) tab.dataset.orchState = baseState;
@@ -4420,7 +4478,7 @@ function initFilePanel() {
 // вкладкам не требуют трёхсекундной свежести. Отметка ставится ДО запроса, иначе
 // параллельные заходы успеют войти все.
 let _orchFreshAt = 0;
-const _ORCH_REFRESH_MS = 60000;
+const _ORCH_REFRESH_MS = 15000;
 let refreshInProgress = false; // single-flight guard — skips if previous refresh is still in flight
 let _refreshGeneration = 0;
 async function refreshSessions(opts = {}) {
@@ -4471,6 +4529,8 @@ async function refreshSessions(opts = {}) {
                     existing.any_waiting = fo.any_waiting;
                     existing.last_turn_ts = fo.last_turn_ts;
                     if ('last_log_id' in fo) existing.last_log_id = fo.last_log_id;
+                    if ('last_assistant_log_id' in fo) existing.last_assistant_log_id = fo.last_assistant_log_id;
+                    if ('total_turns' in fo) existing.total_turns = fo.total_turns;
                 }
             }
             updateOrchTabDots();

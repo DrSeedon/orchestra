@@ -591,3 +591,107 @@ def test_minimap_pill_fit_and_fast_smooth_scroll(dashboard_browser: Browser):  #
         assert cancelled == {"activeBefore": True, "activeAfter": False}
     finally:
         page.close()
+
+
+def test_fast_idle_to_idle_reply_and_child_running_unread_white_highlight(dashboard_browser: Browser):  # noqa: F811
+    """Owner bugfix (09.12):
+    1. Fast reply between polls (`idle -> idle` with `last_assistant_log_id` or `total_turns` advancing,
+       even if `last_turn_ts` is unchanged) immediately turns the orchestrator bright white + green check.
+    2. An orchestrator that finished replying (`status='idle'`) lights up bright white + green check
+       even while a background child worker is still running (`any_running=True`).
+    3. An orchestrator that is itself `running` (`status='running'`) stays muted gray + spinner.
+    4. Clicking the unread tab marks it seen (persists `lastAssistantLogId`/`totalTurns` in localStorage)
+       and turns it muted gray again (including across F5 reload).
+    """
+    base_orchs = _sample_orchestrators()
+    for idx, o in enumerate(base_orchs):
+        o["last_assistant_log_id"] = 100 + idx * 10
+        o["total_turns"] = 3
+    state = {"orchs": [dict(o) for o in base_orchs], "logs": _sample_chat_logs()}
+
+    page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
+    try:
+        _install_mock_routes(page, state)
+        _goto_dashboard(page, language="ru")
+        page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')
+
+        # Initial load: VPN and katya are read (muted gray); seedon is running (muted gray + spinner).
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).not_to_have_class(
+            __import__("re").compile(r"\bis-unread\b")
+        )
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"]')).not_to_have_class(
+            __import__("re").compile(r"\bis-unread\b")
+        )
+
+        # 1. Fast idle->idle turn on VPN (status stays 'idle', last_turn_ts unchanged, ONLY last_assistant_log_id advances)
+        #    AND fast idle->idle turn on katya via total_turns advancing while a child worker is running (any_running=True)!
+        #    AND seedon stays status='running' even with newer last_assistant_log_id -> must STAY muted gray!
+        next_orchs = [dict(o) for o in base_orchs]
+        for o in next_orchs:
+            if o["name"] == "VPN-orchestrator":
+                o["last_assistant_log_id"] = 505  # bumped, status stayed 'idle', last_turn_ts unchanged
+            elif o["name"] == "katya-work-orchestrator":
+                o["total_turns"] = 4  # bumped, status stayed 'idle', child worker still running
+                o["any_running"] = True
+            elif o["name"] == "seedon-orchestrator":
+                o["status"] = "running"
+                o["any_running"] = True
+                o["last_assistant_log_id"] = 999
+        state["orchs"] = next_orchs
+
+        # Trigger normal poll refresh (_orchFreshAt = 0 forces /api/orchestrators fetch)
+        page.evaluate("() => { _orchFreshAt = 0; return refreshSessions({force: true}); }")
+
+        vpn_tab = page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')
+        katya_tab = page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"]')
+        seedon_tab = page.locator('#orch-tabs .orch-tab[data-orch-name="seedon-orchestrator"]')
+
+        expect(vpn_tab).to_have_attribute("data-unread", "1", timeout=5000)
+        expect(katya_tab).to_have_attribute("data-unread", "1", timeout=5000)
+        expect(seedon_tab).to_have_attribute("data-unread", "0", timeout=5000)
+
+        styles = page.evaluate("""() => {
+            const pick = name => {
+                const tab = document.querySelector(`#orch-tabs .orch-tab[data-orch-name="${name}"]`);
+                const dot = tab.querySelector('.tab-dot');
+                const cs = getComputedStyle(tab);
+                return {
+                    unread: tab.classList.contains('is-unread'),
+                    color: cs.color,
+                    weight: Number(cs.fontWeight),
+                    dotStatus: dot.dataset.status,
+                };
+            };
+            return {
+                vpn: pick('VPN-orchestrator'),
+                katya: pick('katya-work-orchestrator'),
+                seedon: pick('seedon-orchestrator'),
+            };
+        }""")
+        # Both VPN (idle->idle) and katya (idle + child running) glow bright white + emerald ready check!
+        assert styles["vpn"]["unread"] is True and styles["vpn"]["color"] == "rgb(255, 255, 255)"
+        assert styles["vpn"]["weight"] >= 550 and styles["vpn"]["dotStatus"] == "ready"
+        assert styles["katya"]["unread"] is True and styles["katya"]["color"] == "rgb(255, 255, 255)"
+        assert styles["katya"]["weight"] >= 550 and styles["katya"]["dotStatus"] == "ready"
+        # Running seedon stays muted gray + running spinner!
+        assert styles["seedon"]["unread"] is False and styles["seedon"]["color"] != "rgb(255, 255, 255)"
+        assert styles["seedon"]["dotStatus"] == "running"
+
+        # 2. Survives F5 reload while still unread!
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "1")
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"]')).to_have_attribute("data-unread", "1")
+
+        # 3. Click VPN -> clears unread, persists lastAssistantLogId=505, turns muted gray after switching away + reload!
+        page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]').click()
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "0")
+        seen_vpn = page.evaluate("() => JSON.parse(localStorage.getItem('orchestra_seen_activity_v1') || '{}')['/proj/vpn']")
+        assert seen_vpn["lastAssistantLogId"] == 505
+        page.locator('#orch-tabs .orch-tab[data-orch-name="Orchestra-orchestrator"]').click()
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "0")
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "0")
+    finally:
+        page.close()

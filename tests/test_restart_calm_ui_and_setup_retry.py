@@ -250,3 +250,41 @@ async def test_antigravity_never_retries_quota_429_or_rpc_rejected(monkeypatch, 
     assert owner.prompt_calls == 0
     ends = [e for e in events if e.type == "turn_end"]
     assert len(ends) == 1 and ends[0].metadata["ok"] is False
+
+
+def test_get_last_assistant_log_map_tracks_only_text_replies(tmp_path):
+    from datetime import datetime, timezone
+
+    db.init_db()
+    now = datetime.now(timezone.utc)
+    db.save_session({
+        "id": "orch-text-1",
+        "name": "orch-text-1",
+        "scope": str(tmp_path),
+        "cwd": str(tmp_path),
+        "model": "hub-gemini-4-neon",
+        "backend_type": "antigravity",
+        "system_prompt": "",
+        "status": "idle",
+        "session_id": None,
+        "cost_usd": 0.0,
+        "role": "orchestrator",
+        "is_orchestrator": True,
+        "parent_id": None,
+        "parent_name": None,
+        "worktree_path": "",
+        "branch": "",
+        "color": "",
+        "created_at": now.isoformat(),
+        "finished_at": None,
+    })
+    assert db.get_last_assistant_log_map(["orch-text-1"]) == {}
+    db.add_log("orch-text-1", now, "status", "turn ended (interrupt, 0 turns)")
+    assert db.get_last_assistant_log_map(["orch-text-1"]) == {}
+    db.add_log("orch-text-1", now, "text", "First reply")
+    first = db.get_last_assistant_log_map(["orch-text-1"])["orch-text-1"]
+    db.add_log("orch-text-1", now, "status", "turn ended (end_turn, 1 turns)")
+    assert db.get_last_assistant_log_map(["orch-text-1"])["orch-text-1"] == first
+    db.add_log("orch-text-1", now, "text", "Second reply")
+    second = db.get_last_assistant_log_map(["orch-text-1"])["orch-text-1"]
+    assert second > first

@@ -1106,6 +1106,31 @@ def get_last_turn_map() -> dict[str, str]:
         return {r["session_id"]: r["last_ts"] for r in rows}
 
 
+def get_last_assistant_log_map(session_ids: list[str] | None = None) -> dict[str, int]:
+    """{session_id: max logs.id of type='text'} for unread orchestrator detection.
+
+    Uses idx_logs_session when scoped to explicit orchestrator session_ids (< 1 ms).
+    """
+    with _conn() as c:
+        if session_ids is not None:
+            ids = [sid for sid in session_ids if sid]
+            if not ids:
+                return {}
+            placeholders = ",".join("?" * len(ids))
+            rows = c.execute(
+                f"SELECT session_id, MAX(id) AS last_id FROM logs "
+                f"WHERE session_id IN ({placeholders}) AND type='text' "
+                f"GROUP BY session_id",
+                tuple(ids),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT session_id, MAX(id) AS last_id FROM logs "
+                "WHERE type='text' GROUP BY session_id"
+            ).fetchall()
+        return {r["session_id"]: int(r["last_id"]) for r in rows if r["last_id"] is not None}
+
+
 def delete_session(session_id: str) -> None:
     with _conn() as c:
         c.execute("DELETE FROM sessions WHERE id = ?", (session_id,))

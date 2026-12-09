@@ -1922,7 +1922,7 @@ body.panel-resizing, body.panel-resizing * { user-select: none !important; -webk
 .orch-list .orch-tab[data-unread="1"]:hover {
   color: var(--sidebar-ink-unread, #ffffff);
 }
-.orch-list .orch-tab[data-orch-state="running"]:not(.active) {
+.orch-list .orch-tab[data-orch-state="running"]:not(.active):not(.is-unread) {
   color: var(--sidebar-ink-muted, var(--ink-soft));
   font-weight: 450;
 }
