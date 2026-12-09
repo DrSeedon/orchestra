@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from app.db import turn_usage_add
 from app.harness_guards import CacheBustDetector
 from app.usage_contract import DeferredContext
-from app.events import AgentEvent, MessageProvenance
+from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.session_state import AgentStatus, DeliveryDeferred
 
 if TYPE_CHECKING:
@@ -1159,7 +1159,8 @@ class TurnManager:
                       message_kind: str | None = None) -> tuple[str | None, str]:
         """Where a running turn takes this input (02.11): (None, "") steers it as before;
         ("hold", "") keeps it for the turn end; ("flush", reason) steers the held block
-        first, then this message. Only Codex uses the flush escapes."""
+        first, then this message. Owner user-steers flush waiting held agent/platform
+        messages on both Antigravity and Codex orchestrators (09.12)."""
         s = self.s
         from app import fan_barrier
 
@@ -1169,6 +1170,19 @@ class TurnManager:
             )
         ):
             return "hold", ""
+        if provenance.origin == "user":
+            if s.is_orchestrator and s.backend_type in {"antigravity", "codex"}:
+                name = getattr(s, "name", "")
+                scope = getattr(s, "scope", "")
+                if name and scope:
+                    try:
+                        from app import mailbox
+
+                        if mailbox.count_steerable_turn_end_holds(name, scope) > 0:
+                            return "flush", "user steer"
+                    except Exception as error:
+                        logger.warning(f"[{name}] turn-end hold check failed on user steer: {error}")
+            return None, ""
         if not s.is_orchestrator or provenance.origin not in TURN_END_HOLD_ORIGINS:
             return None, ""
         if s.backend_type in TURN_END_HOLD_STRICT_RUNTIMES:
@@ -1230,7 +1244,13 @@ class TurnManager:
         finally:
             s._lifecycle_lock.release()
 
-    async def steer_turn_end_holds(self, backend, reason: str) -> int:
+    async def steer_turn_end_holds(
+        self,
+        backend,
+        reason: str,
+        *,
+        trigger_provenance: MessageProvenance | None = None,
+    ) -> int:
         """Steer every held row into the running turn as one block; the caller holds the
         lifecycle lock. A failure leaves the rows for the turn end."""
         from app import mailbox
@@ -1250,29 +1270,68 @@ class TurnManager:
             return 0
         turn_id = getattr(backend, "active_turn_id", None)
         turn_id = turn_id if isinstance(turn_id, str) and turn_id else None
+        rendered = _render_mailbox(_owner_first(held))
+        deferred_acp_ack = (
+            s.backend_type == "antigravity"
+            and isinstance(getattr(backend, "_steer_queue", None), list)
+        )
+        acked = False
+
+        def _ack_held() -> None:
+            nonlocal acked
+            if acked:
+                return
+            acked = True
+            plain = [m for m in held if m["provenance"].subtype == "codex_turn_end_hold"]
+            receipts = [m for m in held if m not in plain]
+            try:
+                if s.backend_type == "codex" and plain and turn_id:
+                    mailbox.hold_as_codex_steer_backup([m["id"] for m in plain], turn_id)
+                elif plain:
+                    receipts = held
+                self.complete_mailbox(receipts, ("steer", turn_id, False))
+            except Exception as error:
+                # The turn has the text; an expired claim re-sends it (at least once).
+                s._log("error", f"mailbox: steered held messages not acknowledged: {_err(error)}")
+
+        if s.backend_type == "antigravity":
+            flush_prov = trigger_provenance or held[0]["provenance"]
+            payload: object = InjectedMessage(rendered, flush_prov, "")
+        else:
+            payload = rendered
+        send_kwargs: dict = {"on_submitted": _ack_held} if deferred_acp_ack else {}
         try:
             from app.restart_drain import admit_execution
 
             admit_execution(s, kind="substep")
             s._exclude_skillcache_turn("steered")
-            await backend.send(_render_mailbox(_owner_first(held)))
+            await backend.send(payload, **send_kwargs)
         except BaseException as error:
-            mailbox.release_claim([m["id"] for m in held])
+            if not acked:
+                mailbox.release_claim([m["id"] for m in held])
             if not isinstance(error, Exception):
                 raise
             s._log("error", f"mailbox: held messages stay for the turn end: {_err(error)}")
             return 0
-        plain = [m for m in held if m["provenance"].subtype == "codex_turn_end_hold"]
-        receipts = [m for m in held if m not in plain]
-        try:
-            if plain and turn_id:
-                mailbox.hold_as_codex_steer_backup([m["id"] for m in plain], turn_id)
-            elif plain:
-                receipts = held
-            self.complete_mailbox(receipts, ("steer", turn_id, False))
-        except Exception as error:
-            # The turn has the text; an expired claim re-sends it (at least once).
-            s._log("error", f"mailbox: steered held messages not acknowledged: {_err(error)}")
+        if deferred_acp_ack:
+            steer_fut = getattr(backend, "_submission", None)
+            if not acked and isinstance(steer_fut, asyncio.Future):
+                held_ids = [m["id"] for m in held]
+
+                def _release_on_unsubmitted(fut: asyncio.Future) -> None:
+                    if acked:
+                        return
+                    if fut.cancelled() or fut.exception() is not None:
+                        try:
+                            mailbox.release_claim(held_ids)
+                        except Exception:
+                            pass
+
+                steer_fut.add_done_callback(_release_on_unsubmitted)
+            elif not acked:
+                _ack_held()
+        else:
+            _ack_held()
         s._log("status", f"mailbox: {len(held)} held message(s) steered into the "
                          f"running turn ({reason})")
         return len(held)
