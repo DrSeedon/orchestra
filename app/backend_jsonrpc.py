@@ -12,9 +12,10 @@ liveness. Семантику (что за события, как их конве
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
-from typing import Optional
+from typing import Any, Optional
 
 
 class JsonRpcStdioTransport:
@@ -34,6 +35,7 @@ class JsonRpcStdioTransport:
     _owned_reader: Optional[asyncio.StreamReader] = None
     _owned_writer: Optional[asyncio.StreamWriter] = None
     _owned_read_transport = None
+    _remote_proc: Any = None
 
     @property
     def _out(self) -> Optional[asyncio.StreamReader]:
@@ -49,13 +51,37 @@ class JsonRpcStdioTransport:
 
     @property
     def is_alive(self) -> bool:
+        if self._remote_proc is not None:
+            return not getattr(self._remote_proc, "_detached", False) and self._remote_proc.returncode is None
         return self._proc is not None and self._proc.returncode is None
-
 
     @property
     def pid(self) -> Optional[int]:
         """PID of this generation's child process."""
+        if self._remote_proc is not None:
+            return self._remote_proc.pid or None
         return self._proc.pid if self._proc is not None else None
+
+    def attach_runner_process(self, remote_proc: Any) -> None:
+        """Bind a runner-hosted `RemoteProcess` onto this JSON-RPC transport (zero engine duplication)."""
+        self._remote_proc = remote_proc
+        self._proc = remote_proc
+        self._owned_reader = remote_proc.stdout
+        self._owned_writer = remote_proc.stdin
+        self._owned_read_transport = None
+
+    async def detach_runner_process(self) -> None:
+        """Detach the runner-hosted `RemoteProcess` cleanly without killing the remote CLI."""
+        remote = self._remote_proc
+        self._remote_proc = None
+        if self._proc is remote:
+            self._proc = None
+        if remote is not None:
+            if self._owned_reader is remote.stdout:
+                self._owned_reader = None
+            if self._owned_writer is remote.stdin:
+                self._owned_writer = None
+            await remote.detach()
 
 
     @staticmethod
@@ -114,6 +140,11 @@ class JsonRpcStdioTransport:
         self._owned_writer = None
         self._owned_reader = None
         self._owned_read_transport = None
+        if self._remote_proc is not None:
+            if writer is not None:
+                with contextlib.suppress(Exception):
+                    writer.close()
+            return
         if writer is not None:
             with contextlib.suppress(Exception):
                 writer.close()
@@ -124,7 +155,7 @@ class JsonRpcStdioTransport:
             await asyncio.sleep(0)
 
 
-    async def _request(self, method: str, params: dict | None) -> dict:
+    async def _request(self, method: str, params: dict | None, *, command_id: str | None = None) -> dict:
         if self._in is None or not self.is_alive:
             raise RuntimeError(f"{self.RUNTIME_LABEL} is not running")
         self._request_seq += 1
@@ -132,21 +163,27 @@ class JsonRpcStdioTransport:
         future = asyncio.get_running_loop().create_future()
         self._pending_requests[request_id] = future
         try:
-            await self._write(self._envelope({"method": method, "id": request_id,
-                                              "params": params}))
+            await self._write(
+                self._envelope({"method": method, "id": request_id, "params": params}),
+                command_id=command_id,
+            )
             result = await future
             return result if isinstance(result, dict) else {}
         finally:
             self._pending_requests.pop(request_id, None)
 
-    async def _notify(self, method: str, params: dict) -> None:
-        await self._write(self._envelope({"method": method, "params": params}))
+    async def _notify(self, method: str, params: dict, *, command_id: str | None = None) -> None:
+        await self._write(self._envelope({"method": method, "params": params}), command_id=command_id)
 
-    async def _write(self, payload: dict) -> None:
+    async def _write(self, payload: dict, *, command_id: str | None = None) -> None:
+        encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
+        if self._remote_proc is not None:
+            async with self._write_lock:
+                await self._remote_proc.write(encoded, command_id=command_id)
+            return
         stream = self._in
         if stream is None:
             raise RuntimeError(f"{self.RUNTIME_LABEL} stdin is unavailable")
-        encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
         async with self._write_lock:
             stream.write(encoded)
             await stream.drain()
@@ -203,3 +240,83 @@ def process_start_time(pid: int) -> int:
         return int(tail[19]) if len(tail) > 19 else 0
     except (ValueError, IndexError):
         return 0
+
+
+RUNNER_DURABLE_EVENT_TYPES = frozenset({
+    "text", "thinking", "tool_use", "tool_update", "tool_result",
+})
+
+RUNNER_REPLAY_SKIP_EVENT_TYPES = frozenset({
+    "text", "thinking", "tool_use", "tool_update", "tool_result",
+    "status", "warning", "error", "plan", "review", "policy_violation", "file_change",
+})
+
+
+def runner_frame_payload_hash(message: dict, raw_sha256: str | None = None) -> str:
+    """Return a stable SHA-256 digest for a runner JSON-RPC frame receipt."""
+    if isinstance(raw_sha256, str) and raw_sha256.strip():
+        return raw_sha256.strip()
+    clean = {k: v for k, v in message.items() if k != "_runner_meta"}
+    canonical = json.dumps(clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def runner_event_to_log_kwargs(app_session_id: str, event: Any, rt_event_id: str) -> dict | None:
+    """Convert a durable AgentEvent into `db.commit_runtime_event_receipt` log_kwargs."""
+    if not app_session_id or not rt_event_id:
+        return None
+    meta = event.metadata or {}
+    if meta.get("subagent_id"):
+        return None
+    tool_use_id = str(meta.get("tool_use_id") or "")
+    tool_name = str(meta.get("tool_name") or "")
+    if event.type == "text":
+        return {
+            "session_id": app_session_id,
+            "type": "text",
+            "content": event.content,
+            "event_id": rt_event_id,
+        }
+    if event.type == "thinking":
+        return {
+            "session_id": app_session_id,
+            "type": "thinking",
+            "content": event.content,
+            "event_id": rt_event_id,
+        }
+    if event.type == "tool_use":
+        return {
+            "session_id": app_session_id,
+            "type": "tool",
+            "content": event.content,
+            "event_id": rt_event_id,
+            "tool_use_id": tool_use_id or None,
+            "tool_name": tool_name or None,
+            "tool_raw_input": meta.get("raw_input"),
+            "tool_is_error": False,
+        }
+    if event.type == "tool_update":
+        return {
+            "session_id": app_session_id,
+            "type": "tool_update",
+            "content": event.content,
+            "event_id": rt_event_id,
+            "tool_use_id": tool_use_id or None,
+            "tool_name": tool_name or None,
+            "tool_raw_input": meta.get("raw_input"),
+        }
+    if event.type == "tool_result":
+        raw_res_meta = meta.get("raw_input")
+        if meta.get("raw_diffs"):
+            raw_res_meta = {"diffs": meta["raw_diffs"]}
+        return {
+            "session_id": app_session_id,
+            "type": "tool_result",
+            "content": event.content,
+            "event_id": rt_event_id,
+            "tool_use_id": tool_use_id or None,
+            "tool_name": tool_name or None,
+            "tool_raw_input": raw_res_meta,
+            "tool_is_error": bool(meta.get("is_error")),
+        }
+    return None

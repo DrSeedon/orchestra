@@ -8,12 +8,21 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import tempfile
+import time
 import uuid
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Callable, Optional
 
-from app.backend_jsonrpc import JsonRpcStdioTransport, bounded_tool_arguments
+from app.backend_jsonrpc import (
+    JsonRpcStdioTransport,
+    RUNNER_DURABLE_EVENT_TYPES,
+    RUNNER_REPLAY_SKIP_EVENT_TYPES,
+    bounded_tool_arguments,
+    runner_event_to_log_kwargs,
+    runner_frame_payload_hash,
+)
 from app.events import AgentEvent
 from app.runtime_history import build_model_visible_manifest
 from app.usage_contract import AggregateUsage, TurnUsage, current_context
@@ -357,10 +366,351 @@ class GrokBackend(JsonRpcStdioTransport):
         self._mcp_loaded_total: int | None = None
         self._mcp_ready: asyncio.Event | None = None
         self._mcp_status_changed: asyncio.Event | None = None
+        # PR-3C1 runner-hosted execution & TurnAdopter state
+        self.app_session_id: str = str(
+            (self._mcp_servers.get("orchestra", {}).get("env") or {}).get("ORCHESTRA_SESSION_ID")
+            or self._mcp_env.get("ORCHESTRA_SESSION_ID")
+            or ""
+        )
+        self._attachment_hook: Callable | None = None
+        self._detached: bool = False
+        self._recycle_after_turn: bool = False
+        self._active_runner_turn_id: str | None = None
+        self._active_runner_command_id: str | None = None
+        self._active_runner_rpc_id: int | None = None
+        self._adopted_start_rpc_id: int | None = None
+        self._active_runner_deadline_at: float | None = None
+        self._last_seen_seq: int = 0
+        self._last_durable_seq: int = 0
+        self._segment_start_seq: int | None = None
+        self._pending_runner_ack: tuple[str, int, str | None] | None = None
+        self._has_db_session: bool = False
+        self._runner_socket_override: str | None = None
 
     @property
     def session_id(self) -> Optional[str]:
         return self._session_id
+
+    @property
+    def runner_proc_id(self) -> str | None:
+        return self._remote_proc.proc_id if self._remote_proc is not None else None
+
+    @property
+    def has_pending_step_ack(self) -> bool:
+        return self._pending_runner_ack is not None
+
+    def set_attachment_hook(self, hook: Callable | None) -> None:
+        self._attachment_hook = hook
+
+    def _use_runner(self) -> bool:
+        from app.runner_client import runner_runtime_enabled
+
+        return runner_runtime_enabled("grok")
+
+    def _refresh_has_db_session(self) -> bool:
+        if not self.app_session_id:
+            return False
+        try:
+            from app import db
+
+            return db.get_session(self.app_session_id) is not None
+        except Exception:
+            return False
+
+    def _build_attachment_payload(self, *, after_seq: int | None = None) -> dict:
+        remote = self._remote_proc
+        eff_seq = self._last_durable_seq if after_seq is None else max(0, int(after_seq))
+        return {
+            "backend_type": "grok",
+            "proc_id": remote.proc_id if remote is not None else "",
+            "turn_id": self._active_runner_turn_id or "",
+            "command_id": self._active_runner_command_id or "",
+            "provider_rpc_id": self._active_runner_rpc_id,
+            "session_id": self._session_id or "",
+            "thread_id": self._session_id or "",
+            "after_seq": eff_seq,
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
+            "pending_usage": dict(self._pending_usage) if self._pending_usage else {},
+            "tool_names": dict(self._tool_names) if self._tool_names else {},
+            "instance_id": getattr(remote.client, "instance_id", None) if remote is not None else "",
+            "socket_path": str(remote.client.socket_path) if remote is not None else "",
+            "deadline_at": self._active_runner_deadline_at,
+        }
+
+    def _notify_attachment(
+        self,
+        action: str,
+        *,
+        turn_ref: str,
+        phase: str = "",
+        payload: dict | None = None,
+    ) -> None:
+        if not turn_ref:
+            return
+        if self._attachment_hook is not None:
+            try:
+                self._attachment_hook(
+                    action,
+                    runtime_kind="runner_jsonrpc",
+                    turn_ref=turn_ref,
+                    phase=phase,
+                    payload=payload or {},
+                )
+            except Exception as exc:
+                logger.warning("Grok runner attachment hook %s failed: %s", action, exc)
+            return
+        if not self.app_session_id:
+            return
+        try:
+            from app.db import runtime_attachment_delete, runtime_attachment_upsert
+
+            if action == "upsert":
+                runtime_attachment_upsert(
+                    self.app_session_id, "runner_jsonrpc", turn_ref, phase, payload or {}
+                )
+            elif action == "clear":
+                runtime_attachment_delete(self.app_session_id, turn_ref=turn_ref)
+        except sqlite3.OperationalError:
+            pass
+        except Exception as exc:
+            logger.warning("Grok runner attachment %s failed: %s", action, exc)
+
+    def survives_restart(self, *, target: str = "web") -> bool:
+        """Return True ONLY when this Grok turn is runner-hosted and safely detachable."""
+        if target != "web":
+            return False
+        if not self._use_runner():
+            return False
+        if self._remote_proc is None or self._detached:
+            return False
+        if not self._active_runner_turn_id:
+            return False
+        return bool(self._active_prompts > 0 and self.is_alive)
+
+    async def ack_committed_step(self) -> None:
+        """Send `turn/ack` to orchestra-runner strictly AFTER SQLite logs & usage commit."""
+        pending = self._pending_runner_ack
+        self._pending_runner_ack = None
+        if pending is None:
+            return
+        turn_ref, seq, terminal_digest = pending
+        remote = self._remote_proc
+        if remote is not None and not self._detached:
+            try:
+                await remote.ack(seq, turn_id=turn_ref, terminal_digest=terminal_digest)
+            except Exception as exc:
+                logger.warning("Grok runner turn/ack failed for %s: %s", turn_ref, exc)
+        self._notify_attachment("clear", turn_ref=turn_ref)
+        if self._active_runner_turn_id == turn_ref:
+            self._active_runner_turn_id = None
+            self._active_runner_command_id = None
+            self._active_runner_rpc_id = None
+            self._adopted_start_rpc_id = None
+            self._active_runner_deadline_at = None
+            self._segment_start_seq = None
+
+    async def detach(self) -> bool:
+        """Detach runner subscription cleanly WITHOUT killing the remote Grok CLI process."""
+        if self._detached:
+            return True
+        if not self.survives_restart(target="web"):
+            return False
+        self._detached = True
+        self._disconnecting = True
+        turn_ref = self._active_runner_turn_id or ""
+        if turn_ref:
+            self._notify_attachment(
+                "upsert",
+                turn_ref=turn_ref,
+                phase="detached",
+                payload=self._build_attachment_payload(after_seq=self._last_durable_seq),
+            )
+        self._pending_runner_ack = None
+        await self.detach_runner_process()
+        tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None and not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for future in self._pending_requests.values():
+            if not future.done():
+                future.set_exception(RuntimeError("Grok backend detached for web restart"))
+        self._pending_requests.clear()
+        self._reader_task = None
+        self._stderr_task = None
+        self._notifications.put_nowait({"method": "_detached"})
+        return True
+
+    async def reattach_turn_from_runner(
+        self,
+        attachment: dict,
+        *,
+        after_seq: int | None = None,
+        probe_timeout_s: float = 3.0,
+    ) -> dict:
+        """Adopt a live or terminal-unacked Grok turn hosted on `orchestra-runner.service`."""
+        from app.runner_client import (
+            RemoteProcess,
+            RunnerError,
+            get_shared_runner_client,
+        )
+
+        if not isinstance(attachment, dict):
+            return {"reattached": False, "status": "invalid_attachment"}
+        raw_payload = attachment.get("payload")
+        if isinstance(raw_payload, dict):
+            payload = dict(raw_payload)
+        else:
+            try:
+                parsed = json.loads(attachment.get("payload_json") or "{}")
+                payload = parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                payload = {}
+
+        turn_id = str(payload.get("turn_id") or attachment.get("turn_ref") or "").strip()
+        proc_id = str(payload.get("proc_id") or "").strip()
+        if not turn_id or not proc_id:
+            return {"reattached": False, "status": "invalid_attachment"}
+
+        app_sid = str(attachment.get("session_id") or self.app_session_id or "").strip()
+        if app_sid and not self.app_session_id:
+            self.app_session_id = app_sid
+        expected_instance_id = str(payload.get("instance_id") or "").strip()
+        socket_override = str(payload.get("socket_path") or "").strip() or self._runner_socket_override
+
+        if after_seq is not None:
+            effective_after_seq = max(0, int(after_seq))
+        elif payload.get("after_seq") is not None:
+            effective_after_seq = max(0, int(payload["after_seq"]))
+        else:
+            effective_after_seq = 0
+
+        budget = max(0.05, float(probe_timeout_s))
+        client = get_shared_runner_client(socket_override)
+        try:
+            await asyncio.wait_for(client.connect(timeout_s=budget), timeout=budget)
+            active_turns_resp = await asyncio.wait_for(
+                client.turn_list_active(timeout_s=budget), timeout=budget
+            )
+            procs_resp = await asyncio.wait_for(client.proc_list(timeout_s=budget), timeout=budget)
+        except (TimeoutError, RunnerError, OSError) as exc:
+            return {"reattached": False, "status": "runner_unavailable", "error": str(exc)}
+
+        runner_instance_id = str(
+            active_turns_resp.get("instance_id") or getattr(client, "instance_id", "") or ""
+        )
+        turn_entry = next(
+            (
+                t for t in (active_turns_resp.get("turns") or [])
+                if isinstance(t, dict) and str(t.get("turn_id") or "") == turn_id
+            ),
+            None,
+        )
+        if turn_entry is None:
+            reason = (
+                "runner_restarted"
+                if (expected_instance_id and runner_instance_id and expected_instance_id != runner_instance_id)
+                else "not_in_list_active"
+            )
+            return {"reattached": False, "status": "absent", "reason": reason}
+        if turn_entry.get("spool_gap"):
+            return {
+                "reattached": False,
+                "status": "absent",
+                "reason": f"spool_gap:{turn_entry.get('gap_reason') or 'unknown'}",
+            }
+
+        proc_entry = next(
+            (
+                p for p in (procs_resp.get("procs") or [])
+                if isinstance(p, dict) and str(p.get("proc_id") or "") == proc_id
+            ),
+            None,
+        )
+        proc_pid = int((proc_entry or {}).get("pid") or 0)
+
+        self._notifications = asyncio.Queue()
+        self._pending_requests = {}
+        self._disconnecting = False
+        self._detached = False
+        self._last_stderr = ""
+        self._message_buf.clear()
+        self._thought_buf.clear()
+        self._segment_start_seq = None
+        self._completed_prompts.clear()
+
+        native_sid = str(payload.get("session_id") or payload.get("thread_id") or self._session_id or "").strip()
+        if native_sid:
+            self._session_id = native_sid
+        raw_rpc_id = payload.get("provider_rpc_id")
+        rpc_id = int(raw_rpc_id) if isinstance(raw_rpc_id, int) and not isinstance(raw_rpc_id, bool) else None
+        self._active_runner_rpc_id = rpc_id
+        self._adopted_start_rpc_id = rpc_id
+        self._request_seq = max(self._request_seq, (rpc_id or 0) + 1000)
+        self._active_runner_turn_id = turn_id
+        self._active_runner_command_id = str(payload.get("command_id") or "") or None
+        self._active_runner_deadline_at = payload.get("deadline_at")
+        saved_usage = payload.get("pending_usage")
+        self._pending_usage = dict(saved_usage) if isinstance(saved_usage, dict) else {}
+        saved_tools = payload.get("tool_names")
+        self._tool_names = (
+            {str(k): str(v) for k, v in saved_tools.items()}
+            if isinstance(saved_tools, dict)
+            else {}
+        )
+        self._active_prompts = 1
+        self._queue_depth = 0
+        self._last_seen_seq = effective_after_seq
+        self._last_durable_seq = effective_after_seq
+        self._pending_runner_ack = None
+        self._recycle_after_turn = True
+        self._runner_socket_override = socket_override
+        self._has_db_session = self._refresh_has_db_session()
+
+        try:
+            remote_proc = await asyncio.wait_for(
+                RemoteProcess.attach(
+                    client,
+                    proc_id=proc_id,
+                    turn_id=turn_id,
+                    after_seq=effective_after_seq,
+                    pid=proc_pid,
+                    stream_limit=16 * 1024 * 1024,
+                    timeout_s=budget,
+                ),
+                timeout=budget,
+            )
+        except (TimeoutError, RunnerError, OSError) as exc:
+            self._active_runner_turn_id = None
+            self._active_prompts = 0
+            return {"reattached": False, "status": "attach_failed", "error": str(exc)}
+
+        if remote_proc.spool_gap:
+            await remote_proc.detach()
+            self._active_runner_turn_id = None
+            self._active_prompts = 0
+            return {
+                "reattached": False,
+                "status": "absent",
+                "reason": f"spool_gap:{remote_proc.gap_reason or 'unknown'}",
+            }
+
+        self.attach_runner_process(remote_proc)
+        self._reader_task = asyncio.create_task(self._read_stdout())
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
+        return {
+            "reattached": True,
+            "proc_id": proc_id,
+            "turn_id": turn_id,
+            "backend_type": "grok",
+            "session_id": self._session_id or "",
+            "thread_id": self._session_id or "",
+            "after_seq": effective_after_seq,
+            "phase": "active",
+            "instance_id": runner_instance_id,
+            "socket_path": str(client.socket_path),
+        }
 
 
     async def retarget_model(self, model: str) -> None:
@@ -402,6 +752,17 @@ class GrokBackend(JsonRpcStdioTransport):
             await self.disconnect()
         self._notifications = asyncio.Queue()
         self._disconnecting = False
+        self._detached = False
+        self._recycle_after_turn = False
+        self._active_runner_turn_id = None
+        self._active_runner_command_id = None
+        self._active_runner_rpc_id = None
+        self._adopted_start_rpc_id = None
+        self._active_runner_deadline_at = None
+        self._last_seen_seq = 0
+        self._last_durable_seq = 0
+        self._segment_start_seq = None
+        self._pending_runner_ack = None
         self._last_stderr = ""
         self._active_prompts = 0
         self._queue_depth = 0
@@ -446,41 +807,61 @@ class GrokBackend(JsonRpcStdioTransport):
         # Keep ACP permission requests enabled so shell commands reach the guard first.
         cmd += ["stdio"]
 
-        # СВОИ пайпы, а не выпрошенные у asyncio (#230 T6). Дескриптор, полученный из
-        # транспорта через `get_extra_info`, отдать в systemd можно, а принять обратно — нет:
-        # проба `kill -9` получила `Pipe transport is only for pipes, sockets and character
-        # devices`, агент остался без читателя и умер. То есть публикация «срабатывала»,
-        # ничего не защищая.
-        child_stdin, child_stdout, our_stdin, our_stdout = self.new_child_pipes()
-        try:
-            from app.agent_cgroups import agent_process_options
+        if self._use_runner():
+            from app.runner_client import RemoteProcess, get_shared_runner_client, sanitize_runner_id
 
-            self._proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=child_stdin,
-                stdout=child_stdout,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._build_env(),
-                cwd=self.cwd,
-                # Codex hit asyncio's default 64KB StreamReader cap on long JSONL lines.
-                limit=16 * 1024 * 1024,
-                **agent_process_options(self._is_orchestrator),
+            client = get_shared_runner_client(self._runner_socket_override)
+            proc_id = sanitize_runner_id(
+                f"grok-{(self.app_session_id or 'anon')[:12]}-{uuid.uuid4().hex[:12]}",
+                prefix="grok",
             )
-        except BaseException:
-            for fd in (child_stdin, child_stdout, our_stdin, our_stdout):
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            raise
-        # Владение переходит в МОМЕНТ ВЫЗОВА, а не по его успеху: при частичной привязке один
-        # из концов уже принадлежит живому транспорту, и очистка не различит, какой именно.
-        attach_in, attach_out = our_stdin, our_stdout
-        our_stdin = our_stdout = None
-        await self.attach_owned_pipes(attach_in, attach_out, limit=16 * 1024 * 1024)
-        # Свои копии ДЕТСКИХ концов закрываем только теперь: пока они открыты, CLI никогда не
-        # увидит EOF. Закрытие ПОСЛЕ привязки означает, что при её сбое они останутся в руках,
-        # и CLI умрёт на EOF, а не повиснет на пайпе, который никто не читает.
-        os.close(child_stdin)
-        os.close(child_stdout)
+            cgroup_leaf = "orchestrators" if self._is_orchestrator else "agents/workers"
+            remote_proc = await RemoteProcess.spawn(
+                client,
+                proc_id=proc_id,
+                cmd=cmd,
+                cwd=self.cwd,
+                env=self._build_env(),
+                cgroup_leaf=cgroup_leaf,
+                stream_limit=16 * 1024 * 1024,
+            )
+            self.attach_runner_process(remote_proc)
+        else:
+            # СВОИ пайпы, а не выпрошенные у asyncio (#230 T6). Дескриптор, полученный из
+            # транспорта через `get_extra_info`, отдать в systemd можно, а принять обратно — нет:
+            # проба `kill -9` получила `Pipe transport is only for pipes, sockets and character
+            # devices`, агент остался без читателя и умер. То есть публикация «срабатывала»,
+            # ничего не защищая.
+            child_stdin, child_stdout, our_stdin, our_stdout = self.new_child_pipes()
+            try:
+                from app.agent_cgroups import agent_process_options
+
+                self._proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=child_stdin,
+                    stdout=child_stdout,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=self._build_env(),
+                    cwd=self.cwd,
+                    # Codex hit asyncio's default 64KB StreamReader cap on long JSONL lines.
+                    limit=16 * 1024 * 1024,
+                    **agent_process_options(self._is_orchestrator),
+                )
+            except BaseException:
+                for fd in (child_stdin, child_stdout, our_stdin, our_stdout):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                raise
+            # Владение переходит в МОМЕНТ ВЫЗОВА, а не по его успеху: при частичной привязке один
+            # из концов уже принадлежит живому транспорту, и очистка не различит, какой именно.
+            attach_in, attach_out = our_stdin, our_stdout
+            our_stdin = our_stdout = None
+            await self.attach_owned_pipes(attach_in, attach_out, limit=16 * 1024 * 1024)
+            # Свои копии ДЕТСКИХ концов закрываем только теперь: пока они открыты, CLI никогда не
+            # увидит EOF. Закрытие ПОСЛЕ привязки означает, что при её сбое они останутся в руках,
+            # и CLI умрёт на EOF, а не повиснет на пайпе, который никто не читает.
+            os.close(child_stdin)
+            os.close(child_stdout)
         self._reader_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._drain_stderr())
         try:
@@ -703,10 +1084,92 @@ class GrokBackend(JsonRpcStdioTransport):
         if not self._relay_spec:
             await verify_provider_egress("grok")
             record_provider_activity("grok")
-        if not self.is_alive:
+        if self._recycle_after_turn and self._active_prompts <= 0:
+            self._recycle_after_turn = False
+            await self.disconnect()
+            await self.connect()
+        elif not self.is_alive:
             await self.connect()
         if not self._session_id:
             raise RuntimeError("Grok session is not initialized")
+        if self._remote_proc is not None and self._active_prompts <= 0:
+            from app.runner_client import runner_turn_deadline_s, sanitize_runner_id
+
+            self._request_seq += 1
+            request_id = self._request_seq
+            runner_turn_id = sanitize_runner_id(
+                f"grok-{(self.app_session_id or 'anon')[:12]}-{uuid.uuid4().hex[:12]}",
+                prefix="grok",
+            )
+            cmd_id = sanitize_runner_id(f"start-{runner_turn_id}", prefix="start")
+            deadline_at = time.time() + runner_turn_deadline_s()
+            self._active_runner_turn_id = runner_turn_id
+            self._active_runner_command_id = cmd_id
+            self._active_runner_rpc_id = request_id
+            self._adopted_start_rpc_id = None
+            self._active_runner_deadline_at = deadline_at
+            self._last_seen_seq = 0
+            self._last_durable_seq = 0
+            self._segment_start_seq = None
+            self._pending_runner_ack = None
+            self._has_db_session = self._refresh_has_db_session()
+            self._notify_attachment(
+                "upsert",
+                turn_ref=runner_turn_id,
+                phase="starting",
+                payload=self._build_attachment_payload(after_seq=0),
+            )
+            future = asyncio.get_running_loop().create_future()
+            self._pending_requests[request_id] = future
+            prompt_payload = self._envelope({
+                "method": "session/prompt",
+                "id": request_id,
+                "params": {
+                    "sessionId": self._session_id,
+                    "prompt": [{"type": "text", "text": message}],
+                },
+            })
+            stdin_frame = (json.dumps(prompt_payload, ensure_ascii=False) + "\n").encode()
+            from app.runner_client import RunnerRpcError, RunnerUnavailableError
+
+            try:
+                async with self._write_lock:
+                    await self._remote_proc.begin_turn(
+                        turn_id=runner_turn_id,
+                        command_id=cmd_id,
+                        stdin_frame=stdin_frame,
+                        deadline_at=deadline_at,
+                    )
+            except BaseException as exc:
+                self._pending_requests.pop(request_id, None)
+                if not self._detached and isinstance(
+                    exc, (GrokProtocolError, RunnerUnavailableError, RunnerRpcError)
+                ):
+                    self._notify_attachment("clear", turn_ref=runner_turn_id)
+                    if self._active_runner_turn_id == runner_turn_id:
+                        self._active_runner_turn_id = None
+                        self._active_runner_command_id = None
+                        self._active_runner_rpc_id = None
+                        self._active_runner_deadline_at = None
+                raise
+            self._active_prompts += 1
+            self._notify_attachment(
+                "upsert",
+                turn_ref=runner_turn_id,
+                phase="active",
+                payload=self._build_attachment_payload(after_seq=0),
+            )
+
+            async def _await_prompt_future(req_id: int, fut: asyncio.Future) -> dict:
+                try:
+                    res = await fut
+                    return res if isinstance(res, dict) else {}
+                finally:
+                    self._pending_requests.pop(req_id, None)
+
+            task = asyncio.create_task(_await_prompt_future(request_id, future))
+            task.add_done_callback(self._on_prompt_settled)
+            return
         self._active_prompts += 1
         # Fire without awaiting: the session/prompt response only resolves when that turn
         # ENDS, so awaiting here would block the caller for the whole turn.
@@ -755,11 +1218,27 @@ class GrokBackend(JsonRpcStdioTransport):
                         {"activity": "waiting", "item_id": self._session_id or ""},
                     )
                     continue
+                if message.get("method") == "_detached":
+                    return
                 params = message.get("params") or {}
                 session_id = params.get("sessionId")
                 if session_id and self._session_id and session_id != self._session_id:
                     continue
-                for event in self._convert(message):
+                had_open_buf = bool(self._message_buf or self._thought_buf)
+                converted = self._convert(message)
+                has_open_buf = bool(self._message_buf or self._thought_buf)
+                runner_meta = message.get("_runner_meta")
+                if isinstance(runner_meta, dict):
+                    r_seq = int(runner_meta.get("seq") or 0)
+                    if not had_open_buf and has_open_buf and r_seq > 0:
+                        self._segment_start_seq = r_seq
+                    elif not has_open_buf:
+                        self._segment_start_seq = None
+                if isinstance(runner_meta, dict) and self._active_runner_turn_id:
+                    converted = await self._commit_runner_events(runner_meta, converted, message)
+                elif message.get("method") == "_process/exited" and self._active_runner_turn_id:
+                    converted = self._tag_runner_terminal_events(converted)
+                for event in converted:
                     yield event
                 if message.get("method") == "_process/exited":
                     return
@@ -769,6 +1248,112 @@ class GrokBackend(JsonRpcStdioTransport):
                     return
         finally:
             self._events_active = False
+            if not self._detached and self.has_pending_step_ack:
+                await self.ack_committed_step()
+
+    def _tag_runner_terminal_events(self, events: list[AgentEvent]) -> list[AgentEvent]:
+        turn_ref = self._active_runner_turn_id or ""
+        if not turn_ref:
+            return events
+        for ev in events:
+            if ev.type == "turn_end":
+                ev.metadata["event_id"] = f"rt:runner:{turn_ref}:turn_end"
+                ev.metadata["runtime_turn_ref"] = f"rt:runner:{turn_ref}"
+                self._pending_runner_ack = (
+                    turn_ref,
+                    max(
+                        self._last_seen_seq,
+                        getattr(self._remote_proc, "last_seen_seq", 0) or 0,
+                    ),
+                    getattr(self._remote_proc, "terminal_digest", None),
+                )
+        return events
+
+    async def _commit_runner_events(
+        self,
+        runner_meta: dict,
+        events: list[AgentEvent],
+        raw_message: dict,
+    ) -> list[AgentEvent]:
+        from app import db
+
+        turn_ref = str(runner_meta.get("turn_id") or self._active_runner_turn_id or "")
+        seq = int(runner_meta.get("seq") or 0)
+        if not turn_ref or seq <= 0:
+            return events
+        if seq > self._last_seen_seq:
+            self._last_seen_seq = seq
+
+        self._tag_runner_terminal_events(events)
+        payload_hash = runner_frame_payload_hash(raw_message, runner_meta.get("sha256"))
+        event_id = f"rt:runner:{turn_ref}:{seq}"
+
+        durable_events = [
+            ev for ev in events
+            if ev.type in RUNNER_DURABLE_EVENT_TYPES and not (ev.metadata or {}).get("subagent_id")
+        ]
+        log_entries: list[dict] = []
+        committed_events: list[AgentEvent] = []
+        for idx, ev in enumerate(durable_events):
+            rt_eid = event_id if idx == 0 else f"{event_id}:{idx}"
+            ev.metadata["rt_event_id"] = rt_eid
+            entry = runner_event_to_log_kwargs(self.app_session_id, ev, rt_eid)
+            if entry is not None:
+                log_entries.append(entry)
+                committed_events.append(ev)
+
+        if len(log_entries) > 1:
+            log_arg: dict | list[dict] | None = log_entries
+        elif len(log_entries) == 1:
+            log_arg = log_entries[0]
+        else:
+            log_arg = None
+
+        receipt_status = "committed"
+        try:
+            receipt = await asyncio.to_thread(
+                db.commit_runtime_event_receipt,
+                turn_ref,
+                seq,
+                event_id,
+                payload_hash,
+                log_arg,
+            )
+            receipt_status = str(receipt.get("status") or "committed")
+        except db.RuntimeReceiptConflictError:
+            raise
+        except sqlite3.OperationalError:
+            if self._has_db_session:
+                raise
+
+        prev_durable = self._last_durable_seq
+        if self._segment_start_seq is None:
+            if seq > self._last_durable_seq:
+                self._last_durable_seq = seq
+        else:
+            safe_seq = max(0, self._segment_start_seq - 1)
+            if safe_seq > self._last_durable_seq:
+                self._last_durable_seq = safe_seq
+
+        if receipt_status == "committed" and committed_events:
+            for ev in committed_events:
+                ev.metadata["rt_committed"] = True
+
+        has_turn_end = any(ev.type == "turn_end" for ev in events)
+        if self._last_durable_seq > prev_durable and not self._detached and not has_turn_end:
+            self._notify_attachment(
+                "upsert",
+                turn_ref=turn_ref,
+                phase="active",
+                payload=self._build_attachment_payload(after_seq=self._last_durable_seq),
+            )
+            if self._remote_proc is not None:
+                with contextlib.suppress(Exception):
+                    await self._remote_proc.ack(self._last_durable_seq, turn_id=turn_ref)
+
+        if receipt_status == "duplicate":
+            return [ev for ev in events if ev.type not in RUNNER_REPLAY_SKIP_EVENT_TYPES]
+        return events
 
     async def interrupt(self) -> bool:
         if not self._session_id or not self.is_alive or self._active_prompts <= 0:
@@ -783,20 +1368,25 @@ class GrokBackend(JsonRpcStdioTransport):
             return False
 
     async def disconnect(self) -> None:
+        remote = self._remote_proc
         proc = self._proc
-        if proc is None:
+        if remote is None and proc is None:
             self._cleanup_profile()
             return
         self._disconnecting = True
-        if self._active_prompts > 0 and proc.returncode is None:
+        if self._active_prompts > 0 and proc and proc.returncode is None:
             await self.interrupt()
-        if proc.returncode is None:
+        if remote is not None:
+            await remote.kill(signal="SIGTERM", grace_s=5.0)
+        elif proc and proc.returncode is None:
             proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
+        if self._active_runner_turn_id:
+            self._notify_attachment("clear", turn_ref=self._active_runner_turn_id)
         for task in (self._reader_task, self._stderr_task):
             if task and not task.done():
                 task.cancel()
@@ -804,11 +1394,20 @@ class GrokBackend(JsonRpcStdioTransport):
             if not future.done():
                 future.set_exception(RuntimeError("Grok ACP disconnected"))
         self._pending_requests.clear()
+        await self.teardown_owned_pipes()
+        self._remote_proc = None
         self._proc = None
         self._reader_task = None
         self._stderr_task = None
         self._active_prompts = 0
         self._queue_depth = 0
+        self._active_runner_turn_id = None
+        self._active_runner_command_id = None
+        self._active_runner_rpc_id = None
+        self._adopted_start_rpc_id = None
+        self._active_runner_deadline_at = None
+        self._pending_runner_ack = None
+        self._segment_start_seq = None
         self._cleanup_profile()
 
     # ── transport ──
@@ -818,11 +1417,20 @@ class GrokBackend(JsonRpcStdioTransport):
         stream = self._out
         if stream is None:
             return
+        cancelled = False
         try:
             while True:
                 raw = await stream.readline()
                 if not raw:
                     break
+                runner_meta = None
+                remote = self._remote_proc
+                if remote is not None:
+                    r_tid, r_seq, r_sha = remote.consume_stdout_line(len(raw))
+                    if r_tid and r_seq is not None and r_tid == self._active_runner_turn_id:
+                        runner_meta = {"turn_id": r_tid, "seq": r_seq, "sha256": r_sha}
+                        if r_seq > self._last_seen_seq:
+                            self._last_seen_seq = r_seq
                 try:
                     message = json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
@@ -830,7 +1438,12 @@ class GrokBackend(JsonRpcStdioTransport):
                     continue
                 request_id = message.get("id")
                 if request_id is not None and message.get("method"):
-                    await self._answer_server_request(request_id, message)
+                    resp_cmd_id = (
+                        f"srvresp-{runner_meta['turn_id']}-{runner_meta['seq']}-{request_id}"
+                        if runner_meta is not None
+                        else None
+                    )
+                    await self._answer_server_request(request_id, message, command_id=resp_cmd_id)
                     continue
                 if request_id is not None:
                     future = self._pending_requests.get(request_id)
@@ -841,6 +1454,17 @@ class GrokBackend(JsonRpcStdioTransport):
                             )
                         else:
                             future.set_result(message.get("result") or {})
+                    elif (
+                        self._adopted_start_rpc_id is not None
+                        and request_id == self._adopted_start_rpc_id
+                        and "error" in message
+                    ):
+                        err = message.get("error") or {}
+                        await self._notifications.put({
+                            "method": "_prompt/failed",
+                            "params": {"message": str(err.get("message") or "Grok prompt failed")},
+                            **({"_runner_meta": runner_meta} if runner_meta else {}),
+                        })
                     # A prompt result carries the authoritative turn end.
                     if "result" in message:
                         result = message.get("result") or {}
@@ -848,6 +1472,7 @@ class GrokBackend(JsonRpcStdioTransport):
                             await self._notifications.put({
                                 "method": "_prompt/result",
                                 "params": result,
+                                **({"_runner_meta": runner_meta} if runner_meta else {}),
                             })
                     continue
                 if message.get("method"):
@@ -860,12 +1485,17 @@ class GrokBackend(JsonRpcStdioTransport):
                     ):
                         # session/load replays prior turns; do not surface them as new events.
                         continue
+                    if runner_meta is not None:
+                        message = {**message, "_runner_meta": runner_meta}
                     await self._notifications.put(message)
         except asyncio.CancelledError:
+            cancelled = True
             return
         except Exception as exc:
             logger.exception("Grok ACP reader failed: %s", exc)
         finally:
+            if cancelled or self._detached:
+                return
             proc = self._proc
             returncode = await proc.wait() if proc is not None else None
             error = RuntimeError(f"Grok ACP agent exited with code {returncode}")
@@ -969,7 +1599,9 @@ class GrokBackend(JsonRpcStdioTransport):
                 return str(option_id)
         return None
 
-    async def _answer_server_request(self, request_id, message: dict) -> None:
+    async def _answer_server_request(
+        self, request_id, message: dict, *, command_id: str | None = None
+    ) -> None:
         """Approve permitted tool requests and reject shell-policy violations before execution.
 
         Anything else is rejected explicitly so a turn fails loudly instead of deadlocking.
@@ -1010,12 +1642,12 @@ class GrokBackend(JsonRpcStdioTransport):
                     await self._write({
                         "jsonrpc": "2.0", "id": request_id,
                         "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
-                    })
+                    }, command_id=command_id)
                 else:
                     await self._write({
                         "jsonrpc": "2.0", "id": request_id,
                         "result": {"outcome": {"outcome": "cancelled"}},
-                })
+                }, command_id=command_id)
                 return
             if is_shell:
                 option_id = self._pick_allow_once_option(params.get("options") or [])
@@ -1023,12 +1655,12 @@ class GrokBackend(JsonRpcStdioTransport):
                     await self._write({
                         "jsonrpc": "2.0", "id": request_id,
                         "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
-                    })
+                    }, command_id=command_id)
                 else:
                     await self._write({
                         "jsonrpc": "2.0", "id": request_id,
                         "result": {"outcome": {"outcome": "cancelled"}},
-                    })
+                    }, command_id=command_id)
                 return
             option_id = self._pick_allow_option(params.get("options") or [])
             if option_id is None:
@@ -1041,18 +1673,18 @@ class GrokBackend(JsonRpcStdioTransport):
                 await self._write({
                     "jsonrpc": "2.0", "id": request_id,
                     "result": {"outcome": {"outcome": "cancelled"}},
-                })
+                }, command_id=command_id)
                 return
             await self._write({
                 "jsonrpc": "2.0", "id": request_id,
                 "result": {"outcome": {"outcome": "selected", "optionId": option_id}},
-            })
+            }, command_id=command_id)
             return
         await self._write({
             "jsonrpc": "2.0", "id": request_id,
             "error": {"code": -32601,
                       "message": f"Orchestra does not implement client request {method}"},
-        })
+        }, command_id=command_id)
 
     # ── event conversion ──
 
@@ -1338,6 +1970,13 @@ class GrokBackend(JsonRpcStdioTransport):
         """
         usage = update.get("usage") or {}
         self._pending_usage = usage
+        if self._remote_proc is not None and self._active_runner_turn_id and not self._detached:
+            self._notify_attachment(
+                "upsert",
+                turn_ref=self._active_runner_turn_id,
+                phase="active",
+                payload=self._build_attachment_payload(after_seq=self._last_durable_seq),
+            )
         return []
 
     def _turn_end_event(self, ok: bool, stop_reason: str, model_error: str,
