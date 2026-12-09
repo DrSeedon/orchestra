@@ -36,6 +36,9 @@ logger = logging.getLogger("orchestra.restart_drain")
 NS_DRAIN = uuid.UUID("7f3b5c1e-8c9d-4a2b-9e6f-1a2b3c4d5e6f")
 
 VALID_DRAIN_MODES = frozenset({"graceful", "drain_then_force", "force"})
+#: Owner decision 2026-12-09 (supersedes 2026-12-05 wait_for_idle default):
+#: restarts default to immediate (`force`); `graceful` / `drain_then_force` are opt-in.
+DEFAULT_RESTART_MODE = "force"
 DEFAULT_DRAIN_TIMEOUT_S = 90
 MIN_DRAIN_TIMEOUT_S = 10
 MAX_DRAIN_TIMEOUT_S = 900
