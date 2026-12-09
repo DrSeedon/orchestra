@@ -24,6 +24,8 @@ DROPIN_DIR="/etc/systemd/system/orchestra.service.d"
 DROPIN_DST="$DROPIN_DIR/25-hub-acp-mux.conf"
 RELAY_HOME="${T3_VPS_ROOT:-/home/kesha/.local/share/t3-vps}/antigravity-home"
 RELAY_SOCK="$RELAY_HOME/.acp-mux.sock"
+SOURCE_DB="${ORCHESTRA_SOURCE_DB:-$REPO/data/orchestra.db}"
+TARGET_DB="$RELAY_HOME/.acp-mux-state.db"
 BUDGET_BACKUP="/etc/systemd/system/orchestra.service.d/.pre-hub-mux-ram.env"
 
 ORCH_NEW_MEM_HIGH="11G"
@@ -32,6 +34,10 @@ ORCH_DEFAULT_ROLLBACK_HIGH="13.9G"
 ORCH_DEFAULT_ROLLBACK_MAX="14G"
 
 MODE="${1:-}"
+NO_RESTART=0
+if [[ "${2:-}" == "--no-restart" ]]; then
+    NO_RESTART=1
+fi
 
 require_root() {
     if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
@@ -48,7 +54,8 @@ print_plan() {
   Orchestra drop-in:  $DROPIN_DST (ORCHESTRA_HUB_ACP_MUX=1)
   Relay home:         $RELAY_HOME (mode 0700, owner kesha)
   Relay mux socket:   $RELAY_SOCK
-  Private state DB:   $RELAY_HOME/.acp-mux-state.db
+  Source DB (ro):     $SOURCE_DB
+  Private state DB:   $TARGET_DB
 
   RAM re-budget (via systemctl set-property):
     orchestra.service:        14G -> MemoryHigh=$ORCH_NEW_MEM_HIGH MemoryMax=$ORCH_NEW_MEM_MAX
@@ -58,13 +65,14 @@ print_plan() {
     telegram-bot-api.service: UNTOUCHED
 
   Apply steps:
-    1. Verify $UNIT_SRC, $RELAY_HOME (0700), and orchestra-hub-tunnel.service active.
-    2. Install $UNIT_DST (0644) and record current orchestra.service RAM limits in $BUDGET_BACKUP.
-    3. systemctl set-property orchestra.service MemoryHigh=$ORCH_NEW_MEM_HIGH MemoryMax=$ORCH_NEW_MEM_MAX
-    4. systemctl daemon-reload && systemctl enable --now $UNIT_NAME (cold start, flag still 0)
-    5. Verify $UNIT_NAME active and Unix socket $RELAY_SOCK listening.
-    6. Write $DROPIN_DST (Wants=$UNIT_NAME, After=$UNIT_NAME, ORCHESTRA_HUB_ACP_MUX=1).
-    7. systemctl daemon-reload && systemctl restart orchestra.service (soft-drain via API preferred when live).
+    1. Verify $UNIT_SRC, $RELAY_HOME (0700), $SOURCE_DB, and orchestra-hub-tunnel.service active.
+    2. Migrate relay-scoped acp_profile_epochs, acp_session_bindings, and acp_mcp_credentials read-only from $SOURCE_DB into $TARGET_DB (verified readback >= source counts) before starting $UNIT_NAME.
+    3. Install $UNIT_DST (0644) and record current orchestra.service RAM limits in $BUDGET_BACKUP.
+    4. systemctl set-property orchestra.service MemoryHigh=$ORCH_NEW_MEM_HIGH MemoryMax=$ORCH_NEW_MEM_MAX
+    5. systemctl daemon-reload && systemctl enable --now $UNIT_NAME (cold start, flag still 0)
+    6. Verify $UNIT_NAME active and Unix socket $RELAY_SOCK listening.
+    7. Write $DROPIN_DST (Wants=$UNIT_NAME, After=$UNIT_NAME, ORCHESTRA_HUB_ACP_MUX=1).
+    8. systemctl daemon-reload && systemctl restart orchestra.service (skipped with --no-restart; soft-drain via API preferred when live).
 
   Instant rollback (--rollback):
     1. Remove $DROPIN_DST (instant rollback to ORCHESTRA_HUB_ACP_MUX=0).
@@ -114,6 +122,26 @@ apply_cutover() {
         exit 1
     fi
 
+    echo "[hub-mux] Stopping $UNIT_NAME if active before migrating relay ACP state..."
+    systemctl stop "$UNIT_NAME" 2>/dev/null || true
+
+    echo "[hub-mux] Migrating relay ACP state (read-only from $SOURCE_DB -> $TARGET_DB)..."
+    local mig_out
+    if command -v runuser >/dev/null 2>&1; then
+        mig_out="$(runuser -u kesha -- env PYTHONPATH="$REPO" "$REPO/.venv/bin/python" -m app.acp_mux_policy \
+            --migrate-relay-state \
+            --source-db "$SOURCE_DB" \
+            --target-db "$TARGET_DB" \
+            --relay-home "$RELAY_HOME")"
+    else
+        mig_out="$(sudo -u kesha env PYTHONPATH="$REPO" "$REPO/.venv/bin/python" -m app.acp_mux_policy \
+            --migrate-relay-state \
+            --source-db "$SOURCE_DB" \
+            --target-db "$TARGET_DB" \
+            --relay-home "$RELAY_HOME")"
+    fi
+    echo "[hub-mux] Migration verified: $mig_out"
+
     echo "[hub-mux] Installing $UNIT_DST..."
     install -m 0644 "$UNIT_SRC" "$UNIT_DST"
     mkdir -p "$DROPIN_DIR"
@@ -161,12 +189,16 @@ EOF
     chmod 0644 "$DROPIN_DST"
     systemctl daemon-reload
 
-    echo "[hub-mux] Restarting orchestra.service (personal agy-acp-mux & kesha-bot-vps untouched)..."
-    if ! systemctl restart orchestra.service || ! systemctl is-active --quiet orchestra.service; then
-        echo "[hub-mux] ERROR: orchestra.service failed after enabling ORCHESTRA_HUB_ACP_MUX=1 — rolling back!" >&2
-        journalctl -u orchestra.service -n 25 --no-pager >&2 || true
-        rollback
-        exit 1
+    if [[ "$NO_RESTART" -eq 1 ]]; then
+        echo "[hub-mux] --no-restart set: skipping systemctl restart orchestra.service (run SOFT_DRAIN restart via API)."
+    else
+        echo "[hub-mux] Restarting orchestra.service (personal agy-acp-mux & kesha-bot-vps untouched)..."
+        if ! systemctl restart orchestra.service || ! systemctl is-active --quiet orchestra.service; then
+            echo "[hub-mux] ERROR: orchestra.service failed after enabling ORCHESTRA_HUB_ACP_MUX=1 — rolling back!" >&2
+            journalctl -u orchestra.service -n 25 --no-pager >&2 || true
+            rollback
+            exit 1
+        fi
     fi
 
     echo "[hub-mux] SUCCESS!"
