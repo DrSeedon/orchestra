@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from starlette.testclient import TestClient
 
-from app import backend_antigravity, db, native_voice, transcription
+from app import acp_mux, backend_antigravity, db, native_voice, transcription
 from app.main import app as fastapi_app
 from app.models import supports_native_audio_input
 from app.routes import tg as tg_routes
@@ -21,6 +21,7 @@ class TestSupportsNativeAudioInput:
     def test_gemini_antigravity_models_and_aliases(self):
         for target in (
             "antigravity/gemini-4-neon-high",
+            "antigravity/gemini-4-neon-medium",
             "antigravity/gemini-4-carbon",
             "antigravity/gemini-4-hydrogen-high",
             "antigravity/gemini-4-argon-high",
@@ -36,6 +37,26 @@ class TestSupportsNativeAudioInput:
         ):
             assert supports_native_audio_input(target) is True, f"Expected True for {target}"
 
+    def test_hub_gemini_active_models_and_aliases(self, monkeypatch):
+        monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", raising=False)
+        for target in (
+            "hub-gemini-4-neon",
+            "hubneon",
+            "HUB-GEMINI-4-NEON",
+            "hub-gemini-4-hydrogen",
+            "hubhydrogen",
+            "  HubHydrogen  ",
+            SimpleNamespace(model="hub-gemini-4-neon"),
+            SimpleNamespace(model="hubneon"),
+            SimpleNamespace(model="hub-gemini-4-hydrogen"),
+            SimpleNamespace(model="hubhydrogen"),
+            {"model": "hub-gemini-4-neon"},
+            {"model": "hubneon"},
+            {"model": "hub-gemini-4-hydrogen"},
+            {"model": "hubhydrogen"},
+        ):
+            assert supports_native_audio_input(target) is True, f"Expected True for {target}"
+
     def test_non_gemini_and_missing_model_false(self):
         for target in (
             None,
@@ -43,12 +64,27 @@ class TestSupportsNativeAudioInput:
             SimpleNamespace(name="orch", scope="/scope"),
             SimpleNamespace(model=""),
             "gpt-6.2-sol",
+            "gpt-6-luna",
             "claude-opus-5-5",
             "agy-opus",
             "agy-sonnet",
             "agy-gptoss",
             "hubargon",
+            "hub-gemini-4-argon",
+            "hubcarbon",
+            "hub-gemini-4-carbon",
+            "hub-gpt-6.2-sol",
+            "hubsol",
+            "hub-gpt-6.2-astra",
+            "hubastra",
+            "hub-claude-opus-5-5",
+            "hubopus",
+            "hub-claude-sonnet-5-5",
+            "hubsonnet",
+            "hub-grok-4.7",
             "gemini-web",
+            SimpleNamespace(model="hub-gpt-6.2-sol"),
+            {"model": "hub-claude-opus-5-5"},
         ):
             assert supports_native_audio_input(target) is False, f"Expected False for {target}"
 
@@ -108,6 +144,51 @@ class TestBackendAntigravityInlineAudio:
         assert blocks[1]["mimeType"] == "audio/ogg"
         assert base64.b64decode(blocks[1]["data"]) == b"OggS-inline"
 
+    @pytest.mark.parametrize(
+        "hub_model,expected_underlying",
+        [
+            ("hub-gemini-4-neon", "gemini-4-neon-high"),
+            ("hub-gemini-4-hydrogen", "gemini-4-hydrogen-high"),
+        ],
+    )
+    def test_hub_gemini_direct_relay_resolves_gemini_model_and_attaches_inline_audio(
+        self, tmp_path, monkeypatch, hub_model, expected_underlying,
+    ):
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "antigravity")
+        monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        ogg = uploads / "relay-msg.ogg"
+        ogg.write_bytes(b"OggS-hub-relay-inline")
+        tag = native_voice.format_native_voice_tag(ogg, 4, source="dashboard")
+
+        ctx = SimpleNamespace(
+            model=hub_model,
+            effort=None,
+            profile="",
+            cwd=str(tmp_path),
+            system_prompt="",
+            mcp_servers={},
+            context_limit=1_000_000,
+            resume_session_id=None,
+        )
+        backend = backend_antigravity.AntigravityBackend(ctx)
+        assert backend._relay_spec is not None
+        assert backend.model == expected_underlying
+        assert backend.model.startswith("gemini-")
+        assert acp_mux.MODEL.fullmatch(backend.model) is not None
+
+        backend._owner = SimpleNamespace(capabilities={"promptCapabilities": {"audio": True}})
+        blocks = [{"type": "text", "text": tag}]
+        prompt_caps = (getattr(backend._owner, "capabilities", None) or {}).get("promptCapabilities") or {}
+        if prompt_caps.get("audio") and backend.model.startswith("gemini-"):
+            blocks.extend(native_voice.build_inline_audio_blocks(tag, uploads))
+        assert len(blocks) == 2
+        assert blocks[1]["type"] == "audio"
+        assert blocks[1]["mimeType"] == "audio/ogg"
+        assert base64.b64decode(blocks[1]["data"]) == b"OggS-hub-relay-inline"
+        acp_mux._validate_prompt(blocks)
+
 
 def _tg_msg(**extra):
     base = {
@@ -125,10 +206,19 @@ def _tg_msg(**extra):
 
 
 class TestTgBridgeNativeVoice:
-    def test_handle_voice_skips_deepgram_for_gemini(self, tmp_path):
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "agy-neon-high",
+            "antigravity/gemini-4-neon-medium",
+            "hub-gemini-4-neon",
+            "hub-gemini-4-hydrogen",
+        ],
+    )
+    def test_handle_voice_skips_deepgram_for_gemini(self, tmp_path, model):
         import app.tg_bridge as tg_bridge
 
-        session = SimpleNamespace(name="gemini-agent", scope="/scope", model="agy-neon-high")
+        session = SimpleNamespace(name="gemini-agent", scope="/scope", model=model)
         audio_file = tmp_path / "voice.ogg"
         audio_file.write_bytes(b"OggS-tg")
 
@@ -147,13 +237,60 @@ class TestTgBridgeNativeVoice:
             assert mock_name.call_args[0][1] == ".ogg"
             mock_resolve.assert_awaited_once()
             resolved_text = mock_resolve.call_args[0][1]
-            assert str(audio_file) in resolved_text
+            expected_tag = native_voice.format_native_voice_tag(str(audio_file), 5, source="voice")
+            assert expected_tag in resolved_text
+            assert ".ogg" in resolved_text
             assert "read_file" in resolved_text
 
-    def test_handle_video_note_skips_deepgram_for_gemini(self, tmp_path):
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "hub-gpt-6.2-sol",
+            "hub-claude-opus-5-5",
+        ],
+    )
+    def test_handle_voice_calls_deepgram_for_non_gemini_hub_models(self, tmp_path, model):
         import app.tg_bridge as tg_bridge
 
-        session = SimpleNamespace(name="gemini-agent", scope="/scope", model="antigravity/gemini-4-carbon")
+        session = SimpleNamespace(name="non-gemini-agent", scope="/scope", model=model)
+        audio_file = tmp_path / "voice.ogg"
+        audio_file.write_bytes(b"OggS-tg")
+
+        msg = _tg_msg(voice=SimpleNamespace(file_id="fid-2", file_unique_id="u-2", duration=5))
+
+        with (
+            patch.object(tg_bridge, "_resolve_orch", new=AsyncMock(return_value=("non-gemini-agent", session))),
+            patch.object(tg_bridge, "_media_name", return_value="voice.ogg"),
+            patch.object(tg_bridge, "_download_file", new=AsyncMock(return_value=str(audio_file))),
+            patch.object(tg_bridge, "_transcribe_audio", new=AsyncMock(return_value=("привет от дипграма", None))) as mock_tr,
+            patch.object(tg_bridge, "_register_media", new=AsyncMock(return_value="m-non-gem")),
+            patch.object(tg_bridge, "_resolve_media", new=AsyncMock()) as mock_resolve,
+        ):
+            asyncio.run(tg_bridge.handle_voice(msg))
+            mock_tr.assert_awaited_once_with(
+                str(audio_file),
+                "u-2",
+                session_name="non-gemini-agent",
+                scope="/scope",
+            )
+            mock_resolve.assert_awaited_once()
+            resolved_text = mock_resolve.call_args[0][1]
+            assert f"[voice: {audio_file} | привет от дипграма]" in resolved_text
+            assert "read_file" not in resolved_text
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "antigravity/gemini-4-carbon",
+            "antigravity/gemini-4-neon-medium",
+            "hub-gemini-4-neon",
+            "hub-gemini-4-hydrogen",
+        ],
+    )
+    def test_handle_video_note_skips_deepgram_for_gemini(self, tmp_path, model):
+        import app.tg_bridge as tg_bridge
+
+        session = SimpleNamespace(name="gemini-agent", scope="/scope", model=model)
         video_file = tmp_path / "vnote.mp4"
         video_file.write_bytes(b"mp4-bytes")
 
@@ -180,13 +317,27 @@ class TestTgBridgeNativeVoice:
             asyncio.run(tg_bridge.handle_video_note(msg))
             mock_resolve.assert_awaited_once()
             resolved_text = mock_resolve.call_args[0][1]
+            expected_audio = str(video_file).replace(".mp4", ".ogg")
+            expected_tag = native_voice.format_native_voice_tag(
+                expected_audio, 9, source="video_note", companion_video=str(video_file),
+            )
+            assert expected_tag in resolved_text
             assert ".ogg" in resolved_text
             assert "read_file" in resolved_text
 
-    def test_handle_audio_prompts_native_read_for_gemini(self, tmp_path):
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "agy-hydrogen",
+            "antigravity/gemini-4-neon-medium",
+            "hub-gemini-4-neon",
+            "hub-gemini-4-hydrogen",
+        ],
+    )
+    def test_handle_audio_prompts_native_read_for_gemini(self, tmp_path, model):
         import app.tg_bridge as tg_bridge
 
-        session = SimpleNamespace(name="gemini-agent", scope="/scope", model="agy-hydrogen")
+        session = SimpleNamespace(name="gemini-agent", scope="/scope", model=model)
         audio_file = tmp_path / "track.mp3"
         audio_file.write_bytes(b"mp3-bytes")
         msg = _tg_msg(audio=SimpleNamespace(file_id="fid-aud", file_unique_id="u-aud", file_name="track.mp3", duration=12))
@@ -200,12 +351,25 @@ class TestTgBridgeNativeVoice:
             asyncio.run(tg_bridge.handle_audio(msg))
             mock_send.assert_awaited_once()
             sent_text = mock_send.call_args[0][2]
+            expected_tag = native_voice.format_native_voice_tag(
+                str(audio_file), 12, source="audio", filename="track.mp3",
+            )
+            assert expected_tag in sent_text
             assert str(audio_file) in sent_text
             assert "read_file" in sent_text
 
 
 class TestDashboardVoiceNativeGemini:
-    def test_transcribe_upload_gemini_skips_deepgram_without_key(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "agy-neon-high",
+            "antigravity/gemini-4-neon-medium",
+            "hub-gemini-4-neon",
+            "hub-gemini-4-hydrogen",
+        ],
+    )
+    def test_transcribe_upload_gemini_skips_deepgram_without_key(self, tmp_path, monkeypatch, model):
         from app import deps
 
         uploads = tmp_path / "uploads"
@@ -214,7 +378,7 @@ class TestDashboardVoiceNativeGemini:
         monkeypatch.setattr(transcription, "DEEPGRAM_API_KEY", "", raising=False)
         monkeypatch.setattr(tg_routes, "_audio_duration_seconds", AsyncMock(return_value=4.2))
 
-        gem_session = SimpleNamespace(name="gem-1", scope="/s", model="agy-neon-high")
+        gem_session = SimpleNamespace(name="gem-1", scope="/s", model=model)
         monkeypatch.setattr(deps.manager, "get_by_name", lambda name, scope: gem_session if name == "gem-1" else None)
 
         async def fake_conv(src, dst):
@@ -238,9 +402,51 @@ class TestDashboardVoiceNativeGemini:
         assert body["url"].startswith("/uploads/")
         assert body["url"].endswith(".ogg")
         assert Path(body["path"]).exists()
+        assert body["text"] == native_voice.format_native_voice_tag(body["path"], 4.2, source="dashboard")
         assert "read_file" in body["text"]
 
-    def test_process_dashboard_voice_gemini_keeps_ogg_and_skips_deepgram(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "hub-gpt-6.2-sol",
+            "hub-claude-opus-5-5",
+        ],
+    )
+    def test_transcribe_upload_non_gemini_hub_models_use_deepgram(self, tmp_path, monkeypatch, model):
+        from app import deps
+
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        monkeypatch.setattr(tg_routes, "UPLOADS_DIR", uploads)
+        monkeypatch.setattr(tg_routes, "_audio_duration_seconds", AsyncMock(return_value=4.2))
+
+        non_gem_session = SimpleNamespace(name="hub-1", scope="/s", model=model)
+        monkeypatch.setattr(deps.manager, "get_by_name", lambda name, scope: non_gem_session if name == "hub-1" else None)
+
+        with patch.object(
+            transcription, "transcribe_audio", new=AsyncMock(return_value=("текст через дипграм", None)),
+        ) as mock_tr:
+            with TestClient(fastapi_app) as client:
+                resp = client.post(
+                    "/api/transcribe",
+                    data={"send": "false", "session_name": "hub-1", "scope": "/s"},
+                    files={"audio": ("mic.webm", b"webm-bytes", "audio/webm")},
+                )
+        assert resp.status_code == 200
+        assert resp.json() == {"text": "текст через дипграм"}
+        mock_tr.assert_awaited_once()
+        assert list(uploads.glob("*.ogg")) == []
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "antigravity/gemini-4-carbon",
+            "antigravity/gemini-4-neon-medium",
+            "hub-gemini-4-neon",
+            "hub-gemini-4-hydrogen",
+        ],
+    )
+    def test_process_dashboard_voice_gemini_keeps_ogg_and_skips_deepgram(self, tmp_path, monkeypatch, model):
         from app import deps
 
         uploads = tmp_path / "uploads"
@@ -250,7 +456,7 @@ class TestDashboardVoiceNativeGemini:
         monkeypatch.setattr(tg_routes, "UPLOADS_DIR", uploads)
         monkeypatch.setattr(tg_routes, "_audio_duration_seconds", AsyncMock(return_value=6.0))
 
-        gem_session = SimpleNamespace(id="sid-1", name="gem-1", scope="/s", model="antigravity/gemini-4-carbon")
+        gem_session = SimpleNamespace(id="sid-1", name="gem-1", scope="/s", model=model)
         sent = []
         row = {
             "voice_id": "v-1",
@@ -279,12 +485,59 @@ class TestDashboardVoiceNativeGemini:
         ):
             asyncio.run(tg_routes._process_dashboard_voice(row))
 
+        expected_ogg = uploads / "dashboard-voice-v-1.ogg"
         assert len(sent) == 1
+        assert sent[0] == native_voice.format_native_voice_tag(expected_ogg, 6.0, source="dashboard")
         assert ".ogg" in sent[0]
         assert "read_file" in sent[0]
-        assert (uploads / "dashboard-voice-v-1.ogg").exists()
+        assert expected_ogg.exists()
         assert not src.exists()
         assert ("sent", "v-1") in statuses
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "hub-gpt-6.2-sol",
+            "hub-claude-opus-5-5",
+        ],
+    )
+    def test_process_dashboard_voice_non_gemini_hub_models_use_deepgram(self, tmp_path, monkeypatch, model):
+        from app import deps
+
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        src = uploads / "dash-raw.webm"
+        src.write_bytes(b"webm-raw")
+        monkeypatch.setattr(tg_routes, "UPLOADS_DIR", uploads)
+        monkeypatch.setattr(tg_routes, "_audio_duration_seconds", AsyncMock(return_value=6.0))
+
+        non_gem_session = SimpleNamespace(id="sid-2", name="hub-1", scope="/s", model=model)
+        sent = []
+        row = {
+            "voice_id": "v-2",
+            "session_id": "sid-2",
+            "session_name": "hub-1",
+            "scope": "/s",
+            "path": str(src),
+            "content_type": "audio/webm",
+        }
+        statuses = []
+        monkeypatch.setattr(deps.manager, "ensure_loaded_by_id", AsyncMock(return_value=non_gem_session))
+        monkeypatch.setattr(deps.manager, "send", AsyncMock(side_effect=lambda sid, msg, **kw: sent.append(msg)))
+        monkeypatch.setattr(db, "dashboard_voice_mark_running", lambda vid: statuses.append(("running", vid)))
+        monkeypatch.setattr(db, "dashboard_voice_mark_sent", lambda vid: statuses.append(("sent", vid)))
+        monkeypatch.setattr(db, "dashboard_voice_mark_failed", lambda vid, err: statuses.append(("failed", vid, err)))
+
+        with patch.object(
+            transcription, "transcribe_audio", new=AsyncMock(return_value=("расшифровка для не-gemini", None)),
+        ) as mock_tr:
+            asyncio.run(tg_routes._process_dashboard_voice(row))
+
+        mock_tr.assert_awaited_once()
+        assert sent == ["расшифровка для не-gemini"]
+        assert not src.exists()
+        assert list(uploads.glob("*.ogg")) == []
+        assert ("sent", "v-2") in statuses
 
 
 class TestFrontendChatNativeVoice:
