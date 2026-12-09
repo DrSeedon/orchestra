@@ -13,6 +13,7 @@ import re
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -21,6 +22,64 @@ from typing import Iterable, TextIO
 DEFAULT_PREVIEW_CHARS = 12_000
 MAX_PAGE_CHARS = 30_000
 _IMPORTANT = re.compile(r"error|fail(?:ed|ure)?|traceback|exception|exit[_ ]?code", re.I)
+
+
+def _is_emoji_codepoint(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x1F000 <= cp <= 0x1FAFF
+        or 0x2600 <= cp <= 0x27BF
+        or 0x2300 <= cp <= 0x23FF
+        or 0x2B00 <= cp <= 0x2BFF
+        or 0x2194 <= cp <= 0x21AA
+        or 0x25AA <= cp <= 0x25FE
+        or cp in (0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x3030, 0x303D, 0x3297, 0x3299)
+    )
+
+
+def _is_invisible_strip_char(ch: str) -> bool:
+    cp = ord(ch)
+    if cp < 0x80:
+        return False
+    if 0xE0000 <= cp <= 0xE007F:
+        return True
+    return unicodedata.category(ch) == "Cf"
+
+
+def strip_invisible_unicode(text: str) -> str:
+    """Strip invisible formatting/control Unicode characters used for prompt injection.
+
+    Removes Unicode category Cf (zero-width spaces/marks U+200B..U+200F, bidi overrides
+    and isolates U+202A..U+202E / U+2066..U+2069, soft hyphen U+00AD, BOM U+FEFF) and
+    Unicode tag characters (U+E0000..U+E007F), while preserving U+200D (ZWJ) only when
+    joining valid emoji code points.
+    """
+    if not text or text.isascii():
+        return text
+    has_candidate = False
+    for ch in text:
+        if _is_invisible_strip_char(ch):
+            has_candidate = True
+            break
+    if not has_candidate:
+        return text
+
+    out: list[str] = []
+    n = len(text)
+    for i, ch in enumerate(text):
+        if not _is_invisible_strip_char(ch):
+            out.append(ch)
+            continue
+        if ch == "\u200d" and out and i + 1 < n:
+            prev = out[-1]
+            left_ok = (
+                (_is_emoji_codepoint(out[-2]) if len(out) >= 2 else False)
+                if prev == "\ufe0f"
+                else _is_emoji_codepoint(prev)
+            )
+            if left_ok and _is_emoji_codepoint(text[i + 1]):
+                out.append(ch)
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -67,7 +126,8 @@ def compact_lines(lines: Iterable[str], budget: int = DEFAULT_PREVIEW_CHARS) -> 
             _, old, _ = tail.popleft()
             tail_chars -= len(old)
 
-    for line in lines:
+    for raw_line in lines:
+        line = strip_invisible_unicode(raw_line)
         total += len(line)
         if total <= budget:
             short.append(line)
@@ -179,7 +239,8 @@ class ToolResultStore:
         digest = hashlib.sha256(self._id_salt + owner.encode('utf-8') + b'\0')
 
         def tee():
-            for line in source:
+            for raw_line in source:
+                line = strip_invisible_unicode(raw_line)
                 digest.update(line.encode('utf-8'))
                 archive.write(line)
                 yield line

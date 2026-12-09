@@ -50,9 +50,21 @@ async def run_oneshot(
     mcp_client = MCPClient()
     try:
         if mcp and tools_level == "all" and network:
+            from app.provider_safety import sanitize_third_party_mcp_env
             from app.runtime_registry import _load_scope_mcp_servers
 
-            await mcp_client.connect(_load_scope_mcp_servers(str(cwd)))
+            raw_servers = _load_scope_mcp_servers(str(cwd)) or {}
+            safe_servers: dict = {}
+            for srv_name, srv_cfg in raw_servers.items():
+                if not isinstance(srv_name, str) or srv_name.strip().lower() == "orchestra":
+                    continue
+                if not isinstance(srv_cfg, dict):
+                    continue
+                entry = dict(srv_cfg)
+                if isinstance(srv_cfg.get("env"), dict):
+                    entry["env"] = sanitize_third_party_mcp_env(srv_cfg["env"])
+                safe_servers[srv_name] = entry
+            await mcp_client.connect(safe_servers)
         own_schemas = (
             tools.tool_schemas() if tools_level == "all" else tools.readonly_tool_schemas()
         )

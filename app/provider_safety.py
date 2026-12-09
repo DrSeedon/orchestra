@@ -183,6 +183,38 @@ _UNTRUSTED_EXTRA_ENV_LOWER_DENYLIST: frozenset[str] = frozenset({
     "agy_cli_disable_auto_update",
 })
 
+# Strict allowlist of safe base system variables inherited from os.environ by stdio MCP
+# subprocesses. Excludes Orchestra .env secrets (INTERNAL_TOKEN, TG_BOT_TOKEN,
+# OPENROUTER_API_KEY, provider API keys) and residential proxy variables.
+SAFE_MCP_BASE_ENV_KEYS: frozenset[str] = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+})
+
+SAFE_MCP_BASE_ENV_PREFIXES: tuple[str, ...] = (
+    "LC_",
+    "XDG_",
+)
+
+_THIRD_PARTY_MCP_SECRET_LOWER_DENYLIST: frozenset[str] = frozenset({
+    "internal_token",
+    "tg_bot_token",
+    "openrouter_api_key",
+    "openrouter_key",
+    "openrouter_base_url",
+    "orchestra_mcp_proof",
+})
+
 _PERMANENT_BAN_MARKERS: tuple[str, ...] = (
     "violation of terms of service",
     "has been disabled in this account",
@@ -462,6 +494,53 @@ def sanitize_extra_env(extra_env: Mapping[str, str] | None) -> dict[str, str]:
             continue
         cleaned[key_str] = str(v)
     return cleaned
+
+
+def sanitize_third_party_mcp_env(extra_env: Mapping[str, object] | None) -> dict[str, str]:
+    """Sanitize env overrides from third-party MCP server configs (`.mcp.json`, settings)."""
+    if not extra_env:
+        return {}
+    filtered: dict[str, str] = {}
+    for k, v in extra_env.items():
+        if v is None:
+            continue
+        key_str = str(k)
+        low = key_str.lower()
+        if low in _THIRD_PARTY_MCP_SECRET_LOWER_DENYLIST or low.startswith("orchestra_"):
+            logger.warning("Stripped restricted Orchestra env key %r from third-party MCP config", key_str)
+            continue
+        filtered[key_str] = str(v)
+    return sanitize_extra_env(filtered)
+
+
+def build_stdio_mcp_env(
+    server_name: str,
+    cfg_env: Mapping[str, object] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build an isolated subprocess environment for a stdio MCP server.
+
+    Starts strictly from an allowlist of safe base system variables (no Orchestra .env
+    secrets, no residential proxy credentials). For Orchestra's own ``orchestra`` server,
+    preserves explicit ``cfg_env`` entries (e.g. ``ORCHESTRA_*``, ``ORCHESTRA_MCP_PROOF``,
+    ``PYTHONPATH``). For third-party servers, passes ``cfg_env`` through
+    ``sanitize_third_party_mcp_env()`` (which invokes ``sanitize_extra_env()``).
+    """
+    source = os.environ if base_env is None else base_env
+    env: dict[str, str] = {}
+    for k, v in source.items():
+        key_str = str(k)
+        if key_str in SAFE_MCP_BASE_ENV_KEYS or key_str.startswith(SAFE_MCP_BASE_ENV_PREFIXES):
+            env[key_str] = str(v)
+    if not cfg_env:
+        return env
+    if (server_name or "").strip().lower() == "orchestra":
+        for k, v in cfg_env.items():
+            if v is not None:
+                env[str(k)] = str(v)
+    else:
+        env.update(sanitize_third_party_mcp_env(cfg_env))
+    return env
 
 
 def resolve_provider_proxy(
