@@ -3735,14 +3735,153 @@ async def _prepare_restart_service() -> dict:
         raise
 
 
+PLANNED_RESTART_SYSTEMCTL_ENV = "ORCHESTRA_PLANNED_RESTART_VIA_SYSTEMCTL"
+PLANNED_RESTART_UNIT_ENV = "ORCHESTRA_SYSTEMD_UNIT"
+PLANNED_RESTART_DEFAULT_UNIT = "orchestra.service"
+PLANNED_RESTART_SYSTEMCTL_TIMEOUT_S = 5.0
+_SYSTEMCTL_TERMINATE_GRACE_S = 0.5
+_SYSTEMCTL_STDERR_SNIPPET_LIMIT = 240
+_SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
+
+
+def _planned_restart_systemctl_skip_reason() -> str | None:
+    """Return None when planned restart should try systemctl, else a fallback reason."""
+    raw_toggle = os.environ.get(PLANNED_RESTART_SYSTEMCTL_ENV)
+    normalized_toggle = (raw_toggle or "").strip().lower()
+    if normalized_toggle in {"0", "false", "no", "off"}:
+        return f"{PLANNED_RESTART_SYSTEMCTL_ENV}={raw_toggle!r}"
+
+    invocation_id = (os.environ.get("INVOCATION_ID") or "").strip()
+    if not invocation_id:
+        return "INVOCATION_ID unset (not running under systemd)"
+
+    pid_str = str(os.getpid())
+    exec_pid = (os.environ.get("SYSTEMD_EXEC_PID") or "").strip()
+    if exec_pid and exec_pid != pid_str:
+        return f"SYSTEMD_EXEC_PID={exec_pid} does not match pid {pid_str}"
+    listen_pid = (os.environ.get("LISTEN_PID") or "").strip()
+    if listen_pid and listen_pid != pid_str:
+        return f"LISTEN_PID={listen_pid} does not match pid {pid_str}"
+
+    # Prevent pytest subprocesses (e.g. merge_test_gate) inheriting INVOCATION_ID from
+    # a live systemd-managed Orchestra from accidentally restarting the live service.
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        explicit_on = normalized_toggle in {"1", "true", "yes", "on"}
+        if not explicit_on and exec_pid != pid_str:
+            return "PYTEST_CURRENT_TEST active without explicit opt-in"
+
+    return None
+
+
+def _validated_planned_restart_unit() -> tuple[str | None, str | None]:
+    raw = os.environ.get(PLANNED_RESTART_UNIT_ENV)
+    unit = PLANNED_RESTART_DEFAULT_UNIT if raw is None or not raw.strip() else raw.strip()
+    if unit.startswith((".", "-")) or not _SYSTEMD_UNIT_RE.fullmatch(unit):
+        return None, f"invalid {PLANNED_RESTART_UNIT_ENV}={raw!r}"
+    return unit, None
+
+
+async def _try_systemctl_restart(unit: str) -> tuple[bool, str]:
+    argv = [
+        "systemctl",
+        "--no-ask-password",
+        "restart",
+        "--no-block",
+        unit,
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        return False, f"systemctl not found: {exc}"
+    except OSError as exc:
+        return False, f"systemctl spawn failed ({type(exc).__name__}): {exc}"
+
+    try:
+        _stdout, stderr = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=PLANNED_RESTART_SYSTEMCTL_TIMEOUT_S,
+        )
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_SYSTEMCTL_TERMINATE_GRACE_S)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except Exception:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+        return False, f"systemctl timed out after {PLANNED_RESTART_SYSTEMCTL_TIMEOUT_S:g}s"
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        raise
+
+    if proc.returncode == 0:
+        return True, ""
+
+    stderr_text = (stderr or b"").decode("utf-8", errors="replace").strip()
+    stderr_snippet = " ".join(stderr_text.split())[:_SYSTEMCTL_STDERR_SNIPPET_LIMIT]
+    detail = f"systemctl exited with rc={proc.returncode}"
+    if stderr_snippet:
+        detail += f" stderr={stderr_snippet!r}"
+    return False, detail
+
+
+async def _dispatch_planned_restart() -> str:
+    """Trigger planned restart via systemctl --no-block, falling back to self-SIGINT."""
+    skip_reason = _planned_restart_systemctl_skip_reason()
+    if skip_reason is not None:
+        logger.warning(
+            "planned restart skipping systemctl (%s); falling back to SIGINT",
+            skip_reason,
+        )
+        os.kill(os.getpid(), signal.SIGINT)
+        return "sigint"
+
+    unit, unit_error = _validated_planned_restart_unit()
+    if unit_error is not None or unit is None:
+        logger.warning(
+            "planned restart rejected unit (%s); falling back to SIGINT",
+            unit_error,
+        )
+        os.kill(os.getpid(), signal.SIGINT)
+        return "sigint"
+
+    ok, detail = await _try_systemctl_restart(unit)
+    if ok:
+        logger.info(
+            "planned restart dispatched via systemctl restart --no-block (unit=%s)",
+            unit,
+        )
+        return "systemctl"
+
+    logger.warning(
+        "planned restart via systemctl failed (%s); falling back to SIGINT",
+        detail,
+    )
+    os.kill(os.getpid(), signal.SIGINT)
+    return "sigint"
+
+
 async def _signal_restart_after_response() -> dict:
     """Signal only after the prepared outcome had time to leave over HTTP."""
     await asyncio.sleep(_RESPONSE_FLUSH_PAUSE_S)
     try:
         from app.live_broker import broker
         broker.close_subscribers()
-        os.kill(os.getpid(), signal.SIGINT)
-        return {"ok": True}
+        method = await _dispatch_planned_restart()
+        return {"ok": True, "method": method}
     except BaseException as error:
         reason = f"{type(error).__name__}: {error}"
         await _abort_restart(f"restart signal failed: {reason}")
