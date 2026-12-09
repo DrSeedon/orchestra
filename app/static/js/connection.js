@@ -18,6 +18,10 @@ window.Connection = (() => {
     let consecutiveFailures = 0;
     const slowCounts = new Map();
     const SLOW_FAILS_TO_WARN = 3;
+    const TRANSIENT_BANNER_GRACE_MS = 1600;
+    let transientBannerTimer = null;
+    let pendingTransient = null;
+    let suppressTransientUntil = 0;
     let lastGenerationRecoverAt = 0;
     const GENERATION_RECOVER_COOLDOWN_MS = 30000;
     let wasDown = false;
@@ -28,6 +32,19 @@ window.Connection = (() => {
 
     const ownsErrors = () => state.phase !== 'online';
     const pathOf = url => String(url || '').split('?')[0];
+
+    function clearPendingTransient() {
+        if (transientBannerTimer) {
+            clearTimeout(transientBannerTimer);
+            transientBannerTimer = null;
+        }
+        pendingTransient = null;
+    }
+
+    function beginSwitch(graceMs = 2000) {
+        suppressTransientUntil = Math.max(suppressTransientUntil, Date.now() + Math.max(0, Number(graceMs) || 0));
+        clearPendingTransient();
+    }
 
     function showBuildBanner(serverBuild) {
         if (buildBannerShown) return;
@@ -105,6 +122,7 @@ window.Connection = (() => {
     }
 
     function set(phase, options = {}) {
+        clearPendingTransient();
         state.phase = phase;
         if (Object.hasOwn(options, 'reason')) state.reason = options.reason || '';
         state.title = options.title || '';
@@ -128,8 +146,8 @@ window.Connection = (() => {
 
     function fail(url, error, attempts = 1) {
         const path = pathOf(url);
-        state.failures.set(path, {error, at: Date.now()});
         if (restartPending || state.phase === 'restarting') {
+            state.failures.set(path, {error, at: Date.now()});
             wasDown = true;
             set('restarting', {reason: 'restart', path, attempts});
             startReconnect();
@@ -137,22 +155,55 @@ window.Connection = (() => {
         }
         const hardDown = error?.name === 'TypeError'
             || Number(error?.status) >= 502 || navigator.onLine === false;
+        // Suppress transient SSE/poll hiccups during intentional orchestrator/agent switch.
+        if (Date.now() < suppressTransientUntil && attempts < 3 && navigator.onLine !== false) {
+            return;
+        }
         // Скрытая вкладка троттлится браузером: таймауты там — не сбой сервера.
         if (document.hidden && !hardDown) return;
+        let sustainedSlow = false;
         if (!hardDown && error?.name === 'TimeoutError' && attempts < 3) {
             // Одиночный медленный ответ — не повод пугать баннером: ждём серию.
             const count = (slowCounts.get(path) || 0) + 1;
             slowCounts.set(path, count);
             if (count < SLOW_FAILS_TO_WARN) return;
+            sustainedSlow = true;
         }
-        if (hardDown) {
-            wasDown = true;
-            consecutiveFailures += 1;
+        state.failures.set(path, {error, at: Date.now()});
+        const nextPhase = hardDown ? 'offline' : 'degraded';
+        const nextOpts = {reason: hardDown ? 'unconfirmed' : 'slow', path, attempts};
+        const commitFailure = () => {
+            clearPendingTransient();
+            if (hardDown) {
+                wasDown = true;
+                consecutiveFailures += 1;
+            }
+            set(nextPhase, nextOpts);
+            if (hardDown && consecutiveFailures >= 2) startReconnect();
+        };
+        // Debounce single-attempt transient glitches (~1.6s grace): if the server responds
+        // before the grace window expires, cancel cleanly without flashing the top banner
+        // or firing a full recover() + 5s green flash cycle.
+        const isImmediate = attempts >= 3 || sustainedSlow || navigator.onLine === false
+            || state.phase !== 'online' || consecutiveFailures >= 1;
+        if (isImmediate) {
+            commitFailure();
+            return;
         }
-        set(hardDown ? 'offline' : 'degraded', {
-            reason: hardDown ? 'unconfirmed' : 'slow', path, attempts,
-        });
-        if (hardDown && consecutiveFailures >= 2) startReconnect();
+        pendingTransient = {path, nextPhase, nextOpts, hardDown};
+        if (!transientBannerTimer) {
+            transientBannerTimer = setTimeout(() => {
+                const pending = pendingTransient;
+                clearPendingTransient();
+                if (!pending || !state.failures.size) return;
+                if (pending.hardDown) {
+                    wasDown = true;
+                    consecutiveFailures += 1;
+                }
+                set(pending.nextPhase, pending.nextOpts);
+                if (pending.hardDown && consecutiveFailures >= 2) startReconnect();
+            }, TRANSIENT_BANNER_GRACE_MS);
+        }
     }
 
     function ok(url) {
@@ -160,6 +211,11 @@ window.Connection = (() => {
         slowCounts.delete(pathOf(url));
         state.lastOkAt = Date.now();
         state.failures.delete(pathOf(url));
+        if (pendingTransient) {
+            // Any healthy server response during the grace window proves the hiccup was transient.
+            state.failures.clear();
+            clearPendingTransient();
+        }
         if (state.phase === 'degraded' && state.reason !== 'restart_failed'
             && !state.failures.size && !state.stale.size) set('online');
         if (wasDown && !restartPending && state.phase !== 'restarting') {
@@ -347,8 +403,10 @@ window.Connection = (() => {
 
     return {
         state, ownsErrors, set, observe, fail, ok, setRestarting, restartFromBody,
-        restartAttempt, stale, clear, recover, heartbeat, init,
+        restartAttempt, stale, clear, recover, heartbeat, init, beginSwitch,
         resetForTest() {
+            clearPendingTransient();
+            suppressTransientUntil = 0;
             recovering = false;
             reconnecting = false;
             restartPending = false;

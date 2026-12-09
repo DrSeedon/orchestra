@@ -808,7 +808,10 @@ async def patch_model_flags(request: Request):
 
 @router.get("/api/stats")
 async def stats(scope: Optional[str] = None):
-    return await asyncio.to_thread(manager.stats, scope)
+    payload = await asyncio.to_thread(manager.stats, scope)
+    if isinstance(payload, dict):
+        return {**payload, "restart_pending": _pending_restart_payload()}
+    return payload
 
 
 # ── Usage (subscription limits) ──
@@ -4041,6 +4044,46 @@ class RestartOrchestraRequest(BaseModel):
     reason: str = ""
     force: StrictBool = False
     cancel: StrictBool = False
+
+
+def _pending_restart_payload() -> dict:
+    pending = _pending_idle_restart
+    if pending is None:
+        return {
+            "pending": False,
+            "requested_by": None,
+            "waiting_on": [],
+            "started_at": None,
+            "reason": "",
+            "committing": False,
+        }
+    req = pending.wake_request or {}
+    return {
+        "pending": True,
+        "requested_by": req.get("session_name") or req.get("actor") or None,
+        "waiting_on": _running_agent_names(manager),
+        "started_at": pending.armed_at,
+        "reason": req.get("reason") or "",
+        "committing": bool(pending.committing),
+    }
+
+
+@router.get("/api/restart/pending")
+async def restart_pending_route():
+    return _pending_restart_payload()
+
+
+@router.post("/api/restart/cancel")
+async def restart_cancel_route():
+    pending = _pending_idle_restart
+    if pending is None:
+        return {"ok": True, "cancelled": False, "status": "none"}
+    if pending.committing:
+        return {"ok": True, "cancelled": False, "status": "committing"}
+    _forget_idle_restart(pending)
+    if pending.task is not None and not pending.task.done():
+        pending.task.cancel()
+    return {"ok": True, "cancelled": True, "status": "cancelled"}
 
 
 @router.post("/api/system/restart-orchestra")

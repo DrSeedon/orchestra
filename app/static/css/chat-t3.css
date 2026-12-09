@@ -260,12 +260,12 @@
 }
 
 .t3-step-details {
-    margin: 4px 0 8px 20px;
-    padding: 4px 0 4px 10px;
-    border-left: 1px solid rgba(148, 163, 184, 0.18);
+    margin: 2px 0 8px 20px;
+    padding: 4px 0 4px 12px;
+    border-left: 1px solid var(--border, rgba(148, 163, 184, 0.18));
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     min-width: 0;
     max-width: calc(100% - 20px);
 }
@@ -274,9 +274,212 @@
     display: none;
 }
 
+/* ── Flat Winter/T3 inner cards inside expanded .t3-step-details (V-1413) ─────
+ * Keep all legacy DOM classes/attributes intact for backwards-compatible tests,
+ * while stripping duplicate nested headers and loud blue/indigo/purple boxes.
+ */
 .t3-step-details > .chat-tool,
-.t3-step-details > .codex-activity-card {
-    margin: 0;
+.t3-step-details > .chat-tool-result,
+.t3-step-details > .codex-activity-card,
+.t3-step-details > .codex-tool-card,
+.t3-step-details > .codex-tool-card-orchestra {
+    margin: 0 !important;
+    padding: 4px 6px 4px 0 !important;
+    border: 0 !important;
+    border-left: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+}
+
+.t3-step-details > .chat-tool + .chat-tool,
+.t3-step-details > .codex-tool-card + .codex-tool-card,
+.t3-step-details > .codex-activity-card + .codex-activity-card {
+    padding-top: 8px !important;
+    border-top: 1px solid var(--border-soft, rgba(148, 163, 184, 0.12)) !important;
+}
+
+/* Thinking step: hide duplicate nested header ("▼ ◇ Рассуждение"), render quiet prose directly */
+.t3-step-details .codex-thinking-card > .codex-activity-header,
+.t3-step-details .codex-thinking-card > .codex-live-label {
+    display: none !important;
+}
+
+.t3-step-details .codex-thinking-card::after {
+    display: none !important;
+}
+
+.t3-step-details .codex-thinking-card > .codex-activity-body,
+.t3-step-details .codex-thinking-card > .codex-live-thinking-body {
+    margin-top: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+    color: var(--ink-muted, #94a3b8) !important;
+    font-size: 12.25px !important;
+    line-height: 1.58 !important;
+    max-height: none !important;
+    overflow: visible !important;
+}
+
+.t3-step-details .codex-thinking-card > .codex-activity-body p:first-child {
+    margin-top: 0;
+}
+
+.t3-step-details .codex-thinking-card > .codex-activity-body p:last-child {
+    margin-bottom: 0;
+}
+
+.t3-step-details .codex-thinking-card > .chat-time {
+    display: none !important;
+}
+
+/* Single-item tool step: header row already shows tool name + icon -> hide duplicate title part,
+ * keep only the quiet summary caption (if any) or compact result summary (kill_worker / merge_worker). */
+.t3-step-row[data-step-count="1"] > .t3-step-details > .chat-tool > .flex.items-center:first-child:not([data-t3-result-summary="1"]) {
+    margin-bottom: 4px !important;
+    color: var(--ink-faint, #8595ab) !important;
+    font-size: 11.5px !important;
+    font-weight: 400 !important;
+}
+
+.t3-step-row[data-step-count="1"] > .t3-step-details > .chat-tool > .flex.items-center:first-child:not([data-t3-result-summary="1"]):not(:has(.tool-card-summary-part)),
+.t3-step-row[data-step-count="1"] > .t3-step-details > .codex-tool-card > .codex-tool-header:first-child:not([data-t3-result-summary="1"]) {
+    display: none !important;
+}
+
+.t3-step-row[data-step-count="1"] > .t3-step-details > .chat-tool > .flex.items-center:first-child .tool-card-title-part,
+.t3-step-row[data-step-count="1"] > .t3-step-details > .chat-tool > .flex.items-center:first-child .tool-card-summary-sep {
+    display: none !important;
+}
+
+.t3-step-details [data-t3-result-summary="1"] {
+    color: var(--ink-soft, #cbd5e1) !important;
+    font-size: 12px !important;
+    font-weight: 450 !important;
+    margin-bottom: 2px !important;
+}
+
+.t3-step-details [data-t3-result-summary="1"][data-t3-result-error="1"] {
+    color: var(--danger-ink, #fca5a5) !important;
+}
+
+/* Multi-item tool step: keep per-item caption compact & muted in winter palette (no loud purple/cyan) */
+.t3-step-row:not([data-step-count="1"]) > .t3-step-details > .chat-tool > .flex.items-center:first-child,
+.t3-step-row:not([data-step-count="1"]) > .t3-step-details > .codex-tool-card > .codex-tool-header:first-child {
+    color: var(--ink-soft, #cbd5e1) !important;
+    font-size: 11.5px !important;
+    font-weight: 500 !important;
+    margin-bottom: 4px !important;
+}
+
+/* Flatten legacy indigo/violet/blue argument boxes, fields, results, and badges */
+.t3-step-details .tool-argument-settings,
+.t3-step-details .orchestra-tool-fields {
+    margin-top: 2px !important;
+    gap: 4px !important;
+}
+
+.t3-step-details .tool-argument-field,
+.t3-step-details .orchestra-tool-fields .tool-argument-field,
+.t3-step-details .orchestra-checklist-item,
+.t3-step-details .orchestra-object-row {
+    padding: 4px 8px !important;
+    border: 0 !important;
+    border-left: 1px solid var(--border, rgba(148, 163, 184, 0.22)) !important;
+    border-radius: 3px !important;
+    background: var(--surface-subtle, rgba(148, 163, 184, 0.05)) !important;
+}
+
+.t3-step-details .tool-argument-label {
+    color: var(--ink-faint, #8595ab) !important;
+    font-size: 9.5px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.05em !important;
+}
+
+.t3-step-details .tool-argument-value {
+    color: var(--ink-body, #cbd5e1) !important;
+    font-size: 11.5px !important;
+}
+
+.t3-step-details .tool-argument-value.orchestra-tool-long-text {
+    background: var(--surface-subtle, rgba(15, 23, 42, 0.32)) !important;
+    border: 1px solid var(--border-soft, rgba(148, 163, 184, 0.12)) !important;
+}
+
+.t3-step-details .orchestra-tool-result {
+    margin-top: 5px !important;
+    padding: 5px 8px !important;
+    border-radius: 5px !important;
+    border: 1px solid var(--border-soft, rgba(148, 163, 184, 0.12)) !important;
+    background: var(--surface-subtle, rgba(15, 23, 42, 0.28)) !important;
+    color: var(--ink-muted, #94a3b8) !important;
+    font-size: 11.5px !important;
+    font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.t3-step-details .tool-full-details {
+    margin-top: 5px !important;
+    border-top: 1px solid var(--border-soft, rgba(148, 163, 184, 0.1)) !important;
+    padding-top: 4px !important;
+}
+
+.t3-step-details .tool-full-details > summary {
+    color: var(--ink-faint, #8595ab) !important;
+    font-size: 10.5px !important;
+}
+
+.t3-step-details .codex-tool-state {
+    position: static !important;
+    display: inline-flex;
+    margin-left: auto;
+    border-color: var(--border, rgba(148, 163, 184, 0.2)) !important;
+    background: var(--surface-subtle, rgba(148, 163, 184, 0.08)) !important;
+    color: var(--ink-muted, #94a3b8) !important;
+}
+
+.t3-step-details .chat-tool > .chat-time,
+.t3-step-details .codex-tool-card > .chat-time {
+    display: none !important;
+}
+
+.t3-step-details .chat-tool > .copy-btn,
+.t3-step-details .codex-tool-card > .copy-btn {
+    top: 2px;
+    right: 2px;
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+
+.t3-step-details .chat-tool:hover > .copy-btn,
+.t3-step-details .codex-tool-card:hover > .copy-btn {
+    opacity: 0.78;
+}
+
+/* Simple Orchestra result line (e.g. kill_worker / stop_worker) inside single-item step */
+.t3-step-details .orch-simple-result {
+    color: var(--ink-muted, #94a3b8) !important;
+    font-size: 11.5px !important;
+}
+
+/* Quiet service / runaway_guard reminder step inside expanded .t3-step-details */
+.t3-guard-card {
+    padding: 3px 0;
+    color: var(--ink-muted, #94a3b8);
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.t3-guard-message {
+    color: var(--ink-body, #cbd5e1);
+}
+
+.t3-guard-meta {
+    margin-top: 3px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    color: var(--ink-faint, #8595ab);
 }
 
 /* ── Compact Collapsible Inter-Agent Rows (NEVER collapsed into noise group!) ── */

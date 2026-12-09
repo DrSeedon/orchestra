@@ -439,6 +439,18 @@
   ]
  ],
  [
+  "/api/restart/cancel",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/restart/pending",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/role-icons",
   [
    "GET"
@@ -694,6 +706,12 @@
   "/api/subagents/{session_id}",
   [
    "GET"
+  ]
+ ],
+ [
+  "/api/system/restart-orchestra",
+  [
+   "POST"
   ]
  ],
  [

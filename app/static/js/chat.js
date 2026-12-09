@@ -1319,19 +1319,139 @@ function confirmStopWhileCompacting() {
     return !_compactionState || confirm(T('Codex is compacting context now (usually 1–4 minutes). If you stop it, compaction starts over. Stop anyway?'));
 }
 
-async function stopAgent() {
-    if (!selectedAgent || !currentScope) return;
-    if (!confirmStopWhileCompacting()) return;
-    try {
-        await api(`/api/sessions/${selectedAgent}/interrupt`, {
-            method: 'POST',
-            body: JSON.stringify({ scope: currentScope }),
+let _stopAgentInFlight = false;
+let _stopErrorToastTimer = null;
+
+function _dismissStopErrorToast() {
+    if (_stopErrorToastTimer) {
+        clearTimeout(_stopErrorToastTimer);
+        _stopErrorToastTimer = null;
+    }
+    const existing = document.getElementById('stop-error-toast');
+    if (existing) existing.remove();
+}
+
+function _showStopErrorToast(message, onRetry) {
+    _dismissStopErrorToast();
+    const toast = document.createElement('div');
+    toast.id = 'stop-error-toast';
+    toast.className = 'stop-error-toast';
+    toast.setAttribute('role', 'alert');
+
+    const text = document.createElement('span');
+    text.className = 'stop-error-toast-text';
+    text.textContent = message;
+
+    const actions = document.createElement('span');
+    actions.className = 'stop-error-toast-actions';
+
+    if (typeof onRetry === 'function') {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'stop-error-toast-retry';
+        retryBtn.textContent = T('Retry');
+        retryBtn.addEventListener('click', () => {
+            _dismissStopErrorToast();
+            onRetry();
         });
-    } catch {}
+        actions.appendChild(retryBtn);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'stop-error-toast-close';
+    closeBtn.setAttribute('aria-label', T('Dismiss'));
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', _dismissStopErrorToast);
+    actions.appendChild(closeBtn);
+
+    toast.append(text, actions);
+    document.body.appendChild(toast);
+    _stopErrorToastTimer = setTimeout(_dismissStopErrorToast, 12000);
+}
+
+function _syncStopButtonFromSessions(agentName = selectedAgent) {
+    const btn = $('#stop-btn');
+    if (!btn) return;
+    btn.disabled = false;
+    btn.textContent = T('Stop');
+    if (!agentName) {
+        btn.classList.add('hidden');
+        return;
+    }
+    const sessions = typeof currentSessions !== 'undefined' && Array.isArray(currentSessions) ? currentSessions : [];
+    const sess = sessions.find(s => s && s.name === agentName && (!currentScope || !s.scope || s.scope === currentScope));
+    if (sess && sess.status) {
+        updateStopButton(sess.status);
+    }
+}
+
+async function stopAgent() {
+    if (!selectedAgent || !currentScope || _stopAgentInFlight) return;
+    if (!confirmStopWhileCompacting()) return;
+    const targetAgent = selectedAgent;
+    const targetScope = currentScope;
+    const btn = $('#stop-btn');
+    _stopAgentInFlight = true;
+    _dismissStopErrorToast();
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = T('Stopping…');
+    }
+    const url = `/api/sessions/${encodeURIComponent(targetAgent)}/interrupt`;
+    let lastError = null;
+    try {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                await api(url, {
+                    method: 'POST',
+                    body: JSON.stringify({ scope: targetScope }),
+                    timeoutMs: 8000,
+                });
+                lastError = null;
+                break;
+            } catch (e) {
+                if (Number(e?.status) === 404) {
+                    // Agent already stopped/idle — not an error.
+                    lastError = null;
+                    break;
+                }
+                lastError = e;
+                const transient = e?.name === 'TimeoutError'
+                    || e?.name === 'TypeError'
+                    || (Number(e?.status) >= 500 && Number(e?.status) < 600);
+                if (!transient || attempt >= 2) break;
+                await new Promise(resolve => setTimeout(resolve, 400));
+            }
+        }
+        if (lastError) {
+            console.warn(`stopAgent(${targetAgent}) failed:`, lastError);
+            const detail = lastError?.message || lastError?.name || T('unknown error');
+            _showStopErrorToast(
+                T('Failed to stop {agent}: {error}', {agent: targetAgent, error: detail}),
+                () => {
+                    if (selectedAgent === targetAgent && currentScope === targetScope) {
+                        void stopAgent();
+                    }
+                },
+            );
+        }
+    } finally {
+        _stopAgentInFlight = false;
+        _syncStopButtonFromSessions(selectedAgent);
+        if (typeof refreshSessions === 'function') {
+            void refreshSessions({force: true});
+        }
+    }
 }
 
 function updateStopButton(status) {
     const btn = $('#stop-btn');
+    if (!btn) return;
+    if (!_stopAgentInFlight) {
+        btn.disabled = false;
+        btn.textContent = T('Stop');
+    }
     if (status === 'running') {
         btn.classList.remove('hidden');
     } else {
@@ -1988,7 +2108,15 @@ function _sameAcpCall(a, b) {
 // У результата без tool_use_id связать его с вызовом можно только соседством: поле
 // появилось недавно, и 63.7% строк журнала (все до него) идентификатора не несут.
 // Точный поиск для них означал бы «Результат без вызова» на КАЖДОЙ старой строке.
+let _historyRenderRoot = null;
+function _chatRoot() {
+    return _historyRenderRoot || $('#chat');
+}
+
+let _t3ToolTargetOverride = null;
+
 function _toolForResult(chat, payload, anchor, compact) {
+    if (_t3ToolTargetOverride) return _t3ToolTargetOverride;
     const toolUseId = payload?.tool_use_id;
     if (!toolUseId) {
         const sel = compact ? '[data-compact-tool]' : '[data-last-tool]';
@@ -2076,6 +2204,7 @@ function _adoptOrphanResults(chat, card) {
         node._orphanResult = null;
         node.textContent = '';
         node.style.display = 'none';
+        if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(node);
         // The orphan already claimed its log ID. Allow the same row to render
         // against the call once and keep deduplicating future history/SSE copies.
         if (saved.payload.id != null) _renderedLogIds.delete(saved.payload.id);
@@ -2207,6 +2336,9 @@ function resetChatTransientState() {
     if (typeof _renderedLogIds !== 'undefined') _renderedLogIds.clear();
     if (typeof _acpSegments !== 'undefined') _acpSegments.clear();
     if (typeof _pendingAcpToolInputs !== 'undefined') _pendingAcpToolInputs.clear();
+    if (typeof _t3LazyToolsById !== 'undefined') _t3LazyToolsById.clear();
+    if (typeof _t3LazyToolList !== 'undefined') _t3LazyToolList.length = 0;
+    _t3ToolTargetOverride = null;
     _resetCodexActivityState();
     // The previous agent's compaction must not paint the next chat or make its Stop ask.
     applyCompactionState(selectedAgent, null);
@@ -3215,6 +3347,12 @@ function _updateCompactToolResult(card, content, isBase64Image, isError = false)
 function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, insertAndFollow, isBase64Image) {
     if (!window.compactMode || (type !== 'tool' && type !== 'tool_result')) return false;
     if (type === 'tool_result') {
+        const lazyMatch = _t3FindLazyToolForResult(chat, payload, anchor, true);
+        if (lazyMatch) {
+            const isError = payload?.tool_is_error === true || payload?.tool_is_error === 1 || /<tool_use_error>/.test(content);
+            _t3RecordLazyToolResult(lazyMatch, content, ts, payload, isBase64Image, isError);
+            return true;
+        }
         const card = _toolForResult(chat, payload, anchor, true);
         if (card) {
             const isError = payload?.tool_is_error === true || payload?.tool_is_error === 1 || /<tool_use_error>/.test(content);
@@ -3224,15 +3362,43 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
         }
     }
 
-    const line = buildCompactToolLine(type, content, ts, payload);
-    if (type === 'tool' && line.dataset.toolUseId) liveRemoveToolInput(line.dataset.toolUseId);
     if (type === 'tool' && !_t3BypassCollapse) {
         const meta = _t3ExtractToolMeta(content, payload);
         if (_t3IsNoiseCategory(meta.category)) {
-            if (typeof _stampChatLogNode === 'function') _stampChatLogNode(line, payload);
             const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            const toolUseId = payload?.tool_use_id || meta.parsed?._codex_item_id || '';
+            if (toolUseId) liveRemoveToolInput(toolUseId);
+            if (group.dataset.expanded !== '1') {
+                const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+                const item = {
+                    key: toolUseId || (payload?.id != null ? `log:${payload.id}` : `t3:${++_t3StepSeq}`),
+                    kind: 'tool',
+                    category: meta.category,
+                    rawName: meta.rawName,
+                    title: meta.title,
+                    preview: meta.preview,
+                    liveSummary: meta.liveSummary,
+                    status: replaying ? 'done' : 'live',
+                    node: null,
+                    lazy: true,
+                    compact: true,
+                    rawContent: content,
+                    rawPayload: payload,
+                    toolUseId,
+                    results: [],
+                    tsMs: _t3ParseTs(ts, !replaying),
+                    ts,
+                };
+                _t3AddStep(group, item);
+                _t3RegisterLazyTool(group, item);
+                _t3AdoptOrphanResultsForLazy(chat, group, item);
+                _trimChatNodes(chat);
+                return true;
+            }
+            const line = buildCompactToolLine(type, content, ts, payload);
+            if (typeof _stampChatLogNode === 'function') _stampChatLogNode(line, payload);
             _t3AddStep(group, {
-                key: payload?.tool_use_id || (payload?.id != null ? `log:${payload.id}` : `t3:${++_t3StepSeq}`),
+                key: toolUseId || (payload?.id != null ? `log:${payload.id}` : `t3:${++_t3StepSeq}`),
                 kind: 'tool',
                 category: meta.category,
                 rawName: meta.rawName,
@@ -3250,6 +3416,37 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
             return true;
         }
         _t3SealPrecedingGroup(chat, anchor, ts);
+    }
+
+    const line = buildCompactToolLine(type, content, ts, payload);
+    if (type === 'tool' && line.dataset.toolUseId) liveRemoveToolInput(line.dataset.toolUseId);
+    if (type === 'tool_result' && !_t3BypassCollapse && !isBase64Image) {
+        if (line.hidden && line.style.display === 'none') {
+            insertAndFollow(line);
+            return true;
+        }
+        const cleanPrev = _t3SingleLinePreview(
+            String(content || '').replace(/^<tool_use_error>([\s\S]*?)<\/tool_use_error>$/, '$1'),
+            84,
+        );
+        const isError = payload?.tool_is_error === true || payload?.tool_is_error === 1 || /<tool_use_error>/.test(content);
+        if (typeof _stampChatLogNode === 'function') _stampChatLogNode(line, payload);
+        const group = _t3GetOrCreateGroup(chat, anchor, ts);
+        _t3AddStep(group, {
+            key: payload?.id != null ? `orphan-res:${payload.id}` : `orphan-res:${++_t3StepSeq}`,
+            kind: 'tool_result',
+            category: 'tool',
+            rawName: 'tool_result',
+            title: _t3IsRu() ? 'Результат инструмента' : 'Tool result',
+            preview: cleanPrev,
+            liveSummary: _t3IsRu() ? 'результат инструмента' : 'tool result',
+            status: isError ? 'error' : 'ok',
+            node: line,
+            tsMs: _t3ParseTs(ts, !_replayingHistory),
+            ts,
+        });
+        _trimChatNodes(chat);
+        return true;
     }
     insertAndFollow(line, () => {
         _trimChatNodes(chat);
@@ -3292,7 +3489,7 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload)
     const codexCompaction = content.includes('codex context compact');
     const badge = document.createElement('div');
     if (rateLimit) {
-        if (!anchor && !scrollAfterLoad) {
+        if (!anchor && !scrollAfterLoad && !_replayingHistory) {
             _showRateLimitBanner(selectedAgent, rateLimit.retry, rateLimit.max, rateLimit.delay);
         }
         badge.className = 'text-center text-xs py-1 text-amber-400 italic';
@@ -3797,7 +3994,20 @@ const _pendingAcpToolInputs = new Map();
 function _updateAcpToolInput(content, payload) {
     const id = payload?.tool_use_id;
     if (!id) return;
-    const chat = $('#chat');
+    const lazyEntry = _t3LazyToolsById.get(id);
+    if (lazyEntry && lazyEntry.item && lazyEntry.item.lazy) {
+        lazyEntry.item.rawContent = content;
+        lazyEntry.item.rawPayload = {...(lazyEntry.item.rawPayload || {}), ...payload};
+        const meta = _t3ExtractToolMeta(content, lazyEntry.item.rawPayload);
+        lazyEntry.item.category = meta.category;
+        lazyEntry.item.rawName = meta.rawName;
+        lazyEntry.item.title = meta.title;
+        lazyEntry.item.preview = meta.preview;
+        lazyEntry.item.liveSummary = meta.liveSummary;
+        _t3UpdateGroupHeader(lazyEntry.group);
+        return;
+    }
+    const chat = _chatRoot();
     const compact = _toolForResult(chat, payload, null, true);
     if (compact && compact.dataset.toolContent !== content) {
         const fresh = buildCompactToolLine('tool', content, null, payload);
@@ -3879,7 +4089,7 @@ function _renderFullToolCall(content, payload, div) {
         try { toolDesc = JSON.parse(body).description || ''; } catch {}
     }
     const toolTitle = isOrch ? _orchestraToolTitle(rawName) : T(short);
-    header.innerHTML = `${icon} ${DOMPurify.sanitize(toolTitle)}${toolDesc ? ` <span style="color:var(--ink-dim);font-weight:normal">— ${DOMPurify.sanitize(toolDesc)}</span>` : ''}`;
+    header.innerHTML = `<span class="tool-card-title-part">${icon} ${DOMPurify.sanitize(toolTitle)}</span>${toolDesc ? `<span class="tool-card-summary-part" style="color:var(--ink-dim);font-weight:normal"><span class="tool-card-summary-sep"> — </span>${DOMPurify.sanitize(toolDesc)}</span>` : ''}`;
     div.appendChild(header);
 
     // Единственный вызов, которым оркестратор зовёт юзера (#241). Красный и без JSON:
@@ -4591,7 +4801,7 @@ function _renderFullToolCall(content, payload, div) {
 }
 
 function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFollow, isBase64Image) {
-    const chat = $('#chat');
+    const chat = _chatRoot();
     const resultToolId = payload?.tool_use_id || '';
     const lastTool = _toolForResult(chat, payload, anchor, false);
     const toolErrorMatch = content.match(/<tool_use_error>([\s\S]*?)<\/tool_use_error>/);
@@ -5161,6 +5371,8 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                 if (hasErr) {
                     const toolAction = lastTool.dataset.toolRawName.split('__').pop();
                     if (hdr) {
+                        hdr.dataset.t3ResultSummary = '1';
+                        hdr.dataset.t3ResultError = '1';
                         hdr.textContent = `❌ ${T('Tool failed')}: `;
                         const nameEl = document.createElement('span');
                         nameEl.dataset.i18nSkip = '1';  // имя инструмента — идентификатор
@@ -5185,7 +5397,11 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                     }
                 } else {
                     const result = _orchResultCfg(clean);
-                    if (hdr) { hdr.textContent = result?.text || T('✅ Done'); hdr.style.color = result?.color || '#22c55e'; }
+                    if (hdr) {
+                        hdr.dataset.t3ResultSummary = '1';
+                        hdr.textContent = result?.text || T('✅ Done');
+                        hdr.style.color = result?.color || '#22c55e';
+                    }
                 }
                 addTimestamp(lastTool, ts);
                 return;
@@ -5977,6 +6193,188 @@ function _renderCompactEvent(type, content, ts, anchor, insertAndFollow, payload
 // ── T3 Code-style Technical Noise Collapse & Compact Inter-Agent Rows (V-1403) ──
 let _t3BypassCollapse = false;
 let _t3StepSeq = 0;
+const _t3LazyToolsById = new Map();
+const _t3LazyToolList = [];
+
+function _t3RegisterLazyTool(group, item) {
+    const entry = {group, item};
+    _t3LazyToolList.push(entry);
+    if (item.toolUseId) {
+        _t3LazyToolsById.set(String(item.toolUseId), entry);
+    }
+}
+
+function _t3UnregisterLazyTool(item) {
+    if (item.toolUseId) {
+        const key = String(item.toolUseId);
+        if (_t3LazyToolsById.get(key)?.item === item) _t3LazyToolsById.delete(key);
+    }
+    const idx = _t3LazyToolList.findIndex(e => e.item === item);
+    if (idx >= 0) _t3LazyToolList.splice(idx, 1);
+}
+
+function _t3FindLazyToolForResult(chat, payload, anchor, compact) {
+    const toolUseId = payload?.tool_use_id;
+    if (toolUseId) {
+        const direct = _t3LazyToolsById.get(String(toolUseId));
+        if (direct && direct.item.lazy && Boolean(direct.item.compact) === Boolean(compact)) {
+            return direct;
+        }
+        const identity = typeof _acpCallIdentity === 'function' ? _acpCallIdentity(toolUseId) : null;
+        if (identity) {
+            const matches = _t3LazyToolList.filter(e =>
+                e.item.lazy
+                && Boolean(e.item.compact) === Boolean(compact)
+                && e.item.toolUseId
+                && _sameAcpCall(identity, _acpCallIdentity(e.item.toolUseId))
+            );
+            if (matches.length === 1) return matches[0];
+        }
+        return null;
+    }
+    // No tool_use_id: match only if there is a single unresolved lazy tool in the immediately preceding group.
+    const insertionPoint = _t3InsertionPoint(chat, anchor);
+    const prev = _t3PrevMeaningfulSibling(chat, insertionPoint);
+    if (!prev || prev.dataset.t3ActivityGroup !== '1' || !prev._t3State) return null;
+    const pending = prev._t3State.items.filter(it =>
+        it.lazy && it.kind === 'tool' && Boolean(it.compact) === Boolean(compact) && (!it.results || it.results.length === 0)
+    );
+    return pending.length === 1 ? {group: prev, item: pending[0]} : null;
+}
+
+function _t3RecordLazyToolResult(match, content, ts, payload, isBase64Image, isError) {
+    const {group, item} = match;
+    if (!group || !item || !group._t3State) return;
+    if (!item.results) item.results = [];
+    item.results.push({content, ts, payload, isBase64Image, isError});
+    item.status = isError ? 'error' : 'ok';
+    const state = group._t3State;
+    const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+    const endMs = _t3ParseTs(ts, !replaying);
+    if (Number.isFinite(endMs)) {
+        if (!Number.isFinite(state.startTsMs)) state.startTsMs = endMs;
+        if (!Number.isFinite(state.endTsMs) || endMs > state.endTsMs) state.endTsMs = endMs;
+    }
+    if (ts) state.lastTs = ts;
+    _t3UpdateGroupHeader(group);
+    if (group.dataset.expanded === '1') _t3ScheduleExpandedRender(group);
+}
+
+function _t3AdoptOrphanResultsForLazy(chat, group, item) {
+    const toolUseId = item.toolUseId;
+    if (!toolUseId || !chat) return;
+    const identity = typeof _acpCallIdentity === 'function' ? _acpCallIdentity(toolUseId) : null;
+    const selector = identity ? '[data-orphan-result-for]' : `[data-orphan-result-for="${CSS.escape(toolUseId)}"]`;
+    for (const node of chat.querySelectorAll(selector)) {
+        const saved = node._orphanResult;
+        if (!saved || Boolean(saved.compact) !== Boolean(item.compact)) continue;
+        const orphanId = node.dataset.orphanResultFor;
+        if (orphanId !== toolUseId && !_sameAcpCall(identity, _acpCallIdentity(orphanId))) continue;
+        delete node.dataset.orphanResultFor;
+        delete node.dataset.unmatchedToolResult;
+        node._orphanResult = null;
+        node.textContent = '';
+        node.style.display = 'none';
+        if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(node);
+        const isBase64 = saved.content.includes("'type': 'image'") || saved.content.includes('"type": "image"') || saved.content.includes('"type":"image"') || /['"]?data['"]?\s*[:=]\s*['"][A-Za-z0-9+/=\s]{500,}['"]/.test(saved.content);
+        const isError = /<tool_use_error>/.test(saved.content) || saved.payload?.tool_is_error === true || saved.payload?.tool_is_error === 1;
+        _t3RecordLazyToolResult({group, item}, saved.content, saved.ts, saved.payload, isBase64, isError);
+    }
+}
+
+function _t3MaterializeItem(group, item) {
+    if (!item) return null;
+    if (item.node) return item.node;
+    if (!item.lazy) return null;
+    const rawStore = group._t3RawStore;
+    if (item.kind === 'guard') {
+        const card = document.createElement('div');
+        card.className = 't3-guard-card';
+        card.dataset.guardKind = item.rawGuard?.kind || 'guard';
+        const msgEl = document.createElement('div');
+        msgEl.className = 't3-guard-message';
+        msgEl.textContent = item.rawGuard?.message || item.preview || '';
+        card.appendChild(msgEl);
+        if (item.rawGuard?.metaText) {
+            const metaEl = document.createElement('div');
+            metaEl.className = 't3-guard-meta';
+            metaEl.textContent = item.rawGuard.metaText;
+            card.appendChild(metaEl);
+        }
+        if (typeof _stampChatLogNode === 'function') _stampChatLogNode(card, item.rawPayload);
+        item.node = card;
+        item.lazy = false;
+        card._t3Group = group;
+        card._t3Item = item;
+        rawStore.appendChild(card);
+        return card;
+    }
+    if (item.kind === 'thinking') {
+        const card = _renderCodexThinking(item.rawContent || '', item.thinkingLabel || T('◇ Reasoning'));
+        addTimestamp(card, item.ts);
+        if (typeof _stampChatLogNode === 'function') _stampChatLogNode(card, item.rawPayload);
+        item.node = card;
+        item.lazy = false;
+        card._t3Group = group;
+        card._t3Item = item;
+        rawStore.appendChild(card);
+        return card;
+    }
+    if (item.kind === 'tool') {
+        let card;
+        if (item.compact) {
+            card = buildCompactToolLine('tool', item.rawContent, item.ts, item.rawPayload);
+            if (typeof _stampChatLogNode === 'function') _stampChatLogNode(card, item.rawPayload);
+            item.node = card;
+            item.lazy = false;
+            card._t3Group = group;
+            card._t3Item = item;
+            rawStore.appendChild(card);
+            for (const res of item.results || []) {
+                _updateCompactToolResult(card, res.content, res.isBase64Image, res.isError);
+            }
+        } else {
+            card = document.createElement('div');
+            card.className = 'px-3 py-2 rounded-lg text-sm break-words chat-tool';
+            _renderFullToolCall(item.rawContent, item.rawPayload, card);
+            addCopyBtn(card, item.rawContent);
+            addTimestamp(card, item.ts);
+            if (typeof _stampChatLogNode === 'function') _stampChatLogNode(card, item.rawPayload);
+            if (item.rawPayload && item.rawPayload.trunc) _attachTruncNotice(card, item.rawPayload, 'tool', item.ts);
+            item.node = card;
+            item.lazy = false;
+            card._t3Group = group;
+            card._t3Item = item;
+            rawStore.appendChild(card);
+            for (const res of item.results || []) {
+                const prevOverride = _t3ToolTargetOverride;
+                _t3ToolTargetOverride = card;
+                try {
+                    const tmpDiv = document.createElement('div');
+                    tmpDiv.className = 'px-3 py-2 rounded-lg text-sm break-words chat-tool-result';
+                    _renderFullToolResult(res.content, res.ts, res.payload, null, tmpDiv, () => {}, res.isBase64Image);
+                } finally {
+                    _t3ToolTargetOverride = prevOverride;
+                }
+            }
+        }
+        _t3UnregisterLazyTool(item);
+        // Strip loud legacy emojis (✅ / 💀) inside flat T3 step details only.
+        if (card) {
+            card.querySelectorAll('.orchestra-tool-result, [data-t3-result-summary="1"]').forEach(el => {
+                if (el.childElementCount === 0 && typeof el.textContent === 'string') {
+                    el.textContent = el.textContent
+                        .replace(/^✅\s*/, '✓ ')
+                        .replace(/^💀\s*/, '· ')
+                        .replace(/^⏸️?\s*/, '· ')
+                        .replace(/^🔀\s*/, '· ');
+                }
+            });
+        }
+        return card;
+    }
+    return null;
+}
 
 const _T3_SVGS = {
     chevron: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>',
@@ -5988,7 +6386,68 @@ const _T3_SVGS = {
     tool: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5H13M3 11H13"/><circle cx="6" cy="5" r="1.5" fill="currentColor"/><circle cx="10.5" cy="11" r="1.5" fill="currentColor"/></svg>',
     arrowIn: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8H3.5"/><path d="M7.2 4.3L3.5 8L7.2 11.7"/></svg>',
     arrowOut: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8H12.5"/><path d="M8.8 4.3L12.5 8L8.8 11.7"/></svg>',
+    guard: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L12.8 4.1V7.7C12.8 10.6 10.8 12.8 8 13.8C5.2 12.8 3.2 10.6 3.2 7.7V4.1L8 2.2Z"/><path d="M8 5.6V8.4"/><circle cx="8" cy="10.4" r="0.6" fill="currentColor"/></svg>',
 };
+
+const _T3_GUARD_LOG_TYPES = new Set([
+    'root_orchestrator_soft_limit',
+    'turn_wrap_up_warned',
+    'loop_detected',
+    'runaway_guard',
+    'turn_guard',
+    'guard_notice',
+    'policy_violation',
+]);
+
+function _t3ParseGuardNotice(type, content, payload) {
+    const typeStr = String(type || '');
+    const subtype = String(payload?.subtype || payload?.origin_detail?.subtype || '');
+    const isExplicitType = _T3_GUARD_LOG_TYPES.has(typeStr)
+        || /(?:runaway|guard|wrap_up|soft_limit|loop_detected)/i.test(subtype);
+    const rawText = typeof content === 'string' ? content.trim() : '';
+    let parsed = null;
+    if (rawText.startsWith('{') && rawText.endsWith('}')) {
+        try {
+            const obj = JSON.parse(rawText);
+            if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj;
+        } catch {}
+    }
+    const hasGuardKeys = Boolean(
+        parsed && typeof parsed.message === 'string' && parsed.message.trim()
+        && ('elapsed_seconds' in parsed || 'tools' in parsed || 'calls_remaining' in parsed
+            || 'seconds_remaining' in parsed || 'loop_count' in parsed || 'guard' in parsed
+            || 'runaway' in parsed
+            || /Ход корневого оркестратора затянулся|Достигнуто \d+% лимита хода/i.test(parsed.message))
+    );
+    if (!isExplicitType && !hasGuardKeys) return null;
+
+    const message = (parsed && typeof parsed.message === 'string' && parsed.message.trim())
+        ? parsed.message.trim()
+        : rawText;
+    const metaParts = [];
+    if (parsed) {
+        if (Number.isFinite(Number(parsed.tools))) {
+            metaParts.push(_t3IsRu() ? `инструментов: ${parsed.tools}` : `tools: ${parsed.tools}`);
+        }
+        if (Number.isFinite(Number(parsed.elapsed_seconds))) {
+            const secs = Math.round(Number(parsed.elapsed_seconds));
+            metaParts.push(_t3IsRu() ? `время: ${secs}с` : `elapsed: ${secs}s`);
+        }
+        if (Number.isFinite(Number(parsed.calls_remaining))) {
+            metaParts.push(_t3IsRu() ? `осталось вызовов: ${parsed.calls_remaining}` : `calls left: ${parsed.calls_remaining}`);
+        }
+        if (Number.isFinite(Number(parsed.seconds_remaining))) {
+            const secs = Math.round(Number(parsed.seconds_remaining));
+            metaParts.push(_t3IsRu() ? `осталось: ${secs}с` : `left: ${secs}s`);
+        }
+    }
+    return {
+        kind: typeStr || 'guard',
+        message,
+        metaText: metaParts.join(' · '),
+        rawText,
+    };
+}
 
 const _T3_DIRECT_VISIBLE_TOOLS = new Set([
     'mcp__orchestra__notify_user',
@@ -6199,7 +6658,8 @@ function _t3PrevMeaningfulSibling(chat, insertionPoint) {
 function _t3PruneDetached(group) {
     const state = group?._t3State;
     if (!state) return;
-    state.items = state.items.filter(item => item.node && item.node.isConnected);
+    if (!group.isConnected) return;
+    state.items = state.items.filter(item => item.lazy || (item.node && item.node.isConnected));
 }
 
 function _t3UpdateGroupHeader(group) {
@@ -6303,6 +6763,7 @@ function _t3RenderSteps(group) {
         row.className = 't3-step-row';
         row.dataset.stepKey = bucket.key;
         row.dataset.stepKind = bucket.kind === 'thinking' ? 'thinking' : bucket.category;
+        row.dataset.stepCount = String(bucket.items.length);
         const isOpen = state.openStepKeys.has(bucket.key);
         row.dataset.stepOpen = isOpen ? '1' : '0';
 
@@ -6362,9 +6823,10 @@ function _t3RenderSteps(group) {
         details.hidden = !isOpen;
         if (isOpen) {
             for (const it of bucket.items) {
-                if (it.node) {
-                    if (it.kind === 'thinking') _t3AutoOpenThinkingCard(it.node);
-                    details.appendChild(it.node);
+                const node = it.node || _t3MaterializeItem(group, it);
+                if (node) {
+                    if (it.kind === 'thinking') _t3AutoOpenThinkingCard(node);
+                    details.appendChild(node);
                 }
             }
         }
@@ -6377,9 +6839,10 @@ function _t3RenderSteps(group) {
             if (nextOpen) {
                 state.openStepKeys.add(bucket.key);
                 for (const it of bucket.items) {
-                    if (it.node) {
-                        if (it.kind === 'thinking') _t3AutoOpenThinkingCard(it.node);
-                        details.appendChild(it.node);
+                    const node = it.node || _t3MaterializeItem(group, it);
+                    if (node) {
+                        if (it.kind === 'thinking') _t3AutoOpenThinkingCard(node);
+                        details.appendChild(node);
                     }
                 }
             } else {
@@ -6388,6 +6851,7 @@ function _t3RenderSteps(group) {
                     if (it.node) rawStore.appendChild(it.node);
                 }
             }
+            if (typeof _scheduleChatTimelineHeights === 'function') _scheduleChatTimelineHeights();
         });
 
         row.append(header, details);
@@ -6494,11 +6958,12 @@ function _t3GetOrCreateGroup(chat, anchor, ts) {
     });
 
     if (typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(group, 'tool', ts);
-    const wasAtBottom = !anchor && typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
+    const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+    const wasAtBottom = !replaying && !anchor && typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
     if (insertionPoint) chat.insertBefore(group, insertionPoint);
     else chat.appendChild(group);
-    if (!anchor && wasAtBottom && !insertionPoint) chat.scrollTop = chat.scrollHeight;
-    else if (!anchor && !wasAtBottom && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
+    if (!replaying && !anchor && wasAtBottom && !insertionPoint) chat.scrollTop = chat.scrollHeight;
+    else if (!replaying && !anchor && !wasAtBottom && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
         _markChatHasNewBelow();
     }
     return group;
@@ -6530,10 +6995,12 @@ function _t3SealPrecedingGroup(chat, anchor, ts) {
 
 function _t3AddStep(group, item) {
     const state = group?._t3State;
-    if (!state || !item?.node) return;
-    group._t3RawStore.appendChild(item.node);
-    item.node._t3Group = group;
-    item.node._t3Item = item;
+    if (!state || (!item?.node && !item?.lazy)) return;
+    if (item.node) {
+        group._t3RawStore.appendChild(item.node);
+        item.node._t3Group = group;
+        item.node._t3Item = item;
+    }
     state.items.push(item);
     if (Number.isFinite(item.tsMs)) {
         if (!Number.isFinite(state.startTsMs) || item.tsMs < state.startTsMs) state.startTsMs = item.tsMs;
@@ -6573,7 +7040,7 @@ function _t3NotifyToolResult(card, content, ts, isError = false) {
 }
 
 // ── Compact Collapsible Inter-Agent Rows (NEVER collapsed into noise group!) ──
-function _t3CreateInterAgentToggle(div, {direction, peer, tagText = '', badges = [], preview = '', statusText = '', ts = '', titleAttr = ''}) {
+function _t3CreateInterAgentToggle(div, {direction, peer, tagText = '', badges = [], preview = '', statusText = '', ts = '', titleAttr = '', onFirstExpand = null}) {
     div.dataset.expanded = '0';
     const header = document.createElement('button');
     header.type = 'button';
@@ -6636,8 +7103,13 @@ function _t3CreateInterAgentToggle(div, {direction, peer, tagText = '', badges =
     body.className = 't3-ia-body';
     body.hidden = true;
 
+    let materialized = !onFirstExpand;
     header.addEventListener('click', () => {
         const nextExpanded = div.dataset.expanded !== '1';
+        if (nextExpanded && !materialized) {
+            materialized = true;
+            onFirstExpand(body);
+        }
         div.dataset.expanded = nextExpanded ? '1' : '0';
         header.setAttribute('aria-expanded', String(nextExpanded));
         body.hidden = !nextExpanded;
@@ -6646,6 +7118,16 @@ function _t3CreateInterAgentToggle(div, {direction, peer, tagText = '', badges =
 
     div.append(header, body);
     return {header, body, peerSpan, previewSpan, statusSpan, timeSpan};
+}
+
+function _applyPendingIaResult(div, body) {
+    const resEl = body.querySelector('.t3-ia-result');
+    const pending = div._t3PendingIaResult;
+    if (resEl && pending) {
+        resEl.textContent = pending.text;
+        resEl.className = 't3-ia-result' + (pending.isError ? ' is-error' : '');
+        resEl.hidden = false;
+    }
 }
 
 function _renderIncomingInterAgentRow(div, {origin, senders, originLabel, agentText, ts}) {
@@ -6659,26 +7141,27 @@ function _renderIncomingInterAgentRow(div, {origin, senders, originLabel, agentT
 
     const preview = _t3SingleLinePreview(agentText, 120);
     const fullMeta = `${originLabel}: ${peerLabel} → ${selectedAgent || ''}`;
-    const {body} = _t3CreateInterAgentToggle(div, {
+    _t3CreateInterAgentToggle(div, {
         direction: 'in',
         peer: peerLabel,
         preview,
         ts,
         titleAttr: fullMeta,
+        onFirstExpand: (body) => {
+            const label = document.createElement('div');
+            label.className = 't3-ia-body-meta chat-from-label';
+            label.style.color = senderColor;
+            label.textContent = fullMeta;
+            body.appendChild(label);
+
+            const md = document.createElement('div');
+            md.className = 'markdown-body';
+            md.innerHTML = renderRichMarkdown(agentText);
+            body.appendChild(md);
+            renderImages(md, agentText);
+            addCopyBtn(body, agentText);
+        },
     });
-
-    const label = document.createElement('div');
-    label.className = 't3-ia-body-meta chat-from-label';
-    label.style.color = senderColor;
-    label.textContent = fullMeta;
-    body.appendChild(label);
-
-    const md = document.createElement('div');
-    md.className = 'markdown-body';
-    md.innerHTML = renderRichMarkdown(agentText);
-    body.appendChild(md);
-    renderImages(md, agentText);
-    addCopyBtn(body, agentText);
 }
 
 function _renderOutgoingSendMessageRow(content, payload, ts, meta) {
@@ -6697,26 +7180,28 @@ function _renderOutgoingSendMessageRow(content, payload, ts, meta) {
     const msg = typeof d.message === 'string' ? d.message : '';
     const preview = _t3SingleLinePreview(msg || meta.summary || '', 120);
 
-    const {body} = _t3CreateInterAgentToggle(div, {
+    _t3CreateInterAgentToggle(div, {
         direction: 'out',
         peer: to,
         preview,
         ts,
         titleAttr: `→ ${to}`,
+        onFirstExpand: (body) => {
+            const md = document.createElement('div');
+            md.className = 'markdown-body';
+            md.innerHTML = msg ? renderRichMarkdown(msg) : DOMPurify.sanitize(meta.summary || '');
+            body.appendChild(md);
+            if (msg) addCopyBtn(body, msg);
+
+            const resEl = document.createElement('div');
+            resEl.className = 't3-ia-result';
+            resEl.hidden = true;
+            body.appendChild(resEl);
+            _applyPendingIaResult(div, body);
+
+            _appendFullToolArguments(body, meta.rawName, d);
+        },
     });
-
-    const md = document.createElement('div');
-    md.className = 'markdown-body';
-    md.innerHTML = msg ? renderRichMarkdown(msg) : DOMPurify.sanitize(meta.summary || '');
-    body.appendChild(md);
-    if (msg) addCopyBtn(body, msg);
-
-    const resEl = document.createElement('div');
-    resEl.className = 't3-ia-result';
-    resEl.hidden = true;
-    body.appendChild(resEl);
-
-    _appendFullToolArguments(body, meta.rawName, d);
     return div;
 }
 
@@ -6755,7 +7240,7 @@ function _renderOutgoingSpawnWorkerRow(content, payload, ts, meta) {
     }
 
     const preview = _t3SingleLinePreview(task || desc || meta.summary || '', 110);
-    const {body} = _t3CreateInterAgentToggle(div, {
+    _t3CreateInterAgentToggle(div, {
         direction: 'spawn',
         tagText: 'spawn',
         peer: T('Spawning {name}', {name: workerName}),
@@ -6763,38 +7248,40 @@ function _renderOutgoingSpawnWorkerRow(content, payload, ts, meta) {
         preview,
         ts,
         titleAttr: `spawn ${workerName}`,
+        onFirstExpand: (body) => {
+            if (task) {
+                const taskEl = document.createElement('div');
+                taskEl.className = 'markdown-body';
+                taskEl.innerHTML = renderRichMarkdown(task);
+                body.appendChild(taskEl);
+            }
+            if (repoPath) {
+                const pathEl = document.createElement('div');
+                pathEl.className = 't3-ia-body-meta';
+                pathEl.textContent = repoPath;
+                body.appendChild(pathEl);
+            }
+            if (sysPrompt) {
+                const details = document.createElement('details');
+                details.className = 'mt-2 text-xs';
+                const sum = document.createElement('summary');
+                sum.className = 'cursor-pointer';
+                sum.style.color = 'var(--ink-dim)';
+                sum.textContent = T('System prompt');
+                const pre = document.createElement('pre');
+                pre.style.cssText = 'margin-top:4px;padding:6px 8px;background:#0d1117;border:1px solid var(--border-soft);border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--ink-muted);max-height:200px;overflow-y:auto';
+                pre.textContent = sysPrompt;
+                details.append(sum, pre);
+                body.appendChild(details);
+            }
+
+            const resEl = document.createElement('div');
+            resEl.className = 't3-ia-result';
+            resEl.hidden = true;
+            body.appendChild(resEl);
+            _applyPendingIaResult(div, body);
+        },
     });
-
-    if (task) {
-        const taskEl = document.createElement('div');
-        taskEl.className = 'markdown-body';
-        taskEl.innerHTML = renderRichMarkdown(task);
-        body.appendChild(taskEl);
-    }
-    if (repoPath) {
-        const pathEl = document.createElement('div');
-        pathEl.className = 't3-ia-body-meta';
-        pathEl.textContent = repoPath;
-        body.appendChild(pathEl);
-    }
-    if (sysPrompt) {
-        const details = document.createElement('details');
-        details.className = 'mt-2 text-xs';
-        const sum = document.createElement('summary');
-        sum.className = 'cursor-pointer';
-        sum.style.color = 'var(--ink-dim)';
-        sum.textContent = T('System prompt');
-        const pre = document.createElement('pre');
-        pre.style.cssText = 'margin-top:4px;padding:6px 8px;background:#0d1117;border:1px solid var(--border-soft);border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--ink-muted);max-height:200px;overflow-y:auto';
-        pre.textContent = sysPrompt;
-        details.append(sum, pre);
-        body.appendChild(details);
-    }
-
-    const resEl = document.createElement('div');
-    resEl.className = 't3-ia-result';
-    resEl.hidden = true;
-    body.appendChild(resEl);
 
     return div;
 }
@@ -6851,10 +7338,14 @@ function _handleInterAgentToolResult(chat, content, ts, payload, anchor) {
     if (timeSpan && ts && !timeSpan.textContent) {
         timeSpan.textContent = _t3FormatTime(ts);
     }
-    if (resEl && clean && !isPlaceholder) {
-        resEl.textContent = toolErrorMatch ? toolErrorMatch[1].trim() : clean;
-        resEl.className = 't3-ia-result' + (isError ? ' is-error' : '');
-        resEl.hidden = false;
+    if (clean && !isPlaceholder) {
+        const resultText = toolErrorMatch ? toolErrorMatch[1].trim() : clean;
+        card._t3PendingIaResult = {text: resultText, isError};
+        if (resEl) {
+            resEl.textContent = resultText;
+            resEl.className = 't3-ia-result' + (isError ? ' is-error' : '');
+            resEl.hidden = false;
+        }
     }
     return true;
 }
@@ -6871,8 +7362,9 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
     if (!id.startsWith('acp:') || !['stream','text','thinking_stream','thinking'].includes(type)) return false;
     const isThought = type === 'thinking' || type === 'thinking_stream';
     if (HIDE_THINKING && isThought) return true;
-    const chat = $('#chat');
-    const follow = typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
+    const chat = _chatRoot();
+    const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+    const follow = !replaying && typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
     const live = type === 'stream' || type === 'thinking_stream';
     let segment = _acpSegments.get(id);
     if (segment && (!segment.node.isConnected || (typeof chat.contains === 'function' && !chat.contains(segment.node)))) {
@@ -7009,7 +7501,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         return;
     }
     if (type === 'native_request') {
-        const chat=$('#chat');const card=renderNativeRequestCard(content);
+        const chat=_chatRoot();const card=renderNativeRequestCard(content);
         if(anchor)chat.insertBefore(card,anchor);else chat.appendChild(card);
         return card;
     }
@@ -7023,14 +7515,15 @@ function addChatEntry(type, content, ts, anchor, payload) {
         return;
     }
     if (type !== 'user_message' && type !== 'stream') removeWaitingIndicator();
-    const chat = $('#chat');
+    const chat = _chatRoot();
+    const replayingHistory = typeof _replayingHistory !== 'undefined' && _replayingHistory;
     let _insertedBeforeStream = false;
     const _insert = (el) => {
         _tagChatTimelineNode(el, type, ts);
         _stampChatLogNode(el, payload);
         if (payload && payload.trunc && type !== 'compact_event') _attachTruncNotice(el, payload, type, ts);
         if (anchor) return chat.insertBefore(el, anchor);
-        const wasAtBottom = _chatAtBottom(chat);
+        const wasAtBottom = replayingHistory ? false : _chatAtBottom(chat);
         let inserted;
         const liveSegment = _firstLiveAcpSegment(chat);
         if (liveSegment || (streamBubble && streamBubble.parentNode === chat)) {
@@ -7039,17 +7532,18 @@ function addChatEntry(type, content, ts, anchor, payload) {
         } else {
             inserted = chat.appendChild(el);
         }
-        if (!scrollAfterLoad && !wasAtBottom) _markChatHasNewBelow();
+        if (!replayingHistory && !scrollAfterLoad && !wasAtBottom) _markChatHasNewBelow();
         return inserted;
     };
     const _insertAndFollow = (el, afterInsert) => {
-        const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
-        const wasAtBottom = (type === 'user_message' && !replaying)
-            ? _chatIsCurrentlyAtBottom(chat)
-            : _chatAtBottom(chat);
+        const wasAtBottom = replayingHistory
+            ? false
+            : ((type === 'user_message')
+                ? _chatIsCurrentlyAtBottom(chat)
+                : _chatAtBottom(chat));
         const inserted = _insert(el);
         if (afterInsert) afterInsert(inserted);
-        if (!anchor && !_insertedBeforeStream && wasAtBottom) chat.scrollTop = chat.scrollHeight;
+        if (!replayingHistory && !anchor && !_insertedBeforeStream && wasAtBottom) chat.scrollTop = chat.scrollHeight;
         return inserted;
     };
 
@@ -7319,11 +7813,31 @@ function addChatEntry(type, content, ts, anchor, payload) {
         const thItemId = (payload && payload.item_id) || '';
         _removeCodexThinkingLive(thActivity, thItemId);
         if (!thActivity || thActivity === 'reasoning') _removeCodexThinkingLive('reasoning', thItemId);
-        const card = _renderCodexThinking(content, thActivity === 'plan' ? T('▦ Plan') : T('◇ Reasoning'));
+        const group = _t3GetOrCreateGroup(chat, anchor, ts);
+        const thinkingLabel = thActivity === 'plan' ? T('▦ Plan') : T('◇ Reasoning');
+        if (group.dataset.expanded !== '1') {
+            _t3AddStep(group, {
+                key: payload?.id != null ? `thought:${payload.id}` : `thought:${thItemId || ++_t3StepSeq}`,
+                kind: 'thinking',
+                category: 'thinking',
+                rawName: 'thinking',
+                title: _t3IsRu() ? 'Размышления' : 'Thinking',
+                preview: _reasoningPreview(content),
+                liveSummary: _t3IsRu() ? 'размышляет' : 'thinking',
+                status: 'done',
+                node: null,
+                lazy: true,
+                rawContent: content,
+                rawPayload: payload,
+                thinkingLabel,
+                tsMs: _t3ParseTs(ts, !replayingHistory),
+                ts,
+            });
+            return;
+        }
+        const card = _renderCodexThinking(content, thinkingLabel);
         addTimestamp(card, ts);
         if (typeof _stampChatLogNode === 'function') _stampChatLogNode(card, payload);
-        const group = _t3GetOrCreateGroup(chat, anchor, ts);
-        const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
         _t3AddStep(group, {
             key: payload?.id != null ? `thought:${payload.id}` : `thought:${thItemId || ++_t3StepSeq}`,
             kind: 'thinking',
@@ -7334,7 +7848,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
             liveSummary: _t3IsRu() ? 'размышляет' : 'thinking',
             status: 'done',
             node: card,
-            tsMs: _t3ParseTs(ts, !replaying),
+            tsMs: _t3ParseTs(ts, !replayingHistory),
             ts,
         });
         return;
@@ -7345,6 +7859,29 @@ function addChatEntry(type, content, ts, anchor, payload) {
         const card = _renderCodexPlan(content);
         addTimestamp(card, ts);
         _insert(card);
+        return;
+    }
+
+    const guardNotice = !_t3BypassCollapse ? _t3ParseGuardNotice(type, content, payload) : null;
+    if (guardNotice) {
+        const group = _t3GetOrCreateGroup(chat, anchor, ts);
+        _t3AddStep(group, {
+            key: payload?.id != null ? `guard:${payload.id}` : `guard:${++_t3StepSeq}`,
+            kind: 'guard',
+            category: 'guard',
+            rawName: guardNotice.kind,
+            title: _t3IsRu() ? 'Служебное напоминание' : 'Guard notice',
+            preview: _t3SingleLinePreview(guardNotice.message, 84),
+            liveSummary: _t3IsRu() ? 'проверяет лимиты хода' : 'checking turn limits',
+            status: 'done',
+            node: null,
+            lazy: true,
+            rawGuard: guardNotice,
+            rawPayload: payload,
+            tsMs: _t3ParseTs(ts, !replayingHistory),
+            ts,
+        });
+        _trimChatNodes(chat);
         return;
     }
 
@@ -7463,46 +8000,112 @@ function addChatEntry(type, content, ts, anchor, payload) {
         }
     }
     else if (type === 'tool') {
-        _renderFullToolCall(content, payload, div);
         if (!_t3BypassCollapse) {
-            const meta = _t3ExtractToolMeta(div.dataset.toolContent || content, payload);
+            const pendingInput = _pendingAcpToolInputs.get(payload?.tool_use_id);
+            const effContent = pendingInput ? pendingInput.content : content;
+            const effPayload = pendingInput ? {...payload, ...pendingInput.payload} : payload;
+            const meta = _t3ExtractToolMeta(effContent, effPayload);
             if (_t3IsNoiseCategory(meta.category)) {
-                addCopyBtn(div, content);
-                addTimestamp(div, ts);
-                if (typeof _stampChatLogNode === 'function') _stampChatLogNode(div, payload);
-                if (payload && payload.trunc) _attachTruncNotice(div, payload, type, ts);
-                if (div.dataset.toolUseId) liveRemoveToolInput(div.dataset.toolUseId);
+                if (pendingInput) _pendingAcpToolInputs.delete(payload.tool_use_id);
+                const toolUseId = effPayload?.tool_use_id || meta.parsed?._codex_item_id || '';
+                if (toolUseId) liveRemoveToolInput(toolUseId);
                 const group = _t3GetOrCreateGroup(chat, anchor, ts);
-                const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+                if (group.dataset.expanded !== '1') {
+                    const item = {
+                        key: toolUseId || (effPayload?.id != null ? `log:${effPayload.id}` : `t3:${++_t3StepSeq}`),
+                        kind: 'tool',
+                        category: meta.category,
+                        rawName: meta.rawName,
+                        title: meta.title,
+                        preview: meta.preview,
+                        liveSummary: meta.liveSummary,
+                        status: replayingHistory ? 'done' : 'live',
+                        node: null,
+                        lazy: true,
+                        compact: false,
+                        rawContent: effContent,
+                        rawPayload: effPayload,
+                        toolUseId,
+                        results: [],
+                        tsMs: _t3ParseTs(ts, !replayingHistory),
+                        ts,
+                    };
+                    _t3AddStep(group, item);
+                    _t3RegisterLazyTool(group, item);
+                    _t3AdoptOrphanResultsForLazy(chat, group, item);
+                    _trimChatNodes(chat);
+                    return;
+                }
+                _renderFullToolCall(effContent, effPayload, div);
+                addCopyBtn(div, effContent);
+                addTimestamp(div, ts);
+                if (typeof _stampChatLogNode === 'function') _stampChatLogNode(div, effPayload);
+                if (effPayload && effPayload.trunc) _attachTruncNotice(div, effPayload, type, ts);
                 _t3AddStep(group, {
-                    key: div.dataset.toolUseId || (payload?.id != null ? `log:${payload.id}` : `t3:${++_t3StepSeq}`),
+                    key: div.dataset.toolUseId || (effPayload?.id != null ? `log:${effPayload.id}` : `t3:${++_t3StepSeq}`),
                     kind: 'tool',
                     category: meta.category,
                     rawName: meta.rawName,
                     title: meta.title,
                     preview: meta.preview,
                     liveSummary: meta.liveSummary,
-                    status: replaying ? 'done' : 'live',
+                    status: replayingHistory ? 'done' : 'live',
                     node: div,
-                    tsMs: _t3ParseTs(ts, !replaying),
+                    tsMs: _t3ParseTs(ts, !replayingHistory),
                     ts,
                 });
                 _trimChatNodes(chat);
-                if (div.dataset.lastTool) liveStartToolClock(div, div.dataset.toolRawName, content, ts);
+                if (div.dataset.lastTool) liveStartToolClock(div, div.dataset.toolRawName, effContent, ts);
                 _adoptOrphanResults(chat, div);
                 return;
             }
+            _renderFullToolCall(content, payload, div);
             _t3SealPrecedingGroup(chat, anchor, ts);
+        } else {
+            _renderFullToolCall(content, payload, div);
         }
     }
     else if (type === 'tool_result') {
-        const targetTool = _toolForResult(chat, payload, anchor, false);
         const isErr = /<tool_use_error>/.test(content) || payload?.tool_is_error === true || payload?.tool_is_error === 1;
+        const lazyMatch = _t3FindLazyToolForResult(chat, payload, anchor, false);
+        if (lazyMatch) {
+            _t3RecordLazyToolResult(lazyMatch, content, ts, payload, _isBase64Image, isErr);
+            return;
+        }
+        const targetTool = _toolForResult(chat, payload, anchor, false);
         const renderedOrphan = _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFollow, _isBase64Image);
         if (targetTool && targetTool._t3Group) {
             _t3NotifyToolResult(targetTool, content, ts, isErr);
         }
         if (!renderedOrphan) return;
+        // Fold non-media orphan tool_result inside .t3-activity-group so standalone "Tool result — ..."
+        // rows never leak into the main chat stream outside the collapsed activity drawer.
+        if (!_t3BypassCollapse && !_isBase64Image) {
+            addCopyBtn(div, content);
+            addTimestamp(div, ts);
+            if (typeof _stampChatLogNode === 'function') _stampChatLogNode(div, payload);
+            if (payload && payload.trunc) _attachTruncNotice(div, payload, type, ts);
+            const cleanPrev = _t3SingleLinePreview(
+                String(content || '').replace(/^<tool_use_error>([\s\S]*?)<\/tool_use_error>$/, '$1'),
+                84,
+            );
+            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            _t3AddStep(group, {
+                key: payload?.id != null ? `orphan-res:${payload.id}` : `orphan-res:${++_t3StepSeq}`,
+                kind: 'tool_result',
+                category: 'tool',
+                rawName: 'tool_result',
+                title: _t3IsRu() ? 'Результат инструмента' : 'Tool result',
+                preview: cleanPrev,
+                liveSummary: _t3IsRu() ? 'результат инструмента' : 'tool result',
+                status: isErr ? 'error' : 'ok',
+                node: div,
+                tsMs: _t3ParseTs(ts, !replayingHistory),
+                ts,
+            });
+            _trimChatNodes(chat);
+            return;
+        }
     }
     else if (type === 'error') {
         _t3SealPrecedingGroup(chat, anchor, ts);
