@@ -1,4 +1,5 @@
-"""V-1344 + PR-1B: the autonomous soft-drain restart path never cuts an in-flight turn."""
+"""V-1344 + PR-1B + 2026-12-09 owner decision: immediate restart by default (`mode="force"`),
+with explicit opt-in `mode="graceful"` soft-drain preserving zero-cut waiting."""
 
 import asyncio
 from types import SimpleNamespace
@@ -88,8 +89,30 @@ async def arm(reason="apply", **flags):
 
 
 @pytest.mark.asyncio
-async def test_default_waits_for_both_orchestrators_and_saves_zero_cut_wake(fleet):
-    result = await arm()
+async def test_default_restart_is_immediate_without_waiting_for_busy_agents(fleet, monkeypatch):
+    """Owner decision 2026-12-09: default restart_orchestra restarts immediately (mode='force')
+    without entering SOFT_DRAIN or waiting for other busy sessions.
+    """
+    fleet.root.is_busy = fleet.other.is_busy = True
+    monkeypatch.setattr(system, "RESTART_WAKE_DELAY_S", 0.01)
+    result = await arm("deploy now")
+    assert result["ok"] is True
+    assert result["status"] == "scheduled"
+    assert result["mode"] == "force"
+    assert result["wake_scheduled"] is True
+    assert set(result["cut_names"]) == {ROOT, OTHER}
+    assert fleet.drain.state is DrainState.OPEN
+    assert fleet.drain.waiter_task is None
+    fleet.save.assert_called_once()
+    assert fleet.save.call_args.args[0]["reason"] == "deploy now"
+    (detached,) = system._restart_tasks
+    await asyncio.wait_for(detached, timeout=1.0)
+    fleet.signal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_opt_in_graceful_waits_for_both_orchestrators_and_saves_zero_cut_wake(fleet):
+    result = await arm(mode="graceful")
     task = fleet.drain.waiter_task
     assert task is not None
     assert result["status"] == "waiting_for_idle"
@@ -101,7 +124,7 @@ async def test_default_waits_for_both_orchestrators_and_saves_zero_cut_wake(flee
     fleet.other.status = "idle"
     fleet.drain.notify_settled()
     await asyncio.sleep(0.02)
-    assert "your turn finishes" in (await arm())["message"]
+    assert "your turn finishes" in (await arm(mode="graceful"))["message"]
     assert fleet.drain.state is DrainState.SOFT_DRAIN
     fleet.save.assert_not_called()
     fleet.signal.assert_not_awaited()
@@ -121,7 +144,7 @@ async def test_default_waits_for_both_orchestrators_and_saves_zero_cut_wake(flee
 
 @pytest.mark.asyncio
 async def test_event_driven_soft_drain_commits_immediately_on_notify_settled(fleet):
-    result = await arm()
+    result = await arm(mode="graceful")
     task = fleet.drain.waiter_task
     assert result["state"] == DrainState.SOFT_DRAIN.value
     assert not hasattr(system, "_wait_for_idle_restart")
@@ -156,9 +179,9 @@ async def test_in_flight_work_is_busy_even_with_idle_status(fleet):
 
 @pytest.mark.asyncio
 async def test_rearm_keeps_waiter_and_saves_updated_reason(fleet):
-    first = await arm()
+    first = await arm(mode="graceful")
     task = fleet.drain.waiter_task
-    second = await arm("latest")
+    second = await arm("latest", mode="graceful")
     assert second["armed_at"] == first["armed_at"]
     assert second["drain_id"] == first["drain_id"]
     assert second["reason"] == "latest"
@@ -175,7 +198,7 @@ async def test_rearm_keeps_waiter_and_saves_updated_reason(fleet):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("yield_once", [False, True])
 async def test_cancel_prevents_restart(fleet, yield_once):
-    await arm()
+    await arm(mode="graceful")
     task = fleet.drain.waiter_task
     if yield_once:
         await asyncio.sleep(0)
@@ -195,7 +218,7 @@ async def test_cancel_prevents_restart(fleet, yield_once):
 
 @pytest.mark.asyncio
 async def test_shutdown_cancellation_clears_pending_state(fleet):
-    await arm()
+    await arm(mode="graceful")
     task = fleet.drain.waiter_task
     await asyncio.sleep(0)
     task.cancel()
@@ -208,7 +231,7 @@ async def test_shutdown_cancellation_clears_pending_state(fleet):
 
 @pytest.mark.asyncio
 async def test_force_cancels_waiter_and_immediately_schedules_restart(fleet, monkeypatch):
-    await arm()
+    await arm(mode="graceful")
     task = fleet.drain.waiter_task
     await asyncio.sleep(0)
     # Canonical force/cut path reports is_busy; simulate running turns.
@@ -243,7 +266,7 @@ async def test_force_cancels_waiter_and_immediately_schedules_restart(fleet, mon
 @pytest.mark.asyncio
 async def test_wake_write_failure_rolls_back_without_signalling(fleet):
     fleet.save.side_effect = RuntimeError("wake marker unavailable")
-    await arm()
+    await arm(mode="graceful")
     task = fleet.drain.waiter_task
     fleet.root.status = fleet.other.status = "idle"
     fleet.drain.notify_settled()
@@ -267,6 +290,7 @@ async def test_public_route_and_legacy_mcp_alias_are_safe_and_authorized(fleet, 
         lambda request: {"id": "root", "name": ROOT, "scope": "/orchestra"}
         if request.headers.get("x-test-as-root") else None,
     )
+    monkeypatch.setattr(system, "RESTART_WAKE_DELAY_S", 60.0)
     app = FastAPI()
     app.include_router(system.router)
     async with httpx.AsyncClient(
@@ -277,10 +301,15 @@ async def test_public_route_and_legacy_mcp_alias_are_safe_and_authorized(fleet, 
         assert fleet.drain.state is DrainState.OPEN
         headers = {"x-test-as-root": "yes"}
         assert (await client.post(path, headers=headers, json={"force": "true"})).status_code == 422
-        result = await client.post(path, headers=headers, json={"reason": "first"})
+        # Opt-in graceful drain still works via both routes and can be cancelled cleanly.
+        result = await client.post(path, headers=headers, json={"reason": "first", "mode": "graceful"})
         assert result.json()["status"] == "waiting_for_idle"
         assert result.json()["state"] == "soft_drain"
-        legacy = await client.post("/api/restart", headers=headers, json={"wake_caller": True})
+        legacy = await client.post(
+            "/api/restart",
+            headers=headers,
+            json={"wake_caller": True, "mode": "graceful"},
+        )
         assert legacy.json()["armed_at"] == result.json()["armed_at"]
         result = await client.post(path, headers=headers, json={"cancel": True})
         body = result.json()
@@ -288,15 +317,29 @@ async def test_public_route_and_legacy_mcp_alias_are_safe_and_authorized(fleet, 
         assert body["state"] == "open"
         fleet.save.assert_not_called()
 
+        # Default POST /api/system/restart-orchestra without `mode` is immediate (`force`)!
+        immediate = await client.post(path, headers=headers, json={"reason": "instant-default"})
+        assert immediate.status_code == 200
+        imm_body = immediate.json()
+        assert imm_body["status"] == "scheduled"
+        assert imm_body["mode"] == "force"
+        assert imm_body["wake_scheduled"] is True
+        assert fleet.drain.state is DrainState.OPEN
+        fleet.save.assert_called_once()
+
 
 @pytest.mark.asyncio
 async def test_mcp_defaults_and_forwards_force_and_cancel(monkeypatch):
-    api = AsyncMock(return_value={"ok": True, "status": "waiting_for_idle"})
+    import inspect
+
+    assert inspect.signature(mcp_stdio.restart_orchestra).parameters["mode"].default == "force"
+    api = AsyncMock(return_value={"ok": True, "status": "scheduled", "mode": "force"})
     monkeypatch.setattr(mcp_stdio, "_api", api)
     for flags, expected_extra in (
         ({}, {}),
         ({"force": True}, {"force": True}),
         ({"cancel": True}, {"cancel": True}),
+        ({"mode": "graceful"}, {"mode": "graceful"}),
         ({"mode": "drain_then_force", "drain_timeout_s": 30}, {"mode": "drain_then_force", "drain_timeout_s": 30}),
         ({"target": "runner"}, {"target": "runner"}),
     ):

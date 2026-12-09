@@ -4149,6 +4149,7 @@ def _restart_wake_request(actor: dict, reason: str) -> dict:
 async def restart_server_route(request: Request, background_tasks: BackgroundTasks):
     from app.restart_drain import (
         DEFAULT_DRAIN_TIMEOUT_S,
+        DEFAULT_RESTART_MODE,
         VALID_DRAIN_MODES,
         get_drain_controller,
     )
@@ -4174,7 +4175,7 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
         if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
             raise HTTPException(400, "drain_timeout_s must be a number")
 
-    mode = str(payload.get("mode") or "graceful")
+    mode = str(payload.get("mode") or DEFAULT_RESTART_MODE)
     drain_timeout_s = (
         payload["drain_timeout_s"]
         if payload.get("drain_timeout_s") is not None
@@ -4191,8 +4192,9 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
         actor = _restart_wake_actor(request)
         if actor is None:
             return _restart_not_authorized()
-        # Older MCP processes use this route. Any authenticated agent restart
-        # uses the soft-drain gate; only the operator's plain route commits immediately.
+        # Older MCP processes use this route. Authenticated agent restarts default to
+        # immediate (`mode="force"`, owner decision 2026-12-09) and opt into soft-drain
+        # only when `mode="graceful"` or `"drain_then_force"` is explicitly requested.
         return await _request_wake_restart(
             _restart_wake_request(actor, reason),
             mode=mode,
@@ -4231,7 +4233,7 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
 
 class RestartOrchestraRequest(BaseModel):
     reason: str = ""
-    mode: Literal["graceful", "drain_then_force", "force"] = "graceful"
+    mode: Literal["graceful", "drain_then_force", "force"] = "force"
     drain_timeout_s: int = 90
     force: StrictBool = False
     cancel: StrictBool = False
@@ -4337,20 +4339,20 @@ async def _notify_drain_timeout(info: dict) -> None:
 async def _request_wake_restart(
     wake_request: dict,
     *,
-    mode: str = "graceful",
+    mode: str = "force",
     drain_timeout_s: float | int = 90,
     force: bool = False,
     cancel: bool = False,
     target: str = "web",
 ) -> dict:
     global _force_wake_dispatching
-    from app.restart_drain import DrainState, get_drain_controller
+    from app.restart_drain import DEFAULT_RESTART_MODE, DrainState, get_drain_controller
 
     drain = get_drain_controller(manager)
     if cancel:
         return drain.cancel()
 
-    effective_mode = "force" if force else (mode or "graceful")
+    effective_mode = "force" if force else (mode or DEFAULT_RESTART_MODE)
 
     if drain.state is DrainState.COMMITTING or _force_wake_dispatching or _pending_restart_wake_id:
         return {
@@ -4367,7 +4369,7 @@ async def _request_wake_restart(
             drain.begin_committing(reason=wake_request.get("reason", ""))
         _force_wake_dispatching = True
         try:
-            return {"status": "scheduled", **await _schedule_wake_restart(wake_request)}
+            return {"status": "scheduled", "mode": "force", **await _schedule_wake_restart(wake_request)}
         finally:
             _force_wake_dispatching = False
 
