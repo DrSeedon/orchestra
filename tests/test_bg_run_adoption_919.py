@@ -45,7 +45,7 @@ def target(db):
         async def ensure_loaded_by_id(self, sid):
             return session
 
-        async def send(self, sid, message, *, provenance):
+        async def send(self, sid, message, *, provenance, **_kwargs):
             sent.append(message.text)
 
     return session, Manager(), sent
@@ -67,8 +67,9 @@ async def _recorded(job_id):
 async def _settled(job_id):
     from app.db import bg_get_job
     for _ in range(300):
-        if bg_get_job(job_id)["status"] != "active":
-            return bg_get_job(job_id)
+        row = bg_get_job(job_id)
+        if row["status"] not in ("active", "triggering"):
+            return row
         await asyncio.sleep(0.05)
     pytest.fail("adopted run job never finished")
 
