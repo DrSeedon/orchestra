@@ -30,6 +30,12 @@ from app.db import (
 )
 from app import bg_progress
 from app.pidfd_exec import pidfd_send_group
+from app.runner_client import (
+    RunnerClient,
+    RunnerConnectionError,
+    RunnerRpcError,
+    RunnerUnavailableError,
+)
 from app.session_state import AgentStatus
 from app.events import InjectedMessage, MessageProvenance
 from app.tasks import spawn_supervised
@@ -119,6 +125,27 @@ _PIDFD_HANDSHAKE_TIMEOUT = 5
 _PIDFD_TERM_GRACE = 3
 _PIDFD_KILL_GRACE = 2
 _PIDFD_POLL_INTERVAL = 0.05
+_RUNNER_POLL_INTERVAL = 0.05
+_RUNNER_UNAVAILABLE_DEAD_GRACE_S = 2.0
+
+
+def runner_bg_run_enabled() -> bool:
+    """Return True when `run` background jobs execute via orchestra-runner.service."""
+    return os.environ.get("ORCHESTRA_RUNNER_BG_RUN", "0").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _runner_job_id(job_id: str) -> str:
+    return job_id if job_id.startswith("bg:") else f"bg:{job_id}"
+
+
+def _is_runner_process(process: dict | None) -> bool:
+    return (
+        isinstance(process, dict)
+        and process.get("executor") == "runner"
+        and bool(process.get("runner_job_id"))
+    )
 
 _SSH_OPTS = [
     "-o", "BatchMode=yes",
@@ -518,14 +545,55 @@ async def _communicate_cron_command(
 
 
 class BgJobManager:
-    def __init__(self):
+    def __init__(self, *, runner_client: RunnerClient | None = None):
         self._tasks: dict[str, asyncio.Task] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._runner_jobs: dict[str, str] = {}
+        self._runner_client: RunnerClient | None = runner_client
         self._session_manager = None
         self._shutting_down = False
 
     def set_session_manager(self, mgr) -> None:
         self._session_manager = mgr
+
+    def _get_runner_client(self) -> RunnerClient:
+        if self._runner_client is None:
+            self._runner_client = RunnerClient()
+        return self._runner_client
+
+    @staticmethod
+    def _row_process(row: dict | None) -> dict | None:
+        if not isinstance(row, dict):
+            return None
+        try:
+            cfg = json.loads(row.get("config") or "{}")
+        except (TypeError, ValueError):
+            return None
+        proc = cfg.get("_process") if isinstance(cfg, dict) else None
+        return proc if isinstance(proc, dict) else None
+
+    async def _kill_runner_job(
+        self,
+        runner_job_id: str,
+        *,
+        sig: str | int = "SIGTERM",
+        grace_s: float = _PIDFD_TERM_GRACE,
+        raise_on_error: bool = False,
+    ) -> None:
+        try:
+            client = self._get_runner_client()
+            await client.bg_kill(runner_job_id, signal=sig, grace_s=grace_s)
+        except RunnerRpcError as exc:
+            if exc.is_unknown_job:
+                logger.debug("bg_job runner kill: %s already unknown", runner_job_id)
+                return
+            if raise_on_error:
+                raise
+            logger.warning("bg_job runner kill failed for %s: %s", runner_job_id, exc)
+        except (RunnerUnavailableError, RunnerConnectionError) as exc:
+            if raise_on_error:
+                raise
+            logger.warning("bg_job runner kill unavailable for %s: %s", runner_job_id, exc)
 
     @staticmethod
     def _job_env(agent_workload: bool, env: dict) -> dict:
@@ -725,6 +793,15 @@ class BgJobManager:
         proc = self._procs.pop(job_id, None)
         if proc:
             await _kill_proc(proc)
+        else:
+            runner_job_id = self._runner_jobs.pop(job_id, None)
+            process = self._row_process(row)
+            if not runner_job_id and _is_runner_process(process):
+                runner_job_id = str(process["runner_job_id"])
+            if runner_job_id:
+                await self._kill_runner_job(runner_job_id)
+            if _is_runner_process(process):
+                _unlink_run_files(process)
         if row.get("type") == "run":
             await self._interrupt_run_notify(
                 job_id, row.get("message") or "Background run", row.get("target_name") or "?",
@@ -743,9 +820,18 @@ class BgJobManager:
             if task and not task.done():
                 task.cancel()
             proc = self._procs.pop(jid, None)
+            row = next((job for job in active if job["id"] == jid), {})
             if proc:
                 await _kill_proc(proc)
-            row = next((job for job in active if job["id"] == jid), {})
+            else:
+                runner_job_id = self._runner_jobs.pop(jid, None)
+                process = self._row_process(row)
+                if not runner_job_id and _is_runner_process(process):
+                    runner_job_id = str(process["runner_job_id"])
+                if runner_job_id:
+                    await self._kill_runner_job(runner_job_id)
+                if _is_runner_process(process):
+                    _unlink_run_files(process)
             if row.get("type") == "run":
                 await self._report_undelivered_job(
                     jid, row.get("target_name") or "?", row.get("target_scope") or "",
@@ -753,6 +839,10 @@ class BgJobManager:
                 )
         if cancelled_count:
             logger.info(f"bg_jobs: cancelled {cancelled_count} jobs for session {session_id}")
+
+    async def recover_active_jobs(self) -> None:
+        """Recover and re-adopt active background jobs after restart."""
+        await self.restore_from_db()
 
     async def restore_from_db(self) -> None:
         legacy_idle = bg_cancel_removed_idle()
@@ -776,8 +866,11 @@ class BgJobManager:
             if row and row.get("type") != "run":
                 await self._job_ended(jid, "expired")
             if row and row.get("type") == "run":
-                process = json.loads(row["config"]).get("_process")
-                await _reap_orphan_run(process)
+                process = self._row_process(row)
+                if _is_runner_process(process):
+                    await self._kill_runner_job(str(process["runner_job_id"]))
+                else:
+                    await _reap_orphan_run(process)
                 _unlink_run_files(process)
                 timeout = max(
                     1,
@@ -793,6 +886,26 @@ class BgJobManager:
             logger.info(f"bg_jobs: reset {len(reset_ids)} stale triggering jobs")
         interrupted_delivery = set(reset_ids)
         active = bg_get_active_all()
+
+        runner_jobs_map: dict[str, dict] = {}
+        runner_instance_id = ""
+        needs_runner_list = any(
+            row.get("type") == "run"
+            and row.get("status") == "active"
+            and (runner_bg_run_enabled() or _is_runner_process(self._row_process(row)))
+            for row in active
+        )
+        if needs_runner_list:
+            try:
+                client = self._get_runner_client()
+                listed = await client.bg_list()
+                runner_instance_id = str(listed.get("instance_id") or client.instance_id or "")
+                for item in listed.get("jobs") or []:
+                    if isinstance(item, dict) and item.get("job_id"):
+                        runner_jobs_map[str(item["job_id"])] = item
+            except (RunnerUnavailableError, RunnerConnectionError, RunnerRpcError) as exc:
+                logger.warning("bg_jobs: runner bg/list unavailable during restore_from_db: %s", exc)
+
         restored = 0
         for row in active:
             if row["id"] in self._tasks:
@@ -808,7 +921,7 @@ class BgJobManager:
                     )
                     _unlink_run_files(config["_process"])
                     continue
-                # Fall through to _start_task: it adopts the surviving process (V-919).
+                # Fall through to _start_task: it adopts the surviving process (V-919 / runner).
             elif row["type"] == "run":
                 if row["id"] in interrupted_delivery:
                     # 'triggering' у run значит, что команда УЖЕ вышла и рестарт убил
@@ -819,14 +932,31 @@ class BgJobManager:
                         row["target_scope"], row["last_output"],
                     )
                     continue
-                fate = await _reap_orphan_run(config.get("_process"))
-                await self._interrupt_run_notify(
-                    row["id"], row["message"], row["target_name"], row["target_scope"],
-                    reason=f"Прерван рестартом сервиса, повторный запуск не выполнялся; {fate}.",
-                )
-                continue
+                recovered_runner = runner_jobs_map.get(_runner_job_id(row["id"]))
+                if recovered_runner and recovered_runner.get("rc_path") and recovered_runner.get("stdout_path"):
+                    process = {
+                        "executor": "runner",
+                        "runner_job_id": str(recovered_runner["job_id"]),
+                        "runner_instance_id": runner_instance_id,
+                        "out": str(recovered_runner["stdout_path"]),
+                        "rc": str(recovered_runner["rc_path"]),
+                        "pid": int(recovered_runner.get("pid") or 0),
+                        "start": str(recovered_runner.get("start_ticks") or ""),
+                    }
+                    await _run_db_with_lock_retry(bg_record_process, row["id"], process, job_id=row["id"])
+                    config["_process"] = process
+                else:
+                    fate = await _reap_orphan_run(config.get("_process"))
+                    await self._interrupt_run_notify(
+                        row["id"], row["message"], row["target_name"], row["target_scope"],
+                        reason=f"Прерван рестартом сервиса, повторный запуск не выполнялся; {fate}.",
+                    )
+                    continue
             remaining = (datetime.fromisoformat(row["expires_at"]) - datetime.now(timezone.utc)).total_seconds()
             if remaining <= 0:
+                if row["type"] == "run" and _is_runner_process(config.get("_process")):
+                    await self._kill_runner_job(str(config["_process"]["runner_job_id"]))
+                    _unlink_run_files(config.get("_process"))
                 await _run_db_with_lock_retry(bg_expire_job, row["id"], job_id=row["id"])
                 await self._job_ended(row["id"], "expired")
                 continue
@@ -854,6 +984,17 @@ class BgJobManager:
                 )
         self._tasks.clear()
         self._procs.clear()
+        self._runner_jobs.clear()
+        if self._runner_client is not None:
+            client = self._runner_client
+            self._runner_client = None
+            try:
+                await client.close()
+            except Exception as e:
+                logger.warning(
+                    "bg_jobs: shutdown runner client close failed (%s): %s",
+                    type(e).__name__, e,
+                )
 
     def has_active_jobs(self, session_id: str) -> bool:
         return bool(jobs_holding_waiting(session_id))
@@ -1424,9 +1565,330 @@ class BgJobManager:
             if proc:
                 await _kill_proc(proc)
 
+    async def _watch_runner_run(
+        self,
+        job_id: str,
+        runner_job_id: str,
+        process: dict,
+        out_path: Path,
+        rc_path: Path,
+        poll_interval: float,
+    ) -> tuple[str, int | None, str]:
+        """Poll orchestra-runner `bg/status` until terminal state with V-919 resilience."""
+        last_progress = time.time()
+        dead_unavail_since: float | None = None
+        last_unavail_log = 0.0
+
+        while True:
+            try:
+                st = await self._get_runner_client().bg_status(runner_job_id)
+                dead_unavail_since = None
+                state = str(st.get("state") or "")
+                if state == "running":
+                    now = time.time()
+                    if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
+                        await _try_best_effort_db_write(
+                            bg_update_output, job_id, _read_run_tail(out_path),
+                            job_id=job_id, op_name="bg_update_output",
+                        )
+                        last_progress = now
+                    await asyncio.sleep(poll_interval)
+                    continue
+                if state in ("killed", "timed_out") and st.get("exited_at") is None:
+                    await asyncio.sleep(poll_interval)
+                    continue
+                if state == "timed_out":
+                    return "timed_out", st.get("exit_code"), ""
+                if state == "killed":
+                    return "killed", st.get("exit_code"), ""
+                exit_code = _read_run_rc(rc_path)
+                if exit_code is None and st.get("exit_code") is not None:
+                    exit_code = int(st["exit_code"])
+                return "exited", exit_code, ""
+            except RunnerRpcError as exc:
+                if not exc.is_unknown_job:
+                    raise
+                exit_code = _read_run_rc(rc_path)
+                if exit_code is not None:
+                    return "exited", exit_code, ""
+                if _run_leader_alive(process):
+                    now = time.time()
+                    if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
+                        await _try_best_effort_db_write(
+                            bg_update_output, job_id, _read_run_tail(out_path),
+                            job_id=job_id, op_name="bg_update_output",
+                        )
+                        last_progress = now
+                    await asyncio.sleep(poll_interval)
+                    continue
+                return (
+                    "interrupted",
+                    None,
+                    "Процесс завершился во время рестарта, не записав код выхода "
+                    "(runner не знает о задаче); повторный запуск не выполнялся.",
+                )
+            except (RunnerUnavailableError, RunnerConnectionError) as exc:
+                if self._shutting_down:
+                    raise asyncio.CancelledError
+                exit_code = _read_run_rc(rc_path)
+                if exit_code is not None:
+                    return "exited", exit_code, ""
+                now = time.time()
+                if now - last_unavail_log >= 5.0:
+                    logger.warning(
+                        "bg_job %s: runner status poll failed (%s), waiting for reconnect/rc: %s",
+                        job_id, type(exc).__name__, exc,
+                    )
+                    last_unavail_log = now
+                if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
+                    await _try_best_effort_db_write(
+                        bg_update_output, job_id, _read_run_tail(out_path),
+                        job_id=job_id, op_name="bg_update_output",
+                    )
+                    last_progress = now
+                if process.get("pid") and not _run_leader_alive(process):
+                    if dead_unavail_since is None:
+                        dead_unavail_since = time.monotonic()
+                    elif time.monotonic() - dead_unavail_since >= _RUNNER_UNAVAILABLE_DEAD_GRACE_S:
+                        exit_code = _read_run_rc(rc_path)
+                        if exit_code is not None:
+                            return "exited", exit_code, ""
+                        return (
+                            "interrupted",
+                            None,
+                            f"Связь с orchestra-runner потеряна ({exc}), процесс завершился без "
+                            "кода выхода; повторный запуск не выполнялся.",
+                        )
+                else:
+                    dead_unavail_since = None
+                await asyncio.sleep(poll_interval)
+
+    async def _deliver_runner_terminal(
+        self,
+        job_id: str,
+        state: str,
+        exit_code: int | None,
+        detail: str,
+        out_path: Path,
+        message: str,
+        target_name: str,
+        target_scope: str,
+        timeout: float,
+        success_file: str | None,
+        success_pattern: str,
+    ) -> None:
+        output = _read_run_tail(out_path)
+        if state == "timed_out":
+            await self._expire_notify(
+                job_id, message, target_name, target_scope, timeout, output,
+            )
+            return
+        if state == "killed":
+            row = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id) or {}
+            if row.get("status") != "active":
+                return
+            await self._interrupt_run_notify(
+                job_id, message, target_name, target_scope,
+                reason="Процесс был остановлен в orchestra-runner; повторный запуск не выполнялся.",
+                output=output,
+            )
+            return
+        if state == "interrupted" or exit_code is None:
+            await self._interrupt_run_notify(
+                job_id, message, target_name, target_scope,
+                reason=detail or (
+                    "Процесс завершился во время рестарта, не записав код выхода "
+                    "(убит извне); повторный запуск не выполнялся."
+                ),
+                output=output,
+            )
+            return
+        await self._finish_run(
+            job_id, exit_code, output, message, target_name, target_scope,
+            success_file, success_pattern,
+        )
+
+    async def _run_exec_runner(
+        self, job_id, command, message, target_name, target_scope, timeout,
+        host=None, success_file=None, success_pattern="", cwd=None,
+        agent_workload=False, progress=None,
+    ) -> None:
+        sampler = None
+        out_path, rc_path = _run_files(job_id)
+        runner_job_id = _runner_job_id(job_id)
+        process: dict = {
+            "executor": "runner",
+            "runner_job_id": runner_job_id,
+            "out": str(out_path),
+            "rc": str(rc_path),
+        }
+        detached = False
+        spawned_ok = False
+        terminal_seen = False
+        cancelled = False
+        try:
+            inner = ["ssh", *_SSH_OPTS, host, command] if host else ["/bin/sh", "-c", command]
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            rc_path.unlink(missing_ok=True)
+            runner_env = {"ORCHESTRA_AGENT_WORKLOAD": "1"} if agent_workload else None
+            client = self._get_runner_client()
+            self._runner_jobs[job_id] = runner_job_id
+            spawned = await client.bg_spawn(
+                job_id=runner_job_id,
+                cmd=inner,
+                cwd=None if host else cwd,
+                env=runner_env,
+                stdout_path=str(out_path),
+                rc_path=str(rc_path),
+                timeout_s=float(timeout),
+            )
+            spawned_ok = True
+            process.update(
+                runner_instance_id=str(client.instance_id or ""),
+                pid=int(spawned.get("pid") or 0),
+                start=str(spawned.get("start_ticks") or ""),
+            )
+            await _run_db_with_lock_retry(bg_record_process, job_id, process, job_id=job_id)
+            sampler = self._start_progress(
+                job_id, progress, out_path, host, cwd, agent_workload,
+            )
+            where = host or "local"
+            logger.info(
+                "bg_job %s: runner run started runner_job_id=%s pid=%s on=%s timeout=%ss cmd_len=%s",
+                job_id, runner_job_id, process["pid"], where, timeout, len(command),
+            )
+
+            async with asyncio.timeout(timeout):
+                state, exit_code, detail = await self._watch_runner_run(
+                    job_id, runner_job_id, process, out_path, rc_path, _RUNNER_POLL_INTERVAL,
+                )
+            terminal_seen = True
+            logger.info(
+                "bg_job %s: runner run done runner_job_id=%s state=%s exit=%s",
+                job_id, runner_job_id, state, exit_code,
+            )
+            await self._finish_progress(
+                sampler, job_id, progress, out_path, host, cwd, agent_workload,
+            )
+            sampler = None
+            await self._deliver_runner_terminal(
+                job_id, state, exit_code, detail, out_path, message,
+                target_name, target_scope, timeout, success_file, success_pattern,
+            )
+        except asyncio.TimeoutError:
+            terminal_seen = True
+            kill_error = ""
+            if spawned_ok:
+                try:
+                    await self._kill_runner_job(runner_job_id, raise_on_error=True)
+                except Exception as error:
+                    kill_error = f"; process kill failed: {type(error).__name__}: {error}"
+            output = _read_run_tail(out_path)
+            if kill_error:
+                output += f"\n{kill_error}"
+            await self._expire_notify(
+                job_id, message, target_name, target_scope, timeout, output,
+            )
+            if kill_error:
+                logger.error("bg_job %s: %s", job_id, kill_error.lstrip("; "))
+        except asyncio.CancelledError:
+            cancelled = True
+            detached = bool(self._shutting_down and spawned_ok and not terminal_seen)
+        except RunnerUnavailableError as exc:
+            logger.error("bg_job %s: orchestra-runner unavailable: %s", job_id, exc)
+            await self._fail_notify(
+                job_id, message, target_name, target_scope,
+                f"runner_unavailable: {exc}", _read_run_tail(out_path),
+            )
+        except Exception as e:
+            await self._fail_notify(
+                job_id, message, target_name, target_scope,
+                f"{type(e).__name__}: {e}", _read_run_tail(out_path),
+            )
+        finally:
+            await self._stop_progress(sampler)
+            tracked_runner_id = self._runner_jobs.pop(job_id, None)
+            if not detached and not terminal_seen and tracked_runner_id and (spawned_ok or cancelled):
+                await self._kill_runner_job(tracked_runner_id)
+            if detached:
+                logger.info(
+                    "bg_job %s: left running in runner across shutdown runner_job_id=%s pid=%s",
+                    job_id, runner_job_id, process.get("pid"),
+                )
+            else:
+                _unlink_run_files(process)
+
+    async def _adopt_runner_run(
+        self, job_id, process, message, target_name, target_scope, timeout,
+        success_file=None, success_pattern="", progress=None,
+        host=None, cwd=None, agent_workload=False,
+    ) -> None:
+        """Re-adopt a runner-managed `run` job after Orchestra web restart."""
+        out_path, rc_path = Path(process["out"]), Path(process["rc"])
+        runner_job_id = str(process["runner_job_id"])
+        detached = False
+        terminal_seen = False
+        sampler = None
+        try:
+            self._runner_jobs[job_id] = runner_job_id
+            logger.info(
+                "bg_job %s: adopting runner run runner_job_id=%s pid=%s",
+                job_id, runner_job_id, process.get("pid"),
+            )
+            sampler = self._start_progress(
+                job_id, progress, out_path, host, cwd, agent_workload,
+            )
+            async with asyncio.timeout(timeout):
+                state, exit_code, detail = await self._watch_runner_run(
+                    job_id, runner_job_id, process, out_path, rc_path, _ADOPT_POLL_INTERVAL,
+                )
+            terminal_seen = True
+            await self._finish_progress(
+                sampler, job_id, progress, out_path, host, cwd, agent_workload,
+            )
+            sampler = None
+            await self._deliver_runner_terminal(
+                job_id, state, exit_code, detail, out_path, message,
+                target_name, target_scope, timeout, success_file, success_pattern,
+            )
+        except asyncio.TimeoutError:
+            terminal_seen = True
+            kill_error = ""
+            try:
+                await self._kill_runner_job(runner_job_id, raise_on_error=True)
+            except Exception as error:
+                kill_error = f"; process kill failed: {type(error).__name__}: {error}"
+            output = _read_run_tail(out_path)
+            if kill_error:
+                output += f"\n{kill_error}"
+            await self._expire_notify(
+                job_id, message, target_name, target_scope, timeout, output,
+            )
+        except asyncio.CancelledError:
+            detached = bool(self._shutting_down and not terminal_seen)
+        except Exception as e:
+            await self._fail_notify(
+                job_id, message, target_name, target_scope,
+                f"{type(e).__name__}: {e}", _read_run_tail(out_path),
+            )
+        finally:
+            await self._stop_progress(sampler)
+            tracked_runner_id = self._runner_jobs.pop(job_id, None)
+            if not detached:
+                if not terminal_seen and tracked_runner_id:
+                    await self._kill_runner_job(tracked_runner_id)
+                _unlink_run_files(process)
+
     async def _run_exec(self, job_id, command, message, target_name,
                         target_scope, timeout, host=None, success_file=None,
                         success_pattern="", cwd=None, agent_workload=False, progress=None):
+        if runner_bg_run_enabled():
+            await self._run_exec_runner(
+                job_id, command, message, target_name, target_scope, timeout,
+                host=host, success_file=success_file, success_pattern=success_pattern,
+                cwd=cwd, agent_workload=agent_workload, progress=progress,
+            )
+            return
         proc = None
         sampler = None
         out_path, rc_path = _run_files(job_id)
@@ -1520,6 +1982,13 @@ class BgJobManager:
                          timeout, success_file=None, success_pattern="", progress=None,
                          host=None, cwd=None, agent_workload=False):
         """Finish a run job whose process a previous Orchestra generation started (V-919)."""
+        if _is_runner_process(process):
+            await self._adopt_runner_run(
+                job_id, process, message, target_name, target_scope, timeout,
+                success_file=success_file, success_pattern=success_pattern,
+                progress=progress, host=host, cwd=cwd, agent_workload=agent_workload,
+            )
+            return
         out_path, rc_path = Path(process["out"]), Path(process["rc"])
         detached = False
         sampler = None
