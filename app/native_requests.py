@@ -3,16 +3,69 @@ import asyncio
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import quote
 from app import db
 
 TTL=120.0
 _active={}
+_schema_initialized: set[tuple[Path, int, int]] = set()
+_REQUIRED_TABLES = frozenset({
+    "acp_profile_epochs",
+    "acp_session_bindings",
+    "acp_mcp_credentials",
+    "acp_native_requests",
+})
+
+
+def _db_identity() -> tuple[Path, int, int] | None:
+    path = Path(db.DB_PATH).resolve()
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (path, st.st_dev, st.st_ino)
+
+
+def _ro_uri(path: Path, *, immutable: bool = False) -> str:
+    encoded = quote(str(path), safe="/")
+    suffix = "mode=ro&immutable=1" if immutable else "mode=ro"
+    return f"file:{encoded}?{suffix}"
+
+
+def _tables_present_ro(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    for immutable in (False, True):
+        try:
+            conn = sqlite3.connect(_ro_uri(path, immutable=immutable), uri=True, timeout=1.0)
+            try:
+                rows = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('acp_profile_epochs','acp_session_bindings','acp_mcp_credentials','acp_native_requests')"
+                ).fetchall()
+                return {row[0] for row in rows} >= _REQUIRED_TABLES
+            finally:
+                conn.close()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if not immutable and ("readonly" in msg or "unable to open" in msg):
+                continue
+            return False
+    return False
 
 
 def schema():
+    ident = _db_identity()
+    if ident is not None and ident in _schema_initialized:
+        return
+    if ident is not None and _tables_present_ro(ident[0]):
+        _schema_initialized.add(ident)
+        return
     with db._conn() as c:
         c.executescript("""CREATE TABLE IF NOT EXISTS acp_profile_epochs (
           profile_key TEXT PRIMARY KEY, epoch TEXT NOT NULL);
@@ -30,14 +83,50 @@ def schema():
           kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
           expires REAL NOT NULL, decision TEXT, created REAL NOT NULL,
           UNIQUE(transport,rpc_id));""")
+    ident = _db_identity()
+    if ident is not None:
+        _schema_initialized.add(ident)
 
 
 def profile_key(home):return hashlib.sha256(str(home.resolve()).encode()).hexdigest()
 
 
+def _read_profile_epoch_ro(path: Path, key: str) -> str | None:
+    if not path.is_file():
+        return None
+    for immutable in (False, True):
+        try:
+            conn = sqlite3.connect(_ro_uri(path, immutable=immutable), uri=True, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT epoch FROM acp_profile_epochs WHERE profile_key=?",
+                    (key,),
+                ).fetchone()
+                return row[0] if row is not None else None
+            finally:
+                conn.close()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if not immutable and ("readonly" in msg or "unable to open" in msg):
+                continue
+            return None
+    return None
+
+
 def profile_epoch(home):
-    schema();key=profile_key(home)
+    key = profile_key(home)
+    path = Path(db.DB_PATH).resolve()
+    cached = _read_profile_epoch_ro(path, key)
+    if cached is not None:
+        return cached
+    schema()
     with db._conn() as c:
+        row = c.execute(
+            "SELECT epoch FROM acp_profile_epochs WHERE profile_key=?",
+            (key,),
+        ).fetchone()
+        if row is not None:
+            return row[0]
         c.execute("INSERT OR IGNORE INTO acp_profile_epochs VALUES (?,?)",(key,uuid.uuid4().hex))
         return c.execute("SELECT epoch FROM acp_profile_epochs WHERE profile_key=?",(key,)).fetchone()[0]
 

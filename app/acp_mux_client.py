@@ -25,10 +25,22 @@ def external_acp_mux_enabled() -> bool:
 class MuxRefused(AcpSessionError):
     def __init__(self, error):
         code = error.get("code") if isinstance(error, dict) else None
-        self.code = code if code in ("cancelled", "uncertain_session", "quota_stop") else "refused"
+        self.code = (
+            code
+            if code in ("cancelled", "uncertain_session", "quota_stop", "unknown_step", "busy")
+            else "refused"
+        )
         submission = error.get("submission") if isinstance(error, dict) else None
         self.submission = submission if submission in ("none", "possible", "written") else "unknown"
         super().__init__(f"ACP mux request failed ({self.code}, submission={self.submission})")
+
+
+@dataclass(frozen=True)
+class MuxUpdate:
+    seq: int
+    seq_end: int
+    update: dict
+    replayed: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,13 +65,19 @@ class AcpMuxClient:
         self._turn = None
         self._callbacks = set()
         self.instance_id = None
+        self.minor = 0
+        self.features: tuple[str, ...] = ()
+        self.detach_config: dict = {}
+        self.detach_grace_s: float = 0.0
+        self.last_seq: int = 0
+        self.attached_meta: dict | None = None
 
     @property
     def connected(self) -> bool:
         return bool(self._writer and not self._writer.is_closing()
                     and self._reader_task and not self._reader_task.done())
 
-    async def connect(self):
+    async def connect(self, *, detach_grace_s: float = 0.0, client_generation: str | None = None):
         if self.connected:
             return
         await self.disconnect()
@@ -68,10 +86,23 @@ class AcpMuxClient:
             async with asyncio.timeout(CONTROL_TIMEOUT):
                 reader, self._writer = await asyncio.open_unix_connection(self.path, limit=MAX_FRAME)
                 self._reader_task = asyncio.create_task(self._read(reader))
-                hello = await self._rpc("mux/hello", versions=[2], readyToWrite=True)
+                hello_params: dict = {"versions": [2], "readyToWrite": True}
+                if detach_grace_s and detach_grace_s > 0:
+                    hello_params["minor"] = 1
+                    hello_params["features"] = ["detach", "attach", "listActive", "stepAck"]
+                    hello_params["detachGraceS"] = float(detach_grace_s)
+                    client_meta: dict = {"pid": os.getpid()}
+                    if client_generation:
+                        client_meta["generation"] = client_generation
+                    hello_params["client"] = client_meta
+                hello = await self._rpc("mux/hello", **hello_params)
                 if type(hello.get("version")) is not int or hello["version"] != 2:
                     raise AcpSessionError("ACP mux did not negotiate protocol v2")
                 self.instance_id = hello.get("instanceId")
+                self.minor = int(hello.get("minor", 0) or 0)
+                self.features = tuple(hello.get("features") or ())
+                self.detach_config = dict(hello.get("detach") or {})
+                self.detach_grace_s = float(self.detach_config.get("graceS", 0.0) or 0.0)
         except (OSError, TimeoutError) as exc:
             await self.disconnect()
             raise AcpSessionError("ACP mux is unavailable") from exc
@@ -147,12 +178,40 @@ class AcpMuxClient:
         turn = self._turn
         if turn is None or not isinstance(params, dict):
             return
-        session_id, logical_id, step_id, updates, before_write, on_submitted, on_permission = turn
-        if (params.get("sessionId"), params.get("logicalTurnId"), params.get("stepId")) != (
-            session_id, logical_id, step_id
-        ):
+        (
+            session_id,
+            logical_id,
+            step_id,
+            updates,
+            before_write,
+            on_submitted,
+            on_permission,
+            on_attached,
+            include_seq,
+        ) = turn
+        if params.get("sessionId") != session_id or params.get("stepId") != step_id:
             return
-        if method == "session/update" and isinstance(params.get("update"), dict):
+        if logical_id is not None and params.get("logicalTurnId") != logical_id:
+            return
+        if method == "session/attached":
+            self.attached_meta = params
+            if on_attached is not None:
+                on_attached(params)
+        elif method == "session/update" and isinstance(params.get("update"), dict):
+            raw_seq = params.get("seq")
+            raw_seq_end = params.get("seqEnd", raw_seq)
+            if type(raw_seq) is int:
+                seq_end = raw_seq_end if type(raw_seq_end) is int else raw_seq
+                if seq_end > self.last_seq:
+                    self.last_seq = seq_end
+                if include_seq:
+                    updates.put_nowait(MuxUpdate(
+                        seq=raw_seq,
+                        seq_end=seq_end,
+                        update=params["update"],
+                        replayed=bool(params.get("replayed")),
+                    ))
+                    return
             updates.put_nowait(params["update"])
         elif method == "session/submitted":
             if on_submitted is not None:
@@ -221,17 +280,69 @@ class AcpMuxClient:
             params["soft"] = True
         return await self._rpc("session/cancel", **params)
 
+    async def list_active(self) -> dict:
+        return await self._rpc("mux/listActive")
+
+    async def ack_step(self, app_session_id: str, step_id: str, through_seq: int | None = None) -> dict:
+        params: dict = {"appSessionId": app_session_id, "stepId": step_id}
+        if through_seq is not None:
+            params["throughSeq"] = int(through_seq)
+        return await self._rpc("step/ack", **params)
+
     async def prompt_turn(self, *, session_id, logical_turn_id, step_id, blocks, model, effort=None,
                           origin="interactive", steered=False, before_write=None, on_submitted=None,
-                          on_permission=None):
+                          on_permission=None, include_seq: bool = False):
         if self._turn is not None:
             raise AcpSessionError("ACP mux turn already active")
+        self.last_seq = 0
         updates = asyncio.Queue(maxsize=1024)
-        self._turn = (session_id, logical_turn_id, step_id, updates, before_write, on_submitted, on_permission)
+        self._turn = (
+            session_id, logical_turn_id, step_id, updates, before_write, on_submitted,
+            on_permission, None, include_seq,
+        )
         # Native ACP already enforces idle and absolute prompt watchdogs.
         request = asyncio.create_task(self._rpc(
             "session/prompt", timeout=None, sessionId=session_id, logicalTurnId=logical_turn_id,
             stepId=step_id, blocks=blocks, model=model, effort=effort, origin=origin, steered=steered,
+        ))
+        next_update = None
+        try:
+            while not request.done():
+                next_update = asyncio.create_task(updates.get())
+                await asyncio.wait((next_update, request), return_when=asyncio.FIRST_COMPLETED)
+                if next_update.done():
+                    yield next_update.result()
+                else:
+                    next_update.cancel()
+                    await asyncio.gather(next_update, return_exceptions=True)
+            while not updates.empty():
+                yield updates.get_nowait()
+            yield MuxTurnEnd(request.result())
+        finally:
+            if next_update is not None and not next_update.done():
+                next_update.cancel()
+                await asyncio.gather(next_update, return_exceptions=True)
+            if not request.done():
+                request.cancel()
+                await self.disconnect()
+            await asyncio.gather(request, return_exceptions=True)
+            await self._cancel_callbacks()
+            self._turn = None
+
+    async def attach_session(self, *, app_session_id: str, session_id: str, step_id: str,
+                             after_seq: int = 0, on_attached=None, on_permission=None,
+                             include_seq: bool = True):
+        if self._turn is not None:
+            raise AcpSessionError("ACP mux turn already active")
+        self.last_seq = int(after_seq)
+        self.attached_meta = None
+        updates = asyncio.Queue(maxsize=4096)
+        self._turn = (
+            session_id, None, step_id, updates, None, None, on_permission, on_attached, include_seq,
+        )
+        request = asyncio.create_task(self._rpc(
+            "session/attach", timeout=None, appSessionId=app_session_id, sessionId=session_id,
+            stepId=step_id, afterSeq=int(after_seq),
         ))
         next_update = None
         try:

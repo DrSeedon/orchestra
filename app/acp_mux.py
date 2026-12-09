@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import select
 import time
 import os
@@ -21,7 +22,8 @@ import subprocess
 import struct
 import sys
 import uuid
-from contextlib import closing, nullcontext
+from contextlib import asynccontextmanager, closing, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -41,9 +43,20 @@ from app.provider_safety import record_provider_activity, verify_provider_egress
 
 logger = logging.getLogger(__name__)
 V2_FEATURES = ("prepare", "steer", "setModel", "mcpGrant", "permissions", "quota", "status")
+V21_FEATURES = V2_FEATURES + ("detach", "attach", "listActive", "stepAck")
 _INSTANCE_ID = uuid.uuid4().hex
+_BUILD_REV = os.environ.get("ORCHESTRA_BUILD_REV", "")
 _FRAME_ERRORS = (OSError, KeyError, RuntimeError, ValueError, TypeError, sqlite3.Error)
 MAX_PROMPT_BYTES = 20 * 1024 * 1024
+DETACH_GRACE_DEFAULT_S = 120.0
+DETACH_GRACE_MAX_S = 300.0
+TERMINAL_RETAIN_S = 86400.0
+LOG_RETAIN_S = 600.0
+RUN_SOFT_BYTES = 4 * 1024 * 1024
+RUN_HARD_BYTES = 16 * 1024 * 1024
+GLOBAL_DETACHED_BYTES = 128 * 1024 * 1024
+PERMISSION_TIMEOUT_S = 120.0
+_EPOCH_CACHE_TTL = 5.0
 CLEAN_EXEC = Path("/usr/local/bin/agy-clean-exec")
 CLEAN_SHELL = Path.home() / ".local/bin/agy-clean-shell"
 SPAWNER = Path("/run/orchestra-agy/spawner.sock")
@@ -62,6 +75,70 @@ class AcpMuxQuotaStop(AcpSessionError):
     def __init__(self, window: str):
         super().__init__("ACP quota hard stop")
         self.window = window
+
+
+class _MuxRpcError(AcpSessionError):
+    def __init__(self, message: str, *, code: str = "refused", submission: str = "none"):
+        super().__init__(message)
+        self.code = code
+        self.submission = submission
+
+
+def _home_key(home: Path) -> Path:
+    return Path(home).resolve()
+
+
+_epoch_cache: dict[Path, tuple[str, float, object, Path]] = {}
+
+
+def _cached_profile_epoch(home: Path, *, force: bool = False) -> str:
+    from app import db as _db
+    key = _home_key(home)
+    db_path = Path(_db.DB_PATH).resolve()
+    now = time.monotonic()
+    if not force:
+        cached = _epoch_cache.get(key)
+        if cached is not None:
+            epoch, fetched_at, fn_ref, cached_db = cached
+            if (
+                fn_ref is profile_epoch
+                and cached_db == db_path
+                and (now - fetched_at) < _EPOCH_CACHE_TTL
+            ):
+                return epoch
+    epoch = profile_epoch(home)
+    _epoch_cache[key] = (epoch, now, profile_epoch, db_path)
+    return epoch
+
+
+def _get_peer_pid(writer) -> int | None:
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is None:
+            return None
+        credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, _, _ = struct.unpack("3i", credentials)
+        return pid if pid > 0 else None
+    except (OSError, AttributeError, struct.error, TypeError):
+        return None
+
+
+def _sink_still_active_trusted(sink: "Connection", home: Path, mux: "AcpMux | None") -> bool:
+    if sink._peer_gone():
+        return False
+    pid = sink.peer_pid
+    if pid is not None and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    authenticate = mux.peer_auth if mux is not None else _trusted_peer
+    try:
+        return authenticate(sink.writer, home) == "orchestra"
+    except Exception:
+        return False
 
 
 def _trusted_peer(writer, home):
@@ -317,6 +394,32 @@ def _pool_quota_keys(model: str) -> tuple[str, str]:
 _STANDALONE_QUOTA_FAILURE_TTL = 300.0
 _standalone_quota_lock: asyncio.Lock | None = None
 _standalone_quota_lock_loop: asyncio.AbstractEventLoop | None = None
+_standalone_last_activity_ts: float = 0.0
+
+
+def _record_activity(*, standalone: bool) -> None:
+    global _standalone_last_activity_ts
+    if standalone:
+        # Standalone mux keeps activity in memory and never writes kv_set into orchestra.db.
+        _standalone_last_activity_ts = time.time()
+        return
+    record_provider_activity("antigravity")
+
+
+def _store_standalone_quota(weekly, short, observed: float, *, generation=None) -> None:
+    """Update in-memory standalone quota cache without writing to orchestra.db."""
+    from app.backend_antigravity import standalone_quota_cache
+    if observed <= standalone_quota_cache.get("ts", 0.0):
+        return
+    if not any(v is not None for v in (*(weekly or {}).values(), *(short or {}).values())):
+        return
+    standalone_quota_cache.update(
+        data=weekly,
+        five_hour=short,
+        ts=observed,
+        failed_at=0.0,
+        generation=generation,
+    )
 
 
 def _get_standalone_quota_lock() -> asyncio.Lock:
@@ -333,7 +436,6 @@ async def _refresh_standalone_quota(*, force: bool = False) -> None:
         QUOTA_CACHE_TTL,
         QUOTA_FORCE_COOLDOWN,
         probe_antigravity_quota,
-        publish_standalone_quota,
         standalone_quota_cache,
     )
     from app.models import is_provider_disabled
@@ -353,7 +455,7 @@ async def _refresh_standalone_quota(*, force: bool = False) -> None:
         try:
             result = await probe_antigravity_quota(allow_external=True)
             if result is not None:
-                publish_standalone_quota(*result, time.time())
+                _store_standalone_quota(*result, time.time())
         except Exception as exc:
             standalone_quota_cache["failed_at"] = time.time()
             logger.warning("Standalone Antigravity quota probe failed (%s): %s", type(exc).__name__, exc)
@@ -566,7 +668,7 @@ def _permission_dispatch(owner):
         if handler is None:
             return await original(rpc_id, params)
         generation = owner.transport_generation
-        response = await handler.permission(params)
+        response = await handler.permission(params, native_rpc_id=rpc_id)
         if owner.failure or generation != owner.transport_generation:
             return
         reply = {"jsonrpc": "2.0", "id": rpc_id, "result": response}
@@ -583,20 +685,981 @@ def _permission_dispatch(owner):
 
 
 _active_mux_connections: set["Connection"] = set()
+_runs: dict[tuple[Path, str], "StepRun"] = {}
 _mux_turn_gen: int = 0
 
 
+def _mergeable_text_chunk(update: dict) -> tuple[str, str] | None:
+    kind = update.get("sessionUpdate")
+    if kind not in ("agent_message_chunk", "agent_thought_chunk"):
+        return None
+    content = update.get("content")
+    if not isinstance(content, dict) or content.get("type") != "text":
+        return None
+    text = content.get("text")
+    if not isinstance(text, str):
+        return None
+    if set(update) != {"sessionUpdate", "content"} or set(content) != {"type", "text"}:
+        return None
+    return kind, text
+
+
+def _entry_size(update: dict) -> int:
+    return len(json.dumps(update, ensure_ascii=False).encode("utf-8"))
+
+
+@dataclass
+class SeqEntry:
+    seq: int
+    seq_end: int
+    update: dict
+    size_bytes: int
+
+
+@dataclass
+class PendingPermission:
+    request_key: str
+    native_rpc_id: object
+    params: dict
+    options: list[dict]
+    deadline: float
+    epoch: str
+    future: asyncio.Future
+    expiry_task: asyncio.Task | None = None
+    active_rpc_id: str | None = None
+
+
+def _schedule_idle_release(owner, sid: str, generation: str) -> None:
+    if owner is None or not sid or generation is None:
+        return
+
+    async def release():
+        await asyncio.sleep(300)
+        while owner.mux_idle_tasks.get(sid) is asyncio.current_task():
+            async with owner._setup_lock:
+                if generation != owner.transport_generation or sid in owner.mux_leases or sid not in owner.sessions:
+                    return
+                if sid not in owner.uncertain_sessions:
+                    await owner.release_session(sid)
+                    return
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(release())
+    old = owner.mux_idle_tasks.get(sid)
+    if old:
+        old.cancel()
+    owner.mux_idle_tasks[sid] = task
+
+    def done(finished):
+        if owner.mux_idle_tasks.get(sid) is finished:
+            owner.mux_idle_tasks.pop(sid)
+        if not finished.cancelled() and finished.exception() is not None:
+            logger.error("ACP mux idle release failed (%s)", type(finished.exception()).__name__)
+
+    task.add_done_callback(done)
+
+
+def _compute_accounting(state, result, *, reported=None):
+    """Report deltas for this native step. A resumed unknown baseline stays unknown."""
+    sid, owner = state.session_id, state.owner
+    from app.backend_antigravity import (
+        _acp_counter_delta, _acp_reasoning_tokens, _acp_usage_snapshot, _estimated_reasoning_tokens,
+        estimate_antigravity_turn_usage,
+    )
+
+    usage = _acp_usage_snapshot(result, state.reported_usage) or {}
+    values = {key: value for key in ("input_tokens", "output_tokens", "cache_read_tokens")
+              if (value := _cumulative_value(usage.get(key))) is not None}
+    reasoning = _acp_reasoning_tokens(usage)
+    if reasoning is not None:
+        values["thinking_tokens"] = reasoning
+    if getattr(state, "version", 2) == 2:
+        for key in ("duration_seconds", "num_turns"):
+            if (value := _cumulative_value(result.get(key), integer=key != "duration_seconds")) is not None:
+                values[key] = value
+    baseline = owner.usage_totals.get(sid)
+    accounting, totals = _acp_counter_delta(values, baseline)
+    if values or baseline is not None:
+        owner.usage_totals[sid] = totals
+    cost = state.reported_cost
+    if cost is not None:
+        previous = owner.cost_totals.get(sid)
+        if previous is not None:
+            accounting["cost_usd"] = round(cost - previous if cost >= previous else cost, 6)
+        owner.cost_totals[sid] = cost
+    if reported is not None:
+        reported.update(accounting)
+    if "thinking_tokens" in accounting:
+        accounting["reasoning_tokens"] = accounting.pop("thinking_tokens")
+    thinking_chars = int(getattr(state, "turn_thinking_chars", 0) or 0)
+    accounting.setdefault("reasoning_tokens", _estimated_reasoning_tokens(thinking_chars))
+    if "cost_usd" not in accounting or "input_tokens" not in accounting:
+        est = estimate_antigravity_turn_usage(
+            str(getattr(state, "turn_model", "") or ""),
+            context_tokens=getattr(state, "turn_context_used", None),
+            tool_calls=int(getattr(state, "turn_tool_calls", 0) or 0),
+            output_chars=int(getattr(state, "turn_output_chars", 0) or 0),
+            thinking_chars=thinking_chars,
+            last_turn_at=getattr(state, "last_turn_at", None),
+            now=time.time(),
+        )
+        if est is not None:
+            accounting.setdefault("input_tokens", est["input_tokens"])
+            accounting.setdefault("cache_read_tokens", est["cache_read_tokens"])
+            accounting.setdefault("output_tokens", est["output_tokens"])
+            accounting.setdefault("cost_usd", est["cost_usd"])
+            accounting["accuracy"] = est["accuracy"]
+            accounting["context_tokens"] = est["context_tokens"]
+            accounting["warm_cache"] = est["warm"]
+    state.last_turn_at = time.time()
+    return accounting
+
+
+@asynccontextmanager
+async def _v2_turn_slot(owner, run):
+    """Reserve at least one slot for Kesha v1 whenever ANTIGRAVITY_MAX_CONCURRENT_TURNS is set."""
+    max_turns = getattr(owner, "max_concurrent_turns", 0) or 0
+    sem = None
+    if max_turns == 1:
+        raise AcpSessionError("ACP prompt capacity reserved for v1")
+    if max_turns >= 2:
+        sem = getattr(owner, "_mux_v2_turn_semaphore", None)
+        if sem is None or getattr(owner, "_mux_v2_turn_limit", None) != max_turns - 1:
+            sem = asyncio.Semaphore(max_turns - 1)
+            owner._mux_v2_turn_semaphore = sem
+            owner._mux_v2_turn_limit = max_turns - 1
+        try:
+            async with asyncio.timeout(owner.prompt_max_timeout):
+                await sem.acquire()
+        except TimeoutError:
+            raise AcpSessionError("ACP prompt capacity busy/uncertain; no submission") from None
+    try:
+        async with owner.turn_slot(run) as authorize_grant:
+            yield authorize_grant
+    finally:
+        if sem is not None:
+            sem.release()
+
+
+def _enforce_global_detached_cap() -> None:
+    detached = [run for run in _runs.values() if run.sink is None and run.log]
+    total = sum(run.log_bytes for run in detached)
+    if total <= GLOBAL_DETACHED_BYTES:
+        return
+    detached.sort(key=lambda r: (r.detached_at if r.detached_at is not None else r.started_mono, r.started_mono))
+    for run in detached:
+        while total > GLOBAL_DETACHED_BYTES and run.log:
+            evicted = run.log.pop(0)
+            run.log_bytes -= evicted.size_bytes
+            total -= evicted.size_bytes
+            run.has_gap = True
+        if total <= GLOBAL_DETACHED_BYTES:
+            break
+
+
+def _grant_active(home: Path, app_sid: str, token: str | None, *, proof_verified: bool = False) -> bool:
+    if not app_sid:
+        return False
+    run = _runs.get((_home_key(home), app_sid))
+    if run is None or run.terminal is not None or run.retiring or not run.grant_token:
+        return False
+    live = run.sink is not None and not run.sink._peer_gone()
+    in_grace = (
+        run.sink is None
+        and run.grace_until is not None
+        and time.monotonic() < run.grace_until
+    )
+    if not (live or in_grace):
+        return False
+    owner = run.owner
+    if not (
+        run.lease_current()
+        and run.session_id not in owner.uncertain_sessions
+        and owner.active_orchestra_mcp_sessions.get(app_sid) == run.grant_token
+    ):
+        return False
+    if isinstance(token, str) and token:
+        if not token.isascii():
+            return False
+        if hmac.compare_digest(run.grant_token, token):
+            return True
+    # Legacy proof is never valid while detached.
+    return run.allow_legacy_proof and proof_verified and live
+
+
+class StepRun:
+    """In-flight or terminal-unacked v2 prompt step that can outlive socket disconnect."""
+
+    def __init__(
+        self,
+        *,
+        home: Path,
+        raw_home: Path,
+        app_session_id: str,
+        session_id: str,
+        logical_turn_id: str,
+        step_id: str,
+        origin: str,
+        model: str,
+        effort: str | None,
+        steered: bool,
+        owner,
+        lease_epoch: str,
+        prompt_generation: str,
+        grant_token: str,
+        allow_legacy_proof: bool,
+        mux: "AcpMux | None",
+        standalone: bool,
+        sink: "Connection",
+        sink_rpc_id,
+        sink_wants_seq: bool,
+        ready_to_write: bool,
+        detach_grace_s: float,
+        tool_settle_seconds: float,
+        last_turn_at: float | None,
+        audio_allowed: bool,
+        unsettled_step: bool = False,
+    ):
+        self.version = 2
+        self.home = _home_key(home)
+        self.raw_home = raw_home
+        self.app_session_id = app_session_id
+        self.owner_id = app_session_id
+        self.session_id = session_id
+        self.logical_turn_id = logical_turn_id
+        self.step_id = step_id
+        self.origin = origin
+        self.model = model
+        self.effort = effort
+        self.steered = steered
+        self.owner = owner
+        self.lease_epoch = lease_epoch
+        self.prompt_generation = prompt_generation
+        self.grant_token = grant_token
+        self.allow_legacy_proof = allow_legacy_proof
+        self.mux = mux
+        self.standalone = standalone
+        self.sink: "Connection | None" = sink
+        self.sink_rpc_id = sink_rpc_id
+        self.sink_wants_seq = sink_wants_seq
+        self.sink_attached_via_attach = False
+        self.ready_to_write = ready_to_write
+        self.detach_grace_s = detach_grace_s
+        self.tool_settle_seconds = tool_settle_seconds
+        self.last_turn_at = last_turn_at
+        self.audio_allowed = audio_allowed
+        self.unsettled_step = unsettled_step
+
+        self.task: asyncio.Task | None = None
+        self.submitted = asyncio.Event()
+        self.intent = False
+        self.ready_to_write_passed = False
+        self.cancel_requested = False
+        self.cancel_sent = False
+        self.tool_settle_at = 0.0
+        self.started_mono = time.monotonic()
+        self.reported_usage: dict = {}
+        self.reported_cost: float | None = None
+        self.turn_model = model
+        self.turn_context_used: int | None = None
+        self.turn_output_chars = 0
+        self.turn_thinking_chars = 0
+        self.turn_tool_calls = 0
+
+        self.detached_at: float | None = None
+        self.grace_until: float | None = None
+        self.grace_timer: asyncio.Task | None = None
+        self.retiring = False
+        self.retirement_task: asyncio.Task | None = None
+
+        self.seq = 0
+        self.log: list[SeqEntry] = []
+        self.log_bytes = 0
+        self.has_gap = False
+        self.acked_seq = 0
+        self.acked = False
+
+        self.pending_permissions: dict[str, PendingPermission] = {}
+        self.terminal: dict | None = None
+        self.terminal_at: float | None = None
+        self.terminal_delivered = False
+        self.log_gc_timer: asyncio.Task | None = None
+        self.terminal_gc_timer: asyncio.Task | None = None
+
+    @property
+    def step_dict(self) -> dict[str, str]:
+        return {"logicalTurnId": self.logical_turn_id, "stepId": self.step_id}
+
+    def lease_current(self) -> bool:
+        owner = self.owner
+        if owner is None or owner.failure:
+            return False
+        lease = owner.mux_leases.get(self.session_id)
+        if lease is not self and (self.sink is None or lease is not self.sink):
+            return False
+        return (
+            self.prompt_generation == owner.transport_generation
+            and self.lease_epoch == owner.epoch == _cached_profile_epoch(self.raw_home)
+        )
+
+    def revoke_grant(self) -> None:
+        owner = self.owner
+        if (
+            owner
+            and self.grant_token
+            and owner.mux_leases.get(self.session_id) in (self, self.sink)
+            and self.prompt_generation == owner.transport_generation
+            and owner.active_orchestra_mcp_sessions.get(self.app_session_id) == self.grant_token
+        ):
+            owner.active_orchestra_mcp_sessions[self.app_session_id] = ""
+
+    def cancel_pending_permissions(self) -> None:
+        for perm in list(self.pending_permissions.values()):
+            if perm.expiry_task is not None and not perm.expiry_task.done():
+                perm.expiry_task.cancel()
+            if not perm.future.done():
+                perm.future.set_result(_PERMISSION_CANCELLED)
+
+    def cleanup_timers(self) -> None:
+        for timer_attr in ("grace_timer", "log_gc_timer", "terminal_gc_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None and not timer.done():
+                timer.cancel()
+            setattr(self, timer_attr, None)
+
+    def _buffer_enabled(self) -> bool:
+        return self.detach_grace_s > 0.0 or self.sink_wants_seq or self.sink is None
+
+    def _append_log(self, update: dict) -> SeqEntry:
+        self.seq += 1
+        entry = SeqEntry(
+            seq=self.seq,
+            seq_end=self.seq,
+            update=update,
+            size_bytes=_entry_size(update),
+        )
+        if not self._buffer_enabled():
+            return entry
+        self.log.append(entry)
+        self.log_bytes += entry.size_bytes
+        if self.log_bytes > RUN_SOFT_BYTES:
+            self._soft_merge_log()
+        if self.log_bytes > RUN_HARD_BYTES:
+            while self.log and self.log_bytes > RUN_HARD_BYTES:
+                evicted = self.log.pop(0)
+                self.log_bytes -= evicted.size_bytes
+                self.has_gap = True
+        if self.sink is None:
+            _enforce_global_detached_cap()
+        return entry
+
+    def _soft_merge_log(self) -> None:
+        if len(self.log) < 2:
+            return
+        merged: list[SeqEntry] = []
+        total = 0
+        for cur in self.log:
+            cur_merge = _mergeable_text_chunk(cur.update)
+            if merged and cur_merge is not None:
+                prev = merged[-1]
+                prev_merge = _mergeable_text_chunk(prev.update)
+                if prev_merge is not None and prev_merge[0] == cur_merge[0]:
+                    combined_update = {
+                        "sessionUpdate": prev_merge[0],
+                        "content": {"type": "text", "text": prev_merge[1] + cur_merge[1]},
+                    }
+                    new_size = _entry_size(combined_update)
+                    total -= prev.size_bytes
+                    merged[-1] = SeqEntry(
+                        seq=prev.seq,
+                        seq_end=cur.seq_end,
+                        update=combined_update,
+                        size_bytes=new_size,
+                    )
+                    total += new_size
+                    continue
+            merged.append(cur)
+            total += cur.size_bytes
+        self.log = merged
+        self.log_bytes = total
+
+    def on_update(self, update: dict) -> None:
+        kind = update.get("sessionUpdate")
+        if kind == "agent_thought_chunk":
+            text = (update.get("content") or {}).get("text")
+            if isinstance(text, str):
+                self.turn_thinking_chars += len(text)
+        elif kind == "agent_message_chunk":
+            text = (update.get("content") or {}).get("text")
+            if isinstance(text, str):
+                self.turn_output_chars += len(text)
+        elif kind in {"tool_call", "tool_call_update"}:
+            self.tool_settle_at = asyncio.get_running_loop().time() + self.tool_settle_seconds
+            if kind == "tool_call":
+                self.turn_tool_calls += 1
+        if kind == "usage_update":
+            if isinstance(update.get("used"), (int, float)) and not isinstance(update.get("used"), bool):
+                self.turn_context_used = int(update["used"])
+            usage = update.get("usage")
+            if isinstance(usage, dict):
+                self.reported_usage = usage
+            quota = update.get("quota")
+            if isinstance(quota, dict):
+                try:
+                    from app.backend_antigravity import (
+                        _publish_quota,
+                        canonical_profile,
+                        normalize_antigravity_five_hour_quota,
+                        normalize_antigravity_quota,
+                    )
+                    if self.raw_home == canonical_profile():
+                        weekly = normalize_antigravity_quota(quota)
+                        short = normalize_antigravity_five_hour_quota(quota)
+                        if any(v is not None for v in (*weekly.values(), *short.values())):
+                            epoch = getattr(self.owner, "epoch", "") or ""
+                            if self.standalone:
+                                _store_standalone_quota(weekly, short, time.time(), generation=epoch)
+                            else:
+                                _publish_quota(weekly, time.time(), epoch, short)
+                except Exception as exc:
+                    logger.debug("ACP mux quota publish skipped (%s)", type(exc).__name__)
+            cost = update.get("cost")
+            if isinstance(cost, dict) and cost.get("currency") == "USD":
+                amount = _cumulative_value(cost.get("amount"), integer=False)
+                if amount is not None:
+                    self.reported_cost = amount
+
+        entry = self._append_log(update)
+        sink = self.sink
+        if sink is not None and not sink._peer_gone():
+            params = {"sessionId": self.session_id, **self.step_dict, "update": update}
+            if self.sink_wants_seq:
+                params["seq"] = entry.seq
+                if entry.seq_end != entry.seq:
+                    params["seqEnd"] = entry.seq_end
+            sink.send({"method": "session/update", "params": params})
+
+    def prompt_written(self) -> None:
+        self.submitted.set()
+        sink = self.sink
+        if sink is not None and not sink._peer_gone():
+            sink.submitted.set()
+            sink.send({
+                "method": "session/submitted",
+                "params": {"sessionId": self.session_id, **self.step_dict},
+            })
+        if self.cancel_requested or self.retiring or (
+            self.sink is None and self.detached_at is None
+        ):
+            asyncio.create_task(self.cancel())
+
+    async def cancel(self) -> None:
+        if (
+            self.task is None
+            or self.task.done()
+            or self.cancel_sent
+            or not self.submitted.is_set()
+            or self.owner.transport_generation != self.prompt_generation
+        ):
+            return
+        self.cancel_sent = True
+        if self.sink is not None:
+            self.sink.cancel_sent = True
+        try:
+            await asyncio.wait_for(
+                self.owner.notify("session/cancel", {"sessionId": self.session_id}), 2
+            )
+        except (TimeoutError, AcpError, OSError):
+            self.cancel_sent = False
+            if self.sink is not None:
+                self.sink.cancel_sent = False
+            logger.warning("ACP mux cancel could not be written")
+
+    def _dispatch_permission_to_sink(self, perm: PendingPermission, sink: "Connection") -> None:
+        if perm.future.done() or sink._peer_gone():
+            return
+        if perm.deadline <= time.time():
+            if not perm.future.done():
+                perm.future.set_result(_PERMISSION_CANCELLED)
+            return
+        rpc_id = uuid.uuid4().hex
+        perm.active_rpc_id = rpc_id
+        wire_future = asyncio.get_running_loop().create_future()
+        sink.pending[rpc_id] = ("session/request_permission", wire_future)
+        sink.send({
+            "method": "session/request_permission",
+            "id": rpc_id,
+            "params": {**perm.params, "requestId": rpc_id},
+        })
+
+        def _on_sink_reply(done_fut):
+            sink.pending.pop(rpc_id, None)
+            if perm.active_rpc_id == rpc_id:
+                perm.active_rpc_id = None
+            if perm.future.done() or done_fut.cancelled():
+                return
+            if self.sink is not sink:
+                return
+            try:
+                answer = done_fut.result()
+            except Exception:
+                answer = {}
+            if not isinstance(answer, dict):
+                answer = {}
+            option = answer.get("optionId")
+            if (
+                not self.cancel_requested
+                and not self.retiring
+                and _grant_active(self.home, self.app_session_id, self.grant_token)
+                and isinstance(option, str)
+                and any(option == o["optionId"] for o in perm.options)
+                and answer.get("epoch", self.lease_epoch) == self.lease_epoch
+                and perm.deadline > time.time()
+            ):
+                perm.future.set_result({"outcome": {"outcome": "selected", "optionId": option}})
+            else:
+                perm.future.set_result(_PERMISSION_CANCELLED)
+
+        wire_future.add_done_callback(_on_sink_reply)
+
+    async def permission(self, params, *, native_rpc_id=None):
+        from app.native_requests import validate_payload
+
+        try:
+            parsed = validate_payload(params)
+            if self.cancel_requested or self.retiring or not _grant_active(
+                self.home, self.app_session_id, self.grant_token
+            ):
+                return _PERMISSION_CANCELLED
+            options = parsed["options"]
+            timeout = PERMISSION_TIMEOUT_S
+            deadline = time.time() + timeout
+            rpc_tag = native_rpc_id if native_rpc_id is not None else uuid.uuid4().hex
+            request_key = f"{self.step_id}:{rpc_tag}"
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            payload = {
+                **params,
+                **self.step_dict,
+                "sessionId": self.session_id,
+                "options": options,
+                "epoch": self.lease_epoch,
+                "deadline": deadline,
+                "requestKey": request_key,
+            }
+            perm = PendingPermission(
+                request_key=request_key,
+                native_rpc_id=native_rpc_id,
+                params=payload,
+                options=options,
+                deadline=deadline,
+                epoch=self.lease_epoch,
+                future=future,
+            )
+
+            async def _expire():
+                delay = max(0.0, perm.deadline - time.time())
+                await asyncio.sleep(delay)
+                if not perm.future.done():
+                    perm.future.set_result(_PERMISSION_CANCELLED)
+
+            perm.expiry_task = asyncio.create_task(_expire())
+            self.pending_permissions[request_key] = perm
+            try:
+                sink = self.sink
+                if sink is not None and not sink._peer_gone():
+                    self._dispatch_permission_to_sink(perm, sink)
+                return await perm.future
+            finally:
+                self.pending_permissions.pop(request_key, None)
+                if perm.expiry_task is not None and not perm.expiry_task.done():
+                    perm.expiry_task.cancel()
+        except _FRAME_ERRORS:
+            return _PERMISSION_CANCELLED
+
+    def detach_sink(self, sink: "Connection") -> None:
+        """Detach socket without cancelling the underlying native turn."""
+        if self.sink is not sink:
+            return
+        if self.owner.mux_leases.get(self.session_id) is sink:
+            self.owner.mux_leases[self.session_id] = self
+        self.sink = None
+        self.sink_rpc_id = None
+        self.sink_attached_via_attach = False
+        sink.active_run = None
+        sink.prompt = None
+        sink._cancel_callbacks()
+        now = time.monotonic()
+        self.detached_at = now
+        self.grace_until = now + self.detach_grace_s
+        if self.grace_timer is not None and not self.grace_timer.done():
+            self.grace_timer.cancel()
+        self.grace_timer = asyncio.create_task(self._grace_expiry_watchdog())
+        _enforce_global_detached_cap()
+
+    async def _grace_expiry_watchdog(self) -> None:
+        try:
+            delay = max(0.0, (self.grace_until or 0.0) - time.monotonic())
+            await asyncio.sleep(delay)
+            if self.sink is not None or self.terminal is not None or self.retiring:
+                return
+            if self.grace_until is not None and time.monotonic() < self.grace_until:
+                return
+            await self.expire_and_retire()
+        except asyncio.CancelledError:
+            return
+
+    async def expire_and_retire(self) -> None:
+        """Grace expired while detached: cancel once, revoke grant, and retire cleanly."""
+        if self.retirement_task is None:
+            self.retiring = True
+            self.revoke_grant()
+            self.cancel_pending_permissions()
+            self.retirement_task = asyncio.create_task(self._finish_retiring_detached())
+        await asyncio.shield(self.retirement_task)
+
+    async def _finish_retiring_detached(self) -> None:
+        try:
+            if self.task is not None and not self.task.done():
+                await self.cancel()
+                if not self.cancel_requested:
+                    await asyncio.wait({self.task}, timeout=3)
+                if not self.task.done():
+                    self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+        finally:
+            self.cleanup_timers()
+            if self.owner.mux_leases.get(self.session_id) is self:
+                self.owner.mux_leases.pop(self.session_id, None)
+                if not self.owner.failure and self.prompt_generation == self.owner.transport_generation:
+                    _schedule_idle_release(self.owner, self.session_id, self.prompt_generation)
+            if _runs.get((self.home, self.app_session_id)) is self:
+                _runs.pop((self.home, self.app_session_id), None)
+
+    def _arm_post_terminal_gc(self) -> None:
+        self.cleanup_timers()
+
+        async def _gc_log():
+            try:
+                await asyncio.sleep(LOG_RETAIN_S)
+                if not self.acked and self.log:
+                    self.log.clear()
+                    self.log_bytes = 0
+                    self.has_gap = True
+            except asyncio.CancelledError:
+                return
+
+        async def _gc_terminal():
+            try:
+                await asyncio.sleep(TERMINAL_RETAIN_S)
+                if not self.acked and _runs.get((self.home, self.app_session_id)) is self:
+                    self.cleanup_timers()
+                    _runs.pop((self.home, self.app_session_id), None)
+            except asyncio.CancelledError:
+                return
+
+        self.log_gc_timer = asyncio.create_task(_gc_log())
+        self.terminal_gc_timer = asyncio.create_task(_gc_terminal())
+
+    def summary(self) -> dict:
+        if self.terminal is not None:
+            state = "terminal"
+            grace_rem = 0.0
+        elif self.sink is None:
+            state = "detached"
+            grace_rem = round(max(0.0, (self.grace_until or 0.0) - time.monotonic()), 3)
+        else:
+            state = "attached"
+            grace_rem = 0.0
+        now = time.time()
+        perms = [
+            {
+                "requestKey": p.request_key,
+                "deadline": p.deadline,
+                "epoch": p.epoch,
+            }
+            for p in self.pending_permissions.values()
+            if not p.future.done() and p.deadline > now
+        ]
+        return {
+            "appSessionId": self.app_session_id,
+            "sessionId": self.session_id,
+            "logicalTurnId": self.logical_turn_id,
+            "stepId": self.step_id,
+            "state": state,
+            "lastSeq": self.seq,
+            "hasGap": self.has_gap,
+            "pendingPermissions": perms,
+            "graceRemainingS": grace_rem,
+            "instanceId": _INSTANCE_ID,
+        }
+
+    def ack(self, through_seq: int | None) -> tuple[bool, bool]:
+        """Acknowledge committed seq; release terminal run once fully acked."""
+        if through_seq is None:
+            effective = self.seq if self.terminal is not None else self.acked_seq
+        else:
+            effective = int(through_seq)
+        if effective > self.acked_seq:
+            self.acked_seq = effective
+        if self.log and self.acked_seq > 0:
+            kept = [entry for entry in self.log if entry.seq_end > self.acked_seq]
+            if len(kept) != len(self.log):
+                self.log = kept
+                self.log_bytes = sum(e.size_bytes for e in kept)
+        released = False
+        if self.terminal is not None and self.acked_seq >= self.seq:
+            self.acked = True
+            self.cleanup_timers()
+            if _runs.get((self.home, self.app_session_id)) is self:
+                _runs.pop((self.home, self.app_session_id), None)
+            released = True
+        return True, released
+
+    async def execute(self, params, model, effort):
+        from app.backend_antigravity import _acp_usage_snapshot
+
+        owner, sid = self.owner, self.session_id
+        step = (self.app_session_id, self.logical_turn_id, self.step_id, self.prompt_generation)
+        started = self.started_mono
+        intent = False
+        terminal = False
+        permissions = None
+
+        async def before_write():
+            nonlocal intent
+            sink = self.sink
+            if self.ready_to_write and not self.cancel_requested:
+                if sink is None or sink._peer_gone():
+                    raise AcpSessionError("ACP caller disconnected before submission")
+                answer = await sink._call_client("prompt/readyToWrite", {
+                    "sessionId": sid, "epoch": self.lease_epoch, **self.step_dict,
+                }, min(10, owner.request_timeout / 2))
+                if answer.get("ready") is not True:
+                    raise AcpSessionError("ACP client did not authorize submission")
+            if (
+                self.cancel_requested
+                or self.retiring
+                or not self.lease_current()
+                or sink is None
+                or sink._peer_gone()
+            ):
+                raise AcpSessionError("ACP step cancelled before submission")
+            _record_step(self.raw_home, self.lease_epoch, sid, step)
+            intent = self.intent = self.unsettled_step = True
+            if self.sink is not None:
+                self.sink.unsettled_step = True
+            authorize_grant()
+            self.ready_to_write_passed = True
+
+        try:
+            await _check_quota(model, standalone=self.standalone)
+            blocks = params.get("blocks")
+            _validate_prompt(blocks)
+            if not any(block["type"] == "text" and block["text"].strip() for block in blocks):
+                raise AcpSessionError("ACP requires a nonempty text prompt")
+            if not (model.startswith("gemini-") and self.audio_allowed):
+                if any(block["type"] == "audio" for block in blocks):
+                    raise AcpSessionError("ACP audio unavailable")
+            async with owner.session_lock(sid), _v2_turn_slot(owner, self) as authorize_grant:
+                if not self.lease_current() or sid in owner.uncertain_sessions or self.cancel_requested or self.retiring:
+                    raise AcpSessionError("ACP session unavailable")
+                if self.unsettled_step:
+                    raise AcpSessionError("uncertain_session")
+                from app.models import is_provider_disabled
+                if is_provider_disabled("antigravity"):
+                    raise AcpSessionError("Antigravity provider is disabled")
+                if owner.epoch != _cached_profile_epoch(self.raw_home):
+                    raise AcpSessionError("ACP profile epoch changed")
+                owner._check_settings()
+                await _egress()
+                self.model = await select_model(owner, sid, model, effort)
+                self.effort = effort
+                if self.sink is not None:
+                    self.sink.model = self.model
+                    self.sink.effort = effort
+                owner.listeners[sid] = self.on_update
+                permissions = _permission_dispatch(owner)
+                permissions[sid] = self
+                self.reported_usage, self.reported_cost = {}, None
+                self.turn_model, self.turn_context_used = self.model, None
+                self.turn_output_chars = self.turn_thinking_chars = self.turn_tool_calls = 0
+                baseline_known = sid in owner.usage_totals
+                _record_activity(standalone=self.standalone)
+                settle_dead = False
+                cancelling = False
+                try:
+                    result = await owner.request(
+                        "session/prompt", {"sessionId": sid, "prompt": blocks},
+                        before_write=before_write, on_written=self.prompt_written,
+                        steered=params.get("steered", False),
+                    )
+                    terminal = True
+                except (AcpRPCRejected, AcpCancelledAfterDeadline):
+                    terminal = True
+                    raise
+                except AcpSessionError as exc:
+                    if getattr(exc, "terminal_confirmed", False):
+                        terminal = True
+                    raise
+                except asyncio.CancelledError:
+                    cancelling = True
+                    draining = self.mux is not None and self.mux.draining
+                    dead_gen = (
+                        bool(owner.failure)
+                        or owner.process is None
+                        or owner.process.returncode is not None
+                        or owner.transport_generation != self.prompt_generation
+                    )
+                    if draining or dead_gen:
+                        settle_dead = True
+                    logger.warning(
+                        "ACP mux run_v2_prompt cancelled reason=%s sid_hash=%s step_id=%s intent=%s submitted=%s settle_dead=%s",
+                        "drain_cancelled" if draining else ("transport_eof" if dead_gen else "cancelled"),
+                        _sid_hash(sid), step[2], intent, self.submitted.is_set(), settle_dead,
+                    )
+                    raise
+                finally:
+                    self.revoke_grant()
+                    self.cancel_pending_permissions()
+                    if intent and (terminal or settle_dead):
+                        try:
+                            _record_step(self.raw_home, self.lease_epoch, sid, step, terminal=True)
+                            self.unsettled_step = False
+                            if self.sink is not None:
+                                self.sink.unsettled_step = False
+                        except sqlite3.Error as sq_exc:
+                            logger.warning(
+                                "ACP mux run_v2_prompt failed reason=sqlite_error sid_hash=%s step_id=%s err=%s",
+                                _sid_hash(sid), step[2], sq_exc,
+                            )
+                            if not cancelling:
+                                raise
+                    _record_activity(standalone=self.standalone)
+                timing = {"turn_duration_ms": max(1, round((time.monotonic() - started) * 1000)),
+                          "duration_basis": "turn"}
+                reported = {}
+                accounting = _compute_accounting(self, result, reported=reported)
+                if self.sink is not None:
+                    self.sink.last_turn_at = self.last_turn_at
+                result_obj = {
+                    "stopReason": result.get("stopReason"),
+                    "usage": _acp_usage_snapshot(result, self.reported_usage) or {},
+                    "accounting": {**accounting, "baselineKnown": baseline_known, "reported": reported},
+                    "timing": timing,
+                }
+                self.terminal = {"ok": True, "result": result_obj}
+                self.terminal_at = time.monotonic()
+                if self.grace_timer is not None and not self.grace_timer.done():
+                    self.grace_timer.cancel()
+                    self.grace_timer = None
+                sink = self.sink
+                if sink is not None and not sink._peer_gone():
+                    if self.sink_attached_via_attach:
+                        wire_result = {
+                            **result_obj,
+                            "state": "terminal",
+                            "gap": self.has_gap,
+                            "lastSeq": self.seq,
+                        }
+                    else:
+                        wire_result = result_obj
+                    sink.send({"id": self.sink_rpc_id, "result": wire_result})
+                    self.terminal_delivered = True
+                if self.retiring or (self.detach_grace_s == 0.0 and not self.sink_wants_seq):
+                    if _runs.get((self.home, self.app_session_id)) is self:
+                        _runs.pop((self.home, self.app_session_id), None)
+                else:
+                    self._arm_post_terminal_gc()
+        except _FRAME_ERRORS as exc:
+            deadline_cancelled = (
+                isinstance(exc, AcpCancelledAfterDeadline)
+                or (getattr(exc, "terminal_confirmed", False) and not isinstance(exc, AcpRPCRejected))
+            )
+            code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
+                    "cancelled" if (self.cancel_requested and not intent) or deadline_cancelled else
+                    "uncertain_session" if self.unsettled_step or str(exc) == "uncertain_session" else
+                    "refused")
+            submission = "written" if self.submitted.is_set() else "possible" if intent else "none"
+            if deadline_cancelled:
+                diag_reason = "deadline_cancelled"
+            elif isinstance(exc, sqlite3.Error):
+                diag_reason = "sqlite_error"
+            elif isinstance(exc, AcpSessionError) and "cancellation unconfirmed" in str(exc):
+                diag_reason = "cancel_unconfirmed"
+            elif isinstance(exc, AcpError) and (
+                "EOF" in str(exc) or "stream ended" in str(exc) or "transport" in str(exc).lower()
+            ):
+                diag_reason = "transport_eof"
+            elif isinstance(exc, AcpMuxQuotaStop):
+                diag_reason = "quota_stop"
+            elif isinstance(exc, AcpRPCRejected):
+                diag_reason = f"rpc_rejected:{getattr(exc, 'code', None)}"
+            else:
+                diag_reason = type(exc).__name__
+            logger.warning(
+                "ACP mux run_v2_prompt failed reason=%s code=%s submission=%s sid_hash=%s step_id=%s err=%s",
+                diag_reason, code, submission, _sid_hash(sid), step[2], exc,
+            )
+            err_obj = {"code": code, "phase": "prompt", "submission": submission}
+            self.terminal = {"ok": False, "error": err_obj}
+            self.terminal_at = time.monotonic()
+            if self.grace_timer is not None and not self.grace_timer.done():
+                self.grace_timer.cancel()
+                self.grace_timer = None
+            sink = self.sink
+            if sink is not None and not sink._peer_gone():
+                sink.send({"id": self.sink_rpc_id, "error": err_obj})
+                self.terminal_delivered = True
+            if self.retiring or not self.ready_to_write_passed or (self.detach_grace_s == 0.0 and not self.sink_wants_seq):
+                if _runs.get((self.home, self.app_session_id)) is self:
+                    _runs.pop((self.home, self.app_session_id), None)
+            else:
+                self._arm_post_terminal_gc()
+        finally:
+            self.revoke_grant()
+            self.cancel_pending_permissions()
+            if owner.listeners.get(sid) == self.on_update:
+                owner.listeners.pop(sid, None)
+            if permissions is not None and permissions.get(sid) is self:
+                permissions.pop(sid)
+            if self.sink is None and owner.mux_leases.get(sid) is self:
+                owner.mux_leases.pop(sid, None)
+                if not owner.failure and self.prompt_generation == owner.transport_generation:
+                    _schedule_idle_release(owner, sid, self.prompt_generation)
+
+
 def _mux_prompts(home):
-    return [conn.prompt for conn in _active_mux_connections
-            if conn.home == home and conn.prompt is not None and not conn.prompt.done()]
+    key = _home_key(home)
+    tasks = []
+    seen = set()
+    for run in list(_runs.values()):
+        if run.home == key and run.task is not None and not run.task.done():
+            tasks.append(run.task)
+            seen.add(run.task)
+    for conn in list(_active_mux_connections):
+        prompt = getattr(conn, "prompt", None)
+        if getattr(conn, "home", None) == home and prompt is not None and not prompt.done() and prompt not in seen:
+            tasks.append(prompt)
+            seen.add(prompt)
+    return tasks
 
 
 def active_mux_turns() -> list[str]:
-    """Return labels for external ACP mux connections with an active turn in flight."""
+    """Return labels for external ACP mux connections and detached runs with an active turn in flight."""
     active = []
+    seen = set()
+    for run in list(_runs.values()):
+        if run.task is not None and not run.task.done():
+            seen.add(run.task)
+            origin = run.origin or "external"
+            sid = run.session_id or ""
+            suffix = hashlib.sha256(sid.encode()).hexdigest()[:8] if sid else "pending"
+            active.append(f"acp-mux:{origin}:{suffix}")
     for conn in list(_active_mux_connections):
         prompt = getattr(conn, "prompt", None)
-        if prompt is not None and not prompt.done():
+        if prompt is not None and not prompt.done() and prompt not in seen:
+            seen.add(prompt)
             origin = getattr(conn, "origin", None) or "external"
             sid = getattr(conn, "session_id", None) or ""
             suffix = hashlib.sha256(sid.encode()).hexdigest()[:8] if sid else "pending"
@@ -617,7 +1680,11 @@ class Connection:
         self.mux = mux
         self.standalone = mux is not None and mux.standalone
         self.peer_role = None
+        self.peer_pid: int | None = None
         self.version = 1
+        self.minor = 0
+        self.detach_grace_s = 0.0
+        self.client_info: dict = {}
         self.app_session_id = ""
         self.grant_token = None
         self.allow_legacy_proof = False
@@ -630,6 +1697,9 @@ class Connection:
         self.owner = None
         self.session_id = None
         self.prompt = None
+        self.active_run: StepRun | None = None
+        self.model = None
+        self.effort = None
         self.submitted = asyncio.Event()
         self.cancel_sent = False
         self.tool_settle_at = 0.0
@@ -644,6 +1714,7 @@ class Connection:
         self.audio_allowed = False
         self.reported_usage = {}
         self.reported_cost = None
+        self.last_turn_at = None
 
     def send(self, message):
         data = (json.dumps(message, ensure_ascii=False) + "\n").encode()
@@ -691,8 +1762,7 @@ class Connection:
                         if any(v is not None for v in (*weekly.values(), *short.values())):
                             epoch = getattr(self.owner, "epoch", "") or ""
                             if self.standalone:
-                                from app.backend_antigravity import publish_standalone_quota
-                                publish_standalone_quota(weekly, short, time.time(), generation=epoch)
+                                _store_standalone_quota(weekly, short, time.time(), generation=epoch)
                             else:
                                 _publish_quota(weekly, time.time(), epoch, short)
                 except Exception as exc:
@@ -880,58 +1950,7 @@ class Connection:
 
     def account(self, result, *, reported=None):
         """Report deltas for this native step. A resumed unknown baseline stays unknown."""
-        sid, owner = self.session_id, self.owner
-        from app.backend_antigravity import (
-            _acp_counter_delta, _acp_reasoning_tokens, _acp_usage_snapshot, _estimated_reasoning_tokens,
-            estimate_antigravity_turn_usage,
-        )
-
-        usage = _acp_usage_snapshot(result, self.reported_usage) or {}
-        values = {key: value for key in ("input_tokens", "output_tokens", "cache_read_tokens")
-                  if (value := _cumulative_value(usage.get(key))) is not None}
-        reasoning = _acp_reasoning_tokens(usage)
-        if reasoning is not None:
-            values["thinking_tokens"] = reasoning
-        if self.version == 2:
-            for key in ("duration_seconds", "num_turns"):
-                if (value := _cumulative_value(result.get(key), integer=key != "duration_seconds")) is not None:
-                    values[key] = value
-        baseline = owner.usage_totals.get(sid)
-        accounting, totals = _acp_counter_delta(values, baseline)
-        if values or baseline is not None:
-            owner.usage_totals[sid] = totals
-        cost = self.reported_cost
-        if cost is not None:
-            previous = owner.cost_totals.get(sid)
-            if previous is not None:
-                accounting["cost_usd"] = round(cost - previous if cost >= previous else cost, 6)
-            owner.cost_totals[sid] = cost
-        if reported is not None:
-            reported.update(accounting)
-        if "thinking_tokens" in accounting:
-            accounting["reasoning_tokens"] = accounting.pop("thinking_tokens")
-        thinking_chars = int(getattr(self, "turn_thinking_chars", 0) or 0)
-        accounting.setdefault("reasoning_tokens", _estimated_reasoning_tokens(thinking_chars))
-        if "cost_usd" not in accounting or "input_tokens" not in accounting:
-            est = estimate_antigravity_turn_usage(
-                str(getattr(self, "turn_model", "") or ""),
-                context_tokens=getattr(self, "turn_context_used", None),
-                tool_calls=int(getattr(self, "turn_tool_calls", 0) or 0),
-                output_chars=int(getattr(self, "turn_output_chars", 0) or 0),
-                thinking_chars=thinking_chars,
-                last_turn_at=getattr(self, "last_turn_at", None),
-                now=time.time(),
-            )
-            if est is not None:
-                accounting.setdefault("input_tokens", est["input_tokens"])
-                accounting.setdefault("cache_read_tokens", est["cache_read_tokens"])
-                accounting.setdefault("output_tokens", est["output_tokens"])
-                accounting.setdefault("cost_usd", est["cost_usd"])
-                accounting["accuracy"] = est["accuracy"]
-                accounting["context_tokens"] = est["context_tokens"]
-                accounting["warm_cache"] = est["warm"]
-        self.last_turn_at = time.time()
-        return accounting
+        return _compute_accounting(self, result, reported=reported)
 
     async def run_prompt(self, rpc_id, params):
         sid, owner = self.session_id, self.owner
@@ -980,7 +1999,7 @@ class Connection:
             async with owner.session_lock(sid), owner.turn_slot(self):
                 if (sid in owner.uncertain_sessions or owner.failure
                         or owner.transport_generation != self.prompt_generation
-                        or owner.epoch != profile_epoch(self.home)):
+                        or owner.epoch != _cached_profile_epoch(self.home)):
                     raise AcpSessionError("ACP session unavailable; no prompt replay")
                 owner._check_settings()
                 await _egress()
@@ -996,14 +2015,14 @@ class Connection:
                 self.turn_output_chars = 0
                 self.turn_thinking_chars = 0
                 self.turn_tool_calls = 0
-                record_provider_activity("antigravity")
+                _record_activity(standalone=self.standalone)
                 try:
                     result = await owner.request(
                         "session/prompt", {"sessionId": sid, "prompt": blocks},
                         before_write=self.before_prompt_write, on_written=self.prompt_written,
                     )
                 finally:
-                    record_provider_activity("antigravity")
+                    _record_activity(standalone=self.standalone)
                 self.send({"id": rpc_id, "result": {"stopReason": result.get("stopReason"),
                                                     "accounting": {**self.account(result), **timing()}}})
         except asyncio.CancelledError:
@@ -1042,37 +2061,27 @@ class Connection:
 
         if is_provider_disabled("antigravity"):
             raise AcpSessionError("Antigravity provider is disabled")
-        if owner.epoch != profile_epoch(self.home):
+        if owner.epoch != _cached_profile_epoch(self.home):
             raise AcpSessionError("ACP profile epoch changed")
 
     def _lease_current(self):
         owner = self.owner
         return bool(owner and owner.mux_leases.get(self.session_id) is self and not owner.failure
                     and self.prompt_generation == owner.transport_generation
-                    and self.lease_epoch == owner.epoch == profile_epoch(self.home))
+                    and self.lease_epoch == owner.epoch == _cached_profile_epoch(self.home))
 
     def _require_lease(self, params):
         if params.get("sessionId") != self.session_id or not self._lease_current():
             raise AcpSessionError("ACP session is not attached to this connection")
 
     def _has_active_grant(self, app_sid, token, *, proof_verified=False):
-        if (self.version != 2 or not app_sid or self.app_session_id != app_sid
-                or self.disconnected or self.writer.is_closing() or self.reader.at_eof()
-                or not self.grant_token):
+        if self.version != 2 or not app_sid or self.app_session_id != app_sid:
             return False
-        if not (self._lease_current() and self.session_id not in self.owner.uncertain_sessions
-                and self.owner.active_orchestra_mcp_sessions.get(app_sid) == self.grant_token):
-            return False
-        if isinstance(token, str) and token:
-            if not token.isascii():
-                return False
-            if hmac.compare_digest(self.grant_token, token):
-                return True
-        # A first, pre-migration native session may retain a legacy MCP process.
-        # Replacement sessions always require their own credential.
-        return self.allow_legacy_proof and proof_verified
+        return _grant_active(self.home, app_sid, token, proof_verified=proof_verified)
 
     def _revoke_grant(self):
+        if self.active_run is not None and self.active_run.sink is self:
+            self.active_run.revoke_grant()
         owner = self.owner
         if (owner and self.grant_token and owner.mux_leases.get(self.session_id) is self
                 and self.prompt_generation == owner.transport_generation
@@ -1084,6 +2093,9 @@ class Connection:
         if self.owner is not None:
             raise AcpSessionError("ACP lease already prepared")
         app_sid = _identity(params.get("appSessionId"))
+        existing_run = _runs.get((_home_key(self.home), app_sid))
+        if existing_run is not None and existing_run.terminal is None and not existing_run.retiring:
+            raise AcpSessionError("ACP application session unavailable")
         prior = [conn for conn in _active_mux_connections
                  if conn is not self and conn.app_session_id == app_sid]
         if app_sid.startswith("kesha-mux:") or any(not conn._peer_gone() for conn in prior):
@@ -1109,12 +2121,16 @@ class Connection:
             selected = await self._set_model(model, effort)
             caps = self.owner.capabilities
             self.audio_allowed = caps.get("promptCapabilities", {}).get("audio") is True
-            return {
+            result = {
                 "sessionId": self.session_id, "model": selected["model"], "effort": selected["effort"],
                 "capabilities": caps, "epoch": self.lease_epoch, "generation": self.prompt_generation,
                 "status": status, "mcpGrantToken": self.grant_token, "mcpServerName": self.mcp_name,
                 "promptMaxTimeout": self.owner.prompt_max_timeout,
             }
+            if self.minor >= 1:
+                result["detachEligible"] = bool(self.detach_grace_s > 0.0 and not self.allow_legacy_proof)
+                result["allowLegacyProof"] = self.allow_legacy_proof
+            return result
         except BaseException:
             self._detach()
             self.owner = self.session_id = self.prompt_generation = self.lease_epoch = None
@@ -1162,178 +2178,13 @@ class Connection:
             if not future.done():
                 future.set_result({})
 
-    async def permission(self, params):
-        from app.native_requests import validate_payload
-
-        try:
-            parsed = validate_payload(params)
-            if self.cancel_requested or not self._has_active_grant(self.app_session_id, self.grant_token):
-                return _PERMISSION_CANCELLED
-            options = parsed["options"]
-            timeout = 120
-            answer = await self._call_client("session/request_permission", {
-                **params, **self.step, "sessionId": self.session_id, "options": options,
-                "epoch": self.lease_epoch, "deadline": time.time() + timeout,
-            }, timeout)
-            option = answer.get("optionId")
-            if (not self.cancel_requested and self._has_active_grant(self.app_session_id, self.grant_token)
-                    and isinstance(option, str) and any(option == o["optionId"] for o in options)
-                    and answer.get("epoch", self.lease_epoch) == self.lease_epoch):
-                return {"outcome": {"outcome": "selected", "optionId": option}}
-        except _FRAME_ERRORS:
-            pass
+    async def permission(self, params, *, native_rpc_id=None):
+        if self.active_run is not None:
+            return await self.active_run.permission(params, native_rpc_id=native_rpc_id)
         return _PERMISSION_CANCELLED
 
     def _v2_error(self, rpc_id, phase, *, code="refused", submission="none"):
         self.send({"id": rpc_id, "error": {"code": code, "phase": phase, "submission": submission}})
-
-    async def run_v2_prompt(self, rpc_id, params, model, effort):
-        from app.backend_antigravity import _acp_usage_snapshot
-
-        owner, sid = self.owner, self.session_id
-        step = (self.app_session_id, self.step["logicalTurnId"], self.step["stepId"], self.prompt_generation)
-        started = time.monotonic()
-        intent = False
-        terminal = False
-        permissions = None
-
-        async def before_write():
-            nonlocal intent
-            if self.ready_to_write and not self.cancel_requested:
-                answer = await self._call_client("prompt/readyToWrite", {
-                    "sessionId": sid, "epoch": self.lease_epoch, **self.step,
-                }, min(10, owner.request_timeout / 2))
-                if answer.get("ready") is not True:
-                    raise AcpSessionError("ACP client did not authorize submission")
-            if self.cancel_requested or not self._lease_current() or self.reader.at_eof():
-                raise AcpSessionError("ACP step cancelled before submission")
-            await self.before_prompt_write()
-            _record_step(self.home, self.lease_epoch, sid, step)
-            intent = self.unsettled_step = True
-            authorize_grant()
-
-        try:
-            await _check_quota(model, standalone=self.standalone)
-            blocks = params.get("blocks")
-            _validate_prompt(blocks)
-            if not any(block["type"] == "text" and block["text"].strip() for block in blocks):
-                raise AcpSessionError("ACP requires a nonempty text prompt")
-            if not (model.startswith("gemini-") and self.audio_allowed):
-                if any(block["type"] == "audio" for block in blocks):
-                    raise AcpSessionError("ACP audio unavailable")
-            async with owner.session_lock(sid), owner.turn_slot(self) as authorize_grant:
-                if not self._lease_current() or sid in owner.uncertain_sessions or self.cancel_requested:
-                    raise AcpSessionError("ACP session unavailable")
-                if self.unsettled_step:
-                    raise AcpSessionError("uncertain_session")
-                self._check_v2_ready(owner)
-                owner._check_settings()
-                await _egress()
-                self.model = await select_model(owner, sid, model, effort)
-                self.effort = effort
-                owner.listeners[sid] = self.update
-                permissions = _permission_dispatch(owner)
-                permissions[sid] = self
-                self.reported_usage, self.reported_cost = {}, None
-                self.turn_model, self.turn_context_used = self.model, None
-                self.turn_output_chars = self.turn_thinking_chars = self.turn_tool_calls = 0
-                baseline_known = sid in owner.usage_totals
-                record_provider_activity("antigravity")
-                settle_dead = False
-                cancelling = False
-                try:
-                    result = await owner.request(
-                        "session/prompt", {"sessionId": sid, "prompt": blocks},
-                        before_write=before_write, on_written=self.prompt_written,
-                        steered=params.get("steered", False),
-                    )
-                    terminal = True
-                except (AcpRPCRejected, AcpCancelledAfterDeadline):
-                    terminal = True
-                    raise
-                except AcpSessionError as exc:
-                    if getattr(exc, "terminal_confirmed", False):
-                        terminal = True
-                    raise
-                except asyncio.CancelledError:
-                    cancelling = True
-                    draining = self.mux is not None and self.mux.draining
-                    dead_gen = (
-                        bool(owner.failure)
-                        or owner.process is None
-                        or owner.process.returncode is not None
-                        or owner.transport_generation != self.prompt_generation
-                    )
-                    if draining or dead_gen:
-                        settle_dead = True
-                    logger.warning(
-                        "ACP mux run_v2_prompt cancelled reason=%s sid_hash=%s step_id=%s intent=%s submitted=%s settle_dead=%s",
-                        "drain_cancelled" if draining else ("transport_eof" if dead_gen else "cancelled"),
-                        _sid_hash(sid), step[2], intent, self.submitted.is_set(), settle_dead,
-                    )
-                    raise
-                finally:
-                    self._revoke_grant()
-                    self._cancel_callbacks()
-                    if intent and (terminal or settle_dead):
-                        try:
-                            _record_step(self.home, self.lease_epoch, sid, step, terminal=True)
-                            self.unsettled_step = False
-                        except sqlite3.Error as sq_exc:
-                            logger.warning(
-                                "ACP mux run_v2_prompt failed reason=sqlite_error sid_hash=%s step_id=%s err=%s",
-                                _sid_hash(sid), step[2], sq_exc,
-                            )
-                            if not cancelling:
-                                raise
-                    record_provider_activity("antigravity")
-                timing = {"turn_duration_ms": max(1, round((time.monotonic() - started) * 1000)),
-                          "duration_basis": "turn"}
-                reported = {}
-                accounting = self.account(result, reported=reported)
-                self.send({"id": rpc_id, "result": {
-                    "stopReason": result.get("stopReason"),
-                    "usage": _acp_usage_snapshot(result, self.reported_usage) or {},
-                    "accounting": {**accounting, "baselineKnown": baseline_known, "reported": reported},
-                    "timing": timing,
-                }})
-        except _FRAME_ERRORS as exc:
-            deadline_cancelled = (
-                isinstance(exc, AcpCancelledAfterDeadline)
-                or (getattr(exc, "terminal_confirmed", False) and not isinstance(exc, AcpRPCRejected))
-            )
-            code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
-                    "cancelled" if (self.cancel_requested and not intent) or deadline_cancelled else
-                    "uncertain_session" if self.unsettled_step or str(exc) == "uncertain_session" else
-                    "refused")
-            submission = "written" if self.submitted.is_set() else "possible" if intent else "none"
-            if deadline_cancelled:
-                diag_reason = "deadline_cancelled"
-            elif isinstance(exc, sqlite3.Error):
-                diag_reason = "sqlite_error"
-            elif isinstance(exc, AcpSessionError) and "cancellation unconfirmed" in str(exc):
-                diag_reason = "cancel_unconfirmed"
-            elif isinstance(exc, AcpError) and (
-                "EOF" in str(exc) or "stream ended" in str(exc) or "transport" in str(exc).lower()
-            ):
-                diag_reason = "transport_eof"
-            elif isinstance(exc, AcpMuxQuotaStop):
-                diag_reason = "quota_stop"
-            elif isinstance(exc, AcpRPCRejected):
-                diag_reason = f"rpc_rejected:{getattr(exc, 'code', None)}"
-            else:
-                diag_reason = type(exc).__name__
-            logger.warning(
-                "ACP mux run_v2_prompt failed reason=%s code=%s submission=%s sid_hash=%s step_id=%s err=%s",
-                diag_reason, code, submission, _sid_hash(sid), step[2], exc,
-            )
-            self._v2_error(rpc_id, "prompt", code=code, submission=submission)
-        finally:
-            self._revoke_grant()
-            if owner.listeners.get(sid) == self.update:
-                owner.listeners.pop(sid, None)
-            if permissions is not None and permissions.get(sid) is self:
-                permissions.pop(sid)
 
     def _start_prompt(self, coroutine):
         global _mux_turn_gen
@@ -1343,6 +2194,32 @@ class Connection:
         self.cancel_requested = False
         self.tool_settle_at = 0.0
         self.prompt = asyncio.create_task(coroutine)
+
+    def _start_run_prompt(self, run: StepRun, params, model, effort):
+        global _mux_turn_gen
+        _mux_turn_gen += 1
+        self.submitted.clear()
+        self.cancel_sent = False
+        self.cancel_requested = False
+        self.tool_settle_at = 0.0
+        self.active_run = run
+        run.task = asyncio.create_task(run.execute(params, model, effort))
+        self.prompt = run.task
+
+    def _can_detach_active_run(self) -> bool:
+        run = self.active_run
+        return bool(
+            self.version == 2
+            and self.detach_grace_s > 0.0
+            and run is not None
+            and run.sink is self
+            and run.terminal is None
+            and run.ready_to_write_passed
+            and not run.allow_legacy_proof
+            and not run.cancel_requested
+            and not run.retiring
+            and not (self.mux is not None and self.mux.draining)
+        )
 
     def _admit(self):
         if self.mux is not None and self.mux.draining:
@@ -1354,9 +2231,183 @@ class Connection:
             self.send({"id": rpc_id, "result": result})
         except _FRAME_ERRORS as exc:
             logger.warning("ACP mux %s refused (%s): %s", method, type(exc).__name__, exc)
-            code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
+            code = (exc.code if isinstance(exc, _MuxRpcError) else
+                    "quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
                     "uncertain_session" if str(exc) == "uncertain_session" else "refused")
             self._v2_error(rpc_id, method, code=code)
+
+    async def _attach_v2_run(self, rpc_id, params):
+        app_sid = _identity(params.get("appSessionId"))
+        step_id = _identity(params.get("stepId"))
+        session_id = params.get("sessionId")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id or len(session_id) > 256):
+            raise AcpSessionError("Invalid ACP session identity")
+        after_seq = params.get("afterSeq", 0)
+        if type(after_seq) is not int or after_seq < 0:
+            raise AcpSessionError("Invalid ACP afterSeq")
+        if (self.owner is not None
+                or (self.prompt is not None and not self.prompt.done())
+                or (self.setup is not None and not self.setup.done())):
+            raise _MuxRpcError("ACP connection already bound", code="busy")
+        home_key = _home_key(self.home)
+        run = _runs.get((home_key, app_sid))
+        if (
+            run is None
+            or run.retiring
+            or run.acked
+            or run.step_id != step_id
+            or (session_id is not None and run.session_id != session_id)
+        ):
+            raise _MuxRpcError("ACP step not found", code="unknown_step")
+
+        # Preemption check: never hold owner.session_lock(sid); re-check state synchronously after thread check.
+        if run.terminal is None and run.sink is not None and run.sink is not self:
+            old_sink = run.sink
+            if not old_sink._peer_gone():
+                still_trusted = await asyncio.to_thread(_sink_still_active_trusted, old_sink, self.home, self.mux)
+                if still_trusted:
+                    raise _MuxRpcError("ACP step is attached to an active peer", code="busy")
+            run = _runs.get((home_key, app_sid))
+            if (
+                run is None
+                or run.retiring
+                or run.acked
+                or run.step_id != step_id
+                or (session_id is not None and run.session_id != session_id)
+            ):
+                raise _MuxRpcError("ACP step not found", code="unknown_step")
+            if run.terminal is None and run.sink is not None and run.sink is not self:
+                if run.sink is not old_sink:
+                    raise _MuxRpcError("ACP step was attached by another peer", code="busy")
+                if run.owner.mux_leases.get(run.session_id) is old_sink:
+                    run.owner.mux_leases[run.session_id] = run
+                run.sink = None
+                run.sink_rpc_id = None
+                run.sink_attached_via_attach = False
+                old_sink.active_run = None
+                old_sink.prompt = None
+                old_sink.disconnected = True
+                old_sink._cancel_callbacks()
+                old_sink.writer.close()
+
+        # Synchronous critical section: no awaits below this point.
+        if run.terminal is None and not run.lease_current():
+            raise _MuxRpcError("ACP run lease is no longer current", code="uncertain_session")
+
+        gap = False
+        if after_seq < run.seq:
+            if not run.log or run.log[0].seq > after_seq + 1:
+                gap = True
+
+        self.owner = run.owner
+        self.session_id = run.session_id
+        self.app_session_id = run.app_session_id
+        self.owner_id = run.app_session_id
+        self.lease_epoch = run.lease_epoch
+        self.prompt_generation = run.prompt_generation
+        self.grant_token = run.grant_token
+        self.allow_legacy_proof = run.allow_legacy_proof
+        self.model = run.model
+        self.effort = run.effort
+        self.audio_allowed = run.audio_allowed
+        self.step = dict(run.step_dict)
+        self.origin = run.origin
+        self.unsettled_step = run.unsettled_step
+        self.cancel_requested = run.cancel_requested
+        self.cancel_sent = run.cancel_sent
+        self.last_turn_at = run.last_turn_at
+        if run.submitted.is_set():
+            self.submitted.set()
+
+        timer = run.owner.mux_idle_tasks.pop(run.session_id, None)
+        if timer:
+            timer.cancel()
+
+        if run.terminal is None:
+            if run.grace_timer is not None and not run.grace_timer.done():
+                run.grace_timer.cancel()
+            run.grace_timer = None
+            run.detached_at = None
+            run.grace_until = None
+            run.sink = self
+            run.sink_rpc_id = rpc_id
+            run.sink_wants_seq = True
+            run.sink_attached_via_attach = True
+            if self.detach_grace_s > 0.0:
+                run.detach_grace_s = self.detach_grace_s
+            run.owner.mux_leases[run.session_id] = self
+            self.active_run = run
+            self.prompt = run.task
+        else:
+            if (
+                run.session_id not in run.owner.mux_leases
+                and not run.owner.failure
+                and run.owner.transport_generation == run.prompt_generation
+            ):
+                run.owner.mux_leases[run.session_id] = self
+
+        now = time.time()
+        live_perms = [
+            p for p in run.pending_permissions.values()
+            if not p.future.done() and p.deadline > now
+        ]
+        self.send({
+            "method": "session/attached",
+            "params": {
+                "sessionId": run.session_id,
+                "appSessionId": run.app_session_id,
+                "logicalTurnId": run.logical_turn_id,
+                "stepId": run.step_id,
+                "state": "terminal" if run.terminal is not None else "attached",
+                "gap": gap,
+                "lastSeq": run.seq,
+                "epoch": run.lease_epoch,
+                "generation": run.prompt_generation,
+                "mcpGrantToken": run.grant_token,
+                "instanceId": _INSTANCE_ID,
+                "pendingPermissions": [
+                    {"requestKey": p.request_key, "deadline": p.deadline, "epoch": p.epoch}
+                    for p in live_perms
+                ],
+            },
+        })
+
+        for entry in run.log:
+            if entry.seq_end <= after_seq:
+                continue
+            upd_params = {
+                "sessionId": run.session_id,
+                **run.step_dict,
+                "update": entry.update,
+                "seq": entry.seq,
+                "replayed": True,
+            }
+            if entry.seq_end != entry.seq:
+                upd_params["seqEnd"] = entry.seq_end
+            self.send({"method": "session/update", "params": upd_params})
+
+        if run.terminal is not None:
+            if run.terminal["ok"]:
+                return {
+                    **run.terminal["result"],
+                    "state": "terminal",
+                    "gap": gap,
+                    "lastSeq": run.seq,
+                }
+            self.send({
+                "id": rpc_id,
+                "error": {
+                    **run.terminal["error"],
+                    "state": "terminal",
+                    "gap": gap,
+                    "lastSeq": run.seq,
+                },
+            })
+            return None
+
+        for perm in live_perms:
+            run._dispatch_permission_to_sink(perm, self)
+        return None
 
     async def v2_request(self, rpc_id, method, params):
         if method == "mux/hello":
@@ -1367,7 +2418,48 @@ class Connection:
                 raise AcpSessionError("Unsupported ACP mux version")
             self.version = 2
             self.ready_to_write = params.get("readyToWrite") is True
-            return {"version": 2, "instanceId": _INSTANCE_ID, "features": V2_FEATURES}
+            has_v21_param = any(k in params for k in ("minor", "features", "detachGraceS"))
+            if not has_v21_param:
+                self.minor = 0
+                self.detach_grace_s = 0.0
+                return {"version": 2, "instanceId": _INSTANCE_ID, "features": V2_FEATURES}
+            req_minor = params.get("minor", 1)
+            if type(req_minor) is not int or req_minor < 0:
+                raise AcpSessionError("Invalid ACP mux minor version")
+            req_features = params.get("features")
+            if req_features is not None:
+                if not isinstance(req_features, list) or not all(isinstance(f, str) for f in req_features):
+                    raise AcpSessionError("Invalid ACP mux features")
+            req_grace = params.get("detachGraceS")
+            if req_grace is not None:
+                if isinstance(req_grace, bool) or not isinstance(req_grace, (int, float)) or not math.isfinite(req_grace):
+                    raise AcpSessionError("Invalid ACP detachGraceS")
+                clamped_grace = max(0.0, min(DETACH_GRACE_MAX_S, float(req_grace)))
+            elif req_features is not None and "detach" in req_features:
+                clamped_grace = DETACH_GRACE_DEFAULT_S
+            else:
+                clamped_grace = 0.0
+            if req_features is not None and "detach" not in req_features:
+                clamped_grace = 0.0
+            self.minor = 1 if req_minor >= 1 or req_features is not None or req_grace is not None else 0
+            self.detach_grace_s = clamped_grace
+            client_meta = params.get("client")
+            self.client_info = dict(client_meta) if isinstance(client_meta, dict) else {}
+            return {
+                "version": 2,
+                "minor": 1,
+                "instanceId": _INSTANCE_ID,
+                "build": _BUILD_REV,
+                "features": list(V21_FEATURES),
+                "detach": {
+                    "graceS": self.detach_grace_s,
+                    "terminalRetainS": int(TERMINAL_RETAIN_S),
+                    "logRetainS": int(LOG_RETAIN_S),
+                    "runSoftBytes": RUN_SOFT_BYTES,
+                    "runHardBytes": RUN_HARD_BYTES,
+                    "globalBytes": GLOBAL_DETACHED_BYTES,
+                },
+            }
         if self.version != 2:
             raise AcpSessionError("ACP mux hello required")
         if method == "profile/status":
@@ -1379,38 +2471,67 @@ class Connection:
         if method == "mcp/checkGrant":
             try:
                 proof_verified = params.get("proofVerified") is True
-                active = any(conn.home == self.home and conn._has_active_grant(
-                    params.get("appSessionId"), params.get("token"), proof_verified=proof_verified,
-                ) for conn in _active_mux_connections)
+                active = _grant_active(
+                    self.home,
+                    params.get("appSessionId") or "",
+                    params.get("token"),
+                    proof_verified=proof_verified,
+                )
             except _FRAME_ERRORS:
                 active = False
             return {"active": active}
+        if method == "mux/listActive":
+            home_key = _home_key(self.home)
+            runs = [
+                run.summary()
+                for run in list(_runs.values())
+                if run.home == home_key and not run.retiring and not run.acked
+            ]
+            return {"instanceId": _INSTANCE_ID, "runs": runs}
+        if method == "step/ack":
+            app_sid = _identity(params.get("appSessionId"))
+            step_id = _identity(params.get("stepId"))
+            through_seq = params.get("throughSeq")
+            if through_seq is not None and (type(through_seq) is not int or through_seq < 0):
+                raise AcpSessionError("Invalid ACP throughSeq")
+            run = _runs.get((_home_key(self.home), app_sid))
+            if run is None or run.step_id != step_id:
+                return {"acked": False, "released": False}
+            acked, released = run.ack(through_seq)
+            return {"acked": acked, "released": released}
+        if method == "session/attach":
+            return await self._attach_v2_run(rpc_id, params)
         if self.setup is not None and not self.setup.done():
             raise AcpSessionError("ACP setup operation active")
         if method == "session/cancel":
             # Use the step as well as SID so a delayed cancel cannot hit its successor.
             self._require_lease(params)
+            run = self.active_run
             if (params.get("stepId") != self.step.get("stepId")
-                    or self.prompt is None or self.prompt.done()):
+                    or run is None or run.task is None or run.task.done()):
                 return {"submitted": False}
             if params.get("soft") is True:
-                if not self.submitted.is_set():
+                if not run.submitted.is_set():
                     return {"submitted": False, "deferred": True}
 
                 def ready():
-                    if (self.prompt.done() or asyncio.get_running_loop().time() < self.tool_settle_at
+                    if (run.task.done() or asyncio.get_running_loop().time() < run.tool_settle_at
                             or not self._lease_current() or self._peer_gone()):
                         return False
                     self.cancel_requested = self.cancel_sent = True
+                    run.cancel_requested = run.cancel_sent = True
+                    run.cancel_pending_permissions()
                     self._cancel_callbacks()
                     return True
 
                 sent = await self.owner.cancel_prompt_at_tool_boundary(self.session_id, ready)
                 return {"submitted": sent, **({"deferred": True} if not sent else {})}
             self.cancel_requested = True
+            run.cancel_requested = True
+            run.cancel_pending_permissions()
             self._cancel_callbacks()
-            await self.cancel()
-            return {"submitted": self.submitted.is_set()}
+            await run.cancel()
+            return {"submitted": run.submitted.is_set()}
         if self.prompt is not None and not self.prompt.done():
             raise AcpSessionError("ACP connection already has an active turn")
         if method == "session/prepare":
@@ -1437,12 +2558,48 @@ class Connection:
                 raise AcpSessionError("Invalid ACP steer step")
             if step_id == self.step.get("stepId") or (not steered and logical_id == self.step.get("logicalTurnId")):
                 raise AcpSessionError("Duplicate ACP turn or step")
+            home_key = _home_key(self.home)
+            prev = _runs.get((home_key, self.app_session_id))
+            if prev is not None:
+                if prev.terminal is None and not prev.retiring:
+                    raise AcpSessionError("ACP connection already has an active turn")
+                prev.cleanup_timers()
+                _runs.pop((home_key, self.app_session_id), None)
             model = params.get("model", self.model)
             effort = params.get("effort", self.effort if model == self.model else None)
             model, effort = _model_request(model, effort)
             self.step = {"logicalTurnId": logical_id, "stepId": step_id}
             self.origin = origin
-            self._start_prompt(self.run_v2_prompt(rpc_id, params, model, effort))
+            run = StepRun(
+                home=home_key,
+                raw_home=self.home,
+                app_session_id=self.app_session_id,
+                session_id=self.session_id,
+                logical_turn_id=logical_id,
+                step_id=step_id,
+                origin=origin,
+                model=model,
+                effort=effort,
+                steered=steered,
+                owner=self.owner,
+                lease_epoch=self.lease_epoch,
+                prompt_generation=self.prompt_generation,
+                grant_token=self.grant_token,
+                allow_legacy_proof=self.allow_legacy_proof,
+                mux=self.mux,
+                standalone=self.standalone,
+                sink=self,
+                sink_rpc_id=rpc_id,
+                sink_wants_seq=(self.minor >= 1),
+                ready_to_write=self.ready_to_write,
+                detach_grace_s=self.detach_grace_s,
+                tool_settle_seconds=self.tool_settle_seconds,
+                last_turn_at=self.last_turn_at,
+                audio_allowed=self.audio_allowed,
+                unsettled_step=self.unsettled_step,
+            )
+            _runs[(home_key, self.app_session_id)] = run
+            self._start_run_prompt(run, params, model, effort)
             return None
         raise AcpSessionError("Unsupported ACP mux operation")
 
@@ -1462,53 +2619,48 @@ class Connection:
     async def _retire_v2(self):
         if self.retirement is None:
             self.disconnected = True
+            run = self.active_run
+            if run is not None and run.sink is self and run.terminal is None:
+                run.retiring = True
+                run.revoke_grant()
+                run.cancel_pending_permissions()
             self._revoke_grant()
             self._cancel_callbacks()
             self.retirement = asyncio.create_task(self._finish_retiring_v2())
         await asyncio.shield(self.retirement)
 
     async def _finish_retiring_v2(self):
+        run = self.active_run
         try:
             if self.setup is not None and not self.setup.done():
                 await asyncio.gather(self.setup, return_exceptions=True)
-            if self.prompt is not None and not self.prompt.done():
+            if run is not None and run.sink is self and run.task is not None and not run.task.done():
                 # AcpProfile keeps an unconfirmed written request quarantined until
                 # its late terminal or transport exit, including its provider slot.
+                await run.cancel()
+                if not run.cancel_requested:
+                    await asyncio.wait({run.task}, timeout=3)
+                run.task.cancel()
+                await asyncio.gather(run.task, return_exceptions=True)
+            elif self.prompt is not None and not self.prompt.done():
                 await self.cancel()
                 if not self.cancel_requested:
                     await asyncio.wait({self.prompt}, timeout=3)
                 self.prompt.cancel()
                 await asyncio.gather(self.prompt, return_exceptions=True)
         finally:
+            if run is not None and run.sink is self and run.terminal is None:
+                run.cleanup_timers()
+                if _runs.get((run.home, run.app_session_id)) is run:
+                    _runs.pop((run.home, run.app_session_id), None)
+            if run is not None and run.sink is self:
+                run.sink = None
+                run.sink_rpc_id = None
+            self.active_run = None
             self._detach()
 
     def schedule_idle_release(self):
-        owner, sid = self.owner, self.session_id
-        generation = self.prompt_generation
-
-        async def release():
-            await asyncio.sleep(300)
-            while owner.mux_idle_tasks.get(sid) is asyncio.current_task():
-                async with owner._setup_lock:
-                    if generation != owner.transport_generation or sid in owner.mux_leases or sid not in owner.sessions:
-                        return
-                    if sid not in owner.uncertain_sessions:
-                        await owner.release_session(sid)
-                        return
-                await asyncio.sleep(60)
-        task = asyncio.create_task(release())
-        old = owner.mux_idle_tasks.get(sid)
-        if old:
-            old.cancel()
-        owner.mux_idle_tasks[sid] = task
-
-        def done(finished):
-            if owner.mux_idle_tasks.get(sid) is finished:
-                owner.mux_idle_tasks.pop(sid)
-            if not finished.cancelled() and finished.exception() is not None:
-                logger.error("ACP mux idle release failed (%s)", type(finished.exception()).__name__)
-
-        task.add_done_callback(done)
+        _schedule_idle_release(self.owner, self.session_id, self.prompt_generation)
 
     async def serve(self, reader):
         _active_mux_connections.add(self)
@@ -1518,6 +2670,7 @@ class Connection:
             if self.peer_role not in ("kesha", "orchestra"):
                 logger.warning("ACP mux rejected untrusted peer connection")
                 return
+            self.peer_pid = _get_peer_pid(self.writer)
             self.reader = reader
             while line := await reader.readline():
                 if not self.audio_allowed and len(line) > 1024 * 1024:
@@ -1552,6 +2705,14 @@ class Connection:
                         result = await self.v2_request(rpc_id, method, params)
                         if result is not None:
                             self.send({"id": rpc_id, "result": result})
+                    except _MuxRpcError as exc:
+                        logger.warning("ACP mux v2 %s refused (%s): %s", method, exc.code, exc)
+                        self._v2_error(
+                            rpc_id,
+                            method if isinstance(method, str) else "request",
+                            code=exc.code,
+                            submission=exc.submission,
+                        )
                     except _FRAME_ERRORS as exc:
                         logger.warning("ACP mux v2 %s refused (%s): %s", method, type(exc).__name__, exc)
                         self._v2_error(rpc_id, method if isinstance(method, str) else "request")
@@ -1604,9 +2765,14 @@ class Connection:
             pass
         finally:
             self.disconnected = True
+            detached_run = False
             try:
                 if self.version == 2:
-                    await self._retire_v2()
+                    if self._can_detach_active_run():
+                        self.active_run.detach_sink(self)
+                        detached_run = True
+                    else:
+                        await self._retire_v2()
                 elif self.prompt and not self.prompt.done():
                     await self.cancel()
                     try:
@@ -1622,7 +2788,7 @@ class Connection:
                             await asyncio.shield(self.prompt)
             finally:
                 _active_mux_connections.discard(self)
-                if self.version == 2 and self.prompt and not self.prompt.done():
+                if not detached_run and self.version == 2 and self.prompt and not self.prompt.done():
                     self.prompt.cancel()
                     await asyncio.gather(self.prompt, return_exceptions=True)
                 if self.setup is not None and not self.setup.done():
@@ -1720,8 +2886,14 @@ class AcpMux:
 
     async def drain(self, timeout):
         self.begin_drain()
+        home_key = _home_key(self.home)
         tasks = [task for conn in _active_mux_connections if conn.mux is self
                  for task in (conn.prompt, conn.setup) if task is not None and not task.done()]
+        seen = set(tasks)
+        for run in list(_runs.values()):
+            if run.home == home_key and run.task is not None and not run.task.done() and run.task not in seen:
+                tasks.append(run.task)
+                seen.add(run.task)
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=timeout)
             return not pending
@@ -1747,6 +2919,20 @@ class AcpMux:
             for task in remaining:
                 task.cancel()
             await asyncio.gather(*(task for task, _ in connections), return_exceptions=True)
+        home_key = _home_key(self.home)
+        home_runs = [run for key, run in list(_runs.items()) if key[0] == home_key]
+        run_tasks = []
+        for run in home_runs:
+            run.retiring = True
+            run.cleanup_timers()
+            run.revoke_grant()
+            run.cancel_pending_permissions()
+            if run.task is not None and not run.task.done():
+                run.task.cancel()
+                run_tasks.append(run.task)
+            _runs.pop((run.home, run.app_session_id), None)
+        if run_tasks:
+            await asyncio.gather(*run_tasks, return_exceptions=True)
         owner = cached_profile(self.home)
         if owner is not None:
             live_gen = (
