@@ -1211,3 +1211,61 @@ async def test_antigravity_turn_end_barrier_survives_locked_acp_log_tail(db, sam
     await s._turn_event_loop()
     assert "turn_end" in seen
 
+
+def test_init_db_upgrades_legacy_v3_db_missing_runtime_turn_ref(tmp_path, monkeypatch):
+    """P0-1 regression: existing SCHEMA_VERSION=3 DB whose turn_usage predates PR-2C
+    (no runtime_turn_ref column) must upgrade cleanly during init_db()."""
+    from app import db as db_mod
+
+    legacy_path = tmp_path / "legacy_pre_pr2c.db"
+    monkeypatch.setattr(db_mod, "DB_PATH", legacy_path)
+    db_mod.init_db()
+
+    # Downgrade the DB back to pre-PR-2C state: drop PR-2C indexes/tables and recreate
+    # turn_usage WITHOUT the runtime_turn_ref column while keeping a pre-existing row.
+    with sqlite3.connect(legacy_path) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_turn_usage_runtime_ref")
+        conn.execute("DROP INDEX IF EXISTS idx_logs_runtime_event")
+        conn.execute("DROP TABLE IF EXISTS runtime_event_receipts")
+        conn.execute("DROP TABLE IF EXISTS runtime_attachments")
+        conn.execute("DROP TABLE IF EXISTS turn_usage")
+        conn.execute(
+            """CREATE TABLE turn_usage (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   session_id TEXT NOT NULL,
+                   ts TEXT NOT NULL,
+                   model TEXT NOT NULL,
+                   input_tokens INTEGER NOT NULL DEFAULT 0,
+                   output_tokens INTEGER NOT NULL DEFAULT 0,
+                   cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                   cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                   reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                   cost_usd REAL NOT NULL DEFAULT 0,
+                   duration_ms INTEGER NOT NULL DEFAULT 0,
+                   source TEXT NOT NULL DEFAULT ''
+               )"""
+        )
+        conn.execute(
+            "INSERT INTO turn_usage(session_id, ts, model, input_tokens, output_tokens) "
+            "VALUES ('s-legacy', '2026-12-08T10:00:00+00:00', 'hub-gemini-4-neon', 100, 50)"
+        )
+        conn.execute(f"PRAGMA user_version={db_mod.SCHEMA_VERSION}")
+        conn.commit()
+
+    # Must NOT fail with 'sqlite3.OperationalError: no such column: runtime_turn_ref'
+    db_mod.init_db()
+
+    with sqlite3.connect(legacy_path) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(turn_usage)").fetchall()}
+        assert "runtime_turn_ref" in cols
+        indexes = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_turn_usage_runtime_ref" in indexes
+        assert "idx_logs_runtime_event" in indexes
+        row = conn.execute(
+            "SELECT session_id, input_tokens, output_tokens, runtime_turn_ref FROM turn_usage"
+        ).fetchone()
+        assert row == ("s-legacy", 100, 50, None)
+

@@ -347,3 +347,191 @@ async def verify_relay_boundary(policy: ProfilePolicy, *, timeout: float = 2.0) 
             await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
         except (OSError, TimeoutError):
             pass
+
+
+_ACP_STATE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS acp_profile_epochs (
+  profile_key TEXT PRIMARY KEY, epoch TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS acp_session_bindings (
+  profile_key TEXT, native_id TEXT, owner_id TEXT, epoch TEXT,
+  PRIMARY KEY(profile_key,native_id));
+CREATE TABLE IF NOT EXISTS acp_mcp_credentials (
+  profile_key TEXT NOT NULL, native_id TEXT NOT NULL, token TEXT NOT NULL,
+  legacy_proof INTEGER NOT NULL, replacement INTEGER NOT NULL,
+  PRIMARY KEY(profile_key,native_id));
+CREATE TABLE IF NOT EXISTS acp_native_requests (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, native_id TEXT NOT NULL,
+  profile_key TEXT NOT NULL, epoch TEXT NOT NULL, transport TEXT NOT NULL,
+  turn_id TEXT NOT NULL, rpc_id TEXT NOT NULL, binding TEXT NOT NULL,
+  kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
+  expires REAL NOT NULL, decision TEXT, created REAL NOT NULL,
+  UNIQUE(transport,rpc_id));
+"""
+
+
+def migrate_relay_acp_state(
+    source_db: Path | str,
+    target_db: Path | str,
+    relay_home: Path | str,
+) -> dict[str, Any]:
+    """Migrate relay-scoped ACP bindings, epoch, and MCP credentials safely.
+
+    Reads `source_db` strictly read-only (`mode=ro`, never copying live DB files)
+    and atomically migrates ONLY rows for `profile_key(relay_home)` into `target_db`
+    (`0o600`, WAL, `busy_timeout=30000`), syncing `acp_profile_epochs` so existing
+    resumed Hub Gemini sessions never fail with `Unbound ACP resume` or stale epoch.
+    """
+    import hashlib
+    import sqlite3
+    from urllib.parse import quote
+
+    src = Path(source_db).resolve()
+    dst = Path(target_db).resolve()
+    home = Path(relay_home).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"source DB not found: {src}")
+
+    key = hashlib.sha256(str(home).encode()).hexdigest()
+    ro_uri = f"file:{quote(str(src), safe='/')}?mode=ro"
+
+    src_epoch: str | None = None
+    src_bindings: list[tuple[str, str, str, str]] = []
+    src_creds: list[tuple[str, str, str, int, int]] = []
+
+    src_conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+    try:
+        tables = {
+            row[0]
+            for row in src_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "acp_profile_epochs" in tables:
+            row = src_conn.execute(
+                "SELECT epoch FROM acp_profile_epochs WHERE profile_key=?",
+                (key,),
+            ).fetchone()
+            if row is not None:
+                src_epoch = str(row[0])
+        if "acp_session_bindings" in tables:
+            src_bindings = [
+                (str(r[0]), str(r[1]), str(r[2]), str(r[3]))
+                for r in src_conn.execute(
+                    "SELECT profile_key, native_id, owner_id, epoch "
+                    "FROM acp_session_bindings WHERE profile_key=?",
+                    (key,),
+                ).fetchall()
+            ]
+        if "acp_mcp_credentials" in tables:
+            src_creds = [
+                (str(r[0]), str(r[1]), str(r[2]), int(r[3]), int(r[4]))
+                for r in src_conn.execute(
+                    "SELECT profile_key, native_id, token, legacy_proof, replacement "
+                    "FROM acp_mcp_credentials WHERE profile_key=?",
+                    (key,),
+                ).fetchall()
+            ]
+    finally:
+        src_conn.close()
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(dst), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+    dst_conn = sqlite3.connect(str(dst), timeout=30.0)
+    try:
+        dst_conn.execute("PRAGMA busy_timeout=30000")
+        dst_conn.execute("PRAGMA journal_mode=WAL")
+        dst_conn.executescript(_ACP_STATE_SCHEMA_SQL)
+        dst_conn.execute("BEGIN IMMEDIATE")
+        if src_epoch is not None:
+            dst_conn.execute(
+                "INSERT OR REPLACE INTO acp_profile_epochs(profile_key, epoch) VALUES (?, ?)",
+                (key, src_epoch),
+            )
+        inserted_bindings = 0
+        for row in src_bindings:
+            inserted_bindings += dst_conn.execute(
+                "INSERT OR IGNORE INTO acp_session_bindings(profile_key, native_id, owner_id, epoch) "
+                "VALUES (?, ?, ?, ?)",
+                row,
+            ).rowcount
+        inserted_creds = 0
+        for row in src_creds:
+            inserted_creds += dst_conn.execute(
+                "INSERT OR IGNORE INTO acp_mcp_credentials"
+                "(profile_key, native_id, token, legacy_proof, replacement) "
+                "VALUES (?, ?, ?, ?, ?)",
+                row,
+            ).rowcount
+        dst_conn.commit()
+
+        # Post-commit readback verification
+        dst_epoch_row = dst_conn.execute(
+            "SELECT epoch FROM acp_profile_epochs WHERE profile_key=?",
+            (key,),
+        ).fetchone()
+        dst_epoch = str(dst_epoch_row[0]) if dst_epoch_row is not None else None
+        dst_bindings_count = int(
+            dst_conn.execute(
+                "SELECT COUNT(*) FROM acp_session_bindings WHERE profile_key=?",
+                (key,),
+            ).fetchone()[0]
+        )
+        dst_creds_count = int(
+            dst_conn.execute(
+                "SELECT COUNT(*) FROM acp_mcp_credentials WHERE profile_key=?",
+                (key,),
+            ).fetchone()[0]
+        )
+    finally:
+        dst_conn.close()
+
+    if src_epoch is not None and dst_epoch != src_epoch:
+        raise RuntimeError(
+            f"relay ACP epoch verification failed: expected {src_epoch!r}, found {dst_epoch!r}"
+        )
+    if dst_bindings_count < len(src_bindings):
+        raise RuntimeError(
+            f"relay ACP bindings verification failed: target {dst_bindings_count} < source {len(src_bindings)}"
+        )
+    if dst_creds_count < len(src_creds):
+        raise RuntimeError(
+            f"relay ACP credentials verification failed: target {dst_creds_count} < source {len(src_creds)}"
+        )
+
+    return {
+        "ok": True,
+        "profile_key": key,
+        "source_epoch": src_epoch,
+        "target_epoch": dst_epoch,
+        "source_bindings": len(src_bindings),
+        "target_bindings": dst_bindings_count,
+        "inserted_bindings": inserted_bindings,
+        "source_credentials": len(src_creds),
+        "target_credentials": dst_creds_count,
+        "inserted_credentials": inserted_creds,
+    }
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="ACP mux policy & relay state migration helper")
+    parser.add_argument("--migrate-relay-state", action="store_true")
+    parser.add_argument("--source-db", required=True)
+    parser.add_argument("--target-db", required=True)
+    parser.add_argument("--relay-home", required=True)
+    args = parser.parse_args(argv)
+    if not args.migrate_relay_state:
+        parser.error("specify --migrate-relay-state")
+    summary = migrate_relay_acp_state(args.source_db, args.target_db, args.relay_home)
+    print(json.dumps(summary, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

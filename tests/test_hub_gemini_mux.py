@@ -1218,3 +1218,91 @@ def test_deploy_unit_and_cutover_script_contracts():
     assert "14G -> MemoryHigh=11G" in dry.stdout
     assert "kesha-bot-vps.service:    UNTOUCHED" in dry.stdout
     assert "agy-acp-mux.service:      UNTOUCHED" in dry.stdout
+    assert "acp_session_bindings" in dry.stdout
+    assert "acp_profile_epochs" in dry.stdout
+
+
+@pytest.mark.asyncio
+async def test_p0_relay_acp_state_migration_preserves_bound_hub_session_resume(tmp_path, monkeypatch):
+    """P0-2 regression: reproduce 'Unbound ACP resume requires explicit new session' on
+    empty/stale-epoch .acp-mux-state.db, migrate relay state from source orchestra.db,
+    and verify live hub-relay AcpMux resumes the bound session with exact epoch & credential."""
+    from types import SimpleNamespace
+    import sqlite3
+    from app import db, native_requests
+    from app.acp_mux_policy import migrate_relay_acp_state
+
+    relay_home = tmp_path / "relay-home"
+    personal_home = tmp_path / "personal-home"
+    relay_home.mkdir(mode=0o700)
+    personal_home.mkdir(mode=0o700)
+    source_db = tmp_path / "orchestra.db"
+    target_db = relay_home / ".acp-mux-state.db"
+
+    # 1. Seed source orchestra.db with BOTH a bound Hub Gemini relay session and a personal OAuth session.
+    monkeypatch.setattr(db, "DB_PATH", source_db)
+    native_requests._schema_initialized.clear()
+    native_requests.schema()
+    relay_epoch = native_requests.profile_epoch(relay_home)
+    personal_epoch = native_requests.profile_epoch(personal_home)
+
+    relay_owner_stub = SimpleNamespace(home=relay_home, epoch=relay_epoch)
+    personal_owner_stub = SimpleNamespace(home=personal_home, epoch=personal_epoch)
+    relay_cred = native_requests.AcpMcpCredential("relay-token-secret-xyz", replacement=False)
+    personal_cred = native_requests.AcpMcpCredential("personal-token-secret-abc", replacement=False)
+
+    native_requests.bind_session(
+        relay_owner_stub, "native-hub-orch-1", "app-hub-orch-1", resume=False, mcp_credential=relay_cred,
+    )
+    native_requests.bind_session(
+        personal_owner_stub, "native-kesha-1", "app-kesha-1", resume=False, mcp_credential=personal_cred,
+    )
+
+    # 2. Simulate the broken first-cutover state: target .acp-mux-state.db started empty
+    #    and minted a DIFFERENT random epoch with 0 bindings!
+    monkeypatch.setattr(db, "DB_PATH", target_db)
+    native_requests._schema_initialized.clear()
+    native_requests.schema()
+    stale_target_epoch = native_requests.profile_epoch(relay_home)
+    assert stale_target_epoch != relay_epoch
+
+    stale_owner_stub = SimpleNamespace(home=relay_home, epoch=stale_target_epoch)
+    with pytest.raises(ValueError, match="Unbound ACP resume requires explicit new session"):
+        native_requests.bind_session(
+            stale_owner_stub, "native-hub-orch-1", "app-hub-orch-1", resume=True,
+        )
+
+    # 3. Run migrate_relay_acp_state (read-only from source_db -> target_db) and verify counts & idempotency.
+    summary = migrate_relay_acp_state(source_db, target_db, relay_home)
+    assert summary["ok"] is True
+    assert summary["source_epoch"] == relay_epoch
+    assert summary["target_epoch"] == relay_epoch
+    assert summary["source_bindings"] == 1
+    assert summary["target_bindings"] == 1
+    assert summary["source_credentials"] == 1
+    assert summary["target_credentials"] == 1
+
+    # Running a second time is 100% idempotent (0 new inserts, identical totals).
+    summary2 = migrate_relay_acp_state(source_db, target_db, relay_home)
+    assert summary2["inserted_bindings"] == 0
+    assert summary2["inserted_credentials"] == 0
+    assert summary2["target_bindings"] == 1
+    assert summary2["target_credentials"] == 1
+
+    # Personal OAuth rows MUST NOT leak into target .acp-mux-state.db!
+    with sqlite3.connect(target_db) as conn:
+        all_keys = {r[0] for r in conn.execute("SELECT profile_key FROM acp_session_bindings").fetchall()}
+        assert all_keys == {native_requests.profile_key(relay_home)}
+        assert native_requests.profile_key(personal_home) not in all_keys
+
+    # 4. After migration, resuming the bound Hub Gemini session against target_db SUCCEEDS
+    #    with exact persisted epoch AND exact persisted MCP credential!
+    native_requests._schema_initialized.clear()
+    migrated_epoch = native_requests.profile_epoch(relay_home)
+    assert migrated_epoch == relay_epoch
+    migrated_owner_stub = SimpleNamespace(home=relay_home, epoch=migrated_epoch)
+    cred_after = native_requests.acp_mcp_credential(
+        migrated_owner_stub, "native-hub-orch-1", "app-hub-orch-1",
+    )
+    assert cred_after.token == "relay-token-secret-xyz"
+    assert cred_after.replacement is False
