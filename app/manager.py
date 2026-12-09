@@ -15,7 +15,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from app.task_refs import task_ref as public_task_ref
 from app.session import AgentSession, AgentStatus
@@ -745,6 +745,10 @@ class SessionManager:
                              tg_topic: bool = False,
                              planned_initial_turn: bool = False,
                              initial_task_title: str = "",
+                             initial_delivery_id: str = "",
+                             auto_task_title: str = "",
+                             auto_task_priority: int = 2,
+                             auto_task_acceptance_command: str = "",
                              model_policy_override_reason: str = "",
                              model_reason: str = "", standalone: bool = False,
                              effort_override: str | None = None) -> AgentSession:
@@ -776,6 +780,10 @@ class SessionManager:
                 tg_topic=tg_topic,
                 planned_initial_turn=planned_initial_turn,
                 initial_task_title=initial_task_title,
+                initial_delivery_id=initial_delivery_id,
+                auto_task_title=auto_task_title,
+                auto_task_priority=auto_task_priority,
+                auto_task_acceptance_command=auto_task_acceptance_command,
                 model_policy_override_reason=model_policy_override_reason,
                 model_reason=model_reason,
                 standalone=standalone,
@@ -796,12 +804,18 @@ class SessionManager:
                              tg_topic: bool = False,
                              planned_initial_turn: bool = False,
                              initial_task_title: str = "",
+                             initial_delivery_id: str = "",
+                             auto_task_title: str = "",
+                             auto_task_priority: int = 2,
+                             auto_task_acceptance_command: str = "",
                              model_policy_override_reason: str = "",
                              model_reason: str = "",
                              standalone: bool = False,
                              effort_override: str | None = None) -> AgentSession:
         scope = scope.rstrip("/")
         cwd = cwd.rstrip("/")
+        if (task_id or "").strip() and (auto_task_title or "").strip():
+            raise ValueError("task_id and auto_task_title are mutually exclusive")
         model = resolve_model(model)
         if standalone and (parent_name or parent_id):
             raise ValueError("standalone sessions cannot have a parent")
@@ -918,6 +932,12 @@ class SessionManager:
             task_identity = await asyncio.to_thread(resolve_scoped_task_identity, scope, task_id)
             await asyncio.to_thread(_check_spawn_task_owner, task_identity, scope)
 
+        auto_title = (auto_task_title or "").strip()
+        should_allocate_task = (
+            (bool(auto_title) or (planned_initial_turn and not is_orch))
+            and not task_id
+        )
+
         # Резолв базовой ветки worktree по стратегии манифеста (DESIGN §10, B3).
         # Делаем ДО create_worktree, когда pipeline/role/parent_name уже определены.
         if use_worktree and repo_path:
@@ -926,15 +946,32 @@ class SessionManager:
             )
             await asyncio.to_thread(
                 preflight_worktree_layout, repo_path, name, task_id, base_branch,
-                allocating_task=planned_initial_turn and not task_id and not is_orch,
+                allocating_task=should_allocate_task,
             )
 
         allocated_task_id = None
-        if planned_initial_turn and not task_id and not is_orch:
+        if should_allocate_task:
             from app.tm import create_task_for_scope, resolve_scoped_task_identity
+            task_request_key = (
+                f"spawn:{initial_delivery_id.strip()}"
+                if initial_delivery_id and initial_delivery_id.strip()
+                else ""
+            )
+            task_title = (
+                auto_title
+                or initial_task_title.strip()
+                or description.strip()
+                or f"Work for {name}"
+            )
+            create_kwargs: dict[str, Any] = {}
+            if auto_task_priority != 2:
+                create_kwargs["priority"] = auto_task_priority
+            if (auto_task_acceptance_command or "").strip():
+                create_kwargs["acceptance_command"] = auto_task_acceptance_command.strip()
+            if task_request_key:
+                create_kwargs["request_key"] = task_request_key
             created = await asyncio.to_thread(
-                create_task_for_scope, scope,
-                initial_task_title.strip() or description.strip() or f"Work for {name}",
+                create_task_for_scope, scope, task_title, **create_kwargs,
             )
             task_identity = await asyncio.to_thread(
                 resolve_scoped_task_identity, scope, created.get("par") or str(created["par_number"]),
@@ -976,6 +1013,7 @@ class SessionManager:
         session._spawn_warning = ""
         session._spawn_repo_path = spawn_repo_path
         session._spawn_git_common_dir = spawn_git_common_dir
+        session._auto_created_task = allocated_task_id is not None
 
         prepared_worktree = None
 

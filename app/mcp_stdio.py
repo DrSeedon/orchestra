@@ -111,36 +111,28 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
-    "spawn_worker": "Spawn an isolated worktree worker. Follow model routing, use an existing task_id, "
-                    "pass owned_dirs as a native array of strings and reuse delivery_id and inputs after an ambiguous response. Quota may hold delivery.",
-    "send_message": "Trigger an agent turn. Omit optional UUID delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. Retry ambiguous sends with the same delivery_id and inputs. "
-                    "Quota holds are durable. kind=blocked|out_of_scope|false_premise requests a decision.",
-    "search_logs": "Search project conversation by case-insensitive regex, dates (YYYY-MM-DD) and optional "
-                   "kinds. Use get_log_context on hits. Narrow dates if scan_truncated.",
+    "spawn_worker": "Spawn isolated worktree worker. Follow model routing; pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id.",
+    "send_message": "Trigger agent turn. Omit UUID delivery_id normally; retry ambiguous sends with same delivery_id. Quota holds durable. kind=blocked|out_of_scope|false_premise.",
+    "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
     "list_orchestrators": "List all orchestrators across projects.",
+    "list_agents": "List orchestrators and workers in project.",
     "get_worker_info": "Get worker status, model, task_id, description, context and prompt.",
-    "worker_wip": "Show worker's uncommitted files and unmerged commits. Empty base_ref uses persisted base.",
-    "kill_worker": "Stop and archive a worker. Blocked by uncommitted/unmerged work unless force=True.",
-    "change_worker_model": "Change an idle worker's model preserving dialog (clean_handoff=True starts fresh after failure). "
-                           "Follow model routing; local luna needs model_reason.",
-    "restart_orchestra": "Orchestra-orchestrator only. Arm restart once all agents are idle, then wake on startup. "
-                         "cancel=True disarms; force=True is for deadlocks only.",
-    "send_file": "Queue a local file for durable Telegram delivery. Retry ambiguous outcomes with the same "
-                 "event_id and inputs. as_document forces document delivery.",
-    "send_files": "Queue local files for durable Telegram album delivery. Retry ambiguous outcomes with the "
-                  "same event_id and inputs. Mixed or long albums split automatically.",
-    "notify_user": "Orchestrators only. Tag the user once at turn end after a durable result, only for "
-                   "a decision, incident, reversal or plan change. Skip if the user wrote in the last 10 min.",
-    "merge_worker": "Squash a worker branch durably. Pass the exact expected_head from worker_wip and an "
-                    "acceptance_note. Resume with operation_id. Let STILL RUNNING wake you automatically.",
-    "task_create": "Create a task in the caller's project by default. Price uses exact currency units. "
-                   "Lifecycle status is platform-owned. Retry with the same request_key and inputs.",
-    "task_update": "Update supplied task fields. Tags replace the full list. Lifecycle status is platform-owned. "
-                   "Acceptance command changes are orchestrator-only.",
-    "task_list": "List project tasks and their source. Comma-separated project tags match any tag.",
-    "task_get": "Get task details by par. Optional project from task_list overrides scope.",
-    "bg_create": "Create a durable run, timer, file, command, ssh, cron or cron_command job. "
-                 "Returns a receipt. The target wakes on trigger. Describe for progress and timeout options.",
+    "get_worker_logs": "Get recent logs from a worker.",
+    "get_log_context": "Fetch messages around a log_id from search_logs.",
+    "update_progress": "Update progress: percent 0-100 and short status.",
+    "worker_wip": "Show uncommitted files and unmerged commits (empty base_ref uses persisted base).",
+    "kill_worker": "Stop and archive a worker. Blocked by dirty/unmerged work unless force=True.",
+    "change_worker_model": "Change idle worker model keeping dialog (clean_handoff=True starts fresh). Local luna needs model_reason.",
+    "restart_orchestra": "Orchestra-orchestrator only. Arm restart when idle; cancel=True disarms; force=True deadlocks only.",
+    "send_file": "Queue local file for Telegram delivery. Retry ambiguous sends with same event_id. as_document forces doc.",
+    "send_files": "Queue local files for Telegram album. Retry ambiguous sends with same event_id. Auto-splits mixed/long.",
+    "notify_user": "Orchestrators only. Tag user once at turn end for decision/incident/reversal/plan change; skip if active <10m.",
+    "merge_worker": "Squash worker branch durably with exact expected_head and acceptance_note. auto_archive=True archives on SUCCEEDED; STILL RUNNING wakes you.",
+    "task_create": "Create task in project. Price in exact currency; lifecycle status platform-owned. Retry with same request_key.",
+    "task_update": "Update task fields (tags replace list). Lifecycle status platform-owned; acceptance_command orchestrator-only.",
+    "task_list": "List project tasks and source. Comma tags match any.",
+    "task_get": "Get task by par. Optional project overrides scope.",
+    "bg_create": "Create durable run/timer/file/command/ssh/cron job; target wakes on trigger. Describe for options.",
 }
 
 
@@ -322,9 +314,8 @@ class OrchestraMCP(FastMCP):
             visible |= _META_ORCHESTRA_TOOLS
             descriptions = {
                 **_COMPACT_TOOL_DESCRIPTIONS,
-                "orchestra_tool_call": "Call an Orchestra tool. Use orchestra_tool_describe for full "
-                                       "tool guidance and input schemas. Available deferred tools: "
-                                       + ", ".join(deferred) + ".",
+                "orchestra_tool_call": "Call deferred Orchestra tool (use orchestra_tool_describe for schema). "
+                                       "Deferred: " + ", ".join(deferred) + ".",
             }
         return [
             tool.model_copy(update={"description": descriptions[tool.name]})
@@ -1368,13 +1359,23 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        tg_topic: bool = False,
                        delivery_id: str = "",
                        disabled_tools: list[str] | None = None,
-                       model_reason: str = "") -> str:
-    """Spawn a worker in an isolated git worktree. model is required: follow your model-routing rules. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Local agy-hydrogen and agy-flash serve one-shot VPS tasks. Use agy-sonnet or agy-opus for complex work while 3p-weekly usage is below 70%. Local Antigravity work is event-driven. Protected local luna retains its reason requirement. If the selected route is unavailable, report the blocker or wait; no native, model or API fallback. task_id must be an existing task_create reference, exclusively bound to this worker; invalid/busy ids reject the spawn. Empty base_branch uses pipeline parent/main strategy; ambiguity requires an explicit local branch. mcp_servers is a JSON object merged with defaults, excluding the orchestra key; survives restart. owned_dirs is a native array of strings (legacy JSON strings accepted) for advisory work areas, not an edit allowlist; overlaps are allowed. disabled_tools lists exact Orchestra names, adds to role bans and persists. tg_topic enables a dedicated Telegram topic. delivery_id is a UUID and preserves initial-delivery identity: if the outcome is ambiguous, repeat the same spawn_worker call with the same delivery_id and inputs. The existing worker and task receipt are returned without a duplicate. A closed quota gate refuses creation before worktree/session/task allocation. If the gate closes after creation, the initial task is held durably until it opens."""
+                       model_reason: str = "",
+                       auto_task_title: str = "",
+                       auto_task_priority: int = 2,
+                       auto_task_acceptance_command: str = "") -> str:
+    """Spawn a worker in an isolated git worktree. model is required: follow your model-routing rules. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Local agy-hydrogen and agy-flash serve one-shot VPS tasks. Use agy-sonnet or agy-opus for complex work while 3p-weekly usage is below 70%. Local Antigravity work is event-driven. Protected local luna retains its reason requirement. If the selected route is unavailable, report the blocker or wait; no native, model or API fallback. task_id must be an existing task_create reference, exclusively bound to this worker; invalid/busy ids reject the spawn. Alternatively pass auto_task_title (mutually exclusive with task_id; optional auto_task_priority 0-3 and orchestrator-only auto_task_acceptance_command) to create and bind a task atomically after admission/quota/conflict checks, idempotent on delivery_id. Empty base_branch uses pipeline parent/main strategy; ambiguity requires an explicit local branch. mcp_servers is a JSON object merged with defaults, excluding the orchestra key; survives restart. owned_dirs is a native array of strings (legacy JSON strings accepted) for advisory work areas, not an edit allowlist; overlaps are allowed. disabled_tools lists exact Orchestra names, adds to role bans and persists. tg_topic enables a dedicated Telegram topic. delivery_id is a UUID and preserves initial-delivery identity: if the outcome is ambiguous, repeat the same spawn_worker call with the same delivery_id and inputs. The existing worker and task receipt are returned without a duplicate. A closed quota gate refuses creation before worktree/session/task allocation. If the gate closes after creation, the initial task is held durably until it opens."""
     if not model:
         raise ApiToolError(
             code="invalid_argument",
             message="model is required; choose it by the <model-routing> block in your prompt",
             details={"field": "model"},
+        )
+    if (task_id or "").strip() and (auto_task_title or "").strip():
+        raise ApiToolError(
+            code="invalid_argument",
+            message="task_id and auto_task_title are mutually exclusive",
+            status=400,
+            details={"fields": ["task_id", "auto_task_title"]},
         )
     from app.models import validate_model_reason, HUB_SOL_ONLY_RULE
 
@@ -1426,6 +1427,16 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         body["owned_dirs"] = _owned_dirs_array(owned_dirs)
     if task_id:
         body["task_id"] = task_id
+    auto_title = (auto_task_title or "").strip()
+    if auto_title:
+        body["auto_task_title"] = auto_title
+        body["auto_task_priority"] = auto_task_priority
+    elif auto_task_priority != 2 and not task_id:
+        body["auto_task_priority"] = auto_task_priority
+    if not task_id:
+        auto_cmd = _acceptance_command_from_caller(auto_task_acceptance_command)
+        if auto_cmd:
+            body["auto_task_acceptance_command"] = auto_cmd
     if description:
         body["description"] = description
     if tg_topic:
@@ -1513,6 +1524,8 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         out += f"\n⚠️ {result['spawn_warning']}"
     if isinstance(result, dict) and isinstance(result.get("task"), dict):
         out += f"\nTask: #{result['task'].get('ref') or result['task'].get('par_number')} [{result['task'].get('status')}]"
+    elif isinstance(result, dict) and result.get("task_id"):
+        out += f"\nTask: {result['task_id']}"
     return out
 
 
@@ -1962,18 +1975,19 @@ def _cache_pill(s: dict) -> str:
 
 
 @mcp.tool()
-async def list_agents() -> str:
-    """List all agents in your project (orchestrators and workers)."""
+async def list_agents(scope: str = "") -> str:
+    """List all agents in your project (orchestrators and workers). Optional scope (Orchestra-orchestrator only)."""
+    target_scope = (scope or "").strip() or SCOPE
     requests: dict[str, asyncio.Task] = {
         "sessions": asyncio.create_task(
-            _api("GET", "/api/sessions", params={"scope": SCOPE} if SCOPE else None)
+            _api("GET", "/api/sessions", params={"scope": target_scope} if target_scope else None)
         ),
         "icons": asyncio.create_task(_api("GET", "/api/role-icons")),
     }
     if ROLE in _ORCH_ROLES:
         requests["tasks"] = asyncio.create_task(
             _api(
-                "GET", "/api/tm/tasks", params={"project": SCOPE} if SCOPE else None,
+                "GET", "/api/tm/tasks", params={"project": target_scope} if target_scope else None,
             )
         )
     results = await asyncio.gather(*requests.values(), return_exceptions=True)
@@ -2191,11 +2205,12 @@ def _compact_log_payload(value: Any, *, budget: int | None = None) -> Any:
 
 
 @mcp.tool()
-async def get_worker_logs(name: str, limit: int = 20) -> str:
-    """Get recent logs from a worker."""
+async def get_worker_logs(name: str, limit: int = 20, scope: str = "") -> str:
+    """Get recent logs from a worker. Optional scope (Orchestra-orchestrator only)."""
+    target_scope = (scope or "").strip() or SCOPE
     logs = await _api(
         "GET", f"/api/sessions/{name}/logs",
-        params={"scope": SCOPE, "after_id": 0, "limit": limit},
+        params={"scope": target_scope, "after_id": 0, "limit": limit},
     )
     if isinstance(logs, dict) and logs.get("error"):
         return f"Error: {logs['error']}"
@@ -2266,12 +2281,13 @@ async def get_log_context(log_id: int, project: str = "", all_projects: bool = F
 
 
 @mcp.tool()
-async def compact_worker(name: str) -> str:
+async def compact_worker(name: str, scope: str = "") -> str:
     """Manually compact an idle worker's context. Codex compacts natively in the same thread;
     Claude creates a summary, reconnects fresh, and retains that handoff. This is a manual escape
-    hatch, not the auto-compact policy. Returns the runtime result; may take several minutes."""
+    hatch, not the auto-compact policy. Optional scope (Orchestra-orchestrator only). Returns the runtime result; may take several minutes."""
+    target_scope = (scope or "").strip() or SCOPE
     # Native compact has one 600s backend budget; leave time to drain its response.
-    result = await _api("POST", f"/api/sessions/{name}/compact", json={"scope": SCOPE}, timeout=660)
+    result = await _api("POST", f"/api/sessions/{name}/compact", json={"scope": target_scope}, timeout=660)
     if isinstance(result, dict) and result.get("error"):
         return f"Compact failed: {result['error']}"
     if isinstance(result, dict) and result.get("ok"):
@@ -2355,15 +2371,17 @@ async def restart_orchestra(reason: str = "", force: bool = False, cancel: bool 
 
 
 @mcp.tool()
-async def kill_worker(name: str, force: bool = False) -> str:
-    """Stop and archive a worker. Blocked if worker has uncommitted changes or unmerged commits — pass force=True to override."""
+async def kill_worker(name: str, force: bool = False, scope: str = "") -> str:
+    """Stop and archive a worker. Blocked if worker has uncommitted changes or unmerged commits — pass force=True to override. Optional scope (Orchestra-orchestrator only)."""
+    target_scope = (scope or "").strip() or SCOPE
     try:
         result = await _api("DELETE", f"/api/sessions/{name}", timeout=90,
-                            params={"scope": SCOPE, "force": str(force).lower()})
+                            params={"scope": target_scope, "force": str(force).lower()})
     except ApiToolError as error:
         if error.outcome_unknown or error.details.get("request_not_sent"):
+            scope_arg = f", scope={json.dumps(scope.strip())}" if (scope or "").strip() else ""
             check = (
-                f"Call get_worker_info(name={json.dumps(name)}) in this scope. "
+                f"Call get_worker_info(name={json.dumps(name)}{scope_arg}) in this scope. "
                 "A 404 means no active worker by that name. If present, recheck status "
                 "and identity before retrying archive."
             )
@@ -2377,9 +2395,10 @@ async def kill_worker(name: str, force: bool = False) -> str:
 
 
 @mcp.tool()
-async def stop_worker(name: str) -> str:
-    """Interrupt a worker and set it to idle. Worktree and session are preserved — can be resumed later with send_message."""
-    result = await _api("POST", f"/api/sessions/{name}/stop", json={"scope": SCOPE})
+async def stop_worker(name: str, scope: str = "") -> str:
+    """Interrupt a worker and set it to idle. Worktree and session are preserved — can be resumed later with send_message. Optional scope (Orchestra-orchestrator only)."""
+    target_scope = (scope or "").strip() or SCOPE
+    result = await _api("POST", f"/api/sessions/{name}/stop", json={"scope": target_scope})
     if isinstance(result, dict) and result.get("error"):
         return f"Stop failed: {result['error']}"
     return f"Worker '{name}' interrupted and set to idle."
@@ -2687,11 +2706,11 @@ async def update_checklist(
 
 
 @mcp.tool()
-async def change_worker_model(name: str, model: str, model_reason: str = "", clean_handoff: bool = False) -> str:
+async def change_worker_model(name: str, model: str, model_reason: str = "", clean_handoff: bool = False, scope: str = "") -> str:
     """Change an idle worker's model while preserving its dialog. Within one runtime the
     native session continues. clean_handoff=True (automatic after a failed turn) starts fresh with task, git state and deterministic failure only. Otherwise, between runtimes recent chat history is handed off
     (chat_history_v1); a refused transfer returns an error. Refused while the worker is
-    running or compacting. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. No native, model or API fallback."""
+    running or compacting. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a Multicast project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
     from app.models import validate_model_reason, HUB_SOL_ONLY_RULE, resolve_model
 
     try:
@@ -2700,7 +2719,8 @@ async def change_worker_model(name: str, model: str, model_reason: str = "", cle
     except ValueError as exc:
         raise ApiToolError(code=HUB_SOL_ONLY_RULE, message=str(exc),
                            details={"field": "model"}) from exc
-    body = {"scope": SCOPE, "model": model, "via": "mcp"}
+    target_scope = (scope or "").strip() or SCOPE
+    body = {"scope": target_scope, "model": model, "via": "mcp"}
     if clean_handoff:
         body["clean_handoff"] = True
     if model_reason:
@@ -2794,7 +2814,7 @@ def _compact_merge_result(result: dict[str, Any]) -> dict[str, Any]:
 
     compact = {key: result[key] for key in (
         "schema_version", "operation_id", "operation_state", "retryable", "commit_point",
-        "next_action", "completion", "progress", "is_terminal", "is_failure",
+        "next_action", "completion", "progress", "is_terminal", "is_failure", "archive",
     ) if key in result}
     compact["git"] = {key: git[key] for key in (
         "status", "target_branch", "target_after", "worker_branch", "commits_merged",
@@ -2898,9 +2918,18 @@ def _merge_tool_result_full(result: dict[str, Any]) -> CallToolResult:
             str(warning.get("message") or warning.get("code") or "")
             for warning in warnings if isinstance(warning, dict)
         )
+        archive = result.get("archive") if isinstance(result.get("archive"), dict) else None
+        archive_note = ""
+        if archive:
+            arch_status = str(archive.get("status") or "").upper()
+            if arch_status == "ARCHIVED":
+                archive_note = " Worker archived."
+            elif arch_status:
+                arch_err = _safe_response_text(str(archive.get("error") or "archive failed"))
+                archive_note = f" Archive {arch_status}: {arch_err}"
         text = (
             f"Merged {count} commit{'s' if count != 1 else ''} from branch {branch}. "
-            f"Operation {operation_id}: SUCCEEDED.{drift}"
+            f"Operation {operation_id}: SUCCEEDED.{drift}{archive_note}"
             + (f" Next: {action_message}" if action.get("code") == "ARCHIVE_COMPLETED_HUB_WORKER" else "")
             + (
                 f" WARNINGS (the merge itself needs no retry): {_safe_response_text(notes)}"
@@ -3032,8 +3061,9 @@ async def merge_worker(
     acceptance_note: str = "",
     task_id: str = "",
     verbose: bool = False,
+    auto_archive: bool = False,
 ) -> CallToolResult:
-    """Durably squash a worker branch; waits for outcome. A slow STILL RUNNING result supplies a background wake: end the turn or do independent work, do not poll. Follow receipt recovery instructions; FAILED/PARTIAL/UNKNOWN require investigation. operation_id resumes that operation; branch drift is refused and needs a new operation. Before new work inspect worker_wip and pass its exact expected_head plus acceptance_note (acceptance decision and reason for absent model review); no separate attestation required. Verify the landed target afterward. The default receipt is compact; verbose=true returns full gate output and durable detail. Acceptance needs a full 40-character SHA and a meaningful note of at least 15 characters. waive_diff_budget is orchestrator-only and recorded in the result. task_outcome selects complete/continue; next_task_id preserves lifecycle handoff. On a taskless adhoc branch, task_id promotes committed work to the named task before merging; omitting task_id refuses a strict task-lifecycle merge."""
+    """Durably squash a worker branch; waits for outcome. A slow STILL RUNNING result supplies a background wake: end the turn or do independent work, do not poll. Follow receipt recovery instructions; FAILED/PARTIAL/UNKNOWN require investigation. operation_id resumes that operation; branch drift is refused and needs a new operation. Before new work inspect worker_wip and pass its exact expected_head plus acceptance_note (acceptance decision and reason for absent model review); no separate attestation required. Verify the landed target afterward. The default receipt is compact; verbose=true returns full gate output and durable detail. Acceptance needs a full 40-character SHA and a meaningful note of at least 15 characters. waive_diff_budget is orchestrator-only and recorded in the result. task_outcome selects complete/continue; next_task_id preserves lifecycle handoff. auto_archive=True archives the worker post-commit strictly on SUCCEEDED (rejected with next_task_id or task_outcome='continue'; non-fatal if archive fails). On a taskless adhoc branch, task_id promotes committed work to the named task before merging; omitting task_id refuses a strict task-lifecycle merge."""
     def render(result: dict[str, Any]) -> CallToolResult:
         return _merge_tool_result(result, verbose=True) if verbose else _merge_tool_result(result)
 
@@ -3120,6 +3150,8 @@ async def merge_worker(
         body["expected_head"] = expected_head
     if acceptance_note:
         body["acceptance_note"] = acceptance_note
+    if auto_archive:
+        body["auto_archive"] = True
     if merge_schema_version is not None:
         body["merge_schema_version"] = merge_schema_version
         body["task_outcome"] = task_outcome
@@ -3526,9 +3558,10 @@ async def set_worker_owned_dirs(name: str, owned_dirs: list[str] | str | None = 
 
 
 @mcp.tool()
-async def get_worker_info(name: str) -> str:
-    """Get full worker info including system_prompt, description, model, status, context, task_id."""
-    result = await _api("GET", f"/api/sessions/{name}", params={"scope": SCOPE})
+async def get_worker_info(name: str, scope: str = "") -> str:
+    """Get full worker info including system_prompt, description, model, status, context, task_id. Optional scope (Orchestra-orchestrator only)."""
+    target_scope = (scope or "").strip() or SCOPE
+    result = await _api("GET", f"/api/sessions/{name}", params={"scope": target_scope})
     if isinstance(result, dict) and result.get("error"):
         return f"Error: {result['error']}"
     if isinstance(result, dict):

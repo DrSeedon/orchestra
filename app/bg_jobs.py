@@ -1026,6 +1026,7 @@ class BgJobManager:
                         output = json.dumps({
                             "operation_id": operation_id, "operation_state": state,
                             "git": result.get("git"),
+                            **({"archive": result["archive"]} if "archive" in result else {}),
                             "error": result.get("error"), "next_action": result.get("next_action"),
                         }, ensure_ascii=False)
                         bg_update_output(job_id, output)
