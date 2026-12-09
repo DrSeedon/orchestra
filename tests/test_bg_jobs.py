@@ -48,7 +48,7 @@ def mgr_mock(monkeypatch, db):
     # #82: пробуждение идёт по неизменяемому id, а не по имени.
     m.ensure_loaded_by_id = AsyncMock(return_value=sess)
 
-    async def deliver(_session_id, message, *, provenance):
+    async def deliver(_session_id, message, *, provenance, **_kwargs):
         assert isinstance(provenance, MessageProvenance)
         assert provenance.senders
         await sess.send(message)
@@ -1584,7 +1584,7 @@ async def test_t2_385_real_bg_result_uses_immutable_provenance_through_history(
             assert session_id == session.id
             return session
 
-        async def send(self, session_id, message, *, provenance):
+        async def send(self, session_id, message, *, provenance, **_kwargs):
             assert session_id == session.id
             assert provenance is message.provenance
             deliveries.append(message)
@@ -1719,7 +1719,7 @@ async def test_t2_385_running_bg_delivery_logs_provenance_once_then_queues_text(
             assert session_id == session.id
             return session
 
-        async def send(self, session_id, message, *, provenance):
+        async def send(self, session_id, message, *, provenance, **_kwargs):
             assert session_id == session.id
             assert provenance is message.provenance
             deliveries.append(message)
@@ -1810,7 +1810,7 @@ def _v886_setup(job_type, extra_active=False):
         async def ensure_loaded_by_id(self, sid):
             return session
 
-        async def send(self, sid, message, *, provenance):
+        async def send(self, sid, message, *, provenance, **_kwargs):
             sent.append(message)
 
     jobs = BgJobManager()
@@ -1882,7 +1882,7 @@ async def test_v915_restart_stops_orphaned_run_process_and_reports_honestly(db):
         async def ensure_loaded_by_id(self, sid):
             return session
 
-        async def send(self, sid, message, *, provenance):
+        async def send(self, sid, message, *, provenance, **_kwargs):
             sent.append(message)
 
     old = BgJobManager()
