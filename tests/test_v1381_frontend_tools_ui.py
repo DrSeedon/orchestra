@@ -401,6 +401,20 @@ def test_v1381_tool_cards_in_browser_full_and_compact(dashboard_browser: Browser
             );
         }""")
 
+        # V-1403: outgoing send_message stays directly visible outside collapsed noise groups
+        send_card = page.locator('[data-tool-use-id="v1381-send"]')
+        expect(send_card).to_be_visible()
+        send_text = send_card.inner_text()
+        assert "default_api:" not in send_text
+        assert "mcp_orchestra_" not in send_text
+        assert "Orchestra-orchestrator" in send_text
+
+        # V-1403: ordinary tools collapse by default; expand activity groups & step rows to inspect full/compact cards
+        for toggle in page.locator("#chat .t3-activity-toggle").all():
+            toggle.click()
+        for step_btn in page.locator("#chat .t3-step-header").all():
+            step_btn.click()
+
         restart_card = page.locator('[data-tool-use-id="v1381-restart"]')
         expect(restart_card).to_be_visible()
         restart_text = restart_card.inner_text()
@@ -415,13 +429,8 @@ def test_v1381_tool_cards_in_browser_full_and_compact(dashboard_browser: Browser
             assert "true" in restart_text
             assert "arguments" not in restart_card.locator(".orchestra-tool-fields").inner_text()
 
-        send_card = page.locator('[data-tool-use-id="v1381-send"]')
-        send_text = send_card.inner_text()
-        assert "default_api:" not in send_text
-        assert "mcp_orchestra_" not in send_text
-        assert "Orchestra-orchestrator" in send_text
-
         generic_card = page.locator('[data-tool-use-id="v1381-generic"]')
+        expect(generic_card).to_be_visible()
         generic_text = generic_card.inner_text()
         assert generic_text.count("List running tasks") == 1
         assert "toolSummary" not in generic_text

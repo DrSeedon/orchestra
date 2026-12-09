@@ -1,0 +1,506 @@
+/* T3 Code-style chat activity noise collapse & compact inter-agent rows (V-1403).
+ * Auto-injected once by chat.js when not already linked in dashboard.html.
+ * Uses Orchestra design-system tokens (--ink-*, --surface*, --border*, --accent*, --ok*, --danger*)
+ * with dark-winter compatible translucent fills so it harmonizes with both default and winter themes.
+ */
+
+/* ── Collapsed / Expanded Technical Activity Group ───────────────────────────── */
+.t3-activity-group {
+    margin: 6px 0 10px 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    max-width: 100%;
+    min-width: 0;
+}
+
+.t3-activity-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 6px 2px 7px 2px;
+    margin: 0;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    color: var(--ink-faint, #8595ab);
+    font-family: var(--font-sans, Inter, system-ui, sans-serif);
+    font-size: 13px;
+    line-height: 1.4;
+    font-weight: 450;
+    text-align: left;
+    cursor: pointer;
+    transition: color 140ms ease, border-color 140ms ease;
+    user-select: none;
+}
+
+.t3-activity-toggle:hover {
+    color: var(--ink, #e2e8f0);
+    border-bottom-color: rgba(148, 163, 184, 0.24);
+}
+
+.t3-activity-toggle:focus-visible {
+    outline: 1px solid var(--accent-alt, #38bdf8);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.t3-activity-group[data-expanded="1"] > .t3-activity-toggle {
+    color: var(--ink-soft, #cbd5e1);
+    border-bottom-color: rgba(148, 163, 184, 0.18);
+}
+
+.t3-activity-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.t3-activity-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.t3-activity-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--model-luna, #2dd4bf);
+    box-shadow: 0 0 8px rgba(45, 212, 191, 0.65);
+    flex: none;
+    animation: t3-pulse 1.5s ease-in-out infinite;
+}
+
+.t3-activity-live-dot[hidden] {
+    display: none;
+}
+
+@keyframes t3-pulse {
+    0%, 100% { opacity: 0.45; transform: scale(0.88); }
+    50% { opacity: 1; transform: scale(1.1); }
+}
+
+.t3-activity-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex: none;
+    color: currentColor;
+    opacity: 0.72;
+    transition: transform 160ms ease, opacity 140ms ease;
+}
+
+.t3-activity-group[data-expanded="1"] > .t3-activity-toggle .t3-activity-chevron {
+    transform: rotate(90deg);
+    opacity: 0.92;
+}
+
+.t3-activity-time {
+    font-size: 11.5px;
+    color: var(--ink-faintest, #6b7c93);
+    font-weight: 400;
+    flex: none;
+    white-space: nowrap;
+}
+
+.t3-activity-time:empty {
+    display: none;
+}
+
+/* ── Expanded Steps List ─────────────────────────────────────────────────────── */
+.t3-activity-body {
+    padding: 6px 0 4px 0;
+}
+
+.t3-activity-body[hidden] {
+    display: none;
+}
+
+.t3-activity-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.t3-activity-raw-store[hidden] {
+    display: none;
+}
+
+.t3-step-row {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.t3-step-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 6px;
+    margin: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-muted, #94a3b8);
+    font-family: var(--font-sans, Inter, system-ui, sans-serif);
+    font-size: 12.75px;
+    line-height: 1.4;
+    text-align: left;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+}
+
+.t3-step-header:hover {
+    background: rgba(148, 163, 184, 0.08);
+    color: var(--ink, #e2e8f0);
+}
+
+.t3-step-header:focus-visible {
+    outline: 1px solid var(--accent-alt, #38bdf8);
+    outline-offset: 1px;
+}
+
+.t3-step-row[data-step-open="1"] > .t3-step-header {
+    color: var(--ink, #e2e8f0);
+    background: rgba(148, 163, 184, 0.06);
+}
+
+.t3-step-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    flex: none;
+    color: var(--ink-faint, #8595ab);
+}
+
+.t3-step-header:hover .t3-step-icon,
+.t3-step-row[data-step-open="1"] > .t3-step-header .t3-step-icon {
+    color: var(--ink-soft, #cbd5e1);
+}
+
+.t3-step-title {
+    font-weight: 450;
+    color: inherit;
+    flex: none;
+    white-space: nowrap;
+}
+
+.t3-step-preview {
+    color: var(--ink-faintest, #6b7c93);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.t3-step-row[data-step-kind="thinking"] .t3-step-preview {
+    font-family: var(--font-sans, Inter, system-ui, sans-serif);
+    font-style: italic;
+}
+
+.t3-step-preview:empty {
+    display: none;
+}
+
+.t3-step-spacer {
+    flex: 1 1 auto;
+}
+
+.t3-step-status {
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--ink-faintest, #6b7c93);
+    flex: none;
+    white-space: nowrap;
+}
+
+.t3-step-status.is-ok {
+    color: var(--ok-soft, #4ade80);
+    opacity: 0.85;
+}
+
+.t3-step-status.is-error {
+    color: var(--danger-soft, #f87171);
+}
+
+.t3-step-status.is-live {
+    color: var(--model-luna, #2dd4bf);
+}
+
+.t3-step-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 13px;
+    height: 13px;
+    flex: none;
+    opacity: 0.55;
+    transition: transform 150ms ease, opacity 120ms ease;
+}
+
+.t3-step-header:hover .t3-step-chevron {
+    opacity: 0.9;
+}
+
+.t3-step-row[data-step-open="1"] > .t3-step-header .t3-step-chevron {
+    transform: rotate(90deg);
+    opacity: 0.9;
+}
+
+.t3-step-details {
+    margin: 4px 0 8px 20px;
+    padding: 4px 0 4px 10px;
+    border-left: 1px solid rgba(148, 163, 184, 0.18);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    max-width: calc(100% - 20px);
+}
+
+.t3-step-details[hidden] {
+    display: none;
+}
+
+.t3-step-details > .chat-tool,
+.t3-step-details > .codex-activity-card {
+    margin: 0;
+}
+
+/* ── Compact Collapsible Inter-Agent Rows (NEVER collapsed into noise group!) ── */
+.t3-inter-agent {
+    position: relative;
+    margin: 6px 0;
+    border-radius: var(--r-md, 8px);
+    border: 1px solid rgba(148, 163, 184, 0.15);
+    border-left: 2px solid var(--ia-accent, #38bdf8);
+    background: rgba(15, 23, 42, 0.44);
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    transition: border-color 140ms ease, background 140ms ease;
+}
+
+.t3-inter-agent:hover {
+    border-color: rgba(148, 163, 184, 0.26);
+    border-left-color: var(--ia-accent, #38bdf8);
+    background: rgba(15, 23, 42, 0.58);
+}
+
+.t3-inter-agent.t3-ia-out {
+    --ia-accent: var(--accent-violet, #a78bfa);
+    border-color: rgba(167, 139, 250, 0.16);
+    border-left-color: var(--ia-accent);
+}
+
+.t3-inter-agent.t3-ia-spawn {
+    --ia-accent: var(--model-luna, #2dd4bf);
+    border-color: rgba(45, 212, 191, 0.18);
+    border-left-color: var(--ia-accent);
+}
+
+.t3-ia-header {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 6px 10px;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink-body, #cbd5e1);
+    font-family: var(--font-sans, Inter, system-ui, sans-serif);
+    font-size: 12.5px;
+    line-height: 1.35;
+    text-align: left;
+    cursor: pointer;
+    min-width: 0;
+}
+
+.t3-ia-header:focus-visible {
+    outline: 1px solid var(--ia-accent, #38bdf8);
+    outline-offset: -1px;
+}
+
+.t3-ia-header > .ds-model,
+.t3-ia-header > .ds-chip {
+    flex: none;
+    max-width: none;
+}
+
+.t3-inter-agent .codex-tool-state {
+    position: static;
+    top: auto;
+    right: auto;
+    padding: 0 6px;
+    font-size: 10px;
+    line-height: 16px;
+    letter-spacing: 0.03em;
+    text-transform: lowercase;
+}
+
+.t3-inter-agent .codex-tool-state:empty {
+    display: none;
+}
+
+.t3-ia-dir {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    color: var(--ia-accent, #38bdf8);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+}
+
+.t3-ia-dir-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--ia-accent, #2dd4bf) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ia-accent, #2dd4bf) 28%, transparent);
+    font-size: 10px;
+    line-height: 16px;
+    font-weight: 600;
+    text-transform: lowercase;
+}
+
+.t3-ia-peer {
+    font-weight: 600;
+    color: var(--ink-strong, #f1f5f9);
+    flex: none;
+    white-space: nowrap;
+}
+
+.t3-ia-sep {
+    color: var(--ink-faintest, #6b7c93);
+    flex: none;
+    user-select: none;
+}
+
+.t3-ia-preview {
+    color: var(--ink-muted, #94a3b8);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.t3-ia-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    margin-left: 6px;
+}
+
+.t3-ia-status {
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--ink-faint, #8595ab);
+    white-space: nowrap;
+}
+
+.t3-ia-status.is-ok {
+    color: var(--ok-soft, #4ade80);
+}
+
+.t3-ia-status.is-error {
+    color: var(--danger-soft, #f87171);
+}
+
+.t3-ia-time {
+    font-size: 10.5px;
+    color: var(--ink-faintest, #6b7c93);
+    white-space: nowrap;
+}
+
+.t3-ia-time:empty {
+    display: none;
+}
+
+.t3-ia-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex: none;
+    color: var(--ink-faint, #8595ab);
+    transition: transform 160ms ease, color 120ms ease;
+}
+
+.t3-inter-agent[data-expanded="1"] > .t3-ia-header .t3-ia-chevron {
+    transform: rotate(90deg);
+    color: var(--ink-soft, #cbd5e1);
+}
+
+.t3-ia-body {
+    padding: 8px 12px 10px 12px;
+    border-top: 1px solid rgba(148, 163, 184, 0.12);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-body, #cbd5e1);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.t3-ia-body[hidden] {
+    display: none;
+}
+
+.t3-ia-body-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    color: var(--ink-faint, #8595ab);
+}
+
+.t3-ia-result {
+    margin-top: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    font-size: 11.5px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--ink-muted, #94a3b8);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.t3-ia-result.is-error {
+    color: var(--danger-ink, #fca5a5);
+    border-color: rgba(239, 68, 68, 0.35);
+    background: rgba(127, 29, 29, 0.22);
+}
+
+/* Keep copy button tucked neatly inside expanded inter-agent body */
+.t3-inter-agent > .copy-btn,
+.t3-inter-agent > .chat-time {
+    display: none;
+}
+
+/* Respect Orchestra's "AI replies only" mode cleanly */
+#chat.chat-answers-only .t3-activity-group {
+    display: none;
+}

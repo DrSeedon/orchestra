@@ -1,4 +1,14 @@
 // === Chat ===
+// Auto-inject dedicated T3-style chat collapse stylesheet once when not already in <head>.
+(function _ensureChatT3Stylesheet() {
+    if (typeof document === 'undefined' || !document.head || typeof document.querySelector !== 'function') return;
+    if (document.querySelector('link[href*="/static/css/chat-t3.css"]')) return;
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = '/static/css/chat-t3.css';
+    document.head.appendChild(link);
+})();
+
 // Optimistic UI: show message immediately, debounce actual send so rapid
 // follow-up messages get batched. The server echoes back via SSE which
 // replaces the bubble with the canonical version.
@@ -9,7 +19,8 @@ let chatSendInFlight = false;
 let _chatAfterTurnDraft = null;
 
 async function sendChat(options = {}) {
-    if (chatSendInFlight || !currentScope || !selectedAgent || isCodexSpeedPending()) return;
+    const speedPending = typeof isCodexSpeedPending === 'function' && isCodexSpeedPending();
+    if (chatSendInFlight || !currentScope || !selectedAgent || speedPending) return;
     const afterTurn = Boolean(options.afterTurn);
     const targetName = selectedAgent;
     const targetScope = currentScope;
@@ -85,7 +96,7 @@ async function sendChat(options = {}) {
     } finally {
         chatSendInFlight = false;
         if (_chatAfterTurnDraft === afterTurnDraft) _chatAfterTurnDraft = null;
-        if (actionButton && isCurrent()) actionButton.disabled = isCodexSpeedPending();
+        if (actionButton && isCurrent()) actionButton.disabled = typeof isCodexSpeedPending === 'function' && isCodexSpeedPending();
     }
 }
 
@@ -111,8 +122,16 @@ function _noteDraftRestored() {
     }
 }
 
+function _chatIsCurrentlyAtBottom(chat) {
+    if (!chat) return false;
+    const gap = typeof _CHAT_BOTTOM_GAP === 'number' ? _CHAT_BOTTOM_GAP : 80;
+    return chat.scrollHeight - chat.scrollTop - chat.clientHeight < gap;
+}
+
 function showPendingBubble() {
     const chat = $('#chat');
+    if (!chat) return;
+    const wasAtBottom = _chatIsCurrentlyAtBottom(chat);
     if (!pendingBubble) {
         pendingBubble = document.createElement('div');
         pendingBubble.className = 'chat-user ml-16 px-3 py-2 rounded-lg text-sm break-words';
@@ -128,7 +147,12 @@ function showPendingBubble() {
     const ring = document.createElement('span');
     ring.className = 'debounce-ring';
     pendingBubble.appendChild(ring);
-    chat.scrollTop = chat.scrollHeight;
+    // V-1403: never jump scroll to bottom when the owner is scrolled up reading history.
+    if (wasAtBottom) {
+        chat.scrollTop = chat.scrollHeight;
+    } else if (typeof _markChatHasNewBelow === 'function') {
+        _markChatHasNewBelow();
+    }
 }
 
 let _finalizedBubble = null;
@@ -734,7 +758,8 @@ function initVoiceInput() {
 function showWaitingIndicator() {
     removeWaitingIndicator();
     const chat = $('#chat');
-    const wasAtBottom = _chatAtBottom(chat);
+    if (!chat) return;
+    const wasAtBottom = _chatIsCurrentlyAtBottom(chat);
     const div = document.createElement('div');
     div.id = 'waiting-indicator';
     div.className = 'flex items-center gap-2 text-xs text-slate-500 py-2 px-3';
@@ -1860,24 +1885,32 @@ function buildCompactToolLine(type, content, ts, payload) {
             const tempContent = line.dataset.toolContent;
             const tempResult = line.dataset.resultContent || '';
             const savedCompact = window.compactMode;
+            const savedBypass = _t3BypassCollapse;
             window.compactMode = false;
-            const anchor = line.nextSibling;
+            _t3BypassCollapse = true;
             const chat = $('#chat');
             const sentinel = document.createElement('span');
             sentinel.style.display = 'none';
+            const lineInChat = line.parentNode === chat;
+            const anchor = lineInChat ? line.nextSibling : null;
             if (anchor) chat.insertBefore(sentinel, anchor);
             else chat.appendChild(sentinel);
             const toolPayload = line.dataset.toolUseId
                 ? {tool_use_id: line.dataset.toolUseId}
                 : {};
             toolPayload.tool_is_error = line.dataset.resultIsError === '1';
-            addChatEntry('tool', tempContent, null, sentinel, toolPayload);
-            if (line.dataset.resultContent !== undefined) {
-                addChatEntry('tool_result', tempResult, null, sentinel, toolPayload);
+            const prevNode = sentinel.previousSibling;
+            try {
+                addChatEntry('tool', tempContent, null, sentinel, toolPayload);
+                if (line.dataset.resultContent !== undefined) {
+                    addChatEntry('tool_result', tempResult, null, sentinel, toolPayload);
+                }
+            } finally {
+                window.compactMode = savedCompact;
+                _t3BypassCollapse = savedBypass;
             }
-            window.compactMode = savedCompact;
             const rendered = [];
-            let node = line.nextSibling;
+            let node = prevNode ? prevNode.nextSibling : chat.firstChild;
             while (node && node !== sentinel) {
                 rendered.push(node);
                 node = node.nextSibling;
@@ -1901,6 +1934,27 @@ function buildCompactToolLine(type, content, ts, payload) {
     }
 
     return line;
+}
+
+function _nodesBefore(chat, selector, anchor) {
+    if (!chat) return [];
+    const all = [...chat.querySelectorAll(selector)];
+    if (!anchor) return all;
+    return all.filter(node => {
+        if (node === anchor) return false;
+        if (typeof node.compareDocumentPosition === 'function' && typeof Node !== 'undefined') {
+            return Boolean(node.compareDocumentPosition(anchor) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        const top = (el) => {
+            let cur = el;
+            while (cur && cur.parentNode && cur.parentNode !== chat) cur = cur.parentNode;
+            return cur;
+        };
+        const children = [...chat.children];
+        const ai = children.indexOf(top(anchor));
+        const ni = children.indexOf(top(node));
+        return ai < 0 || (ni >= 0 && ni < ai);
+    });
 }
 
 function _findLastBefore(parent, selector, anchor) {
@@ -1933,7 +1987,8 @@ function _toolForResult(chat, payload, anchor, compact) {
     const toolUseId = payload?.tool_use_id;
     if (!toolUseId) {
         const sel = compact ? '[data-compact-tool]' : '[data-last-tool]';
-        const candidates = _nodesBefore(chat, sel, anchor);
+        const candidates = _nodesBefore(chat, sel, anchor)
+            .filter(node => !compact || node.dataset.resultContent === undefined);
         if (candidates.length > 1) return null;
         return candidates[candidates.length - 1] || null;
     }
@@ -1996,16 +2051,18 @@ function _renderAcpOrphanResult(node, content, payload) {
 function _adoptOrphanResults(chat, card) {
     const toolUseId = card.dataset.toolUseId;
     if (!toolUseId) return;
+    const isInterAgent = card.dataset.chatInterAgent === 'out' || card.dataset.chatInterAgent === 'spawn';
     const compact = Boolean(card.dataset.compactTool);
     const identity = _acpCallIdentity(toolUseId);
     const selector = identity ? '[data-orphan-result-for]' : `[data-orphan-result-for="${CSS.escape(toolUseId)}"]`;
     for (const node of chat.querySelectorAll(selector)) {
         const saved = node._orphanResult;
         // Expanding a compact card temporarily draws a second, full-mode card.
-        if (!saved || saved.compact !== compact) continue;
+        if (!saved || (!isInterAgent && saved.compact !== compact)) continue;
         const orphanId = node.dataset.orphanResultFor;
         if (orphanId !== toolUseId && !_sameAcpCall(identity, _acpCallIdentity(orphanId))) continue;
-        if (_toolForResult(chat, saved.payload, node, compact) !== card) continue;
+        if (!isInterAgent && _toolForResult(chat, saved.payload, node, compact) !== card) continue;
+        if (isInterAgent && _findInterAgentToolForResult(chat, saved.payload, node) !== card) continue;
         // Узел НЕ удаляем: он может быть якорем текущей пачки истории или load-more;
         // удаление роняет вставку следующей строки
         // с NotFoundError. Гасим его и перерисовываем результат ровно на его месте.
@@ -2142,9 +2199,9 @@ function resetChatTransientState() {
     _streamDeferredFinal = null;
     _lastFinalizedStreamText = '';
     _lastFinalizedStreamHasLogId = false;
-    _renderedLogIds.clear();
-    _acpSegments.clear();
-    _pendingAcpToolInputs.clear();
+    if (typeof _renderedLogIds !== 'undefined') _renderedLogIds.clear();
+    if (typeof _acpSegments !== 'undefined') _acpSegments.clear();
+    if (typeof _pendingAcpToolInputs !== 'undefined') _pendingAcpToolInputs.clear();
     _resetCodexActivityState();
     // The previous agent's compaction must not paint the next chat or make its Stop ask.
     applyCompactionState(selectedAgent, null);
@@ -2154,6 +2211,7 @@ function _removeCodexThinkingLive(activity, itemId = '') {
     if (itemId) {
         for (const [k, node] of [..._codexLiveThoughts.entries()]) {
             if ((!activity || node.dataset.activity === activity) && (node.dataset.baseItemId === itemId || k.includes(itemId))) {
+                if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(node);
                 node.remove();
                 _codexLiveThoughts.delete(k);
                 if (_codexThinkingLive === node) { _codexThinkingLive = null; _codexThinkingKey = ''; }
@@ -2162,13 +2220,22 @@ function _removeCodexThinkingLive(activity, itemId = '') {
         return;
     }
     if (!activity) {
-        for (const node of _codexLiveThoughts.values()) node.remove();
+        for (const node of _codexLiveThoughts.values()) {
+            if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(node);
+            node.remove();
+        }
         _codexLiveThoughts.clear();
-        if (_codexThinkingLive) { _codexThinkingLive.remove(); _codexThinkingLive = null; _codexThinkingKey = ''; }
+        if (_codexThinkingLive) {
+            if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(_codexThinkingLive);
+            _codexThinkingLive.remove();
+            _codexThinkingLive = null;
+            _codexThinkingKey = '';
+        }
         return;
     }
     for (const [k, node] of [..._codexLiveThoughts.entries()]) {
         if (node.dataset.activity === activity) {
+            if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(node);
             node.remove();
             _codexLiveThoughts.delete(k);
             if (_codexThinkingLive === node) { _codexThinkingLive = null; _codexThinkingKey = ''; }
@@ -2182,7 +2249,8 @@ function _codexToolHost(chat, payload, anchor) {
         const exact = chat.querySelector(`[data-tool-use-id="${CSS.escape(itemId)}"]`);
         if (exact) return exact;
     }
-    return _findLastBefore(chat, '[data-last-tool], [data-compact-tool]', anchor);
+    const nodes = _nodesBefore(chat, '[data-last-tool], [data-compact-tool]', anchor);
+    return nodes[nodes.length - 1] || null;
 }
 
 function _applyCodexToolUpdate(host, type, content, payload = {}) {
@@ -3144,13 +3212,40 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
     if (type === 'tool_result') {
         const card = _toolForResult(chat, payload, anchor, true);
         if (card) {
-            _updateCompactToolResult(card, content, isBase64Image, payload?.tool_is_error === true || payload?.tool_is_error === 1);
+            const isError = payload?.tool_is_error === true || payload?.tool_is_error === 1 || /<tool_use_error>/.test(content);
+            _updateCompactToolResult(card, content, isBase64Image, isError);
+            if (typeof _t3NotifyToolResult === 'function') _t3NotifyToolResult(card, content, ts, isError);
             return true;
         }
     }
 
     const line = buildCompactToolLine(type, content, ts, payload);
     if (type === 'tool' && line.dataset.toolUseId) liveRemoveToolInput(line.dataset.toolUseId);
+    if (type === 'tool' && !_t3BypassCollapse) {
+        const meta = _t3ExtractToolMeta(content, payload);
+        if (_t3IsNoiseCategory(meta.category)) {
+            if (typeof _stampChatLogNode === 'function') _stampChatLogNode(line, payload);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            _t3AddStep(group, {
+                key: payload?.tool_use_id || (payload?.id != null ? `log:${payload.id}` : `t3:${++_t3StepSeq}`),
+                kind: 'tool',
+                category: meta.category,
+                rawName: meta.rawName,
+                title: meta.title,
+                preview: meta.preview,
+                liveSummary: meta.liveSummary,
+                status: _replayingHistory ? 'done' : 'live',
+                node: line,
+                tsMs: _t3ParseTs(ts, !_replayingHistory),
+                ts,
+            });
+            _trimChatNodes(chat);
+            if (line.dataset.compactTool) liveStartToolClock(line, line.dataset.toolRaw, content, ts);
+            _adoptOrphanResults(chat, line);
+            return true;
+        }
+        _t3SealPrecedingGroup(chat, anchor, ts);
+    }
     insertAndFollow(line, () => {
         _trimChatNodes(chat);
         if (type === 'tool' && line.dataset.compactTool) liveStartToolClock(line, line.dataset.toolRaw, content, ts);
@@ -5874,6 +5969,891 @@ function _renderCompactEvent(type, content, ts, anchor, insertAndFollow, payload
     return true;
 }
 
+// ── T3 Code-style Technical Noise Collapse & Compact Inter-Agent Rows (V-1403) ──
+let _t3BypassCollapse = false;
+let _t3StepSeq = 0;
+
+const _T3_SVGS = {
+    chevron: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>',
+    command: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6.25 8L2.5 11.5"/><path d="M7.75 11.5H13.5"/></svg>',
+    read: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.25H9.5L12.5 5.25V13.75H4V2.25Z"/><path d="M9.5 2.25V5.25H12.5"/><path d="M6 8.5H10.5M6 11H9.2"/></svg>',
+    edit: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.8L13.2 4.8L5.6 12.4L2.6 13.4L3.6 10.4L11.2 2.8Z"/></svg>',
+    search: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.1"/><path d="M10.1 10.1L13.5 13.5"/></svg>',
+    thinking: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L9.2 6.2L13.2 7.4L9.2 8.6L8 12.6L6.8 8.6L2.8 7.4L6.8 6.2L8 2.2Z"/></svg>',
+    tool: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5H13M3 11H13"/><circle cx="6" cy="5" r="1.5" fill="currentColor"/><circle cx="10.5" cy="11" r="1.5" fill="currentColor"/></svg>',
+    arrowIn: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8H3.5"/><path d="M7.2 4.3L3.5 8L7.2 11.7"/></svg>',
+    arrowOut: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8H12.5"/><path d="M8.8 4.3L12.5 8L8.8 11.7"/></svg>',
+};
+
+const _T3_DIRECT_VISIBLE_TOOLS = new Set([
+    'mcp__orchestra__notify_user',
+    'mcp__orchestra__send_chart',
+    'mcp__orchestra__send_file',
+    'mcp__orchestra__send_files',
+    'ImageGeneration',
+    'ViewImage',
+]);
+
+const _T3_GROUPABLE_CATEGORIES = new Set(['command', 'read', 'edit', 'search']);
+
+function _t3IsRu() {
+    try {
+        return typeof orchLocale === 'function' && String(orchLocale()).toLowerCase().startsWith('ru');
+    } catch {
+        return false;
+    }
+}
+
+function _t3PluralRu(n, one, few, many) {
+    const abs = Math.abs(Number(n) || 0) % 100;
+    const mod10 = abs % 10;
+    if (abs >= 11 && abs <= 19) return many;
+    if (mod10 === 1) return one;
+    if (mod10 >= 2 && mod10 <= 4) return few;
+    return many;
+}
+
+function _t3ParseTs(ts, fallbackNow = false) {
+    if (typeof ts === 'number' && Number.isFinite(ts)) {
+        return ts > 1e12 ? ts : ts * 1000;
+    }
+    if (typeof ts === 'string' && ts.trim()) {
+        const parsed = Date.parse(ts);
+        if (Number.isFinite(parsed)) return parsed;
+    }
+    return fallbackNow ? Date.now() : null;
+}
+
+function _t3FormatTime(ts) {
+    if (!ts) return '';
+    const ms = _t3ParseTs(ts, false);
+    if (!Number.isFinite(ms)) return '';
+    try {
+        const locale = typeof orchLocale === 'function' ? orchLocale() : 'ru-RU';
+        return new Date(ms).toLocaleTimeString(locale, {hour: '2-digit', minute: '2-digit', hour12: false});
+    } catch {
+        return '';
+    }
+}
+
+function _t3FormatDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 1000 || ms >= 86_400_000) return '';
+    const totalSec = Math.round(ms / 1000);
+    const ru = _t3IsRu();
+    if (totalSec < 60) return ru ? `${totalSec}с` : `${totalSec}s`;
+    if (totalSec < 3600) {
+        const m = Math.floor(totalSec / 60);
+        const s = totalSec % 60;
+        if (ru) return s ? `${m}м ${s}с` : `${m}м`;
+        return s ? `${m}m ${s}s` : `${m}m`;
+    }
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    if (ru) return m ? `${h}ч ${m}м` : `${h}ч`;
+    return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+function _t3SingleLinePreview(text, maxLen = 110) {
+    const clean = String(text || '')
+        .replace(/^\[from:[^\]]+\]\s*/i, '')
+        .replace(/```[\s\S]*?```/g, ' [code] ')
+        .replace(/~~/g, '')
+        .replace(/[#>*_`]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!clean) return '';
+    return clean.length > maxLen ? clean.slice(0, maxLen - 1) + '…' : clean;
+}
+
+function _t3ClassifyTool(rawName) {
+    const canon = typeof canonicalToolName === 'function' ? canonicalToolName(rawName) : String(rawName || '');
+    if (canon === 'mcp__orchestra__send_message') return 'inter_agent_out';
+    if (canon === 'mcp__orchestra__spawn_worker') return 'inter_agent_spawn';
+    if (_T3_DIRECT_VISIBLE_TOOLS.has(canon) || (typeof NOTIFY_USER_TOOL !== 'undefined' && canon === NOTIFY_USER_TOOL)) {
+        return 'visible_direct';
+    }
+    if (canon === 'Bash' || canon === 'TerminalInput') return 'command';
+    if (canon === 'Read') return 'read';
+    if (['Edit', 'Write', 'FileChange', 'NotebookEdit', 'file'].includes(canon)) return 'edit';
+    if (['Glob', 'Grep', 'WebSearch', 'WebFetch', 'ToolSearch',
+        'mcp__websearch__search', 'mcp__websearch__search_web', 'mcp__websearch__web_fetch'].includes(canon)) {
+        return 'search';
+    }
+    return 'tool';
+}
+
+function _t3IsNoiseCategory(category) {
+    return category === 'command' || category === 'read' || category === 'edit'
+        || category === 'search' || category === 'tool';
+}
+
+function _t3ExtractToolMeta(content, payload) {
+    const split = splitToolCallContent(content);
+    const rawArgSource = (payload?.raw_input && typeof payload.raw_input === 'object' && !Array.isArray(payload.raw_input) && (payload?.trunc || payload?.projection))
+        ? payload.raw_input
+        : (split.body || content);
+    const norm = normalizeToolCall(payload?.tool_name || split.name, rawArgSource);
+    const rawName = norm.name;
+    const category = _t3ClassifyTool(rawName);
+    const isOrch = rawName.startsWith('mcp__orchestra__');
+    let parsed = (norm.input && typeof norm.input === 'object' && !Array.isArray(norm.input)) ? norm.input : null;
+    if (!parsed && typeof norm.body === 'string') {
+        try {
+            const p = JSON.parse(norm.body);
+            if (p && typeof p === 'object' && !Array.isArray(p)) parsed = p;
+        } catch {}
+    }
+    const short = toolShortName(rawName);
+    const title = isOrch ? _orchestraToolTitle(rawName) : T(short);
+    const desc = norm.summary || (parsed && typeof parsed.description === 'string' ? parsed.description.trim() : '') || '';
+    let preview = '';
+    if (parsed) {
+        if (category === 'command') {
+            preview = _t3SingleLinePreview(desc || parsed.command || '', 84);
+        } else if (category === 'read' || category === 'edit') {
+            const fp = parsed.file_path || parsed.path || (Array.isArray(parsed.changes) && parsed.changes[0]?.path) || '';
+            preview = fp ? (displayRepoPath(fp) || fp) : _t3SingleLinePreview(desc, 84);
+        } else if (category === 'search') {
+            const ws = codexWebSearchSpec(parsed);
+            const q = parsed.pattern || parsed.query || parsed.url || (ws && (ws.queries[0] || ws.url || ws.pattern)) || desc;
+            preview = _t3SingleLinePreview(q, 84);
+        } else if (isOrch) {
+            let orchPrev = _orchestraCompactPreview(rawName, parsed, desc) || desc;
+            if (title && orchPrev.startsWith(`${title} · `)) orchPrev = orchPrev.slice(title.length + 3);
+            else if (title && orchPrev === title) orchPrev = '';
+            preview = _t3SingleLinePreview(orchPrev, 84);
+        } else {
+            preview = _t3SingleLinePreview(desc || parsed.name || parsed.title || parsed.Action || '', 84);
+        }
+    } else if (rawName === 'file' && /^(add|update) /.test(norm.body || '')) {
+        preview = displayRepoPath(norm.body.replace(/^(add|update) /, '')) || norm.body;
+    } else {
+        preview = _t3SingleLinePreview(desc || norm.body || '', 84);
+    }
+
+    const ru = _t3IsRu();
+    let liveSummary = '';
+    if (category === 'command') liveSummary = desc ? _t3SingleLinePreview(desc, 52) : (ru ? 'выполняет команду' : 'running command');
+    else if (category === 'read') liveSummary = preview ? (ru ? `читает ${preview}` : `reading ${preview}`) : (ru ? 'читает файл' : 'reading file');
+    else if (category === 'edit') liveSummary = preview ? (ru ? `правит ${preview}` : `editing ${preview}`) : (ru ? 'изменяет файл' : 'editing file');
+    else if (category === 'search') liveSummary = preview ? (ru ? `ищет ${preview}` : `searching ${preview}`) : (ru ? 'поиск' : 'searching');
+    else liveSummary = _t3SingleLinePreview(desc || title, 52);
+
+    return {rawName, category, title, preview, liveSummary, parsed, norm, summary: desc};
+}
+
+function _t3FormatStepCount(n) {
+    const ru = _t3IsRu();
+    return ru
+        ? `${n} ${_t3PluralRu(n, 'шаг', 'шага', 'шагов')}`
+        : `${n} ${n === 1 ? 'step' : 'steps'}`;
+}
+
+function _t3FormatCategoryGroupLabel(category, items) {
+    const n = items.length;
+    const ru = _t3IsRu();
+    if (category === 'command') {
+        return ru
+            ? `Выполнил ${n} ${_t3PluralRu(n, 'команду', 'команды', 'команд')}`
+            : `Ran ${n} ${n === 1 ? 'command' : 'commands'}`;
+    }
+    if (category === 'read') {
+        return ru
+            ? `Прочитал ${n} ${_t3PluralRu(n, 'файл', 'файла', 'файлов')}`
+            : `Read ${n} ${n === 1 ? 'file' : 'files'}`;
+    }
+    if (category === 'edit') {
+        return ru
+            ? `Изменил ${n} ${_t3PluralRu(n, 'файл', 'файла', 'файлов')}`
+            : `Changed ${n} ${n === 1 ? 'file' : 'files'}`;
+    }
+    if (category === 'search') {
+        return ru
+            ? `Поиск · ${n} ${_t3PluralRu(n, 'запрос', 'запроса', 'запросов')}`
+            : `Ran ${n} ${n === 1 ? 'search' : 'searches'}`;
+    }
+    return items[0]?.title || (ru ? 'Шаг' : 'Step');
+}
+
+function _t3InsertionPoint(chat, anchor) {
+    if (anchor) return anchor;
+    const liveSegment = typeof _firstLiveAcpSegment === 'function' ? _firstLiveAcpSegment(chat) : null;
+    if (liveSegment) return liveSegment;
+    if (typeof streamBubble !== 'undefined' && streamBubble && streamBubble.parentNode === chat) return streamBubble;
+    return null;
+}
+
+function _t3PrevMeaningfulSibling(chat, insertionPoint) {
+    let node = insertionPoint ? insertionPoint.previousElementSibling : chat.lastElementChild;
+    while (node && (node.id === 'waiting-indicator' || (node.hidden && node.style.display === 'none'))) {
+        node = node.previousElementSibling;
+    }
+    return node;
+}
+
+function _t3PruneDetached(group) {
+    const state = group?._t3State;
+    if (!state) return;
+    state.items = state.items.filter(item => item.node && item.node.isConnected);
+}
+
+function _t3UpdateGroupHeader(group) {
+    const state = group?._t3State;
+    if (!state) return;
+    _t3PruneDetached(group);
+    const items = state.items;
+    const count = items.length;
+    group.dataset.t3StepCount = String(count);
+    if (count === 0) {
+        group.hidden = true;
+        return;
+    }
+    group.hidden = false;
+
+    const liveItems = items.filter(item => item.status === 'live');
+    const isLive = !state.sealed && liveItems.length > 0;
+    state.live = isLive;
+    group.dataset.live = isLive ? '1' : '0';
+
+    const dot = group._t3Dot;
+    const labelEl = group._t3Label;
+    const timeEl = group._t3Time;
+    const ru = _t3IsRu();
+    const stepsText = _t3FormatStepCount(count);
+
+    if (dot) dot.hidden = !isLive;
+    if (labelEl) {
+        if (isLive) {
+            const latestLive = liveItems[liveItems.length - 1];
+            const detail = latestLive?.liveSummary || stepsText;
+            const prefix = ru ? 'Работает…' : 'Working…';
+            labelEl.textContent = detail && detail !== prefix ? `${prefix} · ${detail}` : `${prefix} · ${stepsText}`;
+        } else {
+            const durMs = (Number.isFinite(state.startTsMs) && Number.isFinite(state.endTsMs))
+                ? Math.max(0, state.endTsMs - state.startTsMs)
+                : 0;
+            const durStr = _t3FormatDuration(durMs);
+            if (durStr) {
+                labelEl.textContent = ru
+                    ? `Работал ${durStr} · ${stepsText}`
+                    : `Worked for ${durStr} · ${stepsText}`;
+            } else {
+                labelEl.textContent = stepsText;
+            }
+        }
+    }
+    if (timeEl) {
+        timeEl.textContent = _t3FormatTime(state.lastTs);
+    }
+}
+
+function _t3AutoOpenThinkingCard(card) {
+    if (!card || !card.classList?.contains('codex-thinking-card')) return;
+    const body = card.querySelector('.codex-activity-body, .codex-live-thinking-body');
+    const caret = card.querySelector('.codex-activity-caret');
+    card.dataset.expanded = '1';
+    if (body) body.style.display = 'block';
+    if (caret) caret.textContent = '▼';
+}
+
+function _t3BuildStepRows(items) {
+    const buckets = [];
+    for (const item of items) {
+        const last = buckets[buckets.length - 1];
+        if (last && item.kind === 'tool' && last.kind === 'tool'
+            && _T3_GROUPABLE_CATEGORIES.has(item.category) && last.category === item.category) {
+            last.items.push(item);
+        } else {
+            buckets.push({
+                key: item.key,
+                kind: item.kind,
+                category: item.category,
+                items: [item],
+            });
+        }
+    }
+    return buckets;
+}
+
+function _t3RenderSteps(group) {
+    const state = group?._t3State;
+    if (!state || group.dataset.expanded !== '1') return;
+    _t3PruneDetached(group);
+
+    // Park all raw nodes safely in rawStore before rebuilding visible step rows so none detach.
+    const rawStore = group._t3RawStore;
+    for (const item of state.items) {
+        if (item.node && item.node.parentNode !== rawStore) {
+            rawStore.appendChild(item.node);
+        }
+    }
+
+    const stepsEl = group._t3Steps;
+    stepsEl.replaceChildren();
+    const ru = _t3IsRu();
+    const buckets = _t3BuildStepRows(state.items);
+
+    for (const bucket of buckets) {
+        const row = document.createElement('div');
+        row.className = 't3-step-row';
+        row.dataset.stepKey = bucket.key;
+        row.dataset.stepKind = bucket.kind === 'thinking' ? 'thinking' : bucket.category;
+        const isOpen = state.openStepKeys.has(bucket.key);
+        row.dataset.stepOpen = isOpen ? '1' : '0';
+
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.className = 't3-step-header';
+        header.setAttribute('aria-expanded', String(isOpen));
+
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 't3-step-icon';
+        const svgKey = bucket.kind === 'thinking' ? 'thinking'
+            : (_T3_SVGS[bucket.category] ? bucket.category : 'tool');
+        iconSpan.innerHTML = _T3_SVGS[svgKey];
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 't3-step-title';
+
+        const previewSpan = document.createElement('span');
+        previewSpan.className = 't3-step-preview';
+
+        if (bucket.kind === 'thinking') {
+            titleSpan.textContent = ru ? 'Размышления' : 'Thinking';
+            previewSpan.textContent = bucket.items[0]?.preview || '';
+        } else if (bucket.kind === 'turn_diff') {
+            titleSpan.textContent = ru ? 'Изменения хода' : 'Turn diff';
+        } else if (_T3_GROUPABLE_CATEGORIES.has(bucket.category)) {
+            titleSpan.textContent = _t3FormatCategoryGroupLabel(bucket.category, bucket.items);
+            if (bucket.items.length === 1 && bucket.items[0].preview) {
+                previewSpan.textContent = bucket.items[0].preview;
+            }
+        } else {
+            const first = bucket.items[0];
+            titleSpan.textContent = first.title || (ru ? 'Инструмент' : 'Tool');
+            previewSpan.textContent = first.preview || '';
+        }
+
+        const hasError = bucket.items.some(it => it.status === 'error');
+        const hasLive = !state.sealed && bucket.items.some(it => it.status === 'live');
+        const statusSpan = document.createElement('span');
+        statusSpan.className = 't3-step-status' + (hasError ? ' is-error' : hasLive ? ' is-live' : '');
+        statusSpan.textContent = hasError ? '✗' : hasLive ? '…' : '';
+
+        const chevSpan = document.createElement('span');
+        chevSpan.className = 't3-step-chevron';
+        chevSpan.innerHTML = _T3_SVGS.chevron;
+
+        if (previewSpan.textContent) {
+            header.append(iconSpan, titleSpan, previewSpan, statusSpan, chevSpan);
+        } else {
+            const spacer = document.createElement('span');
+            spacer.className = 't3-step-spacer';
+            header.append(iconSpan, titleSpan, spacer, statusSpan, chevSpan);
+        }
+
+        const details = document.createElement('div');
+        details.className = 't3-step-details';
+        details.hidden = !isOpen;
+        if (isOpen) {
+            for (const it of bucket.items) {
+                if (it.node) {
+                    if (it.kind === 'thinking') _t3AutoOpenThinkingCard(it.node);
+                    details.appendChild(it.node);
+                }
+            }
+        }
+
+        header.addEventListener('click', () => {
+            const nextOpen = row.dataset.stepOpen !== '1';
+            row.dataset.stepOpen = nextOpen ? '1' : '0';
+            header.setAttribute('aria-expanded', String(nextOpen));
+            details.hidden = !nextOpen;
+            if (nextOpen) {
+                state.openStepKeys.add(bucket.key);
+                for (const it of bucket.items) {
+                    if (it.node) {
+                        if (it.kind === 'thinking') _t3AutoOpenThinkingCard(it.node);
+                        details.appendChild(it.node);
+                    }
+                }
+            } else {
+                state.openStepKeys.delete(bucket.key);
+                for (const it of bucket.items) {
+                    if (it.node) rawStore.appendChild(it.node);
+                }
+            }
+        });
+
+        row.append(header, details);
+        stepsEl.appendChild(row);
+    }
+}
+
+function _t3ScheduleExpandedRender(group) {
+    const state = group?._t3State;
+    if (!state || group.dataset.expanded !== '1') return;
+    if (state.renderScheduled) return;
+    state.renderScheduled = true;
+    const flush = () => {
+        state.renderScheduled = false;
+        if (group.isConnected && group.dataset.expanded === '1') _t3RenderSteps(group);
+    };
+    if (typeof queueMicrotask === 'function') queueMicrotask(flush);
+    else setTimeout(flush, 0);
+}
+
+function _t3GetOrCreateGroup(chat, anchor, ts) {
+    const insertionPoint = _t3InsertionPoint(chat, anchor);
+    const prev = _t3PrevMeaningfulSibling(chat, insertionPoint);
+    if (prev && prev.dataset.t3ActivityGroup === '1' && prev.dataset.t3Sealed !== '1') {
+        return prev;
+    }
+
+    const group = document.createElement('div');
+    group.className = 't3-activity-group';
+    group.dataset.t3ActivityGroup = '1';
+    group.dataset.expanded = '0';
+    group.dataset.live = '0';
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 't3-activity-toggle';
+    toggle.setAttribute('aria-expanded', 'false');
+
+    const main = document.createElement('span');
+    main.className = 't3-activity-main';
+
+    const dot = document.createElement('span');
+    dot.className = 't3-activity-live-dot';
+    dot.hidden = true;
+
+    const label = document.createElement('span');
+    label.className = 't3-activity-label';
+
+    const chevron = document.createElement('span');
+    chevron.className = 't3-activity-chevron';
+    chevron.innerHTML = _T3_SVGS.chevron;
+
+    main.append(dot, label, chevron);
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 't3-activity-time';
+
+    toggle.append(main, timeEl);
+
+    const body = document.createElement('div');
+    body.className = 't3-activity-body';
+    body.hidden = true;
+
+    const steps = document.createElement('div');
+    steps.className = 't3-activity-steps';
+
+    const rawStore = document.createElement('div');
+    rawStore.className = 't3-activity-raw-store';
+    rawStore.hidden = true;
+
+    body.append(steps, rawStore);
+    group.append(toggle, body);
+
+    group._t3Dot = dot;
+    group._t3Label = label;
+    group._t3Time = timeEl;
+    group._t3Body = body;
+    group._t3Steps = steps;
+    group._t3RawStore = rawStore;
+    group._t3State = {
+        items: [],
+        startTsMs: null,
+        endTsMs: null,
+        lastTs: ts || null,
+        live: false,
+        sealed: false,
+        openStepKeys: new Set(),
+        renderScheduled: false,
+    };
+
+    toggle.addEventListener('click', () => {
+        const nextExpanded = group.dataset.expanded !== '1';
+        group.dataset.expanded = nextExpanded ? '1' : '0';
+        toggle.setAttribute('aria-expanded', String(nextExpanded));
+        body.hidden = !nextExpanded;
+        if (nextExpanded) {
+            _t3RenderSteps(group);
+        } else {
+            for (const it of group._t3State.items) {
+                if (it.node && it.node.parentNode !== rawStore) rawStore.appendChild(it.node);
+            }
+        }
+        if (typeof _scheduleChatTimelineHeights === 'function') _scheduleChatTimelineHeights();
+    });
+
+    if (typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(group, 'tool', ts);
+    const wasAtBottom = !anchor && typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
+    if (insertionPoint) chat.insertBefore(group, insertionPoint);
+    else chat.appendChild(group);
+    if (!anchor && wasAtBottom && !insertionPoint) chat.scrollTop = chat.scrollHeight;
+    else if (!anchor && !wasAtBottom && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
+        _markChatHasNewBelow();
+    }
+    return group;
+}
+
+function _t3SealPrecedingGroup(chat, anchor, ts) {
+    if (!chat) return;
+    const insertionPoint = _t3InsertionPoint(chat, anchor);
+    const prev = _t3PrevMeaningfulSibling(chat, insertionPoint);
+    if (!prev || prev.dataset.t3ActivityGroup !== '1') return;
+    const state = prev._t3State;
+    if (!state) return;
+    state.sealed = true;
+    prev.dataset.t3Sealed = '1';
+    for (const it of state.items) {
+        if (it.status === 'live') it.status = 'done';
+    }
+    const endMs = _t3ParseTs(ts, false);
+    if (Number.isFinite(endMs) && Number.isFinite(state.startTsMs)) {
+        const delta = endMs - state.startTsMs;
+        if (delta > 0 && delta < 6 * 3600 * 1000 && (!Number.isFinite(state.endTsMs) || endMs > state.endTsMs)) {
+            state.endTsMs = endMs;
+        }
+    }
+    if (ts && !state.lastTs) state.lastTs = ts;
+    _t3UpdateGroupHeader(prev);
+    if (prev.dataset.expanded === '1') _t3ScheduleExpandedRender(prev);
+}
+
+function _t3AddStep(group, item) {
+    const state = group?._t3State;
+    if (!state || !item?.node) return;
+    group._t3RawStore.appendChild(item.node);
+    item.node._t3Group = group;
+    item.node._t3Item = item;
+    state.items.push(item);
+    if (Number.isFinite(item.tsMs)) {
+        if (!Number.isFinite(state.startTsMs) || item.tsMs < state.startTsMs) state.startTsMs = item.tsMs;
+        if (!Number.isFinite(state.endTsMs) || item.tsMs > state.endTsMs) state.endTsMs = item.tsMs;
+    }
+    if (item.ts) state.lastTs = item.ts;
+    _t3UpdateGroupHeader(group);
+    if (group.dataset.expanded === '1') _t3ScheduleExpandedRender(group);
+}
+
+function _t3RemoveStepNode(node) {
+    const group = node?._t3Group;
+    const state = group?._t3State;
+    if (!state) return;
+    state.items = state.items.filter(it => it.node !== node);
+    node._t3Group = null;
+    node._t3Item = null;
+    _t3UpdateGroupHeader(group);
+    if (group.dataset.expanded === '1') _t3ScheduleExpandedRender(group);
+}
+
+function _t3NotifyToolResult(card, content, ts, isError = false) {
+    const group = card?._t3Group;
+    const item = card?._t3Item;
+    if (!group || !item || !group._t3State) return;
+    const state = group._t3State;
+    item.status = isError ? 'error' : 'ok';
+    const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+    const endMs = _t3ParseTs(ts, !replaying);
+    if (Number.isFinite(endMs)) {
+        if (!Number.isFinite(state.startTsMs)) state.startTsMs = endMs;
+        if (!Number.isFinite(state.endTsMs) || endMs > state.endTsMs) state.endTsMs = endMs;
+    }
+    if (ts) state.lastTs = ts;
+    _t3UpdateGroupHeader(group);
+    if (group.dataset.expanded === '1') _t3ScheduleExpandedRender(group);
+}
+
+// ── Compact Collapsible Inter-Agent Rows (NEVER collapsed into noise group!) ──
+function _t3CreateInterAgentToggle(div, {direction, peer, tagText = '', badges = [], preview = '', statusText = '', ts = '', titleAttr = ''}) {
+    div.dataset.expanded = '0';
+    const header = document.createElement('button');
+    header.type = 'button';
+    header.className = 't3-ia-header flex items-center';
+    header.setAttribute('aria-expanded', 'false');
+    if (titleAttr) header.title = titleAttr;
+
+    const dirSpan = document.createElement('span');
+    dirSpan.className = 't3-ia-dir';
+    dirSpan.innerHTML = direction === 'in' ? _T3_SVGS.arrowIn : _T3_SVGS.arrowOut;
+    if (tagText) {
+        const tag = document.createElement('span');
+        tag.className = 't3-ia-dir-tag';
+        tag.textContent = tagText;
+        dirSpan.appendChild(tag);
+    }
+
+    const peerSpan = document.createElement('span');
+    peerSpan.className = 't3-ia-peer' + (direction === 'spawn' ? ' codex-tool-title' : '');
+    peerSpan.textContent = peer;
+
+    header.append(dirSpan, peerSpan);
+    for (const b of badges) {
+        if (b) header.appendChild(b);
+    }
+
+    const sep = document.createElement('span');
+    sep.className = 't3-ia-sep';
+    sep.textContent = '·';
+
+    const previewSpan = document.createElement('span');
+    previewSpan.className = 't3-ia-preview';
+    previewSpan.textContent = preview;
+    if (preview) header.append(sep, previewSpan);
+    else {
+        const spacer = document.createElement('span');
+        spacer.className = 't3-step-spacer';
+        header.appendChild(spacer);
+    }
+
+    const meta = document.createElement('span');
+    meta.className = 't3-ia-meta';
+
+    const statusSpan = document.createElement('span');
+    statusSpan.className = 't3-ia-status compact-result' + (direction === 'spawn' ? ' codex-tool-state' : '');
+    statusSpan.textContent = statusText;
+
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 't3-ia-time';
+    timeSpan.textContent = _t3FormatTime(ts);
+
+    const chevSpan = document.createElement('span');
+    chevSpan.className = 't3-ia-chevron';
+    chevSpan.innerHTML = _T3_SVGS.chevron;
+
+    meta.append(statusSpan, timeSpan, chevSpan);
+    header.appendChild(meta);
+
+    const body = document.createElement('div');
+    body.className = 't3-ia-body';
+    body.hidden = true;
+
+    header.addEventListener('click', () => {
+        const nextExpanded = div.dataset.expanded !== '1';
+        div.dataset.expanded = nextExpanded ? '1' : '0';
+        header.setAttribute('aria-expanded', String(nextExpanded));
+        body.hidden = !nextExpanded;
+        if (typeof _scheduleChatTimelineHeights === 'function') _scheduleChatTimelineHeights();
+    });
+
+    div.append(header, body);
+    return {header, body, peerSpan, previewSpan, statusSpan, timeSpan};
+}
+
+function _renderIncomingInterAgentRow(div, {origin, senders, originLabel, agentText, ts}) {
+    const senderColor = typeof _senderColor === 'function' ? _senderColor(senders[0]) : '#38bdf8';
+    const peerLabel = senders.join(', ');
+    div.className = 't3-inter-agent t3-ia-in';
+    div.dataset.from = peerLabel;
+    div.dataset.origin = origin;
+    div.dataset.chatInterAgent = 'in';
+    div.style.setProperty('--ia-accent', senderColor);
+
+    const preview = _t3SingleLinePreview(agentText, 120);
+    const fullMeta = `${originLabel}: ${peerLabel} → ${selectedAgent || ''}`;
+    const {body} = _t3CreateInterAgentToggle(div, {
+        direction: 'in',
+        peer: peerLabel,
+        preview,
+        ts,
+        titleAttr: fullMeta,
+    });
+
+    const label = document.createElement('div');
+    label.className = 't3-ia-body-meta chat-from-label';
+    label.style.color = senderColor;
+    label.textContent = fullMeta;
+    body.appendChild(label);
+
+    const md = document.createElement('div');
+    md.className = 'markdown-body';
+    md.innerHTML = renderRichMarkdown(agentText);
+    body.appendChild(md);
+    renderImages(md, agentText);
+    addCopyBtn(body, agentText);
+}
+
+function _renderOutgoingSendMessageRow(content, payload, ts, meta) {
+    const div = document.createElement('div');
+    div.className = 't3-inter-agent t3-ia-out chat-tool';
+    div.dataset.lastTool = '1';
+    div.dataset.toolContent = content;
+    div.dataset.toolRawName = meta.rawName;
+    div.dataset.toolRaw = meta.rawName;
+    div.dataset.chatInterAgent = 'out';
+    if (payload?.tool_use_id) div.dataset.toolUseId = payload.tool_use_id;
+    const d = meta.parsed || {};
+    if (d._codex_item_id && !div.dataset.toolUseId) div.dataset.toolUseId = d._codex_item_id;
+
+    const to = d.to || '?';
+    const msg = typeof d.message === 'string' ? d.message : '';
+    const preview = _t3SingleLinePreview(msg || meta.summary || '', 120);
+
+    const {body} = _t3CreateInterAgentToggle(div, {
+        direction: 'out',
+        peer: to,
+        preview,
+        ts,
+        titleAttr: `→ ${to}`,
+    });
+
+    const md = document.createElement('div');
+    md.className = 'markdown-body';
+    md.innerHTML = msg ? renderRichMarkdown(msg) : DOMPurify.sanitize(meta.summary || '');
+    body.appendChild(md);
+    if (msg) addCopyBtn(body, msg);
+
+    const resEl = document.createElement('div');
+    resEl.className = 't3-ia-result';
+    resEl.hidden = true;
+    body.appendChild(resEl);
+
+    _appendFullToolArguments(body, meta.rawName, d);
+    return div;
+}
+
+function _renderOutgoingSpawnWorkerRow(content, payload, ts, meta) {
+    const div = document.createElement('div');
+    div.className = 't3-inter-agent t3-ia-spawn chat-tool codex-tool-card';
+    div.dataset.lastTool = '1';
+    div.dataset.isSpawnWorker = '1';
+    div.dataset.toolContent = content;
+    div.dataset.toolRawName = meta.rawName;
+    div.dataset.toolRaw = meta.rawName;
+    div.dataset.chatInterAgent = 'spawn';
+    if (payload?.tool_use_id) div.dataset.toolUseId = payload.tool_use_id;
+    const d = meta.parsed || {};
+    if (d._codex_item_id && !div.dataset.toolUseId) div.dataset.toolUseId = d._codex_item_id;
+
+    const workerName = d.name || '?';
+    const task = typeof d.task === 'string' ? d.task : '';
+    const desc = typeof d.description === 'string' ? d.description : '';
+    const model = d.model || '';
+    const role = d.role || '';
+    const repoPath = d.repo_path || '';
+    const sysPrompt = d.system_prompt || '';
+    div.dataset.workerName = workerName;
+
+    const badges = [];
+    if (model && typeof modelBadge === 'function' && typeof _modelLabel === 'function') {
+        const badge = modelBadge(model, {label: _modelLabel(model), pill: true});
+        badges.push(badge);
+    }
+    if (role && role !== 'worker') {
+        const roleBadge = document.createElement('span');
+        roleBadge.className = 'ds-chip';
+        roleBadge.textContent = role;
+        badges.push(roleBadge);
+    }
+
+    const preview = _t3SingleLinePreview(task || desc || meta.summary || '', 110);
+    const {body} = _t3CreateInterAgentToggle(div, {
+        direction: 'spawn',
+        tagText: 'spawn',
+        peer: T('Spawning {name}', {name: workerName}),
+        badges,
+        preview,
+        ts,
+        titleAttr: `spawn ${workerName}`,
+    });
+
+    if (task) {
+        const taskEl = document.createElement('div');
+        taskEl.className = 'markdown-body';
+        taskEl.innerHTML = renderRichMarkdown(task);
+        body.appendChild(taskEl);
+    }
+    if (repoPath) {
+        const pathEl = document.createElement('div');
+        pathEl.className = 't3-ia-body-meta';
+        pathEl.textContent = repoPath;
+        body.appendChild(pathEl);
+    }
+    if (sysPrompt) {
+        const details = document.createElement('details');
+        details.className = 'mt-2 text-xs';
+        const sum = document.createElement('summary');
+        sum.className = 'cursor-pointer';
+        sum.style.color = 'var(--ink-dim)';
+        sum.textContent = T('System prompt');
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'margin-top:4px;padding:6px 8px;background:#0d1117;border:1px solid var(--border-soft);border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--ink-muted);max-height:200px;overflow-y:auto';
+        pre.textContent = sysPrompt;
+        details.append(sum, pre);
+        body.appendChild(details);
+    }
+
+    const resEl = document.createElement('div');
+    resEl.className = 't3-ia-result';
+    resEl.hidden = true;
+    body.appendChild(resEl);
+
+    return div;
+}
+
+function _findInterAgentToolForResult(chat, payload, anchor) {
+    const toolUseId = payload?.tool_use_id;
+    const sel = '[data-chat-inter-agent="out"], [data-chat-inter-agent="spawn"]';
+    if (!toolUseId) {
+        const candidates = _nodesBefore(chat, '[data-chat-inter-agent][data-last-tool]', anchor);
+        return candidates.length === 1 ? candidates[0] : null;
+    }
+    const idSelector = `[data-tool-use-id="${CSS.escape(String(toolUseId))}"]`;
+    const exact = chat.querySelector(idSelector + '[data-chat-inter-agent]');
+    if (exact) return exact;
+    const identity = _acpCallIdentity(toolUseId);
+    if (!identity) return null;
+    const matches = [...chat.querySelectorAll(sel)]
+        .filter(node => _sameAcpCall(identity, _acpCallIdentity(node.dataset.toolUseId)));
+    return matches.length === 1 ? matches[0] : null;
+}
+
+function _handleInterAgentToolResult(chat, content, ts, payload, anchor) {
+    const card = _findInterAgentToolForResult(chat, payload, anchor);
+    if (!card) return false;
+    liveStopToolClock(card);
+    delete card.dataset.lastTool;
+    card.dataset.resultContent = content;
+    const toolErrorMatch = content.match(/<tool_use_error>([\s\S]*?)<\/tool_use_error>/);
+    const isError = Boolean(toolErrorMatch) || payload?.tool_is_error === true || payload?.tool_is_error === 1;
+    card.dataset.resultIsError = isError ? '1' : '0';
+
+    const statusSpan = card.querySelector('.t3-ia-status');
+    const timeSpan = card.querySelector('.t3-ia-time');
+    const resEl = card.querySelector('.t3-ia-result');
+    const clean = String(content || '').replace(/^\{?"?result"?:\s*"?|"?\}?$/g, '').replace(/\\n/g, '\n').trim();
+    const isPlaceholder = typeof isAcpToolPlaceholderResult === 'function'
+        && isAcpToolPlaceholderResult(content, card.dataset.toolRawName || '');
+
+    if (card.dataset.chatInterAgent === 'spawn') {
+        const titleEl = card.querySelector('.codex-tool-title');
+        if (titleEl && !isError) {
+            titleEl.textContent = T('{name} spawned', {name: card.dataset.workerName || T('Worker')});
+        }
+        if (statusSpan) {
+            statusSpan.textContent = isError ? T('failed') : T('done');
+            statusSpan.className = 't3-ia-status codex-tool-state compact-result ' + (isError ? 'is-error' : 'is-ok');
+        }
+    } else {
+        if (statusSpan) {
+            statusSpan.textContent = isError ? '✗' : '✓';
+            statusSpan.className = 't3-ia-status compact-result ' + (isError ? 'is-error' : 'is-ok');
+        }
+    }
+    if (timeSpan && ts && !timeSpan.textContent) {
+        timeSpan.textContent = _t3FormatTime(ts);
+    }
+    if (resEl && clean && !isPlaceholder) {
+        resEl.textContent = toolErrorMatch ? toolErrorMatch[1].trim() : clean;
+        resEl.className = 't3-ia-result' + (isError ? ' is-error' : '');
+        resEl.hidden = false;
+    }
+    return true;
+}
+
 const _acpSegments = new Map();
 function _firstLiveAcpSegment(chat) {
     for (const node of chat.children) {
@@ -5890,7 +6870,10 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
     const follow = typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
     const live = type === 'stream' || type === 'thinking_stream';
     let segment = _acpSegments.get(id);
-    if (segment && segment.node.parentNode !== chat) { _acpSegments.delete(id); segment = null; }
+    if (segment && (!segment.node.isConnected || (typeof chat.contains === 'function' && !chat.contains(segment.node)))) {
+        _acpSegments.delete(id);
+        segment = null;
+    }
     if (!segment) {
         const existing = chat.querySelector(`[data-segment-id="${CSS.escape(id)}"]`);
         if (existing) {
@@ -5901,8 +6884,15 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
     if (segment?.final && live) return true; // stale reconnect partial after its durable row
     const nextContent = live && segment && !payload?.replace ? segment.content + content : content;
     if (isThought && !String(nextContent || '').trim()) {
-        if (!live && segment) { segment.node.remove(); _acpSegments.delete(id); }
+        if (!live && segment) {
+            _t3RemoveStepNode(segment.node);
+            segment.node.remove();
+            _acpSegments.delete(id);
+        }
         return true;
+    }
+    if (!isThought) {
+        _t3SealPrecedingGroup(chat, anchor, ts);
     }
     if (!segment) {
         const node = document.createElement('div');
@@ -5910,23 +6900,45 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         if (isThought) {
             node.dataset.expanded = '0';
             node.className = 'codex-activity-card codex-thinking-card' + (live ? ' codex-thinking-live' : '');
+            segment = {node, content:'', final:false}; _acpSegments.set(id, segment);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+            _t3AddStep(group, {
+                key: `acp-thought:${id}`,
+                kind: 'thinking',
+                category: 'thinking',
+                rawName: 'thinking',
+                title: _t3IsRu() ? 'Размышления' : 'Thinking',
+                preview: _reasoningPreview(nextContent),
+                liveSummary: _t3IsRu() ? 'размышляет' : 'thinking',
+                status: live && !replaying ? 'live' : 'done',
+                node,
+                tsMs: _t3ParseTs(ts, !replaying),
+                ts,
+            });
         } else {
             node.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot markdown-body';
+            segment = {node, content:'', final:false}; _acpSegments.set(id, segment);
+            const before = anchor || (!live && _firstLiveAcpSegment(chat));
+            if (before) chat.insertBefore(node, before); else chat.appendChild(node);
         }
-        segment = {node, content:'', final:false}; _acpSegments.set(id, segment);
-        const before = anchor || (!live && _firstLiveAcpSegment(chat));
-        if (before) chat.insertBefore(node, before); else chat.appendChild(node);
     }
     segment.content = nextContent;
     segment.node.dataset.acpSegmentLive = live ? '1' : '0';
     if (isThought) {
         _syncThinkingCard(segment.node, segment.content, live ? T('◇ Reasoning live') : T('◇ Reasoning'), {live});
         segment.node.classList.toggle('streaming', live);
+        if (segment.node._t3Item && segment.node._t3Group) {
+            segment.node._t3Item.preview = _reasoningPreview(segment.content);
+            segment.node._t3Item.status = live ? 'live' : 'done';
+            _t3UpdateGroupHeader(segment.node._t3Group);
+            if (segment.node._t3Group.dataset.expanded === '1') _t3ScheduleExpandedRender(segment.node._t3Group);
+        }
     } else {
         segment.node.classList.toggle('streaming', live);
         segment.node.innerHTML = renderRichMarkdown(segment.content);
     }
-    if (typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(segment.node, type, ts);
+    if (!isThought && typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(segment.node, type, ts);
     if (!live) {
         segment.final = true;
         _stampChatLogNode(segment.node, payload);
@@ -6026,7 +7038,10 @@ function addChatEntry(type, content, ts, anchor, payload) {
         return inserted;
     };
     const _insertAndFollow = (el, afterInsert) => {
-        const wasAtBottom = _chatAtBottom(chat);
+        const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+        const wasAtBottom = (type === 'user_message' && !replaying)
+            ? _chatIsCurrentlyAtBottom(chat)
+            : _chatAtBottom(chat);
         const inserted = _insert(el);
         if (afterInsert) afterInsert(inserted);
         if (!anchor && !_insertedBeforeStream && wasAtBottom) chat.scrollTop = chat.scrollHeight;
@@ -6040,6 +7055,31 @@ function addChatEntry(type, content, ts, anchor, payload) {
 
     if (type === 'tool_input_stream') {
         removeWaitingIndicator();
+        const rawToolName = payload?.tool_name || payload?.short_name || '';
+        const cat = _t3ClassifyTool(rawToolName);
+        if (!_t3BypassCollapse && _t3IsNoiseCategory(cat)) {
+            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            const liveInsert = (el) => {
+                const ru = _t3IsRu();
+                const shortName = typeof toolShortName === 'function' ? T(toolShortName(rawToolName)) : (rawToolName || 'tool');
+                _t3AddStep(group, {
+                    key: `live-input:${payload?.tool_use_id || ++_t3StepSeq}`,
+                    kind: 'tool_input',
+                    category: cat,
+                    rawName: canonicalToolName(rawToolName),
+                    title: shortName,
+                    preview: '',
+                    liveSummary: ru ? `вызывает ${shortName}` : `calling ${shortName}`,
+                    status: 'live',
+                    node: el,
+                    tsMs: _t3ParseTs(ts, true),
+                    ts,
+                });
+                return el;
+            };
+            liveRenderToolInput(payload || {}, content, liveInsert);
+            return;
+        }
         liveRenderToolInput(payload || {}, content, _insert);
         return;
     }
@@ -6103,20 +7143,41 @@ function addChatEntry(type, content, ts, anchor, payload) {
             _codexLiveThoughts.set(key, liveCard);
             _codexThinkingLive = liveCard;
             _codexThinkingKey = key;
-            _insert(liveCard);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            _t3AddStep(group, {
+                key: `thought-live:${key}`,
+                kind: 'thinking',
+                category: 'thinking',
+                rawName: 'thinking',
+                title: _t3IsRu() ? 'Размышления' : 'Thinking',
+                preview: '',
+                liveSummary: activity === 'plan'
+                    ? (_t3IsRu() ? 'планирует' : 'planning')
+                    : (_t3IsRu() ? 'размышляет' : 'thinking'),
+                status: 'live',
+                node: liveCard,
+                tsMs: _t3ParseTs(ts, true),
+                ts,
+            });
         }
         const body = liveCard.querySelector('.codex-live-thinking-body');
         body.textContent = activity === 'waiting' || (payload && payload.replace)
             ? content
             : (body.textContent + content).slice(-30_000);
+        const preview = _reasoningPreview(body.textContent);
         const previewEl = liveCard.querySelector('.codex-thinking-preview');
         if (previewEl) {
-            const preview = _reasoningPreview(body.textContent);
             previewEl.textContent = preview ? `· ${preview}` : '';
         }
         if (payload && payload.estimated_tokens) {
             liveCard.querySelector('.codex-live-label').textContent =
                 T('◇ Reasoning live · ~{n} tokens', {n: Number(payload.estimated_tokens).toLocaleString(orchLocale())});
+        }
+        if (liveCard._t3Item && liveCard._t3Group) {
+            liveCard._t3Item.preview = preview;
+            if (preview) liveCard._t3Item.liveSummary = _t3SingleLinePreview(preview, 56);
+            _t3UpdateGroupHeader(liveCard._t3Group);
+            if (liveCard._t3Group.dataset.expanded === '1') _t3ScheduleExpandedRender(liveCard._t3Group);
         }
         return;
     }
@@ -6130,14 +7191,27 @@ function addChatEntry(type, content, ts, anchor, payload) {
         const patch = renderCodexFileChange({
             changes: [{path: T('Current turn'), kind: 'update', diff: content}],
         });
-        if (!_codexTurnDiffBubble) {
+        if (!_codexTurnDiffBubble || !_codexTurnDiffBubble.isConnected) {
             _codexTurnDiffBubble = document.createElement('div');
             _codexTurnDiffBubble.className = 'codex-activity-card codex-turn-diff';
             const title = document.createElement('div');
             title.className = 'codex-live-label';
             title.textContent = T('± Live turn diff');
             _codexTurnDiffBubble.appendChild(title);
-            _insert(_codexTurnDiffBubble);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            _t3AddStep(group, {
+                key: `turn-diff:${++_t3StepSeq}`,
+                kind: 'turn_diff',
+                category: 'edit',
+                rawName: 'FileChange',
+                title: _t3IsRu() ? 'Изменения хода' : 'Turn diff',
+                preview: '',
+                liveSummary: _t3IsRu() ? 'изменяет файлы' : 'changing files',
+                status: 'live',
+                node: _codexTurnDiffBubble,
+                tsMs: _t3ParseTs(ts, true),
+                ts,
+            });
         }
         const old = _codexTurnDiffBubble.querySelector('.codex-file-change');
         if (old && patch) old.replaceWith(patch);
@@ -6146,6 +7220,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
     }
 
     if (_isBase64Image && type !== 'tool' && type !== 'tool_result') {
+        _t3SealPrecedingGroup(chat, anchor, ts);
         const div = document.createElement('div');
         div.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot';
         const b64Match = content.match(/['"]?data['"]?\s*[:=]\s*['"]([A-Za-z0-9+/=\s]{500,})['"]/);
@@ -6164,6 +7239,31 @@ function addChatEntry(type, content, ts, anchor, payload) {
         return;
     }
 
+    // V-1403: Inter-agent outgoing tool calls (send_message / spawn_worker) ALWAYS stay directly
+    // visible as clean compact collapsible rows outside the collapsed technical noise drawer.
+    if (type === 'tool_result' && _handleInterAgentToolResult(chat, content, ts, payload, anchor)) {
+        return;
+    }
+    if (type === 'tool' && !_t3BypassCollapse) {
+        const pendingInput = _pendingAcpToolInputs.get(payload?.tool_use_id);
+        const effContent = pendingInput ? pendingInput.content : content;
+        const effPayload = pendingInput ? {...payload, ...pendingInput.payload} : payload;
+        const meta = _t3ExtractToolMeta(effContent, effPayload);
+        if (meta.category === 'inter_agent_out' || meta.category === 'inter_agent_spawn') {
+            if (pendingInput) _pendingAcpToolInputs.delete(payload.tool_use_id);
+            _t3SealPrecedingGroup(chat, anchor, ts);
+            const row = meta.category === 'inter_agent_out'
+                ? _renderOutgoingSendMessageRow(effContent, effPayload, ts, meta)
+                : _renderOutgoingSpawnWorkerRow(effContent, effPayload, ts, meta);
+            if (row.dataset.toolUseId) liveRemoveToolInput(row.dataset.toolUseId);
+            _insertAndFollow(row, () => {
+                _trimChatNodes(chat);
+                _adoptOrphanResults(chat, row);
+            });
+            return;
+        }
+    }
+
     if (_renderCompactToolEntry(type, content, ts, payload, chat, anchor, _insertAndFollow, _isBase64Image)) return;
 
     // Stream events feed the typewriter buffer — RAF loop renders incrementally
@@ -6171,6 +7271,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         removeWaitingIndicator();
         if (_rateLimitAgent) _hideRateLimitBanner();  // agent resumed → rate limit cleared
         if (!streamBubble) {
+            _t3SealPrecedingGroup(chat, anchor, ts);
             streamBubble = document.createElement('div');
             streamBubble.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot markdown-body streaming';
             streamBubble.style.position = 'relative';
@@ -6192,6 +7293,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
     // replace with authoritative DB content, finalize with copy/timestamp.
     if (type === 'text') {
         _removeCodexThinkingLive('reasoning');
+        _t3SealPrecedingGroup(chat, anchor, ts);
         if (streamBubble) {
             _lastFinalizedStreamHasLogId = Boolean(payload && payload.id != null);
             _stampChatLogNode(streamBubble, payload);
@@ -6214,7 +7316,22 @@ function addChatEntry(type, content, ts, anchor, payload) {
         if (!thActivity || thActivity === 'reasoning') _removeCodexThinkingLive('reasoning', thItemId);
         const card = _renderCodexThinking(content, thActivity === 'plan' ? T('▦ Plan') : T('◇ Reasoning'));
         addTimestamp(card, ts);
-        _insert(card);
+        if (typeof _stampChatLogNode === 'function') _stampChatLogNode(card, payload);
+        const group = _t3GetOrCreateGroup(chat, anchor, ts);
+        const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+        _t3AddStep(group, {
+            key: payload?.id != null ? `thought:${payload.id}` : `thought:${thItemId || ++_t3StepSeq}`,
+            kind: 'thinking',
+            category: 'thinking',
+            rawName: 'thinking',
+            title: _t3IsRu() ? 'Размышления' : 'Thinking',
+            preview: _reasoningPreview(content),
+            liveSummary: _t3IsRu() ? 'размышляет' : 'thinking',
+            status: 'done',
+            node: card,
+            tsMs: _t3ParseTs(ts, !replaying),
+            ts,
+        });
         return;
     }
 
@@ -6258,6 +7375,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         'chat-bot markdown-body'
     }`;
     if (type === 'user_message') {
+        _t3SealPrecedingGroup(chat, anchor, ts);
         const allowedOrigins = new Set([
             'user', 'agent', 'background_task', 'platform', 'system', 'unknown',
         ]);
@@ -6304,31 +7422,85 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 system: T('System'),
                 unknown: T('Unknown'),
             };
-            const senderColor = _senderColor(senders[0]);
-            div.dataset.from = senders.join(', ');
-            div.dataset.origin = origin;
-            div.style.borderLeft = `3px solid ${senderColor}`;
-            div.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot';
-            const label = document.createElement('div');
-            label.className = 'text-xs mb-1 chat-from-label';
-            label.style.color = senderColor;
-            label.textContent = `${originLabels[origin]}: ${senders.join(', ')} → ${selectedAgent}`;
-            div.appendChild(label);
+            const fromPrefixMatch = String(displayContent || '').match(/^\[from:\s*([^\]]+)\]/i);
+            const effectiveOrigin = (origin === 'unknown' && fromPrefixMatch) ? 'agent' : origin;
+            const effectiveSenders = (origin === 'unknown' && fromPrefixMatch)
+                ? [fromPrefixMatch[1].trim()]
+                : senders;
             const agentText = _agentMessageDisplay(displayContent, suppliedDetail && suppliedDetail.subtype);
-            const body = document.createElement('div');
-            body.className = 'markdown-body';
-            body.innerHTML = renderRichMarkdown(agentText);
-            div.appendChild(body);
-            renderImages(body, agentText);
+            const isInterAgentRow = ['agent', 'background_task', 'platform', 'system'].includes(effectiveOrigin)
+                || Boolean(fromPrefixMatch);
+            if (isInterAgentRow) {
+                _renderIncomingInterAgentRow(div, {
+                    origin: effectiveOrigin,
+                    senders: effectiveSenders,
+                    originLabel: originLabels[effectiveOrigin] || T('Agent'),
+                    agentText,
+                    ts,
+                });
+            } else {
+                const senderColor = _senderColor(senders[0]);
+                div.dataset.from = senders.join(', ');
+                div.dataset.origin = origin;
+                div.style.borderLeft = `3px solid ${senderColor}`;
+                div.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot';
+                const label = document.createElement('div');
+                label.className = 'text-xs mb-1 chat-from-label';
+                label.style.color = senderColor;
+                label.textContent = `${originLabels[origin]}: ${senders.join(', ')} → ${selectedAgent}`;
+                div.appendChild(label);
+                const body = document.createElement('div');
+                body.className = 'markdown-body';
+                body.innerHTML = renderRichMarkdown(agentText);
+                div.appendChild(body);
+                renderImages(body, agentText);
+            }
         }
     }
     else if (type === 'tool') {
         _renderFullToolCall(content, payload, div);
+        if (!_t3BypassCollapse) {
+            const meta = _t3ExtractToolMeta(div.dataset.toolContent || content, payload);
+            if (_t3IsNoiseCategory(meta.category)) {
+                addCopyBtn(div, content);
+                addTimestamp(div, ts);
+                if (typeof _stampChatLogNode === 'function') _stampChatLogNode(div, payload);
+                if (payload && payload.trunc) _attachTruncNotice(div, payload, type, ts);
+                if (div.dataset.toolUseId) liveRemoveToolInput(div.dataset.toolUseId);
+                const group = _t3GetOrCreateGroup(chat, anchor, ts);
+                const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+                _t3AddStep(group, {
+                    key: div.dataset.toolUseId || (payload?.id != null ? `log:${payload.id}` : `t3:${++_t3StepSeq}`),
+                    kind: 'tool',
+                    category: meta.category,
+                    rawName: meta.rawName,
+                    title: meta.title,
+                    preview: meta.preview,
+                    liveSummary: meta.liveSummary,
+                    status: replaying ? 'done' : 'live',
+                    node: div,
+                    tsMs: _t3ParseTs(ts, !replaying),
+                    ts,
+                });
+                _trimChatNodes(chat);
+                if (div.dataset.lastTool) liveStartToolClock(div, div.dataset.toolRawName, content, ts);
+                _adoptOrphanResults(chat, div);
+                return;
+            }
+            _t3SealPrecedingGroup(chat, anchor, ts);
+        }
     }
     else if (type === 'tool_result') {
-        if (!_renderFullToolResult(content, ts, payload, anchor, div, _insertAndFollow, _isBase64Image)) return;
+        const targetTool = _toolForResult(chat, payload, anchor, false);
+        const isErr = /<tool_use_error>/.test(content) || payload?.tool_is_error === true || payload?.tool_is_error === 1;
+        const renderedOrphan = _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFollow, _isBase64Image);
+        if (targetTool && targetTool._t3Group) {
+            _t3NotifyToolResult(targetTool, content, ts, isErr);
+        }
+        if (!renderedOrphan) return;
     }
     else if (type === 'error') {
+        _t3SealPrecedingGroup(chat, anchor, ts);
         if (/rate.?limit/i.test(content)) {
             div.textContent = T('⏳ Rate limit — Anthropic temporarily limited requests (this is NOT your subscription limit). Orchestra will retry automatically.');
             div.className = div.className.replace('text-red-400', 'text-amber-400');
@@ -6337,14 +7509,17 @@ function addChatEntry(type, content, ts, anchor, payload) {
         }
     }
     else {
+        _t3SealPrecedingGroup(chat, anchor, ts);
         div.innerHTML = renderRichMarkdown(content);
         const agentColor = agentColors[selectedAgent];
         if (agentColor) div.style.borderLeft = `3px solid ${agentColor}`;
         renderImages(div, content);
     }
 
-    addCopyBtn(div, content);
-    addTimestamp(div, ts);
+    if (!div.dataset.chatInterAgent) {
+        addCopyBtn(div, content);
+        addTimestamp(div, ts);
+    }
     if (type === 'tool' && div.dataset.toolUseId) liveRemoveToolInput(div.dataset.toolUseId);
     _insertAndFollow(div, () => {
         _trimChatNodes(chat);
