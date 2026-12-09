@@ -372,6 +372,11 @@ async def managed_call(row: dict, invocation: int, task: dict) -> dict:
     text, errors, terminal = [], [], None
     async def run():
         nonlocal terminal
+        from types import SimpleNamespace
+        from app.restart_drain import admit_execution, record_provider_start
+
+        eval_session = SimpleNamespace(name=f"eval:{row['run_id']}")
+        admit_execution(eval_session, kind="new")
         await backend.connect()
         mcp = await backend._request("mcpServerStatus/list", {"threadId": backend.session_id, "limit": 100})
         if mcp.get("data") != [] or mcp.get("nextCursor"):
@@ -411,8 +416,10 @@ async def managed_call(row: dict, invocation: int, task: dict) -> dict:
             coding_efforts=frozen.get("runtime_supported_efforts") if frozen.get("stage") == "coding" else None)
         check_slot(row["dispatch_slot_id"], row["run_id"])
         check_task_identity(row)
+        admit_execution(eval_session, kind="new")
         if time.time() >= row["deadline"]:
             raise TimeoutError("evaluation deadline expired during connection")
+        record_provider_start("new")
         await backend.send(task["prompt"])
         async for event in backend.events():
             if event.type == "text":

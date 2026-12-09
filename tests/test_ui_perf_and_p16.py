@@ -422,32 +422,53 @@ def test_v1413_stop_agent_retry_error_toast_and_button_recovery(dashboard_browse
 
 def test_v1413_pending_restart_api_and_cancel_idempotency(monkeypatch):
     """Backend contract for GET /api/restart/pending, POST /api/restart/cancel, and /api/stats restart_pending."""
+    from types import SimpleNamespace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from app.restart_drain import DrainController, DrainState
     from app.routes import system
 
     mini_app = FastAPI()
     mini_app.include_router(system.router)
     client = TestClient(mini_app)
 
-    monkeypatch.setattr(system, "_pending_idle_restart", None)
+    fake_mgr = SimpleNamespace(
+        sessions={},
+        stats=lambda _scope=None: {"active": 2, "total_sessions": 3, "total_cost_usd": 0.5},
+    )
+    drain = DrainController(fake_mgr)
+    fake_mgr.drain = drain
+    monkeypatch.setattr(system, "manager", fake_mgr)
+
     r_idle = client.get("/api/restart/pending")
     assert r_idle.status_code == 200
-    assert r_idle.json() == {
+    idle_resp = r_idle.json()
+    for k, v in {
         "pending": False,
         "requested_by": None,
         "waiting_on": [],
         "started_at": None,
         "reason": "",
         "committing": False,
-    }
+        "state": "open",
+        "drain_id": None,
+        "mode": None,
+        "target": "web",
+        "deadline_at": None,
+        "remaining_s": None,
+        "busy": [],
+    }.items():
+        assert idle_resp[k] == v
+    assert isinstance(idle_resp["parked"], dict)
+    assert isinstance(idle_resp["process"], dict)
+    assert {"pid", "generation", "started_at", "code_rev"} <= set(idle_resp["process"])
 
     # Cancel when nothing pending is idempotent
     r_cancel_none = client.post("/api/restart/cancel")
     assert r_cancel_none.status_code == 200
-    assert r_cancel_none.json() == {"ok": True, "cancelled": False, "status": "none"}
+    assert r_cancel_none.json() == {"ok": True, "cancelled": False, "status": "none", "state": "open"}
 
-    # Arm a pending idle restart with a stub task implementing done()/cancel()
+    # Arm a pending soft-drain with a stub waiter task implementing done()/cancel()
     class _StubTask:
         def __init__(self):
             self.cancelled = False
@@ -460,14 +481,18 @@ def test_v1413_pending_restart_api_and_cancel_idempotency(monkeypatch):
             return True
 
     stub_task = _StubTask()
-    pending = system._IdleRestart(
-        wake_request={"session_name": "Orchestra-orchestrator", "reason": "V-1413 deploy"},
-        armed_at="2026-12-09T10:00:00+00:00",
-        task=stub_task,  # type: ignore[arg-type]
-        committing=False,
-    )
-    monkeypatch.setattr(system, "_pending_idle_restart", pending)
-    monkeypatch.setattr(system, "_running_agent_names", lambda _mgr: ["worker-alpha", "worker-beta"])
+    fake_mgr.sessions = {
+        "w1": SimpleNamespace(id="w1", name="worker-alpha", status="running", is_busy=True, is_orchestrator=False, backend_type="codex"),
+        "w2": SimpleNamespace(id="w2", name="worker-beta", status="running", is_busy=True, is_orchestrator=False, backend_type="claude"),
+    }
+    drain._state = DrainState.SOFT_DRAIN
+    drain._drain_id = "testdrain001"
+    drain._mode = "graceful"
+    drain._requested_by = "Orchestra-orchestrator"
+    drain._reason = "V-1413 deploy"
+    drain._started_at = "2026-12-09T10:00:00+00:00"
+    drain._deadline_at = "2026-12-09T10:01:30+00:00"
+    drain._waiter_task = stub_task  # type: ignore[assignment]
 
     r_active = client.get("/api/restart/pending")
     assert r_active.status_code == 200
@@ -477,28 +502,38 @@ def test_v1413_pending_restart_api_and_cancel_idempotency(monkeypatch):
     assert active_resp["waiting_on"] == ["worker-alpha", "worker-beta"]
     assert active_resp["started_at"] == "2026-12-09T10:00:00+00:00"
     assert active_resp["reason"] == "V-1413 deploy"
+    assert active_resp["committing"] is False
+    assert active_resp["state"] == "soft_drain"
+    assert active_resp["drain_id"] == "testdrain001"
+    assert active_resp["mode"] == "graceful"
+    assert [b["session"] for b in active_resp["busy"]] == ["worker-alpha", "worker-beta"]
 
     # /api/stats also includes restart_pending
-    monkeypatch.setattr(
-        system.manager,
-        "stats",
-        lambda _scope=None: {"active": 2, "total_sessions": 3, "total_cost_usd": 0.5},
-    )
     r_stats = client.get("/api/stats")
     assert r_stats.status_code == 200
     stats_resp = r_stats.json()
     assert stats_resp["restart_pending"]["pending"] is True
     assert stats_resp["restart_pending"]["waiting_on"] == ["worker-alpha", "worker-beta"]
+    assert stats_resp["restart_pending"]["state"] == "soft_drain"
 
     # Cancel pending restart -> cancels task and clears state
     r_cancel_ok = client.post("/api/restart/cancel")
     assert r_cancel_ok.status_code == 200
-    assert r_cancel_ok.json() == {"ok": True, "cancelled": True, "status": "cancelled"}
-    assert system._pending_idle_restart is None
+    cancel_body = r_cancel_ok.json()
+    assert cancel_body["ok"] is True
+    assert cancel_body["cancelled"] is True
+    assert cancel_body["status"] == "cancelled"
+    assert cancel_body["state"] == "open"
+    assert drain.state is DrainState.OPEN
     assert stub_task.cancelled is True
 
     # Repeat cancel is idempotent
-    assert client.post("/api/restart/cancel").json() == {"ok": True, "cancelled": False, "status": "none"}
+    assert client.post("/api/restart/cancel").json() == {
+        "ok": True,
+        "cancelled": False,
+        "status": "none",
+        "state": "open",
+    }
 
 
 def test_v1413_pending_restart_banner_visibility_and_cancel_click(dashboard_browser: Browser):

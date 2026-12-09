@@ -390,6 +390,22 @@ def _conflict(delivery_id: str) -> tuple[dict, int]:
     }, 409
 
 
+_DRAIN_PARKED_CHAT_LOGGED = {"code": "DRAIN_PARKED", "chat_logged": True}
+
+
+def _is_chat_logged(row) -> bool:
+    if row is None:
+        return False
+    raw = row["error_json"] if "error_json" in row.keys() else None
+    if not raw:
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("chat_logged") is True
+
+
 async def accept_message_delivery(
     *,
     delivery_id: str,
@@ -410,6 +426,7 @@ async def accept_message_delivery(
     provenance: MessageProvenance,
     quota_wait=None,
     cron_job_id: str | None = None,
+    chat_logged: bool = False,
 ) -> tuple[dict, int]:
     """Commit one receipt, then best-effort wake its target runner.
 
@@ -502,7 +519,12 @@ async def accept_message_delivery(
                     origin, origin_detail,
                     "WAITING_QUOTA" if quota_wait is not None else "QUEUED",
                     json.dumps(wait_error(quota_wait, delivery_id=delivery_id), ensure_ascii=False)
-                    if quota_wait is not None else None,
+                    if quota_wait is not None
+                    else (
+                        json.dumps(_DRAIN_PARKED_CHAT_LOGGED, ensure_ascii=False)
+                        if chat_logged
+                        else None
+                    ),
                     now, now,
                 ),
             )
@@ -512,7 +534,7 @@ async def accept_message_delivery(
             resource = _resource(inserted_row, connection=connection)
             inserted = True
         connection.commit()
-        wake_runner = (inserted or retrying) and quota_wait is None
+        wake_runner = (inserted or retrying) and quota_wait is None and bool(wake)
     except Exception:
         try:
             connection.rollback()
@@ -525,10 +547,10 @@ async def accept_message_delivery(
                 return _conflict(delivery_id)
             resource = _resource(committed, acceptance="ALREADY_ACCEPTED")
             if retrying:
-                wake_runner = committed["state"] == "PREPARING"
+                wake_runner = committed["state"] == "PREPARING" and bool(wake)
             else:
                 inserted = True
-                wake_runner = committed["state"] != "WAITING_QUOTA"
+                wake_runner = committed["state"] != "WAITING_QUOTA" and bool(wake)
         else:
             raise
     finally:
@@ -555,34 +577,46 @@ def prepare_message_delivery(delivery_id: str) -> dict:
         ).fetchone()
         if row is None:
             raise KeyError(f"message delivery not found: {delivery_id}")
+        chat_logged = _is_chat_logged(row)
         if row["state"] == "QUEUED" or (
-            row["state"] == "PREPARING" and row["user_log_id"] is None
+            row["state"] == "PREPARING" and row["user_log_id"] is None and not chat_logged
         ):
-
-            cursor = connection.execute(
-                """INSERT INTO logs (
-                       session_id, ts, type, content, origin, origin_detail
-                   ) VALUES (?, ?, 'user_message', ?, ?, ?)""",
-                (
-                    row["target_session_id"], _now(),
-                    row["rendered_message"],
-                    row["origin"], row["origin_detail"],
-                ),
-            )
-            connection.execute(
-                """UPDATE message_deliveries
-                   SET state='PREPARING', user_log_id=?, updated_at=?
-                   WHERE delivery_id=? AND state IN ('QUEUED','PREPARING')""",
-                (cursor.lastrowid, _now(), delivery_id),
-            )
+            if chat_logged:
+                connection.execute(
+                    """UPDATE message_deliveries
+                       SET state='PREPARING', updated_at=?
+                       WHERE delivery_id=? AND state='QUEUED'""",
+                    (_now(), delivery_id),
+                )
+            else:
+                cursor = connection.execute(
+                    """INSERT INTO logs (
+                           session_id, ts, type, content, origin, origin_detail
+                       ) VALUES (?, ?, 'user_message', ?, ?, ?)""",
+                    (
+                        row["target_session_id"], _now(),
+                        row["rendered_message"],
+                        row["origin"], row["origin_detail"],
+                    ),
+                )
+                connection.execute(
+                    """UPDATE message_deliveries
+                       SET state='PREPARING', user_log_id=?, updated_at=?
+                       WHERE delivery_id=? AND state IN ('QUEUED','PREPARING')""",
+                    (cursor.lastrowid, _now(), delivery_id),
+                )
             row = connection.execute(
                 "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,)
             ).fetchone()
         if row["state"] != "PREPARING":
             return _resource(row, connection=connection)
-        user_log = connection.execute(
-            "SELECT content FROM logs WHERE id=?", (row["user_log_id"],)
-        ).fetchone()
+        user_log = (
+            connection.execute(
+                "SELECT content FROM logs WHERE id=?", (row["user_log_id"],)
+            ).fetchone()
+            if row["user_log_id"] is not None
+            else None
+        )
         return {
             **_resource(row, connection=connection),
             "user_log_id": row["user_log_id"],
@@ -1267,12 +1301,21 @@ async def run_message_delivery(delivery_id: str, manager=None) -> None:
                 intercepted["fan_id"], row["target_name"], delivery_id,
             )
     except asyncio.CancelledError as error:
+        from app.restart_drain import is_draining
+
         if context.dispatched:
             mark_message_delivery_unknown(delivery_id, error)
-        elif _is_cron_delivery(row, context.provenance):
-            # Runtime teardown may cancel a cron runner before it reaches the
-            # drain gate. Its already accepted fire belongs to startup recovery.
-            _update_state(delivery_id, "QUEUED", clear_user_log=True)
+        elif _is_cron_delivery(row, context.provenance) or is_draining(manager):
+            # Runtime teardown or drain may cancel a runner before it reaches the
+            # provider. Keep the already accepted payload QUEUED for reopen/boot.
+            if _is_chat_logged(row):
+                _update_state(
+                    delivery_id, "QUEUED", error=_DRAIN_PARKED_CHAT_LOGGED, clear_user_log=False,
+                )
+            else:
+                _update_state(delivery_id, "QUEUED", clear_user_log=True)
+            if intercepted and intercepted["released"]:
+                fan_barrier.rearm_wake(intercepted["fan_id"])
         else:
             mark_message_delivery_failed_before_submit(delivery_id, error)
             try:
@@ -1287,16 +1330,23 @@ async def run_message_delivery(delivery_id: str, manager=None) -> None:
         raise
     except Exception as error:
         from app.quota_gate import QuotaGateError
-        from app.session import DrainingRefused
+        from app.restart_drain import DrainingRefused
 
         if context.dispatched:
             outcome = mark_message_delivery_unknown(delivery_id, error)
             if outcome["delivery_state"] != "FAILED_BEFORE_SUBMIT":
                 raise
-        elif isinstance(error, DrainingRefused) and _is_cron_delivery(row, context.provenance):
-            # Submission has definitely not started. Keep the accepted payload for
-            # startup recovery, without a timer or a misleading delivered log.
-            _update_state(delivery_id, "QUEUED", clear_user_log=True)
+        elif isinstance(error, DrainingRefused):
+            # PR-1B: ALL delivery kinds park durably as QUEUED during drain (never
+            # FAILED_BEFORE_SUBMIT), and resume cleanly on drain reopen or boot.
+            if _is_chat_logged(row):
+                _update_state(
+                    delivery_id, "QUEUED", error=_DRAIN_PARKED_CHAT_LOGGED, clear_user_log=False,
+                )
+            else:
+                _update_state(delivery_id, "QUEUED", clear_user_log=True)
+            if intercepted and intercepted["released"]:
+                fan_barrier.rearm_wake(intercepted["fan_id"])
             return
         elif isinstance(error, QuotaGateError):
             mark_message_delivery_waiting_quota(delivery_id, error.decision)
@@ -1735,7 +1785,11 @@ def fail_deliveries_to_archived_targets(target_session_id: str | None = None) ->
 
 async def _wake_idle_waiting_targets(manager) -> int:
     from app import mailbox
+    from app.restart_drain import is_draining
     from app.session_state import AgentStatus
+
+    if is_draining(manager):
+        return 0
 
     with db._conn() as connection:
         rows = connection.execute(
@@ -1833,13 +1887,16 @@ async def sweep_stuck_deliveries(manager=None) -> dict:
     result["recovered"] = await asyncio.to_thread(retry_pending_steer_recoveries)
     result["archived"] = await asyncio.to_thread(fail_deliveries_to_archived_targets)
     result["woken"] = await _wake_idle_waiting_targets(manager)
-    with db._conn() as connection:
-        targets = [row[0] for row in connection.execute(
-            "SELECT DISTINCT target_session_id FROM message_deliveries WHERE state IN ('QUEUED','PREPARING')"
-        )]
-    for target in targets:
-        ensure_target_runner(target)
-        result["runners"] += 1
+    from app.restart_drain import is_draining
+
+    if not is_draining(manager):
+        with db._conn() as connection:
+            targets = [row[0] for row in connection.execute(
+                "SELECT DISTINCT target_session_id FROM message_deliveries WHERE state IN ('QUEUED','PREPARING')"
+            )]
+        for target in targets:
+            ensure_target_runner(target)
+            result["runners"] += 1
     result["warned"] = await asyncio.to_thread(_warn_long_stuck)
     with db._conn() as connection:
         # Отправитель в архиве уже не прочтёт отказ; без этого запись жила бы вечно и

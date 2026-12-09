@@ -124,7 +124,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "worker_wip": "Show uncommitted files and unmerged commits (empty base_ref uses persisted base).",
     "kill_worker": "Stop and archive a worker. Blocked by dirty/unmerged work unless force=True.",
     "change_worker_model": "Change idle worker model keeping dialog (clean_handoff=True starts fresh). Local luna needs model_reason.",
-    "restart_orchestra": "Orchestra-orchestrator only. Arm restart when idle; cancel=True disarms; force=True deadlocks only.",
+    "restart_orchestra": "Orchestra-orchestrator only. Soft-drain & restart (mode=graceful|drain_then_force|force, drain_timeout_s, cancel, target).",
     "send_file": "Queue local file for Telegram delivery. Retry ambiguous sends with same event_id. as_document forces doc.",
     "send_files": "Queue local files for Telegram album. Retry ambiguous sends with same event_id. Auto-splits mixed/long.",
     "notify_user": "Orchestrators only. Tag user once at turn end for decision/incident/reversal/plan change; skip if active <10m.",
@@ -2635,12 +2635,26 @@ async def temp_rule_remove(rule_id: str | None = None, id: str | None = None) ->
 
 
 @mcp.tool()
-async def restart_orchestra(reason: str = "", force: bool = False, cancel: bool = False) -> dict:
-    """Orchestra-orchestrator only. Arm a restart after every agent (including you) is idle, then wake Orchestra-orchestrator after startup. Returns immediately; finish your turn normally. Call again to update the reason, or pass cancel=True to disarm. force=True bypasses the idle check and may interrupt turns; use only for emergency deadlocks."""
+async def restart_orchestra(
+    reason: str = "",
+    mode: str = "graceful",
+    drain_timeout_s: int = 90,
+    cancel: bool = False,
+    force: bool = False,
+    target: str = "web",
+) -> dict:
+    """Orchestra-orchestrator only. Soft-drain (new turns park durably) and restart when busy turns settle, then wake Orchestra-orchestrator after startup. mode: graceful (fail-open at deadline, default), drain_then_force (cut remaining at deadline), or force (immediate). drain_timeout_s: 10..900 (default 90). cancel=True disarms; force=True aliases mode='force'."""
+    body: dict[str, Any] = {"reason": reason, "force": force, "cancel": cancel}
+    if mode != "graceful":
+        body["mode"] = mode
+    if drain_timeout_s != 90:
+        body["drain_timeout_s"] = drain_timeout_s
+    if target != "web":
+        body["target"] = target
     return await _api(
         "POST",
         "/api/system/restart-orchestra",
-        json={"reason": reason, "force": force, "cancel": cancel},
+        json=body,
         timeout=90,
     )
 

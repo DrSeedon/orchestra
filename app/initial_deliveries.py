@@ -202,6 +202,10 @@ def spawn_resume_verdict(
 
 def ensure_delivery_runner(delivery_id: str) -> None:
     """Start at most one local runner for a committed delivery."""
+    from app.restart_drain import is_draining
+
+    if is_draining():
+        return
     current = _runner_tasks.get(delivery_id)
     if current is not None and not current.done():
         return
@@ -608,6 +612,39 @@ def mark_initial_delivery_waiting_quota(delivery_id: str, decision) -> dict:
         return _resource(row)
 
 
+def mark_initial_delivery_requeued(delivery_id: str) -> dict:
+    """Return a pre-submit initial delivery to QUEUED when parked by drain (never FAILED)."""
+    delivery_id = _validate_delivery_id(delivery_id)
+    with db._conn() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT * FROM initial_deliveries WHERE delivery_id=?", (delivery_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"initial delivery not found: {delivery_id}")
+        if row["state"] != "PREPARING":
+            return _resource(row)
+        connection.execute(
+            """UPDATE initial_deliveries
+               SET state='QUEUED', error_json=NULL, updated_at=?
+               WHERE delivery_id=? AND state='PREPARING'""",
+            (_now(), delivery_id),
+        )
+        if row["user_log_id"] is not None:
+            connection.execute(
+                "UPDATE initial_deliveries SET user_log_id=NULL WHERE delivery_id=?",
+                (delivery_id,),
+            )
+            connection.execute(
+                "DELETE FROM logs WHERE id=? AND session_id=? AND type='user_message'",
+                (row["user_log_id"], row["session_id"]),
+            )
+        row = connection.execute(
+            "SELECT * FROM initial_deliveries WHERE delivery_id=?", (delivery_id,),
+        ).fetchone()
+        return _resource(row)
+
+
 def mark_initial_delivery_failed_before_submit(
     delivery_id: str, error: BaseException,
 ) -> dict:
@@ -740,16 +777,24 @@ async def run_initial_delivery(delivery_id: str, *, manager=None) -> None:
             provenance=context.provenance,
         )
     except asyncio.CancelledError as error:
+        from app.restart_drain import is_draining
+
         if context.dispatched:
             mark_initial_delivery_unknown(delivery_id, error)
+        elif is_draining(manager):
+            mark_initial_delivery_requeued(delivery_id)
         else:
             mark_initial_delivery_failed_before_submit(delivery_id, error)
         raise
     except Exception as error:
         from app.quota_gate import QuotaGateError
+        from app.restart_drain import DrainingRefused
 
         if context.dispatched:
             mark_initial_delivery_unknown(delivery_id, error)
+        elif isinstance(error, DrainingRefused):
+            mark_initial_delivery_requeued(delivery_id)
+            return
         elif isinstance(error, QuotaGateError):
             mark_initial_delivery_waiting_quota(delivery_id, error.decision)
             return
@@ -791,6 +836,17 @@ def _observe_runner(task: asyncio.Task[None]) -> None:
         task.result()
     except Exception:
         logger.exception("initial delivery runner failed")
+
+
+def resume_queued_initial_deliveries() -> None:
+    """Reopen known-unsubmitted initial deliveries after live drain cancel/timeout (no orphan kill)."""
+    with db._conn() as connection:
+        replayable = connection.execute(
+            """SELECT delivery_id FROM initial_deliveries
+               WHERE state IN ('QUEUED', 'PREPARING') ORDER BY created_at, delivery_id"""
+        ).fetchall()
+    for row in replayable:
+        ensure_delivery_runner(row["delivery_id"])
 
 
 async def recover_initial_deliveries() -> None:

@@ -231,31 +231,19 @@ def _handoff_blocked_result(prepared) -> dict:
     }
 
 
-class DrainingRefused(RuntimeError):
-    """Ход не начат: идёт дренаж перед рестартом (#220 T2).
+from app.restart_drain import (
+    DrainingRefused,
+    admit_execution,
+    is_draining as _is_draining,
+    notify_drain_settled,
+    park_execution,
+    record_provider_start,
+)
 
-    Отказ громкий намеренно. Durable-очереди СООБЩЕНИЙ в проекте нет: `enqueue_fact`
-    хранит ФАКТ недоставки, а не само сообщение (`_attach_pending_facts` ниже), поэтому
-    «тихо положить и доставить потом» было бы обещанием, которого система не выполняет.
-    Внешний отправитель — агент, человек в TG, дашборд — видит ошибку и повторяет сам.
-    """
 
-
-def _refuse_if_draining(session: "AgentSession") -> None:
-    """Гейт допуска. СИНХРОННЫЙ и вызывается вплотную к присвоению RUNNING.
-
-    Ни здесь, ни между этим вызовом и `status = RUNNING` не должно быть ни одного
-    `await`: `send()` держит `_lifecycle_lock` через несколько await'ов
-    (`_apply_pending_identity_restart`, `_apply_manifest_effort`), и ранняя проверка
-    позволила бы ходу стартовать ПОСЛЕ того, как дренаж снял снимок живых ходов.
-    """
-    from app.deps import manager
-
-    if getattr(manager, "draining", False):
-        raise DrainingRefused(
-            f"[{session.name}] Orchestra перезапускается: идёт дренаж, новый ход не "
-            f"начинается. Повтори через минуту."
-        )
+def _refuse_if_draining(session: "AgentSession", *, kind: str = "new") -> None:
+    """Backwards-compatible alias delegating to unified `admit_execution`."""
+    admit_execution(session, kind="substep" if kind == "substep" else "new")
 
 
 def _claude_subscription_limit_active() -> bool:
@@ -1333,6 +1321,7 @@ class AgentSession:
         self._turn_start = asyncio.get_event_loop().time()
         self._last_msg_time = self._turn_start
         self.status = AgentStatus.RUNNING
+        record_provider_start("substep" if compact_ack else "new")
         self._persist()
         self._start_checklist_reminder()
 
@@ -1594,6 +1583,14 @@ class AgentSession:
 
             capabilities = get_runtime(self.backend_type).capabilities
             if (
+                not self._compacting
+                and not self._overflow_compact_scheduled
+                and self.status != AgentStatus.RUNNING
+            ):
+                # Early drain gate BEFORE overflow/pre-limit compaction, user_message log,
+                # prompt assembly, identity restart, or manifest effort side effects.
+                admit_execution(self, kind="new")
+            if (
                 delivery is None
                 and not self._compacting
                 and not self._overflow_compact_scheduled
@@ -1647,6 +1644,8 @@ class AgentSession:
                     and (self.status == AgentStatus.RUNNING or self._mailbox_held_after_stop)):
                 raise DeliveryDeferred("mailbox drain requires a turn to end normally")
             if self.status == AgentStatus.RUNNING:
+                # Class S: same-turn steers PASS in SOFT_DRAIN, park in COMMITTING.
+                admit_execution(self, kind="substep")
                 if delivery is not None:
                     if (
                         not capabilities.mid_turn_inject
@@ -1869,8 +1868,10 @@ class AgentSession:
 
             self.progress_pct = 0
             self.progress_status = ""
+            user_message_logged = False
             if delivery is None:
                 log_user_message(message)
+                user_message_logged = True
 
             did_inject = False
             pending_th = ""
@@ -1990,7 +1991,12 @@ class AgentSession:
             await self._apply_manifest_effort()
 
             if self.status in (AgentStatus.IDLE, AgentStatus.WAITING):
-                _refuse_if_draining(self)  # no await between here and RUNNING below
+                try:
+                    admit_execution(self, kind="new")  # no await between here and RUNNING below
+                except DrainingRefused as refusal:
+                    if user_message_logged:
+                        refusal.chat_logged = True
+                    raise
                 self._start_turn_state(
                     owner_initiated=owner_initiated,
                     input_provenance=provenance,
@@ -3607,6 +3613,44 @@ class AgentSession:
         self._pending_owner_initiated_turn = False
         self._pending_owner_texts.clear()
 
+    async def _park_pending_messages(self, reason: str = "drain") -> None:
+        """Durably park queued in-memory messages into `message_deliveries` (chat_logged=True)."""
+        messages = list(self._pending_messages)
+        if not messages:
+            return
+        owner_texts = list(self._pending_owner_texts)
+        ordered = _owner_texts_first(messages, owner_texts)
+        combined = ordered[0] if len(ordered) == 1 else "\n".join(
+            f"--- message {i+1}/{len(ordered)} ---\n{msg}"
+            for i, msg in enumerate(ordered)
+        )
+        owner_initiated = self._pending_owner_initiated_turn
+        acp_inputs = list(self._pending_acp_provenance)
+        if owner_initiated:
+            provenance = MessageProvenance(origin="user", senders=("user",), subtype=f"pending_{reason}")
+        elif len(acp_inputs) == 1:
+            provenance = acp_inputs[0]
+        elif acp_inputs:
+            senders = tuple(dict.fromkeys(sender for item in acp_inputs for sender in item.senders))
+            provenance = MessageProvenance(
+                origin=acp_inputs[0].origin, senders=senders or ("unknown",), subtype=f"pending_{reason}",
+            )
+        else:
+            provenance = MessageProvenance(origin="unknown", senders=("unknown",), subtype=f"pending_{reason}")
+        await park_execution(
+            self,
+            combined,
+            provenance=provenance,
+            chat_logged=True,
+            origin_key=None,
+            source_principal=f"platform:pending-{reason}",
+        )
+        self._pending_messages.clear()
+        self._pending_owner_initiated_turn = False
+        self._pending_owner_texts.clear()
+        self._pending_acp_provenance.clear()
+        self._log("status", f"{len(messages)} pending message(s) durably parked ({reason})")
+
     async def _flush_pending(self) -> None:
         # Brief delay: let the just-finished turn fully settle (persist, hibernate schedule)
         # before starting the next one — avoids nested lock acquisition from the same coroutine
@@ -3621,6 +3665,17 @@ class AgentSession:
                 return
             if not self._pending_messages:
                 self._lifecycle_lock.release()
+                return
+            if _is_draining():
+                try:
+                    await self._park_pending_messages("drain")
+                except Exception as park_error:
+                    logger.warning(f"[{self.name}] drain park of pending messages failed: {park_error}")
+                    self._queue_drain_fact(
+                        "flush", f"не доехало отложенных сообщений: {len(self._pending_messages)}",
+                    )
+                finally:
+                    self._lifecycle_lock.release()
                 return
             try:
                 ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
@@ -3732,7 +3787,7 @@ class AgentSession:
                 )
             self._log("status", f"delivering {len(msgs)} queued message(s)")
             try:
-                _refuse_if_draining(self)  # no await between here and RUNNING below
+                admit_execution(self, kind="new")  # no await between here and RUNNING below
                 turn_provenance = acp_provenance
                 if turn_provenance is None and acp_inputs and not owner_initiated:
                     from app.session_turns import is_unattended_provenance
@@ -3792,10 +3847,6 @@ class AgentSession:
                     self._listen_task.add_done_callback(self._on_task_done)
                 self._quota_block_notice_signature = ""
             except DrainingRefused as refusal:
-                # Отправителя, которому можно отказать, здесь нет — ход начинал сам
-                # `_flush_pending`. Сообщения возвращаются в память (умрут с процессом),
-                # поэтому агенту остаётся ФАКТ: после рестарта он узнает, что до него
-                # не доехало, вместо тишины (#220 T2).
                 self._log("status", f"drain: {refusal}")
                 self._pending_messages[0:0] = msgs
                 self._pending_owner_initiated_turn |= owner_initiated
@@ -3804,9 +3855,13 @@ class AgentSession:
                 self.status = AgentStatus.IDLE
                 self._persist()
                 self._turns.publish_turn_finished()
-                self._queue_drain_fact(
-                    "flush", f"не доехало отложенных сообщений: {len(msgs)}",
-                )
+                try:
+                    await self._park_pending_messages("drain")
+                except Exception as park_error:
+                    logger.warning(f"[{self.name}] drain park after flush refusal failed: {park_error}")
+                    self._queue_drain_fact(
+                        "flush", f"не доехало отложенных сообщений: {len(msgs)}",
+                    )
             except Exception as e:
                 logger.error(f"[{self.name}] flush pending failed: {e}")
                 self._pending_messages[0:0] = msgs
@@ -3927,6 +3982,9 @@ class AgentSession:
                 raise RuntimeError("cannot compact while agent is running")
             if reserve and self._compacting:
                 raise RuntimeError("compact already in progress")
+            # Class N (new compaction) refuses during SOFT_DRAIN & COMMITTING;
+            # Class B (substep of already-reserved compaction) passes in SOFT_DRAIN.
+            admit_execution(self, kind="new" if reserve else "substep")
             if reserve:
                 self._compacting = True
                 self._compaction_started_at = time.time()
@@ -3992,10 +4050,12 @@ class AgentSession:
         )
         try:
             async def start_native_compact():
+                admit_execution(self, kind="substep")
                 backend = await self._ensure_backend()
                 compact_context = getattr(backend, "compact_context", None)
                 if not callable(compact_context):
                     raise RuntimeError("Codex backend does not support native compact")
+                record_provider_start("substep")
                 self._hibernated = False
                 generation = (self.session_id, self.model, self.backend_type)
                 turn_gen = self._turn_gen
@@ -4116,6 +4176,7 @@ class AgentSession:
             }
         finally:
             self._compacting = False
+            notify_drain_settled()
             if self._pending_messages:
                 self._spawn_bg(self._flush_pending())
             elif self.status == AgentStatus.IDLE:
@@ -4162,6 +4223,8 @@ class AgentSession:
             pass_started = time.monotonic()
             pass_cost = cost
             self._log_compact_event(compact_id, action="step_start", phase=phase)
+            admit_execution(self, kind="substep")
+            record_provider_start("substep")
             pass_message = (
                 InjectedMessage(prompt, provenance, "")
                 if self.backend_type == "antigravity"
@@ -4347,6 +4410,7 @@ class AgentSession:
             if self.backend_type == "antigravity":
                 self._last_context = dict(pre_compact_context)
             self._compacting = False
+            notify_drain_settled()
             self._log_compact_event(
                 compact_id,
                 action="finish",
@@ -4399,9 +4463,11 @@ class AgentSession:
                     backend = self._make_backend()
 
                 async def start_summary_turn():
+                    admit_execution(self, kind="substep")
                     if need_connect:
                         await backend.connect()
                         self._backend = backend
+                    record_provider_start("substep")
                     summary_message = COMPACT_PROMPT
                     if self.backend_type == "antigravity":
                         summary_message = InjectedMessage(summary_message, provenance, "")
@@ -4584,7 +4650,7 @@ class AgentSession:
         ack_deferred = False
         try:
             async def start_ack_turn():
-                _refuse_if_draining(self)  # no await between here and RUNNING below
+                admit_execution(self, kind="substep")  # bounded substep of already-reserved compaction
                 self._start_turn_state(compact_ack=True, owner_initiated=(
                     self.backend_type == "antigravity" and provenance is not None
                     and provenance.origin == "user"))
@@ -4674,6 +4740,7 @@ class AgentSession:
             self._compact_ack_event = None
             self._compact_ack_gen = -1
             self._compacting = False
+            notify_drain_settled()
             if self._pending_messages and not ack_deferred:
                 self._spawn_bg(self._flush_pending())
             self._wake_durable_message_deliveries()
@@ -4793,20 +4860,34 @@ class AgentSession:
         if (self._manually_interrupted or self._turn_gen != expected_turn_gen
                 or self._session_limit_hit):
             return
+        retry_text = "[system] Retrying after rate limit. Continue where you left off."
+        provenance = MessageProvenance(
+            origin="system", senders=("system",), subtype="rate_limit_retry",
+        )
         try:
-            provenance = MessageProvenance(
-                origin="system", senders=("system",), subtype="rate_limit_retry",
-            )
             await self.send(
-                "[system] Retrying after rate limit. Continue where you left off.",
+                retry_text,
                 provenance=provenance,
                 retry_generation=generation,
             )
         except DrainingRefused as refusal:
-            if not self._finish_failed_continuation(generation):
+            if generation != (self._turn_gen, self._turn_start_cancel_gen):
                 return
             self._log("status", f"drain: {refusal}")
-            self._queue_drain_fact("rate-limit-retry", "повтор после rate limit срезан")
+            try:
+                await park_execution(
+                    self,
+                    retry_text,
+                    provenance=provenance,
+                    chat_logged=False,
+                    origin_key=f"rate_limit_retry:{self.id}:{expected_turn_gen}",
+                )
+            except Exception as park_error:
+                logger.warning(f"[{self.name}] drain park of rate-limit retry failed: {park_error}")
+                self._queue_drain_fact("rate-limit-retry", "повтор после rate limit срезан")
+            self.status = AgentStatus.IDLE
+            self._persist()
+            self._turns.publish_turn_finished()
         except Exception as e:
             logger.warning(f"[{self.name}] rate-limit retry failed: {e}")
             self._finish_failed_continuation(generation)
@@ -4815,6 +4896,14 @@ class AgentSession:
         """Resume through a fresh SDK transport after an upstream stream failure."""
         generation = (expected_turn_gen, self._turn_start_cancel_gen)
         await asyncio.sleep(delay)
+        retry_text = (
+            "[system] Retrying after transient server error. Continue where you "
+            "left off. Do not repeat completed research; execute the pending "
+            "deliverable now."
+        )
+        provenance = MessageProvenance(
+            origin="system", senders=("system",), subtype="server_error_retry",
+        )
         try:
             async with self._lifecycle_lock:
                 # A real user message already started a newer turn; it supersedes this
@@ -4825,24 +4914,33 @@ class AgentSession:
                         or self._compacting
                         or self._session_limit_hit):
                     return
+                admit_execution(self, kind="new")
                 await self._disconnect_backend()
-            provenance = MessageProvenance(
-                origin="system", senders=("system",), subtype="server_error_retry",
-            )
             await self.send(
-                "[system] Retrying after transient server error. Continue where you "
-                "left off. Do not repeat completed research; execute the pending "
-                "deliverable now.",
+                retry_text,
                 provenance=provenance,
                 retry_generation=generation,
             )
         except DrainingRefused as refusal:
-            if not self._finish_failed_continuation(generation):
+            if generation != (self._turn_gen, self._turn_start_cancel_gen):
                 return
             self._log("status", f"drain: {refusal}")
-            self._queue_drain_fact(
-                "server-error-retry", "повтор после сбоя апстрима срезан",
-            )
+            try:
+                await park_execution(
+                    self,
+                    retry_text,
+                    provenance=provenance,
+                    chat_logged=False,
+                    origin_key=f"server_error_retry:{self.id}:{expected_turn_gen}",
+                )
+            except Exception as park_error:
+                logger.warning(f"[{self.name}] drain park of server-error retry failed: {park_error}")
+                self._queue_drain_fact(
+                    "server-error-retry", "повтор после сбоя апстрима срезан",
+                )
+            self.status = AgentStatus.IDLE
+            self._persist()
+            self._turns.publish_turn_finished()
         except Exception as e:
             logger.warning(f"[{self.name}] server-error retry failed: {e}")
             self._finish_failed_continuation(generation)
@@ -4852,22 +4950,37 @@ class AgentSession:
         await asyncio.sleep(1)
         if self._manually_interrupted or self._turn_gen != expected_turn_gen:
             return
+        continue_text = "[system] Turn limit reached. Continue where you left off."
+        provenance = MessageProvenance(
+            origin="system", senders=("system",), subtype="turn_limit_continue",
+        )
         try:
-            provenance = MessageProvenance(
-                origin="system", senders=("system",), subtype="turn_limit_continue",
-            )
             await self.send(
-                "[system] Turn limit reached. Continue where you left off.",
+                continue_text,
                 provenance=provenance,
                 retry_generation=generation,
             )
         except DrainingRefused as refusal:
-            if not self._finish_failed_continuation(generation):
+            if generation != (self._turn_gen, self._turn_start_cancel_gen):
                 return
             self._log("status", f"drain: {refusal}")
-            self._queue_drain_fact(
-                "auto-continue", "автопродолжение после лимита ходов срезано",
-            )
+            try:
+                await park_execution(
+                    self,
+                    continue_text,
+                    provenance=provenance,
+                    chat_logged=False,
+                    origin_key=f"auto_continue:{self.id}:{expected_turn_gen}:{self._auto_continue_count}",
+                )
+            except Exception as park_error:
+                logger.warning(f"[{self.name}] drain park of auto-continue failed: {park_error}")
+                self._queue_drain_fact(
+                    "auto-continue", "автопродолжение после лимита ходов срезано",
+                )
+            self._auto_continue_count = 0
+            self.status = AgentStatus.IDLE
+            self._persist()
+            self._turns.publish_turn_finished()
         except Exception as e:
             logger.warning(f"[{self.name}] auto-continue failed: {e}")
             self._finish_failed_continuation(generation)

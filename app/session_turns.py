@@ -445,6 +445,9 @@ class TurnManager:
     def publish_turn_finished(self) -> None:
         self.end_turn_shell_policy()
         self.s._turn_finished_event.set()
+        from app.restart_drain import notify_drain_settled
+
+        notify_drain_settled()
 
     def track_parent_report(self, event: AgentEvent, tool_name: str) -> None:
         """Only a successful send to this worker's parent suppresses its auto-report.
@@ -804,9 +807,35 @@ class TurnManager:
         # max_turns: SDK hit per-turn ceiling — auto-continue so agent doesn't stop mid-task.
         # tool_use is NOT included: it means external interrupt (stop/kill/permission), not agent wanting more.
         if sr in ("error_max_turns", "max_turns") and ok:
+            from app.restart_drain import is_draining, park_execution
+
             if s._auto_continue_count >= s.AUTO_CONTINUE_MAX:
                 logger.warning(f"[{s.name}] auto-continue cap ({s.AUTO_CONTINUE_MAX}) reached — staying idle")
                 s._log("error", f"auto-continue cap reached ({s.AUTO_CONTINUE_MAX}) — agent stuck at {sr}")
+            elif is_draining():
+                continue_idx = s._auto_continue_count + 1
+                expected_gen = s._turn_gen
+                s._auto_continue_count = 0
+                s._log("status", f"{sr} ({nt} turns) during drain — parking auto-continue durably")
+                self.finish_turn_status()
+                provenance = MessageProvenance(
+                    origin="system", senders=("system",), subtype="turn_limit_continue",
+                )
+
+                async def _park_continue() -> None:
+                    try:
+                        await park_execution(
+                            s,
+                            "[system] Turn limit reached. Continue where you left off.",
+                            provenance=provenance,
+                            chat_logged=False,
+                            origin_key=f"auto_continue:{s.id}:{expected_gen}:{continue_idx}",
+                        )
+                    except Exception as park_error:
+                        logger.warning(f"[{s.name}] drain park of auto-continue failed: {park_error}")
+
+                s._spawn_bg(_park_continue())
+                return
             else:
                 s._auto_continue_count += 1
                 s._log("status", f"{sr} ({nt} turns), auto-continuing "
@@ -968,6 +997,11 @@ class TurnManager:
         # терминальное состояние ребёнка и может отпустить веер, пока у этого же ребёнка
         # лежит невыданный вход, — родитель получит сводку по недоработавшему ребёнку.
         from app import mailbox
+        from app.restart_drain import is_draining
+
+        if is_draining():
+            self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
+            return
         if self.hold_mailbox_after_stop():
             self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
             return
@@ -1217,6 +1251,9 @@ class TurnManager:
         turn_id = getattr(backend, "active_turn_id", None)
         turn_id = turn_id if isinstance(turn_id, str) and turn_id else None
         try:
+            from app.restart_drain import admit_execution
+
+            admit_execution(s, kind="substep")
             s._exclude_skillcache_turn("steered")
             await backend.send(_render_mailbox(_owner_first(held)))
         except BaseException as error:
@@ -1361,6 +1398,13 @@ class TurnManager:
             self._defer_mailbox(ids, deferred)
             return
         except Exception as exc:
+            from app.restart_drain import DrainingRefused
+
+            if isinstance(exc, DrainingRefused):
+                mailbox.release_claim(ids)
+                s._log("status", f"mailbox: {len(ids)} kept durably during drain")
+                self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
+                return
             if isinstance(exc, ValueError) and "antigravity_interactive_only" in str(exc):
                 mailbox.quarantine(ids)
                 s._log(
@@ -1419,10 +1463,13 @@ class TurnManager:
         # end, so this waiter covers it. Dying with the process loses nothing: the
         # rows are still in the mailbox for the next turn end.
         from app import mailbox
+        from app.restart_drain import is_draining
 
         s = self.s
         for _ in range(MAILBOX_DEFER_POLLS):
             await asyncio.sleep(1)
+            if is_draining():
+                return
             if (s._compacting or getattr(s, "_overflow_compact_scheduled", False)
                     or s.status == AgentStatus.RUNNING):
                 continue
@@ -1436,6 +1483,10 @@ class TurnManager:
 
     def schedule_context_compaction(self, live_pct: int) -> None:
         """Run both automatic compaction decisions from one validated context."""
+        from app.restart_drain import is_draining
+
+        if is_draining():
+            return
         s = self.s
         from app.runtime_registry import get_runtime
         if not get_runtime(s.backend_type).capabilities.automated_prompts:
@@ -1487,8 +1538,11 @@ class TurnManager:
         (or after a limit change, a cooldown, a turn that grew past the limit), which
         would otherwise start a turn that Codex compacts inside.
         """
+        from app.restart_drain import is_draining
         from app.session import auto_compact_enabled
 
+        if is_draining():
+            return False
         s = self.s
         measured = _codex_pre_limit_threshold(s)
         if measured is None or not auto_compact_enabled():

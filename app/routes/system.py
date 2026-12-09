@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response, Form
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -3878,28 +3878,18 @@ async def restart_server(
     background_tasks: BackgroundTasks | None = None,
     *,
     wake_request: dict | None = None,
-    require_idle: bool = False,
 ):
     watchdog = None
     preflight_succeeded = False
     saved_wake_id: str | None = None
     try:
         from app import main as app_main
-        # Do not take over a drain started by a different restart caller.
-        if require_idle and manager.draining:
-            return {"ok": False, "status": "waiting_for_idle"}
         app_main.clear_restart_failure()
         verdict = await restart_preflight()
         # В проде ветка недостижима: preflight отказов больше не возвращает. Держит её мок в
         # tests/test_fd_adopt.py — снимать вместе с ним и контрактом `ok` (follow-up).
         if not verdict["ok"]:
             raise HTTPException(409, verdict["reason"])
-        if require_idle and _running_agent_names(manager):
-            # Recheck behind both gates before persisting a wake marker or arming
-            # the exit guard. Work admitted just before the gates closed wins.
-            manager.end_drain()
-            app_main.open_mutating_admission()
-            return {"ok": False, "status": "waiting_for_idle"}
         preflight_succeeded = True
         # The preflight left BOTH gates closed so nothing new starts. If the restart does not
         # actually happen, they must not stay shut: a stuck-closed gate answers every mutating
@@ -4016,6 +4006,12 @@ def _restart_wake_request(actor: dict, reason: str) -> dict:
 
 @router.post("/api/restart")
 async def restart_server_route(request: Request, background_tasks: BackgroundTasks):
+    from app.restart_drain import (
+        DEFAULT_DRAIN_TIMEOUT_S,
+        VALID_DRAIN_MODES,
+        get_drain_controller,
+    )
+
     raw_body = await request.body()
     payload: dict = {}
     if raw_body:
@@ -4026,6 +4022,28 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
         if not isinstance(parsed, dict):
             raise HTTPException(400, "request body must be a JSON object")
         payload = parsed
+
+    if "mode" in payload and payload["mode"] is not None:
+        if not isinstance(payload["mode"], str) or payload["mode"] not in VALID_DRAIN_MODES:
+            raise HTTPException(
+                400, f"invalid mode: must be one of {sorted(VALID_DRAIN_MODES)}"
+            )
+    if "drain_timeout_s" in payload and payload["drain_timeout_s"] is not None:
+        raw_timeout = payload["drain_timeout_s"]
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise HTTPException(400, "drain_timeout_s must be a number")
+
+    mode = str(payload.get("mode") or "graceful")
+    drain_timeout_s = (
+        payload["drain_timeout_s"]
+        if payload.get("drain_timeout_s") is not None
+        else DEFAULT_DRAIN_TIMEOUT_S
+    )
+    cancel = bool(payload.get("cancel", False))
+    force = bool(payload.get("force", False))
+    target = str(payload.get("target") or "web")
+    reason = str(payload.get("reason") or "")
+
     wake_caller = bool(payload.get("wake_caller") or payload.get("notify_after_restart"))
     caller_sid = request.headers.get("x-orchestra-session-id", "").strip()
     if caller_sid or wake_caller:
@@ -4033,39 +4051,56 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
         if actor is None:
             return _restart_not_authorized()
         # Older MCP processes use this route. Any authenticated agent restart
-        # still needs the idle gate; only the operator's plain route is unchanged.
+        # uses the soft-drain gate; only the operator's plain route commits immediately.
         return await _request_wake_restart(
-            _restart_wake_request(actor, str(payload.get("reason") or "")),
+            _restart_wake_request(actor, reason),
+            mode=mode,
+            drain_timeout_s=drain_timeout_s,
+            force=force,
+            cancel=cancel,
+            target=target,
         )
-    return await restart_server(background_tasks)
+
+    if cancel:
+        return get_drain_controller(manager).cancel()
+    if (
+        force
+        or ("mode" not in payload and "drain_timeout_s" not in payload)
+        or mode == "force"
+    ):
+        return await restart_server(background_tasks)
+
+    drain = get_drain_controller(manager)
+
+    async def _operator_commit(_drain_id: str, _remaining_busy: list[dict], _wake_req: dict | None) -> dict:
+        return await restart_server(None)
+
+    return drain.arm_soft_drain(
+        reason=reason,
+        mode=mode,
+        drain_timeout_s=drain_timeout_s,
+        target=target,
+        requested_by="operator",
+        wake_request=None,
+        on_commit=_operator_commit,
+        on_timeout_open=None,
+        task_registry=_restart_tasks,
+    )
 
 
 class RestartOrchestraRequest(BaseModel):
     reason: str = ""
+    mode: Literal["graceful", "drain_then_force", "force"] = "graceful"
+    drain_timeout_s: int = 90
     force: StrictBool = False
     cancel: StrictBool = False
+    target: str = "web"
 
 
 def _pending_restart_payload() -> dict:
-    pending = _pending_idle_restart
-    if pending is None:
-        return {
-            "pending": False,
-            "requested_by": None,
-            "waiting_on": [],
-            "started_at": None,
-            "reason": "",
-            "committing": False,
-        }
-    req = pending.wake_request or {}
-    return {
-        "pending": True,
-        "requested_by": req.get("session_name") or req.get("actor") or None,
-        "waiting_on": _running_agent_names(manager),
-        "started_at": pending.armed_at,
-        "reason": req.get("reason") or "",
-        "committing": bool(pending.committing),
-    }
+    from app.restart_drain import get_drain_controller
+
+    return get_drain_controller(manager).status_payload()
 
 
 @router.get("/api/restart/pending")
@@ -4074,16 +4109,14 @@ async def restart_pending_route():
 
 
 @router.post("/api/restart/cancel")
-async def restart_cancel_route():
-    pending = _pending_idle_restart
-    if pending is None:
-        return {"ok": True, "cancelled": False, "status": "none"}
-    if pending.committing:
-        return {"ok": True, "cancelled": False, "status": "committing"}
-    _forget_idle_restart(pending)
-    if pending.task is not None and not pending.task.done():
-        pending.task.cancel()
-    return {"ok": True, "cancelled": True, "status": "cancelled"}
+async def restart_cancel_route(request: Request = None):
+    from app.restart_drain import get_drain_controller
+
+    if request is not None:
+        caller_sid = request.headers.get("x-orchestra-session-id", "").strip()
+        if caller_sid and _restart_wake_actor(request) is None:
+            return _restart_not_authorized()
+    return get_drain_controller(manager).cancel()
 
 
 @router.post("/api/system/restart-orchestra")
@@ -4093,152 +4126,128 @@ async def restart_orchestra_route(request: Request, payload: RestartOrchestraReq
         return _restart_not_authorized()
     payload = payload or RestartOrchestraRequest()
     return await _request_wake_restart(
-        _restart_wake_request(actor, payload.reason), force=payload.force, cancel=payload.cancel,
+        _restart_wake_request(actor, payload.reason),
+        mode=payload.mode,
+        drain_timeout_s=payload.drain_timeout_s,
+        force=payload.force,
+        cancel=payload.cancel,
+        target=payload.target,
     )
 
 
-RESTART_IDLE_POLL_S = 1.0
-RESTART_IDLE_QUIET_S = 2.0
+def _running_agent_names(mgr, exclude_caller: bool = False) -> list[str]:
+    """Cover the cut_names predicate plus start/finish and compaction windows."""
+    from app.restart_drain import get_drain_controller
+
+    return get_drain_controller(mgr).busy_names(exclude_caller=exclude_caller)
 
 
-def _running_agent_names(manager, exclude_caller: bool = False) -> list[str]:
-    """Cover the cut_names predicate plus start/finish and auto-continuation windows."""
-    busy = []
-    for session in manager.sessions.values():
-        if exclude_caller and session.name == "Orchestra-orchestrator":
-            continue
-        status = getattr(session.status, "value", session.status)
-        lifecycle_lock = getattr(session, "_lifecycle_lock", None)
-        finished = getattr(session, "_turn_finished_event", None)
-        if (
-            status == "running"
-            or session.is_busy
-            or (lifecycle_lock is not None and lifecycle_lock.locked())
-            # An auto-continued turn can briefly publish IDLE between segments.
-            or (status == "idle" and getattr(session, "_turn_gen", 0)
-                and finished is not None and not finished.is_set())
-        ):
-            busy.append(session.name)
-    from app.acp_mux_client import external_acp_mux_enabled
-
-    if not external_acp_mux_enabled():
-        from app.acp_mux import active_mux_turns
-        busy.extend(active_mux_turns())
-    return sorted(busy)
-
-
-@dataclass
-class _IdleRestart:
-    wake_request: dict
-    armed_at: str
-    task: asyncio.Task | None = None
-    committing: bool = False
-
-
-_pending_idle_restart: _IdleRestart | None = None
 _force_wake_dispatching = False
 
 
-def _forget_idle_restart(pending: _IdleRestart) -> None:
-    global _pending_idle_restart
-    if _pending_idle_restart is pending:
-        _pending_idle_restart = None
+async def _notify_drain_timeout(info: dict) -> None:
+    """Inform the requesting orchestrator when a graceful drain timed out and failed open."""
+    wake_req = info.get("wake_request") or {}
+    session_id = str(wake_req.get("session_id") or "")
+    if not session_id:
+        return
+    holders = info.get("holders") or []
+    waited_s = info.get("waited_s", 0.0)
+    drain_id = info.get("drain_id", "")
+    if holders:
+        holder_lines = "\n".join(
+            f"- {h.get('session', '?')} ({h.get('kind', 'worker')}, "
+            f"backend={h.get('backend') or 'unknown'}, age={h.get('turn_age_s', 0)}s)"
+            for h in holders
+        )
+    else:
+        holder_lines = "- (none recorded)"
+    body = (
+        f"[Orchestra soft-drain timed out after {waited_s}s (mode=graceful, drain_id={drain_id})]\n"
+        f"Admission has reopened (OPEN) and all parked queues were resumed.\n"
+        f"Blocking holders at deadline:\n{holder_lines}\n"
+        f"Retry `restart_orchestra` once clear, or pass `mode='drain_then_force'` if appropriate."
+    )
+    from app.events import MessageProvenance
 
-
-async def _wait_for_idle_restart(pending: _IdleRestart) -> None:
-    loop = asyncio.get_running_loop()
-    idle_since = None
-    last_turns = None
-    try:
-        # Keep admission open, and do not write to the DB while waiting. Queued
-        # messages alone need not run now (e.g. quota-held work); the quiet window
-        # covers immediate queue handoffs. Turn generations catch short turns
-        # that start and finish between two samples.
-        while True:
-            from app.acp_mux_client import external_acp_mux_enabled
-
-            turns = {s.id: getattr(s, "_turn_gen", None) for s in manager.sessions.values()}
-            if not external_acp_mux_enabled():
-                from app.acp_mux import mux_turn_generation
-                turns["__acp_mux__"] = mux_turn_generation()
-            if manager.draining or _running_agent_names(manager):
-                idle_since = None
-            else:
-                now = loop.time()
-                if idle_since is None or turns != last_turns:
-                    idle_since = now
-                elif now - idle_since >= RESTART_IDLE_QUIET_S:
-                    pending.committing = True
-                    outcome = await restart_server(wake_request=pending.wake_request, require_idle=True)
-                    if outcome.get("status") != "waiting_for_idle":
-                        return
-                    pending.committing = False
-                    idle_since = None
-            last_turns = turns
-            await asyncio.sleep(RESTART_IDLE_POLL_S)
-    except Exception:
-        logger.exception("idle-gated restart_orchestra failed")
-    finally:
-        _forget_idle_restart(pending)
+    provenance = MessageProvenance(
+        origin="platform",
+        senders=("Orchestra",),
+        subtype="restart_drain_timeout",
+        ref=str(drain_id or ""),
+    )
+    session = manager.sessions.get(session_id)
+    if session is None:
+        ensure_loaded = getattr(manager, "ensure_loaded_by_id", None)
+        if callable(ensure_loaded):
+            session = await ensure_loaded(session_id)
+    if session is None:
+        return
+    send_fn = getattr(manager, "send", None)
+    if callable(send_fn):
+        await send_fn(
+            session.id,
+            body,
+            provenance=provenance,
+            origin_key=f"drain_timeout:{drain_id}:{session.id}",
+        )
 
 
 async def _request_wake_restart(
-    wake_request: dict, *, force: bool = False, cancel: bool = False,
+    wake_request: dict,
+    *,
+    mode: str = "graceful",
+    drain_timeout_s: float | int = 90,
+    force: bool = False,
+    cancel: bool = False,
+    target: str = "web",
 ) -> dict:
-    global _pending_idle_restart, _force_wake_dispatching
-    pending = _pending_idle_restart
+    global _force_wake_dispatching
+    from app.restart_drain import DrainState, get_drain_controller
+
+    drain = get_drain_controller(manager)
     if cancel:
-        if pending is None or pending.committing:
-            return {"ok": True, "cancelled": False, "status": "none"}
-        _forget_idle_restart(pending)
-        pending.task.cancel()
-        return {"ok": True, "cancelled": True, "status": "cancelled"}
+        return drain.cancel()
 
-    if force and pending is not None and not pending.committing:
-        _forget_idle_restart(pending)
-        pending.task.cancel()
-        pending = None
+    effective_mode = "force" if force else (mode or "graceful")
 
-    if manager.draining or _force_wake_dispatching or _pending_restart_wake_id or (
-        pending is not None and pending.committing
-    ):
-        return {"ok": True, "status": "restarting", "message": "Restart already in progress."}
+    if drain.state is DrainState.COMMITTING or _force_wake_dispatching or _pending_restart_wake_id:
+        return {
+            "ok": True,
+            "status": "restarting",
+            "state": DrainState.COMMITTING.value,
+            "drain_id": drain.drain_id,
+            "message": "Restart already in progress.",
+        }
 
-    if force:
+    if effective_mode == "force":
+        if drain.state is DrainState.SOFT_DRAIN:
+            # Transition directly to COMMITTING without waking parked queues.
+            drain.begin_committing(reason=wake_request.get("reason", ""))
         _force_wake_dispatching = True
         try:
             return {"status": "scheduled", **await _schedule_wake_restart(wake_request)}
         finally:
             _force_wake_dispatching = False
 
-    if pending is None:
-        pending = _IdleRestart(wake_request, datetime.now(timezone.utc).isoformat())
-        _pending_idle_restart = pending
-        task = pending.task = asyncio.create_task(_wait_for_idle_restart(pending))
-        _restart_tasks.add(task)
-        task.add_done_callback(_restart_tasks.discard)
-        # Also clean up if cancelled by shutdown before the coroutine first runs.
-        task.add_done_callback(lambda _: _forget_idle_restart(pending))
-    else:
-        pending.wake_request["reason"] = wake_request["reason"]
+    async def _commit_wake(
+        _drain_id: str,
+        _remaining_busy: list[dict],
+        active_wake_req: dict | None,
+    ) -> dict:
+        return await restart_server(wake_request=active_wake_req or wake_request)
 
-    busy = _running_agent_names(manager)
-    if busy == [pending.wake_request["session_name"]]:
-        message = (
-            "Deferred restart armed: will restart automatically as soon as your turn "
-            "finishes and all agents are idle."
-        )
-    else:
-        message = f"Deferred restart armed: waiting for all agents to become idle (currently busy: {busy})."
-    return {
-        "ok": True,
-        "status": "waiting_for_idle",
-        "busy_agents": busy,
-        "reason": pending.wake_request["reason"],
-        "armed_at": pending.armed_at,
-        "wait_for_idle": True,
-        "message": message,
-    }
+    return drain.arm_soft_drain(
+        reason=str(wake_request.get("reason") or ""),
+        mode=effective_mode,
+        drain_timeout_s=drain_timeout_s,
+        target=target,
+        requested_by=wake_request.get("session_name"),
+        wake_request=wake_request,
+        on_commit=_commit_wake,
+        on_timeout_open=_notify_drain_timeout,
+        task_registry=_restart_tasks,
+    )
 
 
 #: V-1324 emergency path: the caller may still be blocked on this HTTP call.

@@ -511,12 +511,36 @@ async def _flush_batch(sid: str, batch: list):
         return
     await _tell_compacting(sid, valid)
     try:
+        from app.restart_drain import Parked
+
         provenance = MessageProvenance(
             origin="user", senders=("user",), subtype="telegram",
         )
-        await _manager.send(
-            sid, combined, provenance=provenance,
-        )
+        first = next((m for m, _c in valid if m is not None), None)
+        msg_ids = [
+            str(getattr(m, "message_id"))
+            for m, _c in valid
+            if m is not None and getattr(m, "message_id", None) is not None
+        ]
+        chat_id = getattr(getattr(first, "chat", None), "id", None) if first is not None else None
+        origin_key = f"tg:{chat_id}:{','.join(msg_ids)}" if (chat_id is not None and msg_ids) else None
+        send_kwargs = {"provenance": provenance}
+        if origin_key is not None:
+            send_kwargs["origin_key"] = origin_key
+        result = await _manager.send(sid, combined, **send_kwargs)
+        if isinstance(result, Parked) and first is not None and bot is not None:
+            try:
+                await _tg_send_safe(
+                    first.chat.id,
+                    "⏳ принято, доставлю после рестарта",
+                    thread_id=getattr(first, "message_thread_id", None),
+                    important=True,
+                )
+            except Exception as notify_err:
+                logger.warning(
+                    "could not tell the user the message is parked for %s: %s",
+                    sid, err_text(notify_err),
+                )
     except Exception as error:
         # Недоставку обязан увидеть ЮЗЕР, а не журнал сервера: этот путь вызывается из
         # фоновой задачи дебаунса, и раньше исключение умирало в ней молча (#30, замер:

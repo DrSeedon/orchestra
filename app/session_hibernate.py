@@ -196,9 +196,14 @@ class HibernateManager:
                     logger.warning(f"[{s.name}] heartbeat: listener dead but status=RUNNING — reconnecting")
                     s._log("error", "heartbeat detected dead listener, reconnecting")
                     try:
+                        from app.restart_drain import admit_execution, record_provider_start
+
+                        admit_execution(s, kind="substep")
                         await s._reconnect_backend()
                         s._listen_task = asyncio.create_task(s._persistent_event_loop())
                         s._listen_task.add_done_callback(s._on_task_done)
+                        admit_execution(s, kind="substep")
+                        record_provider_start("substep")
                         await s._backend.send(
                             "[system] " + platform_interruption_notice(
                                 "backend disconnect", getattr(s, "task_id", ""),

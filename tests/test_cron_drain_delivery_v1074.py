@@ -25,7 +25,7 @@ def cron(tmp_path, monkeypatch):
     session = SimpleNamespace(
         id="fixture-recipient", name="fixture-worker", scope=str(tmp_path),
         task_id="fixture-task", branch="task-fixture/worker", needs_switch=False,
-        parent_name="", last_task_sender="", model="hub-gpt-6.1-sol", send=AsyncMock(),
+        parent_name="", last_task_sender="", model="hub-gpt-6.2-sol", send=AsyncMock(),
     )
     db.save_session(dict(
         id=session.id, name=session.name, scope=session.scope, cwd=str(tmp_path),
@@ -474,7 +474,7 @@ async def test_recovered_pending_text_does_not_attach_referenced_private_file(cr
     remote.mkdir()
     state = hw.WorkspaceState(remote.name, str(tmp_path), str(remote), thread_id="fixture-thread")
     state.save()
-    backend = HubBackend("hub-gpt-6.1-sol", str(tmp_path))
+    backend = HubBackend("hub-gpt-6.2-sol", str(tmp_path))
     ssh = FakeSsh(tmp_path)
     ssh.put = AsyncMock(side_effect=AssertionError("text recovery must not upload files"))
     backend._ssh, backend._state, backend._run_id = ssh, state, "fixture-run"

@@ -913,7 +913,11 @@ class BgJobManager:
             self._restore_report_provenance(session)
             injected = self._terminal_message(job_id, outcome, body)
             await self._session_manager.send(
-                session.id, injected, provenance=injected.provenance,
+                session.id,
+                injected,
+                provenance=injected.provenance,
+                origin_key=f"bg:{job_id}:{outcome}",
+                message_kind="background_task",
             )
             return None
         except Exception as error:
@@ -1278,7 +1282,11 @@ class BgJobManager:
                             subtype="cron_command_timeout", ref=job_id,
                         )
                         await self._session_manager.send(
-                            session.id, body, provenance=provenance,
+                            session.id,
+                            body,
+                            provenance=provenance,
+                            origin_key=f"bg:{job_id}:cron_command_timeout:{delivery_id}",
+                            message_kind="background_task",
                         )
                 return
 
