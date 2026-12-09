@@ -1,4 +1,16 @@
-# Runtime processes stop with Orchestra; persisted conversations resume after startup.
+# Orchestra Web Plane (post-Step-3 converged systemd unit, PR-3D).
+# Runtime CLI processes & bg_run jobs live in orchestra-runner.service; Hub Gemini lives in
+# agy-hub-mux.service. Live VPS convergence runs ONLY via `scripts/cutover_runner.sh`
+# (`--apply` -> 48h soak -> `--check-legacy-bg` -> `--converge-killmode`) AFTER PR-3B
+# (`ORCHESTRA_RUNNER_BG_RUN=1`) and PR-3C1 (`ORCHESTRA_RUNNER_RUNTIMES=codex,grok`) are active
+# and 0 legacy pre-cutover bg_run PIDs remain in orchestra-api.
+#
+# Drop-in compatibility preserved:
+#   - 25-hub-acp-mux.conf (PR-2D)
+#   - 30-runner.conf (PR-3D)
+#   - 60-runtime-isolation.conf (#303, pinned ExecStart= runtime)
+#   - 80-restart-backoff.conf (crash-loop backoff; planned restarts use polkit PR-1D)
+#   - 95-startup-rollback.conf (V-1383 independent startup guard)
 [Unit]
 Description=Orchestra AI Agent Orchestrator
 After=network.target
@@ -40,17 +52,26 @@ ExecStart=/home/kesha/orchestra/.venv/bin/python -m uvicorn app.main:app --fd 3 
 Restart=always
 RestartSec=5
 
-# Nested runtime cgroups support per-agent hibernation within this service.
+# Step 3 convergence (PR-3D): web plane owns only its own control group; cgroup delegation
+# moved from orchestra.service (formerly Delegate=yes) to orchestra-runner.service
+# (Delegate=yes, DelegateSubgroup=runner). Activate on live VPS ONLY via
+# `scripts/cutover_runner.sh --converge-killmode` after PR-3B/PR-3C1 + 48h soak + 0 legacy
+# pre-cutover bg_run PIDs in orchestra-api.
 KillMode=control-group
 SendSIGKILL=yes
 TimeoutStopSec=90
-Delegate=yes
+Delegate=no
 FileDescriptorStoreMax=0
 
-# Unchanged from the current live unit — deliberate, not inherited by accident.
+# Converged Step 3 VPS RAM split (applied live via scripts/cutover_runner.sh):
+#   orchestra.service        3G / 4G   (web plane, OOMScoreAdjust=800)
+#   orchestra-runner.service 10G / 12G (execution plane, OOMScoreAdjust=800; children 1000)
+#   agy-hub-mux.service      3G / 4G   (Hub Gemini relay, OOMScoreAdjust=900)
+#   agy-acp-mux.service      512M/768M (personal/Kesha — untouched)
+#   kesha-bot-vps.service / telegram-bot-api.service — untouched
 OOMScoreAdjust=800
-MemoryHigh=8G
-MemoryMax=12G
+MemoryHigh=3G
+MemoryMax=4G
 
 [Install]
 WantedBy=multi-user.target
