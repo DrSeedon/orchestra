@@ -588,7 +588,8 @@ CREATE TABLE turn_usage (
                 tool_intervals_count INTEGER,
                 tool_intervals_missing INTEGER,
                 source_records_json TEXT NOT NULL DEFAULT '[]',
-                codex_speed TEXT
+                codex_speed TEXT,
+                runtime_turn_ref TEXT
             );
 
 CREATE TABLE claude_history_usage_messages (
@@ -868,3 +869,18 @@ CREATE TABLE IF NOT EXISTS runtime_attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_runtime_attachments_kind_phase
  ON runtime_attachments(runtime_kind, phase);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_runtime_event
+ ON logs(session_id, event_id) WHERE event_id LIKE 'rt:%';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_usage_runtime_ref
+ ON turn_usage(runtime_turn_ref) WHERE runtime_turn_ref IS NOT NULL AND runtime_turn_ref != '';
+
+CREATE TABLE IF NOT EXISTS runtime_event_receipts (
+ turn_ref TEXT NOT NULL,
+ seq INTEGER NOT NULL,
+ event_id TEXT NOT NULL,
+ payload_hash TEXT NOT NULL,
+ committed_at TEXT NOT NULL,
+ PRIMARY KEY (turn_ref, seq)
+);

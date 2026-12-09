@@ -614,6 +614,75 @@ async def _shutdown_runtime(
     )
 
 
+class WebWriterLockError(RuntimeError):
+    """Raised when another live Orchestra web process already holds data/.web-writer.lock."""
+
+
+def web_writer_lock_path(db_path: Path | None = None) -> Path:
+    if db_path is not None:
+        return Path(db_path).resolve().parent / ".web-writer.lock"
+    from app import db as database
+
+    return Path(database.DB_PATH).resolve().parent / ".web-writer.lock"
+
+
+def acquire_web_writer_lock(lock_path: Path | None = None):
+    """Acquire non-blocking exclusive flock on `data/.web-writer.lock`.
+
+    Fails fast with `WebWriterLockError` (subclass of `RuntimeError`) if another
+    live web process already holds the writer lock. Uses `O_CLOEXEC` so child
+    processes never inherit the lock file descriptor.
+    """
+    import fcntl
+
+    path = Path(lock_path) if lock_path is not None else web_writer_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    handle = os.fdopen(fd, "r+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        holder = ""
+        try:
+            handle.seek(0)
+            holder = handle.read(256).strip()
+        except Exception:
+            holder = ""
+        handle.close()
+        detail = f" (held by: {holder})" if holder else ""
+        raise WebWriterLockError(
+            f"Another live Orchestra web writer already holds {path}{detail}; "
+            "refusing dual-writer SQLite startup"
+        ) from exc
+    except BaseException:
+        handle.close()
+        raise
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"pid={os.getpid()} generation={_PROCESS_GENERATION}\n")
+        handle.flush()
+    except OSError:
+        pass
+    return handle
+
+
+def release_web_writer_lock(handle) -> None:
+    if handle is None:
+        return
+    import fcntl
+
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # НИКОГДА под pytest: каждый TestClient(app) входит в lifespan, а `.env` чекаута
@@ -623,251 +692,260 @@ async def lifespan(app: FastAPI):
     # данные. Изоляция пофикстурно опаздывает — отказ должен быть в самом коде.
     # Тот же класс ошибки, что у уборки worktree в `manager.py`.
     import sys as _sys
-    if "pytest" in _sys.modules:
+    under_pytest = "pytest" in _sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if under_pytest:
         logger.warning("load_dotenv skipped: running under pytest")
     else:
         from dotenv import load_dotenv
         load_dotenv()
     from app import db as database
     database.DB_PATH = database._db_path_from_env()
-    if "pytest" in _sys.modules:
-        agent_cgroup = None
-        os.environ.pop("ORCHESTRA_AGENT_CGROUP", None)
-        os.environ.pop("ORCHESTRA_AGENT_ROOT", None)
-        os.environ.pop("ORCHESTRA_AGENT_CGROUP_REQUIRED", None)
-        agent_cgroup_error = "disabled under pytest"
-        agent_cgroup_required = False
-    else:
-        from app.agent_cgroups import initialize_agent_cgroup
-        agent_cgroup, agent_cgroup_error, agent_cgroup_required = initialize_agent_cgroup()
-    app.state.agent_cgroup = str(agent_cgroup) if agent_cgroup else ""
-    app.state.agent_cgroup_error = agent_cgroup_error
-    app.state.agent_cgroup_required = agent_cgroup_required
-    from app.session import validate_auto_compact_window_config
-    validate_auto_compact_window_config()
-    # Миграция V-576 идёт ДО init_db: тот отказывается стартовать на базе чужой
-    # версии, а привести её к нужной — как раз задача миграции. От владельца при
-    # этом требуется один рестарт и ни одной команды на остановленной системе.
-    from app.startup_migration import migrate_v576
-    from app.task_runtime import task_repository_path
-    with _timed_startup_phase("migrate_v576"):
-        app.state.v576_migration = migrate_v576(database.DB_PATH, task_repository_path())
-    with _timed_startup_phase("init_db"):
-        init_db()
-    from app.routes.system import hydrate_antigravity_quota
+    writer_lock = None
+    if not under_pytest:
+        writer_lock = acquire_web_writer_lock(web_writer_lock_path(database.DB_PATH))
+    app.state.web_writer_lock = writer_lock
+    try:
+        if "pytest" in _sys.modules:
+            agent_cgroup = None
+            os.environ.pop("ORCHESTRA_AGENT_CGROUP", None)
+            os.environ.pop("ORCHESTRA_AGENT_ROOT", None)
+            os.environ.pop("ORCHESTRA_AGENT_CGROUP_REQUIRED", None)
+            agent_cgroup_error = "disabled under pytest"
+            agent_cgroup_required = False
+        else:
+            from app.agent_cgroups import initialize_agent_cgroup
+            agent_cgroup, agent_cgroup_error, agent_cgroup_required = initialize_agent_cgroup()
+        app.state.agent_cgroup = str(agent_cgroup) if agent_cgroup else ""
+        app.state.agent_cgroup_error = agent_cgroup_error
+        app.state.agent_cgroup_required = agent_cgroup_required
+        from app.session import validate_auto_compact_window_config
+        validate_auto_compact_window_config()
+        # Миграция V-576 идёт ДО init_db: тот отказывается стартовать на базе чужой
+        # версии, а привести её к нужной — как раз задача миграции. От владельца при
+        # этом требуется один рестарт и ни одной команды на остановленной системе.
+        from app.startup_migration import migrate_v576
+        from app.task_runtime import task_repository_path
+        with _timed_startup_phase("migrate_v576"):
+            app.state.v576_migration = migrate_v576(database.DB_PATH, task_repository_path())
+        with _timed_startup_phase("init_db"):
+            init_db()
+        from app.routes.system import hydrate_antigravity_quota
 
-    with _timed_startup_phase("hydrate_and_schema"):
-        hydrate_antigravity_quota()
-        from app.quota_gate import initialize_gate_override
-        initialize_gate_override()
-        from app import checklists as _checklists
-        _checklists.ensure_schema()
-        with database._conn() as connection:
-            connection.execute("DROP TABLE IF EXISTS task_proposals")
-        app.state.turn_usage_timing_schema_columns_added = database.ensure_turn_usage_timing_schema()
-    with _timed_startup_phase("owner_activity_backfill"):
-        app.state.owner_activity_backfill = _run_once_startup_migration(
-            "startup_migration:owner_activity_backfill",
-            database.ensure_owner_activity_schema,
-            default={"inserted": 0, "scanned": 0, "skipped": True},
-        )
-    from app.quota_gate import initialize_quota_policy_history
-    with _timed_startup_phase("quota_policy_history_backfill"):
-        app.state.quota_policy_history_backfill = _run_once_startup_migration(
-            "startup_migration:quota_policy_history",
-            initialize_quota_policy_history,
-            default=0,
-        )
-    with _timed_startup_phase("v745_quota_history_correction"):
-        app.state.v745_quota_history_correction = _run_once_startup_migration(
-            "startup_migration:v745_quota_history_correction",
-            database.correct_v745_quota_policy_history_effective_from,
-            default="skipped",
-        )
-    # V-621 идёт ДО sync_catalog: тот читает `catalog()`, а до миграции общий файл
-    # ещё не несёт `include_scopes` — sync_catalog должен увидеть уже разбитый вид.
-    from app.catalog_migration_v621 import migrate_v621
-    from app.project_catalog import catalog_path as _project_catalog_path
-    with _timed_startup_phase("migrate_v621"):
-        app.state.v621_migration = _run_once_startup_migration(
-            "startup_migration:v621",
-            lambda: migrate_v621(_project_catalog_path()),
-            default={"state": "already"},
-        )
-    # Каталог проектов раньше разметки: она ходит по зарегистрированным scope,
-    # а регистрирует их теперь файл `.orchestra/projects.yaml`, а не строка БД.
-    from app.tm import sync_catalog
-    from app.db import _conn as _database_connection
-    with _timed_startup_phase("sync_catalog"):
-        with _database_connection() as connection:
-            app.state.project_catalog = sync_catalog(connection)
-    from app.orchestra_layout import migrate_registered_project_layouts
-    with _timed_startup_phase("migrate_registered_project_layouts"):
-        layout_migrations = _run_once_startup_migration(
-            "startup_migration:project_layouts",
-            lambda: migrate_registered_project_layouts(),
-            default={},
-        )
-    app.state.layout_migrations = layout_migrations
-    for project_id, result in layout_migrations.items():
-        if result.get("status") == "failed":
-            logger.error(
-                "project layout migration failed: project=%s code=%s error=%s",
-                project_id,
-                result.get("code", "ORCHESTRA_LAYOUT_GIT_ERROR"),
-                result.get("error", "unknown migration error"),
+        with _timed_startup_phase("hydrate_and_schema"):
+            hydrate_antigravity_quota()
+            from app.quota_gate import initialize_gate_override
+            initialize_gate_override()
+            from app import checklists as _checklists
+            _checklists.ensure_schema()
+            with database._conn() as connection:
+                connection.execute("DROP TABLE IF EXISTS task_proposals")
+            app.state.turn_usage_timing_schema_columns_added = database.ensure_turn_usage_timing_schema()
+        with _timed_startup_phase("owner_activity_backfill"):
+            app.state.owner_activity_backfill = _run_once_startup_migration(
+                "startup_migration:owner_activity_backfill",
+                database.ensure_owner_activity_schema,
+                default={"inserted": 0, "scanned": 0, "skipped": True},
             )
-    global _delivery_recovery_task
-    from app.task_runtime import task_runtime_mode, production_runtime
-    with task_runtime_mode(production_runtime()) as task_owner:
-        app.state.task_runtime = task_owner
-        from app.artifacts import cleanup_expired
-        with _timed_startup_phase("cleanup_expired"):
-            cleanup_expired()
-        from app.models import refresh_models, is_proxy_connected
-        with _timed_startup_phase("refresh_models"):
-            await refresh_models()
-        if is_auth_enabled() and not is_proxy_connected():
-            async def _proxy_retry_loop():
-                while not is_proxy_connected():
-                    await asyncio.sleep(60)
-                    await refresh_models()
-                    if is_proxy_connected():
-                        logger.info("Proxy reconnected, models loaded")
-                        break
-            asyncio.create_task(_proxy_retry_loop())
-        from app import checklists
-        with _timed_startup_phase("drop_open_clocks"):
-            await asyncio.to_thread(checklists.drop_open_clocks)
-        manager.set_defer_restart_wake(True)
-        delivery_recovery_task: asyncio.Task | None = None
-        mux = None
-        always_on_tasks: list[asyncio.Task] = []
-        try:
-            with _timed_startup_phase("auto_resume_all"):
-                await manager.auto_resume_all()
-            from app.routes.tg import resume_dashboard_voice_transcriptions
-            with _timed_startup_phase("resume_dashboard_voice_transcriptions"):
-                await resume_dashboard_voice_transcriptions()
-
-            async def _recover_deliveries_background() -> None:
-                try:
-                    with _timed_startup_phase("recover_initial_deliveries"):
-                        await recover_initial_deliveries()
-                    with _timed_startup_phase("recover_message_deliveries"):
-                        await recover_message_deliveries()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.error(
-                        "Background delivery recovery failed: %s: %s",
-                        type(exc).__name__,
-                        exc,
-                        exc_info=True,
-                    )
-
-            from app.fan_barrier import recover_deadlines
-            recover_deadlines()
-            from app.bootstrap import ensure_bootstrap
-            with _timed_startup_phase("ensure_bootstrap"):
-                await ensure_bootstrap()
-            from app.bg_jobs import bg_manager
-            bg_manager.set_session_manager(manager)
-            with _timed_startup_phase("bg_restore_from_db"):
-                await bg_manager.restore_from_db()
-            if "pytest" not in _sys.modules:
-                await asyncio.to_thread(_check_killmode_bg_run_compatibility)
+        from app.quota_gate import initialize_quota_policy_history
+        with _timed_startup_phase("quota_policy_history_backfill"):
+            app.state.quota_policy_history_backfill = _run_once_startup_migration(
+                "startup_migration:quota_policy_history",
+                initialize_quota_policy_history,
+                default=0,
+            )
+        with _timed_startup_phase("v745_quota_history_correction"):
+            app.state.v745_quota_history_correction = _run_once_startup_migration(
+                "startup_migration:v745_quota_history_correction",
+                database.correct_v745_quota_policy_history_effective_from,
+                default="skipped",
+            )
+        # V-621 идёт ДО sync_catalog: тот читает `catalog()`, а до миграции общий файл
+        # ещё не несёт `include_scopes` — sync_catalog должен увидеть уже разбитый вид.
+        from app.catalog_migration_v621 import migrate_v621
+        from app.project_catalog import catalog_path as _project_catalog_path
+        with _timed_startup_phase("migrate_v621"):
+            app.state.v621_migration = _run_once_startup_migration(
+                "startup_migration:v621",
+                lambda: migrate_v621(_project_catalog_path()),
+                default={"state": "already"},
+            )
+        # Каталог проектов раньше разметки: она ходит по зарегистрированным scope,
+        # а регистрирует их теперь файл `.orchestra/projects.yaml`, а не строка БД.
+        from app.tm import sync_catalog
+        from app.db import _conn as _database_connection
+        with _timed_startup_phase("sync_catalog"):
+            with _database_connection() as connection:
+                app.state.project_catalog = sync_catalog(connection)
+        from app.orchestra_layout import migrate_registered_project_layouts
+        with _timed_startup_phase("migrate_registered_project_layouts"):
+            layout_migrations = _run_once_startup_migration(
+                "startup_migration:project_layouts",
+                lambda: migrate_registered_project_layouts(),
+                default={},
+            )
+        app.state.layout_migrations = layout_migrations
+        for project_id, result in layout_migrations.items():
+            if result.get("status") == "failed":
+                logger.error(
+                    "project layout migration failed: project=%s code=%s error=%s",
+                    project_id,
+                    result.get("code", "ORCHESTRA_LAYOUT_GIT_ERROR"),
+                    result.get("error", "unknown migration error"),
+                )
+        global _delivery_recovery_task
+        from app.task_runtime import task_runtime_mode, production_runtime
+        with task_runtime_mode(production_runtime()) as task_owner:
+            app.state.task_runtime = task_owner
+            from app.artifacts import cleanup_expired
+            with _timed_startup_phase("cleanup_expired"):
+                cleanup_expired()
+            from app.models import refresh_models, is_proxy_connected
+            with _timed_startup_phase("refresh_models"):
+                await refresh_models()
+            if is_auth_enabled() and not is_proxy_connected():
+                async def _proxy_retry_loop():
+                    while not is_proxy_connected():
+                        await asyncio.sleep(60)
+                        await refresh_models()
+                        if is_proxy_connected():
+                            logger.info("Proxy reconnected, models loaded")
+                            break
+                asyncio.create_task(_proxy_retry_loop())
+            from app import checklists
+            with _timed_startup_phase("drop_open_clocks"):
+                await asyncio.to_thread(checklists.drop_open_clocks)
+            manager.set_defer_restart_wake(True)
+            delivery_recovery_task: asyncio.Task | None = None
+            mux = None
+            always_on_tasks: list[asyncio.Task] = []
             try:
-                from app.db import list_antigravity_quota_wakes
-                if list_antigravity_quota_wakes():
-                    from app.limit_wake import sync_antigravity_limit_wakes
-                    with _timed_startup_phase("sync_antigravity_limit_wakes"):
-                        await sync_antigravity_limit_wakes()
-            except Exception as exc:
-                logger.warning("Antigravity quota wake restore failed: %s", exc)
-            from app.merge_operations import restore_merge_operations
-            with _timed_startup_phase("restore_merge_operations"):
-                await restore_merge_operations()
-            if "pytest" not in _sys.modules:
-                with _timed_startup_phase("start_embedded_acp_mux"):
-                    mux = await _start_embedded_acp_mux()
-            # Only schedule optional work after critical awaited gates. Otherwise a
-            # synchronous import or DB read in the first background tick can dominate
-            # the time attributed to restore_merge_operations (even with no active rows).
-            schedule_message_failure_notice_recovery()
-            schedule_file_failure_notice_recovery()
-            manager.start_background_tasks()
-            # #269: messages accepted while the previous process was restarting. In the background —
-            # a delivery runs the agent's turn, and startup must not wait for it.
-            schedule_restart_inbox_drain()
-            from app import turn_signals
-            turn_signals.start_sweeper(manager)
-            from app import message_deliveries as _md
-            _md.start_sweeper(manager)
-            from app.limit_wake import request_marks_refresh
-            request_marks_refresh(force=True)  # warm the limit-wake marks off the request path (V-955)
-            # TG-мост поднимаем фоном. Замер (.orchestra/tasks/15/research.md): один только импорт
-            # app.tg_bridge стоит 4.05 с, из них 3.72 с — aiogram, и всё это время uvicorn не
-            # принимает запросы, а nginx отдаёт 502. Старт сервиса был 4.3-13.9 с; для приёма
-            # HTTP мост не нужен. Плата: polling TG стартует на несколько секунд позже, и команда
-            # из TG в это окно выполнится с задержкой (Telegram её не теряет).
-            bridge_task = asyncio.create_task(_start_bridge_background(manager))
-            delivery_recovery_task = asyncio.create_task(_recover_deliveries_background())
-            _delivery_recovery_task = delivery_recovery_task
-            from app.routes.system import _usage_snapshot_loop
-            snapshot_task = asyncio.create_task(_usage_snapshot_loop())
-            from app.quota_queue import quota_release_loop
-            quota_release_task = asyncio.create_task(quota_release_loop())
-            from app.runaway_guard import ensure_task as ensure_runaway_guard
-            ensure_runaway_guard(app)
-            from app.timers import start_scheduler
-            from app.outbox import start_outbox_dispatcher
-            from app.dreaming import start_dreaming_loop
-            always_on_tasks = [
-                start_scheduler(manager), start_outbox_dispatcher(manager), start_dreaming_loop(manager),
-            ]
-            notified = _fdstore.notify_ready()
-            if notified:
-                logger.info("systemd readiness published after application startup gates")
-            # Older installations retain their tag marker. With the independent
-            # guard installed, only its post-readiness HTTP check may promote HEAD.
-            if (notified and "pytest" not in _sys.modules
-                    and os.environ.get("ORCHESTRA_STARTUP_GUARD") != "1"):
-                try:
-                    import subprocess as _sp
-                    _repo_root = Path(__file__).resolve().parents[1]
-                    with _timed_startup_phase("last_known_good_tag"):
-                        _sp.run(
-                            ["git", "-C", str(_repo_root), "tag", "-f", "last-known-good", "HEAD"],
-                            check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5,
+                with _timed_startup_phase("auto_resume_all"):
+                    await manager.auto_resume_all()
+                from app.routes.tg import resume_dashboard_voice_transcriptions
+                with _timed_startup_phase("resume_dashboard_voice_transcriptions"):
+                    await resume_dashboard_voice_transcriptions()
+
+                async def _recover_deliveries_background() -> None:
+                    try:
+                        with _timed_startup_phase("recover_initial_deliveries"):
+                            await recover_initial_deliveries()
+                        with _timed_startup_phase("recover_message_deliveries"):
+                            await recover_message_deliveries()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.error(
+                            "Background delivery recovery failed: %s: %s",
+                            type(exc).__name__,
+                            exc,
+                            exc_info=True,
                         )
-                except Exception as _tag_exc:
-                    logger.debug("last-known-good tag update skipped: %s", _tag_exc)
-            manager.schedule_deferred_restart_wakes()
-            yield
-        finally:
-            await manager.cancel_restart_wake_tasks()
-            if delivery_recovery_task is not None and not delivery_recovery_task.done():
-                delivery_recovery_task.cancel()
-            if delivery_recovery_task is not None:
-                await asyncio.gather(delivery_recovery_task, return_exceptions=True)
-            if _delivery_recovery_task is delivery_recovery_task:
-                _delivery_recovery_task = None
-            if mux is not None:
-                await mux.close()
-            for task in always_on_tasks:
-                task.cancel()
-            if always_on_tasks:
-                await asyncio.gather(*always_on_tasks, return_exceptions=True)
-            from app.mailbox import stop_wakes
-            await stop_wakes()
-    quota_release_task.cancel()
-    await asyncio.gather(quota_release_task, return_exceptions=True)
-    await _shutdown_runtime(
-        _restart_inbox_drain,
-        snapshot_task,
-        bridge_task,
-    )
+
+                from app.fan_barrier import recover_deadlines
+                recover_deadlines()
+                from app.bootstrap import ensure_bootstrap
+                with _timed_startup_phase("ensure_bootstrap"):
+                    await ensure_bootstrap()
+                from app.bg_jobs import bg_manager
+                bg_manager.set_session_manager(manager)
+                with _timed_startup_phase("bg_restore_from_db"):
+                    await bg_manager.restore_from_db()
+                if "pytest" not in _sys.modules:
+                    await asyncio.to_thread(_check_killmode_bg_run_compatibility)
+                try:
+                    from app.db import list_antigravity_quota_wakes
+                    if list_antigravity_quota_wakes():
+                        from app.limit_wake import sync_antigravity_limit_wakes
+                        with _timed_startup_phase("sync_antigravity_limit_wakes"):
+                            await sync_antigravity_limit_wakes()
+                except Exception as exc:
+                    logger.warning("Antigravity quota wake restore failed: %s", exc)
+                from app.merge_operations import restore_merge_operations
+                with _timed_startup_phase("restore_merge_operations"):
+                    await restore_merge_operations()
+                if "pytest" not in _sys.modules:
+                    with _timed_startup_phase("start_embedded_acp_mux"):
+                        mux = await _start_embedded_acp_mux()
+                # Only schedule optional work after critical awaited gates. Otherwise a
+                # synchronous import or DB read in the first background tick can dominate
+                # the time attributed to restore_merge_operations (even with no active rows).
+                schedule_message_failure_notice_recovery()
+                schedule_file_failure_notice_recovery()
+                manager.start_background_tasks()
+                # #269: messages accepted while the previous process was restarting. In the background —
+                # a delivery runs the agent's turn, and startup must not wait for it.
+                schedule_restart_inbox_drain()
+                from app import turn_signals
+                turn_signals.start_sweeper(manager)
+                from app import message_deliveries as _md
+                _md.start_sweeper(manager)
+                from app.limit_wake import request_marks_refresh
+                request_marks_refresh(force=True)  # warm the limit-wake marks off the request path (V-955)
+                # TG-мост поднимаем фоном. Замер (.orchestra/tasks/15/research.md): один только импорт
+                # app.tg_bridge стоит 4.05 с, из них 3.72 с — aiogram, и всё это время uvicorn не
+                # принимает запросы, а nginx отдаёт 502. Старт сервиса был 4.3-13.9 с; для приёма
+                # HTTP мост не нужен. Плата: polling TG стартует на несколько секунд позже, и команда
+                # из TG в это окно выполнится с задержкой (Telegram её не теряет).
+                bridge_task = asyncio.create_task(_start_bridge_background(manager))
+                delivery_recovery_task = asyncio.create_task(_recover_deliveries_background())
+                _delivery_recovery_task = delivery_recovery_task
+                from app.routes.system import _usage_snapshot_loop
+                snapshot_task = asyncio.create_task(_usage_snapshot_loop())
+                from app.quota_queue import quota_release_loop
+                quota_release_task = asyncio.create_task(quota_release_loop())
+                from app.runaway_guard import ensure_task as ensure_runaway_guard
+                ensure_runaway_guard(app)
+                from app.timers import start_scheduler
+                from app.outbox import start_outbox_dispatcher
+                from app.dreaming import start_dreaming_loop
+                always_on_tasks = [
+                    start_scheduler(manager), start_outbox_dispatcher(manager), start_dreaming_loop(manager),
+                ]
+                notified = _fdstore.notify_ready()
+                if notified:
+                    logger.info("systemd readiness published after application startup gates")
+                # Older installations retain their tag marker. With the independent
+                # guard installed, only its post-readiness HTTP check may promote HEAD.
+                if (notified and "pytest" not in _sys.modules
+                        and os.environ.get("ORCHESTRA_STARTUP_GUARD") != "1"):
+                    try:
+                        import subprocess as _sp
+                        _repo_root = Path(__file__).resolve().parents[1]
+                        with _timed_startup_phase("last_known_good_tag"):
+                            _sp.run(
+                                ["git", "-C", str(_repo_root), "tag", "-f", "last-known-good", "HEAD"],
+                                check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, timeout=5,
+                            )
+                    except Exception as _tag_exc:
+                        logger.debug("last-known-good tag update skipped: %s", _tag_exc)
+                manager.schedule_deferred_restart_wakes()
+                yield
+            finally:
+                await manager.cancel_restart_wake_tasks()
+                if delivery_recovery_task is not None and not delivery_recovery_task.done():
+                    delivery_recovery_task.cancel()
+                if delivery_recovery_task is not None:
+                    await asyncio.gather(delivery_recovery_task, return_exceptions=True)
+                if _delivery_recovery_task is delivery_recovery_task:
+                    _delivery_recovery_task = None
+                if mux is not None:
+                    await mux.close()
+                for task in always_on_tasks:
+                    task.cancel()
+                if always_on_tasks:
+                    await asyncio.gather(*always_on_tasks, return_exceptions=True)
+                from app.mailbox import stop_wakes
+                await stop_wakes()
+        quota_release_task.cancel()
+        await asyncio.gather(quota_release_task, return_exceptions=True)
+        await _shutdown_runtime(
+            _restart_inbox_drain,
+            snapshot_task,
+            bridge_task,
+        )
+    finally:
+        release_web_writer_lock(writer_lock)
+        app.state.web_writer_lock = None
 
 
 class VersionedStatic(StaticFiles):

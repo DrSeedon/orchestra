@@ -1028,6 +1028,9 @@ class AgentSession:
         backend = build_backend(runtime, context)
         if runtime == "antigravity":
             backend.app_session_id = self.id
+            set_hook = getattr(backend, "set_attachment_hook", None)
+            if callable(set_hook):
+                set_hook(self._on_runtime_attachment_change)
         if runtime == "hub":
             backend.app_session_id = self.id
             set_hook = getattr(backend, "set_attachment_hook", None)
@@ -1060,8 +1063,12 @@ class AgentSession:
             if action == "upsert":
                 runtime_attachment_upsert(self.id, runtime_kind, turn_ref, phase, payload)
                 ws_id = str((payload or {}).get("ws_id") or "")
+                native_sid = str((payload or {}).get("native_session_id") or "")
                 if runtime_kind == "hub" and ws_id and not self.session_id:
                     self.session_id = ws_id
+                    self._persist()
+                elif runtime_kind == "acp_mux" and native_sid and not self.session_id:
+                    self.session_id = native_sid
                     self._persist()
             elif action == "clear":
                 runtime_attachment_delete(self.id, turn_ref=turn_ref or None)
@@ -1128,29 +1135,51 @@ class AgentSession:
                     await asyncio.wait_for(candidate.connect(), timeout=budget)
                     self._backend = backend = candidate
 
-                reattach_fn = getattr(backend, "reattach_active_run", None)
-                if not callable(reattach_fn):
-                    return {
-                        "reattached": False,
-                        "status": "unsupported_runtime",
+                if runtime_kind == "acp_mux":
+                    acp_reattach_fn = getattr(backend, "reattach", None)
+                    if not callable(acp_reattach_fn):
+                        return {
+                            "reattached": False,
+                            "status": "unsupported_runtime",
+                            "session_id": self.id,
+                            "runtime_kind": runtime_kind,
+                            "turn_ref": turn_ref,
+                        }
+                    acp_att = {
                         "session_id": self.id,
                         "runtime_kind": runtime_kind,
                         "turn_ref": turn_ref,
+                        "phase": phase,
+                        "payload": payload,
                     }
+                    result = await asyncio.wait_for(
+                        acp_reattach_fn(acp_att, probe_timeout_s=budget),
+                        timeout=budget,
+                    )
+                else:
+                    reattach_fn = getattr(backend, "reattach_active_run", None)
+                    if not callable(reattach_fn):
+                        return {
+                            "reattached": False,
+                            "status": "unsupported_runtime",
+                            "session_id": self.id,
+                            "runtime_kind": runtime_kind,
+                            "turn_ref": turn_ref,
+                        }
 
-                sidecar_hint = {
-                    **payload,
-                    "phase": phase or payload.get("phase") or "",
-                    "turn_id": payload.get("turn_id") or turn_ref,
-                    "session_id": self.id,
-                }
-                if ws_id and not sidecar_hint.get("ws_id"):
-                    sidecar_hint["ws_id"] = ws_id
+                    sidecar_hint = {
+                        **payload,
+                        "phase": phase or payload.get("phase") or "",
+                        "turn_id": payload.get("turn_id") or turn_ref,
+                        "session_id": self.id,
+                    }
+                    if ws_id and not sidecar_hint.get("ws_id"):
+                        sidecar_hint["ws_id"] = ws_id
 
-                result = await asyncio.wait_for(
-                    reattach_fn(sidecar=sidecar_hint, probe_timeout_s=budget),
-                    timeout=budget,
-                )
+                    result = await asyncio.wait_for(
+                        reattach_fn(sidecar=sidecar_hint, probe_timeout_s=budget),
+                        timeout=budget,
+                    )
                 if not isinstance(result, dict):
                     return {
                         "reattached": False,
@@ -1162,8 +1191,11 @@ class AgentSession:
 
                 if result.get("reattached"):
                     eff_ws_id = str(result.get("ws_id") or ws_id or "")
+                    eff_native_sid = str(result.get("native_session_id") or "")
                     if runtime_kind == "hub" and eff_ws_id and not self.session_id:
                         self.session_id = eff_ws_id
+                    elif runtime_kind == "acp_mux" and eff_native_sid and not self.session_id:
+                        self.session_id = eff_native_sid
                     self._manually_interrupted = False
                     self._did_report = False
                     self._report_calls.clear()
@@ -1187,14 +1219,22 @@ class AgentSession:
 
                     updated_payload = {
                         **payload,
-                        **{k: v for k, v in result.items() if k in ("ws_id", "thread_id", "run_id", "phase")},
+                        **{
+                            k: v
+                            for k, v in result.items()
+                            if k in (
+                                "ws_id", "thread_id", "run_id", "phase",
+                                "step_id", "logical_turn_id", "native_session_id",
+                                "mux_home", "after_seq", "instance_id",
+                            )
+                        },
                     }
                     try:
                         runtime_attachment_upsert(
                             self.id,
                             runtime_kind,
                             turn_ref,
-                            str(result.get("phase") or phase or "watching"),
+                            str(result.get("phase") or phase or ("active" if runtime_kind == "acp_mux" else "watching")),
                             updated_payload,
                         )
                     except Exception as exc:
@@ -3348,6 +3388,17 @@ class AgentSession:
                         and event.metadata.get("stop_reason") in ("error_max_turns", "max_turns")
                         and self._auto_continue_count > 0
                     )
+                    if getattr(backend, "has_pending_step_ack", False):
+                        pending_writes = list(self._log_futures)
+                        commit_ok = True
+                        if pending_writes:
+                            results = await asyncio.gather(*pending_writes, return_exceptions=True)
+                            if any(isinstance(r, BaseException) for r in results):
+                                commit_ok = False
+                        if commit_ok:
+                            ack_fn = getattr(backend, "ack_committed_step", None)
+                            if callable(ack_fn):
+                                await ack_fn()
         except asyncio.CancelledError:
             cancelled = True
             return
@@ -3365,9 +3416,16 @@ class AgentSession:
             if close is not None:
                 await close()
             self._ended_listener = (asyncio.current_task(), my_gen)
+            was_detached = bool(getattr(self._backend, "_detached", False) or getattr(backend, "_detached", False))
+            if was_detached:
+                self._detached_listener = asyncio.current_task()
             if self.status == AgentStatus.RUNNING and self._turn_gen != my_gen:
                 # A mailbox/steer continuation already started the next turn while this
                 # listener was finishing the previous one; RUNNING belongs to that turn.
+                pass
+            elif was_detached:
+                # Backend detached cleanly for a web restart; leave runtime_attachments intact
+                # and avoid emitting a fake abnormal-end report or flushing pending messages.
                 pass
             elif self.status == AgentStatus.RUNNING:
                 backend = self._backend
@@ -3392,7 +3450,7 @@ class AgentSession:
                     else:
                         self._hibernate.schedule()
             reattached_ref = getattr(self, "_reattached_turn_ref", "")
-            if not cancelled and reattached_ref and self._turn_gen == my_gen:
+            if not cancelled and not was_detached and reattached_ref and self._turn_gen == my_gen:
                 self._reattached_turn_ref = ""
                 try:
                     from app.db import runtime_attachment_delete, runtime_attachment_get
@@ -3402,7 +3460,7 @@ class AgentSession:
                         runtime_attachment_delete(self.id, turn_ref=reattached_ref)
                 except Exception as exc:
                     logger.warning("[%s] reattached turn attachment cleanup failed: %s", self.name, exc)
-            if not self._compacting:
+            if not self._compacting and not was_detached:
                 self._wake_durable_message_deliveries()
 
     async def _send_turn_guard_hint(self, send_hint, message: str, backend, turn_gen: int) -> None:
@@ -3521,7 +3579,9 @@ class AgentSession:
             self._skillcache_exclusion = reason
 
     def _handle_event(self, event: AgentEvent) -> None:
-        acp_event_id = event.metadata.get("item_id", "") if self.backend_type == "antigravity" else ""
+        rt_event_id = str(event.metadata.get("rt_event_id") or "")
+        rt_committed = bool(event.metadata.get("rt_committed"))
+        acp_event_id = rt_event_id or (event.metadata.get("item_id", "") if self.backend_type == "antigravity" else "")
         if event.type in {"native_request","native_request_closed"}:
             self._log(event.type,event.content,event_id=event.metadata.get("item_id",""))
             return
@@ -3610,7 +3670,8 @@ class AgentSession:
         if event.type == "text":
             from app.live_broker import broker
             broker.clear_accum(self.id)
-            self._log("text", event.content, event_id=acp_event_id)
+            if not rt_committed:
+                self._log("text", event.content, event_id=acp_event_id)
             self._turn_logs.append(event.content)
             self._last_text_output = event.content
         elif event.type == "provider_limit":
@@ -3623,23 +3684,26 @@ class AgentSession:
                 self._session_limit_hit = True
                 self._log("error", "⏳ subscription limit — ждём сброса квоты. НЕ ретраим")
         elif event.type == "thinking":
-            self._log("thinking", event.content, event_id=acp_event_id)
+            if not rt_committed:
+                self._log("thinking", event.content, event_id=acp_event_id)
         elif event.type == "tool_use":
             self.total_tool_calls += 1
-            self._log(
-                "tool",
-                event.content,
-                event_id=acp_event_id,
-                tool_use_id=tool_use_id or None,
-                tool_name=tool_name_for_log or None,
-                tool_raw_input=event.metadata.get("raw_input"),
-                tool_is_error=False,
-            )
+            if not rt_committed:
+                self._log(
+                    "tool",
+                    event.content,
+                    event_id=acp_event_id,
+                    tool_use_id=tool_use_id or None,
+                    tool_name=tool_name_for_log or None,
+                    tool_raw_input=event.metadata.get("raw_input"),
+                    tool_is_error=False,
+                )
             short = event.content[:80]
             self._turn_logs.append(f"[tool] {short}")
         elif event.type == "tool_update":
-            self._log("tool_update", event.content, event_id=acp_event_id, tool_use_id=tool_use_id or None,
-                      tool_name=tool_name_for_log or None, tool_raw_input=event.metadata.get("raw_input"))
+            if not rt_committed:
+                self._log("tool_update", event.content, event_id=acp_event_id, tool_use_id=tool_use_id or None,
+                          tool_name=tool_name_for_log or None, tool_raw_input=event.metadata.get("raw_input"))
         elif event.type == "policy_violation":
             self._policy_violation_messages.add(event.content)
             rule = event.content.split("]", 1)[0].removeprefix("POLICY VIOLATION [")
@@ -3668,15 +3732,16 @@ class AgentSession:
             raw_res_meta = event.metadata.get("raw_input")
             if event.metadata.get("raw_diffs"):
                 raw_res_meta = {"diffs": event.metadata["raw_diffs"]}
-            self._log(
-                "tool_result",
-                event.content,
-                event_id=acp_event_id,
-                tool_use_id=tool_use_id or None,
-                tool_name=tool_name_for_log or None,
-                tool_raw_input=raw_res_meta,
-                tool_is_error=bool(event.metadata.get("is_error")),
-            )
+            if not rt_committed:
+                self._log(
+                    "tool_result",
+                    event.content,
+                    event_id=acp_event_id,
+                    tool_use_id=tool_use_id or None,
+                    tool_name=tool_name_for_log or None,
+                    tool_raw_input=raw_res_meta,
+                    tool_is_error=bool(event.metadata.get("is_error")),
+                )
         elif event.type == "file_change":
             self._log("tool", f"file: {event.content}")
             self._turn_logs.append(f"[tool] file: {event.content[:60]}")
@@ -4152,6 +4217,11 @@ class AgentSession:
             # steer) had already set RUNNING for turn N+1 but before its own listener
             # replaced `_listen_task`. Not a death: the new turn owns the status.
             logger.debug(f"[{self.name}] superseded listener finished, status={self.status}")
+        elif (
+            getattr(self, "_detached_listener", None) is task
+            or bool(getattr(self._backend, "_detached", False))
+        ):
+            logger.debug(f"[{self.name}] detached listener finished cleanly for web restart")
         elif self.status != AgentStatus.RUNNING:
             # Штатный конец потока после turn_end или подавленная отмена (V-648: 474 из 475 за неделю).
             logger.debug(f"[{self.name}] listen task finished, status={self.status}")
@@ -6154,17 +6224,59 @@ class AgentSession:
             except Exception as e:
                 logger.warning(f"[{self.name}] listen task failed on disconnect: {e}")
 
+    async def _detach_backend_for_shutdown(self) -> bool:
+        """Detach a surviving backend cleanly on web shutdown without cancelling its remote turn."""
+        backend = self._backend
+        if backend is None:
+            return False
+        from app.restart_drain import backend_survives
+
+        detach_fn = getattr(backend, "detach", None)
+        already_detached = bool(getattr(backend, "_detached", False))
+        if not callable(detach_fn) or (not already_detached and not backend_survives(self, target="web")):
+            return False
+        if self._output_tails is not None:
+            self._output_tails.stop_all()
+        if self._hibernate_task and not self._hibernate_task.done() and self._hibernate_task is not asyncio.current_task():
+            self._hibernate_task.cancel()
+            self._hibernate_task = None
+        detached = True if already_detached else bool(await detach_fn())
+        if not detached:
+            return False
+        if self._backend is backend:
+            self._backend = None
+        if (self._heartbeat_task and not self._heartbeat_task.done()
+                and self._heartbeat_task is not asyncio.current_task()):
+            self._heartbeat_task.cancel()
+            try:
+                await self._heartbeat_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._heartbeat_task = None
+        if (self._listen_task and not self._listen_task.done()
+                and self._listen_task is not asyncio.current_task()):
+            self._listen_task.cancel()
+            try:
+                await self._listen_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        return True
+
     async def stop(self) -> None:
         # Единственный вызывающий — shutdown_all(), то есть выключение сервера
         # (пользовательский стоп идёт через interrupt()). Поэтому агент, застигнутый
         # в RUNNING, не «закончил ход», а оборван: помечаем это в БД, иначе старт
         # прочитает 'idle' и не узнает, кого будить (#160).
         interrupted = self.status == AgentStatus.RUNNING
-        self._log("status", "⏹️ stopped (server shutdown)" if interrupted
-                  else "⏹️ stopped (manual interrupt)")
         self._turns.cancel_auto_report()
         self._cancel_precompact_timer("stop")
-        await self._disconnect_backend()
+        detached = await self._detach_backend_for_shutdown()
+        if detached:
+            self._log("status", "⏸️ detached (server shutdown; turn continues on mux)")
+        else:
+            self._log("status", "⏹️ stopped (server shutdown)" if interrupted
+                      else "⏹️ stopped (manual interrupt)")
+            await self._disconnect_backend()
         self._hibernated = False
         self.status = AgentStatus.INTERRUPTED if interrupted else AgentStatus.IDLE
         self._persist()

@@ -90,12 +90,42 @@ def clamp_drain_timeout(value: float | int | None) -> float:
 
 
 def backend_survives(session: Any, target: str = "web") -> bool:
-    """Return True when `session`'s active turn survives restarting `target`.
+    """Return True ONLY when `session`'s active turn explicitly survives restarting `target`.
 
-    Step 1 (PR-1B): all in-process, ACP, and Hub turns wait in the busy set.
-    Step 2 (PR-2C) and Step 3 (PR-3C) plug surviving backends in here.
+    - Non-web targets (`target != "web"`, e.g. `"all"` or `"mux"`) always return False.
+    - In-process compactions never survive a web restart.
+    - AntigravityBackend survives web restart ONLY when v2.1 `detach` is negotiated
+      with `detach_grace_s > 0` and an active detach-eligible mux step is running.
+    - HubBackend survives web restart ONLY when actively `watching`/`finalizing` a run_id.
     """
-    _ = (session, target)
+    if target != "web":
+        return False
+    if bool(getattr(session, "_compacting", False)):
+        return False
+    backend = getattr(session, "_backend", None)
+    if backend is None:
+        return False
+    survives_fn = getattr(backend, "survives_restart", None)
+    if callable(survives_fn):
+        try:
+            return bool(survives_fn(target=target))
+        except Exception:
+            return False
+    if getattr(session, "backend_type", "") == "hub" or type(backend).__name__ == "HubBackend":
+        if not bool(getattr(backend, "_turn_active", False)):
+            return False
+        can_reattach = getattr(backend, "can_reattach", None)
+        if callable(can_reattach):
+            try:
+                sidecar = can_reattach()
+            except Exception:
+                return False
+            if (
+                isinstance(sidecar, dict)
+                and sidecar.get("phase") in ("watching", "finalizing")
+                and bool(str(sidecar.get("run_id") or "").strip())
+            ):
+                return True
     return False
 
 
@@ -307,6 +337,7 @@ class DrainController:
         self._settled_event: asyncio.Event | None = None
         self._waiter_task: asyncio.Task | None = None
         self._last_outcome: dict[str, Any] | None = None
+        self._detached_surviving: list[str] = []
         self.provider_starts: dict[str, int] = {"new": 0, "substep": 0}
         self._task_registry: set[asyncio.Task] | None = None
 
@@ -408,7 +439,9 @@ class DrainController:
                 if compacting
                 else ("orchestrator" if getattr(session, "is_orchestrator", False) else "worker")
             )
-            survives = backend_survives(session, target=self._target)
+            survives = backend_survives(session, target=self._target) or (
+                self._state is DrainState.COMMITTING and name in self._detached_surviving
+            )
             entries.append(
                 {
                     "session": name,
@@ -451,6 +484,19 @@ class DrainController:
             for entry in self.busy_entries(exclude_caller=exclude_caller)
             if not entry["survives_target"]
         ]
+
+    def surviving_entries(self, *, exclude_caller: bool = False) -> list[dict[str, Any]]:
+        return [
+            entry
+            for entry in self.busy_entries(exclude_caller=exclude_caller)
+            if entry["survives_target"]
+        ]
+
+    def surviving_names(self, *, exclude_caller: bool = False) -> list[str]:
+        names = {entry["session"] for entry in self.surviving_entries(exclude_caller=exclude_caller)}
+        if self._state is DrainState.COMMITTING and self._detached_surviving:
+            names.update(self._detached_surviving)
+        return sorted(names)
 
     def busy_names(self, *, exclude_caller: bool = False) -> list[str]:
         return [entry["session"] for entry in self.blocking_busy_entries(exclude_caller=exclude_caller)]
@@ -532,7 +578,11 @@ class DrainController:
     def status_payload(self) -> dict[str, Any]:
         pending = self._state is not DrainState.OPEN
         busy_raw = self.busy_entries() if pending else []
-        waiting_on = [b["session"] for b in busy_raw if not b["survives_target"]]
+        blocking_raw = [b for b in busy_raw if not b["survives_target"]]
+        surviving_names = {b["session"] for b in busy_raw if b["survives_target"]}
+        if self._state is DrainState.COMMITTING and self._detached_surviving:
+            surviving_names.update(self._detached_surviving)
+        waiting_on = [b["session"] for b in blocking_raw]
         rem = self.remaining_s
         return {
             # V-1413 preserved keys
@@ -542,14 +592,15 @@ class DrainController:
             "started_at": self._started_at if pending else None,
             "reason": self._reason if pending else "",
             "committing": self._state is DrainState.COMMITTING,
-            # PR-1B additive keys
+            # PR-1B / PR-2C additive keys
             "state": self._state.value,
             "drain_id": self._drain_id if pending else None,
             "mode": self._mode if pending else None,
             "target": self._target,
             "deadline_at": self._deadline_at if pending else None,
             "remaining_s": round(rem, 1) if rem is not None else None,
-            "busy": self._public_busy(busy_raw),
+            "busy": self._public_busy(blocking_raw),
+            "surviving": sorted(surviving_names),
             "parked": self.parked_counts(),
             "last_outcome": self._last_outcome,
             "process": self.process_info(),
@@ -595,6 +646,7 @@ class DrainController:
         self._deadline_mono = None
         self._deadline_at = None
         self._settled_event = None
+        self._detached_surviving = []
         if outcome is not None:
             self._last_outcome = outcome
         if waiter is not None and not waiter.done():
@@ -702,6 +754,7 @@ class DrainController:
         self._deadline_mono = None
         self._deadline_at = None
         self._settled_event = None
+        self._detached_surviving = []
         self._last_outcome = outcome
         if waiter is not None and not waiter.done():
             try:
@@ -825,6 +878,7 @@ class DrainController:
             "mode": self._mode,
             "target": self._target,
             "busy_agents": busy,
+            "surviving": self.surviving_names(),
             "reason": self._reason,
             "armed_at": self._started_at,
             "deadline_at": self._deadline_at,
@@ -847,6 +901,7 @@ class DrainController:
                 if not blocking:
                     wake_req = dict(self._wake_request) if self._wake_request is not None else None
                     mode = self._mode
+                    surviving = self.surviving_names()
                     waited_s = round(max(0.0, time.monotonic() - (self._started_mono or time.monotonic())), 3)
                     if not self.cas_transition(DrainState.SOFT_DRAIN, drain_id, DrainState.COMMITTING):
                         return
@@ -856,6 +911,7 @@ class DrainController:
                         "mode": mode,
                         "at": datetime.now(timezone.utc).isoformat(),
                         "cut_names": [],
+                        "surviving": surviving,
                         "waited_s": waited_s,
                     }
                     await self._run_commit(drain_id, [], wake_req, on_commit)
@@ -922,6 +978,7 @@ class DrainController:
         holders = self._public_busy(blocking)
 
         if mode == "drain_then_force":
+            surviving = self.surviving_names()
             if not self.cas_transition(DrainState.SOFT_DRAIN, drain_id, DrainState.COMMITTING):
                 return
             self._last_outcome = {
@@ -930,6 +987,7 @@ class DrainController:
                 "mode": mode,
                 "at": datetime.now(timezone.utc).isoformat(),
                 "cut_names": [h["session"] for h in holders],
+                "surviving": surviving,
                 "holders": holders,
                 "waited_s": waited_s,
             }
@@ -958,6 +1016,7 @@ class DrainController:
         self._deadline_mono = None
         self._deadline_at = None
         self._settled_event = None
+        self._detached_surviving = []
         self._last_outcome = outcome
         self._call_manager_end_drain_if_custom()
         self.rearm_durable_queues()
@@ -982,6 +1041,34 @@ class DrainController:
                     err_text(error),
                 )
 
+    async def detach_surviving_sessions(self) -> list[str]:
+        """Detach surviving backends cleanly during COMMITTING instead of cancelling turns."""
+        if self._target != "web":
+            return []
+        sessions = getattr(self._manager, "sessions", None) or {}
+        detached: list[str] = []
+        for session in list(sessions.values()):
+            if not backend_survives(session, target=self._target):
+                continue
+            name = str(getattr(session, "name", "") or "")
+            backend = getattr(session, "_backend", None)
+            detach_fn = getattr(backend, "detach", None)
+            if callable(detach_fn):
+                try:
+                    ok = await detach_fn()
+                    if ok is not False and name:
+                        detached.append(name)
+                except Exception as exc:
+                    logger.warning("surviving backend detach failed for %s: %s", name, err_text(exc))
+            elif name:
+                detached.append(name)
+        detached.sort()
+        self._detached_surviving = detached
+        if isinstance(self._last_outcome, dict):
+            merged = sorted(set(self._last_outcome.get("surviving") or ()) | set(detached))
+            self._last_outcome["surviving"] = merged
+        return detached
+
     async def _run_commit(
         self,
         drain_id: str,
@@ -990,6 +1077,7 @@ class DrainController:
         on_commit: Callable[[str, list[dict[str, Any]], dict[str, Any] | None], Awaitable[dict[str, Any]]],
     ) -> None:
         try:
+            await self.detach_surviving_sessions()
             outcome = await on_commit(drain_id, remaining_busy, wake_req)
             if isinstance(outcome, dict) and outcome.get("ok") is False:
                 if self._drain_id == drain_id and self._state is DrainState.COMMITTING:
