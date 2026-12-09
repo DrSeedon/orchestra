@@ -494,3 +494,169 @@ def test_pr1e_en_drain_labels_and_parked_send_clears_draft(dashboard_browser: Br
         expect(banner.locator("#cancel-restart-btn")).to_have_count(0)
     finally:
         page.close()
+
+
+def test_stuck_zero_restart_and_degraded_stats_banners_self_heal_without_reload(
+    dashboard_browser: Browser,
+):
+    """Regression test for post-outage stuck dashboard banners:
+    When SOFT_DRAIN came from /api/stats JSON (without X-Orchestra-Drain header),
+    then the server timed out leaving #restart-pending-banner stuck at ~0s and
+    #connection-banner stuck in degraded '/api/stats ... Показано сохранённое: сессии · расход',
+    both banners MUST self-heal automatically once the server responds 200 OK — without manual F5.
+    """
+    drain_state = {"header": None, "restarting": "0"}
+    pending_payload: dict = {"pending": False, "state": "open"}
+    outage = {"down": False}
+    page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
+    try:
+        _install_pr1e_routes(page, drain_state=drain_state, pending_payload=pending_payload)
+
+        # Override /api/stats, /api/usage, /api/restart/pending so we can toggle an outage cleanly
+        def handle_stats(route):
+            if outage["down"]:
+                route.fulfill(status=503, content_type="application/json", body='{"detail":"unavailable"}')
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                headers={"X-Orchestra-Restarting": "0"},
+                body=json.dumps(
+                    {
+                        "active": 2,
+                        "total_sessions": 6,
+                        "total_cost_usd": 1.99,
+                        "restart_pending": dict(pending_payload),
+                    }
+                ),
+            )
+
+        def handle_pending(route):
+            if outage["down"]:
+                route.fulfill(status=503, content_type="application/json", body='{"detail":"unavailable"}')
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                headers={"X-Orchestra-Restarting": "0"},
+                body=json.dumps(pending_payload),
+            )
+
+        def handle_usage(route):
+            if outage["down"]:
+                route.fulfill(status=503, content_type="application/json", body='{"detail":"unavailable"}')
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                headers={"X-Orchestra-Restarting": "0"},
+                body=json.dumps({"anthropic": {}, "codex": {}, "orchestra": {}}),
+            )
+
+        page.route("**/api/stats?*", handle_stats)
+        page.route("**/api/restart/pending", handle_pending)
+        page.route("**/api/usage", handle_usage)
+
+        _goto_dashboard(page, language="ru")
+        page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="Orchestra-orchestrator"]')
+        page.wait_for_function("() => document.querySelector('#chat')?.getAttribute('aria-busy') === 'false'")
+        page.evaluate("() => { window.__noReloadMarker = 'same-document'; }")
+
+        # 1. Server enters SOFT_DRAIN via /api/stats JSON ONLY (no X-Orchestra-Drain header!)
+        pending_payload.clear()
+        pending_payload.update(
+            {
+                "pending": True,
+                "state": "soft_drain",
+                "drain_id": "d-stuck-0s",
+                "mode": "graceful",
+                "remaining_s": 1,
+                "requested_by": "Orchestra-orchestrator",
+                "waiting_on": ["comfy-image-orchestrator-vps", "multicode-orchestrator"],
+                "parked": {"deliveries": 19, "mailbox": 0, "initial": 0, "restart_inbox": 0},
+                "committing": False,
+            }
+        )
+        page.evaluate("() => refreshSessions({force: true})")
+
+        restart_banner = page.locator("#restart-pending-banner")
+        expect(restart_banner).to_be_visible(timeout=5000)
+        expect(restart_banner.locator("#restart-parked-badge")).to_have_text("в очереди: 19")
+        expect(restart_banner).to_contain_text("comfy-image-orchestrator-vps")
+        assert page.evaluate("() => Connection.drain.seenHeader") is False
+
+        # 2. Outage hits: server stops responding, poll backoff grows, stale/degraded state appears,
+        #    and countdown reaches ~0с.
+        outage["down"] = True
+        page.evaluate("""() => {
+            const oldTs = Date.now() - 10 * 60 * 1000;
+            Connection.stale('sessions', oldTs);
+            Connection.stale('usage', oldTs);
+            Connection.fail('/api/stats', new DOMException('signal timed out', 'TimeoutError'), 3);
+            Connection.fail('/api/sessions/old-agent/stream', new TypeError('SSE disconnected'), 1);
+            if (typeof _pollFailures !== 'undefined') _pollFailures.set('sessions', 6);
+        }""")
+
+        conn_banner = page.locator("#connection-banner")
+        expect(conn_banner).to_be_visible(timeout=5000)
+        expect(conn_banner).to_have_attribute("data-phase", "degraded")
+        expect(conn_banner).to_contain_text("/api/stats")
+        expect(restart_banner.locator("#restart-countdown-badge")).to_contain_text("0с", timeout=4000)
+
+        # 3. Server comes back healthy (200 OK, pending: false, state: open, NO X-Orchestra-Drain header).
+        #    Only the automatic heartbeat fires — NO manual page reload!
+        outage["down"] = False
+        pending_payload.clear()
+        pending_payload.update({"pending": False, "state": "open"})
+        page.evaluate("() => Connection.heartbeat()")
+
+        # 4. Both stuck banners must self-heal automatically on the SAME document (zero manual F5).
+        expect(restart_banner).to_be_hidden(timeout=5000)
+        page.wait_for_function(
+            """() => (
+                Connection.state.phase === 'online'
+                && Connection.state.failures.size === 0
+                && Connection.state.stale.size === 0
+            )""",
+            timeout=5000,
+        )
+        expect(conn_banner).to_be_hidden(timeout=5000)
+
+        after = page.evaluate("""() => ({
+            marker: window.__noReloadMarker,
+            phase: Connection.state.phase,
+            failures: [...Connection.state.failures.keys()],
+            stale: [...Connection.state.stale.keys()],
+            pollFailures: typeof _pollFailures !== 'undefined' ? _pollFailures.size : -1,
+            restartBannerHidden: document.getElementById('restart-pending-banner')?.classList.contains('hidden'),
+        })""")
+        assert after["marker"] == "same-document", after
+        assert after["phase"] == "online", after
+        assert after["failures"] == [], after
+        assert after["stale"] == [], after
+        assert after["pollFailures"] == 0, after
+        assert after["restartBannerHidden"] is True, after
+
+        # 5. Also verify: even without any X-Orchestra-Restarting header change, a countdown hitting ~0s
+        #    proactively re-checks /api/restart/pending and clears the banner once pending=false.
+        pending_payload.clear()
+        pending_payload.update(
+            {
+                "pending": True,
+                "state": "soft_drain",
+                "drain_id": "d-zero-recheck",
+                "mode": "graceful",
+                "remaining_s": 1,
+                "waiting_on": ["worker-z"],
+                "parked": {"deliveries": 1, "mailbox": 0, "initial": 0, "restart_inbox": 0},
+                "committing": False,
+            }
+        )
+        page.evaluate("() => renderRestartPendingBanner({pending: true, state: 'soft_drain', drain_id: 'd-zero-recheck', remaining_s: 1, waiting_on: ['worker-z']})")
+        expect(restart_banner).to_be_visible(timeout=5000)
+        pending_payload.clear()
+        pending_payload.update({"pending": False, "state": "open"})
+        # Within ~1-2s the countdown ticks to 0 and triggers checkPendingRestart(), auto-hiding the banner
+        expect(restart_banner).to_be_hidden(timeout=5000)
+    finally:
+        page.close()
