@@ -23,6 +23,54 @@ body { background: var(--bg); color: #c8d6e5; font-family: var(--font-sans); }
   color: #bbf7d0; background: rgba(21,128,61,.13); border-color: rgba(74,222,128,.3);
 }
 .connection-banner .connection-detail { color: currentColor; opacity: .66; }
+.restart-pending-banner {
+  min-height: 30px; flex: 0 0 auto; align-items: center; justify-content: center; flex-wrap: wrap;
+  gap: 8px 10px; padding: 5px 14px;
+  border-bottom: 1px solid rgba(245, 158, 11, 0.32);
+  background: rgba(120, 53, 15, 0.22);
+  color: #fde68a; font-size: 11.5px; line-height: 1.35;
+}
+.restart-pending-banner:not(.hidden) { display: flex; }
+html[data-theme^="winter"] .restart-pending-banner {
+  background: rgba(24, 34, 38, 0.9);
+  border-bottom-color: rgba(245, 158, 11, 0.34);
+  color: #fcd34d;
+  backdrop-filter: blur(8px);
+}
+.restart-pending-detail { color: currentColor; opacity: .8; }
+.restart-pending-cancel-btn {
+  padding: 2px 9px; border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fef3c7; font-size: 11px; font-weight: 500; cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.restart-pending-cancel-btn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(245, 158, 11, 0.72);
+}
+.restart-pending-cancel-btn:disabled { opacity: .55; cursor: default; }
+.restart-pending-error { color: #fca5a5; font-size: 11px; }
+.stop-error-toast {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 99990;
+  display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100vw - 24px));
+  padding: 8px 12px; border-radius: 10px;
+  background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fecaca; font-size: 12px; line-height: 1.35;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.stop-error-toast-text { overflow-wrap: anywhere; }
+.stop-error-toast-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.stop-error-toast-retry {
+  padding: 3px 9px; border-radius: 6px; border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(153, 27, 27, 0.35); color: #fee2e2; font-size: 11px; font-weight: 500; cursor: pointer;
+}
+.stop-error-toast-retry:hover { background: rgba(185, 28, 28, 0.55); }
+.stop-error-toast-close {
+  padding: 2px 6px; border: 0; border-radius: 4px; background: transparent;
+  color: var(--ink-dim); cursor: pointer; font-size: 12px;
+}
+.stop-error-toast-close:hover { color: var(--ink-strong); }
 /* Hybrid typography: mono for code / metrics / paths / logs, sans for prose & UI */
 code, pre, kbd, samp, .font-mono,
 .markdown-body code, .markdown-body pre,
@@ -2318,11 +2366,50 @@ html[data-theme^="winter"] .agent-item:hover {
 }
 html[data-theme^="winter"] .usage-provider-group {
     border-color: rgba(148, 197, 208, 0.14);
-    background: rgba(16, 28, 33, 0.72);
+    background: rgba(16, 28, 33, 0.68);
 }
 html[data-theme^="winter"] .usage-provider-group[data-usage-compact-provider]:hover {
     background: rgba(45, 212, 191, 0.10);
     box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.34), 0 0 12px rgba(45, 212, 191, 0.14);
+}
+/* Calm winter #usage-bar palette (preserves exact layout/structure, softens rainbow saturation) */
+html[data-theme^="winter"] #usage-bar [data-usage-compact-provider="antigravity"] .usage-provider-title {
+    border-color: rgba(148, 197, 208, 0.18);
+    background: rgba(18, 32, 37, 0.78);
+    color: var(--ink-soft);
+}
+html[data-theme^="winter"] #usage-bar .usage-agy-bucket,
+html[data-theme^="winter"] #usage-bar .usage-agy-bucket-gemini,
+html[data-theme^="winter"] #usage-bar .usage-agy-bucket-3p {
+    border-color: rgba(148, 197, 208, 0.14);
+    background: rgba(16, 28, 33, 0.68);
+}
+html[data-theme^="winter"] #usage-bar .usage-provider-title {
+    color: var(--ink-soft) !important;
+}
+html[data-theme^="winter"] #usage-bar .usage-agy-bucket-gemini .usage-agy-bucket-name {
+    color: #93c5d4;
+}
+html[data-theme^="winter"] #usage-bar .usage-agy-bucket-3p .usage-agy-bucket-name {
+    color: #b8c2d8;
+}
+html[data-theme^="winter"] #usage-bar .usage-provider-dot {
+    opacity: 0.72;
+    filter: saturate(0.65);
+}
+html[data-theme^="winter"] #usage-bar .usage-minibar {
+    filter: saturate(0.64) brightness(0.96);
+}
+html[data-theme^="winter"] #usage-bar .usage-workers-stop {
+    background: rgba(180, 83, 98, 0.16);
+    border-color: rgba(244, 114, 134, 0.36);
+    color: #e9b4be;
+}
+html[data-theme^="winter"] #usage-bar .usage-gate-chip.ql-chip-ok .usage-provider-title {
+    color: #8fd3be !important;
+}
+html[data-theme^="winter"] #usage-bar .usage-gate-chip.ql-chip-blocked .usage-provider-title {
+    color: #e9b4be !important;
 }
 html[data-theme^="winter"] .chat-timeline-user-nav {
     background: rgba(12, 22, 26, 0.92);

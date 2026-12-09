@@ -1373,9 +1373,19 @@ let _chatLoading = false;
 
 // SSE reconnects on error — server may restart mid-session, don't lose the log stream
 let _sseErrorCount = 0;
+
+function _closeEventSource() {
+    if (eventSource) {
+        eventSource._intentionalClose = true;
+        eventSource.close();
+        eventSource = null;
+    }
+    _sseErrorCount = 0;
+}
+
 function connectSSE(fromHistoryLoad) {
     if (_chatLoading && !fromHistoryLoad) return;
-    if (eventSource) { eventSource.close(); eventSource = null; }
+    _closeEventSource();
     if (!selectedAgent || !currentScope || !_chatSnapshotReady) return;
     const targetAgent = selectedAgent;
     const targetScope = currentScope;
@@ -1449,17 +1459,20 @@ function connectSSE(fromHistoryLoad) {
             if (scrollAfterLoad) _scheduleChatInitialSettle();
         } catch (e) { console.warn('SSE parse:', e); }
     };
-    source.onopen = () => { _sseErrorCount = 0; };
+    source.onopen = () => {
+        _sseErrorCount = 0;
+        if (typeof Connection?.ok === 'function') Connection.ok(url);
+    };
     source.onerror = () => {
         source.close();
         // Закрытый старый EventSource иногда успевает прислать onerror уже после A→B.
         // Он не имеет права закрыть новый поток через глобальную переменную.
-        if (eventSource !== source) return;
+        if (source._intentionalClose || eventSource !== source) return;
         eventSource = null;
         // Одиночный обрыв потока (сон вкладки, прокси) — тихий переподключ; баннер только после серии.
         _sseErrorCount += 1;
         if (_sseErrorCount >= 3 && !document.hidden) {
-            Connection.fail(`/api/sessions/${encodeURIComponent(targetAgent)}/stream`, new TypeError('SSE disconnected'));
+            Connection.fail(`/api/sessions/${encodeURIComponent(targetAgent)}/stream`, new TypeError('SSE disconnected'), 1);
         }
         setTimeout(() => {
             if (selectedAgent === targetAgent
@@ -2839,6 +2852,23 @@ function updateOrchTabDots() {
     _updateHiddenBtn();
 }
 
+function _syncActiveOrchTab(name, scope) {
+    const tabsEl = $('#orch-tabs');
+    if (!tabsEl) return false;
+    const tabs = tabsEl.querySelectorAll('.orch-tab');
+    let matched = false;
+    tabs.forEach(tab => {
+        const isActive = tab.dataset.orchName === name && tab.dataset.scope === scope;
+        tab.classList.toggle('active', isActive);
+        if (isActive) {
+            matched = true;
+            const o = orchData.find(x => x.scope === scope && x.name === name);
+            if (o) _syncUnreadDot(tab, scope, o);
+        }
+    });
+    return matched;
+}
+
 function selectOrchestrator(name, scope) {
     const picker = $('#orch-picker');
     picker.value = scope;
@@ -2853,7 +2883,7 @@ function selectOrchestrator(name, scope) {
     localStorage.setItem('recentOrchs', JSON.stringify(filtered.slice(0, 10)));
 
     onOrchestratorChange();
-    renderOrchTabs(orchData);
+    if (!_syncActiveOrchTab(name, scope)) renderOrchTabs(orchData);
 }
 
 // Отрисовать готовые строки журнала и выставить отметки, от которых пляшет connectSSE.
@@ -2867,22 +2897,27 @@ function _renderHistory(agent, rows) {
     _chatTrimLimit = MAX_CHAT_NODES;
     const meta = chatLogs[agent] = _newChatLogState();
     const chat = $('#chat');
-    // Страница рисуется ЦЕЛИКОМ и показывается один раз. Пока идёт цикл, контейнер скрыт:
-    // сотня узлов вставляется десятками мутаций, браузер успевает показать промежуточные
-    // кадры, и юзер видит, как чат достраивается сверху вниз (жалоба 21.08). Скрытый
-    // контейнер занимает то же место — раскладка не прыгает, просто не показываем черновик.
+    // Batch all history nodes into a DocumentFragment so the entire snapshot mounts in
+    // one layout/MutationObserver pass without per-message reflows.
+    const frag = document.createDocumentFragment();
     if (chat) chat.style.visibility = 'hidden';
     _replayingHistory = true;
+    _historyRenderRoot = frag;
     try {
-    for (const l of rows) {
-        addChatEntry(l.type, l.content, l.ts, null, l);
-        if (!Number.isFinite(l.id)) continue;
-        if (l.id > meta.lastId) meta.lastId = l.id;
-        if (meta.firstId === null || l.id < meta.firstId) meta.firstId = l.id;
-    }
+        for (const l of rows) {
+            addChatEntry(l.type, l.content, l.ts, null, l);
+            if (!Number.isFinite(l.id)) continue;
+            if (l.id > meta.lastId) meta.lastId = l.id;
+            if (meta.firstId === null || l.id < meta.firstId) meta.firstId = l.id;
+        }
     } finally {
+        _historyRenderRoot = null;
         _replayingHistory = false;
-        if (chat) { chat.scrollTop = chat.scrollHeight; chat.style.visibility = ''; }
+        if (chat) {
+            chat.appendChild(frag);
+            chat.scrollTop = chat.scrollHeight;
+            chat.style.visibility = '';
+        }
     }
     meta.canLoadOlder = rows.length > 0;
     if (currentScope && Number.isFinite(meta.lastId) && meta.lastId > 0) {
@@ -2890,7 +2925,7 @@ function _renderHistory(agent, rows) {
         if (activeOrch) _recordScopeSeen(currentScope, activeOrch, meta.lastId);
     }
     updateLoadMoreBtn();
-    $('#chat').scrollTop = $('#chat').scrollHeight;
+    if (chat) chat.scrollTop = chat.scrollHeight;
     _scheduleChatInitialSettle();
     _syncChatJumpButton();
 }
@@ -3022,7 +3057,8 @@ async function _showChatFor(name, scope) {
 async function onOrchestratorChange() {
     saveDraft();
     _captureChatReadFrontier();
-    if (eventSource) { eventSource.close(); eventSource = null; }
+    if (typeof Connection?.beginSwitch === 'function') Connection.beginSwitch(2000);
+    _closeEventSource();
     if (_chatLoadController) _chatLoadController.abort();
     _chatSnapshotReady = false;
     const picker = $('#orch-picker');
@@ -3043,18 +3079,18 @@ async function onOrchestratorChange() {
         localStorage.setItem('lastOrchName', selectedAgent);
     }
     resetCompactEventCards();
-    $('#chat').innerHTML = '';
+    $('#chat').replaceChildren();
     $('#agent-list')?.replaceChildren();
     _prepareChatAnchorRestore(restoreUnreadAnchor);
     updateAgentInfo(null);
     updateInputState();
     restoreDraft();
-    // История и поток идут первыми и не ждут refreshSessions: тому нужно два круга
-    // (sessions+stats, затем orchestrators), а нам для показа чата не нужно ни одного (D2).
+    // История и поток идут первыми и параллельно с принудительно обновляемым refreshSessions:
+    // старый запрос прошлого scope отменяется сразу через AbortController.
     _showChatFor(selectedAgent, currentScope);
-    refreshSessions();
+    refreshSessions({force: true});
     if (_infoTabActive) loadInfoPanel();
-    else if (!_tasksTabActive && !_jobsTabActive) initFilePanel();
+    else if (_filesTabActive) initFilePanel();
     if (_tasksTabActive) loadTasks();
     if (_jobsTabActive) loadJobs();
 }
@@ -3064,13 +3100,14 @@ async function selectAgent(name) {
     if (name === selectedAgent && (_chatSnapshotReady || _chatLoading)) return;
     saveDraft();
     _captureChatReadFrontier();
-    if (eventSource) { eventSource.close(); eventSource = null; }
+    if (typeof Connection?.beginSwitch === 'function') Connection.beginSwitch(2000);
+    _closeEventSource();
     resetChatTransientState();
     selectedAgent = name;
     _hideRateLimitBanner();
     _showChatDropError('');
     resetCompactEventCards();
-    $('#chat').innerHTML = '';
+    $('#chat').replaceChildren();
     _prepareChatAnchorRestore(false);
     updateInputState();
     restoreDraft();
@@ -4211,13 +4248,17 @@ function initFilePanel() {
 let _orchFreshAt = 0;
 const _ORCH_REFRESH_MS = 60000;
 let refreshInProgress = false; // single-flight guard — skips if previous refresh is still in flight
-async function refreshSessions() {
-    if (refreshInProgress) return;
+let _refreshGeneration = 0;
+async function refreshSessions(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    if (refreshInProgress && !force) return;
+    const gen = ++_refreshGeneration;
     refreshInProgress = true;
     // Abort previous in-flight refresh so stale responses don't overwrite newer data
     if (refreshController) refreshController.abort();
-    refreshController = new AbortController();
-    const signal = refreshController.signal;
+    const controller = new AbortController();
+    refreshController = controller;
+    const signal = controller.signal;
     // Capture scope at call time — guard below checks it didn't change while we were fetching
     const capturedScope = currentScope;
 
@@ -4225,16 +4266,15 @@ async function refreshSessions() {
         if (!capturedScope) return;
 
         const [sessions, stats] = await Promise.all([
-            // Свой бюджет тут был 20 с — из предположения, что канал юзера 15–80 КБ/с.
-            // Замер perf это опроверг: здоровый ответ приезжает за секунды, а сломанный не
-            // приезжает вовсе. Длинное ожидание не спасало ни одного запроса, зато мешало
-            // повтору, поэтому здесь теперь дефолтный бюджет и три попытки.
             api(`/api/sessions?scope=${encodeURIComponent(capturedScope)}`, { signal, pollKey: 'sessions' }),
             api(`/api/stats?scope=${encodeURIComponent(capturedScope)}`, { signal, pollKey: 'sessions' }),
         ]);
 
-        if (capturedScope !== currentScope) return;
+        if (capturedScope !== currentScope || gen !== _refreshGeneration) return;
         _renderSessionsAndStats(sessions, stats);
+        if (stats && Object.hasOwn(stats, 'restart_pending')) {
+            renderRestartPendingBanner(stats.restart_pending);
+        }
         snapshotSave(`sessions:${capturedScope}`, {sessions, stats});
         Connection.clear('sessions');
 
@@ -4282,7 +4322,122 @@ async function refreshSessions() {
             _restoreSessionsSnapshot(capturedScope, e);
         }
     } finally {
-        refreshInProgress = false;
+        if (gen === _refreshGeneration) refreshInProgress = false;
+    }
+}
+
+// === P1-6: Pending Idle-Restart Banner ===
+let _lastRestartPendingKey = '';
+let _cancelRestartInFlight = false;
+
+function renderRestartPendingBanner(info) {
+    const banner = document.getElementById('restart-pending-banner');
+    if (!banner) return;
+    const isPending = Boolean(info && info.pending);
+    const hideForActiveRestart = typeof Connection !== 'undefined' && Connection.state?.phase === 'restarting';
+    if (!isPending || hideForActiveRestart) {
+        if (_lastRestartPendingKey !== 'hidden') {
+            _lastRestartPendingKey = 'hidden';
+            banner.classList.add('hidden');
+            banner.replaceChildren();
+        }
+        return;
+    }
+    const waiting = Array.isArray(info.waiting_on) ? info.waiting_on : [];
+    const requestedBy = info.requested_by || '';
+    const committing = Boolean(info.committing);
+    const key = JSON.stringify([requestedBy, waiting, committing]);
+    if (key === _lastRestartPendingKey && !banner.classList.contains('hidden')) return;
+    _lastRestartPendingKey = key;
+
+    banner.replaceChildren();
+    const icon = document.createElement('span');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = '⏳';
+
+    const title = document.createElement('b');
+    title.textContent = committing
+        ? T('Restart starting now…')
+        : T('Restart waiting for idle agents');
+
+    const detail = document.createElement('span');
+    detail.className = 'restart-pending-detail';
+    const detailParts = [];
+    if (waiting.length) {
+        detailParts.push(T('Waiting on: {agents}', {agents: waiting.join(', ')}));
+    } else if (!committing) {
+        detailParts.push(T('All agents idle — restarting shortly'));
+    }
+    if (requestedBy) {
+        detailParts.push(T('requested by {agent}', {agent: requestedBy}));
+    }
+    detail.textContent = detailParts.join(' · ');
+
+    banner.append(icon, title);
+    if (detail.textContent) banner.appendChild(detail);
+
+    if (!committing) {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.id = 'cancel-restart-btn';
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'restart-pending-cancel-btn';
+        cancelBtn.textContent = T('Cancel restart');
+        cancelBtn.disabled = _cancelRestartInFlight;
+        cancelBtn.addEventListener('click', () => { void cancelPendingRestart(); });
+        banner.appendChild(cancelBtn);
+    }
+
+    const errSpan = document.createElement('span');
+    errSpan.id = 'restart-pending-error';
+    errSpan.className = 'restart-pending-error hidden';
+    banner.appendChild(errSpan);
+
+    banner.classList.remove('hidden');
+}
+
+async function checkPendingRestart() {
+    try {
+        const info = await api('/api/restart/pending', {timeoutMs: 5000});
+        if (info && typeof info === 'object') renderRestartPendingBanner(info);
+    } catch {
+        // Optional status check on initial page load; 3s /api/stats poll keeps it fresh.
+    }
+}
+
+async function cancelPendingRestart() {
+    if (_cancelRestartInFlight) return;
+    _cancelRestartInFlight = true;
+    const btn = document.getElementById('cancel-restart-btn');
+    const errEl = document.getElementById('restart-pending-error');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = T('Cancelling…');
+    }
+    if (errEl) {
+        errEl.classList.add('hidden');
+        errEl.textContent = '';
+    }
+    try {
+        const res = await api('/api/restart/cancel', {method: 'POST', timeoutMs: 8000});
+        if (res && res.status === 'committing') {
+            if (errEl) {
+                errEl.textContent = T('Restart is already committing');
+                errEl.classList.remove('hidden');
+            }
+            return;
+        }
+        renderRestartPendingBanner({pending: false});
+    } catch (e) {
+        if (errEl) {
+            errEl.textContent = T('Failed to cancel restart: {error}', {error: e?.message || e?.name || T('unknown error')});
+            errEl.classList.remove('hidden');
+        }
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = T('Cancel restart');
+        }
+    } finally {
+        _cancelRestartInFlight = false;
     }
 }
 
@@ -4494,7 +4649,10 @@ async function api(url, opts = {}) {
         if (!broken || attempt >= attempts) {
             if (transient) _pollNoteFailure(pollKey, error);
             if (broken && attempts > 1) {
-                Connection.fail(url, new DOMException('signal timed out', 'TimeoutError'), attempts);
+                // Background polls report 1 logical slow failure so Connection's SLOW_FAILS_TO_WARN
+                // suppresses single-poll hiccups instead of flashing the top banner every time.
+                const reportedAttempts = priority === 'critical' ? attempts : 1;
+                Connection.fail(url, new DOMException('signal timed out', 'TimeoutError'), reportedAttempts);
             } else if (transient) Connection.fail(url, error, attempt);
             throw error;
         }
@@ -4543,7 +4701,7 @@ function _parseRateLimitStatus(content) {
 
 // === Tasks Panel ===
 let _tasksTabActive = false;
-
+let _filesTabActive = false;
 let _jobsTabActive = false;
 let _infoTabActive = false;
 const _LEFT_PANEL_WIDTH_KEY = 'orchestra.filePanelWidth.v1';
@@ -4801,9 +4959,10 @@ function switchLeftTab(tab) {
     if (tasksPanel) tasksPanel.classList.toggle('hidden', tab !== 'tasks');
     if (jobsPanel) jobsPanel.classList.toggle('hidden', tab !== 'jobs');
     _tasksTabActive = tab === 'tasks';
+    _filesTabActive = tab === 'files';
     _jobsTabActive = tab === 'jobs';
     _infoTabActive = tab === 'info';
-    if (tab === 'files') initFilePanel();
+    if (_filesTabActive) initFilePanel();
     else _pollStop('files');
     if (_tasksTabActive) {
         _pollRegister('tasks', loadTasks, 5000);

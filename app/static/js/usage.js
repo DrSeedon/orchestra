@@ -148,6 +148,8 @@ function _antigravityCompactBucket(bucket) {
 let _usageFetchPromise = null;
 let _usageLastSuccessAt = 0;
 let _usageLastFetchStartedAt = 0;
+let _usageConsecutiveFails = 0;
+let _usageEverSucceeded = false;
 const _USAGE_REFRESH_INTERVAL_MS = 120000;
 const _USAGE_CLICK_DEBOUNCE_MS = 1000;
 
@@ -1297,7 +1299,7 @@ function _restoreUsageSnapshot() {
     _usageLastSuccessAt = snapshot.ts;
 }
 
-async function fetchUsage() {
+async function fetchUsage({manual = false} = {}) {
     if (_usageFetchPromise) return _usageFetchPromise;
     _usageLastFetchStartedAt = Date.now();
     _usageFetchPromise = (async () => {
@@ -1315,17 +1317,25 @@ async function fetchUsage() {
                     ? _fetchQuotaMapShared()
                     : api('/api/usage/quota-map'),
             ]);
-            _quotaMapData = quotaMap.status === 'fulfilled' ? quotaMap.value : null;
+            // Keep last valid quotaMap on transient failure so #usage-bar chips do not flash/jump.
+            if (quotaMap.status === 'fulfilled' && quotaMap.value) {
+                _quotaMapData = quotaMap.value;
+            }
             if (usage.status === 'fulfilled') {
                 _usageData = usage.value;
                 _usageError = false;
+                _usageConsecutiveFails = 0;
+                _usageEverSucceeded = true;
                 _usageLastSuccessAt = Date.now();
                 snapshotSave('usage', _usageData);
                 Connection.clear('usage');
             } else {
                 _usageError = true;
+                _usageConsecutiveFails += 1;
                 if (!_usageData) _restoreUsageSnapshot();
-                if (_usageData) Connection.stale('usage', _usageLastSuccessAt);
+                if (_usageData && (manual || !_usageEverSucceeded || _usageConsecutiveFails >= 2)) {
+                    Connection.stale('usage', _usageLastSuccessAt);
+                }
             }
             if (!_usageError && quotaMap.status !== 'fulfilled') {
                 console.error(`quota-map fetch failed: ${quotaMap.reason && quotaMap.reason.message || 'unknown'}`);
@@ -1339,16 +1349,21 @@ async function fetchUsage() {
             }
         } catch (error) {
             _usageError = true;
+            _usageConsecutiveFails += 1;
             const detail = error instanceof Error
                 ? `${error.name}: ${error.message || '(no message)'}`
                 : String(error);
             console.error(`Usage fetch failed: ${detail}`);
             // Своих данных ещё нет — показываем прошлые с меткой возраста вместо пустоты.
             _restoreUsageSnapshot();
-            if (_usageData) Connection.stale('usage', _usageLastSuccessAt);
+            if (_usageData && (manual || !_usageEverSucceeded || _usageConsecutiveFails >= 2)) {
+                Connection.stale('usage', _usageLastSuccessAt);
+            }
         }
     })();
-    renderUsageBar();
+    // Only flash "updating…" immediately on explicit user click or when bar is empty;
+    // silent background 2m polls update in-place on completion to avoid width/wrap flicker.
+    if (manual || !_usageData) renderUsageBar();
     try {
         await _usageFetchPromise;
     } finally {
@@ -1370,7 +1385,7 @@ function initUsageBar() {
             if (event.target.closest('[data-usage-compact-provider]')) return;
             if (_usageFetchPromise) return;
             if (Date.now() - _usageLastFetchStartedAt < _USAGE_CLICK_DEBOUNCE_MS) return;
-            fetchUsage();
+            fetchUsage({manual: true});
         });
     }
     document.addEventListener('click', () => document.getElementById('usage-popover')?.remove());
