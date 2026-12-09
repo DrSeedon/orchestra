@@ -51,6 +51,75 @@ html[data-theme^="winter"] .restart-pending-banner {
 }
 .restart-pending-cancel-btn:disabled { opacity: .55; cursor: default; }
 .restart-pending-error { color: #fca5a5; font-size: 11px; }
+.restart-pending-banner[data-drain-state="committing"] {
+  border-bottom-color: rgba(129, 140, 248, 0.38);
+  background: rgba(79, 70, 229, 0.14);
+  color: var(--accent-ink);
+}
+html[data-theme^="winter"] .restart-pending-banner[data-drain-state="committing"] {
+  border-bottom-color: rgba(129, 140, 248, 0.36);
+  background: rgba(24, 30, 44, 0.92);
+  color: #c7d2fe;
+}
+.restart-countdown-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.16);
+  color: currentColor;
+  font-size: 11px;
+  line-height: 1.3;
+}
+.restart-parked-badge {
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: rgba(14, 116, 144, 0.18);
+  color: #bae6fd;
+  font-size: 11px;
+  line-height: 1.3;
+}
+.build-reload-banner {
+  min-height: 30px; flex: 0 0 auto; align-items: center; justify-content: center; flex-wrap: wrap;
+  gap: 8px 10px; padding: 5px 14px;
+  border-bottom: 1px solid rgba(56, 189, 248, 0.3);
+  background: rgba(14, 116, 144, 0.14);
+  color: #bae6fd; font-size: 11.5px; line-height: 1.35;
+}
+.build-reload-banner:not(.hidden) { display: flex; }
+html[data-theme^="winter"] .build-reload-banner {
+  background: rgba(20, 32, 38, 0.92);
+  border-bottom-color: rgba(56, 189, 248, 0.32);
+  color: #bae6fd;
+  backdrop-filter: blur(8px);
+}
+.build-reload-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.build-reload-btn {
+  padding: 2px 9px; border-radius: 6px; font-size: 11px; font-weight: 500; cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+.build-reload-btn-primary {
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+}
+.build-reload-btn-primary:hover {
+  background: rgba(56, 189, 248, 0.3);
+  border-color: rgba(56, 189, 248, 0.78);
+}
+.build-reload-btn-later {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: transparent;
+  color: currentColor;
+  opacity: 0.85;
+}
+.build-reload-btn-later:hover {
+  opacity: 1;
+  background: rgba(148, 163, 184, 0.14);
+}
 .stop-error-toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 99990;
   display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100vw - 24px));

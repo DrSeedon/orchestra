@@ -27,8 +27,18 @@ window.Connection = (() => {
     let wasDown = false;
     let reconnecting = false;
     let recovering = false;
-    const pageBuild = document.body.dataset.build || '';
-    let buildBannerShown = false;
+    const initialPageBuild = document.body?.dataset?.build || '';
+    const getPageBuild = () => initialPageBuild || document.body?.dataset?.build || '';
+    let dismissedBuild = '';
+    let activeBuildBanner = '';
+    const drain = {
+        state: 'open',
+        remainingS: null,
+        busyCount: null,
+        parkedCount: null,
+        seenHeader: false,
+        observedAt: 0,
+    };
 
     const ownsErrors = () => state.phase !== 'online';
     const pathOf = url => String(url || '').split('?')[0];
@@ -46,29 +56,170 @@ window.Connection = (() => {
         clearPendingTransient();
     }
 
+    const _isRuLocale = () => (typeof orchLang === 'function'
+        ? orchLang() === 'ru'
+        : String(document.documentElement?.lang || '').toLowerCase().startsWith('ru'));
+
+    function _loc(en, ru, params = null) {
+        const dict = window.orchDict;
+        const hasDict = dict && Object.prototype.hasOwnProperty.call(dict, en);
+        let text;
+        if (typeof T === 'function' && (!_isRuLocale() || hasDict)) {
+            return T(en, params || undefined);
+        }
+        text = _isRuLocale() ? ru : en;
+        if (params) {
+            for (const [key, val] of Object.entries(params)) {
+                text = text.replaceAll(`{${key}}`, String(val));
+            }
+        }
+        return text;
+    }
+
+    function parseDrainHeader(raw) {
+        if (typeof raw !== 'string') return null;
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        let drainState = '';
+        let remainingS = null;
+        let busyCount = null;
+        let parkedCount = null;
+        for (const segment of trimmed.split(';')) {
+            const part = segment.trim();
+            if (!part) continue;
+            const eq = part.indexOf('=');
+            if (eq === -1) {
+                const token = part.toLowerCase();
+                if (token === 'soft_drain' || token === 'soft') drainState = 'soft_drain';
+                else if (token === 'committing') drainState = 'committing';
+                else if (token === 'open') drainState = 'open';
+                continue;
+            }
+            const key = part.slice(0, eq).trim().toLowerCase();
+            const val = part.slice(eq + 1).trim();
+            if (key === 'state') {
+                const norm = val.toLowerCase();
+                if (norm === 'soft_drain' || norm === 'soft') drainState = 'soft_drain';
+                else if (norm === 'committing') drainState = 'committing';
+                else if (norm === 'open') drainState = 'open';
+            } else if (key === 'remaining_s' || key === 'remaining') {
+                const n = Number(val);
+                if (Number.isFinite(n)) remainingS = Math.max(0, n);
+            } else if (key === 'busy') {
+                const n = Number(val);
+                if (Number.isFinite(n)) busyCount = Math.max(0, Math.floor(n));
+            } else if (key === 'parked') {
+                const n = Number(val);
+                if (Number.isFinite(n)) parkedCount = Math.max(0, Math.floor(n));
+            }
+        }
+        if (!drainState) return null;
+        if (drainState === 'committing' && remainingS === null) remainingS = 0;
+        return {
+            state: drainState,
+            remainingS,
+            busyCount,
+            parkedCount,
+            raw: trimmed,
+            observedAt: Date.now(),
+        };
+    }
+
+    function reloadPreservingDrafts() {
+        try { window.App?.persistDrafts?.(); } catch {}
+        if (typeof state._reloadFn === 'function') {
+            state._reloadFn();
+        } else {
+            window.location.reload();
+        }
+    }
+
+    function _ensureBuildReloadBanner() {
+        let banner = document.getElementById('build-reload-banner');
+        if (banner) return banner;
+        banner = document.createElement('div');
+        banner.id = 'build-reload-banner';
+        banner.className = 'build-reload-banner hidden';
+        banner.setAttribute('role', 'status');
+        banner.setAttribute('aria-live', 'polite');
+        const anchor = document.getElementById('restart-pending-banner')
+            || document.getElementById('connection-banner');
+        const usageBar = document.getElementById('usage-bar');
+        if (anchor && anchor.parentNode) {
+            anchor.parentNode.insertBefore(banner, anchor.nextSibling);
+        } else if (usageBar && usageBar.parentNode) {
+            usageBar.parentNode.insertBefore(banner, usageBar);
+        } else {
+            document.body.prepend(banner);
+        }
+        return banner;
+    }
+
+    function hideBuildBanner() {
+        activeBuildBanner = '';
+        const banner = document.getElementById('build-reload-banner');
+        if (!banner) return;
+        banner.classList.add('hidden');
+        banner.replaceChildren();
+        delete banner.dataset.build;
+    }
+
     function showBuildBanner(serverBuild) {
-        if (buildBannerShown) return;
-        buildBannerShown = true;
-        console.warn(`[build] страница собрана на ${pageBuild}, сервер отдаёт ${serverBuild}`);
-        const banner = document.createElement('div');
-        banner.id = 'build-banner';
-        banner.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:99998;'
-            + 'display:flex;align-items:center;gap:10px;padding:8px 14px;border-radius:10px;'
-            + 'background:var(--surface-2);border:1px solid #f59e0b66;color:#fde68a;font-size:12px;'
-            + 'box-shadow:0 8px 24px rgba(0,0,0,.4)';
-        banner.innerHTML = '<span>' + T('Server updated — refresh page to get new version') + '</span>';
-        const close = document.createElement('button');
-        close.style.cssText = 'padding:3px 10px;border:1px solid var(--border-strong);border-radius:6px;'
-            + 'background:transparent;color:var(--ink-body);cursor:pointer;font-size:12px';
-        close.textContent = T('Hide');
-        close.onclick = () => banner.remove();
-        banner.appendChild(close);
-        document.body.appendChild(banner);
+        const build = String(serverBuild || '').trim();
+        const current = getPageBuild();
+        if (!build || !current || build === current) return;
+        if (build === dismissedBuild) return;
+        const existing = document.getElementById('build-reload-banner');
+        if (build === activeBuildBanner && existing && !existing.classList.contains('hidden')) return;
+        activeBuildBanner = build;
+        console.warn(`[build] страница собрана на ${current}, сервер отдаёт ${build}`);
+
+        const banner = _ensureBuildReloadBanner();
+        banner.dataset.build = build;
+        banner.replaceChildren();
+
+        const icon = document.createElement('span');
+        icon.setAttribute('aria-hidden', 'true');
+        icon.textContent = '↻';
+
+        const msg = document.createElement('span');
+        msg.className = 'build-reload-text';
+        msg.textContent = _loc(
+            'New interface version available — reload when ready (unsent draft is preserved)',
+            'Доступно обновление интерфейса — обновите, когда удобно (черновик сохранится)',
+        );
+
+        const actions = document.createElement('span');
+        actions.className = 'build-reload-actions';
+
+        const reloadBtn = document.createElement('button');
+        reloadBtn.id = 'build-reload-btn';
+        reloadBtn.type = 'button';
+        reloadBtn.className = 'build-reload-btn build-reload-btn-primary';
+        reloadBtn.textContent = _loc('Reload', 'Обновить');
+        reloadBtn.addEventListener('click', () => reloadPreservingDrafts());
+
+        const laterBtn = document.createElement('button');
+        laterBtn.id = 'build-later-btn';
+        laterBtn.type = 'button';
+        laterBtn.className = 'build-reload-btn build-reload-btn-later';
+        laterBtn.textContent = _loc('Later', 'Позже');
+        laterBtn.addEventListener('click', () => {
+            dismissedBuild = build;
+            hideBuildBanner();
+        });
+
+        actions.append(reloadBtn, laterBtn);
+        banner.append(icon, msg, actions);
+        banner.classList.remove('hidden');
     }
 
     function rerenderDependents() {
         if (typeof renderUsageBar === 'function') renderUsageBar();
         window.QuotaPanel?.render?.();
+        if (typeof window.onOrchestraConnectionPhaseChange === 'function') {
+            try { window.onOrchestraConnectionPhaseChange(state.phase); } catch {}
+        }
     }
 
     function savedDetail() {
@@ -243,6 +394,8 @@ window.Connection = (() => {
         const restarting = header('X-Orchestra-Restarting');
         const generation = header('X-Orchestra-Generation');
         const startedAt = header('X-Orchestra-Started-At');
+        const drainRaw = header('X-Orchestra-Drain');
+        const serverBuild = header('X-Orchestra-Build');
         const previous = state.generation || storageGet(GENERATION_KEY);
         const changed = Boolean(previous && generation && previous !== generation);
         const startedMs = Date.parse(startedAt);
@@ -254,6 +407,37 @@ window.Connection = (() => {
         }
         if (startedAt) state.startedAt = startedAt;
         state.lastOkAt = Date.now();
+        if (serverBuild && (!response || typeof response.status !== 'number' || response.status < 502)) {
+            showBuildBanner(serverBuild);
+        }
+        const parsedDrain = parseDrainHeader(drainRaw);
+        if (parsedDrain) {
+            drain.seenHeader = parsedDrain.state !== 'open';
+            drain.state = parsedDrain.state;
+            drain.remainingS = parsedDrain.remainingS;
+            drain.busyCount = parsedDrain.busyCount;
+            drain.parkedCount = parsedDrain.parkedCount;
+            drain.observedAt = parsedDrain.observedAt;
+            try { window.onOrchestraDrainHeader?.(parsedDrain); } catch {}
+        } else if (drain.seenHeader && restarting === '0') {
+            drain.seenHeader = false;
+            drain.state = 'open';
+            drain.remainingS = null;
+            drain.busyCount = null;
+            drain.parkedCount = null;
+            drain.observedAt = Date.now();
+            try {
+                window.onOrchestraDrainHeader?.({
+                    state: 'open',
+                    remainingS: null,
+                    busyCount: null,
+                    parkedCount: null,
+                    raw: '',
+                    observedAt: drain.observedAt,
+                    fromAbsence: true,
+                });
+            } catch {}
+        }
         if (restarting === '1') return setRestarting(true);
         if ((changed || recentFirstStart) && Date.now() - lastGenerationRecoverAt > GENERATION_RECOVER_COOLDOWN_MS) {
             lastGenerationRecoverAt = Date.now();
@@ -377,7 +561,7 @@ window.Connection = (() => {
                 _pollNoteSuccess('heartbeat');
                 ok('/api/models');
                 const build = response.headers.get('X-Orchestra-Build');
-                if (build && pageBuild && build !== pageBuild) showBuildBanner(build);
+                if (build) showBuildBanner(build);
             } else {
                 _pollNoteFailure('heartbeat', {name: 'TypeError'});
                 fail('/api/models', {name: 'TypeError', status: response.status});
@@ -402,8 +586,9 @@ window.Connection = (() => {
     }
 
     return {
-        state, ownsErrors, set, observe, fail, ok, setRestarting, restartFromBody,
+        state, drain, ownsErrors, set, observe, fail, ok, setRestarting, restartFromBody,
         restartAttempt, stale, clear, recover, heartbeat, init, beginSwitch,
+        showBuildBanner, hideBuildBanner, reloadPreservingDrafts, parseDrainHeader,
         resetForTest() {
             clearPendingTransient();
             suppressTransientUntil = 0;
@@ -411,6 +596,15 @@ window.Connection = (() => {
             reconnecting = false;
             restartPending = false;
             wasDown = false;
+            dismissedBuild = '';
+            hideBuildBanner();
+            drain.state = 'open';
+            drain.remainingS = null;
+            drain.busyCount = null;
+            drain.parkedCount = null;
+            drain.seenHeader = false;
+            drain.observedAt = 0;
+            delete state._reloadFn;
             state.failures.clear();
             state.stale.clear();
             slowCounts.clear();
