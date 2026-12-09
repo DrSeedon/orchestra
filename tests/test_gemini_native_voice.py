@@ -750,6 +750,10 @@ const sandbox = {
   },
   currentSessions: [
     { name: "gem-1", scope: "/s", model: "antigravity/gemini-4-neon-medium" },
+    { name: "hub-neon-1", scope: "/s", model: "hub-gemini-4-neon" },
+    { name: "hub-hydro-1", scope: "/s", model: "hub-gemini-4-hydrogen" },
+    { name: "hub-argon-1", scope: "/s", model: "hub-gemini-4-argon" },
+    { name: "hub-sol-1", scope: "/s", model: "hub-gpt-6.2-sol" },
     { name: "codex-1", scope: "/s", model: "gpt-6.2-sol" },
   ],
   selectedAgent: "gem-1",
@@ -775,6 +779,10 @@ vm.runInNewContext(code.slice(sliceStart, sliceEnd), sandbox);
 
 if (sandbox._voiceMimeType() !== "audio/ogg;codecs=opus") throw new Error("Unexpected mime preference: " + sandbox._voiceMimeType());
 if (!sandbox._isNativeAudioTarget({ sessionName: "gem-1", scope: "/s" })) throw new Error("Expected Gemini target");
+if (!sandbox._isNativeAudioTarget({ sessionName: "hub-neon-1", scope: "/s" })) throw new Error("Expected Hub Gemini Neon target");
+if (!sandbox._isNativeAudioTarget({ sessionName: "hub-hydro-1", scope: "/s" })) throw new Error("Expected Hub Gemini Hydrogen target");
+if (sandbox._isNativeAudioTarget({ sessionName: "hub-argon-1", scope: "/s" })) throw new Error("Unexpected retired Hub Argon match");
+if (sandbox._isNativeAudioTarget({ sessionName: "hub-sol-1", scope: "/s" })) throw new Error("Unexpected Hub Sol match");
 if (sandbox._isNativeAudioTarget({ sessionName: "codex-1", scope: "/s" })) throw new Error("Unexpected non-Gemini match");
 
 (async () => {
