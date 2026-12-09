@@ -1,0 +1,38 @@
+/*
+ * Orchestra Zero-Downtime Step 1 (PR-1D): Planned Restart Fast Path
+ *
+ * Allows user `kesha` to dispatch `systemctl --no-ask-password restart --no-block orchestra.service`
+ * after drain/commit barriers complete, avoiding the 30s RestartMaxDelaySec automatic-restart
+ * backoff (resets NRestarts=0 cleanly while preserving crash-loop backoff in
+ * 80-restart-backoff.conf and scripts/startup_rollback.py).
+ *
+ * Scope is strictly locked to:
+ *   - action:  org.freedesktop.systemd1.manage-units
+ *   - unit:    orchestra.service (exact match, zero wildcards)
+ *   - verb:    restart (no stop, start, reload, or daemon-reload)
+ *   - subject: user "kesha"
+ *
+ * Owner install (run once at cutover):
+ *   sudo install -o root -g root -m 0644 \
+ *     /home/kesha/orchestra/deploy/polkit/60-orchestra-restart.rules \
+ *     /etc/polkit-1/rules.d/60-orchestra-restart.rules
+ *
+ * Owner verify (read-only; polkitd reloads rules.d automatically):
+ *   ls -l /etc/polkit-1/rules.d/60-orchestra-restart.rules
+ *   journalctl -u polkit --since "5 minutes ago" --no-pager
+ *   systemctl show orchestra.service -p NRestarts,RestartSteps,RestartMaxDelayUSec
+ *
+ * Rollback (immediate revert to SIGINT fallback):
+ *   sudo rm /etc/polkit-1/rules.d/60-orchestra-restart.rules
+ */
+
+polkit.addRule(function (action, subject) {
+    if (
+        action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") === "orchestra.service" &&
+        action.lookup("verb") === "restart" &&
+        subject.user === "kesha"
+    ) {
+        return polkit.Result.YES;
+    }
+});
