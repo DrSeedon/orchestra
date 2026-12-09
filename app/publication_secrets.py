@@ -55,12 +55,30 @@ def secret_name(name: str) -> bool:
             and re.search(r"(?:^|[_-])(?:PATH|FILE|DIR)$", name, re.I) is None)
 
 
+_SQLITE_URL = re.compile(r"^sqlite(?:3|\+[a-z0-9_.-]+)?://", re.I)
+_SQLITE_SECRET_QUERY = re.compile(r"(?:^|[?&#])[^?&#=]*(?:key|pass|pwd|secret|token|auth|cipher)[^?&#=]*=", re.I)
+
+
+def _is_credential_free_sqlite_url(value: str) -> bool:
+    """Return True for local SQLite URLs without embedded credentials or secret query params."""
+    if not _SQLITE_URL.match(value):
+        return False
+    after_scheme = value.split("://", 1)[1]
+    if "@" in after_scheme:
+        return False
+    if _SQLITE_SECRET_QUERY.search(after_scheme):
+        return False
+    return True
+
+
 def credential_value(value: str) -> bool:
     """Exclude path/config values and explicit templates, not unshaped credentials."""
     value = value.strip()
     if len(value) < _MIN_LEN:
         return False
     if value.startswith(("/", "~/", "./", "../")) or re.match(r"^[A-Za-z]:[\\/]", value):
+        return False
+    if _is_credential_free_sqlite_url(value):
         return False
     lower = value.lower()
     if re.fullmatch(r"\$?\{[^}]+\}|<[^>]+>|\[[^]]+\]", value):

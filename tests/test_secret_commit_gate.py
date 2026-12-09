@@ -308,3 +308,66 @@ def test_repo_gitignore_covers_every_env_derivative():
             f"{name}: ignored={res.returncode == 0}, ожидалось {must_be_ignored}"
         )
     assert _git(REPO, "ls-files", "--error-unmatch", ".env.example").returncode == 0
+
+
+def test_credential_free_sqlite_database_url_exempt_while_creds_still_blocked(scratch_repo):
+    """P1 bug 814b069a: local credential-free SQLite DATABASE_URL in .env must not block defaults,
+    while credentialed URLs (user:pass@host, SQLCipher key=...) remain caught."""
+    from app import publication_secrets as ps
+
+    for safe_url in (
+        "sqlite:///data/app.db",
+        "sqlite+aiosqlite:///data/vpn_bot.db",
+        "sqlite3:///var/lib/service/state.db",
+        "sqlite:///:memory:",
+        "sqlite+pysqlite:///data/app.db?check_same_thread=false",
+    ):
+        assert ps.credential_value(safe_url) is False, f"unexpectedly treated as secret: {safe_url}"
+
+    for secret_url in (
+        "sqlite+pysqlcipher://:mysecretpass@/data/enc.db",
+        "sqlite://admin:supersecret@localhost/app.db",
+        "sqlite:///data/enc.db?key=supersecretkey123",
+        "sqlite+aiosqlite:///data/enc.db?password=supersecret123",
+        "postgresql://vpnuser:supersecretpass@db.internal:5432/vpn",
+        "mysql+pymysql://root:mysecretpassword@127.0.0.1/app",
+        "redis://:redissecretpass@127.0.0.1:6379/0",
+    ):
+        assert ps.credential_value(secret_url) is True, f"secret URL escaped detection: {secret_url}"
+
+    # End-to-end --pre-push check in scratch_repo: .env has local SQLite DATABASE_URL + real secret DB URL.
+    pg_secret = "postgresql://user:" + _payload(_B62, 18, 99) + "@db.example.com/prod"
+    (scratch_repo / ".env").write_text(
+        "DATABASE_URL=sqlite+aiosqlite:///data/vpn_bot.db\n"
+        f"BACKUP_DATABASE_URL={pg_secret}\n",
+        encoding="utf-8",
+    )
+    base_sha = _git(scratch_repo, "rev-parse", "HEAD", check=True).stdout.strip()
+    (scratch_repo / "config.py").write_text(
+        'DEFAULT_DB = "sqlite+aiosqlite:///data/vpn_bot.db"\n',
+        encoding="utf-8",
+    )
+    _git(scratch_repo, "add", "config.py", check=True)
+    _git(scratch_repo, "commit", "-m", "add sqlite default", check=True)
+    ok_sha = _git(scratch_repo, "rev-parse", "HEAD", check=True).stdout.strip()
+    ok_push = subprocess.run(
+        (sys.executable, str(scratch_repo / "scripts" / "secret_scan.py"), "--pre-push"),
+        cwd=scratch_repo,
+        input=f"refs/heads/master {ok_sha} refs/heads/master {base_sha}\n",
+        capture_output=True, text=True,
+    )
+    assert ok_push.returncode == 0, ok_push.stderr
+
+    (scratch_repo / "leak_db.py").write_text(f'URL = "{pg_secret}"\n', encoding="utf-8")
+    _git(scratch_repo, "add", "leak_db.py", check=True)
+    _git(scratch_repo, "commit", "-m", "leak postgres url", check=True)
+    bad_sha = _git(scratch_repo, "rev-parse", "HEAD", check=True).stdout.strip()
+    bad_push = subprocess.run(
+        (sys.executable, str(scratch_repo / "scripts" / "secret_scan.py"), "--pre-push"),
+        cwd=scratch_repo,
+        input=f"refs/heads/master {bad_sha} refs/heads/master {ok_sha}\n",
+        capture_output=True, text=True,
+    )
+    assert bad_push.returncode != 0, "credentialed DATABASE_URL must still be blocked by --pre-push"
+    assert "BACKUP_DATABASE_URL" in bad_push.stderr
+
