@@ -2381,6 +2381,11 @@ def test_orchestra_tool_cards_have_compact_and_readable_full_views(
         }
     }""")
     page.wait_for_timeout(100)
+    # V-1403: ordinary tools collapse by default; expand activity group & step rows to inspect compact cards.
+    for toggle in page.locator('#chat .t3-activity-toggle').all():
+        toggle.click()
+    for step_btn in page.locator('#chat .t3-step-header').all():
+        step_btn.click()
     compact_rows = page.locator('#chat [data-compact-tool]')
     expect(compact_rows).to_have_count(4)
     for row in compact_rows.all():
@@ -6023,6 +6028,11 @@ def test_chat_expanding_one_message_keeps_neighbor_state(
         }""",
         {"body": long_body},
     )
+    # V-1403: ordinary tools collapse by default; expand activity group & step rows to inspect cards.
+    for toggle in page.locator("#chat .t3-activity-toggle").all():
+        toggle.click()
+    for step_btn in page.locator("#chat .t3-step-header").all():
+        step_btn.click()
     tools = page.locator("#chat .chat-tool")
     expect(tools).to_have_count(2)
     before = tools.evaluate_all(
