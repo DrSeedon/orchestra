@@ -44,7 +44,7 @@ code, pre, kbd, samp, .font-mono,
 .log-checklist_update { color: var(--accent-mute); }
 .log-user_message { color: var(--accent); }
 .log-notification { color: var(--warn-ink); }
-#chat { user-select: text; -webkit-user-select: text; padding-right: 4rem; }
+#chat { user-select: text; -webkit-user-select: text; padding-right: 5rem; }
 /* Keep nodes and the older-page control intact: OFF restores the same journal. */
 #chat.chat-answers-only > :not([data-chat-answer="1"]):not(#load-more-btn):not(.chat-load-state),
 .chat-answers-only .chat-timeline-marker:not([data-chat-answer="1"]),
@@ -61,22 +61,27 @@ code, pre, kbd, samp, .font-mono,
 .chat-answers-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat-timeline {
   position: absolute; top: 8px; right: 7px; bottom: 8px; z-index: 15;
-  width: 42px; display: flex; flex-direction: column; gap: 5px;
+  width: 64px; display: flex; flex-direction: column; gap: 5px;
   user-select: none; -webkit-user-select: none;
 }
 .chat-timeline-user-nav {
-  display: grid; grid-template-columns: 13px 1fr 13px; align-items: center;
-  padding: 2px 3px; border: 1px solid rgba(100,116,139,0.45); border-radius: 999px;
+  box-sizing: border-box; width: 100%; overflow: hidden;
+  display: grid; grid-template-columns: 13px minmax(0, 1fr) 13px; align-items: center; gap: 1px;
+  padding: 2px 4px; border: 1px solid rgba(100,116,139,0.45); border-radius: 999px;
   background: rgba(15,23,42,0.92); color: var(--ink-muted); font-size: 9px; line-height: 14px;
   backdrop-filter: blur(8px);
 }
 .chat-timeline-user-nav button {
+  display: inline-flex; align-items: center; justify-content: center; width: 13px;
   border: 0; padding: 0; background: transparent; color: var(--accent-mute);
   cursor: pointer; font-size: 11px; line-height: 14px;
 }
 .chat-timeline-user-nav button:disabled { color: var(--ink-ghost); cursor: default; }
 .chat-timeline-user-nav button:focus-visible { outline: 1px solid var(--accent); border-radius: 3px; }
-.chat-timeline-user-nav span { text-align: center; white-space: nowrap; }
+.chat-timeline-user-nav span {
+  min-width: 0; text-align: center; white-space: nowrap;
+  overflow: hidden; font-variant-numeric: tabular-nums; letter-spacing: -0.02em;
+}
 .chat-timeline-track {
   position: relative; min-height: 0; flex: 1; overflow: hidden;
   border-radius: 5px; background: rgba(15,23,42,0.38);
@@ -889,9 +894,10 @@ select { appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmln
 .orch-tab:active { cursor: grabbing; }
 .orch-tab:hover { background: var(--surface-3); border-color: var(--ink-faintest); color: var(--ink); }
 .orch-tab.active { background: rgba(99, 102, 241, 0.25); border-color: rgba(99, 102, 241, 0.5); color: var(--accent-ink); box-shadow: 0 0 8px rgba(99, 102, 241, 0.15); }
-/* Status disc — same icon + colors as the sidebar badges (⚡/☕️/⏳) */
-.orch-tab .orch-tab-model { margin-left: 6px; }
-.orch-tab .tab-dot { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; border-radius: 50%; margin-right: 5px; vertical-align: middle; font-size: 10px; line-height: 1; }
+/* Status icon — right-aligned custom inline SVG (T3 Code aesthetic) */
+.orch-tab .orch-tab-model { width: 6px; height: 6px; margin-left: 0; opacity: 0.72; }
+.orch-tab .tab-dot { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; flex: none; vertical-align: middle; }
+.ai-status-badge { display: inline-flex; align-items: center; gap: 5px; }
 .diff-view { font-family: 'JetBrains Mono', 'Fira Code', monospace; font-size: 11px; border-radius: 6px; overflow: hidden; margin-top: 6px; border: 1px solid var(--border-soft); }
 .diff-file { background: var(--surface); color: var(--ink-faint); padding: 3px 8px; font-size: 10px; border-bottom: 1px solid var(--border-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .diff-line { display: flex; min-height: 18px; white-space: pre-wrap; word-break: break-all; }
@@ -1766,10 +1772,57 @@ body.panel-resizing, body.panel-resizing * { user-select: none !important; -webk
 .orch-sidebar { width: 280px; flex: 0 0 280px; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--bg); font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif); }
 .orch-sidebar-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 10px 6px 14px; }
 .orch-sidebar-title { font-size: 14px; font-weight: 650; letter-spacing: -.01em; color: var(--ink); }
-.orch-list { flex: 1 1 auto; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 4px 8px; }
-.orch-list .orch-tab { display: flex; align-items: center; width: 100%; padding: 7px 10px; border-radius: 8px; border: 0; background: transparent; box-shadow: none; font-size: 13px; color: var(--ink-body, var(--ink-soft)); overflow: hidden; text-overflow: ellipsis; }
-.orch-list .orch-tab:hover { background: var(--surface-2); border-color: transparent; }
-.orch-list .orch-tab.active { background: rgba(99, 102, 241, .18); color: var(--accent-ink); font-weight: 600; box-shadow: none; border-color: transparent; }
+.orch-list { flex: 1 1 auto; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; }
+.orch-list .orch-tab {
+  position: relative;
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 7px 10px; border-radius: 8px; border: 0;
+  background: transparent; box-shadow: none;
+  font-size: 13px; font-weight: 450; line-height: 1.35;
+  color: var(--sidebar-ink-muted, var(--ink-soft));
+  text-align: left; cursor: pointer;
+  transition: background .14s ease, color .14s ease;
+}
+.orch-list .orch-tab .orch-tab-label {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.orch-list .orch-tab .orch-tab-right {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin-left: auto; flex: none;
+}
+.orch-list .orch-tab:hover {
+  background: var(--sidebar-row-hover, var(--surface-2));
+  border-color: transparent;
+  color: var(--ink);
+}
+.orch-list .orch-tab.is-unread,
+.orch-list .orch-tab[data-unread="1"] {
+  color: var(--sidebar-ink-unread, #ffffff);
+  font-weight: 600;
+}
+.orch-list .orch-tab.is-unread:hover,
+.orch-list .orch-tab[data-unread="1"]:hover {
+  color: var(--sidebar-ink-unread, #ffffff);
+}
+.orch-list .orch-tab[data-orch-state="running"]:not(.active) {
+  color: var(--sidebar-ink-muted, var(--ink-soft));
+  font-weight: 450;
+}
+.orch-list .orch-tab.active {
+  background: var(--sidebar-row-active, rgba(99, 102, 241, .18));
+  color: var(--sidebar-ink-active, var(--accent-ink));
+  font-weight: 550;
+  box-shadow: none; border-color: transparent;
+}
+.orch-list .orch-tab[data-orch-state="broken"]:not(.active) {
+  color: var(--danger-ink, #fca5a5);
+}
+.orch-list .orch-tab .tab-dot {
+  width: 18px; height: 18px; border-radius: 0; margin: 0; background: transparent;
+}
+.orch-list .orch-tab .tab-dot[data-status="idle"] { opacity: 0.72; }
+.orch-list .orch-tab .tab-dot[data-status="ready"] { filter: drop-shadow(0 0 5px rgba(16, 185, 129, 0.35)); }
 .orch-sidebar-actions { display: flex; gap: 6px; padding: 4px 10px 8px; }
 .orch-add-btn { padding: 5px 10px; border-radius: 8px; border: 1px dashed var(--border-strong, var(--border)); background: transparent; color: var(--ink-soft); font-size: 12px; cursor: pointer; }
 .orch-add-btn:hover { background: var(--surface-2); color: var(--ink); }
@@ -1929,4 +1982,363 @@ body.inspector-collapsed #right-panel { display: none; }
 }
 @media (max-width: 640px) {
     .ql-focused-plots { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* === V-1402: Theme Switcher + Winter Theme (winter-town / winter-pines / classic) === */
+.theme-toggle-btn {
+    width: auto;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-soft);
+    border: 1px solid transparent;
+    transition: background .15s, border-color .15s, color .15s;
+}
+.theme-toggle-btn:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+    color: var(--ink);
+}
+.theme-toggle-btn .theme-svg { flex: none; }
+.theme-toggle-label { white-space: nowrap; }
+@media (max-width: 640px) {
+    .theme-toggle-label { display: none; }
+    .theme-toggle-btn { padding: 0 7px; }
+}
+
+.settings-row-theme {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+}
+.theme-switcher {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+}
+.theme-choice-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 5px 6px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.2;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: background .14s, border-color .14s, color .14s;
+}
+.theme-choice-btn:hover {
+    background: var(--surface-3);
+    color: var(--ink);
+}
+.theme-choice-btn.is-active {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--accent-ink);
+    font-weight: 600;
+}
+.theme-choice-btn .theme-svg { flex: none; width: 13px; height: 13px; }
+.theme-choice-btn span { overflow: hidden; text-overflow: ellipsis; }
+
+/* Winter Theme backdrop & seamless vertical veil (winter-town & winter-pines) */
+html[data-theme^="winter"] body {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--bg);
+    color: var(--ink);
+}
+html[data-theme^="winter"] body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    background-color: #0b1215;
+    background-image:
+        var(--winter-bg-image, url('/static/img/winter-town.webp')),
+        radial-gradient(ellipse 40% 22% at 50% 96%, rgba(245, 178, 72, 0.10), transparent 72%),
+        radial-gradient(ellipse 75% 38% at 82% 94%, rgba(34, 108, 114, 0.16), transparent 74%),
+        linear-gradient(180deg, #0b1215 0%, #0d171b 55%, #12242a 85%, #162d34 100%);
+    background-position: center bottom, center bottom, center bottom, center center;
+    background-size: cover, cover, cover, cover;
+    background-repeat: no-repeat;
+}
+html[data-theme^="winter"] body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background: linear-gradient(
+        180deg,
+        rgba(11, 18, 21, 0.96) 0%,
+        rgba(11, 18, 21, 0.92) 34%,
+        rgba(11, 18, 21, 0.80) 55%,
+        rgba(11, 18, 21, 0.44) 76%,
+        rgba(11, 18, 21, 0.14) 100%
+    );
+}
+
+/* Translucent frosted chrome & panels (never put backdrop-filter on .orch-sidebar / #right-panel:
+   they host position:fixed popovers #settings-menu and #actions-menu) */
+html[data-theme^="winter"] #usage-bar {
+    background: rgba(11, 18, 21, 0.86);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(8px);
+}
+html[data-theme^="winter"] .top-strip {
+    background: rgba(11, 18, 21, 0.84);
+    border-bottom-color: var(--border);
+    backdrop-filter: blur(8px);
+}
+html[data-theme^="winter"] .orch-sidebar {
+    background: linear-gradient(
+        180deg,
+        rgba(11, 18, 21, 0.88) 0%,
+        rgba(11, 18, 21, 0.78) 54%,
+        rgba(11, 18, 21, 0.46) 100%
+    );
+    border-right-color: var(--border);
+}
+html[data-theme^="winter"] #right-panel {
+    background: linear-gradient(
+        180deg,
+        rgba(11, 18, 21, 0.88) 0%,
+        rgba(11, 18, 21, 0.80) 58%,
+        rgba(11, 18, 21, 0.54) 100%
+    );
+    border-left-color: var(--border);
+}
+html[data-theme^="winter"] #agent-info,
+html[data-theme^="winter"] .left-tabs,
+html[data-theme^="winter"] .sidebar-controls {
+    border-color: var(--border);
+}
+html[data-theme^="winter"] .left-tabs .left-tab.text-white {
+    background: rgba(29, 46, 53, 0.82);
+    color: var(--ink-strong);
+}
+
+/* Chat surface — crisp readability over soft winter panorama (dc7896ea0e52.webp) */
+html[data-theme^="winter"] #chat {
+    background: transparent;
+}
+html[data-theme^="winter"] .chat-user {
+    background: rgba(22, 60, 65, 0.88);
+    color: #e6f4f5;
+    border: 1px solid rgba(45, 212, 191, 0.18);
+    border-left: 1px solid rgba(45, 212, 191, 0.18);
+    border-radius: 16px;
+    margin-left: auto;
+    width: fit-content;
+    max-width: min(82%, 740px);
+    padding: 9px 16px;
+    box-shadow: 0 2px 12px rgba(4, 10, 13, 0.28);
+}
+html[data-theme^="winter"] .chat-user.markdown-body p:first-child { margin-top: 0; }
+html[data-theme^="winter"] .chat-user.markdown-body p:last-of-type { margin-bottom: 0; }
+html[data-theme^="winter"] .chat-user .chat-time {
+    color: rgba(188, 224, 228, 0.72);
+}
+html[data-theme^="winter"] .chat-bot {
+    background: transparent;
+    border-left: 0;
+    border-radius: 0;
+    padding: 6px 4px;
+    color: var(--ink);
+}
+html[data-theme^="winter"] .chat-tool {
+    background: rgba(14, 24, 29, 0.84);
+    border: 1px solid var(--border-soft);
+    border-left: 2px solid rgba(45, 212, 191, 0.42);
+    border-radius: 8px;
+}
+html[data-theme^="winter"] .chat-tool-result {
+    background: rgba(13, 24, 26, 0.82);
+    border: 1px solid var(--border-soft);
+    border-left: 2px solid rgba(16, 185, 129, 0.36);
+    border-radius: 8px;
+}
+html[data-theme^="winter"] .chat-notify-user {
+    background: rgba(69, 20, 24, 0.82);
+    border: 1px solid rgba(248, 113, 113, 0.28);
+    border-left: 3px solid var(--danger);
+    border-radius: 8px;
+}
+
+/* Inline code pills, code blocks, tables, diffs — high contrast in Winter */
+html[data-theme^="winter"] .markdown-body code {
+    background: rgba(30, 56, 62, 0.72);
+    border: 1px solid rgba(148, 197, 208, 0.16);
+    color: #c7e6ea;
+    border-radius: 5px;
+    padding: 0.12em 0.42em;
+}
+html[data-theme^="winter"] .markdown-body code:hover {
+    background: rgba(38, 72, 80, 0.88);
+    border-color: rgba(45, 212, 191, 0.30);
+}
+html[data-theme^="winter"] .markdown-body pre {
+    background: rgba(9, 15, 18, 0.93);
+    border: 1px solid rgba(148, 197, 208, 0.14);
+    border-radius: 10px;
+}
+html[data-theme^="winter"] .markdown-body pre code {
+    background: none;
+    border: 0;
+    color: inherit;
+    padding: 0;
+}
+html[data-theme^="winter"] .markdown-body pre code:hover {
+    background: none;
+    border: 0;
+}
+html[data-theme^="winter"] .markdown-body table {
+    background: rgba(11, 18, 21, 0.88);
+}
+html[data-theme^="winter"] .markdown-body th {
+    background: rgba(20, 35, 41, 0.94);
+    color: var(--ink-strong);
+    border-color: rgba(148, 197, 208, 0.15);
+}
+html[data-theme^="winter"] .markdown-body td {
+    background: rgba(12, 20, 24, 0.84);
+    color: var(--ink-body);
+    border-color: rgba(148, 197, 208, 0.11);
+}
+html[data-theme^="winter"] .markdown-body tr:nth-child(even) td {
+    background: rgba(17, 29, 34, 0.88);
+}
+html[data-theme^="winter"] .markdown-body blockquote {
+    border-left-color: var(--accent);
+    background: rgba(20, 38, 44, 0.62);
+    color: var(--ink-soft);
+}
+html[data-theme^="winter"] .diff-view {
+    background: rgba(10, 17, 20, 0.94);
+    border-color: rgba(148, 197, 208, 0.14);
+}
+html[data-theme^="winter"] .diff-file {
+    background: rgba(16, 28, 33, 0.95);
+    border-bottom-color: rgba(148, 197, 208, 0.12);
+}
+
+/* Composer & controls */
+html[data-theme^="winter"] #chat-input {
+    background: rgba(14, 23, 27, 0.90);
+    border-color: rgba(148, 197, 208, 0.16);
+    color: var(--ink-strong);
+    border-radius: 12px;
+}
+html[data-theme^="winter"] #chat-input::placeholder {
+    color: var(--ink-dim);
+}
+html[data-theme^="winter"] #chat-input:focus {
+    border-color: rgba(45, 212, 191, 0.52);
+    box-shadow: 0 0 0 2px rgba(45, 212, 191, 0.12);
+}
+html[data-theme^="winter"] #send-btn {
+    background: #d99b26;
+    color: #0b1215;
+    font-weight: 600;
+}
+html[data-theme^="winter"] #send-btn:hover {
+    background: #e6ab35;
+}
+html[data-theme^="winter"] #send-after-turn-btn {
+    background: rgba(24, 39, 45, 0.90);
+    border: 1px solid rgba(148, 197, 208, 0.16);
+    color: var(--ink-body);
+}
+html[data-theme^="winter"] #send-after-turn-btn:hover {
+    background: rgba(33, 52, 60, 0.94);
+    color: var(--ink-strong);
+}
+html[data-theme^="winter"] .border-slate-800\/50 {
+    border-color: var(--border);
+}
+
+/* Modals, popovers, dropdowns, usage bar & minimap pills */
+html[data-theme^="winter"] .glass {
+    background: rgba(14, 23, 27, 0.94);
+    border-color: rgba(148, 197, 208, 0.16);
+    backdrop-filter: blur(14px);
+}
+html[data-theme^="winter"] .glass:hover {
+    border-color: rgba(45, 212, 191, 0.30);
+}
+html[data-theme^="winter"] .glow {
+    box-shadow: 0 12px 36px rgba(4, 10, 13, 0.55), 0 0 20px rgba(45, 212, 191, 0.06);
+}
+html[data-theme^="winter"] .settings-menu,
+html[data-theme^="winter"] .actions-menu,
+html[data-theme^="winter"] #usage-popover,
+html[data-theme^="winter"] #quota-lines.ql-popover-open {
+    background: rgba(15, 25, 30, 0.96);
+    border-color: rgba(148, 197, 208, 0.18);
+    backdrop-filter: blur(14px);
+    box-shadow: 0 14px 36px rgba(3, 8, 11, 0.62);
+}
+html[data-theme^="winter"] .settings-btn,
+html[data-theme^="winter"] .actions-menu-btn,
+html[data-theme^="winter"] .settings-ctl-btn {
+    background: rgba(20, 33, 38, 0.86);
+    border-color: rgba(148, 197, 208, 0.16);
+}
+html[data-theme^="winter"] .settings-btn:hover,
+html[data-theme^="winter"] .actions-menu-btn:hover,
+html[data-theme^="winter"] .settings-ctl-btn:hover {
+    background: rgba(29, 46, 53, 0.94);
+    border-color: rgba(148, 197, 208, 0.28);
+}
+html[data-theme^="winter"] #prompt-modal-body,
+html[data-theme^="winter"] .glass input,
+html[data-theme^="winter"] .glass select {
+    background: rgba(11, 18, 21, 0.92);
+    border-color: rgba(148, 197, 208, 0.16);
+    color: var(--ink);
+}
+html[data-theme^="winter"] .agent-item.bg-indigo-900\/30 {
+    background: rgba(20, 52, 58, 0.62);
+    border-color: rgba(45, 212, 191, 0.28);
+}
+html[data-theme^="winter"] .agent-item:hover {
+    background: rgba(24, 42, 48, 0.52);
+}
+html[data-theme^="winter"] .usage-provider-group {
+    border-color: rgba(148, 197, 208, 0.14);
+    background: rgba(16, 28, 33, 0.72);
+}
+html[data-theme^="winter"] .usage-provider-group[data-usage-compact-provider]:hover {
+    background: rgba(45, 212, 191, 0.10);
+    box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.34), 0 0 12px rgba(45, 212, 191, 0.14);
+}
+html[data-theme^="winter"] .chat-timeline-user-nav {
+    background: rgba(12, 22, 26, 0.92);
+    border-color: rgba(148, 197, 208, 0.22);
+}
+html[data-theme^="winter"] .chat-timeline-user-nav.is-final-nav {
+    border-color: rgba(16, 185, 129, 0.55);
+}
+html[data-theme^="winter"] .chat-timeline-track {
+    background: rgba(12, 22, 26, 0.44);
+}
+html[data-theme^="winter"] .chat-jump-latest {
+    background: rgba(14, 25, 30, 0.94);
+    border-color: rgba(45, 212, 191, 0.45);
+    color: var(--accent-ink);
+}
+html[data-theme^="winter"] .status-running {
+    text-shadow: 0 0 8px rgba(45, 212, 191, 0.35);
 }

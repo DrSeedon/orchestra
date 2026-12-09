@@ -1,9 +1,10 @@
 {% import '_globals.html' as g -%}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="winter-town">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script>try{const t=localStorage.getItem('orchestra_theme');const n=t==='winter'?'winter-town':(t==='winter-town'||t==='winter-pines'||t==='classic'?t:'winter-town');document.documentElement.dataset.theme=n;}catch{}</script>
     <link rel="icon" href="{{ g.asset('favicon.svg') }}" type="image/svg+xml">
     <title data-i18n>🎼 Orchestra — Login</title>
     <script src="{{ g.asset('js/i18n.js') }}"></script>
