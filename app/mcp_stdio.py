@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sys
 import tempfile
@@ -755,9 +756,13 @@ def _response_error(
     outcome_unknown = method != "GET" and response.status_code >= 500
     if isinstance(server_error.get("outcome_unknown"), bool):
         outcome_unknown = server_error["outcome_unknown"]
+    elif not server_error and isinstance(body.get("outcome_unknown"), bool):
+        outcome_unknown = body["outcome_unknown"]
     retryable = method == "GET" and transient_status
     if isinstance(server_error.get("retryable"), bool):
         retryable = server_error["retryable"]
+    elif not server_error and isinstance(body.get("retryable"), bool):
+        retryable = body["retryable"]
     if outcome_unknown:
         retryable = False
 
@@ -808,11 +813,198 @@ def _transport_error(
     )
 
 
+RESTART_RETRY_BUDGET_ENV = "ORCHESTRA_MCP_RESTART_RETRY_BUDGET_S"
+DEFAULT_RESTART_RETRY_BUDGET_S = 60.0
+MAX_RESTART_RETRY_BUDGET_S = 120.0
+_PYTEST_DEFAULT_RESTART_RETRY_BUDGET_S = 1.5
+_RETRY_BASE_DELAY_S = 0.5
+_RETRY_MAX_DELAY_S = 4.0
+_ATTEMPT_CONNECT_TIMEOUT_S = 5.0
+CLIENT_DEADLINE_HEADER = "X-Orchestra-Client-Deadline"
+
+_PRE_SEND_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_KEYED_POST_SEND_RETRY_ERRORS = (
+    httpx.ReadError,
+    httpx.RemoteProtocolError,
+    httpx.WriteError,
+    httpx.CloseError,
+)
+_TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+_CLASS2_SEND_RE = re.compile(r"^/api/sessions/[^/]+/send$")
+_CLASS2_INITIAL_DELIVERY_RE = re.compile(
+    r"^/api/sessions/[^/]+/(?:initial-deliveries|spawn-resume)$"
+)
+
+
+def _parse_restart_retry_budget(raw: str | None) -> float:
+    if raw is None or not str(raw).strip():
+        return DEFAULT_RESTART_RETRY_BUDGET_S
+    try:
+        parsed = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_RESTART_RETRY_BUDGET_S
+    if not math.isfinite(parsed):
+        return DEFAULT_RESTART_RETRY_BUDGET_S
+    return max(0.0, min(MAX_RESTART_RETRY_BUDGET_S, parsed))
+
+
+def _restart_retry_budget_seconds() -> float:
+    if RESTART_RETRY_BUDGET_ENV in os.environ:
+        return _parse_restart_retry_budget(os.environ.get(RESTART_RETRY_BUDGET_ENV))
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return _PYTEST_DEFAULT_RESTART_RETRY_BUDGET_S
+    return DEFAULT_RESTART_RETRY_BUDGET_S
+
+
+def _nonempty_key(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_keyed_mutation(
+    method: str,
+    path: str,
+    payload: Any,
+    idempotency_key: str,
+) -> bool:
+    """Class 2 allowlist: strictly keyed mutations safe to replay with identical key & payload."""
+    if method != "POST":
+        return False
+    clean_path = path.split("?", 1)[0]
+    body = payload if isinstance(payload, dict) else {}
+    if _CLASS2_SEND_RE.match(clean_path):
+        return _nonempty_key(body.get("delivery_id"))
+    if _CLASS2_INITIAL_DELIVERY_RE.match(clean_path):
+        return _nonempty_key(body.get("delivery_id"))
+    if clean_path == "/api/sessions":
+        return _nonempty_key(body.get("initial_delivery_id"))
+    if clean_path == "/api/tm/tasks":
+        return _nonempty_key(idempotency_key) or _nonempty_key(body.get("request_key"))
+    if clean_path == "/api/merge-operations":
+        return _nonempty_key(body.get("operation_id")) and _nonempty_key(body.get("expected_head"))
+    return False
+
+
+def _error_code_and_flags(payload: Any) -> tuple[str, Any, Any]:
+    if not isinstance(payload, dict):
+        return "", None, None
+    raw_error = payload.get("error")
+    if isinstance(raw_error, dict):
+        code = str(raw_error.get("code") or payload.get("code") or "")
+        outcome_unknown = (
+            raw_error.get("outcome_unknown")
+            if "outcome_unknown" in raw_error
+            else payload.get("outcome_unknown")
+        )
+        retryable = (
+            raw_error.get("retryable")
+            if "retryable" in raw_error
+            else payload.get("retryable")
+        )
+        return code, outcome_unknown, retryable
+    return (
+        str(payload.get("code") or ""),
+        payload.get("outcome_unknown"),
+        payload.get("retryable"),
+    )
+
+
+def _is_restart_pending_503(status_code: int, payload: Any) -> bool:
+    if status_code != 503:
+        return False
+    code, outcome_unknown, _retryable = _error_code_and_flags(payload)
+    return code == "restart_pending" and outcome_unknown is False
+
+
+def _is_client_deadline_expired_504(status_code: int, payload: Any) -> bool:
+    if status_code != 504:
+        return False
+    code, _outcome_unknown, retryable = _error_code_and_flags(payload)
+    return code == "client_deadline_expired" and retryable is False
+
+
+def _should_retry_transport_error(
+    method: str,
+    exc: httpx.RequestError,
+    *,
+    is_keyed: bool,
+) -> bool:
+    # Class 1: proven pre-send transport error (safe for every method).
+    if isinstance(exc, _PRE_SEND_ERRORS):
+        return True
+    # Class 1: pure GET reads may retry transient transport failures.
+    if method == "GET":
+        return True
+    # Class 2: keyed mutations may retry post-send disconnect/protocol resets
+    # with the identical key and payload (never blind ReadTimeout).
+    if is_keyed and isinstance(exc, _KEYED_POST_SEND_RETRY_ERRORS):
+        return True
+    # Class 3: unkeyed / multi-effect mutations never auto-retry after bytes leave.
+    return False
+
+
+def _should_retry_http_response(
+    method: str,
+    status_code: int,
+    payload: Any,
+    *,
+    is_keyed: bool,
+) -> bool:
+    # Never retry 4xx policy, auth, validation, conflict, or rate-limit errors.
+    if status_code < 500:
+        return False
+    # Class 1: authenticated middleware pre-handler 503 restart_pending (outcome_unknown=False).
+    if _is_restart_pending_503(status_code, payload):
+        return True
+    # Never auto-retry an explicit non-retryable 504 client_deadline_expired.
+    if _is_client_deadline_expired_504(status_code, payload):
+        return False
+    if status_code not in _TRANSIENT_HTTP_STATUSES:
+        return False
+    # Class 1 (pure GET) and Class 2 (keyed mutation) may retry transient 502/503/504.
+    if method == "GET" or is_keyed:
+        return True
+    # Class 3: unkeyed / multi-effect mutations never auto-retry generic 5xx.
+    return False
+
+
+def _build_attempt_timeout(
+    base_timeout: int | float | httpx.Timeout,
+    *,
+    attempt: int,
+    remaining_budget_s: float | None,
+) -> httpx.Timeout:
+    if isinstance(base_timeout, httpx.Timeout):
+        connect = base_timeout.connect
+        read = base_timeout.read
+        write = base_timeout.write
+        pool = base_timeout.pool
+    else:
+        raw = float(base_timeout)
+        connect = min(raw, _ATTEMPT_CONNECT_TIMEOUT_S)
+        read = raw
+        write = raw
+        pool = min(raw, _ATTEMPT_CONNECT_TIMEOUT_S)
+    if attempt > 0 and remaining_budget_s is not None and remaining_budget_s > 0:
+        cap = max(0.1, remaining_budget_s)
+        if connect is not None:
+            connect = min(connect, cap)
+        if pool is not None:
+            pool = min(pool, cap)
+    return httpx.Timeout(connect=connect, read=read, write=write, pool=pool)
+
+
+def _retry_backoff_delay_s(attempt_index: int, remaining_s: float) -> float:
+    base = min(_RETRY_BASE_DELAY_S * (2 ** attempt_index), _RETRY_MAX_DELAY_S)
+    jittered = random.uniform(base * 0.5, base)
+    return max(0.0, min(jittered, _RETRY_MAX_DELAY_S, remaining_s))
+
+
 async def _api(method: str, path: str, **kwargs) -> dict | list | None:
     # New client per call: avoids shared state across tool invocations in the same MCP session
     method = method.upper()
     request_id = str(kwargs.pop("request_id", "") or uuid.uuid4().hex)
     idempotency_key = str(kwargs.pop("idempotency_key", "") or "")
+    client_deadline = kwargs.pop("client_deadline", None)
     if method not in {"GET", "POST", "PUT", "DELETE"}:
         raise ApiToolError(
             code="unsupported_method",
@@ -821,66 +1013,149 @@ async def _api(method: str, path: str, **kwargs) -> dict | list | None:
             details={"method": method, "path": path},
         )
     t = kwargs.pop("timeout", 30)
-    headers = _auth_headers()
-    headers["X-Request-ID"] = request_id
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
+    json_payload = kwargs.get("json")
+    params_payload = kwargs.get("params")
+    is_keyed = _is_keyed_mutation(method, path, json_payload, idempotency_key)
+    base_headers = _auth_headers()
+    base_headers["X-Request-ID"] = request_id
+    effective_idem_key = idempotency_key
+    if (
+        not effective_idem_key
+        and method == "POST"
+        and path.split("?", 1)[0] == "/api/tm/tasks"
+        and isinstance(json_payload, dict)
+        and _nonempty_key(json_payload.get("request_key"))
+    ):
+        effective_idem_key = str(json_payload["request_key"]).strip()
+    if effective_idem_key:
+        base_headers["Idempotency-Key"] = effective_idem_key
+
+    retry_budget_s = _restart_retry_budget_seconds()
     started = time.monotonic()
-    try:
-        # Local loopback callback to Orchestra (`127.0.0.1:8888`) carrying INTERNAL_TOKEN
-        # must NEVER traverse an inherited HTTP/HTTPS proxy (`trust_env=False`).
-        async with httpx.AsyncClient(
-            base_url=ORCHESTRA_URL, timeout=t, headers=headers, trust_env=False
-        ) as client:
-            if method == "GET":
-                response = await client.get(path, params=kwargs.get("params"))
-            elif method == "POST":
-                response = await client.post(path, json=kwargs.get("json"))
-            elif method == "PUT":
-                response = await client.put(path, json=kwargs.get("json"), params=kwargs.get("params"))
-            else:
-                response = await client.delete(path, params=kwargs.get("params"))
-    except httpx.RequestError as exc:
-        error = _transport_error(method, path, exc, request_id)
-        error.details.update({
-            "elapsed_seconds": round(time.monotonic() - started, 3),
-            "timeout_seconds": httpx.Timeout(t).as_dict(),
-        })
-        raise error from exc
+    retry_deadline = started + retry_budget_s
+    attempt = 0
 
-    try:
-        payload = response.json()
-    except (json.JSONDecodeError, ValueError) as exc:
+    while True:
+        remaining_before = retry_deadline - time.monotonic()
+        attempt_timeout = _build_attempt_timeout(
+            t,
+            attempt=attempt,
+            remaining_budget_s=remaining_before if attempt > 0 else None,
+        )
+        if client_deadline is not None:
+            deadline_epoch = float(client_deadline)
+        else:
+            read_s = attempt_timeout.read
+            if read_s is None or not math.isfinite(read_s) or read_s <= 0:
+                connect_s = attempt_timeout.connect
+                read_s = (
+                    connect_s
+                    if connect_s is not None and math.isfinite(connect_s) and connect_s > 0
+                    else 30.0
+                )
+            deadline_epoch = time.time() + read_s
+        attempt_headers = dict(base_headers)
+        attempt_headers[CLIENT_DEADLINE_HEADER] = f"{deadline_epoch:.3f}"
+
+        try:
+            # Local loopback callback to Orchestra (`127.0.0.1:8888`) carrying INTERNAL_TOKEN
+            # must NEVER traverse an inherited HTTP/HTTPS proxy (`trust_env=False`).
+            async with httpx.AsyncClient(
+                base_url=ORCHESTRA_URL,
+                timeout=attempt_timeout,
+                headers=attempt_headers,
+                trust_env=False,
+            ) as client:
+                if method == "GET":
+                    response = await client.get(path, params=params_payload)
+                elif method == "POST":
+                    response = await client.post(path, json=json_payload)
+                elif method == "PUT":
+                    response = await client.put(path, json=json_payload, params=params_payload)
+                else:
+                    response = await client.delete(path, params=params_payload)
+        except httpx.RequestError as exc:
+            if _should_retry_transport_error(method, exc, is_keyed=is_keyed):
+                remaining = retry_deadline - time.monotonic()
+                if remaining > 0:
+                    delay = _retry_backoff_delay_s(attempt, remaining)
+                    logger.warning(
+                        "MCP API %s %s transient %s; retrying in %.2fs (attempt=%d, remaining=%.1fs)",
+                        method, path, type(exc).__name__, delay, attempt + 1, remaining,
+                    )
+                    await asyncio.sleep(delay)
+                    attempt += 1
+                    continue
+            error = _transport_error(method, path, exc, request_id)
+            error.details.update({
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "timeout_seconds": attempt_timeout.as_dict(),
+            })
+            if attempt > 0:
+                error.details["attempts"] = attempt + 1
+            raise error from exc
+
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            if response.status_code >= 400:
+                if _should_retry_http_response(method, response.status_code, None, is_keyed=is_keyed):
+                    remaining = retry_deadline - time.monotonic()
+                    if remaining > 0:
+                        delay = _retry_backoff_delay_s(attempt, remaining)
+                        logger.warning(
+                            "MCP API %s %s HTTP %d (non-JSON); retrying in %.2fs (attempt=%d, remaining=%.1fs)",
+                            method, path, response.status_code, delay, attempt + 1, remaining,
+                        )
+                        await asyncio.sleep(delay)
+                        attempt += 1
+                        continue
+                error = _response_error(method, path, response, None, request_id)
+                if attempt > 0:
+                    error.details["attempts"] = attempt + 1
+                raise error from exc
+            raise ApiToolError(
+                code="invalid_response",
+                message=f"Invalid JSON response (status={response.status_code})",
+                status=response.status_code,
+                retryable=False,
+                request_id=(response.headers.get("X-Request-ID") or request_id),
+                outcome_unknown=method != "GET",
+                details={
+                    "method": method,
+                    "path": path,
+                    "response_body": _safe_response_text(response.text),
+                    "exception_type": type(exc).__name__,
+                },
+            ) from exc
+
         if response.status_code >= 400:
-            raise _response_error(method, path, response, None, request_id) from exc
-        raise ApiToolError(
-            code="invalid_response",
-            message=f"Invalid JSON response (status={response.status_code})",
-            status=response.status_code,
-            retryable=False,
-            request_id=(response.headers.get("X-Request-ID") or request_id),
-            outcome_unknown=method != "GET",
-            details={
-                "method": method,
-                "path": path,
-                "response_body": _safe_response_text(response.text),
-                "exception_type": type(exc).__name__,
-            },
-        ) from exc
-
-    if response.status_code >= 400:
-        raise _response_error(method, path, response, payload, request_id)
-    # Delivery receipts carry their durable state/error even after acceptance.
-    # Treating that error as an HTTP failure discards the id and quota ETA.
-    accepted_delivery = (
-        isinstance(payload, dict)
-        and payload.get("ok") is True
-        and bool(payload.get("delivery_id"))
-        and bool(payload.get("delivery_state"))
-    )
-    if isinstance(payload, dict) and payload.get("error") is not None and not accepted_delivery:
-        raise _response_error(method, path, response, payload, request_id)
-    return payload
+            if _should_retry_http_response(method, response.status_code, payload, is_keyed=is_keyed):
+                remaining = retry_deadline - time.monotonic()
+                if remaining > 0:
+                    delay = _retry_backoff_delay_s(attempt, remaining)
+                    logger.warning(
+                        "MCP API %s %s HTTP %d; retrying in %.2fs (attempt=%d, remaining=%.1fs)",
+                        method, path, response.status_code, delay, attempt + 1, remaining,
+                    )
+                    await asyncio.sleep(delay)
+                    attempt += 1
+                    continue
+            error = _response_error(method, path, response, payload, request_id)
+            if attempt > 0:
+                error.details["attempts"] = attempt + 1
+            raise error
+        # Delivery receipts carry their durable state/error even after acceptance.
+        # Treating that error as an HTTP failure discards the id and quota ETA.
+        accepted_delivery = (
+            isinstance(payload, dict)
+            and payload.get("ok") is True
+            and bool(payload.get("delivery_id"))
+            and bool(payload.get("delivery_state"))
+        )
+        if isinstance(payload, dict) and payload.get("error") is not None and not accepted_delivery:
+            raise _response_error(method, path, response, payload, request_id)
+        return payload
 
 
 def _spawn_delivery_error(

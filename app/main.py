@@ -3,7 +3,9 @@
 import asyncio
 import importlib
 import logging
+import math
 import os
+import subprocess
 import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
@@ -314,6 +316,67 @@ def mutating_admission_verdict(method: str, path: str) -> dict:
     }
 
 
+_CLIENT_DEADLINE_HEADER = b"x-orchestra-client-deadline"
+
+
+def _expired_client_deadline(scope: dict) -> float | None:
+    """Return the parsed deadline epoch when X-Orchestra-Client-Deadline is already past."""
+    earliest: float | None = None
+    for raw_name, raw_value in scope.get("headers") or ():
+        if raw_name.lower() != _CLIENT_DEADLINE_HEADER:
+            continue
+        try:
+            text = raw_value.decode("latin-1").strip()
+            parsed = float(text)
+        except (UnicodeDecodeError, ValueError, TypeError):
+            continue
+        if not math.isfinite(parsed):
+            continue
+        if earliest is None or parsed < earliest:
+            earliest = parsed
+    if earliest is not None and time.time() > earliest:
+        return earliest
+    return None
+
+
+def _check_killmode_bg_run_compatibility(
+    *,
+    env: dict[str, str] | None = None,
+    unit: str = "orchestra.service",
+) -> str | None:
+    """Warn loudly if systemd KillMode=control-group threatens live in-process bg_run jobs."""
+    environ = os.environ if env is None else env
+    if (environ.get("ORCHESTRA_RUNNER_BG_RUN") or "").strip() == "1":
+        return None
+    if not (environ.get("INVOCATION_ID") or "").strip():
+        return None
+    try:
+        proc = subprocess.run(
+            ["systemctl", "show", "-p", "KillMode", "--value", unit],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("KillMode startup self-check skipped: %s", exc)
+        return None
+    if proc.returncode != 0:
+        return None
+    kill_mode = (proc.stdout or "").strip()
+    if kill_mode.startswith("KillMode="):
+        kill_mode = kill_mode.split("=", 1)[1].strip()
+    if kill_mode == "control-group":
+        logger.warning(
+            "STARTUP SAFETY WARNING: %s has KillMode=control-group while "
+            "ORCHESTRA_RUNNER_BG_RUN is not enabled (!= '1'). systemd will SIGKILL "
+            "surviving bg_create(type='run') jobs on service restart until "
+            "ORCHESTRA_RUNNER_BG_RUN=1 is enabled or KillMode=process is restored.",
+            unit,
+        )
+    return kill_mode or None
+
+
 class RequestCensusMiddleware:
     """Counts in-flight mutating requests and long-lived streams (#230 T6).
 
@@ -332,10 +395,30 @@ class RequestCensusMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if _expired_client_deadline(scope) is not None:
+            response = JSONResponse(
+                {
+                    "error": {
+                        "code": "client_deadline_expired",
+                        "message": "Request expired while queued before handler execution",
+                        "retryable": False,
+                        "outcome_unknown": False,
+                    }
+                },
+                status_code=504,
+                headers={
+                    "X-Orchestra-Restarting": "0" if _mutating_admission_open else "1",
+                    "X-Orchestra-Restart-Error": restart_failure_header(),
+                    "X-Orchestra-Generation": _PROCESS_GENERATION,
+                    "X-Orchestra-Started-At": _PROCESS_STARTED_AT,
+                },
+            )
+            await response(scope, receive, send)
+            return
+
         method, path = scope.get("method", "GET"), scope.get("path", "")
         verdict = mutating_admission_verdict(method, path)
         if not verdict["allowed"]:
-            from starlette.responses import JSONResponse
             # This branch answers WITHOUT reaching send_wrapper below, so it needs the header of
             # its own — a client that only saw the refusal would never learn the pause is over.
             response = JSONResponse(
@@ -668,6 +751,8 @@ async def lifespan(app: FastAPI):
             bg_manager.set_session_manager(manager)
             with _timed_startup_phase("bg_restore_from_db"):
                 await bg_manager.restore_from_db()
+            if "pytest" not in _sys.modules:
+                await asyncio.to_thread(_check_killmode_bg_run_compatibility)
             try:
                 from app.db import list_antigravity_quota_wakes
                 if list_antigravity_quota_wakes():
