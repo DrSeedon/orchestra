@@ -221,6 +221,7 @@ _BASH_CLASSIFICATIONS = {
     "recursive_find",
     "recursive_grep",
     "ssh_agent_oom_priority",
+    "unattended_hands_off_main",
 }
 _BASH_SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "\n"}
 _BASH_PUNCTUATION = set("();<>|&\n")
@@ -581,10 +582,8 @@ def _pretool_output(classification: str | None = None, *, command: str | None = 
         ),
         "command_too_large": "Bash command exceeds the managed classifier size limit (1 MiB).",
     }
-    if classification in {
-        "long_sleep", "recursive_find", "recursive_grep", "ssh_agent_oom_priority",
-    }:
-        from app.shell_policy import violation_message
+    from app.shell_policy import SHELL_POLICY_RULES, violation_message
+    if classification in SHELL_POLICY_RULES:
         reasons[classification] = violation_message(classification, command)
     if classification in reasons:
         decision["permissionDecision"] = "deny"
@@ -592,7 +591,7 @@ def _pretool_output(classification: str | None = None, *, command: str | None = 
     return {"hookSpecificOutput": decision}
 
 
-def _make_pretooluse_hooks(classifier, *, cwd: str | None = None):
+def _make_pretooluse_hooks(classifier, *, cwd: str | None = None, is_unattended=None):
     if not callable(classifier):
         logger.error("managed Bash PreToolUse hook unavailable; failed open: classifier is not callable")
         return None
@@ -615,10 +614,19 @@ def _make_pretooluse_hooks(classifier, *, cwd: str | None = None):
             active_classifier = (
                 globals().get("_classify_bash_payload") if uses_module_classifier else classifier
             )
-            result = (
-                active_classifier(tool_input, cwd=cwd)
-                if uses_module_classifier else active_classifier(tool_input)
-            )
+            unattended_flag = bool(is_unattended()) if callable(is_unattended) else False
+            if unattended_flag:
+                from app.shell_policy import unattended_shell_policy
+                with unattended_shell_policy(True):
+                    result = (
+                        active_classifier(tool_input, cwd=cwd)
+                        if uses_module_classifier else active_classifier(tool_input)
+                    )
+            else:
+                result = (
+                    active_classifier(tool_input, cwd=cwd)
+                    if uses_module_classifier else active_classifier(tool_input)
+                )
             if result is not None and (
                 not isinstance(result, str) or result not in _BASH_CLASSIFICATIONS
             ):
@@ -733,6 +741,7 @@ class ClaudeBackend:
         self._connect_lock = asyncio.Lock()
         self._session_id: str | None = resume_session_id
         self.resume_failed = False
+        self._unattended_turn: bool = False
         self._stderr_tail = ""
         self._pending_model_error = ""
         self._assistant_usage_by_message_id: dict[str, dict] = {}
@@ -1171,7 +1180,11 @@ class ClaudeBackend:
                     if name in os.environ:
                         env[name] = os.environ[name]
         agent_uid = os.environ.get("ORCHESTRA_AGENT_UID")
-        pretooluse_hooks = _make_pretooluse_hooks(_classify_bash_payload, cwd=self.cwd)
+        pretooluse_hooks = _make_pretooluse_hooks(
+            _classify_bash_payload,
+            cwd=self.cwd,
+            is_unattended=lambda: bool(getattr(self, "_unattended_turn", False)),
+        )
         options = ClaudeAgentOptions(
             model=self.model, cwd=self.cwd, cli_path=cli_path,
             permission_mode="default", can_use_tool=_make_auto_approve(self._is_orchestrator),

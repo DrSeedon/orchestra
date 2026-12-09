@@ -44,6 +44,54 @@ ACP_PLATFORM_TURN_END_HOLD = frozenset({
 TURN_END_HOLD_MAX_TURN_SECONDS = 600
 TURN_END_HOLD_MAX_WAITING = 8
 
+# P1-2 ("Hands Off Main"): non-orchestrator workers and watchdogs woken without a direct
+# owner message (cron, timer, webhook, cron_command, external Event Inbox) run under
+# unattended shell policy. Orchestrators (is_orchestrator=True) are NEVER restricted here
+# so owner standing approvals (25.11.2026 & 03.12.2026) keep working uninterrupted.
+UNATTENDED_PROVENANCE_ORIGINS = frozenset({"background_task"})
+UNATTENDED_PROVENANCE_SUBTYPES = frozenset({
+    "cron",
+    "cron_command",
+    "cron_command_timeout",
+    "timer",
+    "webhook",
+    "inbox_event",
+})
+
+
+def is_unattended_provenance(
+    provenance: MessageProvenance | None,
+    *,
+    owner_initiated: bool = False,
+) -> bool:
+    """Return True when turn provenance is an unattended trigger without direct owner input."""
+    if owner_initiated or provenance is None:
+        return False
+    origin = (getattr(provenance, "origin", "") or "").strip().lower()
+    if origin == "user":
+        return False
+    if origin in UNATTENDED_PROVENANCE_ORIGINS:
+        return True
+    subtype = (getattr(provenance, "subtype", "") or "").strip().lower()
+    orig_subtype = (getattr(provenance, "orig_subtype", "") or "").strip().lower()
+    if subtype in UNATTENDED_PROVENANCE_SUBTYPES or orig_subtype in UNATTENDED_PROVENANCE_SUBTYPES:
+        return True
+    if "webhook" in subtype or "webhook" in orig_subtype:
+        return True
+    return False
+
+
+def should_enforce_unattended_guard(
+    session: "AgentSession",
+    provenance: MessageProvenance | None = None,
+    *,
+    owner_initiated: bool = False,
+) -> bool:
+    """Enforce Hands Off Main strictly on unattended turns of non-orchestrator workers/watchdogs."""
+    if getattr(session, "is_orchestrator", False):
+        return False
+    return is_unattended_provenance(provenance, owner_initiated=owner_initiated)
+
 # Leave room for the CLI's own compaction and any in-flight context growth.
 CRITICAL_AUTO_COMPACT_PCT = 95
 ANTIGRAVITY_AUTO_COMPACT_PCT = 85
@@ -136,11 +184,23 @@ def _mailbox_provenance(queued: list[dict]) -> MessageProvenance:
         for message in queued
         for sender in message["provenance"].senders
     ))
+    orig_subtype = ""
+    if not any(_is_owner_row(m) for m in queued):
+        for message in queued:
+            prov = message["provenance"]
+            for candidate in (prov.subtype, prov.orig_subtype):
+                low = (candidate or "").strip().lower()
+                if low and (low in UNATTENDED_PROVENANCE_SUBTYPES or "webhook" in low):
+                    orig_subtype = candidate
+                    break
+            if orig_subtype:
+                break
     return MessageProvenance(
         origin=next(iter(origins)) if len(origins) == 1 else "unknown",
         senders=senders,
         subtype="mailbox" if len(origins) == 1 else "mailbox_mixed",
         ref=f"mailbox:{queued[0]['id']}-{queued[-1]['id']}",
+        orig_subtype=orig_subtype,
     )
 
 
@@ -332,7 +392,58 @@ class TurnManager:
         self.s._turn_gen += 1
         self.s._turn_finished_event.clear()
 
+    def begin_turn_shell_policy(
+        self,
+        provenance: MessageProvenance | None = None,
+        *,
+        owner_initiated: bool = False,
+    ) -> bool:
+        """Compute and propagate Hands Off Main unattended shell-policy state for this turn."""
+        unattended = should_enforce_unattended_guard(
+            self.s, provenance, owner_initiated=owner_initiated,
+        )
+        self.s._unattended_turn = unattended
+        self.sync_backend_shell_policy()
+        return unattended
+
+    def sync_backend_shell_policy(self) -> None:
+        """Propagate current unattended turn state to the active backend and subprocess marker."""
+        from app.shell_policy import sync_unattended_state_file
+
+        unattended = bool(getattr(self.s, "_unattended_turn", False))
+        backend = getattr(self.s, "_backend", None)
+        if backend is None:
+            return
+        try:
+            backend._unattended_turn = unattended
+        except Exception:
+            pass
+        state_file = getattr(backend, "unattended_state_file", None)
+        if state_file:
+            sync_unattended_state_file(state_file, unattended)
+
+    def end_turn_shell_policy(self) -> None:
+        """Clear unattended turn shell-policy state when a turn ends."""
+        self.s._unattended_turn = False
+        self.sync_backend_shell_policy()
+
+    def evaluate_shell_policy(self, command: str) -> str | None:
+        """Evaluate shell policy for a command under this session's current turn guard mode."""
+        from app.shell_policy import classify_shell_command
+
+        return classify_shell_command(
+            command,
+            unattended=bool(getattr(self.s, "_unattended_turn", False)),
+        )
+
+    def unattended_context(self):
+        """Return a context manager binding shell_policy's ContextVar to this session's turn mode."""
+        from app.shell_policy import unattended_shell_policy
+
+        return unattended_shell_policy(bool(getattr(self.s, "_unattended_turn", False)))
+
     def publish_turn_finished(self) -> None:
+        self.end_turn_shell_policy()
         self.s._turn_finished_event.set()
 
     def track_parent_report(self, event: AgentEvent, tool_name: str) -> None:

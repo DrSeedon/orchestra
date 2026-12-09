@@ -140,6 +140,7 @@ class HarnessBackend:
 
         self._pending_msg: Optional[str] = None
         self._turn_active = False
+        self._unattended_turn = False
         self._abort_flag = False
         self._injected: list[str] = []   # steering messages awaiting the next round
 
@@ -436,8 +437,22 @@ class HarnessBackend:
         )
 
         error_out: str | None = None
+        from app.shell_policy import unattended_shell_policy
+
+        gen = loop.run(user_msg)
         try:
-            async for ev in loop.run(user_msg):
+            while True:
+                if getattr(self, "_unattended_turn", False):
+                    with unattended_shell_policy(True):
+                        try:
+                            ev = await gen.__anext__()
+                        except StopAsyncIteration:
+                            break
+                else:
+                    try:
+                        ev = await gen.__anext__()
+                    except StopAsyncIteration:
+                        break
                 yield ev
         except asyncio.CancelledError:
             # Hard cancel — session.py's finally sets IDLE. Do not yield after this
@@ -452,6 +467,8 @@ class HarnessBackend:
             logger.error(f"HarnessBackend events() error: {e}")
             error_out = f"loop_error: {e}"
         finally:
+            with contextlib.suppress(Exception):
+                await gen.aclose()
             self._turn_active = False
 
         # Persist the turn's messages (best-effort) before emitting the terminal event.
