@@ -1089,11 +1089,174 @@ function initChatPositionMemory() {
 
 window.compactMode = localStorage.getItem('compactToolMode') === 'true';
 
+const _COMPOSER_DRAFTS_STORAGE_KEY = 'orchestra_composer_drafts_v1';
+const _DRAFT_SAVE_DEBOUNCE_MS = 200;
+const _draftScopeByAgent = new Map();
+let _draftSaveTimer = null;
+
+function _draftStorageKey(scope, agent) {
+    if (!agent) return '';
+    return `${scope || ''}\u0000${agent}`;
+}
+
+function _readDraftStore() {
+    try {
+        const raw = sessionStorage.getItem(_COMPOSER_DRAFTS_STORAGE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+function _writeDraftStore(store) {
+    try {
+        if (!store || !Object.keys(store).length) {
+            sessionStorage.removeItem(_COMPOSER_DRAFTS_STORAGE_KEY);
+        } else {
+            sessionStorage.setItem(_COMPOSER_DRAFTS_STORAGE_KEY, JSON.stringify(store));
+        }
+    } catch {}
+}
+
+function _normalizeDraftEntry(entry) {
+    const text = typeof entry?.text === 'string' ? entry.text : '';
+    const images = Array.isArray(entry?.images) ? entry.images.filter(Boolean) : [];
+    return { text, images };
+}
+
+function _isDraftNonEmpty(entry) {
+    return Boolean(entry && (entry.text.length > 0 || (Array.isArray(entry.images) && entry.images.length > 0)));
+}
+
+function _setStoredDraft(scope, agent, entry) {
+    const key = _draftStorageKey(scope, agent);
+    if (!key) return;
+    const normalized = _normalizeDraftEntry(entry);
+    const store = _readDraftStore();
+    if (_isDraftNonEmpty(normalized)) {
+        store[key] = normalized;
+    } else {
+        delete store[key];
+    }
+    _writeDraftStore(store);
+}
+
+function _persistDraftForCurrent(entry) {
+    if (!selectedAgent) return;
+    _draftScopeByAgent.set(selectedAgent, currentScope || '');
+    _setStoredDraft(currentScope, selectedAgent, entry);
+}
+
+function _loadDraftForCurrent() {
+    if (!selectedAgent) return {};
+    const scope = currentScope || '';
+    if (Object.prototype.hasOwnProperty.call(drafts, selectedAgent)
+        && _draftScopeByAgent.get(selectedAgent) === scope) {
+        return drafts[selectedAgent] || {};
+    }
+    const key = _draftStorageKey(scope, selectedAgent);
+    const store = _readDraftStore();
+    if (key && Object.prototype.hasOwnProperty.call(store, key)) {
+        const entry = _normalizeDraftEntry(store[key]);
+        drafts[selectedAgent] = entry;
+        _draftScopeByAgent.set(selectedAgent, scope);
+        return entry;
+    }
+    if (Object.prototype.hasOwnProperty.call(drafts, selectedAgent)
+        && !_draftScopeByAgent.has(selectedAgent)) {
+        return drafts[selectedAgent] || {};
+    }
+    return {};
+}
+
+function _captureCurrentDraft() {
+    if (!selectedAgent) return;
+    const input = $('#chat-input');
+    if (!input) return;
+    const entry = { text: input.value, images: Array.isArray(pastedImages) ? [...pastedImages] : [] };
+    drafts[selectedAgent] = entry;
+    _persistDraftForCurrent(entry);
+}
+
+function _scheduleDraftPersist() {
+    if (_draftSaveTimer) clearTimeout(_draftSaveTimer);
+    _draftSaveTimer = setTimeout(() => {
+        _draftSaveTimer = null;
+        _captureCurrentDraft();
+    }, _DRAFT_SAVE_DEBOUNCE_MS);
+}
+
+function persistDrafts() {
+    if (_draftSaveTimer) {
+        clearTimeout(_draftSaveTimer);
+        _draftSaveTimer = null;
+    }
+    _captureCurrentDraft();
+    const store = _readDraftStore();
+    let changed = false;
+    for (const [agent, scope] of _draftScopeByAgent.entries()) {
+        if (!Object.prototype.hasOwnProperty.call(drafts, agent)) continue;
+        const key = _draftStorageKey(scope, agent);
+        if (!key) continue;
+        const normalized = _normalizeDraftEntry(drafts[agent]);
+        if (_isDraftNonEmpty(normalized)) {
+            store[key] = normalized;
+        } else {
+            delete store[key];
+        }
+        changed = true;
+    }
+    if (changed) _writeDraftStore(store);
+}
+
+function hasUnsentDraft() {
+    const input = $('#chat-input');
+    if (input && input.value.trim().length > 0) return true;
+    if (Array.isArray(pastedImages) && pastedImages.length > 0) return true;
+    return Object.keys(_readDraftStore()).length > 0;
+}
+
+function _syncDraftAfterSend(targetScope, targetName) {
+    if (!targetName) return;
+    const scope = targetScope || '';
+    if (targetName === selectedAgent && scope === (currentScope || '')) {
+        const input = $('#chat-input');
+        const entry = {
+            text: input ? input.value : '',
+            images: Array.isArray(pastedImages) ? [...pastedImages] : [],
+        };
+        if (_isDraftNonEmpty(entry)) {
+            drafts[targetName] = entry;
+        } else {
+            delete drafts[targetName];
+        }
+        _draftScopeByAgent.set(targetName, scope);
+        _setStoredDraft(scope, targetName, entry);
+        return;
+    }
+    if (Object.prototype.hasOwnProperty.call(drafts, targetName)
+        && (!_draftScopeByAgent.has(targetName) || _draftScopeByAgent.get(targetName) === scope)) {
+        const entry = _normalizeDraftEntry(drafts[targetName]);
+        _setStoredDraft(scope, targetName, entry);
+    }
+}
+
+window.App = Object.assign(window.App || {}, {
+    persistDrafts,
+    hasUnsentDraft,
+    syncDraftAfterSend: _syncDraftAfterSend,
+});
+
 function saveDraft() {
-    if (selectedAgent) drafts[selectedAgent] = { text: $('#chat-input').value, images: [...pastedImages] };
+    if (selectedAgent) {
+        drafts[selectedAgent] = { text: $('#chat-input').value, images: [...pastedImages] };
+        if (typeof _persistDraftForCurrent === 'function') _persistDraftForCurrent(drafts[selectedAgent]);
+    }
 }
 function restoreDraft() {
-    const d = drafts[selectedAgent] || {};
+    const d = (typeof _loadDraftForCurrent === 'function' ? _loadDraftForCurrent() : drafts[selectedAgent]) || {};
     $('#chat-input').value = d.text || '';
     clearPastePreview();
     if (d.images && d.images.length) {
@@ -1130,16 +1293,20 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#chat-input').addEventListener('input', () => {
         const text = $('#chat-input').value;
         const container = $('#paste-preview');
-        if (!container) return;
-        for (const w of [...container.querySelectorAll('[data-url]')]) {
-            const fp = w.dataset.filePath || w.dataset.url;
-            if (!text.includes(fp)) {
-                w.remove();
-                pastedImages = pastedImages.filter(u => u !== w.dataset.url);
+        if (container) {
+            for (const w of [...container.querySelectorAll('[data-url]')]) {
+                const fp = w.dataset.filePath || w.dataset.url;
+                if (!text.includes(fp)) {
+                    w.remove();
+                    pastedImages = pastedImages.filter(u => u !== w.dataset.url);
+                }
             }
+            if (!container.children.length) container.remove();
         }
-        if (!container.children.length) container.remove();
+        _scheduleDraftPersist();
     });
+    window.addEventListener('beforeunload', () => persistDrafts());
+    window.addEventListener('pagehide', () => persistDrafts());
     const _rh = $('#input-resize-handle');
     if (_rh) {
         const _ta = $('#chat-input');
@@ -4326,39 +4493,182 @@ async function refreshSessions(opts = {}) {
     }
 }
 
-// === P1-6: Pending Idle-Restart Banner ===
+// === P1-6 + PR-1E: Pending Soft-Drain / Restart Banner ===
 let _lastRestartPendingKey = '';
 let _cancelRestartInFlight = false;
+let _restartPendingInfo = null;
+let _restartCountdownDeadlineMs = 0;
+let _restartCountdownDrainId = '';
+let _restartCountdownTimer = null;
+let _restartHeaderFetchAt = 0;
 
-function renderRestartPendingBanner(info) {
+function _locUi(en, ru, params = null) {
+    const isRu = typeof orchLang === 'function'
+        ? orchLang() === 'ru'
+        : String(document.documentElement?.lang || '').toLowerCase().startsWith('ru');
+    const dict = window.orchDict;
+    const hasDict = dict && Object.prototype.hasOwnProperty.call(dict, en);
+    if (typeof T === 'function' && (!isRu || hasDict)) {
+        return T(en, params || undefined);
+    }
+    let text = isRu ? ru : en;
+    if (params) {
+        for (const [key, val] of Object.entries(params)) {
+            text = text.replaceAll(`{${key}}`, String(val));
+        }
+    }
+    return text;
+}
+
+function _sumParkedCount(parked) {
+    if (typeof parked === 'number' && Number.isFinite(parked)) return Math.max(0, Math.floor(parked));
+    if (!parked || typeof parked !== 'object') return 0;
+    let total = 0;
+    for (const val of Object.values(parked)) {
+        const n = Number(val);
+        if (Number.isFinite(n) && n > 0) total += Math.floor(n);
+    }
+    return total;
+}
+
+function _formatDrainRemaining(secs) {
+    const s = Math.max(0, Math.ceil(Number(secs) || 0));
+    return _locUi('~{s}s left', 'осталось ~{s}с', {s});
+}
+
+function _stopRestartCountdownTimer() {
+    if (_restartCountdownTimer) {
+        clearInterval(_restartCountdownTimer);
+        _restartCountdownTimer = null;
+    }
+}
+
+function _updateRestartCountdownBadge() {
+    const badge = document.getElementById('restart-countdown-badge');
+    if (!badge || !_restartCountdownDeadlineMs) return;
+    const remaining = Math.max(0, Math.ceil((_restartCountdownDeadlineMs - Date.now()) / 1000));
+    const nextText = _formatDrainRemaining(remaining);
+    if (badge.textContent !== nextText) badge.textContent = nextText;
+}
+
+function _ensureRestartCountdownTimer() {
+    if (_restartCountdownTimer) return;
+    _restartCountdownTimer = setInterval(_updateRestartCountdownBadge, 500);
+}
+
+function _resolveDrainState(info) {
+    if (!info || typeof info !== 'object') return 'open';
+    const raw = String(info.state || '').toLowerCase();
+    if (raw === 'committing' || info.committing) return 'committing';
+    if (raw === 'soft_drain' || raw === 'soft' || info.pending) return 'soft_drain';
+    return 'open';
+}
+
+function renderRestartPendingBanner(info, opts = {}) {
     const banner = document.getElementById('restart-pending-banner');
     if (!banner) return;
-    const isPending = Boolean(info && info.pending);
+    const fromHeader = Boolean(opts.fromHeader);
+    const drainState = _resolveDrainState(info);
+    const isPending = drainState === 'soft_drain' || drainState === 'committing';
+    if (!fromHeader) {
+        _restartPendingInfo = isPending ? { ...info, state: drainState, _headerOnly: false } : null;
+    }
     const hideForActiveRestart = typeof Connection !== 'undefined' && Connection.state?.phase === 'restarting';
     if (!isPending || hideForActiveRestart) {
+        _stopRestartCountdownTimer();
+        if (!isPending) {
+            _restartCountdownDeadlineMs = 0;
+            _restartCountdownDrainId = '';
+        }
         if (_lastRestartPendingKey !== 'hidden') {
             _lastRestartPendingKey = 'hidden';
             banner.classList.add('hidden');
             banner.replaceChildren();
+            delete banner.dataset.drainState;
         }
         return;
     }
+
     const waiting = Array.isArray(info.waiting_on) ? info.waiting_on : [];
     const requestedBy = info.requested_by || '';
-    const committing = Boolean(info.committing);
-    const key = JSON.stringify([requestedBy, waiting, committing]);
-    if (key === _lastRestartPendingKey && !banner.classList.contains('hidden')) return;
+    const committing = drainState === 'committing';
+    const mode = info.mode || '';
+    const parkedTotal = _sumParkedCount(info.parked);
+    const busyCount = Number.isFinite(Number(info.busy_count)) ? Math.max(0, Math.floor(Number(info.busy_count))) : 0;
+    const headerOnly = Boolean(info._headerOnly);
+    const incomingDrainId = typeof info.drain_id === 'string' ? info.drain_id : '';
+    const drainChanged = Boolean(incomingDrainId && _restartCountdownDrainId && incomingDrainId !== _restartCountdownDrainId);
+    if (incomingDrainId) _restartCountdownDrainId = incomingDrainId;
+
+    let hasCountdown = false;
+    if (committing) {
+        _restartCountdownDeadlineMs = 0;
+        _stopRestartCountdownTimer();
+    } else {
+        let candidateDeadlineMs = 0;
+        if (info.remaining_s !== null && info.remaining_s !== undefined && info.remaining_s !== '' && Number.isFinite(Number(info.remaining_s))) {
+            candidateDeadlineMs = Date.now() + Math.max(0, Number(info.remaining_s)) * 1000;
+        } else if (info.deadline_at) {
+            const parsedDeadline = Date.parse(info.deadline_at);
+            if (Number.isFinite(parsedDeadline)) candidateDeadlineMs = parsedDeadline;
+        }
+        if (candidateDeadlineMs > 0) {
+            // Avoid backwards 1s jitter when quantized integer `remaining_s` headers repeat within the same second.
+            if (
+                !_restartCountdownDeadlineMs
+                || drainChanged
+                || candidateDeadlineMs < _restartCountdownDeadlineMs - 250
+                || candidateDeadlineMs > _restartCountdownDeadlineMs + 1500
+            ) {
+                _restartCountdownDeadlineMs = candidateDeadlineMs;
+            }
+            hasCountdown = true;
+        } else {
+            _restartCountdownDeadlineMs = 0;
+            _stopRestartCountdownTimer();
+        }
+    }
+
+    const key = JSON.stringify([drainState, requestedBy, waiting, mode, parkedTotal, hasCountdown, headerOnly, busyCount]);
+    if (key === _lastRestartPendingKey && !banner.classList.contains('hidden')) {
+        if (hasCountdown) {
+            _updateRestartCountdownBadge();
+            _ensureRestartCountdownTimer();
+        }
+        return;
+    }
     _lastRestartPendingKey = key;
 
+    banner.dataset.drainState = drainState;
     banner.replaceChildren();
     const icon = document.createElement('span');
     icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = '⏳';
+    icon.textContent = committing ? '🔄' : '⏳';
 
     const title = document.createElement('b');
     title.textContent = committing
-        ? T('Restart starting now…')
+        ? _locUi('Restarting…', 'Перезапуск…')
         : T('Restart waiting for idle agents');
+
+    banner.append(icon, title);
+
+    if (hasCountdown) {
+        const countdown = document.createElement('span');
+        countdown.id = 'restart-countdown-badge';
+        countdown.className = 'restart-countdown-badge';
+        const rem = Math.max(0, Math.ceil((_restartCountdownDeadlineMs - Date.now()) / 1000));
+        countdown.textContent = _formatDrainRemaining(rem);
+        banner.appendChild(countdown);
+        _ensureRestartCountdownTimer();
+    }
+
+    if (parkedTotal > 0) {
+        const parkedBadge = document.createElement('span');
+        parkedBadge.id = 'restart-parked-badge';
+        parkedBadge.className = 'restart-parked-badge';
+        parkedBadge.textContent = _locUi('{n} queued', 'в очереди: {n}', {n: parkedTotal});
+        banner.appendChild(parkedBadge);
+    }
 
     const detail = document.createElement('span');
     detail.className = 'restart-pending-detail';
@@ -4366,14 +4676,17 @@ function renderRestartPendingBanner(info) {
     if (waiting.length) {
         detailParts.push(T('Waiting on: {agents}', {agents: waiting.join(', ')}));
     } else if (!committing) {
-        detailParts.push(T('All agents idle — restarting shortly'));
+        if (headerOnly && busyCount > 0) {
+            detailParts.push(_locUi('{n} busy', 'активных агентов: {n}', {n: busyCount}));
+        } else if (!headerOnly) {
+            detailParts.push(T('All agents idle — restarting shortly'));
+        }
     }
     if (requestedBy) {
         detailParts.push(T('requested by {agent}', {agent: requestedBy}));
     }
     detail.textContent = detailParts.join(' · ');
 
-    banner.append(icon, title);
     if (detail.textContent) banner.appendChild(detail);
 
     if (!committing) {
@@ -4394,6 +4707,44 @@ function renderRestartPendingBanner(info) {
 
     banner.classList.remove('hidden');
 }
+
+window.onOrchestraDrainHeader = function onOrchestraDrainHeader(parsed) {
+    if (!parsed || typeof parsed !== 'object') return;
+    if (parsed.state === 'open') {
+        _restartPendingInfo = null;
+        renderRestartPendingBanner({ pending: false, state: 'open' }, { fromHeader: true });
+        return;
+    }
+    if (parsed.state !== 'soft_drain' && parsed.state !== 'committing') return;
+    const prev = (_restartPendingInfo && _resolveDrainState(_restartPendingInfo) !== 'open')
+        ? _restartPendingInfo
+        : {};
+    const hasDetails = Boolean(prev.drain_id || (Array.isArray(prev.waiting_on) && prev.waiting_on.length) || prev.requested_by);
+    const merged = {
+        ...prev,
+        pending: true,
+        state: parsed.state,
+        committing: parsed.state === 'committing',
+        remaining_s: parsed.state === 'committing'
+            ? 0
+            : (parsed.remainingS !== null && parsed.remainingS !== undefined ? parsed.remainingS : (prev.remaining_s ?? null)),
+        _headerOnly: !hasDetails,
+    };
+    if (parsed.busyCount !== null && parsed.busyCount !== undefined) merged.busy_count = parsed.busyCount;
+    if (parsed.parkedCount !== null && parsed.parkedCount !== undefined && !prev.parked) merged.parked = parsed.parkedCount;
+    _restartPendingInfo = merged;
+    renderRestartPendingBanner(merged, { fromHeader: true });
+    if (parsed.state === 'soft_drain' && !hasDetails && Date.now() - _restartHeaderFetchAt > 2000) {
+        _restartHeaderFetchAt = Date.now();
+        void checkPendingRestart();
+    }
+};
+
+window.onOrchestraConnectionPhaseChange = function onOrchestraConnectionPhaseChange(phase) {
+    if (phase === 'restarting') {
+        renderRestartPendingBanner(_restartPendingInfo || { pending: false }, { fromHeader: true });
+    }
+};
 
 async function checkPendingRestart() {
     try {
@@ -4640,7 +4991,24 @@ async function api(url, opts = {}) {
         } finally {
             releaseGetPermit?.();
         }
-        if (!error) return data;
+        if (!error) {
+            if (!isGet && String(opts.method || '').toUpperCase() === 'POST') {
+                const sendMatch = /^\/api\/sessions\/([^/?#]+)\/send(?:[?#]|$)/.exec(String(url || ''));
+                if (sendMatch) {
+                    let targetName = '';
+                    try { targetName = decodeURIComponent(sendMatch[1]); } catch { targetName = sendMatch[1]; }
+                    let targetScope = currentScope || '';
+                    if (typeof opts.body === 'string') {
+                        try {
+                            const parsedBody = JSON.parse(opts.body);
+                            if (parsedBody && typeof parsedBody.scope === 'string') targetScope = parsedBody.scope;
+                        } catch {}
+                    }
+                    setTimeout(() => _syncDraftAfterSend(targetScope, targetName), 0);
+                }
+            }
+            return data;
+        }
         // Отмена вызывающим (смена scope, single-flight) — намеренная, повтор воскресил бы
         // запрос, который уже никому не нужен.
         if (opts.signal?.aborted) throw error;
