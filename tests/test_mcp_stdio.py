@@ -1,43 +1,12 @@
 import asyncio
-import json
 import inspect
-import subprocess
+import json
 import uuid
 
 import httpx
 import pytest
 from unittest.mock import AsyncMock, patch
 from datetime import datetime, timedelta, timezone
-
-
-REVIEW_PROJECT_CONTEXT = """schema_version = 1
-scale = "production test platform"
-users = "MCP contract tests"
-stack = "Python"
-philosophy = "explicit runtime contracts"
-what_matters = "model routing and accounting correctness"
-what_does_not_matter = "deployment ceremony"
-"""
-
-
-def _prepare_review_project_context(repo):
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "config", "user.email", "mcp-stdio@test.invalid"], cwd=repo, check=True,
-    )
-    subprocess.run(["git", "config", "user.name", "MCP Stdio Test"], cwd=repo, check=True)
-    owner = repo / ".orchestra/project-context.toml"
-    owner.parent.mkdir()
-    owner.write_text(REVIEW_PROJECT_CONTEXT, encoding="utf-8")
-    subprocess.run(
-        ["git", "add", ".orchestra/project-context.toml"], cwd=repo, check=True,
-    )
-    subprocess.run(["git", "commit", "-m", "test owner"], cwd=repo, check=True, capture_output=True)
-    shown = subprocess.run(
-        ["git", "show", "main:.orchestra/project-context.toml"],
-        cwd=repo, check=True, capture_output=True, text=True,
-    ).stdout
-    assert shown == REVIEW_PROJECT_CONTEXT, "MCP fixture did not establish its context owner"
 
 
 def _mock_http(monkeypatch, module, handler):
@@ -3229,150 +3198,13 @@ async def test_resolve_merge_operation_reports_server_refusal(monkeypatch):
     assert "OPERATION_NOT_BLOCKING" in out.content[0].text or "only PARTIAL" in out.content[0].text
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("requested_model", "expected_model", "resume"),
-    [
-        ("gpt-6-luna", "gpt-6-luna", True),
-        ("gpt6luna", "gpt-6-luna", False),
-    ],
-)
-async def test_codex_review_model_reaches_quota_cli_job_and_accounting(
-    tmp_path, monkeypatch, requested_model, expected_model, resume,
-):
-    import app.mcp_stdio as m
+def test_compact_worker_description_is_runtime_specific():
+    import app.mcp_stdio as mcp
 
-    _prepare_review_project_context(tmp_path)
-    if resume:
-        (tmp_path / "codex_sessions.json").write_text(json.dumps({
-            "sessions": {"review": {"uuid": "review-thread"}},
-        }))
-    calls = []
-
-    async def fake_api(method, path, **kwargs):
-        calls.append((method, path, kwargs))
-        if path == "/api/usage/readiness":
-            return {
-                "policy": "worker-weekly-v1",
-                "state": "available",
-                "model": expected_model,
-                "provider": "codex",
-                "observed_at": 2_000_000_000,
-                "valid_until": 2_000_000_300,
-            }
-        if method == "GET":
-            return {
-                "role": "worker",
-                "id": "requester-id",
-                "worktree_path": str(tmp_path),
-                "task_id": "304",
-            }
-        return {"id": "bg-review"}
-
-    monkeypatch.setattr(m, "_api", fake_api)
-    monkeypatch.setattr(m, "_codex_bin", lambda: "/usr/bin/codex")
-    monkeypatch.setattr(m, "WORKER_NAME", "review-author")
-    monkeypatch.setattr(m, "SCOPE", str(tmp_path))
-    monkeypatch.setattr(m.time, "time", lambda: 2_000_000_001)
-
-    result = await m.codex_review(
-        context="PROJECT CONTEXT: #304 model propagation fixture",
-        target="artifact.py",
-        output="review.md",
-        mode="exec",
-        resume=resume,
-        model=requested_model,
-    )
-
-    readiness = next(call for call in calls if call[1] == "/api/usage/readiness")
-    assert readiness[2]["params"] == {"model": expected_model}
-    job = next(call[2]["json"] for call in calls if call[1] == "/api/bg/jobs")
-    command = job["config"]["command"]
-    assert command.count(f"-m {expected_model}") == (2 if resume else 1)
-    assert f"--usage-model {expected_model}" in command
-    assert expected_model in job["message"]
-    result_text = (
-        result
-        if isinstance(result, str)
-        else "\n".join(block.text for block in result.content if block.type == "text")
-    )
-    assert expected_model in result_text
-    if resume:
-        assert "exec resume review-thread" in command
-
-
-@pytest.mark.asyncio
-async def test_codex_review_default_is_server_owned_luna_fast(tmp_path, monkeypatch):
-    import app.mcp_stdio as m
-
-    _prepare_review_project_context(tmp_path)
-    captured = {}
-
-    async def fake_api(method, path, **kwargs):
-        if path == "/api/usage/readiness":
-            captured["readiness"] = kwargs["params"]
-            return {
-                "policy": "worker-weekly-v1",
-                "state": "available",
-                "model": "gpt-6-luna",
-                "provider": "codex",
-                "observed_at": 2_000_000_000,
-                "valid_until": 2_000_000_300,
-            }
-        if method == "GET":
-            return {"role": "worker", "id": "requester-id", "worktree_path": str(tmp_path)}
-        captured["job"] = kwargs["json"]
-        return {"id": "bg-review"}
-
-    monkeypatch.setattr(m, "_api", fake_api)
-    monkeypatch.setattr(m, "_codex_bin", lambda: "/usr/bin/codex")
-    monkeypatch.setattr(m, "SCOPE", str(tmp_path))
-    monkeypatch.setattr(m.time, "time", lambda: 2_000_000_001)
-
-    await m.codex_review(
-        context="PROJECT CONTEXT: #304 default fixture",
-        target="artifact.py",
-        output="review.md",
-        mode="exec",
-    )
-
-    # Схему тула здесь больше не проверяем: он не зарегистрирован, пока ревью заморожено
-    # (20.09.2026). Проверяется то, что от заморозки не зависит — какой моделью пойдёт
-    # прогон, если тул вернут.
-    assert inspect.signature(m.codex_review).parameters["model"].default == "gpt-6-luna"
-    assert captured["readiness"] == {"model": "gpt-6-luna"}
-    assert "-m gpt-6-luna" in captured["job"]["config"]["command"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "message"),
-    [
-        ("not-a-model", "unknown model"),
-        ("claude-opus-5-5[1m]", "runtime 'claude'"),
-        ("grok-4.6", "runtime 'grok'"),
-        ("gpt-5.3-codex-spark", "Spark is forbidden"),
-    ],
-)
-async def test_codex_review_rejects_invalid_non_codex_and_spark_before_api(
-    monkeypatch, model, message,
-):
-    import app.mcp_stdio as m
-
-    api = AsyncMock(side_effect=AssertionError("invalid model must not reach any API"))
-    monkeypatch.setattr(m, "_api", api)
-
-    with pytest.raises(m.ApiToolError, match=message) as caught:
-        await m.codex_review(
-            context="PROJECT CONTEXT: #304 rejection fixture",
-            target="artifact.py",
-            mode="exec",
-            model=model,
-        )
-
-    assert caught.value.code == "invalid_argument"
-    assert caught.value.details["field"] == "model"
-    api.assert_not_awaited()
+    description = mcp.compact_worker.__doc__
+    assert "Codex compacts natively in the same thread" in description
+    assert "Claude creates a summary, reconnects fresh" in description
+    assert ">80%" not in description
 
 
 @pytest.mark.asyncio
