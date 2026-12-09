@@ -165,45 +165,6 @@ async def test_failed_acceptance_still_blocks_new_work_without_review(work,monke
     executor.assert_not_awaited()
 
 
-async def test_new_mcp_review_does_not_require_verdict_heading_or_coverage_hash(work,monkeypatch):
-    import app.mcp_stdio as mcp
-    db,_ops,repo,_snapshot,run=work
-    captured={}
-    async def api(method,path,**kwargs):
-        if method=='GET':
-            return {'id':'sid','role':'worker','work_review_version':3,'task_id':run['task_id'],
-                    'worktree_path':str(repo),'base_branch':'main'}
-        captured.update(kwargs['json'])
-        return {'id':'fake-review-job'}
-    monkeypatch.setattr(mcp,'_api',api)
-    monkeypatch.setattr(mcp,'WORKER_NAME','worker')
-    monkeypatch.setattr(mcp,'SCOPE',str(repo))
-    monkeypatch.setattr(mcp,'_quota_refusal',AsyncMock(return_value=None))
-    monkeypatch.setattr(mcp,'_codex_bin',lambda:'/usr/bin/true')
-    monkeypatch.setattr(mcp,'_load_review_project_context',lambda *a,**k:('test context',{'status':'loaded','warning':''}))
-    await mcp.codex_review(context='Review the task result',mode='implementation',output='review.md')
-    assert '--require-verdict' not in captured['config']['command']
-    assert captured['config']['success_pattern']==''
-    receipt=db.review_receipt_get(captured['receipt_id'])
-    assert receipt['schema_version']==3
-    assert 'production_snapshot_sha256' not in receipt
-
-
-async def test_new_size_skip_creates_no_receipt(work,monkeypatch):
-    import app.mcp_stdio as mcp
-    db,_ops,repo,_snapshot,run=work
-    api=AsyncMock(return_value={'id':'sid','role':'worker','work_review_version':3,'task_id':run['task_id'],
-                                'worktree_path':str(repo),'base_branch':'main'})
-    monkeypatch.setattr(mcp,'_api',api)
-    monkeypatch.setattr(mcp,'WORKER_NAME','worker')
-    monkeypatch.setattr(mcp,'SCOPE',str(repo))
-    result=await mcp.codex_review(context='Small work with deterministic checks',mode='implementation',required=False)
-    assert result.structuredContent['result']['receipt_id']==''
-    assert api.await_count==1
-    with db._conn() as c:
-        assert c.execute("SELECT count(*) FROM review_receipts WHERE subject_kind!='task_run'").fetchone()[0]==0
-
-
 @pytest.mark.parametrize('explicit_acceptance',[False,True])
 async def test_commit_during_idle_wait_cannot_replace_explicitly_accepted_head(tmp_path,monkeypatch,explicit_acceptance):
     from tests.test_task_tracker_integration import _commit_file,_init_db,_make_git_scope,_prepare_merge,_save_worker

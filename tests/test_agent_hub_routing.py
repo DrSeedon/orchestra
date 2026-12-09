@@ -133,27 +133,6 @@ async def test_manual_native_model_change_still_dispatches(admission, monkeypatc
     worker.change_model.assert_awaited_once_with(models.resolve_model('sol'))
 
 
-@pytest.mark.parametrize('alias', ['sonnet', 'opus', 'grok', 'gigachat'])
-def test_dynamic_normalization_refuses_ordinary_native_tasks(admission, alias):
-    from app import mcp_stdio
-
-    task, error = mcp_stdio._normalize_dynamic_task({'prompt': 'task', 'model': alias}, label='task')
-    assert task == {}
-    assert models.AGENT_HUB_ROUTE_RULE in error
-
-
-@pytest.mark.parametrize('alias', ['sonnet', 'opus', 'haiku'])
-def test_dynamic_normalization_preserves_explicit_credit_opt_in(admission, alias):
-    from app import mcp_stdio
-
-    task, error = mcp_stdio._normalize_dynamic_task(
-        {'prompt': 'task', 'model': alias, 'billing': 'api_credit'}, label='task',
-    )
-    assert error is None
-    assert task['billing'] == 'api_credit'
-    assert task['model'] == models.resolve_model(alias)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('alias', ['sonnet', 'opus', 'gigachat', 'hubsol'])
 async def test_one_shot_dispatch_refuses_without_any_provider_call(admission, monkeypatch, tmp_path, alias):
@@ -191,19 +170,3 @@ async def test_one_shot_explicit_credit_dispatch_preserves_billing_and_does_not_
     assert claude.call_args.kwargs['billing_mode'] == 'api_credit'
     codex.assert_not_awaited()
     harness.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('alias', HUB)
-async def test_dynamic_hub_requests_refuse_before_queuing_a_job(admission, monkeypatch, alias):
-    from app import mcp_stdio
-
-    api = AsyncMock()
-    monkeypatch.setattr(mcp_stdio, '_api', api)
-    result = await mcp_stdio.dynamic_workflow(
-        tasks=[{'prompt': 'task', 'model': alias}], task_id='task',
-        budget_usd=1, max_calls=1, max_concurrency=1, repo='/repo',
-    )
-    assert result.startswith('Error:')
-    assert 'spawn_worker' in result
-    api.assert_not_awaited()

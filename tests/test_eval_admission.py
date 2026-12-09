@@ -483,40 +483,6 @@ async def test_catalog_rechecked_after_quota_wait(bound, fake_provider, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_dynamic_workflow_binds_frozen_server_spec_and_zero_usd(actor, manifest, tmp_path, monkeypatch):
-    from app import mcp_stdio, workspace
-    issued = issue(actor, manifest)
-    seen = {}
-    async def api(method, path, **kwargs):
-        if path == "/api/bg/eval/bind":
-            return grant.bind(actor, **kwargs["json"])
-        assert path == "/api/bg/jobs"
-        seen.update(kwargs["json"])
-        return {"id": "test-bg-job"}
-    (tmp_path / "app").mkdir()
-    monkeypatch.setattr(mcp_stdio, "__file__", str(tmp_path / "app" / "mcp_stdio.py"))
-    monkeypatch.setattr(mcp_stdio, "_api", api)
-    monkeypatch.setattr(workspace, "resolve_worktree_context", lambda repo: (tmp_path, "a" * 40))
-    response = await mcp_stdio.dynamic_workflow(budget_usd=0, max_calls=56, max_concurrency=1,
-        task_id="V-999", repo=str(tmp_path), eval_grant_id=issued["grant_id"],
-        eval_manifest_hash=issued["manifest_hash"])
-    assert "queued" in response
-    request_file = next(tmp_path.glob("data/workflow-runs/*/request.json"))
-    spec = json.loads(request_file.read_text())
-    assert spec["mode"] == "eval" and len(spec["tasks"]) == 56
-    assert spec["tasks"] == grant.validate_manifest(manifest)
-    assert spec["dashboard"]["budget_usd"] == 0
-    assert spec["eval_grant"]["token_policy"] == grant.TOKEN_POLICY
-    assert seen["timeout_seconds"] == 5400
-    assert "--budget-usd 0" in seen["config"]["command"]
-    for field, invalid in (("budget_usd", 1), ("max_calls", 57), ("max_concurrency", 2)):
-        args = dict(budget_usd=0, max_calls=56, max_concurrency=1, task_id="V-999", repo=str(tmp_path),
-                    eval_grant_id="unissued", eval_manifest_hash="bad")
-        args[field] = invalid
-        assert (await mcp_stdio.dynamic_workflow(**args)).startswith("Error:")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["legacy", "coding"])
 async def test_offline_full_cohort_engine_adapter_http_ledger(actor, manifest, coding_pack, tmp_path, monkeypatch, stage):
     import httpx
@@ -1089,12 +1055,9 @@ async def test_serialized_manual_only_false_is_worker_policy_not_eval_revocation
         answer = await grant.dispatch(**args)
         assert answer["ok"] is (purpose_state == "valid")
     assert len(fake_provider) == (1 if purpose_state == "valid" else 0)
-    # Purpose exception never changes ordinary spawn/dynamic-workflow admission.
+    # Purpose exception never changes ordinary spawn admission.
     with pytest.raises(ValueError):
         models.ensure_spawn_allowed(model)
-    from app.mcp_stdio import _normalize_dynamic_task
-    normalized, error = _normalize_dynamic_task({"prompt": "ordinary work", "model": model}, label="task")
-    assert normalized == {} and "not allowed" in error
     assert models._load_model_flags()[model]["agents"] is False
 
 
@@ -1218,35 +1181,6 @@ def test_coding_stage_uses_actual_effort_subset_without_inventing_extra_cells(ac
     assert len(bound["tasks"]) == 8
     with pytest.raises(ValueError, match="outside the frozen task plan"):
         grant.reserve(**identity(bound, 8))
-
-
-@pytest.mark.asyncio
-async def test_dynamic_workflow_accepts_frozen_48_call_coding_stage(actor, coding_pack, tmp_path, monkeypatch):
-    from app import mcp_stdio, workspace
-    pack, inputs, csv_text = coding_pack
-    issued = issue(actor, pack, fixture_inputs=inputs, run_order_csv=csv_text)
-    queued = []
-    async def api(method, path, **kwargs):
-        if path == "/api/bg/eval/bind":
-            return grant.bind(actor, **kwargs["json"])
-        assert path == "/api/bg/jobs"
-        queued.append(kwargs["json"])
-        return {"id": "fake-coding-job"}
-    (tmp_path / "app").mkdir()
-    monkeypatch.setattr(mcp_stdio, "__file__", str(tmp_path / "app/mcp_stdio.py"))
-    monkeypatch.setattr(mcp_stdio, "_api", api)
-    monkeypatch.setattr(workspace, "resolve_worktree_context", lambda repo: (tmp_path, "a" * 40))
-    response = await mcp_stdio.dynamic_workflow(budget_usd=0, max_calls=48, max_concurrency=1,
-        task_id="V-999", repo=str(tmp_path), eval_grant_id=issued["grant_id"], eval_manifest_hash=issued["manifest_hash"])
-    assert "queued" in response and len(queued) == 1
-    import shlex
-    args = shlex.split(queued[0]["config"]["command"])
-    spec = json.loads((tmp_path / args[args.index("--spec") + 1]).read_text())
-    assert spec["mode"] == "eval" and len(spec["tasks"]) == 48
-    assert spec["dashboard"]["max_calls"] == 48 and spec["dashboard"]["budget_usd"] == 0
-    assert args[args.index("--max-calls") + 1] == "48"
-    assert spec["eval_grant"]["token_policy"] == grant.TOKEN_POLICY
-    assert queued[0]["timeout_seconds"] == 5400
 
 
 @pytest.mark.parametrize("effort", [None, "", "   ", 1, True, []])

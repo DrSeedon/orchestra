@@ -124,12 +124,3 @@ async def test_change_to_luna_needs_a_reason_and_forwards_it(admission, monkeypa
     other = await sessions.change_model(
         'worker', {'model': 'sol', 'via': 'mcp', 'model_reason': REASON})
     assert other.status_code == 409
-
-
-def test_dynamic_workflow_stays_closed_to_luna_even_with_a_reason(admission):
-    from app import mcp_stdio
-
-    task, error = mcp_stdio._normalize_dynamic_task(
-        {'prompt': 'task', 'model': 'luna', 'model_reason': REASON}, label='task')
-    assert task == {}
-    assert models.AGENT_HUB_ROUTE_RULE in error

@@ -32,7 +32,8 @@ async def test_compact_catalog_and_full_fallback(monkeypatch):
     monkeypatch.delenv("ORCHESTRA_MCP_COMPACT")
     compact = await m.mcp.list_tools()
     by_name = {tool.name: tool for tool in compact}
-    assert set(by_name) == m.EAGER_ORCHESTRA_TOOLS
+    assert set(by_name) == (m.EAGER_ORCHESTRA_TOOLS & set(full_by_name)) | m._META_ORCHESTRA_TOOLS
+    assert "restart_orchestra" not in by_name
     assert _wire_size(compact) <= min(18_000, 0.45 * _wire_size(full))
     deferred = sorted(set(full_by_name) - m.EAGER_ORCHESTRA_TOOLS)
     assert by_name["orchestra_tool_call"].description.endswith(", ".join(deferred) + ".")
@@ -434,3 +435,59 @@ async def test_telegram_infographics_pipeline_skill(tmp_path, monkeypatch):
     ]
     resource, = await m.mcp.read_resource(AnyUrl("skill://tg-metrics-charts"))
     assert resource.content == result["text"]
+
+
+@pytest.mark.asyncio
+async def test_v1397_tool_registries_scoping_and_schema_budget(monkeypatch):
+    from app import acp_tools, tool_scoping
+
+    registered = {tool.name for tool in m.mcp._tool_manager.list_tools()}
+    assert tool_scoping._ORCHESTRATOR_ONLY_TOOLS <= registered, (
+        f"Ghost tools in _ORCHESTRATOR_ONLY_TOOLS: {sorted(tool_scoping._ORCHESTRATOR_ONLY_TOOLS - registered)}"
+    )
+    assert m.EAGER_ORCHESTRA_TOOLS <= registered, (
+        f"Ghost tools in EAGER_ORCHESTRA_TOOLS: {sorted(m.EAGER_ORCHESTRA_TOOLS - registered)}"
+    )
+    assert set(m._COMPACT_TOOL_DESCRIPTIONS) <= registered
+    assert m.READ_ONLY_MCP_TOOLS <= registered
+    assert acp_tools._ORCHESTRA_MCP_TOOLS == registered, (
+        f"acp_tools._ORCHESTRA_MCP_TOOLS out of sync: extra={sorted(acp_tools._ORCHESTRA_MCP_TOOLS - registered)} "
+        f"missing={sorted(registered - acp_tools._ORCHESTRA_MCP_TOOLS)}"
+    )
+
+    # Dead code removed in V-1397 must not linger on app.mcp_stdio.
+    for dead_symbol in ("codex_review", "dynamic_workflow", "_normalize_dynamic_task", "_resolve_codex_review_model"):
+        assert not hasattr(m, dead_symbol), f"Dead symbol still present on mcp_stdio: {dead_symbol}"
+
+    # Root Orchestra-orchestrator gets all 6 promoted tools eagerly and stays <= 18 KiB (18,432 B).
+    monkeypatch.setattr(m, "ROLE", "orchestrator")
+    monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
+    monkeypatch.setattr(m, "SCOPE", m.ORCHESTRA_SCOPE)
+    monkeypatch.setattr(m, "PARENT_NAME", "")
+    monkeypatch.setattr(m, "ACCESS_MODE", "full")
+    monkeypatch.setattr(m, "DISABLED_TOOLS", [])
+    monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", "1")
+    root_compact = await m.mcp.list_tools()
+    root_names = {tool.name for tool in root_compact}
+    promoted = {
+        "restart_orchestra", "list_orchestrators", "change_worker_model",
+        "get_worker_info", "get_worker_logs", "task_get",
+    }
+    assert promoted <= root_names
+    assert root_names == m.EAGER_ORCHESTRA_TOOLS
+    assert _wire_size(root_compact) <= 18_432, f"Orchestra-orchestrator compact schema {_wire_size(root_compact)} B > 18432 B"
+
+    # Ordinary workers do not see notify_user or worker-management tools in catalog or dispatch.
+    api = AsyncMock()
+    monkeypatch.setattr(m, "_api", api)
+    monkeypatch.setattr(m, "ROLE", "worker")
+    monkeypatch.setattr(m, "WORKER_NAME", "plain-worker")
+    worker_compact = {tool.name: tool for tool in await m.mcp.list_tools()}
+    for orch_only in ("notify_user", "stop_worker", "retry_initial_delivery", "update_worker_description", "restart_orchestra"):
+        assert orch_only not in worker_compact
+        assert orch_only not in worker_compact["orchestra_tool_call"].description
+        for caller in (orch_only, "orchestra_tool_describe", "orchestra_tool_call"):
+            args = {"reason": "x"} if caller == "notify_user" else ({"tool": orch_only} if caller != orch_only else {})
+            res = await m.mcp.call_tool(caller, args)
+            assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
+    api.assert_not_awaited()

@@ -32,7 +32,7 @@ _ORCHESTRA_MCP_TOOLS = frozenset({
     "bg_create", "bg_list", "bg_cancel",
     "set_timer", "list_timers", "cancel_timer",
     "request_approval", "list_approvals", "cancel_approval",
-    "outbox_list", "kb_search", "restart_orchestra",
+    "outbox_list", "restart_orchestra",
     "orchestra_tool_call", "orchestra_tool_describe", "read_log_result_page",
     "skill_search", "skill_get", "skill_papercut", "capsule_run",
 })

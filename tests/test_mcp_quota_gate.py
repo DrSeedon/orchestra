@@ -8,12 +8,6 @@ from app.models import HUB_SOL_MODEL, HUB_SOL_ONLY_RULE
 NOW = 2_000_000_000.0
 
 
-def _review_text(result):
-    if isinstance(result, str):
-        return result
-    return "\n".join(block.text for block in result.content if block.type == "text")
-
-
 def _readiness(state="available", provider="codex"):
     """Ровно то, что отдаёт `/api/usage/readiness` — `QuotaDecision.to_dict()`."""
     return {
@@ -78,21 +72,6 @@ def api(monkeypatch, tmp_path):
     monkeypatch.setattr(mcp, "_api", fake_api)
     monkeypatch.setattr(mcp, "WORKER_NAME", "gate-test")
     monkeypatch.setattr(mcp, "SCOPE", str(tmp_path))
-    monkeypatch.setattr(mcp, "_codex_bin", lambda: "/usr/bin/codex")
-    # #488 сделал загрузку project-context обязательной, и она ходит в git по `cwd`
-    # (`_review_repository_root`, `app/mcp_stdio.py:3616`). У фикстуры `cwd` — пустой
-    # `tmp_path`, поэтому без заглушки КАЖДЫЙ тест этого файла падал бы
-    # `fatal: not a git repository` ещё до квотного гейта, то есть проверял бы чужой
-    # шов. Предмет файла — гейт, а не загрузчик контекста; ту же заглушку ставит
-    # `tests/test_mcp_codex_review.py:27-38`.
-    monkeypatch.setattr(
-        mcp,
-        "_load_review_project_context",
-        lambda *_args, **_kwargs: (
-            "PROJECT CONTEXT (test-owned):\n- Scale: quota-gate fixture",
-            {"status": "loaded", "warning": ""},
-        ),
-    )
     monkeypatch.setattr(mcp.time, "time", lambda: NOW)
     return type("Api", (), {"calls": calls, "state": state, "tmp_path": tmp_path})
 
@@ -100,13 +79,6 @@ def api(monkeypatch, tmp_path):
 async def _spawn(api):
     return await mcp.spawn_worker(
         name="w", task="t", repo_path=str(api.tmp_path), model="gpt-5.6-sol",
-    )
-
-
-async def _review(api):
-    return await mcp.codex_review(
-        context="PROJECT CONTEXT: quota-gate test fixture",
-        target="research.md", output="r.md", mode="exec",
     )
 
 
@@ -135,41 +107,6 @@ async def test_spawn_server_quota_refusal_creates_no_delivery(api):
     assert [path for path, _body in api.calls] == ["/api/sessions"]
 
 
-@pytest.mark.asyncio
-async def test_codex_review_is_blocked_before_the_bg_job(api):
-    api.state["readiness"] = _readiness("blocked")
-
-    with pytest.raises(mcp.ApiToolError) as caught:
-        await _review(api)
-
-    assert caught.value.code == "weekly_quota_blocked"
-    assert caught.value.retryable is False
-    assert "70%" in caught.value.message
-    assert "Rule 'worker_quota_admission'" in caught.value.message
-    assert caught.value.details["rule"] == "worker_quota_admission"
-    assert "/api/bg/jobs" not in [path for path, _body in api.calls]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("answer", [
-    _readiness("unknown"),
-    _readiness("not_applicable"),
-    {"unexpected": "shape"},
-    None,
-    mcp.ApiToolError(code="transport_error", message="offline"),
-])
-async def test_review_fails_open_on_unknown_malformed_or_transport(api, answer):
-    """Сквозное решение: неизвестная квота ПРОПУСКАЕТ и здесь.
-
-    Раньше ревью упиралось в 429 там, где спавн той же модели проходил, — два
-    разных ответа одного правила (#227).
-    """
-    api.state["readiness"] = answer
-
-    assert "bg-test" in _review_text(await _review(api))
-    assert "/api/bg/jobs" in [path for path, _body in api.calls]
-
-
 @pytest.mark.parametrize("state", ["available", "blocked"])
 def test_only_a_blocked_verdict_produces_a_refusal(state):
     refusal = mcp._quota_refusal_from_readiness("gpt-5.6-sol", _readiness(state))
@@ -184,20 +121,6 @@ def test_blocked_without_a_usable_number_does_not_invent_a_refusal(utilization):
     """Отказ обязан назвать число. Нет числа — нет и отказа, а не отказ без причины."""
     response = {**_readiness("blocked"), "utilization": utilization}
     assert mcp._quota_refusal_from_readiness("gpt-5.6-sol", response) is None
-
-
-@pytest.mark.asyncio
-async def test_available_review_starts_job(api):
-    result = await _review(api)
-    assert "bg-test" in _review_text(result)
-    assert "/api/bg/jobs" in [path for path, _body in api.calls]
-
-
-@pytest.mark.asyncio
-async def test_review_defaults_to_luna_the_always_fast_lane(api):
-    """Luna всегда Fast и всегда по умолчанию, включая `codex_review` (#343)."""
-    assert mcp._CODEX_REVIEW_DEFAULT_MODEL == "gpt-6-luna"
-    assert mcp._resolve_codex_review_model("luna") == "gpt-6-luna"
 
 
 @pytest.mark.asyncio

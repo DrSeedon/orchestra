@@ -317,3 +317,10 @@ def test_usage_failure_is_nonfatal_after_review_is_persisted(tmp_path, monkeypat
     assert "Codex usage unaccounted" in content
     with sqlite3.connect(db.DB_PATH) as conn:
         assert conn.execute("SELECT COUNT(*) FROM turn_usage").fetchone()[0] == 0
+
+
+def test_codex_review_failure_check_rejects_scalar_jsonl_rows(tmp_path):
+    from app.codex_review_artifact import review_execution_error
+    jsonl = tmp_path / "review.jsonl"
+    jsonl.write_text("[]\n")
+    assert review_execution_error(jsonl) == "invalid runtime event"

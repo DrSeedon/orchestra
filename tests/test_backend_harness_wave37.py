@@ -22,10 +22,11 @@ async def test_harness_receives_role_tool_catalog(tmp_path, monkeypatch, role):
     assert names == {tool.name for tool in catalog}
     assert {"skill_search", "skill_get"} <= names
     meta = {"orchestra_tool_call", "orchestra_tool_describe"}
-    native = {"get_worker_info", "get_worker_logs", "read_log_result_page", "task_get"}
+    promoted_read = {"get_worker_info", "get_worker_logs", "task_get"}
+    deferred_read = {"read_log_result_page"}
     management = {"spawn_worker", "kill_worker", "merge_worker"}
     if role in {"reader", "reviewer"}:
-        assert native <= names and not (meta | management) & names
+        assert (promoted_read | deferred_read) <= names and not (meta | management) & names
     else:
-        assert meta <= names and not native & names
+        assert (meta | promoted_read) <= names and not deferred_read & names
         assert management & names == (management if role == "orchestrator" else set())

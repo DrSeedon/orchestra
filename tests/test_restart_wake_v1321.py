@@ -242,23 +242,23 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
             assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
     api.assert_not_awaited()
 
-    # Exposed and callable for Orchestra-orchestrator in Orchestra scope.
+    # Exposed eagerly and callable directly for Orchestra-orchestrator in Orchestra scope (V-1397).
     monkeypatch.setattr(m, "ROLE", "orchestrator")
     monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
     monkeypatch.setattr(m, "SCOPE", m.ORCHESTRA_SCOPE)
     monkeypatch.setattr(m, "PARENT_NAME", "")
     monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", "1")
     compact_tools = {t.name: t for t in await m.mcp.list_tools()}
-    assert "restart_orchestra" not in compact_tools
-    assert "restart_orchestra" in compact_tools["orchestra_tool_call"].description
+    assert "restart_orchestra" in compact_tools
+    assert "restart_orchestra" not in compact_tools["orchestra_tool_call"].description
 
     desc = await m.mcp.call_tool("orchestra_tool_describe", {"tool": "restart_orchestra"})
     assert not desc.isError
     assert desc.structuredContent["result"]["name"] == "restart_orchestra"
 
     res = await m.mcp.call_tool(
-        "orchestra_tool_call",
-        {"tool": "restart_orchestra", "arguments": {"reason": "apply V-1321", "force": True}},
+        "restart_orchestra",
+        {"reason": "apply V-1321", "force": True},
     )
     assert not res.isError
     assert res.structuredContent == {"result": api.return_value, "error": None}
