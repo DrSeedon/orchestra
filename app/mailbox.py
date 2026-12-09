@@ -296,6 +296,15 @@ def count_turn_end_holds(recipient: str, scope: str) -> int:
         ).fetchone()[0])
 
 
+def count_steerable_turn_end_holds(recipient: str, scope: str) -> int:
+    """Count held rows eligible to flush into a running turn (excludes background_task)."""
+    with db._conn() as connection:
+        return int(connection.execute(
+            f"SELECT COUNT(*) FROM mailbox WHERE {_TURN_END_HOLD_SQL} AND origin != 'background_task'",
+            (recipient, scope),
+        ).fetchone()[0])
+
+
 def stale_turn_end_hold_recipients(older_than: float) -> list[tuple[str, str]]:
     """Recipients with a plain held row older than this: a turn cut without its end
     (CLI restart, service restart) leaves them for the recovery sweep."""

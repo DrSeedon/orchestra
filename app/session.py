@@ -2016,7 +2016,9 @@ class AgentSession:
                                 "backend is unavailable before provider submission"
                             )
                         if hold == "flush":
-                            await self._turns.steer_turn_end_holds(backend, hold_reason)
+                            await self._turns.steer_turn_end_holds(
+                                backend, hold_reason, trigger_provenance=provenance,
+                            )
                         injected, fact_keys = self._attach_pending_facts(message)
                         self._exclude_skillcache_turn("steered")
                         mark_running_steer = getattr(delivery, "mark_running_steer", None)
@@ -2110,7 +2112,9 @@ class AgentSession:
                 try:
                     backend = await self._ensure_backend()
                     if hold == "flush":
-                        await self._turns.steer_turn_end_holds(backend, hold_reason)
+                        await self._turns.steer_turn_end_holds(
+                            backend, hold_reason, trigger_provenance=provenance,
+                        )
                     injected, fact_keys = self._attach_pending_facts(message)
                     turn_id = getattr(backend, "active_turn_id", None)
                     if not require_submit and self.backend_type == "antigravity" and provenance.origin == "user":

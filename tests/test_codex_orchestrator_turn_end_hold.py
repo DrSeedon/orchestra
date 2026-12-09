@@ -225,7 +225,9 @@ async def test_owner_message_still_steers_immediately(tmp_db):
     route = await session.send("owner: stop the merge", provenance=USER)
 
     assert route == ("steer", "turn-running", True)
-    assert _steered(session) == ["owner: stop the merge"]
+    # 09.12: owner steer flushes waiting held agent reports first, then steers owner input immediately.
+    assert _steered(session) == ["[from:worker-a] worker report", "owner: stop the merge"]
+    assert deliveries._row(IDS[0])["state"] == "SUBMITTED"
     assert any("steered into active Codex turn" in s for s in _statuses(session))
 
 
@@ -349,12 +351,25 @@ async def test_owner_and_blocker_steer_without_flushing_ordinary_reports(tmp_db,
     session._turn_start -= TURN_END_HOLD_MAX_TURN_SECONDS + 1
     await _deliver(session, IDS[0], "routine report")
     assert not session.spawned  # No timer steers a held block for these runtimes.
-    await session.send("owner message", provenance=USER)
     await _deliver(session, IDS[1], "need a decision", kind="blocked")
-
-    assert _steered(session) == ["owner message", "[from:worker-a] need a decision"]
+    # Blocker escalation steers without flushing routine reports on both strict runtimes.
+    assert _steered(session) == ["[from:worker-a] need a decision"]
     assert deliveries._row(IDS[0])["state"] == "WAITING_NEXT_TURN"
-    assert len(mailbox.pending(session.name, session.scope)) == 1
+
+    await session.send("owner message", provenance=USER)
+    if backend_type == "antigravity":
+        # 09.12: owner user-steer on Antigravity flushes held routine reports with the steer.
+        assert _steered(session) == [
+            "[from:worker-a] need a decision",
+            "[from:worker-a] routine report",
+            "owner message",
+        ]
+        assert deliveries._row(IDS[0])["state"] == "SUBMITTED"
+        assert mailbox.pending(session.name, session.scope) == []
+    else:
+        assert _steered(session) == ["[from:worker-a] need a decision", "owner message"]
+        assert deliveries._row(IDS[0])["state"] == "WAITING_NEXT_TURN"
+        assert len(mailbox.pending(session.name, session.scope)) == 1
 
 
 @pytest.mark.asyncio
@@ -708,3 +723,38 @@ async def test_held_receipt_says_it_waits_for_the_running_turn(tmp_db):
 
     assert action["code"] == "WAITING_NEXT_TURN" and action["retryable"] is False
     assert "running turn takes this message when it ends" in action["message"]
+
+
+@pytest.mark.asyncio
+async def test_user_steer_flushes_held_agent_delivery_and_mailbox_on_codex_zero_duplicates(tmp_db):
+    """Owner user-steer into a running Codex orchestrator flushes held agent messages
+    from both message_deliveries and plain mailbox before the user steer, leaves cron
+    background_task holds for turn end, and leaves 0 duplicate held agent rows.
+    """
+    session = _session()
+    await _deliver(session, IDS[0], "first from delivery")
+    await session.send("[from:worker-b] second from mailbox", provenance=MessageProvenance(
+        origin="agent", senders=("worker-b",), subtype="direct_message",
+    ))
+    await session.send("cron bg output", provenance=BG)
+
+    assert deliveries._row(IDS[0])["state"] == "WAITING_NEXT_TURN"
+    assert mailbox.count_steerable_turn_end_holds(session.name, session.scope) == 2
+
+    route = await session.send("owner urgent steer", provenance=USER)
+    assert route[:2] == ("steer", "turn-running")
+
+    steered = _steered(session)
+    assert len(steered) == 2
+    assert steered[0].index("first from delivery") < steered[0].index("second from mailbox")
+    assert "cron bg output" not in steered[0]
+    assert steered[1] == "owner urgent steer"
+
+    # Durable delivery completed atomically; only cron remains in turn-end holds.
+    row = deliveries._row(IDS[0])
+    assert row["state"] == "SUBMITTED"
+    assert row["provider_ref"] == "steered:turn-running"
+    assert mailbox.count_steerable_turn_end_holds(session.name, session.scope) == 0
+    remaining_holds = mailbox.claim_turn_end_holds(session.name, session.scope)
+    assert [r["body"] for r in remaining_holds] == ["cron bg output"]
+    _close(session)

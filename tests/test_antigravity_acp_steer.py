@@ -698,3 +698,135 @@ def test_duplicate_mcp_names_normalize_to_current_tools():
         expected = f"mcp__orchestra__{name}"
         assert acp_tools.canonical_orchestra_tool_name(f"mcp_{server}_{name}") == expected
         assert acp_tools.canonical_name({"rawInput": {"ServerName": server, "ToolName": name}}) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_before_submit", [False, True])
+async def test_user_steer_flushes_held_agent_deliveries_and_mailbox_with_zero_duplicates(
+    tool_steer_backend, tmp_path, fail_before_submit
+):
+    """Owner user-steer into a running Antigravity orchestrator flushes held agent messages
+    from both message_deliveries (`hold_message_delivery_for_turn_end`) and plain mailbox,
+    preserves order, leaves background_task cron holds for turn end, produces 0 duplicates
+    on success, and releases claims cleanly on crash-before-write.
+    """
+    from app import message_deliveries as deliveries
+    from app.session import AgentSession, AgentStatus
+
+    db.init_db()
+    owner, backend = tool_steer_backend
+    scope = str(tmp_path)
+    session = AgentSession(
+        id="orch-acp-steer",
+        name="Orchestra-orchestrator",
+        scope=scope,
+        cwd=scope,
+        role="orchestrator",
+        backend_type="antigravity",
+        model="antigravity/gemini-4-neon-high",
+    )
+    session.status = AgentStatus.RUNNING
+    session._ensure_backend = AsyncMock(return_value=backend)
+    session._log = MagicMock()
+    orch_row = session._to_db_dict()
+    db.save_session(orch_row)
+    # Register real peer orchestrator + child sub-orchestrator so ensure_interactive_input admits them.
+    db.save_session({
+        **orch_row,
+        "id": "src-mc",
+        "name": "multicode-orchestrator",
+        "scope": str(tmp_path / "multicode"),
+        "cwd": str(tmp_path / "multicode"),
+        "is_orchestrator": True,
+        "parent_id": None,
+        "parent_name": None,
+    })
+    db.save_session({
+        **orch_row,
+        "id": "src-cto",
+        "name": "orchestra-cto",
+        "is_orchestrator": False,
+        "parent_id": session.id,
+        "parent_name": session.name,
+    })
+
+    deliv_id = "11111111-1111-4111-8111-111111111111"
+    agent1_prov = MessageProvenance(origin="agent", senders=("multicode-orchestrator",), subtype="direct_message", ref=deliv_id)
+    agent2_prov = MessageProvenance(origin="agent", senders=("orchestra-cto",), subtype="direct_message")
+    cron_prov = MessageProvenance(origin="background_task", senders=("cron",), subtype="codex_turn_end_hold", orig_subtype="cron_command")
+
+    class _Mgr:
+        async def send_message_delivery(self, session_id, message, *, delivery, target_generation, provenance):
+            await session.send(message, delivery=delivery, provenance=provenance)
+
+    async with asyncio.timeout(3):
+        await start_tool_turn(owner, backend)
+
+        # 1. Real durable agent message_delivery arrives during the active tool turn -> held.
+        await deliveries.accept_message_delivery(
+            delivery_id=deliv_id,
+            source_name="multicode-orchestrator",
+            source_scope=str(tmp_path / "multicode"),
+            target_session_id=session.id,
+            target_name=session.name,
+            target_scope=session.scope,
+            target_generation="gen-1",
+            message="report from multicode",
+            rendered_message="[from:multicode-orchestrator] report from multicode",
+            provenance=agent1_prov,
+        )
+        await deliveries.run_target_message_deliveries(session.id, manager=_Mgr())
+
+        # 2. Second plain agent message arrives -> held; cron hold also present in mailbox.
+        await session.send(
+            "[from:orchestra-cto] report from cto",
+            provenance=agent2_prov,
+        )
+        mailbox.enqueue(
+            recipient=session.name,
+            scope=session.scope,
+            sender="cron",
+            body="cron tick output",
+            provenance=cron_prov,
+        )
+
+        assert deliveries._row(deliv_id)["state"] == "WAITING_NEXT_TURN"
+        assert mailbox.count_steerable_turn_end_holds(session.name, session.scope) == 2
+
+        # 3. Owner user-steer arrives -> flushes held agent messages into the SAME steer batch!
+        await asyncio.wait_for(session.send("owner urgent steer", provenance=USER), 0.5)
+        assert owner.cancels == 0 and len(owner.prompts) == 1
+
+        if not fail_before_submit:
+            update_tool(backend, "t1", "completed")
+            backend._update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "step1"}})
+            owner.step_futures[0].set_result({"stopReason": "end_turn"})
+            await backend.wait_for_submission()
+
+            assert len(owner.prompts) == 2
+            steered_text = owner.prompts[1]["prompt"][-1]["text"]
+            # Both held agent messages + user steer delivered together in order; cron NOT steered.
+            idx_mc = steered_text.index("report from multicode")
+            idx_cto = steered_text.index("report from cto")
+            idx_owner = steered_text.index("owner urgent steer")
+            assert idx_mc < idx_cto < idx_owner, steered_text
+            assert "cron tick output" not in steered_text
+
+            # Receipt atomically transitioned WAITING_NEXT_TURN -> SUBMITTED; 0 duplicate agent rows left.
+            assert deliveries._row(deliv_id)["state"] == "SUBMITTED"
+            remaining = mailbox.pending(session.name, session.scope)
+            assert [r["body"] for r in remaining] == ["cron tick output"]
+            assert mailbox.count_steerable_turn_end_holds(session.name, session.scope) == 0
+
+            owner.step_futures[1].set_result({"stopReason": "end_turn"})
+            await backend._task
+        else:
+            # Failure before ACP writes the steer batch must release claims -> zero message loss.
+            owner.step_futures[0].set_exception(AcpSessionError("synthetic crash before steer write"))
+            await backend._task
+            assert deliveries._row(deliv_id)["state"] == "WAITING_NEXT_TURN"
+            assert mailbox.count_steerable_turn_end_holds(session.name, session.scope) == 2
+            claimed_again = mailbox.claim_turn_end_holds(session.name, session.scope)
+            bodies = [r["body"] for r in claimed_again]
+            assert "report from multicode" in bodies
+            assert "report from cto" in bodies
