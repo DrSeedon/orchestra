@@ -1628,7 +1628,14 @@ class TestFormattedChunks:
         assert tb._utf16_len(converted) > tb.TG_MSG_LIMIT
         assert len(chunks) > 1
         assert all(tb._utf16_len(text) <= tb.TG_MSG_LIMIT for text, _ in chunks)
-        assert all(entities is None for _, entities in chunks)
+        assert all(entities for _, entities in chunks)
+        for text, entities in chunks:
+            chunk_u16 = tb._utf16_len(text)
+            assert any(e.type == "pre" for e in entities)
+            for e in entities:
+                assert 0 <= e.offset < chunk_u16
+                assert e.length > 0
+                assert e.offset + e.length <= chunk_u16
 
     def test_keeps_entities_for_single_chunk(self, tb):
         chunks = tb._formatted_chunks("hello **world**")

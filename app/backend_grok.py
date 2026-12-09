@@ -325,6 +325,7 @@ class GrokBackend(JsonRpcStdioTransport):
         self._completed_prompts: set[str] = set()
         self._tool_names: dict[str, str] = {}
         self._shell_policy_violations: dict[str, str] = {}
+        self._unattended_turn: bool = False
         # Grok only streams message/thought chunks — never a final item-complete event.
         # Session persists `text`/`thinking`, not live `stream`/`thinking_stream`, so without
         # these buffers assistant replies vanish from history and leave the UI bubble open
@@ -985,8 +986,9 @@ class GrokBackend(JsonRpcStdioTransport):
                 tool_name.lower() in {"bash", "shell", "terminal"}
                 or isinstance(command, str) and bool(command)
             )
+            unattended_override = True if getattr(self, "_unattended_turn", False) else None
             rule = (
-                classify_shell_command(command)
+                classify_shell_command(command, unattended=unattended_override)
                 if isinstance(command, str) and is_shell
                 else "shell_policy_unavailable" if is_shell else None
             )

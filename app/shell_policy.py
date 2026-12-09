@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 import json
 import os
 import re
@@ -9,8 +11,16 @@ import shlex
 import shutil
 import sys
 from pathlib import Path
+from typing import Iterator
 
 MAX_SHORT_SLEEP_SECONDS = 5
+UNATTENDED_TURN_ENV = "ORCHESTRA_UNATTENDED_TURN"
+UNATTENDED_STATE_FILE_ENV = "ORCHESTRA_UNATTENDED_STATE_FILE"
+
+_unattended_turn_var: ContextVar[bool | None] = ContextVar(
+    "orchestra_unattended_turn",
+    default=None,
+)
 
 _RULES = {
     "long_sleep": (
@@ -34,7 +44,13 @@ _RULES = {
         "Commands run as kesha@localhost must begin with `choom -n 1000 --` so the "
         "agent workload is selected before Orchestra during a global OOM."
     ),
+    "unattended_hands_off_main": (
+        "Hands Off Main: unattended worker/watchdog turns cannot push to main/master, "
+        "force-push, merge PRs, create/delete/upload releases, issue mutating GitHub API "
+        "requests, or use --no-verify bypass flags."
+    ),
 }
+SHELL_POLICY_RULES = frozenset(_RULES)
 
 # Keep find operations whose meaning cannot be reproduced by an rg path/content search.
 _FIND_SEMANTIC_OPTIONS = {
@@ -53,6 +69,98 @@ _SSH_OPTIONS_WITH_ARGUMENT = {
 CODEX_POLICY_WRAPPED_COMMANDS = (
     "sleep", "find", "grep", "egrep", "fgrep", "timeout", "env", "nice",
 )
+CODEX_UNATTENDED_WRAPPED_COMMANDS = (
+    "git", "gh", "gh-clean", "curl",
+)
+
+_PROTECTED_BRANCHES = frozenset({"main", "master"})
+_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_READONLY_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_GIT_GLOBAL_VALUE_OPTIONS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+    "--config-env", "--super-prefix",
+})
+_GIT_GLOBAL_EQUALS_PREFIXES = (
+    "--git-dir=", "--work-tree=", "--namespace=",
+    "--config-env=", "--super-prefix=", "--exec-path=",
+)
+_GIT_PUSH_VALUE_OPTIONS = frozenset({
+    "--repo", "--receive-pack", "--exec", "-o", "--push-option",
+})
+_GIT_COMMIT_VALUE_OPTIONS = frozenset({
+    "-m", "-F", "-C", "-c", "-t", "-u", "-S",
+    "--message", "--file", "--author", "--date", "--cleanup",
+    "--fixup", "--squash", "--reuse-message", "--reedit-message",
+    "--template", "--untracked-files", "--trailer", "--pathspec-from-file",
+})
+_GIT_COMMIT_VALUE_SHORT_CHARS = frozenset("mFCctuS")
+_GH_MUTATING_RELEASE_SUBCOMMANDS = frozenset({
+    "create", "delete", "upload", "edit", "delete-asset",
+})
+_GH_GLOBAL_VALUE_OPTIONS = frozenset({"-R", "--repo", "--hostname"})
+_GH_API_BODY_OPTIONS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
+_CURL_BODY_OPTIONS = frozenset({
+    "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+    "--data-ascii", "--json", "-F", "--form", "--form-string",
+    "-T", "--upload-file",
+})
+_GITHUB_API_HOST_RE = re.compile(
+    r"(?:^|[/@])api\.github\.com(?:[:/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def is_unattended_turn_active() -> bool:
+    """Return True when the current execution context is an unattended worker/watchdog turn."""
+    ctx_val = _unattended_turn_var.get()
+    if ctx_val is not None:
+        return bool(ctx_val)
+    env_val = os.environ.get(UNATTENDED_TURN_ENV, "").strip().lower()
+    if env_val in {"1", "true", "yes", "on"}:
+        return True
+    if env_val in {"0", "false", "no", "off"}:
+        return False
+    state_file = os.environ.get(UNATTENDED_STATE_FILE_ENV, "").strip()
+    if state_file:
+        try:
+            content = Path(state_file).read_text(encoding="utf-8").strip().lower()
+            return content in {"1", "true", "yes", "on", ""}
+        except OSError:
+            return False
+    return False
+
+
+def set_unattended_turn(active: bool | None) -> Token[bool | None]:
+    return _unattended_turn_var.set(active)
+
+
+def reset_unattended_turn(token: Token[bool | None]) -> None:
+    _unattended_turn_var.reset(token)
+
+
+@contextmanager
+def unattended_shell_policy(active: bool = True) -> Iterator[None]:
+    """Temporarily set unattended Hands Off Main enforcement in the current async/thread context."""
+    token = _unattended_turn_var.set(bool(active))
+    try:
+        yield
+    finally:
+        _unattended_turn_var.reset(token)
+
+
+def sync_unattended_state_file(path: Path | str | None, active: bool) -> None:
+    """Create or remove a per-session unattended marker file for subprocess wrappers."""
+    if not path:
+        return
+    target = Path(path)
+    try:
+        if active:
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.write_text("1\n", encoding="utf-8")
+        else:
+            target.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def violation_message(rule: str, command: str | None = None) -> str:
@@ -149,10 +257,13 @@ def _rg_available() -> bool:
     return shutil.which("rg") is not None
 
 
-def classify_shell_command(command: str) -> str | None:
+def classify_shell_command(command: str, *, unattended: bool | None = None) -> str | None:
     """Return the one policy rule violated, or None for permitted commands."""
     if not isinstance(command, str) or not command.strip():
         return None
+    effective_unattended = (
+        is_unattended_turn_active() if unattended is None else bool(unattended)
+    )
     command = _without_heredoc_bodies(command)
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
@@ -181,6 +292,8 @@ def classify_shell_command(command: str) -> str | None:
             return "recursive_grep"
         if _unparsed_ssh_needs_oom_priority(command):
             return "ssh_agent_oom_priority"
+        if effective_unattended and _unparsed_unattended_violation(command):
+            return "unattended_hands_off_main"
         return None
 
     segments: list[list[str]] = []
@@ -196,7 +309,7 @@ def classify_shell_command(command: str) -> str | None:
         segments.append(current)
 
     for segment in segments:
-        rule = _classify_segment(segment, depth=0)
+        rule = _classify_segment(segment, depth=0, unattended=effective_unattended)
         if rule:
             return rule
     return None
@@ -240,7 +353,309 @@ def _unparsed_ssh_needs_oom_priority(command: str) -> bool:
     return not _remote_command_has_oom_priority(remote_command)
 
 
-def _classify_segment(tokens: list[str], depth: int) -> str | None:
+def _parse_git_subcommand(args: list[str]) -> tuple[str | None, list[str], bool]:
+    """Return (subcommand, sub_args, hooks_bypass) after skipping git global options."""
+    hooks_bypass = False
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            return None, [], hooks_bypass
+        if token in _GIT_GLOBAL_VALUE_OPTIONS:
+            if token == "-c" and index + 1 < len(args):
+                cfg = args[index + 1].strip().lower()
+                if cfg.startswith("core.hookspath="):
+                    hooks_bypass = True
+            index += 2
+            continue
+        if token.startswith(_GIT_GLOBAL_EQUALS_PREFIXES):
+            index += 1
+            continue
+        if token.startswith("-C") and len(token) > 2:
+            index += 1
+            continue
+        if token.startswith("-c") and len(token) > 2:
+            if token[2:].strip().lower().startswith("core.hookspath="):
+                hooks_bypass = True
+            index += 1
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token, args[index + 1:], hooks_bypass
+    return None, [], hooks_bypass
+
+
+def _normalize_git_ref_target(refspec: str) -> str:
+    target = refspec.split(":", 1)[1] if ":" in refspec else refspec
+    target = target.lstrip("+")
+    if target.startswith("refs/heads/"):
+        target = target[len("refs/heads/"):]
+    elif target.startswith("refs/remotes/"):
+        parts = target.split("/", 3)
+        if len(parts) == 4:
+            target = parts[3]
+    return target
+
+
+def _git_push_blocked_unattended(sub_args: list[str]) -> bool:
+    positionals: list[str] = []
+    index = 0
+    after_double_dash = False
+    while index < len(sub_args):
+        token = sub_args[index]
+        if after_double_dash:
+            positionals.append(token)
+            index += 1
+            continue
+        if token == "--":
+            after_double_dash = True
+            index += 1
+            continue
+        if token in {"--no-verify", "-f", "--force", "--force-if-includes",
+                     "--all", "--mirror", "--branches"} or token.startswith("--force-with-lease"):
+            return True
+        if token in _GIT_PUSH_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token.startswith("--"):
+            index += 1
+            continue
+        if token.startswith("-") and len(token) > 1:
+            for ch in token[1:]:
+                if ch == "o":
+                    break
+                if ch == "f":
+                    return True
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+
+    # Bare `git push` or `git push origin` without explicit non-main branch refspec is blocked.
+    if len(positionals) < 2:
+        return True
+    for refspec in positionals[1:]:
+        if refspec.startswith("+"):
+            return True
+        target = _normalize_git_ref_target(refspec)
+        if target in _PROTECTED_BRANCHES or target in {"HEAD", ""}:
+            return True
+    return False
+
+
+def _git_no_verify_flag(subcommand: str, sub_args: list[str]) -> bool:
+    index = 0
+    while index < len(sub_args):
+        token = sub_args[index]
+        if token == "--":
+            break
+        if token == "--no-verify":
+            return True
+        if subcommand == "commit":
+            if token in _GIT_COMMIT_VALUE_OPTIONS:
+                index += 2
+                continue
+            if token.startswith("-") and not token.startswith("--") and len(token) > 1:
+                for ch in token[1:]:
+                    if ch in _GIT_COMMIT_VALUE_SHORT_CHARS:
+                        break
+                    if ch == "n":
+                        return True
+        index += 1
+    return False
+
+
+def _gh_blocked_unattended(args: list[str]) -> bool:
+    positionals: list[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            positionals.extend(args[index + 1:])
+            break
+        if token in _GH_GLOBAL_VALUE_OPTIONS:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+
+    if not positionals:
+        return False
+    top = positionals[0]
+    sub = positionals[1] if len(positionals) > 1 else ""
+    if top == "pr" and sub == "merge":
+        return True
+    if top == "release" and sub in _GH_MUTATING_RELEASE_SUBCOMMANDS:
+        return True
+    if top == "api":
+        api_idx = args.index("api")
+        api_args = args[api_idx + 1:]
+        method: str | None = None
+        has_body_flag = False
+        body_values: list[str] = []
+        endpoint: str | None = None
+        i = 0
+        while i < len(api_args):
+            tok = api_args[i]
+            if tok == "--":
+                break
+            if tok in {"-X", "--method"}:
+                if i + 1 < len(api_args):
+                    method = api_args[i + 1].upper()
+                i += 2
+                continue
+            if tok.startswith("--method="):
+                method = tok.split("=", 1)[1].upper()
+                i += 1
+                continue
+            if tok.startswith("-X") and len(tok) > 2:
+                method = tok[2:].upper()
+                i += 1
+                continue
+            if tok in _GH_API_BODY_OPTIONS:
+                has_body_flag = True
+                if i + 1 < len(api_args):
+                    body_values.append(api_args[i + 1])
+                i += 2
+                continue
+            if any(tok.startswith(opt + "=") for opt in ("--field", "--raw-field", "--input")):
+                has_body_flag = True
+                body_values.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if (tok.startswith("-f") or tok.startswith("-F")) and len(tok) > 2:
+                has_body_flag = True
+                body_values.append(tok[2:])
+                i += 1
+                continue
+            if tok in {"-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "--hostname"}:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if endpoint is None:
+                endpoint = tok
+            i += 1
+
+        if method is not None:
+            return method in _MUTATING_HTTP_METHODS
+        if has_body_flag:
+            if (endpoint or "").strip("/").lower() == "graphql":
+                return any(re.search(r"\bmutation\b", val, re.IGNORECASE) for val in body_values)
+            return True
+    return False
+
+
+def _curl_blocked_unattended(args: list[str]) -> bool:
+    if not any(_GITHUB_API_HOST_RE.search(token) for token in args):
+        return False
+    method: str | None = None
+    force_get = False
+    has_body = False
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            break
+        if token in {"-X", "--request"}:
+            if index + 1 < len(args):
+                method = args[index + 1].upper()
+            index += 2
+            continue
+        if token.startswith("--request="):
+            method = token.split("=", 1)[1].upper()
+            index += 1
+            continue
+        if token.startswith("-X") and len(token) > 2:
+            method = token[2:].upper()
+            index += 1
+            continue
+        if token in {"-G", "--get"}:
+            force_get = True
+            index += 1
+            continue
+        if token in _CURL_BODY_OPTIONS:
+            has_body = True
+            index += 2
+            continue
+        if any(
+            token.startswith(opt + "=")
+            for opt in (
+                "--data", "--data-raw", "--data-binary", "--data-urlencode",
+                "--data-ascii", "--json", "--form", "--form-string", "--upload-file",
+            )
+        ):
+            has_body = True
+            index += 1
+            continue
+        if (token.startswith("-d") or token.startswith("-F") or token.startswith("-T")) and len(token) > 2:
+            has_body = True
+            index += 1
+            continue
+        index += 1
+
+    if method is not None:
+        return method in _MUTATING_HTTP_METHODS
+    if force_get:
+        return False
+    return has_body
+
+
+def _unattended_segment_blocked(name: str, args: list[str]) -> bool:
+    if name == "git":
+        subcommand, sub_args, hooks_bypass = _parse_git_subcommand(args)
+        if subcommand == "push":
+            return hooks_bypass or _git_push_blocked_unattended(sub_args)
+        if subcommand in {"commit", "merge", "rebase", "am"}:
+            return hooks_bypass or _git_no_verify_flag(subcommand, sub_args)
+        return False
+    if name in {"gh", "gh-clean"}:
+        return _gh_blocked_unattended(args)
+    if name == "curl":
+        return _curl_blocked_unattended(args)
+    return False
+
+
+def _unparsed_unattended_violation(command: str) -> bool:
+    if re.search(r"\bgit\b[^\n;&|]*\bpush\b", command):
+        if re.search(
+            r"(?:--force|--no-verify|--all|--mirror|\s-f\b|\bmain\b|\bmaster\b|\bHEAD:)",
+            command,
+        ):
+            return True
+        # Bare `git push` with unbalanced quote still blocked.
+        if re.search(r"\bgit\b[^\n;&|]*\bpush\s*(?:[\"'`]|$)", command):
+            return True
+    if re.search(r"\bgit\b[^\n;&|]*\b(?:commit|push|merge|rebase|am)\b[^\n;&|]*--no-verify\b", command):
+        return True
+    if re.search(r"\bgh(?:-clean)?\b[^\n;&|]*\bpr\s+merge\b", command):
+        return True
+    if re.search(
+        r"\bgh(?:-clean)?\b[^\n;&|]*\brelease\s+(?:create|delete|upload|edit|delete-asset)\b",
+        command,
+    ):
+        return True
+    if re.search(
+        r"\bgh(?:-clean)?\b[^\n;&|]*\bapi\b[^\n;&|]*(?:-X|--method)\s*=?\s*(?:POST|PUT|PATCH|DELETE)\b",
+        command,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.search(r"\bcurl\b[^\n;&|]*api\.github\.com", command, re.IGNORECASE) and re.search(
+        r"(?:(?:-X|--request)\s*=?\s*(?:POST|PUT|PATCH|DELETE)\b|--json\b|--data(?:-[a-z]+)?\b|\s-d\b)",
+        command,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def _classify_segment(tokens: list[str], depth: int, *, unattended: bool = False) -> str | None:
     if not tokens or depth > 5:
         return None
     command_index = 0
@@ -282,14 +697,14 @@ def _classify_segment(tokens: list[str], depth: int) -> str | None:
     if name in _SHELLS:
         for index, token in enumerate(args[:-1]):
             if token == "-c" or (token.startswith("-") and "c" in token[1:] and token != "--"):
-                return classify_shell_command(args[index + 1])
+                return classify_shell_command(args[index + 1], unattended=unattended)
 
     if name == "timeout":
         index = 0
         while index < len(args) and args[index].startswith("-"):
             index += 2 if args[index] in {"-k", "--kill-after", "-s", "--signal"} else 1
         if index + 1 < len(args):
-            rule = _classify_segment(args[index + 1:], depth + 1)
+            rule = _classify_segment(args[index + 1:], depth + 1, unattended=unattended)
             timeout_seconds = _sleep_duration([args[index]])
             if (
                 rule == "long_sleep"
@@ -314,7 +729,7 @@ def _classify_segment(tokens: list[str], depth: int) -> str | None:
                 if args[position] in {";", "+"}
             ), len(args))
             executable = [token for token in args[index + 1:end] if token != "{}"]
-            rule = _classify_segment(executable, depth + 1)
+            rule = _classify_segment(executable, depth + 1, unattended=unattended)
             if rule:
                 return rule
 
@@ -336,6 +751,9 @@ def _classify_segment(tokens: list[str], depth: int) -> str | None:
                 return "recursive_grep"
             if token in {"--recursive", "--dereference-recursive"}:
                 return "recursive_grep"
+
+    if unattended and _unattended_segment_blocked(name, args):
+        return "unattended_hands_off_main"
     return None
 
 
@@ -371,14 +789,19 @@ def _is_codex_app_server(executable: str, argv: list[str]) -> bool:
 def codex_wrapper_rule(
     command: str,
     process_chain: list[tuple[str, list[str]]],
+    *,
+    unattended: bool | None = None,
 ) -> str | None:
     """Guard Codex tool commands, while leaving commands from applications alone."""
     for index, (executable, argv) in enumerate(process_chain):
         if _is_codex_app_server(executable, argv):
             if index == 0:
-                return classify_shell_command(command)
+                return classify_shell_command(command, unattended=unattended)
             shell_command = _codex_shell_command(process_chain[index - 1][1])
-            return classify_shell_command(shell_command) if shell_command is not None else None
+            return (
+                classify_shell_command(shell_command, unattended=unattended)
+                if shell_command is not None else None
+            )
         if Path(executable).name not in _SHELLS:
             return None
     return None
@@ -446,6 +869,23 @@ def install_codex_policy_wrappers(directory: Path) -> None:
             "#!/bin/sh\n"
             f"exec {shlex.quote(python)} {shlex.quote(str(script))} "
             f"codex-policy-wrapper {shlex.quote(executable)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o700)
+    for name in CODEX_UNATTENDED_WRAPPED_COMMANDS:
+        executable = shutil.which(name)
+        if not executable:
+            continue
+        wrapper = directory / name
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"${{{UNATTENDED_TURN_ENV}:-0}}\" = \"1\" ] "
+            f"|| {{ [ -n \"${{{UNATTENDED_STATE_FILE_ENV}:-}}\" ] "
+            f"&& [ -f \"${{{UNATTENDED_STATE_FILE_ENV}}}\" ]; }}; then\n"
+            f"  exec {shlex.quote(python)} {shlex.quote(str(script))} "
+            f"codex-policy-wrapper {shlex.quote(executable)} \"$@\"\n"
+            "fi\n"
+            f"exec {shlex.quote(executable)} \"$@\"\n",
             encoding="utf-8",
         )
         wrapper.chmod(0o700)

@@ -547,6 +547,7 @@ class AgentSession:
     # Turn whose held agent/background input already has its age escape armed.
     _turn_end_hold_timer_gen: int = field(default=-1, repr=False)
     _owner_initiated_turn: bool = field(default=False, repr=False)
+    _unattended_turn: bool = field(default=False, repr=False)
     _checklist_activity_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _checklist_reminder_task: Optional[asyncio.Task] = field(default=None, repr=False)
     _checklist_turn_key: str = field(default="", repr=False)
@@ -1319,6 +1320,9 @@ class AgentSession:
         if not compact_ack:
             self._note_next_precompact_activity()
         self._turns.bump_turn_gen()
+        self._turns.begin_turn_shell_policy(
+            input_provenance, owner_initiated=owner_initiated,
+        )
         self._skillcache_invocation_id = uuid.uuid4().hex
         self._skillcache_seq = 0
         self._skillcache_exclusion = "internal" if compact_ack or auto_continuation else None
@@ -2007,6 +2011,7 @@ class AgentSession:
                         error,
                         (history_user_message,),
                     )
+                self._turns.sync_backend_shell_policy()
             except Exception:
                 self.status = AgentStatus.IDLE
                 self._persist()
@@ -3721,7 +3726,14 @@ class AgentSession:
             self._log("status", f"delivering {len(msgs)} queued message(s)")
             try:
                 _refuse_if_draining(self)  # no await between here and RUNNING below
-                self._start_turn_state(owner_initiated=owner_initiated, input_provenance=acp_provenance)
+                turn_provenance = acp_provenance
+                if turn_provenance is None and acp_inputs and not owner_initiated:
+                    from app.session_turns import is_unattended_provenance
+                    turn_provenance = next(
+                        (item for item in acp_inputs if is_unattended_provenance(item)),
+                        acp_inputs[0],
+                    )
+                self._start_turn_state(owner_initiated=owner_initiated, input_provenance=turn_provenance)
                 if len(msgs) != 1:
                     self._exclude_skillcache_turn("combined_input")
                 self._hibernated = False
@@ -3734,6 +3746,7 @@ class AgentSession:
                         error,
                         tuple(msgs),
                     )
+                self._turns.sync_backend_shell_policy()
                 held = self._turns.claim_mailbox_held_after_stop()
                 try:
                     if held:

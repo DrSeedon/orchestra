@@ -674,6 +674,8 @@ class CodexBackend(JsonRpcStdioTransport):
         # #224: приватный CODEX_HOME этого агента; готовится лениво в _prepare_codex_home,
         # чтобы конструктор оставался безопасным для вызова без session id.
         self._codex_home: Path | None = None
+        self._unattended_turn: bool = False
+        self.unattended_state_file: Path | None = None
         # Digest of the managed config actually loaded by the current app-server.
         # Adopted pre-restart processes deliberately start unknown and reconnect before
         # their next idle turn, so config/context upgrades cannot leave them behind.
@@ -3135,8 +3137,10 @@ class CodexBackend(JsonRpcStdioTransport):
             sessions.mkdir(mode=0o700)
 
         policy_bin = home / "policy-bin"
-        from app.shell_policy import install_codex_policy_wrappers
+        from app.shell_policy import install_codex_policy_wrappers, sync_unattended_state_file
         install_codex_policy_wrappers(policy_bin)
+        self.unattended_state_file = home / "unattended.flag"
+        sync_unattended_state_file(self.unattended_state_file, bool(self._unattended_turn))
 
         # Подписочная авторизация: СИМЛИНК на боевой auth.json. Копия протухнет при
         # перелогине, а без него app-server не авторизуется вовсе (проверено прогоном).
@@ -3242,4 +3246,7 @@ class CodexBackend(JsonRpcStdioTransport):
         env["CODEX_HOME"] = str(self._codex_home or self._prepare_codex_home())
         policy_bin = Path(env["CODEX_HOME"]) / "policy-bin"
         env["PATH"] = f"{policy_bin}{os.pathsep}{env.get('PATH', '')}"
+        from app.shell_policy import UNATTENDED_STATE_FILE_ENV
+        if self.unattended_state_file is not None:
+            env[UNATTENDED_STATE_FILE_ENV] = str(self.unattended_state_file)
         return env

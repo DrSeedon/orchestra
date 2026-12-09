@@ -36,7 +36,11 @@ from app.events import MessageProvenance
 from app.status_policy import is_internal_telemetry_status
 from app.tasks import spawn_supervised
 from app import tg_project_channels
-from app.tg_rich_markdown import telegram_rich_fallback
+from app.tg_rich_markdown import (
+    split_utf16_entities,
+    telegram_rich_fallback,
+    truncate_utf16_entities,
+)
 from app.user_message_display import (
     add_user_message_time_prefix,
     user_message_display_content,
@@ -390,8 +394,11 @@ async def _resolve_orch(msg: types.Message) -> tuple[str | None, object | None]:
 
 # Messages arriving within DEBOUNCE_SEC of each other are batched into one agent send.
 # MEDIA_WAIT_MAX caps how long we stall for slow downloads before flushing without them.
+# MEDIA_GROUP_COALESCE_SEC buffers Telegram album items sharing (chat_id, thread_id, media_group_id)
+# into one combined turn without adding any delay to non-album messages.
 DEBOUNCE_SEC = 5
 MEDIA_WAIT_MAX = 30
+MEDIA_GROUP_COALESCE_SEC = float(os.getenv("TG_MEDIA_GROUP_COALESCE_SEC", "0.7"))
 
 from enum import Enum
 from dataclasses import dataclass, field
@@ -422,7 +429,18 @@ class _MediaToken:
     consumed: bool = False
 
 
+@dataclass
+class _MediaGroupState:
+    session: object
+    items: list = field(default_factory=list)
+    pending: int = 0
+    seq: int = 0
+    timer_task: asyncio.Task | None = None
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 _buffers: dict[str, _BufState] = {}
+_media_groups: dict[tuple[int, int | None, str], _MediaGroupState] = {}
 
 
 def _get_buf(sid: str) -> _BufState:
@@ -647,6 +665,103 @@ async def _send_to_agent(msg: types.Message, session, content: str):
     async with buf.lock:
         buf.entries.append((msg, content, None))
         await _arm_debounce(sid, buf)
+
+
+def _arm_media_group_timer(
+    key: tuple[int, int | None, str],
+    group: _MediaGroupState,
+) -> None:
+    if group.timer_task and not group.timer_task.done():
+        group.timer_task.cancel()
+    group.timer_task = spawn_supervised(
+        _flush_media_group(key, group),
+        f"коалесценция альбома {key[2]}",
+    )
+
+
+async def _flush_media_group(
+    key: tuple[int, int | None, str],
+    group: _MediaGroupState,
+) -> None:
+    current = asyncio.current_task()
+    try:
+        if MEDIA_GROUP_COALESCE_SEC > 0:
+            await asyncio.sleep(MEDIA_GROUP_COALESCE_SEC)
+        waited = 0.0
+        while group.pending > 0 and waited < MEDIA_WAIT_MAX:
+            group.ready_event.clear()
+            if group.pending <= 0:
+                break
+            remaining = max(0.05, MEDIA_WAIT_MAX - waited)
+            t0 = time.monotonic()
+            try:
+                await asyncio.wait_for(group.ready_event.wait(), timeout=min(0.5, remaining))
+            except asyncio.TimeoutError:
+                pass
+            waited += time.monotonic() - t0
+    except asyncio.CancelledError:
+        return
+
+    if group.timer_task is not current:
+        return
+    if _media_groups.get(key) is group:
+        del _media_groups[key]
+    if not group.items:
+        return
+
+    ordered = sorted(group.items, key=lambda item: (item[0], item[1]))
+    first_msg = ordered[0][2]
+    forward_prefixes = list(dict.fromkeys(item[5] for item in ordered if item[5]))
+    tags = [item[3] for item in ordered]
+    captions = [item[4] for item in ordered if item[4]]
+    prefix = "".join(forward_prefixes)
+    header = f"[album: {len(ordered)} items]\n" if len(ordered) > 1 else ""
+    body = header + "\n".join(tags)
+    if captions:
+        body += "\n" + "\n".join(captions)
+    await _send_to_agent(first_msg, group.session, f"{prefix}{body}")
+
+
+async def _handle_coalesced_media(
+    msg: types.Message,
+    session,
+    download_coro,
+    format_tag,
+) -> None:
+    """Deliver single media immediately (0 added delay) or coalesce album items by media_group_id."""
+    media_group_id = getattr(msg, "media_group_id", None)
+    if not media_group_id:
+        path = await download_coro()
+        tag = format_tag(path)
+        caption = f"\n{msg.caption}" if getattr(msg, "caption", None) else ""
+        await _send_to_agent(msg, session, f"{_forward_meta(msg)}{tag}{caption}")
+        return
+
+    key = (
+        msg.chat.id,
+        getattr(msg, "message_thread_id", None),
+        str(media_group_id),
+    )
+    group = _media_groups.get(key)
+    if group is None:
+        group = _MediaGroupState(session=session)
+        _media_groups[key] = group
+    seq = group.seq
+    group.seq += 1
+    group.pending += 1
+    group.ready_event.clear()
+    _arm_media_group_timer(key, group)
+    try:
+        path = await download_coro()
+        tag = format_tag(path)
+        caption = (getattr(msg, "caption", None) or "").strip()
+        fwd = _forward_meta(msg)
+        msg_id = int(getattr(msg, "message_id", 0) or 0)
+        group.items.append((msg_id, seq, msg, tag, caption, fwd))
+    finally:
+        group.pending = max(0, group.pending - 1)
+        if group.pending == 0:
+            group.ready_event.set()
 
 
 # Reserve an identity in the current buffer generation before the download completes.
@@ -1223,43 +1338,153 @@ def _is_platform_text_message(log: dict) -> bool:
 
 
 TG_MSG_LIMIT = 4096
+TG_MAX_INLINE_CHUNKS = int(os.getenv("TG_MAX_INLINE_CHUNKS", "8"))
+TG_MD_TEASER_MAX_CHARS = 700
 
 
 def _split_message(text: str, limit: int = TG_MSG_LIMIT) -> list[str]:
     if _utf16_len(text) <= limit:
         return [text]
-    chunks = []
-    while text:
-        if _utf16_len(text) <= limit:
-            chunks.append(text)
-            break
-        # Find a newline to cut at, but measure in UTF-16 units (TG's native encoding)
-        cut = -1
-        for i in range(min(len(text), limit) - 1, limit // 4, -1):
-            if text[i] == '\n' and _utf16_len(text[:i]) <= limit:
-                cut = i
-                break
-        if cut < 0:
-            # No good newline — binary search for the last char that fits
-            lo, hi = limit // 4, min(len(text), limit + 256)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if _utf16_len(text[:mid]) <= limit:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            cut = lo
-        chunks.append(text[:cut])
-        text = text[cut:].lstrip('\n')
-    return chunks
+    return [chunk for chunk, _ in split_utf16_entities(text, None, limit=limit)]
 
 
 def _formatted_chunks(text: str) -> list[tuple[str, list | None]]:
-    """Convert first, then enforce Telegram's limit on the final payload."""
+    """Convert first, then enforce Telegram's UTF-16 limit while preserving entities."""
     converted, entities = _md_entities(text)
-    if _utf16_len(converted) <= TG_MSG_LIMIT:
-        return [(converted, entities or None)]
-    return [(chunk, None) for chunk in _split_message(converted)]
+    return split_utf16_entities(converted, entities, limit=TG_MSG_LIMIT)
+
+
+def _safe_md_filename(prefix: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", (prefix or "response").strip()).strip("._") or "response"
+    if not clean.endswith(".md"):
+        clean = f"{clean}.md"
+    return clean[:96]
+
+
+def _build_md_teaser(
+    first_chunk: tuple[str, list | None],
+    *,
+    chunk_count: int,
+    raw_markdown: str,
+    filename: str,
+    max_chars: int = TG_MD_TEASER_MAX_CHARS,
+) -> tuple[str, list | None]:
+    """Build a concise formatted teaser + summary note for long >8-chunk responses."""
+    first_text, first_ents = first_chunk
+    teaser_body, teaser_ents = truncate_utf16_entities(first_text, first_ents, max_chars)
+    note = (
+        f"\n\n…\n📄 Полный ответ ({chunk_count} ч., {len(raw_markdown)} симв.) "
+        f"приложен файлом {filename}"
+    )
+    return f"{teaser_body}{note}", teaser_ents
+
+
+async def _tg_send_md_document(
+    chat_id: int,
+    raw_markdown: str,
+    *,
+    filename: str,
+    caption: str | None = None,
+    thread_id: int | None = None,
+    important: bool = True,
+):
+    from aiogram.types import BufferedInputFile
+
+    payload = raw_markdown.encode("utf-8")
+
+    async def _send():
+        doc = BufferedInputFile(payload, filename=filename)
+        return await bot.send_document(
+            chat_id,
+            doc,
+            caption=caption,
+            message_thread_id=thread_id,
+        )
+
+    return await _tg_call_safe(
+        chat_id,
+        _send,
+        important=important,
+        label="send_document",
+        best_effort=not important,
+        optional_kind="file" if not important else None,
+    )
+
+
+async def _send_formatted_response(
+    chat_id: int,
+    raw_text: str,
+    thread_id: int | None = None,
+    *,
+    orch_name: str | None = None,
+    important: bool = True,
+    raw_markdown: str | None = None,
+    filename_prefix: str = "response",
+    telemetry_key_prefix: tuple | None = None,
+) -> dict:
+    """Send formatted chunks inline when <= TG_MAX_INLINE_CHUNKS, else teaser + .md document."""
+    chunks = list(_formatted_chunks(raw_text))
+    if len(chunks) <= TG_MAX_INLINE_CHUNKS:
+        for chunk_no, (converted, aio_ents) in enumerate(chunks):
+            extra = (
+                {"telemetry_key": (*telemetry_key_prefix, chunk_no)}
+                if telemetry_key_prefix is not None
+                else {}
+            )
+            await _tg_send_safe(
+                chat_id,
+                converted,
+                thread_id,
+                entities=aio_ents,
+                important=important,
+                **extra,
+            )
+            if orch_name:
+                await _mirror_send(
+                    orch_name,
+                    converted,
+                    entities=aio_ents,
+                    important=important,
+                )
+        return {"mode": "inline", "chunks": len(chunks)}
+
+    md_body = raw_markdown if raw_markdown is not None else raw_text.removeprefix("💬\n")
+    filename = _safe_md_filename(filename_prefix)
+    teaser_text, teaser_ents = _build_md_teaser(
+        chunks[0],
+        chunk_count=len(chunks),
+        raw_markdown=md_body,
+        filename=filename,
+    )
+    extra = (
+        {"telemetry_key": (*telemetry_key_prefix, 0)}
+        if telemetry_key_prefix is not None
+        else {}
+    )
+    await _tg_send_safe(
+        chat_id,
+        teaser_text,
+        thread_id,
+        entities=teaser_ents,
+        important=important,
+        **extra,
+    )
+    if orch_name:
+        await _mirror_send(
+            orch_name,
+            teaser_text,
+            entities=teaser_ents,
+            important=important,
+        )
+    await _tg_send_md_document(
+        chat_id,
+        md_body,
+        filename=filename,
+        caption=f"📄 Полный ответ ({len(chunks)} ч.)",
+        thread_id=thread_id,
+        important=important,
+    )
+    return {"mode": "document", "chunks": len(chunks), "filename": filename}
 
 
 _TG_GROUP_INTERVAL = 1.05
@@ -3985,14 +4210,15 @@ async def stream_logs(orch_name: str, thread_id: int):
                         await _update_progress(turn, thread_id, orch_name, force=True)
                         turn.new_block()
                         raw_text = f"💬\n{c}"
-                        for converted, aio_ents in _formatted_chunks(raw_text):
-                            await _tg_send_safe(
-                                config["group_id"], converted, thread_id,
-                                entities=aio_ents, important=True,
-                            )
-                            await _mirror_send(
-                                orch_name, converted, entities=aio_ents, important=True,
-                            )
+                        await _send_formatted_response(
+                            config["group_id"],
+                            raw_text,
+                            thread_id,
+                            orch_name=orch_name,
+                            important=True,
+                            raw_markdown=c,
+                            filename_prefix=f"{orch_name}_response_{log['id']}",
+                        )
                         continue
                     elif t == "tool":
                         if log.get("tool_name") == TG_NOTIFY_TOOL:
@@ -4155,29 +4381,40 @@ async def stream_logs(orch_name: str, thread_id: int):
                     # Якорь идёт по НАДЁЖНОЙ полосе: это единственная отметка «ход
                     # окончен», и потерять её значит вернуть исходную жалобу.
                     is_important = is_anchor or t in ("text", "error", "user_message")
-                    for chunk_no, (converted, aio_ents) in enumerate(
-                        _formatted_chunks(text) if text else []
-                    ):
-                        await _tg_send_safe(
-                            config["group_id"], converted, thread_id,
-                            entities=aio_ents, important=is_important,
-                            # Своя строка журнала — своё сообщение: по общему ключу
-                            # ("send_message", топик) очередь схлопывала РАЗНЫЕ тексты
-                            # в последний, и из трёх `subagent_end` веера юзер видел
-                            # один. Повтор той же строки (откат курсора) по-прежнему
-                            # схлопывается — ключ у неё тот же.
-                            telemetry_key=("stream", thread_id, log["id"], chunk_no),
+                    if text and not is_anchor:
+                        await _send_formatted_response(
+                            config["group_id"],
+                            text,
+                            thread_id,
+                            orch_name=orch_name,
+                            important=is_important,
+                            raw_markdown=text,
+                            filename_prefix=f"{orch_name}_{t}_{log['id']}",
+                            telemetry_key_prefix=("stream", thread_id, log["id"]),
                         )
-                        if is_anchor:
+                    elif text:
+                        for chunk_no, (converted, aio_ents) in enumerate(
+                            _formatted_chunks(text)
+                        ):
+                            await _tg_send_safe(
+                                config["group_id"], converted, thread_id,
+                                entities=aio_ents, important=is_important,
+                                # Своя строка журнала — своё сообщение: по общему ключу
+                                # ("send_message", топик) очередь схлопывала РАЗНЫЕ тексты
+                                # в последний, и из трёх `subagent_end` веера юзер видел
+                                # один. Повтор той же строки (откат курсора) по-прежнему
+                                # схлопывается — ключ у неё тот же.
+                                telemetry_key=("stream", thread_id, log["id"], chunk_no),
+                            )
                             # Отмечаем СРАЗУ после доставки якоря, до зеркала: всё, что
                             # идёт следом по этой же строке, может упасть и откатить
                             # курсор — тогда строка переиграется с уже ушедшим якорем.
                             _anchor_sent_for = log["id"]
                             turn = _TurnState()
-                        await _mirror_send(
-                            orch_name, converted, entities=aio_ents,
-                            important=is_important,
-                        )
+                            await _mirror_send(
+                                orch_name, converted, entities=aio_ents,
+                                important=is_important,
+                            )
                     if _pending_turn_end_mention:
                         # Отдельным сообщением, а не хвостом к ⚡: status идёт по
                         # косметической полосе (important=False) и может быть дропнут,
@@ -5040,10 +5277,16 @@ async def handle_photo(msg: types.Message):
     if not session:
         return
 
-    path = await _download_file(msg.photo[-1].file_id, _media_name("photo", ".jpg", msg), msg.photo[-1].file_unique_id)
-    caption = f"\n{msg.caption}" if msg.caption else ""
-    tag = f"[photo: {path}]" if path else "[photo: file too large]"
-    await _send_to_agent(msg, session, f"{_forward_meta(msg)}{tag}{caption}")
+    await _handle_coalesced_media(
+        msg,
+        session,
+        lambda: _download_file(
+            msg.photo[-1].file_id,
+            _media_name("photo", ".jpg", msg),
+            msg.photo[-1].file_unique_id,
+        ),
+        lambda path: f"[photo: {path}]" if path else "[photo: file too large]",
+    )
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.document)
@@ -5054,10 +5297,16 @@ async def handle_document(msg: types.Message):
 
     doc = msg.document
     ext = os.path.splitext(doc.file_name or "file")[1] or ".bin"
-    path = await _download_file(doc.file_id, doc.file_name or _media_name("doc", ext, msg), doc.file_unique_id)
-    caption = f"\n{msg.caption}" if msg.caption else ""
-    tag = f"[file: {path} | {doc.file_name}]" if path else f"[file: too large | {doc.file_name}]"
-    await _send_to_agent(msg, session, f"{_forward_meta(msg)}{tag}{caption}")
+    await _handle_coalesced_media(
+        msg,
+        session,
+        lambda: _download_file(
+            doc.file_id,
+            doc.file_name or _media_name("doc", ext, msg),
+            doc.file_unique_id,
+        ),
+        lambda path: f"[file: {path} | {doc.file_name}]" if path else f"[file: too large | {doc.file_name}]",
+    )
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.video)
@@ -5066,10 +5315,16 @@ async def handle_video(msg: types.Message):
     if not session:
         return
 
-    path = await _download_file(msg.video.file_id, msg.video.file_name or _media_name("video", ".mp4", msg), msg.video.file_unique_id)
-    caption = f"\n{msg.caption}" if msg.caption else ""
-    tag = f"[video: {path}]" if path else "[video: file too large]"
-    await _send_to_agent(msg, session, f"{_forward_meta(msg)}{tag}{caption}")
+    await _handle_coalesced_media(
+        msg,
+        session,
+        lambda: _download_file(
+            msg.video.file_id,
+            msg.video.file_name or _media_name("video", ".mp4", msg),
+            msg.video.file_unique_id,
+        ),
+        lambda path: f"[video: {path}]" if path else "[video: file too large]",
+    )
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.audio)
@@ -5079,13 +5334,20 @@ async def handle_audio(msg: types.Message):
         return
 
     name = msg.audio.file_name or _media_name("audio", ".mp3", msg)
-    path = await _download_file(msg.audio.file_id, name, msg.audio.file_unique_id)
-    caption = f"\n{msg.caption}" if msg.caption else ""
-    if path and supports_native_audio_input(session):
-        tag = format_native_voice_tag(path, getattr(msg.audio, "duration", None), source="audio", filename=name)
-    else:
-        tag = f"[audio: {path} | {name}]" if path else f"[audio: too large | {name}]"
-    await _send_to_agent(msg, session, f"{_forward_meta(msg)}{tag}{caption}")
+
+    def _audio_tag(path: str | None) -> str:
+        if path and supports_native_audio_input(session):
+            return format_native_voice_tag(
+                path, getattr(msg.audio, "duration", None), source="audio", filename=name,
+            )
+        return f"[audio: {path} | {name}]" if path else f"[audio: too large | {name}]"
+
+    await _handle_coalesced_media(
+        msg,
+        session,
+        lambda: _download_file(msg.audio.file_id, name, msg.audio.file_unique_id),
+        _audio_tag,
+    )
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.sticker)
