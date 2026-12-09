@@ -2411,6 +2411,122 @@ class TestParentStrategyAcrossRepos:
         assert _crosses_repo_boundary(str(tmp_path / "nope"), str(tmp_path / "also-nope")) is False
 
 
+class TestV1399TargetDirtyOverlapAndCherryPick:
+    def test_target_dirty_overlap_helper_cases(self, git_repo, wt_root):
+        from app.workspace import _target_dirty_overlap, create_worktree
+
+        wt = create_worktree(str(git_repo), "overlap-helper", base_branch="main")
+        (Path(wt.path) / "pkg").mkdir()
+        (Path(wt.path) / "pkg/mod.py").write_text("x = 1\n")
+        subprocess.run(["git", "add", "."], cwd=wt.path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add mod"], cwd=wt.path, check=True, capture_output=True)
+        target_head = subprocess.run(
+            ["git", "rev-parse", "main"], cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        worker_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=wt.path, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+
+        # Clean target
+        assert _target_dirty_overlap(git_repo, target_head, worker_head) == {
+            "overlapping": [], "unrelated_count": 0,
+        }
+
+        # Unrelated dirty file (and similar-prefix dir that is NOT a parent/child)
+        (git_repo / "README.md").write_text("dirty\n")
+        (git_repo / "pkg_other").mkdir()
+        (git_repo / "pkg_other/x.py").write_text("other\n")
+        assert _target_dirty_overlap(git_repo, target_head, worker_head) == {
+            "overlapping": [], "unrelated_count": 2,
+        }
+
+        # File-vs-dir prefix collision (`pkg` file vs `pkg/mod.py`)
+        (git_repo / "pkg").write_text("blocking file\n")
+        res = _target_dirty_overlap(git_repo, target_head, worker_head)
+        assert res["overlapping"] == ["pkg"]
+        assert res["unrelated_count"] == 2
+
+    def test_unrelated_histories_merges_with_dirty_main_and_cleans_temp_worktree(self, git_repo, wt_root):
+        from app.workspace import create_worktree, merge_worktree_to_main
+
+        wt = create_worktree(str(git_repo), "orphan-ok", base_branch="main")
+        subprocess.run(["git", "checkout", "--orphan", "orphan-branch"], cwd=wt.path, check=True, capture_output=True)
+        subprocess.run(["git", "rm", "-rf", "."], cwd=wt.path, check=True, capture_output=True)
+        (Path(wt.path) / "orphan.txt").write_text("from orphan\n")
+        subprocess.run(["git", "add", "orphan.txt"], cwd=wt.path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "V-1399: orphan commit"], cwd=wt.path, check=True, capture_output=True)
+
+        # Unrelated staged + unstaged dirty file in main
+        (git_repo / "README.md").write_text("staged-main\n")
+        subprocess.run(["git", "add", "README.md"], cwd=git_repo, check=True, capture_output=True)
+        (git_repo / "README.md").write_text("unstaged-main\n")
+        status_before = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all", "-z"],
+            cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout
+        wt_paths_before = [
+            line for line in subprocess.run(
+                ["git", "worktree", "list", "--porcelain"],
+                cwd=git_repo, text=True, capture_output=True, check=True,
+            ).stdout.splitlines()
+            if line.startswith("worktree ")
+        ]
+
+        res = merge_worktree_to_main(wt.path, str(git_repo), target_branch="main")
+        assert res["ok"] is True, res
+        assert res["strategy"] == "cherry-pick"
+        assert (git_repo / "orphan.txt").read_text() == "from orphan\n"
+        assert (git_repo / "README.md").read_text() == "unstaged-main\n"
+        assert subprocess.run(
+            ["git", "show", ":README.md"], cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout == "staged-main\n"
+        assert subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all", "-z"],
+            cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout == status_before
+        # Temp detached worktree was cleaned up
+        wt_paths_after = [
+            line for line in subprocess.run(
+                ["git", "worktree", "list", "--porcelain"],
+                cwd=git_repo, text=True, capture_output=True, check=True,
+            ).stdout.splitlines()
+            if line.startswith("worktree ")
+        ]
+        assert wt_paths_after == wt_paths_before
+
+    def test_unrelated_histories_refuses_overlapping_dirty_main_and_cleans_temp_worktree(self, git_repo, wt_root):
+        from app.workspace import create_worktree, merge_worktree_to_main
+
+        wt = create_worktree(str(git_repo), "orphan-overlap", base_branch="main")
+        subprocess.run(["git", "checkout", "--orphan", "orphan-overlap-branch"], cwd=wt.path, check=True, capture_output=True)
+        subprocess.run(["git", "rm", "-rf", "."], cwd=wt.path, check=True, capture_output=True)
+        (Path(wt.path) / "clash.txt").write_text("from orphan\n")
+        subprocess.run(["git", "add", "clash.txt"], cwd=wt.path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "V-1399: orphan clash"], cwd=wt.path, check=True, capture_output=True)
+
+        (git_repo / "clash.txt").write_text("do not touch\n")
+        head_before = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+        wt_list_before = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout
+
+        res = merge_worktree_to_main(wt.path, str(git_repo), target_branch="main")
+        assert res["ok"] is False
+        assert res["code"] == "TARGET_DIRTY"
+        assert "clash.txt" in res["error"]
+        assert (git_repo / "clash.txt").read_text() == "do not touch\n"
+        assert subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout.strip() == head_before
+        assert subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=git_repo, text=True, capture_output=True, check=True,
+        ).stdout == wt_list_before
+
+
 def test_git_cmd_text_output_survives_bytes_that_are_not_utf8(tmp_path):
     """24.09.2026: `git merge --squash` printed a diffstat path cut mid-character, strict
     decoding raised after the squash was staged, and the merge was left UNKNOWN."""

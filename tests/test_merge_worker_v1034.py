@@ -336,3 +336,247 @@ def test_compact_gate_error_does_not_echo_logs(code):
     assert compact.isError
     assert 'RAW_OUTPUT' not in compact.model_dump_json()
     assert compact.structuredContent['result']['error']['code'] == code
+
+
+def test_non_overlapping_mixed_dirty_unicode_spaces_and_nested_dirs(git_repo, wt_root):
+    """V-1399: staged, unstaged, staged+unstaged, untracked (nested/spaces/unicode) survive byte-for-byte."""
+    from app.workspace import merge_worktree_to_main
+
+    # Seed extra tracked files so we can exercise all dirty states simultaneously.
+    (git_repo / 'nested dir').mkdir()
+    (git_repo / 'nested dir/staged only.txt').write_text('orig-s\n')
+    (git_repo / 'nested dir/unstaged only.txt').write_text('orig-u\n')
+    (git_repo / 'nested dir/both привіт.txt').write_text('orig-b\n')
+    git(git_repo, 'add', '.')
+    git(git_repo, 'commit', '-m', 'seed tracked files')
+
+    wt = worker(git_repo, wt_root, 'landed dir/новый файл.txt')
+
+    # Dirty main in every non-overlapping way
+    s_file = git_repo / 'nested dir/staged only.txt'
+    u_file = git_repo / 'nested dir/unstaged only.txt'
+    b_file = git_repo / 'nested dir/both привіт.txt'
+    untracked_file = git_repo / 'deep/sub dir/заметка 1.txt'
+    staged_new = git_repo / 'staged new file.txt'
+
+    s_file.write_text('staged-bytes\n')
+    git(git_repo, 'add', 'nested dir/staged only.txt')
+
+    u_file.write_text('unstaged-bytes\n')
+
+    b_file.write_text('both-staged\n')
+    git(git_repo, 'add', 'nested dir/both привіт.txt')
+    b_file.write_text('both-unstaged\n')
+
+    staged_new.write_text('brand-new-staged\n')
+    git(git_repo, 'add', 'staged new file.txt')
+
+    untracked_file.parent.mkdir(parents=True)
+    untracked_file.write_text('private untracked\n')
+
+    status_before = git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z')
+    idx_s_before = git(git_repo, 'show', ':nested dir/staged only.txt')
+    idx_b_before = git(git_repo, 'show', ':nested dir/both привіт.txt')
+    idx_new_before = git(git_repo, 'show', ':staged new file.txt')
+
+    result = merge_worktree_to_main(wt.path, str(git_repo))
+    assert result['ok'], result
+    assert result['target_unrelated_dirty_count'] == 5
+    assert git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z') == status_before
+    assert git(git_repo, 'show', ':nested dir/staged only.txt') == idx_s_before
+    assert git(git_repo, 'show', ':nested dir/both привіт.txt') == idx_b_before
+    assert git(git_repo, 'show', ':staged new file.txt') == idx_new_before
+    assert s_file.read_text() == 'staged-bytes\n'
+    assert u_file.read_text() == 'unstaged-bytes\n'
+    assert b_file.read_text() == 'both-unstaged\n'
+    assert staged_new.read_text() == 'brand-new-staged\n'
+    assert untracked_file.read_text() == 'private untracked\n'
+    assert (git_repo / 'landed dir/новый файл.txt').read_text() == 'feature\n'
+    assert git(git_repo, 'show', 'HEAD:landed dir/новый файл.txt') == 'feature\n'
+    assert git(git_repo, 'show', 'HEAD:nested dir/staged only.txt') == 'orig-s\n'
+    assert 'staged new file.txt' not in git(git_repo, 'ls-tree', '-r', '--name-only', 'HEAD')
+
+
+def test_overlapping_dir_under_file_refused_with_target_dirty(git_repo, wt_root):
+    """V-1399: worker adds file `dir` while target has untracked `dir/child.txt` -> TARGET_DIRTY."""
+    from app.merge_operations import normalize_merge_result
+    from app.workspace import merge_worktree_to_main
+
+    wt = worker(git_repo, wt_root, 'dir')
+    (git_repo / 'dir').mkdir()
+    (git_repo / 'dir/child.txt').write_text('keep me\n')
+    before = git(git_repo, 'rev-parse', 'HEAD')
+    status_before = git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z')
+
+    result = merge_worktree_to_main(wt.path, str(git_repo))
+    assert not result['ok']
+    assert result['code'] == 'TARGET_DIRTY'
+    assert 'dir/child.txt' in result['error']
+    assert git(git_repo, 'rev-parse', 'HEAD') == before
+    assert git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z') == status_before
+    assert (git_repo / 'dir/child.txt').read_text() == 'keep me\n'
+
+    normalized = normalize_merge_result('op-dir', result, {'target': 'main'})
+    assert normalized['operation_state'] == 'FAILED'
+    assert normalized['error']['details']['overlapping_paths'] == ['dir/child.txt']
+    assert normalized['next_action']['code'] == 'CLEAN_TARGET_THEN_NEW_OPERATION'
+
+
+def test_worker_deletes_file_while_main_has_unrelated_dirty_file(git_repo, wt_root):
+    """V-1399: worker deletes a tracked file while main has unrelated staged+unstaged changes."""
+    from app.workspace import create_worktree, merge_worktree_to_main
+
+    (git_repo / 'obsolete.txt').write_text('remove me\n')
+    git(git_repo, 'add', 'obsolete.txt')
+    git(git_repo, 'commit', '-m', 'add obsolete')
+
+    wt = create_worktree(str(git_repo), 'deleter', base_branch='main')
+    git(wt.path, 'rm', 'obsolete.txt')
+    git(wt.path, 'commit', '-m', 'V-1399: remove obsolete file')
+
+    readme = git_repo / 'README.md'
+    readme.write_text('staged-readme\n')
+    git(git_repo, 'add', 'README.md')
+    readme.write_text('unstaged-readme\n')
+    status_before = git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z')
+
+    result = merge_worktree_to_main(wt.path, str(git_repo))
+    assert result['ok'], result
+    assert not (git_repo / 'obsolete.txt').exists()
+    assert 'obsolete.txt' not in git(git_repo, 'ls-tree', '-r', '--name-only', 'HEAD').splitlines()
+    assert git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z') == status_before
+    assert git(git_repo, 'show', ':README.md') == 'staged-readme\n'
+    assert readme.read_text() == 'unstaged-readme\n'
+
+
+def test_owner_none_merges_via_plumbing_when_main_checkout_dirty_on_other_branch(git_repo, wt_root):
+    """V-1399: Case A (owner is None) updates target ref without touching dirty primary checkout."""
+    from app.workspace import create_worktree, merge_worktree_to_main, wip_readiness
+
+    git(git_repo, 'branch', 'release/v2')
+    wt = create_worktree(str(git_repo), 'rel-worker', base_branch='release/v2')
+    (Path(wt.path) / 'feature.txt').write_text('release work\n')
+    git(wt.path, 'add', 'feature.txt')
+    git(wt.path, 'commit', '-m', 'V-1399: release work')
+
+    # Dirty primary checkout (on `main`) EVEN with the same filename `feature.txt` + staged README
+    (git_repo / 'feature.txt').write_text('dirty on main\n')
+    (git_repo / 'README.md').write_text('staged on main\n')
+    git(git_repo, 'add', 'README.md')
+    main_head_before = git(git_repo, 'rev-parse', 'main')
+    status_before = git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z')
+
+    readiness = wip_readiness(wt.path, 'release/v2', 'idle', {'uncommitted': []})
+    assert readiness['target_dirty'] is False
+    assert readiness['target_unrelated_dirty_count'] == 0
+    assert 'CLEAN_TARGET_THEN_NEW_OPERATION' not in readiness['recovery_codes']
+
+    result = merge_worktree_to_main(wt.path, str(git_repo), target_branch='release/v2')
+    assert result['ok'], result
+    assert git(git_repo, 'symbolic-ref', '--short', 'HEAD').strip() == 'main'
+    assert git(git_repo, 'rev-parse', 'main') == main_head_before
+    assert git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z') == status_before
+    assert (git_repo / 'feature.txt').read_text() == 'dirty on main\n'
+    assert git(git_repo, 'show', 'release/v2:feature.txt') == 'release work\n'
+
+
+def test_pre_commit_hook_uses_core_hooks_path_and_isolated_index(git_repo, wt_root):
+    """V-1399: pre-commit via core.hooksPath sees only expected_tree diff and preserves dirty main on failure."""
+    from app.workspace import merge_worktree_to_main
+
+    wt = worker(git_repo, wt_root)
+    readme = git_repo / 'README.md'
+    readme.write_text('unrelated staged\n')
+    git(git_repo, 'add', 'README.md')
+    readme.write_text('unrelated unstaged\n')
+    (git_repo / 'scratch.txt').write_text('untracked\n')
+
+    hooks_dir = git_repo / 'custom-hooks'
+    hooks_dir.mkdir()
+    observed = git_repo / '.git/hook-observed.txt'
+    hook = hooks_dir / 'pre-commit'
+    hook.write_text(
+        '#!/bin/sh\n'
+        f'git diff --cached --name-only > "{observed}"\n'
+        'echo "custom hook blocked" >&2\n'
+        'exit 1\n'
+    )
+    hook.chmod(0o755)
+    git(git_repo, 'config', 'core.hooksPath', 'custom-hooks')
+    # Add custom-hooks to .git/info/exclude so it stays invisible to git status
+    with (git_repo / '.git/info/exclude').open('a') as f:
+        f.write('\ncustom-hooks/\n')
+
+    before = git(git_repo, 'rev-parse', 'HEAD')
+    status_before = git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z')
+
+    result = merge_worktree_to_main(wt.path, str(git_repo))
+    assert result['ok'] is False
+    assert result['state'] == 'failed'
+    assert result['commit_point'] == 'rolled_back'
+    assert 'custom hook blocked' in result['error']
+    assert observed.read_text().strip().splitlines() == ['feature.txt']
+    assert git(git_repo, 'rev-parse', 'HEAD') == before
+    assert git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z') == status_before
+    assert git(git_repo, 'show', ':README.md') == 'unrelated staged\n'
+    assert readme.read_text() == 'unrelated unstaged\n'
+    assert (git_repo / 'scratch.txt').read_text() == 'untracked\n'
+    assert not (git_repo / 'feature.txt').exists()
+
+
+def test_update_ref_failure_rolls_back_read_tree_and_preserves_dirty_main(git_repo, wt_root, monkeypatch):
+    """V-1399: if atomic update-ref fails after read-tree -m -u, rollback restores exact pre-merge state."""
+    import app.workspace as workspace
+    from app.workspace import merge_worktree_to_main
+
+    wt = worker(git_repo, wt_root)
+    readme = git_repo / 'README.md'
+    readme.write_text('staged\n')
+    git(git_repo, 'add', 'README.md')
+    readme.write_text('unstaged\n')
+    (git_repo / 'notes.txt').write_text('untracked\n')
+
+    before = git(git_repo, 'rev-parse', 'HEAD')
+    status_before = git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z')
+    real_git = workspace._git_cmd
+    update_ref_seen = []
+
+    def fail_update_ref(args, **kwargs):
+        if args[:2] == ['git', 'update-ref']:
+            update_ref_seen.append(list(args))
+            return subprocess.CompletedProcess(args, 1, '', 'fatal: concurrent ref update')
+        return real_git(args, **kwargs)
+
+    monkeypatch.setattr(workspace, '_git_cmd', fail_update_ref)
+    result = merge_worktree_to_main(wt.path, str(git_repo))
+    assert update_ref_seen
+    assert result['ok'] is False
+    assert result['state'] == 'failed'
+    assert result['commit_point'] == 'rolled_back'
+    assert 'concurrent ref update' in result['error']
+    assert git(git_repo, 'rev-parse', 'HEAD') == before
+    assert git(git_repo, 'status', '--porcelain', '--untracked-files=all', '-z') == status_before
+    assert git(git_repo, 'show', ':README.md') == 'staged\n'
+    assert readme.read_text() == 'unstaged\n'
+    assert (git_repo / 'notes.txt').read_text() == 'untracked\n'
+    assert not (git_repo / 'feature.txt').exists()
+
+
+def test_wip_readiness_non_overlapping_vs_overlapping_dirty_main(git_repo, wt_root):
+    """V-1399: wip_readiness ignores unrelated dirty files and flags only overlapping ones."""
+    from app.workspace import wip_readiness
+
+    wt = worker(git_repo, wt_root, 'feature.txt')
+    (git_repo / 'README.md').write_text('unrelated edit\n')
+    (git_repo / 'extra.txt').write_text('unrelated untracked\n')
+
+    non_overlap = wip_readiness(wt.path, 'main', 'idle', {'uncommitted': []})
+    assert non_overlap['target_dirty'] is False
+    assert non_overlap['target_unrelated_dirty_count'] == 2
+    assert 'CLEAN_TARGET_THEN_NEW_OPERATION' not in non_overlap['recovery_codes']
+
+    (git_repo / 'feature.txt').write_text('conflicting untracked\n')
+    overlap = wip_readiness(wt.path, 'main', 'idle', {'uncommitted': []})
+    assert overlap['target_dirty'] is True
+    assert overlap['target_unrelated_dirty_count'] == 2
+    assert 'CLEAN_TARGET_THEN_NEW_OPERATION' in overlap['recovery_codes']

@@ -1518,3 +1518,72 @@ def test_resolve_http_route_reports_refusal_and_success(merge_db, monkeypatch):
     assert empty.json()["error"]["code"] == "RESOLUTION_REASON_REQUIRED"
     assert ok.status_code == 200
     assert ok.json()["result"]["resolution"]["actor"] == "orchestrator"
+
+
+def test_normalize_preserves_target_unrelated_dirty_count_and_overlapping_paths():
+    import app.merge_operations as operations
+
+    request = operations.normalize_request(name="worker", scope="/scope", target="main")
+
+    # 1. Successful merge with non-overlapping dirty files in target
+    ok_res = operations.normalize_merge_result("op-ok", {
+        "ok": True,
+        "state": "merged",
+        "commit_point": "target_committed",
+        "target_branch": "main",
+        "target_before": "a" * 40,
+        "target_after": "b" * 40,
+        "worker_branch": "task-42/worker",
+        "worker_head": "c" * 40,
+        "conflicts": [],
+        "commits_merged": 1,
+        "target_unrelated_dirty_count": 3,
+        "lifecycle_status": {"ok": True},
+        "rag_backfill_status": "accepted",
+    }, request)
+    assert ok_res["operation_state"] == "SUCCEEDED"
+    assert ok_res["git"]["target_unrelated_dirty_count"] == 3
+
+    # 2. Pre-snapshot TARGET_DIRTY refusal preserves overlapping_paths and unrelated count
+    dirty_res = operations.normalize_merge_result("op-dirty", {
+        "ok": False,
+        "state": "failed",
+        "commit_point": "not_reached",
+        "code": "TARGET_DIRTY",
+        "overlapping_paths": ["app/workspace.py"],
+        "target_unrelated_dirty_count": 2,
+        "error": "target working tree is dirty at '/repo' (1 file(s): app/workspace.py) — commit or discard first",
+        "target_branch": "main",
+        "worker_branch": "task-42/worker",
+        "worker_head": "c" * 40,
+        "conflicts": [],
+    }, request)
+    assert dirty_res["operation_state"] == "FAILED"
+    assert dirty_res["git"]["status"] == "DIRTY"
+    assert dirty_res["git"]["target_unrelated_dirty_count"] == 2
+    assert dirty_res["error"]["code"] == "TARGET_DIRTY"
+    assert dirty_res["error"]["details"]["overlapping_paths"] == ["app/workspace.py"]
+    assert dirty_res["error"]["details"]["target_unrelated_dirty_count"] == 2
+    assert dirty_res["next_action"]["code"] == "CLEAN_TARGET_THEN_NEW_OPERATION"
+
+    # 3. Post-snapshot unchanged-target dirty refusal also preserves details and CLEAN_TARGET action
+    snapshot_dirty = operations.normalize_merge_result("op-dirty-snap", {
+        "ok": False,
+        "state": "failed",
+        "commit_point": "not_reached",
+        "code": "TARGET_DIRTY",
+        "overlapping_paths": ["app/workspace.py"],
+        "target_unrelated_dirty_count": 4,
+        "error": "target working tree is dirty at '/repo' (1 file(s): app/workspace.py) — commit or discard first",
+        "target_branch": "main",
+        "target_before": "a" * 40,
+        "target_after": "a" * 40,
+        "worker_branch": "task-42/worker",
+        "worker_head": "c" * 40,
+        "conflicts": [],
+    }, request)
+    assert snapshot_dirty["operation_state"] == "FAILED"
+    assert snapshot_dirty["git"]["target_unrelated_dirty_count"] == 4
+    assert snapshot_dirty["error"]["details"]["overlapping_paths"] == ["app/workspace.py"]
+    assert snapshot_dirty["error"]["details"]["target_unrelated_dirty_count"] == 4
+    assert snapshot_dirty["next_action"]["code"] == "CLEAN_TARGET_THEN_NEW_OPERATION"

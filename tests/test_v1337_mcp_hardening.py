@@ -124,17 +124,46 @@ async def test_wip_no_review_uses_checkout_and_offloads_git(tmp_path, monkeypatc
         assert threading.get_ident() != main_thread and 0 < kwargs["timeout"] <= 5
         return run(*args, **kwargs)
     monkeypatch.setattr(subprocess, "run", bounded)
-    for dirty in (False, True):
-        if dirty:
-            (repo / "target-only").touch()
-            (wt / "worker-only").touch()
-        result = await sessions.session_wip("w", "s")
-        r = result["readiness"]
-        assert result["worker_head"] == r["worker_head"] == r["target_head"] == head
-        assert r["worker_status"] == "waiting"
-        assert r["worker_dirty"] is dirty and r["target_dirty"] is dirty
-        assert "FINISH_WAIT_THEN_NEW_OPERATION" in r["recovery_codes"]
-        assert ("CLEAN_TARGET_THEN_NEW_OPERATION" in r["recovery_codes"]) == dirty
+    # 1. Clean target & worker
+    result = await sessions.session_wip("w", "s")
+    r = result["readiness"]
+    assert result["worker_head"] == r["worker_head"] == r["target_head"] == head
+    assert r["worker_status"] == "waiting"
+    assert r["worker_dirty"] is False and r["target_dirty"] is False
+    assert r["target_unrelated_dirty_count"] == 0
+    assert "FINISH_WAIT_THEN_NEW_OPERATION" in r["recovery_codes"]
+    assert "CLEAN_TARGET_THEN_NEW_OPERATION" not in r["recovery_codes"]
+
+    # 2. Non-overlapping dirty file in target does NOT flag target_dirty
+    (repo / "target-only").touch()
+    (wt / "worker-only").touch()
+    result = await sessions.session_wip("w", "s")
+    r = result["readiness"]
+    assert r["worker_dirty"] is True and r["target_dirty"] is False
+    assert r["target_unrelated_dirty_count"] == 1
+    assert "COMMIT_WORKER_THEN_NEW_OPERATION" in r["recovery_codes"]
+    assert "CLEAN_TARGET_THEN_NEW_OPERATION" not in r["recovery_codes"]
+
+    # 3. Overlapping dirty file in target DOES flag target_dirty + CLEAN_TARGET_THEN_NEW_OPERATION
+    (wt / "worker-only").unlink()
+    (wt / "overlap.txt").write_text("worker change\n")
+    run(["git", "-C", str(wt), "add", "overlap.txt"], text=True, capture_output=True, check=True)
+    run(
+        ["git", "-C", str(wt), "-c", "user.name=test", "-c", "user.email=t@example.org",
+         "commit", "-m", "worker overlap"],
+        text=True, capture_output=True, check=True,
+    )
+    worker_head = run(
+        ["git", "-C", str(wt), "rev-parse", "HEAD"], text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    (repo / "overlap.txt").write_text("target dirty\n")
+    result = await sessions.session_wip("w", "s")
+    r = result["readiness"]
+    assert result["worker_head"] == r["worker_head"] == worker_head
+    assert r["target_head"] == head
+    assert r["worker_dirty"] is False and r["target_dirty"] is True
+    assert r["target_unrelated_dirty_count"] == 1
+    assert "CLEAN_TARGET_THEN_NEW_OPERATION" in r["recovery_codes"]
 
 
 @pytest.mark.asyncio
@@ -217,6 +246,7 @@ async def test_git_timeout_preserves_unknown_dirty_state(monkeypatch, tmp_path):
     assert result["error"]
     readiness = result["readiness"]
     assert readiness["worker_dirty"] is readiness["target_dirty"] is None
+    assert readiness["target_unrelated_dirty_count"] is None
     assert readiness["worker_head"] is readiness["target_head"] is None
     assert "RECHECK_WIP" in readiness["recovery_codes"]
 

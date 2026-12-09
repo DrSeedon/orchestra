@@ -13,7 +13,7 @@ import subprocess
 import time
 import tempfile
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 WORKTREE_ROOT = Path(__file__).parent.parent / "worktrees"
 WORKFLOW_RUN_ROOT = Path(__file__).parent.parent / "data" / "workflow-runs"
-_merge_index: ContextVar[dict | None] = ContextVar("merge_index", default=None)
 _wip_deadline: ContextVar[float | None] = ContextVar("wip_deadline", default=None)
 
 
@@ -175,11 +174,6 @@ def _git_cmd(args: list[str], **kwargs) -> subprocess.CompletedProcess:
         if remaining <= 0:
             raise TimeoutError("WIP inspection deadline exceeded")
         kwargs["timeout"] = min(5, remaining, kwargs.get("timeout", 5))
-    index = _merge_index.get()
-    if index and Path(kwargs.get("cwd") or ".").resolve() == index["worktree"]:
-        env = {**(kwargs.get("env") or os.environ)}
-        env.setdefault("GIT_INDEX_FILE", index["path"])
-        kwargs["env"] = env
     agent_uid = os.environ.get("ORCHESTRA_AGENT_UID")
     if agent_uid:
         import shutil as _sh
@@ -203,21 +197,28 @@ def _worktree_status(path: str | Path, *, nul: bool = False) -> subprocess.Compl
     result = _git_cmd(args, cwd=str(path), capture_output=True, text=True)
     if result.returncode != 0:
         return result
-    if _wip_deadline.get() is None or nul:
+    if _wip_deadline.get() is None:
         result.stdout = private_folder.filter_worktree_status(path, result.stdout, nul=nul)
         return result
 
     # The shared-private filter normally shells out to resolve the main checkout.
-    # Use the deadline-aware Git runner for this read-only porcelain (non-NUL) path.
+    # Use the deadline-aware Git runner for this read-only porcelain path.
     marker = f"?? {private_folder.PRIVATE_REL}"
-    lines = result.stdout.splitlines(keepends=True)
-    if any(line.rstrip("\n") == marker for line in lines):
+    separator = "\0" if nul else "\n"
+    if marker in result.stdout.split(separator):
         checkout = Path(path).resolve()
         link = checkout / private_folder.PRIVATE_REL
         if link.is_symlink():
             shared = _resolve_repo(str(checkout), str(checkout)) / private_folder.PRIVATE_REL
             if link != shared and shared.is_dir() and link.resolve() == shared.resolve():
-                result.stdout = "".join(line for line in lines if line.rstrip("\n") != marker)
+                records = iter(result.stdout.split(separator))
+                kept = []
+                for record in records:
+                    if record != marker:
+                        kept.append(record)
+                    if nul and ("R" in record[:2] or "C" in record[:2]):
+                        kept.append(next(records, ""))
+                result.stdout = separator.join(kept)
     return result
 
 
@@ -291,8 +292,20 @@ def _tree_with_gitignore(repo: str, tree_oid: str, content: bytes) -> str | None
         capture_output=True, text=True,
     )
     mode = entry.stdout.split(" ", 1)[0] if entry.returncode == 0 and entry.stdout else "100644"
-    fd, index_path = tempfile.mkstemp(prefix=".orchestra-merge-index-", dir=repo)
+    git_dir = _git_cmd(
+        ["git", "rev-parse", "--git-common-dir"], cwd=repo,
+        capture_output=True, text=True,
+    )
+    index_dir = repo
+    if git_dir.returncode == 0 and git_dir.stdout.strip():
+        resolved_git_dir = Path(git_dir.stdout.strip())
+        if not resolved_git_dir.is_absolute():
+            resolved_git_dir = (Path(repo) / resolved_git_dir).resolve()
+        if resolved_git_dir.is_dir():
+            index_dir = str(resolved_git_dir)
+    fd, index_path = tempfile.mkstemp(prefix="orchestra-merge-index-", dir=index_dir)
     os.close(fd)
+    os.unlink(index_path)  # read-tree needs either a valid index or an absent file.
     try:
         env = os.environ.copy()
         env["GIT_INDEX_FILE"] = index_path
@@ -312,15 +325,6 @@ def _tree_with_gitignore(repo: str, tree_oid: str, content: bytes) -> str | None
         return written.stdout.strip() if written.returncode == 0 else None
     finally:
         Path(index_path).unlink(missing_ok=True)
-
-
-def _resolve_gitignore_index(cwd: str, base_ref: str, ours_ref: str, theirs_ref: str) -> bool:
-    merged = _gitignore_append_union(cwd, base_ref, ours_ref, theirs_ref)
-    if merged is None:
-        return False
-    (Path(cwd) / ".gitignore").write_bytes(merged)
-    staged = _git_cmd(["git", "add", "--", ".gitignore"], cwd=cwd, capture_output=True)
-    return staged.returncode == 0
 
 
 def _repo_lock_path(repo: str | Path) -> Path:
@@ -1202,51 +1206,174 @@ def _clean_worktree_error(
     )
 
 
-@contextmanager
-def _isolated_merge_index(path: Path):
-    """Keep unrelated staged work out of the squash, and preserve it on rollback."""
-    before = _git_cmd(["git", "rev-parse", "HEAD"], cwd=str(path), capture_output=True, text=True)
-    git_dir = _git_cmd(["git", "rev-parse", "--absolute-git-dir"], cwd=str(path), capture_output=True, text=True)
-    if before.returncode or git_dir.returncode:
-        raise RuntimeError("cannot prepare isolated merge index")
-    fd, filename = tempfile.mkstemp(prefix="orchestra-merge-index-", dir=git_dir.stdout.strip())
-    os.close(fd)
-    os.unlink(filename)  # read-tree needs either a valid index or an absent file.
-    index = {"worktree": path.resolve(), "path": filename, "status": ""}
-    token = _merge_index.set(index)
-    retain = False
-    try:
-        read = _git_cmd(["git", "read-tree", "HEAD"], cwd=str(path), capture_output=True, text=True)
-        status = _worktree_status(str(path))
-        if read.returncode or status.returncode:
-            raise RuntimeError("cannot initialize isolated merge index")
-        index["status"] = status.stdout
-        yield
-    finally:
-        _merge_index.reset(token)
-        # Update only landed paths in the real index; unrelated staged/unstaged
-        # changes remain byte-for-byte as the owner left them.
-        changed = _git_cmd(
-            ["git", "diff", "--name-only", "--no-renames", "-z", before.stdout.strip(), "HEAD"],
-            cwd=str(path), capture_output=True, text=True,
+_EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _diff_tree_paths(cwd: str, base_ref: str, tree_oid: str) -> list[str]:
+    diff = _git_cmd(
+        ["git", "diff-tree", "-r", "--name-only", "--no-renames", "-z", base_ref, tree_oid],
+        cwd=cwd, capture_output=True, text=True,
+    )
+    if diff.returncode != 0:
+        detail = diff.stderr.strip() or diff.stdout.strip() or f"exit {diff.returncode}"
+        raise RuntimeError(f"cannot inspect landed paths: {detail}")
+    return [path for path in diff.stdout.split("\0") if path]
+
+
+def _paths_collide(a: str, b: str) -> bool:
+    left = a.rstrip("/")
+    right = b.rstrip("/")
+    return bool(left and right) and (
+        left == right or left.startswith(right + "/") or right.startswith(left + "/")
+    )
+
+
+def _target_dirty_overlap(
+    target_wt: str | Path,
+    target_ref: str,
+    worker_head: str,
+    *,
+    expected_tree: str = "",
+) -> dict:
+    """Classify dirty paths in ``target_wt`` into overlapping vs unrelated against landed paths."""
+    wt_str = str(Path(target_wt).resolve())
+    status = _worktree_status(wt_str, nul=True)
+    if status.returncode != 0:
+        detail = status.stderr.strip() or status.stdout.strip() or f"exit {status.returncode}"
+        raise RuntimeError(f"cannot inspect target working tree: {detail}")
+
+    dirty_entries: list[list[str]] = []
+    records = iter(status.stdout.split("\0"))
+    for record in records:
+        if not record:
+            continue
+        paths = [record[3:]]
+        if "R" in record[:2] or "C" in record[:2]:
+            orig = next(records, "")
+            if orig:
+                paths.append(orig)
+        dirty_entries.append(paths)
+
+    if not dirty_entries:
+        return {"overlapping": [], "unrelated_count": 0}
+
+    if expected_tree:
+        landed_paths = _diff_tree_paths(wt_str, target_ref, expected_tree)
+    elif target_ref == worker_head:
+        landed_paths = []
+    else:
+        precheck = _git_cmd(
+            [
+                "git", "merge-tree", "--write-tree",
+                "--name-only", "--no-messages", "-z",
+                target_ref, worker_head,
+            ],
+            cwd=wt_str, capture_output=True, text=True,
         )
-        try:
-            if changed.returncode:
-                raise RuntimeError("cannot inspect landed paths for index reconciliation")
-            paths = [p for p in changed.stdout.split("\0") if p]
-            if paths:
-                sync = _git_cmd(
-                    ["git", "--literal-pathspecs", "reset", "-q", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    input="\0".join(paths) + "\0", cwd=str(path), capture_output=True, text=True,
+        if precheck.returncode == 0:
+            computed_tree = precheck.stdout.split("\0")[0].strip()
+            landed_paths = _diff_tree_paths(wt_str, target_ref, computed_tree)
+        else:
+            mt_records = precheck.stdout.split("\0")
+            tree_oid = mt_records[0].strip() if mt_records else ""
+            conflict_files = [path for path in mt_records[1:] if path]
+            if precheck.returncode == 1 and conflict_files:
+                landed_set: list[str] = []
+                if tree_oid:
+                    landed_set.extend(_diff_tree_paths(wt_str, target_ref, tree_oid))
+                for cf in conflict_files:
+                    if cf not in landed_set:
+                        landed_set.append(cf)
+                landed_paths = landed_set
+            else:
+                mb = _git_cmd(
+                    ["git", "merge-base", target_ref, worker_head],
+                    cwd=wt_str, capture_output=True, text=True,
                 )
-                if sync.returncode:
-                    raise RuntimeError("cannot reconcile target index after merge")
-        except Exception:
-            retain = True
-            raise
-        finally:
-            if not retain:
-                Path(filename).unlink(missing_ok=True)
+                if mb.returncode != 0:
+                    # Unrelated histories fallback (read-only): every path in worker_head.
+                    diff = _git_cmd(
+                        ["git", "diff", "--name-only", "--no-renames", "-z", _EMPTY_TREE_OID, worker_head],
+                        cwd=wt_str, capture_output=True, text=True,
+                    )
+                    if diff.returncode != 0:
+                        detail = diff.stderr.strip() or diff.stdout.strip() or f"exit {diff.returncode}"
+                        raise RuntimeError(f"cannot inspect worker paths: {detail}")
+                    landed_paths = [path for path in diff.stdout.split("\0") if path]
+                else:
+                    detail = precheck.stderr.strip() or precheck.stdout.strip() or f"exit {precheck.returncode}"
+                    raise RuntimeError(f"cannot compute merge preview: {detail}")
+
+    overlapping: list[str] = []
+    unrelated_count = 0
+    for entry in dirty_entries:
+        hits = [p for p in entry if any(_paths_collide(p, landed) for landed in landed_paths)]
+        if hits:
+            for hit in hits:
+                if hit not in overlapping:
+                    overlapping.append(hit)
+        else:
+            unrelated_count += 1
+    return {"overlapping": overlapping, "unrelated_count": unrelated_count}
+
+
+def _find_pre_commit_hook(target_wt: Path) -> Path | None:
+    """Locate executable pre-commit hook honoring core.hooksPath and linked worktrees."""
+    res = _git_cmd(
+        ["git", "rev-parse", "--git-path", "hooks/pre-commit"],
+        cwd=str(target_wt), capture_output=True, text=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    hook = Path(res.stdout.strip())
+    if not hook.is_absolute():
+        hook = (target_wt / hook).resolve()
+    return hook if (hook.is_file() and os.access(hook, os.X_OK)) else None
+
+
+def _run_pre_commit_hook(target_wt: Path, expected_tree: str) -> str | None:
+    """Run executable pre-commit hook against an isolated temp index holding ``expected_tree``.
+
+    Returns None when no executable hook exists or hook exits 0; otherwise returns the
+    formatted error string without mutating ``target_wt`` or its real index.
+    """
+    hook = _find_pre_commit_hook(target_wt)
+    if hook is None:
+        return None
+    git_dir = _git_cmd(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=str(target_wt), capture_output=True, text=True,
+    )
+    if git_dir.returncode != 0 or not git_dir.stdout.strip():
+        detail = git_dir.stderr.strip() or git_dir.stdout.strip() or f"exit {git_dir.returncode}"
+        return f"squash commit failed: cannot locate git dir for pre-commit hook: {detail}"
+    fd, tmp_index = tempfile.mkstemp(prefix="orchestra-hook-index-", dir=git_dir.stdout.strip())
+    os.close(fd)
+    os.unlink(tmp_index)  # read-tree expects either a valid index or an absent file.
+    try:
+        env = {**os.environ, "GIT_INDEX_FILE": tmp_index}
+        read = _git_cmd(
+            ["git", "read-tree", expected_tree],
+            cwd=str(target_wt), env=env, capture_output=True, text=True,
+        )
+        if read.returncode != 0:
+            detail = read.stderr.strip() or read.stdout.strip() or f"exit {read.returncode}"
+            return f"squash commit failed: cannot prepare isolated hook index: {detail}"
+        try:
+            ran = _git_cmd(
+                [str(hook)],
+                cwd=str(target_wt), env=env, capture_output=True, text=True,
+            )
+        except OSError as exc:
+            return f"squash commit failed: pre-commit hook execution failed: {exc}"
+        if ran.returncode != 0:
+            detail = "\n".join(
+                part for part in (ran.stdout.strip(), ran.stderr.strip()) if part
+            ) or f"pre-commit hook exit code {ran.returncode}"
+            return f"squash commit failed: {detail}"
+        return None
+    finally:
+        Path(tmp_index).unlink(missing_ok=True)
 
 
 def _sparse_hidden_hint(path: Path, dirty: list[str]) -> str:
@@ -1277,24 +1404,11 @@ def _branch_name_error(repo: Path, name: str) -> str:
     return verdict.stderr.strip() or f"exit {verdict.returncode}"
 
 
-def _checked_out_branch(repo: Path) -> str | None:
-    """Ветка основного checkout репозитория; None — detached HEAD или отказ git."""
-    head = _git_cmd(["git", "symbolic-ref", "--short", "HEAD"],
-                    cwd=str(repo), capture_output=True, text=True)
-    return (head.stdout.strip() or None) if head.returncode == 0 else None
-
-
-def _checkout(repo: Path, branch: str) -> str | None:
-    """Переключить основной checkout на branch: None — успех, иначе stderr git."""
-    switched = _git_cmd(["git", "checkout", branch],
-                        cwd=str(repo), capture_output=True, text=True)
-    return None if switched.returncode == 0 else switched.stderr.strip()
-
-
 def _get_commit_messages(repo: str, branch: str, base: str) -> list[str]:
     """Return subject lines of commits in branch not in base."""
+    rev_range = f"{base}..{branch}" if base else branch
     log = _git_cmd(
-        ["git", "log", f"{base}..{branch}", "--format=%s", "--reverse"],
+        ["git", "log", rev_range, "--format=%s", "--reverse"],
         cwd=repo, capture_output=True, text=True,
     )
     if log.returncode != 0 or not log.stdout.strip():
@@ -1453,133 +1567,93 @@ def _validated_squash_message(
     return message
 
 
-def _rollback_merge_target(repo: str, old_head: str, error: str) -> dict:
-    if not old_head:
-        return {
-            "ok": False,
-            "state": "rollback_failed",
-            "error": f"{error}; rollback failed: original target HEAD is unknown",
-        }
-    index = _merge_index.get()
-    isolated = index and Path(repo).resolve() == index["worktree"]
-    reset = _git_cmd(
-        ["git", "reset", "--merge" if isolated else "--hard", old_head],
-        cwd=repo, capture_output=True, text=True,
-    )
-    if reset.returncode != 0:
-        detail = reset.stderr.strip() or reset.stdout.strip()
-        return {
-            "ok": False,
-            "state": "rollback_failed",
-            "error": f"{error}; rollback failed: {detail}",
-        }
-    head = _git_cmd(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repo, capture_output=True, text=True,
-    )
-    status = _worktree_status(repo)
-    if (
-        head.returncode != 0
-        or head.stdout.strip() != old_head
-        or status.returncode != 0
-        or status.stdout != (index["status"] if isolated else "")
-    ):
-        detail = status.stderr.strip() or status.stdout.strip() or head.stderr.strip()
-        return {
-            "ok": False,
-            "state": "rollback_failed",
-            "error": f"{error}; rollback verification failed: {detail or 'target differs'}",
-        }
-    return {"ok": False, "error": error}
-
-
-def _commit_failure_result(repo: str, old_head: str, commit) -> dict:
-    detail = "\n".join(
-        part for part in (commit.stdout.strip(), commit.stderr.strip()) if part
-    )
-    if not detail:
-        detail = f"git commit exit code {commit.returncode}"
-    return _rollback_merge_target(
-        repo, old_head, f"squash commit failed: {detail}",
-    )
-
-
 def _cherry_pick_branch(
     repo: str,
+    target_before: str,
     source_ref: str,
-    old_head: str,
-    *,
-    branch_name: str = "",
-    commit_message: str = "",
-) -> tuple[dict, bool]:
-    """Cherry-pick all commits from branch onto current HEAD.
+) -> tuple[str, int, dict | None]:
+    """Cherry-pick all commits from ``source_ref`` onto ``target_before`` in a temp detached worktree.
 
-    Fallback for unrelated histories: happens when a worker was spawned from a
-    separate repo or rebased its branch, losing the common ancestor with main.
-    git merge refuses unrelated histories; cherry-pick applies diffs anyway.
+    Fallback for unrelated histories: computes ``expected_tree`` without touching any live
+    worktree, cleans up the temporary worktree in ``finally``, and lets the caller land via
+    the common plumbing path.
     """
     rev_list = _git_cmd(
         ["git", "rev-list", "--reverse", source_ref],
         cwd=repo, capture_output=True, text=True,
     )
     if rev_list.returncode != 0 or not rev_list.stdout.strip():
-        return ({
+        return "", 0, {
             "ok": False,
             "error": f"cannot list commits on {source_ref}: {rev_list.stderr.strip()}",
-        }, False)
+        }
 
     commits = rev_list.stdout.strip().splitlines()
-    logger.info(f"cherry-pick fallback: {len(commits)} commits from {source_ref}")
+    logger.info("cherry-pick fallback: %d commits from %s", len(commits), source_ref)
 
-    messages = _get_commit_messages(repo, source_ref, "")
-
-    mutation_started = False
-    for i, sha in enumerate(commits):
-        mutation_started = True
-        cp = _git_cmd(
-            ["git", "cherry-pick", "--no-commit", sha],
+    tmp_dir = tempfile.mkdtemp(prefix="orchestra-cherrypick-")
+    tmp_wt = Path(tmp_dir) / "wt"
+    worktree_added = False
+    try:
+        added = _git_cmd(
+            ["git", "worktree", "add", "--detach", str(tmp_wt), target_before],
             cwd=repo, capture_output=True, text=True,
         )
-        if cp.returncode != 0:
-            cp_err = cp.stderr.strip() or cp.stdout.strip()
-            if "nothing to commit" in cp_err or "empty" in cp_err.lower():
-                _git_cmd(["git", "reset"], cwd=repo, capture_output=True, text=True)
-                continue
-            _git_cmd(
-                ["git", "cherry-pick", "--abort"],
+        if added.returncode != 0:
+            detail = added.stderr.strip() or added.stdout.strip() or f"exit {added.returncode}"
+            return "", 0, {
+                "ok": False,
+                "error": f"cannot create temporary cherry-pick worktree: {detail}",
+            }
+        worktree_added = True
+
+        for i, sha in enumerate(commits):
+            cp = _git_cmd(
+                ["git", "cherry-pick", "--no-commit", "--allow-empty", sha],
+                cwd=str(tmp_wt), capture_output=True, text=True,
+            )
+            if cp.returncode != 0:
+                cp_err = cp.stderr.strip() or cp.stdout.strip()
+                if "nothing to commit" in cp_err or "empty" in cp_err.lower():
+                    cp_head = _git_cmd(
+                        ["git", "rev-parse", "--git-path", "CHERRY_PICK_HEAD"],
+                        cwd=str(tmp_wt), capture_output=True, text=True,
+                    )
+                    if cp_head.returncode == 0 and cp_head.stdout.strip():
+                        p = Path(cp_head.stdout.strip())
+                        if not p.is_absolute():
+                            p = tmp_wt / p
+                        p.unlink(missing_ok=True)
+                    continue
+                return "", 0, {
+                    "ok": False,
+                    "error": (
+                        f"cherry-pick failed on commit {sha[:7]} "
+                        f"({i + 1}/{len(commits)}): {cp_err}"
+                    ),
+                }
+
+        written = _git_cmd(
+            ["git", "write-tree"],
+            cwd=str(tmp_wt), capture_output=True, text=True,
+        )
+        if written.returncode != 0 or not written.stdout.strip():
+            detail = written.stderr.strip() or written.stdout.strip() or f"exit {written.returncode}"
+            return "", 0, {
+                "ok": False,
+                "error": f"cherry-pick write-tree failed: {detail}",
+            }
+        return written.stdout.strip(), len(commits), None
+    finally:
+        if worktree_added:
+            removed = _git_cmd(
+                ["git", "worktree", "remove", "--force", str(tmp_wt)],
                 cwd=repo, capture_output=True, text=True,
             )
-            return ({
-                "ok": False,
-                "error": (
-                    f"cherry-pick failed on commit {sha[:7]} "
-                    f"({i+1}/{len(commits)}): {cp_err}"
-                ),
-            }, mutation_started)
-
-    status = _git_cmd(
-        ["git", "diff", "--cached", "--quiet"],
-        cwd=repo, capture_output=True, text=True,
-    )
-    if status.returncode != 0:
-        commit_msg = commit_message or _build_squash_message(
-            branch_name or source_ref, messages,
-        )
-        commit = _git_cmd(
-            ["git", "commit", "-m", commit_msg],
-            cwd=repo, capture_output=True, text=True,
-        )
-        if commit.returncode != 0:
-            return _commit_failure_result(repo, old_head, commit), mutation_started
-
-    merged_commits = _parse_merged_commits(repo, old_head) if old_head else {}
-    return ({
-        "ok": True,
-        "commits_merged": len(commits),
-        "branch": branch_name or source_ref,
-        "strategy": "cherry-pick",
-        "merged_commits": merged_commits,
-    }, mutation_started)
+            if removed.returncode != 0:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                _git_cmd(["git", "worktree", "prune"], cwd=repo, capture_output=True, text=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _reset_worktree_to_ref(worktree_path: str, ref: str, repo_path: str) -> None:
@@ -1683,6 +1757,89 @@ def inspect_worktree_identity(worktree_path: str) -> tuple[str, str]:
     return branch.stdout.strip(), head.stdout.strip()
 
 
+def _compute_merge_tree(
+    repo: Path,
+    target_before: str,
+    worker_head: str,
+    branch: str,
+) -> tuple[str, int, list[str], bool, dict | None]:
+    """Compute ``expected_tree`` without mutating any live worktree."""
+    repo_str = str(repo)
+    merge_base = _git_cmd(
+        ["git", "merge-base", target_before, worker_head],
+        cwd=repo_str, capture_output=True, text=True,
+    )
+    unrelated = merge_base.returncode != 0
+    if unrelated:
+        logger.info("unrelated histories for %s — using cherry-pick", branch)
+        expected_tree, commits_merged, err = _cherry_pick_branch(
+            repo_str, target_before, worker_head,
+        )
+        if err is not None:
+            return "", 0, [], True, err
+        messages = _get_commit_messages(repo_str, worker_head, "")
+        return expected_tree, commits_merged, messages, True, None
+
+    precheck = _git_cmd(
+        [
+            "git", "merge-tree", "--write-tree",
+            "--name-only", "--no-messages", "-z",
+            target_before, worker_head,
+        ],
+        cwd=repo_str, capture_output=True, text=True,
+    )
+    if precheck.returncode != 0:
+        records = precheck.stdout.split("\0")
+        conflict_files = [path for path in records[1:] if path]
+        tree_oid = records[0].strip() if records else ""
+        if ".gitignore" in conflict_files and tree_oid:
+            base_oid = merge_base.stdout.strip()
+            merged_gitignore = _gitignore_append_union(
+                repo_str, base_oid, target_before, worker_head,
+            )
+            remaining = [path for path in conflict_files if path != ".gitignore"]
+            if merged_gitignore is not None and not remaining:
+                expected_tree = _tree_with_gitignore(
+                    repo_str, tree_oid, merged_gitignore,
+                ) or ""
+                if expected_tree:
+                    logger.info(
+                        "merge precheck resolved append-only .gitignore conflict: repo=%s branch=%s",
+                        repo, branch,
+                    )
+                else:
+                    return "", 0, [], False, {
+                        "ok": False,
+                        "error": "could not prepare merged .gitignore tree",
+                    }
+            elif merged_gitignore is not None and remaining:
+                return "", 0, [], False, _merge_conflict_result(branch, remaining)
+            else:
+                return "", 0, [], False, _merge_conflict_result(branch, conflict_files)
+        elif not conflict_files:
+            err = (
+                precheck.stderr.strip()
+                or precheck.stdout.strip()
+                or f"merge-tree exit code {precheck.returncode}"
+            )
+            logger.error("merge-tree failed: repo=%s branch=%s err=%s", repo, branch, err)
+            return "", 0, [], False, {"ok": False, "error": f"merge precheck failed: {err}"}
+        else:
+            return "", 0, [], False, _merge_conflict_result(branch, conflict_files)
+    else:
+        # `--write-tree` печатает OID итогового дерева первой записью:
+        # это ровно то дерево, которое получит squash-коммит.
+        expected_tree = precheck.stdout.split("\0")[0].strip()
+
+    commits_result = _git_cmd(
+        ["git", "rev-list", "--count", f"{target_before}..{worker_head}"],
+        cwd=repo_str, capture_output=True, text=True,
+    )
+    commits_merged = int(commits_result.stdout.strip() or "0")
+    messages = _get_commit_messages(repo_str, worker_head, target_before)
+    return expected_tree, commits_merged, messages, False, None
+
+
 def merge_worktree_to_main(
     worktree_path: str,
     repo_path: str,
@@ -1705,7 +1862,6 @@ def merge_worktree_to_main(
     wt = Path(worktree_path).resolve()
     repo = _resolve_repo(str(wt), repo_path)
 
-    original_branch = None
     result = None
     worker_head = ""
     target_before = ""
@@ -1716,11 +1872,14 @@ def merge_worktree_to_main(
     mutation_started = False
     target_commit_succeeded = False
     merge_cwd = ""
+    owner: Path | None = None
+    pre_merge_status: str | None = None
+    target_unrelated_dirty_count: int | None = None
     target_recheck = None
     prepared_squash_message = ""
     reset_worker_pending = False
 
-    with repo_mutation_lock(repo), ExitStack() as merge_context:
+    with repo_mutation_lock(repo):
         try:
             target_branch = resolve_base_branch(str(repo), target_branch)
         except Exception as e:
@@ -1941,340 +2100,286 @@ def merge_worktree_to_main(
                                 owner = _branch_worktree_path(str(repo), target_branch)
                             except RuntimeError as e:
                                 result = {"ok": False, "error": str(e)}
-                            else:
-                                target_wt = owner or repo
                         if result is None:
-                            if target_wt == wt:
+                            if owner == wt or worker_branch == target_branch:
                                 result = {
                                     "ok": False,
                                     "error": "worker branch cannot be merged into itself",
                                 }
                             else:
-                                base = _git_cmd(
-                                    ["git", "merge-base", target_before, worker_head],
-                                    cwd=str(wt), capture_output=True, text=True,
+                                expected_tree, commits_merged, messages, unrelated, err = _compute_merge_tree(
+                                    repo, target_before, worker_head, branch,
                                 )
-                                changed = _git_cmd(
-                                    ["git", "diff", "--name-only", "--no-renames", "-z",
-                                     base.stdout.strip() if base.returncode == 0 else "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-                                     worker_head],
-                                    cwd=str(wt), capture_output=True, text=True,
+                                if err is not None:
+                                    result = err
+
+                            if result is None:
+                                target_tree_res = _git_cmd(
+                                    ["git", "rev-parse", "--verify", f"{target_before}^{{tree}}"],
+                                    cwd=str(repo), capture_output=True, text=True,
                                 )
-                                target_error = (
-                                    "cannot inspect branch changed paths"
-                                    if changed.returncode else _clean_worktree_error(
-                                        target_wt, "target", [p for p in changed.stdout.split("\0") if p],
+                                if target_tree_res.returncode != 0:
+                                    detail = (
+                                        target_tree_res.stderr.strip()
+                                        or target_tree_res.stdout.strip()
+                                        or f"exit {target_tree_res.returncode}"
+                                    )
+                                    result = {"ok": False, "error": f"cannot resolve target tree: {detail}"}
+                                else:
+                                    target_tree = target_tree_res.stdout.strip()
+
+                            if result is None and owner is not None:
+                                merge_cwd = str(owner)
+                                target_head = _git_cmd(
+                                    ["git", "symbolic-ref", "--short", "HEAD"],
+                                    cwd=merge_cwd, capture_output=True, text=True,
+                                )
+                                if (
+                                    target_head.returncode != 0
+                                    or target_head.stdout.strip() != target_branch
+                                ):
+                                    actual = target_head.stdout.strip() or "detached"
+                                    result = {
+                                        "ok": False,
+                                        "error": (
+                                            f"target checkout moved from "
+                                            f"'{target_branch}' to '{actual}'"
+                                        ),
+                                    }
+                                else:
+                                    try:
+                                        overlap = _target_dirty_overlap(
+                                            owner, target_before, worker_head,
+                                            expected_tree=expected_tree,
+                                        )
+                                    except RuntimeError as e:
+                                        result = {"ok": False, "error": str(e)}
+                                    else:
+                                        target_unrelated_dirty_count = overlap["unrelated_count"]
+                                        overlapping = overlap["overlapping"]
+                                        if overlapping:
+                                            suffix = (
+                                                f", +{len(overlapping) - 10} more"
+                                                if len(overlapping) > 10 else ""
+                                            )
+                                            result = {
+                                                "ok": False,
+                                                "code": "TARGET_DIRTY",
+                                                "overlapping_paths": overlapping,
+                                                "error": (
+                                                    f"target working tree is dirty at '{owner.resolve()}' "
+                                                    f"({len(overlapping)} file(s): "
+                                                    f"{', '.join(overlapping[:10])}{suffix}) — commit or discard first"
+                                                    + _sparse_hidden_hint(owner, overlapping)
+                                                ),
+                                            }
+                            elif result is None:
+                                target_unrelated_dirty_count = 0
+
+                            if result is None and expected_target_head:
+                                current_target = _inspect_branch_ref(repo, target_branch)
+                                target_recheck = {
+                                    "expected": expected_target_head,
+                                    "actual": current_target or "",
+                                    "matched": current_target == expected_target_head,
+                                }
+                                if not target_recheck["matched"]:
+                                    result = {
+                                        "ok": False,
+                                        "code": "TARGET_HEAD_CHANGED",
+                                        "error": "target branch moved after merge precheck",
+                                        "target_recheck": target_recheck,
+                                    }
+
+                            if result is None and prepare is not None:
+                                # Последний момент под repo-локом, когда
+                                # рефы ещё не тронуты: журнал обязан лечь
+                                # ДО мутации, иначе восстанавливать нечем.
+                                try:
+                                    prepare(target_before, expected_tree)
+                                except Exception as prepare_error:
+                                    result = {
+                                        "ok": False,
+                                        "error": (
+                                            "merge journal could not be prepared "
+                                            "before Git: "
+                                            f"{type(prepare_error).__name__}: "
+                                            f"{prepare_error}"
+                                        ),
+                                    }
+                                    logger.error(
+                                        "merge preparation failed for %s: %s",
+                                        branch, result["error"],
+                                    )
+
+                            if result is None and expected_tree == target_tree:
+                                result = {
+                                    "ok": True,
+                                    "commits_merged": 0,
+                                    "branch": branch,
+                                    "merged_commits": {},
+                                }
+
+                            if result is None:
+                                commit_msg = (
+                                    prepared_squash_message
+                                    or _build_squash_message(
+                                        branch, messages, acceptance_note,
                                     )
                                 )
-                                if target_error:
-                                    result = {"ok": False, "error": target_error}
-                                else:
-                                    if _clean_worktree_error(target_wt, "target"):
-                                        merge_context.enter_context(_isolated_merge_index(target_wt))
-                                    if owner is None:
-                                        # Цель ни в одном worktree не стоит — мержим в основном
-                                        # checkout, запомнив его ветку для возврата в finally.
-                                        original_branch = _checked_out_branch(repo)
-                                        checkout_error = _checkout(repo, target_branch)
-                                        if checkout_error is not None:
-                                            result = {
-                                                "ok": False,
-                                                "error": (
-                                                    f"cannot checkout {target_branch} in repo: "
-                                                    f"{checkout_error}"
-                                                ),
-                                            }
-
-                                    if result is None:
-                                        merge_cwd = str(target_wt)
-                                        target_head = _git_cmd(
-                                            ["git", "symbolic-ref", "--short", "HEAD"],
-                                            cwd=merge_cwd,
-                                            capture_output=True,
-                                            text=True,
+                                reflog_msg = f"merge: {commit_msg.splitlines()[0]}" if commit_msg else f"merge: {branch}"
+                                if owner is None:
+                                    # Case A: target branch not checked out anywhere —
+                                    # commit-tree + atomic update-ref, zero checkout/worktree mutations.
+                                    commit = _git_cmd(
+                                        ["git", "commit-tree", expected_tree, "-p", target_before, "-F", "-"],
+                                        input=commit_msg, cwd=str(repo),
+                                        capture_output=True, text=True,
+                                    )
+                                    if commit.returncode != 0:
+                                        detail = "\n".join(
+                                            part for part in (commit.stdout.strip(), commit.stderr.strip()) if part
+                                        ) or f"git commit-tree exit code {commit.returncode}"
+                                        result = {"ok": False, "error": f"squash commit failed: {detail}"}
+                                    else:
+                                        new_commit = commit.stdout.strip()
+                                        mutation_started = True
+                                        updated = _git_cmd(
+                                            [
+                                                "git", "update-ref", "-m", reflog_msg,
+                                                f"refs/heads/{target_branch}", new_commit, target_before,
+                                            ],
+                                            cwd=str(repo), capture_output=True, text=True,
                                         )
-                                        if (
-                                            target_head.returncode != 0
-                                            or target_head.stdout.strip() != target_branch
-                                        ):
-                                            actual = target_head.stdout.strip() or "detached"
-                                            result = {
-                                                "ok": False,
-                                                "error": (
-                                                    f"target checkout moved from "
-                                                    f"'{target_branch}' to '{actual}'"
-                                                ),
-                                            }
-
-                                    if result is None:
-                                        merge_cwd = str(target_wt)
-                                        merge_base = _git_cmd(
-                                            ["git", "merge-base", target_branch, worker_head],
-                                            cwd=merge_cwd, capture_output=True, text=True,
-                                        )
-                                        unrelated = merge_base.returncode != 0
-
-                                        precheck_ok = True
-                                        expected_tree = ""
-                                        if not unrelated:
-                                            precheck = _git_cmd(
-                                                [
-                                                    "git", "merge-tree", "--write-tree",
-                                                    "--name-only", "--no-messages", "-z",
-                                                    target_branch, worker_head,
-                                                ],
-                                                cwd=merge_cwd,
-                                                capture_output=True,
-                                                text=True,
+                                        if updated.returncode != 0:
+                                            detail = (
+                                                updated.stderr.strip()
+                                                or updated.stdout.strip()
+                                                or f"git update-ref exit code {updated.returncode}"
                                             )
-                                            if precheck.returncode != 0:
-                                                records = precheck.stdout.split("\0")
-                                                conflict_files = [
-                                                    path for path in records[1:] if path
-                                                ]
-                                                tree_oid = records[0].strip() if records else ""
-                                                if ".gitignore" in conflict_files and tree_oid:
-                                                    base_oid = merge_base.stdout.strip()
-                                                    merged_gitignore = _gitignore_append_union(
-                                                        merge_cwd, base_oid, target_branch, worker_head,
+                                            result = {"ok": False, "error": f"target ref update failed: {detail}"}
+                                        else:
+                                            merged_commits = _parse_merged_commits(
+                                                str(repo), target_before, head_ref=new_commit,
+                                            )
+                                            result = {
+                                                "ok": True,
+                                                "commits_merged": commits_merged,
+                                                "branch": branch,
+                                                "merged_commits": merged_commits,
+                                            }
+                                            if unrelated:
+                                                result["strategy"] = "cherry-pick"
+                                else:
+                                    # Case B: target branch is checked out in ``owner``.
+                                    pre_status = _worktree_status(merge_cwd, nul=True)
+                                    if pre_status.returncode != 0:
+                                        detail = pre_status.stderr.strip() or pre_status.stdout.strip()
+                                        result = {
+                                            "ok": False,
+                                            "error": f"cannot inspect target working tree: {detail}",
+                                        }
+                                    else:
+                                        pre_merge_status = pre_status.stdout
+                                        hook_error = _run_pre_commit_hook(owner, expected_tree)
+                                        if hook_error is not None:
+                                            mutation_started = True
+                                            result = {"ok": False, "error": hook_error}
+                                        else:
+                                            commit = _git_cmd(
+                                                ["git", "commit-tree", expected_tree, "-p", target_before, "-F", "-"],
+                                                input=commit_msg, cwd=merge_cwd,
+                                                capture_output=True, text=True,
+                                            )
+                                            if commit.returncode != 0:
+                                                detail = "\n".join(
+                                                    part for part in (commit.stdout.strip(), commit.stderr.strip()) if part
+                                                ) or f"git commit-tree exit code {commit.returncode}"
+                                                result = {"ok": False, "error": f"squash commit failed: {detail}"}
+                                            else:
+                                                new_commit = commit.stdout.strip()
+                                                mutation_started = True
+                                                read_tree = _git_cmd(
+                                                    ["git", "read-tree", "-m", "-u", target_before, new_commit],
+                                                    cwd=merge_cwd, capture_output=True, text=True,
+                                                )
+                                                if read_tree.returncode != 0:
+                                                    detail = (
+                                                        read_tree.stderr.strip()
+                                                        or read_tree.stdout.strip()
+                                                        or f"git read-tree exit code {read_tree.returncode}"
                                                     )
-                                                    remaining = [
-                                                        path for path in conflict_files
-                                                        if path != ".gitignore"
-                                                    ]
-                                                    if merged_gitignore is not None and not remaining:
-                                                        expected_tree = _tree_with_gitignore(
-                                                            merge_cwd, tree_oid, merged_gitignore,
-                                                        ) or ""
-                                                        if expected_tree:
-                                                            logger.info(
-                                                                "merge precheck resolved append-only .gitignore conflict: repo=%s branch=%s",
-                                                                repo, branch,
+                                                    result = {
+                                                        "ok": False,
+                                                        "error": f"target working tree update failed: {detail}",
+                                                    }
+                                                else:
+                                                    updated = _git_cmd(
+                                                        [
+                                                            "git", "update-ref", "-m", reflog_msg,
+                                                            f"refs/heads/{target_branch}", new_commit, target_before,
+                                                        ],
+                                                        cwd=merge_cwd, capture_output=True, text=True,
+                                                    )
+                                                    if updated.returncode != 0:
+                                                        err = (
+                                                            updated.stderr.strip()
+                                                            or updated.stdout.strip()
+                                                            or f"git update-ref exit code {updated.returncode}"
+                                                        )
+                                                        rb = _git_cmd(
+                                                            ["git", "read-tree", "-m", "-u", new_commit, target_before],
+                                                            cwd=merge_cwd, capture_output=True, text=True,
+                                                        )
+                                                        rb_status = _worktree_status(merge_cwd, nul=True)
+                                                        rb_head = _git_cmd(
+                                                            ["git", "rev-parse", "HEAD"],
+                                                            cwd=merge_cwd, capture_output=True, text=True,
+                                                        )
+                                                        if (
+                                                            rb.returncode != 0
+                                                            or rb_status.returncode != 0
+                                                            or rb_status.stdout != pre_merge_status
+                                                            or rb_head.returncode != 0
+                                                            or rb_head.stdout.strip() != target_before
+                                                        ):
+                                                            rb_detail = (
+                                                                rb.stderr.strip()
+                                                                or rb_status.stderr.strip()
+                                                                or rb_head.stderr.strip()
+                                                                or "target differs from pre-merge snapshot"
                                                             )
+                                                            result = {
+                                                                "ok": False,
+                                                                "state": "rollback_failed",
+                                                                "error": (
+                                                                    f"target ref update failed: {err}; "
+                                                                    f"rollback failed: {rb_detail}"
+                                                                ),
+                                                            }
                                                         else:
                                                             result = {
                                                                 "ok": False,
-                                                                "error": "could not prepare merged .gitignore tree",
-                                                            }
-                                                            precheck_ok = False
-                                                    elif merged_gitignore is not None and remaining:
-                                                        result = _merge_conflict_result(branch, remaining)
-                                                        precheck_ok = False
-                                                    else:
-                                                        result = _merge_conflict_result(
-                                                            branch, conflict_files,
-                                                        )
-                                                        precheck_ok = False
-                                                elif not conflict_files:
-                                                    err = (
-                                                        precheck.stderr.strip()
-                                                        or precheck.stdout.strip()
-                                                        or f"merge-tree exit code {precheck.returncode}"
-                                                    )
-                                                    logger.error(
-                                                        "merge-tree failed: repo=%s branch=%s err=%s",
-                                                        repo, branch, err,
-                                                    )
-                                                    result = {
-                                                        "ok": False,
-                                                        "error": f"merge precheck failed: {err}",
-                                                    }
-                                                else:
-                                                    result = _merge_conflict_result(
-                                                        branch, conflict_files,
-                                                    )
-                                                    precheck_ok = False
-                                            else:
-                                                # `--write-tree` печатает OID итогового
-                                                # дерева первой записью: это ровно то
-                                                # дерево, которое получит squash-коммит.
-                                                expected_tree = precheck.stdout.split(
-                                                    "\0",
-                                                )[0].strip()
-
-                                        if precheck_ok and expected_target_head:
-                                            current_target = _inspect_branch_ref(repo, target_branch)
-                                            target_recheck = {
-                                                "expected": expected_target_head,
-                                                "actual": current_target or "",
-                                                "matched": current_target == expected_target_head,
-                                            }
-                                            if not target_recheck["matched"]:
-                                                result = {
-                                                    "ok": False,
-                                                    "code": "TARGET_HEAD_CHANGED",
-                                                    "error": "target branch moved after merge precheck",
-                                                    "target_recheck": target_recheck,
-                                                }
-                                                precheck_ok = False
-
-                                        if precheck_ok:
-                                            old_head_result = _git_cmd(
-                                                ["git", "rev-parse", "HEAD"],
-                                                cwd=merge_cwd,
-                                                capture_output=True,
-                                                text=True,
-                                            )
-                                            old_head = (
-                                                old_head_result.stdout.strip()
-                                                if old_head_result.returncode == 0 else ""
-                                            )
-                                            prepare_failed = False
-                                            if prepare is not None:
-                                                # Последний момент под repo-локом, когда
-                                                # рефы ещё не тронуты: журнал обязан лечь
-                                                # ДО мутации, иначе восстанавливать нечем.
-                                                try:
-                                                    prepare(target_before, expected_tree)
-                                                except Exception as prepare_error:
-                                                    prepare_failed = True
-                                                    result = {
-                                                        "ok": False,
-                                                        "error": (
-                                                            "merge journal could not be prepared "
-                                                            "before Git: "
-                                                            f"{type(prepare_error).__name__}: "
-                                                            f"{prepare_error}"
-                                                        ),
-                                                    }
-
-                                            if prepare_failed:
-                                                logger.error(
-                                                    "merge preparation failed for %s: %s",
-                                                    branch, result["error"],
-                                                )
-                                            elif unrelated:
-                                                logger.info(
-                                                    "unrelated histories for %s — using cherry-pick",
-                                                    branch,
-                                                )
-                                                result, mutation_started = _cherry_pick_branch(
-                                                    merge_cwd,
-                                                    worker_head,
-                                                    old_head,
-                                                    branch_name=branch,
-                                                    commit_message=(prepared_squash_message or _build_squash_message(
-                                                        branch, _get_commit_messages(merge_cwd, worker_head, ""), acceptance_note,
-                                                    )),
-                                                )
-                                            else:
-                                                commits_result = _git_cmd(
-                                                    ["git", "rev-list", "--count",
-                                                     f"{target_branch}..{worker_head}"],
-                                                    cwd=merge_cwd,
-                                                    capture_output=True,
-                                                    text=True,
-                                                )
-                                                commits_merged = int(
-                                                    commits_result.stdout.strip() or "0"
-                                                )
-                                                messages = _get_commit_messages(
-                                                    merge_cwd, worker_head, target_branch,
-                                                )
-                                                mutation_started = True
-                                                merge = _git_cmd(
-                                                    ["git", "merge", "--squash", worker_head],
-                                                    cwd=merge_cwd,
-                                                    capture_output=True,
-                                                    text=True,
-                                                )
-                                                merge_succeeded = merge.returncode == 0
-                                                if not merge_succeeded:
-                                                    conflict_files = _conflict_paths(merge_cwd)
-                                                    if ".gitignore" in conflict_files:
-                                                        merge_succeeded = _resolve_gitignore_index(
-                                                            merge_cwd, merge_base.stdout.strip(),
-                                                            target_branch, worker_head,
-                                                        ) and not _conflict_paths(merge_cwd)
-                                                    if not merge_succeeded:
-                                                        conflict_files = _conflict_paths(merge_cwd)
-                                                        _git_cmd(
-                                                            ["git", "reset", "--merge"],
-                                                            cwd=merge_cwd,
-                                                            capture_output=True,
-                                                            text=True,
-                                                        )
-                                                        err = (
-                                                            merge.stderr.strip()
-                                                            or merge.stdout.strip()
-                                                            or f"git merge exit code {merge.returncode}"
-                                                        )
-                                                        logger.error(
-                                                            "merge_worktree squash failed: "
-                                                            "repo=%s branch=%s err=%s",
-                                                            repo, branch, err,
-                                                        )
-                                                        result = (
-                                                            _merge_conflict_result(branch, conflict_files)
-                                                            if conflict_files
-                                                            else {"ok": False, "error": err}
-                                                        )
-                                                if merge_succeeded:
-                                                    staged = _git_cmd(
-                                                        ["git", "diff", "--cached", "--quiet"],
-                                                        cwd=merge_cwd,
-                                                        capture_output=True,
-                                                        text=True,
-                                                    )
-                                                    if staged.returncode != 0:
-                                                        commit_msg = (
-                                                            prepared_squash_message
-                                                            or _build_squash_message(
-                                                                branch, messages, acceptance_note,
-                                                            )
-                                                        )
-                                                        commit = _git_cmd(
-                                                            ["git", "commit", "-m", commit_msg],
-                                                            cwd=merge_cwd,
-                                                            capture_output=True,
-                                                            text=True,
-                                                        )
-                                                        if commit.returncode != 0:
-                                                            result = _commit_failure_result(
-                                                                merge_cwd, old_head, commit,
-                                                            )
-                                                        else:
-                                                            merged_commits = (
-                                                                _parse_merged_commits(
-                                                                    merge_cwd, old_head,
-                                                                )
-                                                                if old_head else {}
-                                                            )
-                                                            result = {
-                                                                "ok": True,
-                                                                "commits_merged": commits_merged,
-                                                                "branch": branch,
-                                                                "merged_commits": merged_commits,
+                                                                "error": f"target ref update failed: {err}",
                                                             }
                                                     else:
-                                                        conflict_files = _conflict_paths(merge_cwd)
-                                                        result = (
-                                                            _merge_conflict_result(branch, conflict_files)
-                                                            if conflict_files
-                                                            else {
-                                                                "ok": True,
-                                                                "commits_merged": 0,
-                                                                "branch": branch,
-                                                                "merged_commits": {},
-                                                            }
+                                                        merged_commits = _parse_merged_commits(
+                                                            merge_cwd, target_before, head_ref=new_commit,
                                                         )
+                                                        result = {
+                                                            "ok": True,
+                                                            "commits_merged": commits_merged,
+                                                            "branch": branch,
+                                                            "merged_commits": merged_commits,
+                                                        }
+                                                        if unrelated:
+                                                            result["strategy"] = "cherry-pick"
 
-                                            if result and result.get("ok"):
-                                                target_commit_succeeded = True
-                                                reset_worker_pending = True
+                                if result and result.get("ok"):
+                                    target_commit_succeeded = True
+                                    reset_worker_pending = True
         finally:
-            # Основной checkout возвращается туда, где его застал merge, при любом исходе.
-            restore_error = (
-                _checkout(repo, original_branch)
-                if original_branch not in (None, target_branch) else None
-            )
-            if restore_error is not None:
-                logger.error("restore branch failed: %s", restore_error)
-                result = {
-                    "ok": False,
-                    "state": "restore_failed",
-                    "error": f"cannot restore branch '{original_branch}': {restore_error}",
-                }
+            pass
         target_after_result = _git_cmd(
             ["git", "show-ref", "--verify", f"refs/heads/{target_branch}"],
             cwd=str(repo), capture_output=True, text=True,
@@ -2287,14 +2392,15 @@ def merge_worktree_to_main(
             result = {"ok": False, "error": "merge produced no result"}
         target_changed = target_after != target_before
         rollback_verified = False
-        if mutation_started and merge_cwd and target_snapshot_known and not target_changed:
-            final_target_status = _worktree_status(merge_cwd)
-            rollback_verified = (
-                final_target_status.returncode == 0
-                and final_target_status.stdout == (
-                    (_merge_index.get() or {}).get("status", "")
+        if mutation_started and target_snapshot_known and not target_changed:
+            if owner is None:
+                rollback_verified = True
+            elif merge_cwd and pre_merge_status is not None:
+                final_target_status = _worktree_status(merge_cwd, nul=True)
+                rollback_verified = (
+                    final_target_status.returncode == 0
+                    and final_target_status.stdout == pre_merge_status
                 )
-            )
 
         prior_state = result.get("state")
         if not target_snapshot_known or (target_before and not target_after):
@@ -2348,6 +2454,8 @@ def merge_worktree_to_main(
             diff_budget_waived=bool(waive_diff_budget),
             diff_budget_waived_by=waived_by if waive_diff_budget else "",
         )
+        if target_unrelated_dirty_count is not None:
+            result["target_unrelated_dirty_count"] = target_unrelated_dirty_count
         if expected_target_head:
             result["target_recheck"] = target_recheck or {
                 "expected": expected_target_head,
@@ -3646,14 +3754,18 @@ def simulate_conflict(repo_path: str, branch_a: str, branch_b: str) -> dict:
 def wip_readiness(worktree_path, base_ref, status, snapshot):
     actions = []
     worker_dirty = bool(snapshot["uncommitted"]) if "uncommitted" in snapshot else None
-    target_dirty = worker_head = target_head = None
+    target_dirty = worker_head = target_head = target_unrelated_dirty_count = None
     try:
         worker_head = _resolve_commit_oid(Path(worktree_path), "HEAD")
         target_head = _resolve_commit_oid(Path(worktree_path), f"refs/heads/{base_ref}")
-        checkout = _branch_worktree_path(worktree_path, base_ref) or _resolve_repo(worktree_path, worktree_path)
-        dirty = _worktree_status(checkout)
-        if dirty.returncode == 0:
-            target_dirty = bool(dirty.stdout)
+        owner = _branch_worktree_path(worktree_path, base_ref)
+        if owner is None:
+            target_dirty = False
+            target_unrelated_dirty_count = 0
+        else:
+            overlap = _target_dirty_overlap(owner, target_head, worker_head)
+            target_dirty = bool(overlap["overlapping"])
+            target_unrelated_dirty_count = overlap["unrelated_count"]
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
     if None in (worker_dirty, worker_head, target_head, target_dirty) or snapshot.get("error"):
@@ -3668,8 +3780,15 @@ def wip_readiness(worktree_path, base_ref, status, snapshot):
         actions.append("WAIT_UNTIL_IDLE_THEN_NEW_OPERATION")
     elif status != "idle":
         actions.append("INSPECT_WORKER_STATUS")
-    return dict(worker_dirty=worker_dirty, target_dirty=target_dirty, worker_head=worker_head,
-                target_head=target_head, worker_status=status, recovery_codes=actions)
+    return dict(
+        worker_dirty=worker_dirty,
+        target_dirty=target_dirty,
+        target_unrelated_dirty_count=target_unrelated_dirty_count,
+        worker_head=worker_head,
+        target_head=target_head,
+        worker_status=status,
+        recovery_codes=actions,
+    )
 
 
 def branch_wip_status(worktree_path: str, base_ref: str = "") -> dict:

@@ -1352,6 +1352,10 @@ def _classify_failure(raw: dict[str, Any], message: str) -> tuple[str, dict[str,
     if raw.get("code") == "NO_COMMITS_MERGED":
         if "target working tree is dirty" in lower:
             details["paths_text"] = message
+            if isinstance(raw.get("overlapping_paths"), list):
+                details["overlapping_paths"] = list(raw["overlapping_paths"])
+            if raw.get("target_unrelated_dirty_count") is not None:
+                details["target_unrelated_dirty_count"] = int(raw["target_unrelated_dirty_count"])
             return "NO_COMMITS_MERGED", details, _action(
                 "CLEAN_TARGET_THEN_NEW_OPERATION",
                 "Clean the target worktree, then start a new merge operation.",
@@ -1377,8 +1381,12 @@ def _classify_failure(raw: dict[str, Any], message: str) -> tuple[str, dict[str,
             "code": str(next_action.get("code") or "ASSIGN_TASK"),
             "message": _text(next_action.get("message"), "Assign a task before merging."),
         }
-    if "target working tree is dirty" in lower:
+    if raw.get("code") == "TARGET_DIRTY" or "target working tree is dirty" in lower:
         details["paths_text"] = message
+        if isinstance(raw.get("overlapping_paths"), list):
+            details["overlapping_paths"] = list(raw["overlapping_paths"])
+        if raw.get("target_unrelated_dirty_count") is not None:
+            details["target_unrelated_dirty_count"] = int(raw["target_unrelated_dirty_count"])
         return "TARGET_DIRTY", details, _action(
             "CLEAN_TARGET_THEN_NEW_OPERATION",
             "Clean the target worktree, then start a new merge operation.",
@@ -1480,7 +1488,7 @@ def normalize_merge_result(
         git_status = "CONFLICT"
     elif raw.get("code") == "NO_COMMITS_MERGED":
         git_status = "FAILED"
-    elif "working tree is dirty" in message.lower():
+    elif raw.get("code") == "TARGET_DIRTY" or "working tree is dirty" in message.lower():
         git_status = "DIRTY"
     elif commit_point == "UNKNOWN":
         git_status = "UNKNOWN"
@@ -1626,6 +1634,8 @@ def normalize_merge_result(
         "warnings": warnings,
         "next_action": next_action,
     }
+    if raw.get("target_unrelated_dirty_count") is not None:
+        result["git"]["target_unrelated_dirty_count"] = int(raw["target_unrelated_dirty_count"])
     for warning in raw.get("warnings") or []:
         if isinstance(warning, dict) and warning.get("code"):
             result["warnings"].append(warning)
