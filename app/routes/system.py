@@ -2381,7 +2381,7 @@ HISTORY_FINE_HOURS = 48
 @router.get("/api/usage/history")
 async def usage_history(hours: int = 24, step_minutes: int = 0, until: str = ""):
     """History snapshots with grid resolution, rows and the oldest stored timestamp."""
-    return usage_history_data(hours, step_minutes, until)
+    return await asyncio.to_thread(usage_history_data, hours, step_minutes, until)
 
 
 def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
@@ -2616,12 +2616,49 @@ async def quota_override(req: dict):
     }
 
 
+def _fetch_usage_snapshot_window_rows(
+    conn: sqlite3.Connection,
+    start_iso: str,
+    end_iso: str,
+    start_ts: float,
+    end_ts: float,
+):
+    """Fetch usage_snapshots inside a time window using idx_usage_ts (no full-table SCAN).
+
+    Splitting ISO timestamps and legacy numeric epoch strings into a UNION ALL lets
+    SQLite use SEARCH idx_usage_ts on both branches instead of scanning all ~39k rows.
+    """
+    return conn.execute(
+        """SELECT ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
+                  seven_day_resets_at, provider_usage
+           FROM (
+               SELECT ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
+                      seven_day_resets_at, provider_usage
+               FROM usage_snapshots
+               WHERE ts >= ? AND ts <= ?
+               UNION ALL
+               SELECT ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
+                      seven_day_resets_at, provider_usage
+               FROM usage_snapshots
+               WHERE ts < '2000'
+                 AND ts NOT LIKE '%-%' AND ts NOT LIKE '%T%'
+                 AND CAST(ts AS REAL) BETWEEN ? AND ?
+           )
+           ORDER BY ts ASC""",
+        (start_iso, end_iso, start_ts, end_ts),
+    ).fetchall()
+
+
 async def build_quota_map() -> dict:
     """Одна живая картина: кто допущен прямо сейчас и по какой линии.
 
     Вердикты приходят из `evaluate_worker_admission`, то есть панель не может
     разойтись с гейтом: арифметика правила в JS не повторяется.
     """
+    return await asyncio.to_thread(_build_quota_map_sync)
+
+
+def _build_quota_map_sync() -> dict:
     # Те же ворота, что у /api/usage: подписочные проценты — owner-only.
     if not is_owner_mode():
         return {"data_available": False, "error": "owner_mode_only"}
@@ -2790,20 +2827,9 @@ async def build_quota_map() -> dict:
             try:
                 window_start_iso = datetime.fromtimestamp(min_window_start, tz=timezone.utc).isoformat()
                 window_end_iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
-                rows = c.execute(
-                    """SELECT ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
-                              seven_day_resets_at, provider_usage
-                       FROM usage_snapshots
-                       WHERE (
-                           (ts >= ? AND ts <= ?)
-                           OR (
-                               (ts NOT LIKE '%-%' AND ts NOT LIKE '%T%')
-                               AND (CAST(ts AS REAL) BETWEEN ? AND ?)
-                           )
-                       )
-                       ORDER BY ts ASC""",
-                    (window_start_iso, window_end_iso, min_window_start, now),
-                ).fetchall()
+                rows = _fetch_usage_snapshot_window_rows(
+                    c, window_start_iso, window_end_iso, min_window_start, now,
+                )
             except sqlite3.OperationalError:
                 return traces
         if not rows:
@@ -2877,16 +2903,7 @@ async def build_quota_map() -> dict:
             start_iso = datetime.fromtimestamp(start, tz=timezone.utc).isoformat()
             now_iso = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
             try:
-                rows = c.execute(
-                    """SELECT ts, five_hour_pct, seven_day_pct,
-                              five_hour_resets_at, seven_day_resets_at, provider_usage
-                       FROM usage_snapshots
-                       WHERE ((ts >= ? AND ts <= ?)
-                           OR ((ts NOT LIKE '%-%' AND ts NOT LIKE '%T%')
-                               AND CAST(ts AS REAL) BETWEEN ? AND ?))
-                       ORDER BY ts ASC""",
-                    (start_iso, now_iso, start, now),
-                ).fetchall()
+                rows = _fetch_usage_snapshot_window_rows(c, start_iso, now_iso, start, now)
             except sqlite3.OperationalError:
                 return timelines
         for row in rows:
