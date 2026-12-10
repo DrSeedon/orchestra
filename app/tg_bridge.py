@@ -1329,6 +1329,21 @@ def _incoming_notice_parts(log: dict) -> tuple[str, str] | None:
     return (f"{header} · {badge}" if badge else header), body
 
 
+_TELEGRAM_OWNER_SUBTYPES = frozenset({
+    "telegram",
+    "telegram_fallback",
+    "tg_restart_inbox",
+    "telegram_project_owner",
+})
+_TELEGRAM_TIME_PREFIX_RE = re.compile(r"^\[\d{2}:\d{2} TG\] ")
+_DASHBOARD_VOICE_HEADER_RE = re.compile(r"^\s*🎙\s*Расшифровка голосового:\s*\n?")
+_DASHBOARD_VOICE_TAG_RE = re.compile(
+    r"\[(?:voice|audio|video_note):[^\]\n]*?(/[^\]\n\s|]+\.(?:ogg|mp3|m4a|wav|opus))\b"
+    r"(?:\s*\((\d+s)\))?[^\]\n]*?\]",
+    re.IGNORECASE,
+)
+
+
 def _is_owner_input(log: dict) -> bool:
     origin = log.get("origin")
     subtype = (log.get("origin_detail") or {}).get("subtype")
@@ -1337,6 +1352,42 @@ def _is_owner_input(log: dict) -> bool:
         (origin == "user" and subtype not in {"kesha_handoff", "kesha_worker", "bridge"})
         or (origin == "unknown" and subtype == "dashboard")
     )
+
+
+def _is_telegram_owner_input(log: dict) -> bool:
+    """True when the owner's message came from Telegram itself (must not echo back)."""
+    detail = log.get("origin_detail") or {}
+    subtype = str(detail.get("subtype") or "")
+    if subtype in _TELEGRAM_OWNER_SUBTYPES:
+        return True
+    if not subtype and log.get("origin") in ("user", "unknown"):
+        raw = str(log.get("content") or "")
+        if raw.startswith("[from TG:") or _TELEGRAM_TIME_PREFIX_RE.match(raw):
+            return True
+    return False
+
+
+def _extract_owner_voice(body: str) -> tuple[Path | None, str, str] | None:
+    """Parse a dashboard native-voice prompt tag without exposing internal paths.
+
+    Returns ``(validated_ogg_path_or_None, duration_label, extra_text)`` when a
+    native voice tag is present, or ``None`` for non-voice messages.
+    """
+    match = _DASHBOARD_VOICE_TAG_RE.search(body)
+    if not match:
+        return None
+    raw_path = Path(match.group(1))
+    duration_label = match.group(2) or ""
+    remainder = (body[:match.start()] + body[match.end():]).strip()
+    remainder = _DASHBOARD_VOICE_HEADER_RE.sub("", remainder).strip()
+    validated: Path | None = None
+    try:
+        resolved = raw_path.resolve()
+        if resolved.is_file() and resolved.is_relative_to(UPLOADS_DIR.resolve()):
+            validated = resolved
+    except OSError:
+        validated = None
+    return validated, duration_label, remainder
 
 
 def _is_internal_chatter(log: dict, header: str | None) -> bool:
@@ -2940,7 +2991,7 @@ async def _tg_send_isolated_photo(
 async def _tg_send_file_safe(
     chat_id: int, path: str, caption: str | None, thread_id: int | None,
     *, is_photo: bool, important: bool, placeholder_text: str | None = None,
-    isolated_preview: bool = False, is_video: bool = False,
+    isolated_preview: bool = False, is_video: bool = False, is_voice: bool = False,
 ):
     if is_photo and not photo_geometry_valid(path):
         logger.info("TG image sent as document because its dimensions are invalid: %s", path)
@@ -2963,6 +3014,10 @@ async def _tg_send_file_safe(
             return await bot.send_photo(
                 chat_id, tg_file, caption=caption, message_thread_id=thread_id,
             )
+        if is_voice:
+            return await bot.send_voice(
+                chat_id, tg_file, caption=caption, message_thread_id=thread_id,
+            )
         if is_video:
             return await send_video_or_document(
                 bot, chat_id, path, filename=Path(path).name,
@@ -2972,7 +3027,12 @@ async def _tg_send_file_safe(
             chat_id, tg_file, caption=caption, message_thread_id=thread_id,
         )
 
-    label = "send_photo" if is_photo else "send_video" if is_video else "send_document"
+    label = (
+        "send_photo" if is_photo
+        else "send_voice" if is_voice
+        else "send_video" if is_video
+        else "send_document"
+    )
     return await _tg_call_safe(
         chat_id,
         _send,
@@ -3396,7 +3456,8 @@ def _find_orch_for_scope(scope: str) -> str | None:
 
 
 async def _mirror_send_file(
-    orch_name: str, path: str, caption: str, is_photo: bool, is_video: bool = False,
+    orch_name: str, path: str, caption: str, is_photo: bool,
+    is_video: bool = False, is_voice: bool = False,
 ):
     mirror = config.get("mirrors", {}).get(orch_name)
     if not mirror or not bot:
@@ -3414,6 +3475,7 @@ async def _mirror_send_file(
             caption=caption,
             is_photo=is_photo,
             is_video=is_video,
+            is_voice=is_voice,
         ),
     )
 
@@ -3895,6 +3957,7 @@ class _MirrorItem:
     caption: str | None = None
     is_photo: bool = False
     is_video: bool = False
+    is_voice: bool = False
     important: bool = False
 
 
@@ -3911,6 +3974,7 @@ async def _mirror_worker(orch_name: str, outbox: asyncio.Queue) -> None:
                     is_photo=item.is_photo,
                     important=False,
                     is_video=item.is_video,
+                    is_voice=item.is_voice,
                 )
             else:
                 completion = await _tg_send_safe(
@@ -4189,69 +4253,141 @@ async def stream_logs(orch_name: str, thread_id: int):
                     if t == "user_message":
                         await _update_progress(turn, thread_id, orch_name, force=True)
                         turn.new_block()
-                        if is_orch:
-                            if _is_owner_input(log):
+                        if _is_owner_input(log):
+                            if _is_telegram_owner_input(log):
                                 continue
-                            notice = _incoming_notice_parts(log)
-                            if notice is not None:
-                                # One recipient-side notification; tool calls in the
-                                # sender's topic still appear only as progress.
-                                # Explicit entities + parse_mode=None preserve literal
-                                # Markdown/HTML and prevent nested quote entities.
-                                text, entities = _expandable_message(*notice, markdown=False)
-                                chat_id = config["group_id"]
+                            c = user_message_display_content(log)
+                            voice_info = _extract_owner_voice(c)
+                            if voice_info is not None:
+                                voice_path, dur_label, extra_text = voice_info
+                                if voice_path is not None:
+                                    voice_caption = (
+                                        f"👤 🎙\n{extra_text}"[:1024]
+                                        if extra_text else "👤 🎙"
+                                    )
+                                    try:
+                                        await _tg_send_file_safe(
+                                            config["group_id"],
+                                            str(voice_path),
+                                            voice_caption,
+                                            thread_id,
+                                            is_photo=False,
+                                            is_voice=True,
+                                            important=True,
+                                        )
+                                        mirror = config.get("mirrors", {}).get(orch_name)
+                                        if mirror and mirror.get("chat_id"):
+                                            await _mirror_send_file(
+                                                orch_name,
+                                                str(voice_path),
+                                                voice_caption,
+                                                False,
+                                                is_voice=True,
+                                            )
+                                        continue
+                                    except Exception as e:
+                                        logger.warning(f"TG send dashboard voice failed: {e}")
+                                dur_part = f" ({dur_label})" if dur_label else ""
+                                text = f"👤 🎙 Голосовое{dur_part}" + (
+                                    f"\n{extra_text}" if extra_text else ""
+                                )
+                            else:
+                                img_match = re.search(
+                                    r'(/\S+\.(?:png|jpg|jpeg|gif|webp))', c, re.IGNORECASE,
+                                )
+                                if img_match and Path(img_match.group(1)).is_file():
+                                    img_path = img_match.group(1)
+                                    clean_caption = c.replace(img_path, "").strip()
+                                    caption = (
+                                        f"👤 {clean_caption}"[:1024]
+                                        if clean_caption else "👤"
+                                    )
+                                    try:
+                                        await _tg_send_file_safe(
+                                            config["group_id"], img_path, caption, thread_id,
+                                            is_photo=True, important=True,
+                                        )
+                                        mirror = config.get("mirrors", {}).get(orch_name)
+                                        if mirror and mirror.get("chat_id"):
+                                            await _mirror_send_file(
+                                                orch_name, img_path, caption, True,
+                                            )
+                                    except Exception as e:
+                                        logger.warning(f"TG send photo failed: {e}")
+                                    continue
+                                subtype = str((log.get("origin_detail") or {}).get("subtype") or "")
+                                stripped_voice = _DASHBOARD_VOICE_HEADER_RE.sub("", c).strip()
+                                if subtype == "dashboard_voice" or _DASHBOARD_VOICE_HEADER_RE.match(c):
+                                    if not stripped_voice:
+                                        continue
+                                    text = f"👤 🎙\n{stripped_voice}"
+                                else:
+                                    clean_body = c.strip()
+                                    if not clean_body:
+                                        continue
+                                    text = f"👤\n{clean_body}"
+                        else:
+                            if is_orch:
+                                notice = _incoming_notice_parts(log)
+                                if notice is not None:
+                                    # One recipient-side notification; tool calls in the
+                                    # sender's topic still appear only as progress.
+                                    # Explicit entities + parse_mode=None preserve literal
+                                    # Markdown/HTML and prevent nested quote entities.
+                                    text, entities = _expandable_message(*notice, markdown=False)
+                                    chat_id = config["group_id"]
+                                    await _tg_send_safe(
+                                        chat_id, text, thread_id, entities=entities,
+                                        important=True, disable_link_preview=True,
+                                    )
+                                    mirror = config.get("mirrors", {}).get(orch_name) or {}
+                                    if (mirror.get("chat_id"), mirror.get("topic_id")) != (
+                                        chat_id, thread_id,
+                                    ):
+                                        await _mirror_send(
+                                            orch_name, text, entities=entities, important=True,
+                                        )
+                                    continue
+                            c = user_message_display_content(log)
+                            img_match = re.search(r'(/\S+\.(?:png|jpg|jpeg|gif|webp))', c, re.IGNORECASE)
+                            if img_match and Path(img_match.group(1)).is_file():
+                                img_path = img_match.group(1)
+                                caption = c.replace(img_path, '').strip()[:1024] or None
+                                try:
+                                    await _tg_send_file_safe(
+                                        config["group_id"], img_path, caption, thread_id,
+                                        is_photo=True, important=True,
+                                    )
+                                    mirror = config.get("mirrors", {}).get(orch_name)
+                                    if mirror and mirror.get("chat_id"):
+                                        await _mirror_send_file(
+                                            orch_name, img_path, caption, True,
+                                        )
+                                except Exception as e:
+                                    logger.warning(f"TG send photo failed: {e}")
+                                continue
+                            incoming_header, incoming_body = _incoming_message_parts(log, orch_name)
+                            if _is_internal_chatter(log, incoming_header):
+                                # V-1323: переписка агентов не раздувает топик — одна
+                                # компактная строка в живом ⚙️ вместо сообщения.
+                                turn.add(log["id"], _chatter_line(incoming_header))
+                                await _update_progress(turn, thread_id, orch_name)
+                                continue
+                            if incoming_header is not None:
+                                expanded_text, expanded_entities = _expandable_message(
+                                    incoming_header, incoming_body,
+                                )
                                 await _tg_send_safe(
-                                    chat_id, text, thread_id, entities=entities,
-                                    important=True, disable_link_preview=True,
+                                    config["group_id"], expanded_text, thread_id,
+                                    entities=expanded_entities, important=True,
+                                    telemetry_key=("stream", thread_id, log["id"], 0),
                                 )
-                                mirror = config.get("mirrors", {}).get(orch_name) or {}
-                                if (mirror.get("chat_id"), mirror.get("topic_id")) != (
-                                    chat_id, thread_id,
-                                ):
-                                    await _mirror_send(
-                                        orch_name, text, entities=entities, important=True,
-                                    )
+                                await _mirror_send(
+                                    orch_name, expanded_text,
+                                    entities=expanded_entities, important=True,
+                                )
                                 continue
-                        c = user_message_display_content(log)
-                        img_match = re.search(r'(/\S+\.(?:png|jpg|jpeg|gif|webp))', c, re.IGNORECASE)
-                        if img_match and Path(img_match.group(1)).is_file():
-                            img_path = img_match.group(1)
-                            caption = c.replace(img_path, '').strip()[:1024] or None
-                            try:
-                                await _tg_send_file_safe(
-                                    config["group_id"], img_path, caption, thread_id,
-                                    is_photo=True, important=True,
-                                )
-                                mirror = config.get("mirrors", {}).get(orch_name)
-                                if mirror and mirror.get("chat_id"):
-                                    await _mirror_send_file(
-                                        orch_name, img_path, caption, True,
-                                    )
-                            except Exception as e:
-                                logger.warning(f"TG send photo failed: {e}")
-                            continue
-                        incoming_header, incoming_body = _incoming_message_parts(log, orch_name)
-                        if _is_internal_chatter(log, incoming_header):
-                            # V-1323: переписка агентов не раздувает топик — одна
-                            # компактная строка в живом ⚙️ вместо сообщения.
-                            turn.add(log["id"], _chatter_line(incoming_header))
-                            await _update_progress(turn, thread_id, orch_name)
-                            continue
-                        if incoming_header is not None:
-                            expanded_text, expanded_entities = _expandable_message(
-                                incoming_header, incoming_body,
-                            )
-                            await _tg_send_safe(
-                                config["group_id"], expanded_text, thread_id,
-                                entities=expanded_entities, important=True,
-                                telemetry_key=("stream", thread_id, log["id"], 0),
-                            )
-                            await _mirror_send(
-                                orch_name, expanded_text,
-                                entities=expanded_entities, important=True,
-                            )
-                            continue
-                        text = f"👤\n{incoming_body}"
+                            text = f"👤\n{incoming_body}"
                     elif t == "text" and _is_platform_text_message(log):
                         incoming_header, incoming_body = _incoming_message_parts(log, orch_name)
                         if _is_internal_chatter(log, incoming_header):
