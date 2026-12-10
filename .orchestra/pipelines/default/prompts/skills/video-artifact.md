@@ -163,6 +163,26 @@ check does not judge good placement; look at the unzoomed opening frame yourself
 front of the desk, not beside it). Working scenes: `.orchestra/tasks/V-917/demo/scene.html`,
 `.orchestra/tasks/V-935/openings/openings.html`.
 
+### Component kit (`paper-kit.js`) and pre-render linter (`scene_lint.py`)
+
+- **Reusable light-theme SVG kit (`scripts/video_artifact/paper-kit.js`):** auto-injected on
+  `window.PaperKit` by both `make.py` and `scene_lint.py` (and usable standalone via `<script>`).
+  Every helper is pure in `t` and auto-measures real SVG text bboxes so labels never clip:
+  `AutoPill`, `FormulaBox`, `Callout`, `StepHeader`, `FocusGroup`/`FocusLayout` (enforces the
+  single-point-of-focus rule by dimming inactive zones to ~0.22), `Chart2D`/`LineChart`,
+  `Histogram`, `PixelGrid`, and `LayerGraph` (green positive / red negative weighted edges with
+  `focusNode`/`focusEdge` single-node zoom).
+- **Pre-render lint before spending TTS/render time (`scripts/video_artifact/scene_lint.py`):**
+  run a single 5–10 s headless Chromium pass with synthetic durations (`0` TTS credits):
+  ```sh
+  uv run --frozen python scripts/video_artifact/scene_lint.py scene.html --out <folder>
+  ```
+  Checks `STEPS`/speech validation, JS/console errors, `P.seek(t)` determinism (forward vs backward
+  re-seek), 1-line `.cap` wrap/overflow, SVG `viewBox` bounds, visible text-vs-text collisions,
+  text-overflowing-backing-`<rect>`, and `Paper.supportIssues()`, and writes a labeled
+  `<name>-lint-contact.png` (red border on failed steps). Pass `--json` for structured output,
+  `--contact-sheet PATH` for an explicit sheet path, or `--strict-warnings` to fail on warnings.
+
 ## Second engine: Manim
 
 Manim is the library used by 3Blue1Brown. Grant works on ManimGL; use Community Edition
@@ -212,8 +232,9 @@ early with `--preview-step N` or `--preview-range A:B`; it writes a contact shee
 TTS. Send that draft to the owner before starting the full build. Run
 `--timing-only` next: voice durations and statically supported animation lengths are checked
 before frames render; unsupported scenes use Manim `--dry_run`. Fix timing/layout issues, then build
-the full video. Build output reports voice/frame/step counts and ETA; concurrent heavy builds queue
-on a host-wide lock and print the current build they await.
+the full video. Build output reports voice/frame/step counts and ETA; builds default to a
+per-`--out`-directory lock so independent videos render in parallel safely (pass `--global-lock`
+to serialize on one host-wide lock).
 
 **Formulas are LaTeX.** `MathTex` (math) and `Tex` (text with `$…$`) render through TeX and look
 like textbook typesetting. `manim_voice` puts the project's TinyTeX on PATH and installs a
@@ -268,11 +289,14 @@ printf '%s\n' "$DEEPGRAM_API_KEY" | ssh -o BatchMode=yes kesha@localhost \
 ```
 
 Add `--lang en` for an English scene. Always use `bg_create(type="run")`: a 69 s video took 9.5 min
-(six parallel Chromium frame writers via `--jobs`; one thread took 25 min). `--stills` skips video and
-produces phrase timing/contact sheets (it synthesizes); `--timing-only` checks phrase and animation
-lengths without rendering (it synthesizes too); `--check-only` checks an existing MP4 against the
-matching `<name>.timing.json` and generates no speech. `--rate` defaults to 1.0; the pauses the tool
-adds scale with it, `hold` and explicit `[sec]` do not.
+(six parallel Chromium frame writers via `--jobs`; one thread took 25 min). `--tts-only` runs speech
+validation, synthesizes TTS and writes `<name>.timing.json` with zero Chromium/frame rendering;
+`--stills` skips video and produces phrase timing/contact sheets (it synthesizes); `--timing-only`
+checks phrase and animation lengths without launching Chromium or rendering frames (it synthesizes
+too); `--check-only` checks an existing MP4 against the matching `<name>.timing.json` and generates
+no speech. Builds lock per `--out` directory by default (safe parallel renders across distinct
+`--out` folders; `--global-lock` restores a single shared lock). `--rate` defaults to 1.0; the
+pauses the tool adds scale with it, `hold` and explicit `[sec]` do not.
 
 ### Local engines (explicit choice only)
 
