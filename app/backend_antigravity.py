@@ -1584,11 +1584,18 @@ class AntigravityBackend:
             if isinstance(update.get("usage"), dict):
                 self._reported_usage = update["usage"]
             quota = update.get("quota")
-            if isinstance(quota, dict) and not self._relay_spec and self._owner is not None and self._owner.home == canonical_profile():
-                weekly = normalize_antigravity_quota(quota)
-                short = normalize_antigravity_five_hour_quota(quota)
-                if any(v is not None for v in (*weekly.values(), *short.values())):
-                    _publish_quota(weekly, time.time(), self._owner.epoch, short)
+            if isinstance(quota, dict) and not self._relay_spec:
+                owner_home = self._owner.home if self._owner is not None else self.home
+                if owner_home == canonical_profile():
+                    weekly = normalize_antigravity_quota(quota)
+                    short = normalize_antigravity_five_hour_quota(quota)
+                    if any(v is not None for v in (*weekly.values(), *short.values())):
+                        epoch = (
+                            self._owner.epoch
+                            if self._owner is not None
+                            else str((self._mux_lease or {}).get("epoch") or "")
+                        )
+                        _publish_quota(weekly, time.time(), epoch, short)
             if "used" in update or "size" in update:
                 self._context=current_context(update.get("used"),update.get("size"))
             cost=update.get("cost") or {}

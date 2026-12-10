@@ -1540,7 +1540,12 @@ def publish_antigravity_quota(weekly, short, observed, *, generation=None) -> No
     from app.provider_safety import record_provider_quota_observation
 
     cache = _antigravity_usage_cache
-    if observed <= cache.get("ts", 0):
+    if not _finite_number(observed) or float(observed) <= 0:
+        return
+    observed_ts = float(observed)
+    # 10us tolerance absorbs SQLite ISO microsecond roundtrip after restart hydration
+    # without suppressing distinct observations.
+    if observed_ts <= float(cache.get("ts") or 0.0) + 1e-5:
         return
     providers = _provider_usage_snapshot(None, None, None, weekly, short)
     if not providers:
@@ -1548,10 +1553,84 @@ def publish_antigravity_quota(weekly, short, observed, *, generation=None) -> No
     usage_save_snapshot(
         None, None, "", "", sum(s.cost_usd for s in manager.sessions.values()),
         sum(s.status.value == "running" for s in manager.sessions.values()),
-        providers=providers, observed_at=observed,
+        providers=providers, observed_at=observed_ts,
     )
-    cache.update(data=weekly, five_hour=short, ts=observed, failed_at=0.0, generation=generation)
-    record_provider_quota_observation("antigravity", observed)
+    cache.update(
+        data=weekly, five_hour=short, ts=observed_ts, failed_at=0.0, generation=generation,
+    )
+    record_provider_quota_observation("antigravity", observed_ts)
+
+
+def _publish_external_mux_quota_snapshot(snap: object, *, now: float | None = None) -> bool:
+    """Persist a fresh quota observation from standalone agy-acp-mux into usage_snapshots.
+
+    Under PR-2B lock-free isolation, standalone agy-acp-mux keeps quota in memory only
+    and never writes orchestra.db. orchestra.service owns persisting new observations
+    using mux's original observation timestamp (never re-stamping stale/cached data).
+    """
+    from app.quota_gate import ANTIGRAVITY_IDLE_MAX_AGE
+
+    if not isinstance(snap, dict):
+        return False
+    raw_ts = snap.get("ts")
+    if not _finite_number(raw_ts) or float(raw_ts) <= 0:
+        return False
+    observed = float(raw_ts)
+    now_ts = time.time() if now is None else float(now)
+    if observed > now_ts + 60.0 or (now_ts - observed) >= ANTIGRAVITY_IDLE_MAX_AGE:
+        return False
+    hydrate_antigravity_quota()
+    cache = _antigravity_usage_cache
+    if observed <= float(cache.get("ts") or 0.0) + 1e-5:
+        return False
+    weekly = snap.get("data") if isinstance(snap.get("data"), dict) else None
+    short = snap.get("five_hour") if isinstance(snap.get("five_hour"), dict) else None
+    if not _provider_usage_snapshot(None, None, None, weekly, short):
+        return False
+    generation = snap.get("generation")
+    try:
+        publish_antigravity_quota(weekly, short, observed, generation=generation)
+        return True
+    except (OSError, sqlite3.Error) as error:
+        logger.warning(
+            "Could not persist external mux Antigravity quota (%s)", type(error).__name__,
+        )
+        cache.update(
+            data=weekly or cache.get("data"),
+            five_hour=short or cache.get("five_hour"),
+            ts=observed,
+            failed_at=0.0,
+            generation=generation,
+        )
+        return False
+
+
+async def _sync_external_mux_antigravity_quota(*, timeout: float = 5.0) -> bool:
+    """Passively pull cached quota from standalone agy-acp-mux (refresh=False, zero probes)."""
+    from app.acp_mux_client import AcpMuxClient, external_acp_mux_enabled
+    from app.backend_antigravity import canonical_profile
+
+    if is_provider_disabled("antigravity") or not external_acp_mux_enabled():
+        return False
+    async with _quota_refresh_locks["antigravity"]:
+        if is_provider_disabled("antigravity") or not external_acp_mux_enabled():
+            return False
+        client = AcpMuxClient(canonical_profile())
+        try:
+            async with asyncio.timeout(timeout):
+                await client.connect()
+                snap = await client.quota_snapshot(refresh=False)
+            return _publish_external_mux_quota_snapshot(snap)
+        except Exception as error:
+            logger.debug(
+                "Passive external mux Antigravity quota sync skipped (%s)", type(error).__name__,
+            )
+            return False
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
 
 def hydrate_antigravity_quota() -> None:
@@ -1592,14 +1671,7 @@ async def _refresh_antigravity_usage(*, force_refresh=False) -> None:
             try:
                 await client.connect()
                 snap = await client.quota_snapshot(refresh=True, force=force_refresh)
-                hydrate_antigravity_quota()
-                if isinstance(snap, dict) and snap.get("ts", 0.0) > cache.get("ts", 0.0):
-                    cache.update(
-                        data=snap.get("data") or cache.get("data"),
-                        five_hour=snap.get("five_hour") or cache.get("five_hour"),
-                        ts=float(snap["ts"]),
-                        failed_at=0.0,
-                    )
+                _publish_external_mux_quota_snapshot(snap)
             except Exception as error:
                 cache["failed_at"] = time.time()
                 logger.warning("Antigravity external mux quota refresh unavailable (%s)", type(error).__name__)
@@ -2237,8 +2309,10 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
     # В историю идут ТОЛЬКО свежие ответы. Подстановка кеша (как было раньше)
     # штампует последнее известное значение новым временем — рисует ровную
     # линию там, где провайдер на самом деле молчал.
-    # Antigravity snapshots are persisted at observation time. This background
-    # loop stays passive for the account and never re-stamps cached values.
+    # Antigravity snapshots are persisted at observation time. Under standalone
+    # agy-acp-mux (PR-2B), mux never writes orchestra.db, so passively sync any newer
+    # cached mux observation here (refresh=False, zero OAuth/CLI probes).
+    await _sync_external_mux_antigravity_quota()
     providers = _provider_usage_snapshot(anthropic_data, codex_data, grok_data)
     # Спросили, но не ответил → явная метка. Без неё «молчит» неотличимо от
     # «не настроен»: в обоих случаях ключа провайдера просто нет.
