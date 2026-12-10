@@ -69,6 +69,7 @@ TTS_EN_PYTHON = Path(os.environ.get("ORCHESTRA_TTS_EN_PYTHON", TTS_EN_HOME / "ve
 MANIM_HOME = Path(os.environ.get("ORCHESTRA_MANIM_HOME", Path.home() / ".local/share/orchestra-manim"))
 MANIM_BIN = MANIM_HOME / "env/bin"
 BUILD_LOCK_PATH = Path.home() / ".cache/orchestra-video-artifact/build.lock"
+FALLBACK_PLAYWRIGHT_BROWSERS_PATH = Path("/home/kesha/.cache/ms-playwright")
 SR = 48000
 FRAMES = {"landscape": {"width": 1280, "height": 720}, "vertical": {"width": 720, "height": 1280}}
 SCALE = 1.5  # 1280×720 CSS-пикселей → кадр 1920×1080; 720×1280 → 1080×1920
@@ -154,6 +155,22 @@ def frame_format() -> str:
     return os.environ.get("VIDEO_ARTIFACT_FORMAT", "landscape")
 
 
+def ensure_playwright_browsers_path() -> Path | None:
+    """Ensure Playwright finds Chromium when PLAYWRIGHT_BROWSERS_PATH is unset or missing."""
+    env_val = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_val:
+        env_path = Path(env_val)
+        if env_path.is_dir():
+            return env_path
+    default_cache = Path.home() / ".cache" / "ms-playwright"
+    if default_cache.is_dir() and any(default_cache.glob("chromium*")):
+        return default_cache
+    if FALLBACK_PLAYWRIGHT_BROWSERS_PATH.is_dir():
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(FALLBACK_PLAYWRIGHT_BROWSERS_PATH)
+        return FALLBACK_PLAYWRIGHT_BROWSERS_PATH
+    return None
+
+
 def open_scene(pw, scene: Path, voice: dict | None, theme: str = "paper"):
     fmt = frame_format()
     browser = pw.chromium.launch()
@@ -163,6 +180,9 @@ def open_scene(pw, scene: Path, voice: dict | None, theme: str = "paper"):
     page.on("console", lambda m: m.type == "error" and errors.append(m.text))
     page.add_init_script(f"window.__PAPER_SCENES = {json.dumps(paper_scenes(), ensure_ascii=False)};")
     page.add_init_script((HERE / "paper.js").read_text())
+    paper_kit = HERE / "paper-kit.js"
+    if paper_kit.is_file():
+        page.add_init_script(paper_kit.read_text())
     if hook := os.environ.get("VIDEO_ARTIFACT_HOOK"):
         page.add_init_script(f"window.__HOOK = {{text: {json.dumps(hook, ensure_ascii=False)}, until: {HOOK_SECONDS}}};")
     if voice is not None:
@@ -209,6 +229,7 @@ def safe_area_issues(page, where: str) -> list[str]:
 
 def read_steps(scene: Path, lang: str) -> list[dict]:
     warn_old_player(scene)
+    ensure_playwright_browsers_path()
     with sync_playwright() as pw:
         browser, page = open_scene(pw, scene, None)
         steps = page.evaluate("STEPS.map(s => ({t: s.t, say: s.say || '', sub: s.sub || null, hold: s.hold ?? null, d: s.d, events: s.events || []}))")
@@ -306,8 +327,9 @@ def apply_stress_dictionary(steps: list[dict], path: Path = STRESS_DICT) -> list
 
 
 def repeated_numeral_run(text: str) -> int:
+    cleaned = re.sub(r"\[\s*\d+(?:[.,]\d+)?\s*\]", " ", text)
     longest = current = 0
-    for word in re.findall(r"[А-Яа-яЁё0-9]+", text.lower()):
+    for word in re.findall(r"[А-Яа-яЁё0-9]+", cleaned.lower()):
         if word.isdigit() or word in RUSSIAN_NUMERAL_WORDS:
             current += 1
             longest = max(longest, current)
@@ -667,6 +689,7 @@ def render(scene: Path, timing: dict, out: Path, name: str, fps: int, video: boo
     voice = {"d": [row["d"] for row in timing["steps"]]}
     frames_dir = out / "frames" / name
     frames_dir.mkdir(parents=True, exist_ok=True)
+    ensure_playwright_browsers_path()
     with sync_playwright() as pw:
         browser, page = open_scene(pw, scene, voice, theme)
         applied = page.evaluate("[window.__VOICE_APPLIED === true, P.T, STEPS.map(s => s.d)]")
@@ -763,6 +786,7 @@ def render_part(args) -> None:
         ["ffmpeg", "-v", "error", "-y", "-framerate", str(fps), "-f", "image2pipe", "-i", "-",
          "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", path],
         stdin=subprocess.PIPE)
+    ensure_playwright_browsers_path()
     with sync_playwright() as pw:
         browser, page = open_scene(pw, scene, voice, theme)
         last_t, shot = None, b""
@@ -855,6 +879,7 @@ def preview_html(scene: Path, steps: list[dict], out: Path, name: str, first_ste
     voice = {"d": durations}
     frames = out / f".preview-renders-{first_step}-{last_step}"
     frames.mkdir(parents=True, exist_ok=True)
+    ensure_playwright_browsers_path()
     with sync_playwright() as pw:
         browser, page = open_scene(pw, scene, voice, theme)
         applied = page.evaluate("[window.__VOICE_APPLIED === true, P.T]")
@@ -898,6 +923,19 @@ def manim_timing_check(scene: Path, cls: str, timing: dict, out: Path, name: str
     print(f"проверка таймингов: {'Manim --dry_run' if report.get('fallback') else 'статически'}, "
           f"{len(timing['steps'])} шагов", flush=True)
     return report
+
+
+def resolve_build_lock_path(out: Path, *, global_lock: bool = False) -> Path:
+    env_lock = os.environ.get("ORCHESTRA_VIDEO_LOCK", "").strip()
+    if global_lock:
+        return Path(env_lock) if env_lock else BUILD_LOCK_PATH
+    if env_lock:
+        env_path = Path(env_lock)
+        base_dir = env_path.parent if env_path.suffix == ".lock" else env_path
+    else:
+        base_dir = BUILD_LOCK_PATH.parent
+    digest = hashlib.sha256(str(out.resolve()).encode("utf-8")).hexdigest()[:16]
+    return base_dir / f"build-{digest}.lock"
 
 
 @contextmanager
@@ -1133,6 +1171,10 @@ def _main() -> None:
     preview.add_argument("--preview-step", type=int, help="быстрый стоп-кадр шага без TTS")
     preview.add_argument("--preview-range", help="быстрый контакт-лист шагов, например 5:8")
     ap.add_argument("--timing-only", action="store_true", help="проверить длительности фраз и анимаций без рендера")
+    ap.add_argument("--tts-only", action="store_true",
+                    help="только синтез TTS и timing.json без рендера кадров и Chromium")
+    ap.add_argument("--global-lock", action="store_true",
+                    help="использовать общий lock-файл вместо блокировки по каталогу --out")
     ap.add_argument("--no-check", action="store_true")
     ap.add_argument("--check-only", action="store_true", help="только проверить готовый MP4")
     args = ap.parse_args()
@@ -1145,7 +1187,11 @@ def _main() -> None:
     os.environ["VIDEO_ARTIFACT_THEME"] = args.theme  # Manim-подпроцессы (сборка, предпросмотр, тайминг) берут тему отсюда
     out, name = args.out, args.scene.stem
     out.mkdir(parents=True, exist_ok=True)
+    with build_lock(resolve_build_lock_path(out, global_lock=args.global_lock), name):
+        _run_build(args, out, name)
 
+
+def _run_build(args: argparse.Namespace, out: Path, name: str) -> None:
     manim = args.scene.suffix == ".py"
     if manim:
         cls, steps = manim_steps(args.scene, args.lang)
@@ -1203,11 +1249,11 @@ def _main() -> None:
             fail(f"не найдена фоновая дорожка: {args.music}")
         music = args.music
         music_line = music_credit_line(music, args.music_source, args.music_license, custom=True)
-    elif not args.no_music and not (args.stills or args.timing_only):
+    elif not args.no_music and not (args.stills or args.timing_only or args.tts_only):
         music = default_bed()
         music_line = music_credit_line(music, None, None, custom=False)
     pipeline = None
-    if not manim and not args.stills and not args.check_only:
+    if not manim and not args.stills and not args.check_only and not args.timing_only and not args.tts_only:
         pipeline = HTMLRenderPipeline(args.scene, steps, out, name, args.fps, args.jobs, args.rate, args.theme)
     rendered_clips = []
     speech_started = time.monotonic()
@@ -1254,16 +1300,19 @@ def _main() -> None:
                            voice=voice, on_ready=render_ready, engine=engine, stress=not args.no_stress,
                            lang=args.lang, stability=args.tts_stability, similarity=args.tts_similarity)
         timing = plan(steps, clips, args.rate)
-    if manim and not args.check_only:
+    if manim and not args.check_only and not args.tts_only:
         manim_timing_check(args.scene, cls, timing, out, name)
     print("stage 2/4: timing plan ready", flush=True)
     if pipeline:
         pipeline.finish()
-    sheet = sound_cues(timing, args.fps, out / f"{name}.voice.wav", music)
+    sheet = {} if args.tts_only else sound_cues(timing, args.fps, out / f"{name}.voice.wav", music)
     (out / f"{name}.timing.json").write_text(json.dumps(timing, ensure_ascii=False, indent=1))
     for row in timing["steps"]:
         print(f"  {row['phrase_start']:6.2f}–{row['phrase_end']:6.2f}  шаг {row['d']:5.2f} с  {row['say']}")
     print(f"длина ролика {PRE + timing['T'] + POST:.1f} с")
+    if args.tts_only:
+        print("озвучка и тайминг готовы; рендер пропущен", flush=True)
+        return
     if args.timing_only:
         print("тайминг проверен; рендер пропущен", flush=True)
         return
@@ -1304,9 +1353,7 @@ def _main() -> None:
 
 
 def main() -> None:
-    scene = next((Path(arg) for arg in sys.argv[1:] if not arg.startswith("-")), Path("scene"))
-    with build_lock(BUILD_LOCK_PATH, scene.stem):
-        _main()
+    _main()
 
 
 if __name__ == "__main__":
