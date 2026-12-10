@@ -1,6 +1,7 @@
 """Session routes: CRUD, send, stream, merge/switch, model/prompt/description management."""
 
 import asyncio
+import gzip
 import hashlib
 import json
 import logging
@@ -10,10 +11,9 @@ import sqlite3
 import subprocess
 import time
 import uuid
-from datetime import datetime
-from app.task_refs import task_ref as public_task_ref
-
+from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Literal
 
@@ -38,6 +38,7 @@ from app.db import (
     parse_log_kinds,
     search_logs,
 )
+from app.task_refs import task_ref as public_task_ref
 from app.auth import is_owner_mode
 from app.deps import manager
 from app.backend_protocol import CodexWriterConflictError
@@ -430,7 +431,7 @@ class FanMemberTerminalRequest(BaseModel):
     summary: str = ""
 
 
-def _conditional(request: Request, payload) -> Response:
+def _conditional(request: Request, payload, cache_control: str = "no-cache") -> Response:
     """Отдать payload с ETag, а при совпадении If-None-Match — пустой 304.
 
     Дашборд опрашивает `/api/sessions` каждые 3 секунды, и ответ весит 48.8 КБ даже когда
@@ -440,12 +441,19 @@ def _conditional(request: Request, payload) -> Response:
     невозможен by design. `no-cache` означает «кешируй, но всегда переспрашивай» — без него
     браузер не пришлёт If-None-Match.
     """
-    body = json.dumps(payload, ensure_ascii=False, default=str, sort_keys=True)
-    tag = '"' + hashlib.md5(body.encode()).hexdigest() + '"'
-    headers = {"ETag": tag, "Cache-Control": "no-cache"}
+    body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    # A weak validator covers both HTTP content encodings of the same JSON.
+    tag = 'W/"' + hashlib.md5(body).hexdigest() + '"'
+    headers = {"ETag": tag, "Cache-Control": cache_control, "Vary": "Accept-Encoding"}
     if request.headers.get("if-none-match") == tag:
         return Response(status_code=304, headers=headers)
-    return JSONResponse(payload, headers=headers)
+    # Ordinary dashboard browsers advertise bare gzip. Compress here in the DB
+    # worker so Starlette does not spend tens of ms deflating history on the loop.
+    encodings = request.headers.get("accept-encoding", "").lower().split(",")
+    if len(body) >= 1024 and any(value.strip() == "gzip" for value in encodings):
+        body = gzip.compress(body, compresslevel=6, mtime=0)
+        headers["Content-Encoding"] = "gzip"
+    return Response(content=body, media_type="application/json", headers=headers)
 
 
 def _resolve_authorized_scope(
@@ -462,21 +470,16 @@ def _resolve_authorized_scope(
 
 @router.get("/api/sessions")
 async def list_sessions(request: Request, scope: Optional[str] = None):
-    resolved_scope, error_response = await asyncio.to_thread(
-        _resolve_authorized_scope, request, scope,
-    )
-    if error_response is not None:
-        return error_response
-    query_scope = resolved_scope or None
-    # Snapshotting 80+ live/persisted sessions performs two SQLite reads and JSON-ready
-    # projection. Keep that work off the event loop so one cold disk/swap page cannot freeze
-    # SSE and make every browser retry the same request at once.
+    # Resolve authorization, read the listing and encode the resulting response
+    # together. A cold SQLite or runtime metadata read must not stall live SSE.
     def snapshot():
         from app.checklists import summaries_for_sessions
-
         from app.limit_wake import safe_limit_wake_marks
 
-        rows = manager.list_sessions(query_scope)
+        resolved_scope, error_response = _resolve_authorized_scope(request, scope)
+        if error_response is not None:
+            return error_response
+        rows = manager.list_sessions(resolved_scope or None)
         summaries = summaries_for_sessions(rows)
         marks = safe_limit_wake_marks()
         for row in rows:
@@ -484,10 +487,9 @@ async def list_sessions(request: Request, scope: Optional[str] = None):
                 row["checklist_progress"] = summaries[row["id"]]
             if row.get("id") in marks:
                 row["limit_wake"] = marks[row["id"]]
-        return rows
+        return _conditional(request, rows)
 
-    payload = await asyncio.to_thread(snapshot)
-    return _conditional(request, payload)
+    return await asyncio.to_thread(snapshot)
 
 
 @router.get("/api/sessions/{name}/info-panel")
@@ -1059,15 +1061,79 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# Only these plain call/result pairs are unconditionally folded by both chat modes.
+# Unknown/wrapped tools, inter-agent deliveries, orphan results and media keep the
+# normal representation. Projection is used only for the initial detached snapshot.
+_HISTORY_DETAIL_TOOLS = frozenset({
+    "bash", "exec_command", "shell", "run_command", "read", "read_file", "view_file",
+    "edit", "edit_file", "write", "write_file", "grep", "glob", "apply_patch",
+    "functions.exec_command", "functions.apply_patch", "functions.write_stdin",
+})
+
+_HISTORY_EDIT_BODIES = {"new_string", "old_string", "content", "Content"}
+_HISTORY_MEDIA = re.compile(r"""['"]?(?:data|type)['"]?\s*[:=]\s*['"](?:image['"]|[A-Za-z0-9+/=\s]{500})""")
+
+
+def _compact_chat_tools(rows: list[dict]) -> None:
+    for row in rows:
+        if row["type"] != "thinking":
+            continue
+        content = row["content"] or ""
+        prefix = content[:256]
+        # The folded reasoning preview strips Markdown then shows 92 UTF-16
+        # units. Enough plain characters before any code fence fixes that
+        # preview independently of the tail. ACP segments use a separate card.
+        segment = row.get("item_id") or row.get("event_id") or ""
+        if (len(content) > 1024 and not segment.startswith("acp:")
+                and "`" not in prefix and sum(char.isalnum() for char in prefix) > 92
+                and not _HISTORY_MEDIA.search(content)):
+            row["content"] = prefix
+            row["history_deferred"] = True
+
+    uses = Counter(row.get("tool_use_id") for row in rows)
+    for call, result in zip(rows, rows[1:]):
+        if call["type"] != "tool" or result["type"] != "tool_result":
+            continue
+        call_id = call.get("tool_use_id")
+        if not call_id or call_id != result.get("tool_use_id") or uses[call_id] != 2:
+            continue
+        name, sep, body = (call["content"] or "").partition(":")
+        tool = (call.get("tool_name") or name).lower()
+        if tool not in _HISTORY_DETAIL_TOOLS or name.strip().lower() != tool:
+            continue
+        if result.get("tool_name") and result["tool_name"].lower() != tool:
+            continue
+        if sep and len(body) > 512 and not (call.get("projection") or call.get("trunc")):
+            # The normal card consumes the canonical row on expansion. Its folded
+            # title needs command/description/path, but never an edit's source text.
+            if isinstance(call.get("raw_input"), dict):
+                del call["raw_input"]
+                call["history_deferred"] = True
+            if tool in {"edit", "edit_file", "write", "write_file"}:
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict) and parsed.keys() & _HISTORY_EDIT_BODIES:
+                    for field in _HISTORY_EDIT_BODIES:
+                        parsed.pop(field, None)
+                    call["content"] = name + ": " + json.dumps(
+                        parsed, ensure_ascii=False, separators=(",", ":"),
+                    )
+                    call["history_deferred"] = True
+        content = result["content"] or ""
+        if (len(content) > 512 and not result.get("projection")
+                and not _HISTORY_MEDIA.search(content)
+                and "<tool_use_error>" not in content):
+            result["content"] = content[:128]
+            result["history_deferred"] = True
+
+
 @router.get("/api/sessions/{name}/logs")
 async def get_session_logs(name: str, request: Request, scope: str,
                            after_id: int = 0, before_id: int = 0,
-                           limit: int | None = None, max_bytes: int = 0, cap: int = 0):
-    resolved_scope, error_response = await asyncio.to_thread(
-        _resolve_authorized_scope, request, scope,
-    )
-    if error_response is not None:
-        return error_response
+                           limit: int | None = None, max_bytes: int = 0, cap: int = 0,
+                           compact_tools: bool = False):
     # Live chat snapshots are authoritative state, not an asset. A browser/intermediary
     # replaying an older 200 here recreates the exact "old messages, then SSE catches up"
     # staircase that the network-first client is designed to eliminate.
@@ -1075,41 +1141,45 @@ async def get_session_logs(name: str, request: Request, scope: str,
         limit = max(0, min(limit, 1000))
     elif before_id > 0:
         limit = 500
-    session_id = manager.get_session_id(name, resolved_scope)
-    if not session_id:
-        return JSONResponse({"error": "not found"}, status_code=404)
 
-    def annotate(log: dict) -> dict:
-        result = annotate_user_message(log)
-        if result.get("type") != "status":
-            return result
-        return {
-            **result,
-            "status_hidden": is_internal_telemetry_status(
-                str(log.get("content") or "")
-            ),
-        }
+    def snapshot():
+        resolved_scope, error_response = _resolve_authorized_scope(request, scope)
+        if error_response is not None:
+            return error_response
+        session_id = manager.get_session_id(name, resolved_scope)
+        if not session_id:
+            return JSONResponse({"error": "not found"}, status_code=404)
 
-    if before_id > 0:
-        logs = get_logs_before(session_id, before_id, limit,
-                               max(0, min(max_bytes, 1 << 20)),
-                               max(0, min(cap, 1 << 20)))
-    elif after_id > 0:
-        if limit is None:
+        def annotate(log: dict) -> dict:
+            result = annotate_user_message(log)
+            if result.get("type") != "status":
+                return result
+            return {
+                **result,
+                "status_hidden": is_internal_telemetry_status(
+                    str(log.get("content") or "")
+                ),
+            }
+
+        if before_id > 0:
+            logs = get_logs_before(session_id, before_id, limit,
+                                   max(0, min(max_bytes, 1 << 20)),
+                                   max(0, min(cap, 1 << 20)))
+        elif after_id > 0:
+            if limit is None:
+                logs = get_logs(session_id, after_id=after_id)
+            else:
+                logs = get_logs(session_id, after_id=after_id, limit=limit)
+        elif limit is None:
             logs = get_logs(session_id, after_id=after_id)
         else:
-            logs = get_logs(session_id, after_id=after_id, limit=limit)
-    elif limit is None:
-        logs = get_logs(session_id, after_id=after_id)
-    else:
-        logs = get_logs(session_id, limit=limit)
-    payload = [annotate(log) for log in logs]
-    body = json.dumps(payload, ensure_ascii=False, default=str, sort_keys=True)
-    tag = '"' + hashlib.md5(body.encode()).hexdigest() + '"'
-    headers = {"ETag": tag, "Cache-Control": "no-store"}
-    if request.headers.get("if-none-match") == tag:
-        return Response(status_code=304, headers=headers)
-    return JSONResponse(payload, headers=headers)
+            logs = get_logs(session_id, limit=limit)
+        if compact_tools and before_id > 0:
+            _compact_chat_tools(logs)
+        payload = [annotate(log) for log in logs]
+        return _conditional(request, payload, cache_control="no-store")
+
+    return await asyncio.to_thread(snapshot)
 
 
 @router.get("/api/logs/sync")
@@ -1127,16 +1197,19 @@ async def logs_sync(after_id: int = 0, tail: int = 20, cap: int = 16384):
 
 
 @router.get("/api/logs/{log_id}")
-async def get_single_log(log_id: int):
+async def get_single_log(log_id: int, request: Request):
     """Одна строка журнала целиком — для кнопки «загрузить целиком» под обрезанной (#74).
 
     Объявлен ПОСЛЕ /api/logs/sync намеренно: маршруты разбираются по порядку, и путь
     ``sync`` должен достаться своему обработчику, а не свалиться сюда с 422.
     """
-    row = get_log(log_id)
-    if not row:
-        return JSONResponse({"error": "not found"}, status_code=404)
-    return annotate_user_message(row)
+    def full_row():
+        row = get_log(log_id)
+        if not row:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return _conditional(request, annotate_user_message(row), cache_control="no-store")
+
+    return await asyncio.to_thread(full_row)
 
 
 @router.post("/api/fan/open")
