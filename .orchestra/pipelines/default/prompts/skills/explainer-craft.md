@@ -9,6 +9,7 @@ description: "Script, storyboard and pre-build check for an explainer video so t
 
 - Use the horizontal default and vertical rate in their respective formats.
 - Check numbers and pronunciation in the exact voice. Explicit pauses belong to the script.
+- Keep strictly one active focal zone per frame (zero formula/calculation duplication across cards, banners and subtitles); log every owner video-review lesson back into project rules and global skills (owner decision, 2026-12-10).
 
 > **В контуре Hub:** сборка и окружение — раздел «На этом хабе» в скилле `video-artifact`. `pace.py` запускается через `uv`, которого на хабе нет: темп оценивай по `<name>.timing.json`.
 
@@ -70,6 +71,12 @@ Rules:
     Example: "the output error equals p minus y", but `y` never appeared in the video, only in the
     lecture. First a step: "write the right answer as a column: one for the cat, zeros for the rest;
     this is y", and the `y` column stands next to the `p` column; only then the difference.
+11. **Concrete nodes/cells over abstract metaphors (owner decision, 2026-12-10).** Build intuition step by
+    step on living nodes, cells and arrows of one tangible example (canon: `v-dense-softmax`) rather than
+    abstract metaphors ("ravines", "boat bowl", "variances") or walls of 4-decimal fractions.
+12. **Simple numbers for first intuition (owner decision, 2026-12-10).** When explaining the mechanics
+    itself, use integers or 1–2 decimal places, explicitly voicing sign logic ("minus times minus gives
+    plus") and the role of `bias` (`input = 1`).
 
 Block template (2–4 min per idea): `defect or question → concrete example with numbers →
 observation on screen → name and notation → general form → "why so" → repeat the conclusion →
@@ -92,6 +99,10 @@ the defect that leads to the next block`.
 - **A symbol is born from an object.** The label at the object (`q` at the bar) in the same colour,
   then a copy of that label flies into the formula (`TransformFromCopy(label, eq[k])`). The formula is
   assembled from parts already shown, not shown whole (a whole-formula `Write` only for short ones).
+- **Single point of focus — zero duplication (owner decision, 2026-12-10).** Never display the same
+  formula or calculation simultaneously in 2–3 zones of the frame (for example, right card + bottom
+  banner + subtitles) — the viewer loses where to look. At any moment, keep strictly ONE active zone of
+  attention and dim all other elements.
 - **Dim, do not remove.** What is no longer the main thing goes to 15–25 % opacity (`set_opacity`)
   instead of `FadeOut`. The next object can stand beside it in advance as a ghost.
 - **Emphasis** is a frame, an underline, recolouring one symbol; not a new line of text.
@@ -155,8 +166,14 @@ Go through `STEPS` before `--timing-only`; each item is yes/no.
 - [ ] At least one voiced misconception per video (via the Skeptic character).
 - [ ] Walked "from the viewer's seat": every phrase and every object is clear from what the video
       has already shown and said by that second.
+- [ ] Built on concrete nodes/cells and arrows of one tangible example (canon `v-dense-softmax`), not
+      abstract metaphors or walls of 4-decimal fractions.
+- [ ] First-intuition calculations use integers or 1–2 decimals, explicitly voicing signs ("minus times
+      minus gives plus") and `bias` (`input = 1`).
 
 **Storyboard**
+- [ ] Strictly ONE active point of focus per frame; no formula/calculation duplicated across 2–3 zones
+      (card + bottom banner + subtitles), all inactive elements dimmed.
 - [ ] A colour table exists and no colour means two things.
 - [ ] Labels in the scene are ≤ 5 words; definitions are not set as paragraphs.
 - [ ] Every notation appears at its object and is carried into the formula.
@@ -177,6 +194,11 @@ Run `pace.py` and compare with the table in section 4.
 The agent chain "author → tester → proofreader" does not catch the error "knowledge the viewer has
 not yet received": all of them know the material in advance. A final viewing through the viewer's
 eyes is mandatory.
+
+**Post-review skill feedback loop (owner decision, 2026-12-10):** after every owner video review,
+immediately record concrete "what worked / what confused" findings in the project's local video rules
+and escalate universal lessons into the global `explainer-craft` and `video-artifact` skills so quality
+compounds across videos.
 
 ---
 
