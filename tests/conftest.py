@@ -653,6 +653,19 @@ def live_harness_route():
         unregister_model(model_id)
 
 
+@pytest.fixture(autouse=True)
+def _reset_owner_activity_restart_gate():
+    """Keep owner-activity quiet restart gate state isolated across tests."""
+    from app import owner_activity
+    from app.routes import system as system_routes
+
+    owner_activity.reset_owner_activity_state()
+    system_routes._cancel_deferred_owner_restart()
+    yield
+    system_routes._cancel_deferred_owner_restart()
+    owner_activity.reset_owner_activity_state()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _bind_real_manager_into_route_modules():
     """Route modules do `from app.deps import manager`, binding the name at first import.

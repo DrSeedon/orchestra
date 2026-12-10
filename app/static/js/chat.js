@@ -54,6 +54,7 @@ async function sendChat(options = {}) {
             if (uiDebounceTimer) clearTimeout(uiDebounceTimer);
             uiDebounceTimer = setTimeout(() => finalizePending(), UI_DEBOUNCE_MS);
         }
+        window.OrchestraOwnerActivity?.noteActivity('dashboard_send', {immediate: true});
         const result = await api(`/api/sessions/${encodeURIComponent(targetName)}/send`, {
             method: 'POST',
             body: JSON.stringify({ message: msg, scope: targetScope, channel: "dashboard", after_turn: afterTurn }),

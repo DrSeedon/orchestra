@@ -247,6 +247,9 @@ async def _submit_voice_for_sending(
     if isinstance(upload, JSONResponse):
         return upload
     content, content_type, suffix = upload
+    from app.owner_activity import note_owner_activity
+
+    note_owner_activity("dashboard_voice")
 
     voice_id = uuid.uuid4().hex
     path = UPLOADS_DIR / f"dashboard-voice-{voice_id}{suffix}"
@@ -280,6 +283,9 @@ async def transcribe_upload(
     if isinstance(upload, JSONResponse):
         return upload
     content, content_type, suffix = upload
+    from app.owner_activity import note_owner_activity
+
+    note_owner_activity("dashboard_voice")
 
     temp_path = ""
     try:

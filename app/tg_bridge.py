@@ -390,6 +390,10 @@ async def _resolve_orch(msg: types.Message) -> tuple[str | None, object | None]:
     if not session:
         await msg.reply(f"❌ {orch_name} not found")
         return orch_name, None
+    if not getattr(msg.from_user, "is_bot", False):
+        from app.owner_activity import note_owner_activity
+
+        note_owner_activity("telegram_message")
     return orch_name, session
 
 
@@ -505,6 +509,9 @@ async def _flush_batch(sid: str, batch: list):
             for i, (_, content) in enumerate(valid)
         )
     combined = add_user_message_time_prefix(combined, channel="telegram")
+    from app.owner_activity import note_owner_activity
+
+    note_owner_activity("telegram_message")
     from app.main import mutating_admission_open
 
     if not mutating_admission_open():
@@ -5084,6 +5091,9 @@ async def handle_limits(msg: types.Message):
     if not await _is_limits_owner(msg):
         await _tg_send_safe(msg.chat.id, "⛔ Нет доступа.", important=False)
         return
+    from app.owner_activity import note_owner_activity
+
+    note_owner_activity("telegram_message")
 
     try:
         usage = await _get_limits_usage()

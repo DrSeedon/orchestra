@@ -14,6 +14,7 @@ from app.owner_activity import (
     allocate_intervals,
     group_sessions,
     message_intervals,
+    note_owner_activity,
     presence_intervals,
     split_local_days,
     utc,
@@ -131,6 +132,10 @@ def record_event(req: PresenceEventRequest):
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
+    if req.event_type == "input":
+        note_owner_activity("dashboard_typing")
+    elif req.event_type == "scope":
+        note_owner_activity("dashboard_nav")
     return {"ok": True, "duplicate": cursor.rowcount == 0}
 
 

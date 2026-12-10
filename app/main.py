@@ -80,6 +80,7 @@ DRAIN_POLL_S = 0.05
 #: Restart cannot count its own request, and an operator must retain the stop lever while
 #: restart admission is closed. Neither endpoint joins the mutating census.
 _CENSUS_EXEMPT_PATHS = frozenset({
+    "/api/owner/activity",
     "/api/restart",
     "/api/restart/cancel",
     "/api/system/restart-orchestra",

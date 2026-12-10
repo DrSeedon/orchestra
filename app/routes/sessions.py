@@ -1387,6 +1387,10 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 senders=("user" if operator else source_name,),
                 subtype="direct_message", ref=delivery_id,
             )
+            if operator:
+                from app.owner_activity import note_owner_activity
+
+                note_owner_activity("dashboard_send")
 
             existing = message_deliveries._row(delivery_id)
             if existing is not None:
@@ -1693,6 +1697,10 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     senders=("user",) if operator else (("dashboard",) if req.channel == "dashboard" else ("unknown",)),
                     subtype="dashboard" if req.channel == "dashboard" else "http_send",
                 )
+        if provenance.origin == "user":
+            from app.owner_activity import note_owner_activity
+
+            note_owner_activity("dashboard_send")
         from app.antigravity_acp import ensure_interactive_input
         if req.after_turn and req.channel == "dashboard":
             # The second dashboard mode queues only an active turn.  An idle target
