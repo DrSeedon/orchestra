@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
+from functools import cache
 
 from app import db
 from app.events import InjectedMessage, MessageProvenance
@@ -35,31 +36,41 @@ def _parent(worker: dict) -> dict | None:
     return None
 
 
-def held_reports() -> list[dict]:
+def held_reports(worker_ids: list[str] | None = None) -> list[dict]:
     """Project canonical queues, including rows parked by an earlier process."""
     from app import message_deliveries, turn_signals
 
+    if worker_ids == []:
+        return []
+    ids = (json.dumps(worker_ids),) if worker_ids is not None else ()
+    selected = " IN (SELECT value FROM json_each(?))"
     turn_signals.ensure_schema()
     with db._conn() as connection:
         signals = connection.execute(
             "SELECT id, worker_session_id, last_error FROM turn_signals "
             "WHERE state='pending' AND last_error LIKE 'QuotaGateError:%'"
+            + (" AND worker_session_id" + selected if ids else ""), ids,
         ).fetchall()
         messages = connection.execute(
             "SELECT delivery_id, source_session_id, target_session_id, error_json, state "
             "FROM message_deliveries WHERE state IN ('WAITING_QUOTA','QUEUED')"
+            + (" AND source_session_id" + selected if ids else ""), ids,
         ).fetchall()
+
+    @cache
+    def participants(worker_id):
+        worker = db.get_session(worker_id) if worker_id else None
+        return worker, _parent(worker) if worker else None
+
     reports = []
     for row in signals:
-        worker = db.get_session(row["worker_session_id"])
-        parent = _parent(worker) if worker else None
+        worker, parent = participants(row["worker_session_id"])
         if parent:
             reports.append(dict(report_key=f"turn_signal:{row['id']}",
                                 worker=worker, parent=parent, reason=row["last_error"]))
     heads = {}
     for row in messages:
-        worker = db.get_session(row["source_session_id"]) if row["source_session_id"] else None
-        parent = _parent(worker) if worker else None
+        worker, parent = participants(row["source_session_id"])
         if parent and parent["id"] == row["target_session_id"]:
             blocker = row
             if row["state"] != "WAITING_QUOTA":
@@ -81,10 +92,10 @@ def held_reports() -> list[dict]:
     return reports
 
 
-def status_map() -> dict[str, dict]:
+def status_map(worker_ids: list[str] | None = None) -> dict[str, dict]:
     """No cached status: released, cancelled and delivered reports disappear immediately."""
     result = {}
-    for report in held_reports():
+    for report in held_reports(worker_ids):
         worker_id = report["worker"]["id"]
         status = result.setdefault(worker_id, {
             "count": 0, "parent_name": report["parent"]["name"],

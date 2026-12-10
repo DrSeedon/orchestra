@@ -2801,7 +2801,7 @@ class SessionManager:
         from app.report_holds import status_map
         result = []
         seen = set()
-        for s in self.sessions.values():
+        for s in tuple(self.sessions.values()):
             if scope is None or s.scope == scope:
                 result.append(s.to_dict())
                 seen.add(s.id)
@@ -2816,9 +2816,11 @@ class SessionManager:
                                    runtime_error=error.envelope())
                 result.append(row)
         # Cache-timer metadata is runtime-derived; Codex exposes only an approximate window.
-        turn_map = get_last_turn_map()
-        uncertain_targets = targets_with_uncertain_delivery()
-        report_holds = status_map()
+        listed_ids = [row["id"] for row in result]
+        turn_map = get_last_turn_map(listed_ids)
+        scoped_ids = listed_ids if scope is not None else None
+        uncertain_targets = targets_with_uncertain_delivery(scoped_ids)
+        report_holds = status_map(scoped_ids)
         from app.codex_speed import codex_speed_view
 
         for r in result:
@@ -2839,7 +2841,7 @@ class SessionManager:
         return result
 
     def get_session_id(self, name: str, scope: str) -> str | None:
-        for s in self.sessions.values():
+        for s in tuple(self.sessions.values()):
             if s.name == name and s.scope == scope:
                 return s.id
         db_row = get_session_by_name(name, scope)

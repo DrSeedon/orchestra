@@ -1095,9 +1095,19 @@ def get_session_scopes() -> set[str]:
         return {row[0] for row in c.execute("SELECT DISTINCT scope FROM sessions WHERE scope <> ''")}
 
 
-def get_last_turn_map() -> dict[str, str]:
-    """{session_id: last 'turn ended' log ts} for cache-timer display. One query."""
+def get_last_turn_map(session_ids: list[str] | None = None) -> dict[str, str]:
+    """{session_id: last 'turn ended' log ts} for cache-timer display."""
     with _conn() as c:
+        if session_ids is not None:
+            # One endpoint lookup per id in the existing partial (session_id, ts)
+            # index. MAX(ts) with GROUP BY would walk every historical turn.
+            rows = c.execute(
+                "SELECT ids.value AS session_id, (SELECT MAX(ts) FROM logs "
+                "WHERE session_id=ids.value AND type='status' AND content LIKE 'turn ended%') "
+                "AS last_ts FROM json_each(?) AS ids",
+                (json.dumps(list(dict.fromkeys(session_ids))),),
+            )
+            return {row["session_id"]: row["last_ts"] for row in rows if row["last_ts"] is not None}
         rows = c.execute(
             "SELECT session_id, MAX(ts) AS last_ts FROM logs "
             "WHERE type='status' AND content LIKE 'turn ended%' "

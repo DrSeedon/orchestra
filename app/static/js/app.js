@@ -634,7 +634,7 @@ function _tagChatTimelineNode(node, type, ts) {
     let time = '';
     if (ts) {
         const date = new Date(ts);
-        if (!Number.isNaN(date.getTime())) time = `, ${date.toLocaleTimeString(orchLocale(), {hour: '2-digit', minute: '2-digit', hour12: false})}`;
+        if (!Number.isNaN(date.getTime())) time = `, ${_formatChatTime(date)}`;
     }
     node.dataset.chatTimelineType = type;
     if (_isChatTimelineAgentText(node)) node.dataset.chatAnswer = '1';
@@ -3126,13 +3126,13 @@ function selectOrchestrator(name, scope) {
 // а `let` не поднимается: обращение до инициализации бросило бы ReferenceError.
 
 function _renderHistory(agent, rows) {
+    _resetChatFrameState();
     _chatTrimLimit = MAX_CHAT_NODES;
     const meta = chatLogs[agent] = _newChatLogState();
     const chat = $('#chat');
     // Batch all history nodes into a DocumentFragment so the entire snapshot mounts in
     // one layout/MutationObserver pass without per-message reflows.
     const frag = document.createDocumentFragment();
-    if (chat) chat.style.visibility = 'hidden';
     _replayingHistory = true;
     _historyRenderRoot = frag;
     try {
@@ -3146,9 +3146,8 @@ function _renderHistory(agent, rows) {
         _historyRenderRoot = null;
         _replayingHistory = false;
         if (chat) {
+            for (const group of frag.querySelectorAll('.t3-activity-group')) _t3UpdateGroupHeader(group);
             chat.appendChild(frag);
-            chat.scrollTop = chat.scrollHeight;
-            chat.style.visibility = '';
         }
     }
     meta.canLoadOlder = rows.length > 0;
@@ -3170,11 +3169,12 @@ function _afterPaint(fn) {
 async function _fetchHistory(name, scope, signal) {
     const key = `${scope}\0${name}`;
     const previous = _chatHistorySnapshots.get(key);
-    let etag = previous?.etag || '';
+    let etag = '';
     const q = new URLSearchParams({
         scope,
         before_id: String(2 ** 31 - 1),
         limit: String(_CHAT_PAGE),
+        compact_tools: '1',
         cap: String(_CHAT_ROW_CAP),
     });
     const rows = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
@@ -3182,15 +3182,18 @@ async function _fetchHistory(name, scope, signal) {
         priority: 'critical',
         pollKey: 'chat',
         cache: 'no-store',
-        headers: etag ? {'If-None-Match': etag} : {},
-        onResponse: resp => { etag = resp.headers.get('ETag') || etag; },
+        headers: previous?.etag ? {'If-None-Match': previous.etag} : {},
+        onResponse: resp => { etag = resp.headers.get('ETag') || ''; },
     });
     if (rows === null) {
-        if (!previous) throw new TypeError('chat history returned 304 without a local snapshot');
+        if (!previous?.etag) throw new TypeError('chat history returned 304 without a validated snapshot');
         return previous.rows;
     }
     if (!Array.isArray(rows)) throw new TypeError('chat history response is not an array');
-    _chatHistorySnapshots.set(key, {etag, rows});
+    if (!signal?.aborted) {
+        if (etag) _chatHistorySnapshots.set(key, {etag, rows});
+        else _chatHistorySnapshots.delete(key);
+    }
     return rows;
 }
 
@@ -3249,6 +3252,7 @@ function _renderChatLoadState(name, error = null) {
 // последнего id. При смене агента предыдущий snapshot отменяется и не занимает сетевой слот.
 async function _showChatFor(name, scope) {
     if (!name || !scope) return false;
+    if (eventSource) _closeEventSource();
     if (_chatLoadController) _chatLoadController.abort();
     const controller = new AbortController();
     const generation = ++_chatLoadGeneration;
@@ -3296,7 +3300,6 @@ async function onOrchestratorChange() {
     const picker = $('#orch-picker');
     const opt = picker.selectedOptions[0];
     currentScope = picker.value || null;
-    window.OrchestraOwnerActivity?.setScope(currentScope);
     // V-621: чипы тегов другого оркестратора не должны пережить переключение scope.
     _taskTagFilter.clear();
     const restoreUnreadAnchor = _unreadTabs.delete(currentScope);
@@ -3314,12 +3317,12 @@ async function onOrchestratorChange() {
     $('#chat').replaceChildren();
     $('#agent-list')?.replaceChildren();
     _prepareChatAnchorRestore(restoreUnreadAnchor);
+    // Dispatch the primary GET before presence, sidebar work and optional panels.
+    _showChatFor(selectedAgent, currentScope);
+    window.OrchestraOwnerActivity?.setScope(currentScope);
     updateAgentInfo(null);
     updateInputState();
     restoreDraft();
-    // История и поток идут первыми и параллельно с принудительно обновляемым refreshSessions:
-    // старый запрос прошлого scope отменяется сразу через AbortController.
-    _showChatFor(selectedAgent, currentScope);
     refreshSessions({force: true});
     if (_infoTabActive) loadInfoPanel();
     else if (_filesTabActive) initFilePanel();
@@ -3335,19 +3338,33 @@ async function selectAgent(name) {
     if (typeof Connection?.beginSwitch === 'function') Connection.beginSwitch(2000);
     _closeEventSource();
     resetChatTransientState();
+    const previousAgent = selectedAgent;
     selectedAgent = name;
     _hideRateLimitBanner();
     _showChatDropError('');
     resetCompactEventCards();
     $('#chat').replaceChildren();
     _prepareChatAnchorRestore(false);
+    const history = _showChatFor(name, currentScope);
     updateInputState();
     restoreDraft();
     const hadContext = Boolean(contextCache[`${currentScope}:${name}`]);
-    renderAgentList(currentSessions);
+    const selected = currentSessions.find(session => session.name === name);
+    const agentItem = agent => $('#agent-list')?.querySelector(`[data-agent-name="${CSS.escape(agent)}"]`);
+    const selectedItem = agentItem(name);
+    if (selected && selectedItem) {
+        const previous = currentSessions.find(session => session.name === previousAgent);
+        const previousItem = previous && agentItem(previousAgent);
+        if (previousItem) _styleAgentItem(previousItem, previous);
+        _styleAgentItem(selectedItem, selected);
+        updateAgentInfo(selected);
+        renderCodexSpeed();
+    } else {
+        renderAgentList(currentSessions);
+    }
     if (_infoTabActive) loadInfoPanel();
     if (hadContext) fetchAgentContext(name);
-    await _showChatFor(name, currentScope);
+    await history;
 }
 
 const codexSpeedPending = new Map();
@@ -4094,14 +4111,21 @@ function _startCacheCountdown() {
     _pollRegister('orchestrators', loadOrchestrators, 60000, false);
 }
 
+function _styleAgentItem(item, session) {
+    const active = session.name === selectedAgent;
+    const dead = session.status === 'stopped' || session.status === 'error';
+    for (const cls of ['bg-indigo-900/30', 'border', 'border-indigo-500/30']) item.classList.toggle(cls, active);
+    item.classList.toggle('opacity-50', !active && dead);
+    item.classList.toggle('hover:opacity-70', !active && dead);
+    item.classList.toggle('hover:bg-slate-800/50', !active && !dead);
+}
+
 function createAgentItem(s) {
     const isSelected = s.name === selectedAgent;
     const isDead = s.status === 'stopped' || s.status === 'error';
     const item = document.createElement('div');
-    item.className = `agent-item flex items-center gap-3 px-3 py-2 rounded-lg cursor-pointer transition-colors ${
-        isSelected ? 'bg-indigo-900/30 border border-indigo-500/30' :
-        isDead ? 'opacity-50 hover:opacity-70' : 'hover:bg-slate-800/50'
-    }`;
+    item.className = 'agent-item flex items-center gap-3 px-3 py-2 rounded-lg cursor-pointer transition-colors';
+    _styleAgentItem(item, s);
     item.addEventListener('click', () => selectAgent(s.name));
     if (s.id) item.dataset.sessionId = s.id;
     item.dataset.agentName = s.name;
@@ -4967,19 +4991,23 @@ function _apiPermitAvailable(priority) {
     );
 }
 
+function _apiTakeGetPermit() {
+    _apiActiveGets++;
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        _apiReleaseGetPermit();
+    };
+}
+
 function _apiAcquireGetPermit(signal, priority = 'normal') {
     return new Promise((resolve, reject) => {
         const waiter = {signal, priority, resolve, reject, cancelled: false, onAbort: null};
         waiter.grant = () => {
             if (waiter.cancelled) return;
             waiter.onAbort && signal.removeEventListener('abort', waiter.onAbort);
-            _apiActiveGets++;
-            let released = false;
-            resolve(() => {
-                if (released) return;
-                released = true;
-                _apiReleaseGetPermit();
-            });
+            resolve(_apiTakeGetPermit());
         };
         if (signal?.aborted) {
             reject(signal.reason);
@@ -5049,11 +5077,21 @@ async function api(url, opts = {}) {
     const onResponse = opts.onResponse;
     const requestOpts = {...opts};
     delete requestOpts.pollKey;
-    delete requestOpts.priority;
+    if (priority === 'critical') requestOpts.priority = 'high';
+    else delete requestOpts.priority;
     delete requestOpts.timeoutMs;
     delete requestOpts.onResponse;
     for (let attempt = 1; ; attempt++) {
-        const releaseGetPermit = isGet ? await _apiAcquireGetPermit(opts.signal, priority) : null;
+        let releaseGetPermit = null;
+        if (isGet) {
+            // Start fetch in this click handler when its reserved slot is free.
+            // Awaiting an already-granted permit puts it behind synchronous panel work.
+            if (priority === 'critical' && !opts.signal?.aborted && _apiPermitAvailable(priority)) {
+                releaseGetPermit = _apiTakeGetPermit();
+            } else {
+                releaseGetPermit = await _apiAcquireGetPermit(opts.signal, priority);
+            }
+        }
         let data;
         let error;
         try {

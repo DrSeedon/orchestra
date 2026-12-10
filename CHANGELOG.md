@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Faster chat switching** (V-1430). Opening an agent fetches a fresh history
+  snapshot with smaller folded tool steps. Expanding a step loads its full
+  details. Reopening the same chat restores its cards and images after
+  revalidation. Session listings use indexed turn lookups and only resolve
+  quota-held reports for workers in the selected scope.
+
 - **Provider and file preview hardening** (V-1396). Hub relay CLIs receive a
   minimal environment, with MCP credentials scoped to their servers. Hub worker
   worktrees omit local dotenv copies. Raw HTML and XML previews are sandboxed,

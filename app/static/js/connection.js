@@ -50,6 +50,10 @@ window.Connection = (() => {
         try { window._resetPollBackoff?.(); } catch {}
         const healStartedAt = Date.now();
         const tasks = [];
+        const agent = typeof selectedAgent === 'string' && selectedAgent;
+        const historyPath = agent && `/api/sessions/${encodeURIComponent(agent)}/logs`;
+        const failedHistory = historyPath && state.failures.has(historyPath);
+        if (failedHistory && !_chatLoading) tasks.push(_showChatFor(agent, currentScope));
         if (
             state.stale.has('sessions')
             || state.failures.has('/api/stats')
@@ -77,6 +81,7 @@ window.Connection = (() => {
             tasks.push(Promise.resolve().then(() => checkPendingRestart()));
         }
         if (!tasks.length) {
+            if (failedHistory && _chatLoading) return;
             state.failures.clear();
             if (!state.stale.size) set('online', {reason: '', path: '', message: ''});
             return;
@@ -85,6 +90,7 @@ window.Connection = (() => {
             if (state.phase !== 'degraded' || state.reason === 'restart_failed') return;
             if (!state.stale.size) {
                 for (const [key, entry] of [...state.failures.entries()]) {
+                    if (key === historyPath && _chatLoading) continue;
                     if (!entry || entry.at < healStartedAt) state.failures.delete(key);
                 }
             }
@@ -385,8 +391,11 @@ window.Connection = (() => {
         }
         const hardDown = error?.name === 'TypeError'
             || Number(error?.status) >= 502 || navigator.onLine === false;
+        // A server refusal of the current snapshot leaves the chat empty. Other
+        // successful panel requests cannot establish its freshness or recover it.
+        const failedSnapshot = Number(error?.status) >= 500 && /^\/api\/sessions\/[^/]+\/logs$/.test(path);
         // Suppress transient SSE/poll hiccups during intentional orchestrator/agent switch.
-        if (Date.now() < suppressTransientUntil && attempts < 3 && navigator.onLine !== false) {
+        if (!failedSnapshot && Date.now() < suppressTransientUntil && attempts < 3 && navigator.onLine !== false) {
             return;
         }
         // Скрытая вкладка троттлится браузером: таймауты там — не сбой сервера.
@@ -414,7 +423,7 @@ window.Connection = (() => {
         // Debounce single-attempt transient glitches (~1.6s grace): if the server responds
         // before the grace window expires, cancel cleanly without flashing the top banner
         // or firing a full recover() + 5s green flash cycle.
-        const isImmediate = attempts >= 3 || sustainedSlow || navigator.onLine === false
+        const isImmediate = failedSnapshot || attempts >= 3 || sustainedSlow || navigator.onLine === false
             || state.phase !== 'online' || consecutiveFailures >= 1;
         if (isImmediate) {
             commitFailure();

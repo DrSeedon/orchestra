@@ -1234,12 +1234,17 @@ def complete_recovered_mailbox_delivery(
             )
 
 
-def targets_with_uncertain_delivery() -> set[str]:
-    """One batch projection for the session list, not one DB query per worker."""
+def targets_with_uncertain_delivery(target_ids: list[str] | None = None) -> set[str]:
+    """Read uncertain delivery markers for the listed agents in one query."""
+    if target_ids == []:
+        return set()
+    sql = "SELECT DISTINCT target_session_id FROM message_deliveries WHERE state='DELIVERY_UNKNOWN'"
+    params = ()
+    if target_ids is not None:
+        sql += " AND target_session_id IN (SELECT value FROM json_each(?))"
+        params = (json.dumps(target_ids),)
     with db._conn() as connection:
-        return {row[0] for row in connection.execute(
-            "SELECT DISTINCT target_session_id FROM message_deliveries WHERE state='DELIVERY_UNKNOWN'"
-        )}
+        return {row[0] for row in connection.execute(sql, params)}
 
 
 def _next_target_delivery(

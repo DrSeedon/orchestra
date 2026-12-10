@@ -1471,10 +1471,26 @@ function _showImageOverlay(src) {
     document.body.appendChild(overlay);
 }
 
+const _chatTimeFormats = new Map();
+function _formatChatTime(date, seconds = false) {
+    if (Number.isNaN(date.getTime())) return date.toString();
+    const locale = typeof orchLocale === 'function' ? orchLocale() : 'ru-RU';
+    const key = locale + (seconds ? ':seconds' : ':minutes');
+    let format = _chatTimeFormats.get(key);
+    if (!format) {
+        format = new Intl.DateTimeFormat(locale, {
+            hour: '2-digit', minute: '2-digit', hour12: false,
+            ...(seconds ? {second: '2-digit'} : {}),
+        });
+        _chatTimeFormats.set(key, format);
+    }
+    return format.format(date);
+}
+
 function addTimestamp(el, ts) {
     if (!el || !ts || el.querySelector('.chat-time')) return;
     const d = new Date(ts);
-    const local = d.toLocaleTimeString(orchLocale(), { hour: '2-digit', minute: '2-digit', hour12: false, second: '2-digit' });
+    const local = _formatChatTime(d, true);
     const time = document.createElement('span');
     time.className = 'chat-time';
     time.textContent = local;
@@ -2325,6 +2341,14 @@ function resetChatTransientState() {
     _finalizedBubble = null;
     if (uiDebounceTimer) clearTimeout(uiDebounceTimer);
     uiDebounceTimer = null;
+    _resetChatFrameState();
+    // The previous agent's compaction must not paint the next chat or make its Stop ask.
+    applyCompactionState(selectedAgent, null);
+}
+
+// A fresh snapshot replaces the DOM even on same-agent retry, 304 or tool-view
+// change. Deduplication IDs and result targets belong to that particular frame.
+function _resetChatFrameState() {
     if (_streamRafId) cancelAnimationFrame(_streamRafId);
     _streamRafId = null;
     streamBubble = null;
@@ -2340,8 +2364,7 @@ function resetChatTransientState() {
     if (typeof _t3LazyToolList !== 'undefined') _t3LazyToolList.length = 0;
     _t3ToolTargetOverride = null;
     _resetCodexActivityState();
-    // The previous agent's compaction must not paint the next chat or make its Stop ask.
-    applyCompactionState(selectedAgent, null);
+    resetCompactEventCards();
 }
 
 function _removeCodexThinkingLive(activity, itemId = '') {
@@ -3344,7 +3367,7 @@ function _updateCompactToolResult(card, content, isBase64Image, isError = false)
     card.dataset.resultContent = content;
 }
 
-function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, insertAndFollow, isBase64Image) {
+function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, insertAndFollow, isBase64Image, toolMeta) {
     if (!window.compactMode || (type !== 'tool' && type !== 'tool_result')) return false;
     if (type === 'tool_result') {
         const lazyMatch = _t3FindLazyToolForResult(chat, payload, anchor, true);
@@ -3363,7 +3386,7 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
     }
 
     if (type === 'tool' && !_t3BypassCollapse) {
-        const meta = _t3ExtractToolMeta(content, payload);
+        const meta = toolMeta || _t3ExtractToolMeta(content, payload);
         if (_t3IsNoiseCategory(meta.category)) {
             const group = _t3GetOrCreateGroup(chat, anchor, ts);
             const toolUseId = payload?.tool_use_id || meta.parsed?._codex_item_id || '';
@@ -3997,7 +4020,8 @@ function _updateAcpToolInput(content, payload) {
     const lazyEntry = _t3LazyToolsById.get(id);
     if (lazyEntry && lazyEntry.item && lazyEntry.item.lazy) {
         lazyEntry.item.rawContent = content;
-        lazyEntry.item.rawPayload = {...(lazyEntry.item.rawPayload || {}), ...payload};
+        lazyEntry.item.rawPayload = {...lazyEntry.item.rawPayload, ...payload,
+            history_deferred: false, trunc: payload.trunc, projection: payload.projection};
         const meta = _t3ExtractToolMeta(content, lazyEntry.item.rawPayload);
         lazyEntry.item.category = meta.category;
         lazyEntry.item.rawName = meta.rawName;
@@ -6276,16 +6300,82 @@ function _t3AdoptOrphanResultsForLazy(chat, group, item) {
         node.textContent = '';
         node.style.display = 'none';
         if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(node);
-        const isBase64 = saved.content.includes("'type': 'image'") || saved.content.includes('"type": "image"') || saved.content.includes('"type":"image"') || /['"]?data['"]?\s*[:=]\s*['"][A-Za-z0-9+/=\s]{500,}['"]/.test(saved.content);
+        const isBase64 = _isChatImageContent(saved.content);
         const isError = /<tool_use_error>/.test(saved.content) || saved.payload?.tool_is_error === true || saved.payload?.tool_is_error === 1;
         _t3RecordLazyToolResult({group, item}, saved.content, saved.ts, saved.payload, isBase64, isError);
     }
+}
+
+function _t3NeedsDetail(row) {
+    return row?.id != null && (row.history_deferred || row.trunc);
+}
+
+// Keep listening for live updates while the full rows are in flight. The same
+// placeholder follows the step if its group is closed and opened again.
+function _t3LoadDetails(group, item) {
+    if (item.detailLoader) return item.detailLoader;
+    const loader = document.createElement('button');
+    loader.type = 'button';
+    item.detailLoader = loader;
+    const load = async () => {
+        loader.disabled = true;
+        loader.textContent = T('loading…');
+        const signal = _chatLoadController?.signal;
+        const fetchRow = row => api(`/api/logs/${row.id}`, {signal});
+        try {
+            const pending = [];
+            const call = item.rawPayload;
+            if (_t3NeedsDetail(call)) {
+                pending.push(fetchRow(call).then(full => {
+                    // A tool_update may have replaced the call while HTTP was in flight.
+                    if (item.rawPayload === call) {
+                        item.rawPayload = full;
+                        item.rawContent = full.content;
+                    }
+                }));
+            }
+            for (const result of item.results || []) {
+                if (_t3NeedsDetail(result.payload)) {
+                    pending.push(fetchRow(result.payload).then(full => {
+                        result.content = full.content;
+                        result.payload = full;
+                        result.isBase64Image = _isChatImageContent(full.content);
+                        result.isError = Boolean(full.tool_is_error || full.content.includes('<tool_use_error>'));
+                    }));
+                }
+            }
+            // Wait for every read even on partial failure, so Retry never races a prior read.
+            const reads = await Promise.allSettled(pending);
+            const failed = reads.find(read => read.status === 'rejected');
+            if (failed) throw failed.reason;
+            item.detailLoader = null;
+            if (!signal?.aborted && group.isConnected && loader.isConnected) {
+                const card = _t3MaterializeItem(group, item);
+                if (item.kind === 'thinking') _t3AutoOpenThinkingCard(card);
+                loader.replaceWith(card);
+                _scheduleChatTimelineHeights();
+            }
+        } catch (error) {
+            if (signal?.aborted) return;
+            loader.disabled = false;
+            loader.textContent = T('failed ({name}) — try again', {name: error.name});
+        }
+    };
+    loader.addEventListener('click', load);
+    load();
+    return loader;
 }
 
 function _t3MaterializeItem(group, item) {
     if (!item) return null;
     if (item.node) return item.node;
     if (!item.lazy) return null;
+    if (item.kind === 'thinking' || item.kind === 'tool') {
+        if (item.detailLoader || _t3NeedsDetail(item.rawPayload) ||
+            item.results?.some(result => _t3NeedsDetail(result.payload))) {
+            return _t3LoadDetails(group, item);
+        }
+    }
     const rawStore = group._t3RawStore;
     if (item.kind === 'guard') {
         const card = document.createElement('div');
@@ -6493,8 +6583,7 @@ function _t3FormatTime(ts) {
     const ms = _t3ParseTs(ts, false);
     if (!Number.isFinite(ms)) return '';
     try {
-        const locale = typeof orchLocale === 'function' ? orchLocale() : 'ru-RU';
-        return new Date(ms).toLocaleTimeString(locale, {hour: '2-digit', minute: '2-digit', hour12: false});
+        return _formatChatTime(new Date(ms));
     } catch {
         return '';
     }
@@ -6663,6 +6752,9 @@ function _t3PruneDetached(group) {
 }
 
 function _t3UpdateGroupHeader(group) {
+    // All staged groups get one header update just before the fragment is mounted.
+    if (_historyRenderRoot) return;
+
     const state = group?._t3State;
     if (!state) return;
     _t3PruneDetached(group);
@@ -7705,6 +7797,10 @@ function renderNativeRequestCard(content) {
     return card;
 }
 
+function _isChatImageContent(content) {
+    return content.includes("'type': 'image'") || content.includes('"type": "image"') || content.includes('"type":"image"') || /['"]?data['"]?\s*[:=]\s*['"][A-Za-z0-9+/=\s]{500,}['"]/.test(content);
+}
+
 function addChatEntry(type, content, ts, anchor, payload) {
     const _logId = payload && payload.id;
     if (_logId != null && _renderedLogIds.has(_logId)) return;
@@ -7770,7 +7866,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
     if (!_t3BypassCollapse && _t3HandleRestartClusterEntry(chat, type, content, ts, anchor, payload)) return;
 
     // Heuristic: detect base64 image payloads from tool results (e.g. screenshot tools)
-    const _isBase64Image = content.includes("'type': 'image'") || content.includes('"type": "image"') || content.includes('"type":"image"') || /['"]?data['"]?\s*[:=]\s*['"][A-Za-z0-9+/=\s]{500,}['"]/.test(content);
+    const _isBase64Image = _isChatImageContent(content);
 
     if (type === 'tool_input_stream') {
         removeWaitingIndicator();
@@ -7963,11 +8059,13 @@ function addChatEntry(type, content, ts, anchor, payload) {
     if (type === 'tool_result' && _handleInterAgentToolResult(chat, content, ts, payload, anchor)) {
         return;
     }
+    let toolMeta;
     if (type === 'tool' && !_t3BypassCollapse) {
         const pendingInput = _pendingAcpToolInputs.get(payload?.tool_use_id);
         const effContent = pendingInput ? pendingInput.content : content;
         const effPayload = pendingInput ? {...payload, ...pendingInput.payload} : payload;
         const meta = _t3ExtractToolMeta(effContent, effPayload);
+        if (!pendingInput || !window.compactMode) toolMeta = meta;
         if (meta.category === 'inter_agent_out' || meta.category === 'inter_agent_spawn') {
             if (pendingInput) _pendingAcpToolInputs.delete(payload.tool_use_id);
             _t3SealPrecedingGroup(chat, anchor, ts);
@@ -7983,7 +8081,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         }
     }
 
-    if (_renderCompactToolEntry(type, content, ts, payload, chat, anchor, _insertAndFollow, _isBase64Image)) return;
+    if (_renderCompactToolEntry(type, content, ts, payload, chat, anchor, _insertAndFollow, _isBase64Image, toolMeta)) return;
 
     // Stream events feed the typewriter buffer — RAF loop renders incrementally
     if (type === 'stream') {
@@ -8224,7 +8322,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
             const pendingInput = _pendingAcpToolInputs.get(payload?.tool_use_id);
             const effContent = pendingInput ? pendingInput.content : content;
             const effPayload = pendingInput ? {...payload, ...pendingInput.payload} : payload;
-            const meta = _t3ExtractToolMeta(effContent, effPayload);
+            const meta = toolMeta || _t3ExtractToolMeta(effContent, effPayload);
             if (_t3IsNoiseCategory(meta.category)) {
                 if (pendingInput) _pendingAcpToolInputs.delete(payload.tool_use_id);
                 const toolUseId = effPayload?.tool_use_id || meta.parsed?._codex_item_id || '';
