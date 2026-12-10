@@ -5531,23 +5531,134 @@ class TestTurnFoldStream:
         assert mirrored == [message["text"]]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("origin", "subtype"), [
-        ("user", "telegram"), ("user", "telegram_fallback"),
-        ("user", "tg_restart_inbox"), ("user", "dashboard"),
-        ("user", "telegram_project_owner"), ("user", "direct_message"),
-        ("unknown", "dashboard"),
+    @pytest.mark.parametrize(("origin", "subtype", "body"), [
+        ("user", "telegram", "[13:00 TG] [from TG: Owner] привет"),
+        ("user", "telegram_fallback", "[13:00 TG] привет"),
+        ("user", "tg_restart_inbox", "[13:00 TG] привет"),
+        ("user", "telegram_project_owner", "[13:00 TG] [from TG: Katya] привет"),
+        ("user", "", "[from TG: Owner] legacy telegram"),
+        ("user", "", "[13:00 TG] legacy telegram"),
     ])
-    async def test_orchestrator_does_not_echo_owner_input(self, tb, monkeypatch, origin, subtype):
-        body = "📨 от worker-a\n[from:worker-a] DONE: цитата владельца"
+    @pytest.mark.parametrize("role", ["orchestrator", "worker"])
+    async def test_does_not_echo_telegram_owner_input(
+        self, tb, monkeypatch, origin, subtype, body, role,
+    ):
         mirrored = []
         sent, expandables, _ = await self._run(tb, monkeypatch, [[
             {"id": 1, "type": "user_message", "content": body, "origin": origin,
-             "origin_detail": {"senders": ["user"], "subtype": subtype}},
-        ]], mirror_output=mirrored)
+             "origin_detail": {"senders": ["user"], **({"subtype": subtype} if subtype else {})}},
+        ]], role=role, mirror_output=mirrored)
 
         assert not sent
         assert not mirrored
         assert not expandables
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("origin", "subtype"), [
+        ("user", "dashboard"),
+        ("user", "http_send"),
+        ("user", "direct_message"),
+        ("unknown", "dashboard"),
+    ])
+    async def test_orchestrator_mirrors_non_telegram_owner_input_as_user_not_agent(
+        self, tb, monkeypatch, origin, subtype,
+    ):
+        # Even if the owner pastes agent-like text on the web dashboard, it must show
+        # as an owner message (`👤\n...`), never collapsed or misclassified as `📨 от worker-a`.
+        body = "📨 от worker-a\n[from:worker-a] DONE: цитата владельца"
+        mirrored = []
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "content": f"[12:22] {body}", "origin": origin,
+             "origin_detail": {"senders": ["user"], "subtype": subtype}},
+        ]], role="orchestrator", mirror_output=mirrored)
+
+        assert not expandables
+        assert len(sent) == 1
+        assert sent[0]["text"].startswith("👤\n")
+        assert "цитата владельца" in sent[0]["text"]
+        if subtype in ("dashboard", "http_send"):
+            assert "[12:22]" not in sent[0]["text"]
+        assert mirrored == [sent[0]["text"]]
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_mirrors_dashboard_native_voice_ogg_without_path_leak(
+        self, tb, monkeypatch, tmp_path,
+    ):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        ogg = uploads / "dashboard-voice-abc123.ogg"
+        ogg.write_bytes(b"OggS\x00\x02fake-opus")
+        monkeypatch.setattr(tb, "UPLOADS_DIR", uploads)
+
+        sent_files = []
+
+        async def fake_send_file(chat_id, path, caption, thread_id, **kwargs):
+            sent_files.append({"chat_id": chat_id, "path": path, "caption": caption, "thread_id": thread_id, **kwargs})
+            return True
+
+        monkeypatch.setattr(tb, "_tg_send_file_safe", fake_send_file)
+        raw = (
+            f"[12:59] 🎙 Расшифровка голосового:\n"
+            f"[voice: {ogg} (7s) — голосовое сообщение с микрофона (без Deepgram): "
+            f"прослушай аудиофайл сам напрямую ушами]"
+        )
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "content": raw, "origin": "user",
+             "origin_detail": {"senders": ["user"], "subtype": "dashboard"}},
+        ]], role="orchestrator")
+
+        assert not sent
+        assert not expandables
+        assert len(sent_files) == 1
+        assert sent_files[0]["path"] == str(ogg.resolve())
+        assert sent_files[0]["is_voice"] is True
+        assert sent_files[0]["is_photo"] is False
+        assert sent_files[0]["caption"] == "👤 🎙"
+        assert str(uploads) not in (sent_files[0]["caption"] or "")
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_dashboard_voice_missing_file_and_deepgram_transcript(
+        self, tb, monkeypatch, tmp_path,
+    ):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        monkeypatch.setattr(tb, "UPLOADS_DIR", uploads)
+        missing_ogg = uploads / "dashboard-voice-gone.ogg"
+
+        raw_missing = (
+            f"[12:59] 🎙 Расшифровка голосового:\n"
+            f"[voice: {missing_ogg} (5s) — голосовое сообщение с микрофона (без Deepgram): прослушай]"
+        )
+        raw_transcript = "[13:01] 🎙 Расшифровка голосового:\nпроверь прод и отпишись"
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "content": raw_missing, "origin": "user",
+             "origin_detail": {"senders": ["user"], "subtype": "dashboard"}},
+            {"id": 2, "type": "user_message", "content": raw_transcript, "origin": "user",
+             "origin_detail": {"senders": ["user"], "subtype": "dashboard_voice"}},
+        ]], role="orchestrator")
+
+        assert not expandables
+        assert len(sent) == 2
+        assert sent[0]["text"] == "👤 🎙 Голосовое (5s)"
+        assert str(uploads) not in sent[0]["text"]
+        assert "dashboard-voice-gone" not in sent[0]["text"]
+        assert sent[1]["text"] == "👤 🎙\nпроверь прод и отпишись"
+
+    @pytest.mark.asyncio
+    async def test_system_and_agent_messages_never_render_as_owner_messages(
+        self, tb, monkeypatch,
+    ):
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "content": "[system] Orchestra server restarted...",
+             "origin": "system", "origin_detail": {"senders": ["system"], "subtype": "restart"}},
+            {"id": 2, "type": "user_message", "content": "[from:orchestra-cto] DONE: готово",
+             "origin": "agent", "origin_detail": {"senders": ["orchestra-cto"], "subtype": "direct_message"}},
+        ]], role="orchestrator")
+
+        # System restart message is not rendered as owner 👤; agent message uses 📨 от orchestra-cto
+        assert all(not m["text"].startswith("👤") for m in sent)
+        assert len(sent) == 1
+        assert sent[0]["text"].startswith("📨 от orchestra-cto · DONE")
 
     @pytest.mark.asyncio
     async def test_kesha_handoff_keeps_its_existing_delivery(self, tb, monkeypatch):
