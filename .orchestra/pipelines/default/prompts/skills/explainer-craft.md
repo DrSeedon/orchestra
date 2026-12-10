@@ -50,8 +50,11 @@ Rules:
    per minute; our part 3: almost 1 per minute).
 2. **The example before the rule.** First a concrete case with concrete numbers, then notation, then
    the general formula. A notation is introduced as the name of what is already on screen.
-3. **The simplest case.** First a deliberately simplified version (one neuron per layer, two
-   outcomes, one input); generalize afterwards in one phrase, "almost nothing changes, only indices".
+3. **Zoom into one node, do not replace the system with a toy.** Keep the real multi-layer model or
+   engineering system on the wide shot, then zoom into ONE concrete node/edge/outcome to walk through
+   the mechanics; generalize afterwards ("the same step runs on every node in the layer"). Never
+   substitute a childish made-up 2-node graph (`x=2 → w=3 → h=6`) when explaining real ML/engineering
+   systems (owner decision, 2026-12-10).
 4. **One example for the whole topic.** Do not change the example in each block. One object lives
    through the video and changes, so the viewer spends no attention on a new picture.
 5. **The meaning of a symbol before the calculation.** Before computing ∂z/∂x, say and show what it
@@ -71,12 +74,16 @@ Rules:
     Example: "the output error equals p minus y", but `y` never appeared in the video, only in the
     lecture. First a step: "write the right answer as a column: one for the cat, zeros for the rest;
     this is y", and the `y` column stands next to the `p` column; only then the difference.
-11. **Concrete nodes/cells over abstract metaphors (owner decision, 2026-12-10).** Build intuition step by
-    step on living nodes, cells and arrows of one tangible example (canon: `v-dense-softmax`) rather than
-    abstract metaphors ("ravines", "boat bowl", "variances") or walls of 4-decimal fractions.
-12. **Simple numbers for first intuition (owner decision, 2026-12-10).** When explaining the mechanics
-    itself, use integers or 1–2 decimal places, explicitly voicing sign logic ("minus times minus gives
-    plus") and the role of `bias` (`input = 1`).
+11. **3Blue1Brown real-model pattern over toy graphs and abstract metaphors (owner decision, 2026-12-10).**
+    Never fall back to childish made-up 2-node examples (`x=2 → w=3 → h=6`) or abstract metaphors
+    ("ravines", "boat bowl", "variances") when explaining real ML/engineering systems. Run a **real
+    model on real data in code** and show real pixels, weights, activations, gradients, mini-batches and
+    epochs on living nodes, cells and arrows (canon: `v-dense-softmax`).
+12. **Wide shot + single-node zoom with 2-decimal display (owner decision, 2026-12-10).** Keep the real
+    multi-layer scale on the wide shot and zoom into **one concrete node/edge** (strictly one point of
+    focus, zero duplication). Display real computed values rounded to **2 decimal places** for readability
+    (no walls of 4-decimal fractions), explicitly voicing sign logic ("minus times minus gives plus") and
+    the role of `bias` (`input = 1`).
 
 Block template (2–4 min per idea): `defect or question → concrete example with numbers →
 observation on screen → name and notation → general form → "why so" → repeat the conclusion →
@@ -166,10 +173,12 @@ Go through `STEPS` before `--timing-only`; each item is yes/no.
 - [ ] At least one voiced misconception per video (via the Skeptic character).
 - [ ] Walked "from the viewer's seat": every phrase and every object is clear from what the video
       has already shown and said by that second.
-- [ ] Built on concrete nodes/cells and arrows of one tangible example (canon `v-dense-softmax`), not
-      abstract metaphors or walls of 4-decimal fractions.
-- [ ] First-intuition calculations use integers or 1–2 decimals, explicitly voicing signs ("minus times
-      minus gives plus") and `bias` (`input = 1`).
+- [ ] Real model on real data (actual code run → real pixels, weights, activations, gradients,
+      mini-batches/epochs on concrete nodes/cells, canon `v-dense-softmax`) — no childish made-up 2-node
+      toy graphs (`x=2 → w=3 → h=6`) and no abstract metaphors.
+- [ ] Wide shot preserves real multi-layer scale + zoom into ONE concrete node/edge; displayed values
+      rounded to 2 decimal places (no walls of 4-decimal fractions), voicing signs ("minus times minus
+      gives plus") and `bias` (`input = 1`).
 
 **Storyboard**
 - [ ] Strictly ONE active point of focus per frame; no formula/calculation duplicated across 2–3 zones
