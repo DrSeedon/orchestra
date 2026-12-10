@@ -613,7 +613,8 @@ def test_v1413_orphan_tool_result_and_runaway_guard_json_fold_into_t3_group(
                 null,
                 {id: 52004, tool_use_id: 'acp:12345678-1234-1234-1234-123456789abc:0123456789abcdef0123456789abcdef:call_bin_1'},
             );
-            // Leak 2: runaway_guard soft-limit JSON notice mid-turn
+            // Leak 2: historical root_orchestrator_soft_limit & runaway_guard notices mid-turn
+            // (owner decision 2026-12-10: completely hidden from visible chat feed without splitting the group)
             addChatEntry(
                 'root_orchestrator_soft_limit',
                 JSON.stringify({
@@ -625,7 +626,17 @@ def test_v1413_orphan_tool_result_and_runaway_guard_json_fold_into_t3_group(
                 null,
                 {id: 52005},
             );
-            // Leak 2b: turn_wrap_up_warned JSON notice
+            addChatEntry(
+                'runaway_guard',
+                JSON.stringify({
+                    message: 'runaway_guard telemetry notice',
+                    elapsed_seconds: 125.0,
+                }),
+                '2026-12-09T16:51:35Z',
+                null,
+                {id: 52015},
+            );
+            // Leak 2b: turn_wrap_up_warned (85% hard limit) stays folded cleanly inside .t3-activity-group
             addChatEntry(
                 'turn_wrap_up_warned',
                 JSON.stringify({
@@ -654,26 +665,31 @@ def test_v1413_orphan_tool_result_and_runaway_guard_json_fold_into_t3_group(
             text: el.innerText.trim(),
         }))""")
         assert len(top_children) == 3, top_children
-        assert top_children[1]["t3"] == "1" and top_children[1]["steps"] == "5", top_children
+        assert top_children[1]["t3"] == "1" and top_children[1]["steps"] == "4", top_children
         assert "Готово, передал продолжение воркеру." in top_children[2]["text"]
 
-        # Collapsed chat text contains ZERO leaked orphan tool_result or raw guard JSON!
+        # Collapsed chat text contains ZERO leaked orphan tool_result, soft-limit, or raw guard JSON!
         collapsed_chat_text = page.locator("#chat").inner_text()
         assert "Showing binary file of type image/png" not in collapsed_chat_text
         assert "Результат инструмента" not in collapsed_chat_text
         assert "elapsed_seconds" not in collapsed_chat_text
         assert "Ход корневого оркестратора затянулся" not in collapsed_chat_text
+        assert "runaway_guard telemetry notice" not in collapsed_chat_text
 
-        # Expanding the activity group reveals clean steps; expanding the guard step shows human-readable text (no raw JSON)
+        # Expanding the activity group reveals ONLY turn_wrap_up_warned (1 guard row);
+        # historical root_orchestrator_soft_limit and runaway_guard remain completely hidden!
         group = page.locator("#chat > .t3-activity-group")
         group.locator(".t3-activity-toggle").click()
+        expanded_chat_text = page.locator("#chat").inner_text()
+        assert "Ход корневого оркестратора затянулся" not in expanded_chat_text
+        assert "runaway_guard telemetry notice" not in expanded_chat_text
         guard_rows = group.locator('.t3-step-row[data-step-kind="guard"]')
-        expect(guard_rows).to_have_count(2)
+        expect(guard_rows).to_have_count(1)
         guard_rows.first.locator(".t3-step-header").click()
         expect(guard_rows.first.locator(".t3-step-details")).to_contain_text(
-            "Ход корневого оркестратора затянулся"
+            "Достигнуто 85% лимита хода"
         )
-        expect(guard_rows.first.locator(".t3-step-details")).to_contain_text("инструментов: 10")
-        assert '"elapsed_seconds"' not in guard_rows.first.locator(".t3-step-details").inner_text()
+        expect(guard_rows.first.locator(".t3-step-details")).to_contain_text("осталось вызовов: 37")
+        assert '"calls_remaining"' not in guard_rows.first.locator(".t3-step-details").inner_text()
     finally:
         page.close()

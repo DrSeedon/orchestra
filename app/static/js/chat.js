@@ -6489,6 +6489,25 @@ const _T3_GUARD_LOG_TYPES = new Set([
     'policy_violation',
 ]);
 
+const _T3_HIDDEN_GUARD_LOG_TYPES = new Set([
+    'root_orchestrator_soft_limit',
+    'runaway_guard',
+]);
+
+function _t3IsHiddenGuardNotice(type, content, payload) {
+    const typeStr = String(type || '');
+    const subtype = String(payload?.subtype || payload?.origin_detail?.subtype || '');
+    if (_T3_HIDDEN_GUARD_LOG_TYPES.has(typeStr)
+        || /(?:root_orchestrator_soft_limit|runaway_guard)/i.test(subtype)) {
+        return true;
+    }
+    const rawText = typeof content === 'string' ? content : '';
+    if (/Ход корневого оркестратора затянулся/i.test(rawText)) {
+        return true;
+    }
+    return false;
+}
+
 function _t3ParseGuardNotice(type, content, payload) {
     const typeStr = String(type || '');
     const subtype = String(payload?.subtype || payload?.origin_detail?.subtype || '');
@@ -8177,6 +8196,10 @@ function addChatEntry(type, content, ts, anchor, payload) {
         const card = _renderCodexPlan(content);
         addTimestamp(card, ts);
         _insert(card);
+        return;
+    }
+
+    if (_t3IsHiddenGuardNotice(type, content, payload)) {
         return;
     }
 

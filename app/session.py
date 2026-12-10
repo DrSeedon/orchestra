@@ -3313,7 +3313,6 @@ class AgentSession:
         shared_wrap_up = getattr(backend, "turn_wrap_up", None)
         wrap_up = (shared_wrap_up if isinstance(shared_wrap_up, runaway_guard.WrapUpAtLimits)
                    else runaway_guard.WrapUpAtLimits())
-        root_wrap_up = runaway_guard.RootOrchestratorWrapUp() if self.is_root_orchestrator else None
         pending = {}
         tools = 0
 
@@ -3328,11 +3327,6 @@ class AgentSession:
             if self.status != AgentStatus.RUNNING:
                 return
             elapsed = clock() - started
-            if root_wrap_up is not None and root_wrap_up.check(tools, elapsed):
-                # ACP emulates steer via session/cancel; this advisory must not interrupt tools.
-                guard_notice("root_orchestrator_soft_limit", root_wrap_up.reminder(),
-                             inject=self.backend_type != "antigravity",
-                             tools=tools, elapsed_seconds=round(elapsed, 3))
             if wrap_up.check((tools, tool_limit), (elapsed, wall_limit)):
                 guard_notice("turn_wrap_up_warned", wrap_up.reminder(),
                              calls_remaining=max(0, tool_limit - tools),
@@ -3345,8 +3339,6 @@ class AgentSession:
 
         event_loop = asyncio.get_running_loop()
         thresholds = {wrap_up.threshold(wall_limit)}
-        if root_wrap_up is not None:
-            thresholds.add(root_wrap_up.wall_seconds)
         warning_timers = [
             event_loop.call_at(started + threshold + 0.000001, wall_warning)
             for threshold in thresholds if threshold < wall_limit
