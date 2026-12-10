@@ -36,10 +36,11 @@ from app.runner.protocol import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_RUNNER_SOCKET = "/run/orchestra-runner/runner.sock"
-DEFAULT_RPC_TIMEOUT_S = 10.0
+DEFAULT_RPC_TIMEOUT_S = 20.0
 DEFAULT_CONNECT_TIMEOUT_S = 5.0
 DEFAULT_CLOSE_TIMEOUT_S = 1.0
 DEFAULT_RUNNER_TURN_DEADLINE_S = 3600.0
+DEFAULT_RECONNECT_BACKOFF_S: tuple[float, ...] = (0.05, 0.2, 0.5, 1.0, 2.0, 4.0)
 _SAFE_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 
 
@@ -179,6 +180,9 @@ class RunnerClient:
 
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._closing = False
+        self._reconnect_backoff_s: tuple[float, ...] = DEFAULT_RECONNECT_BACKOFF_S
         self._transport_seq = 0
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -186,6 +190,7 @@ class RunnerClient:
         self._write_lock = asyncio.Lock()
         self._notification_handlers: dict[str, list[NotificationHandler]] = {}
         self._notification_tasks: set[asyncio.Task[Any]] = set()
+        self._remote_procs: weakref.WeakSet[RemoteProcess] = weakref.WeakSet()
 
         self.instance_id: str | None = None
         self.controller_generation: int | None = None
@@ -230,6 +235,112 @@ class RunnerClient:
             if not handlers:
                 self._notification_handlers.pop(method, None)
 
+    def _register_remote_proc(self, proc: "RemoteProcess") -> None:
+        self._remote_procs.add(proc)
+
+    def _unregister_remote_proc(self, proc: "RemoteProcess") -> None:
+        self._remote_procs.discard(proc)
+
+    def _active_remote_procs(self) -> list["RemoteProcess"]:
+        return [proc for proc in list(self._remote_procs) if proc._is_active_subscription()]
+
+    def _has_active_remote_procs(self) -> bool:
+        return any(proc._is_active_subscription() for proc in list(self._remote_procs))
+
+    def _schedule_background_reconnect(self, reason: str) -> None:
+        if self._closing or not self._has_active_remote_procs():
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.create_task(self._background_reconnect_loop(reason))
+
+    async def _background_reconnect_loop(self, reason: str) -> None:
+        last_exc: Exception | None = None
+        try:
+            for attempt, delay_s in enumerate(self._reconnect_backoff_s, start=1):
+                if self._closing or not self._has_active_remote_procs():
+                    return
+                if self.ready:
+                    return
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                if self._closing or not self._has_active_remote_procs() or self.ready:
+                    return
+                try:
+                    async with self._connect_lock:
+                        if self._closing or self.ready:
+                            return
+                        await self._open_and_hello(timeout_s=self.timeout_s)
+                    return
+                except (RunnerUnavailableError, RunnerConnectionError, OSError) as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "orchestra-runner background reconnect attempt %d/%d failed (%s): %s",
+                        attempt,
+                        len(self._reconnect_backoff_s),
+                        reason,
+                        exc,
+                    )
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._reconnect_task is asyncio.current_task():
+                self._reconnect_task = None
+
+        if self._closing or self.ready:
+            return
+        fatal_reason = f"{reason}; reconnect failed: {last_exc}" if last_exc else reason
+        for proc in self._active_remote_procs():
+            proc._on_transport_lost(fatal_reason)
+
+    async def _reattach_active_processes(self, *, timeout_s: float) -> int:
+        procs = [
+            proc
+            for proc in list(self._remote_procs)
+            if proc._needs_reattach(self._transport_seq, self.controller_generation)
+        ]
+        if not procs:
+            return 0
+        reattached = 0
+        for proc in procs:
+            if not proc._needs_reattach(self._transport_seq, self.controller_generation):
+                continue
+            tid = proc.turn_id
+            if not tid:
+                continue
+            after_seq = proc._reattach_after_seq()
+            try:
+                info = await self._rpc_raw(
+                    "turn/attach",
+                    {"turn_id": tid, "after_seq": int(after_seq)},
+                    timeout_s=timeout_s,
+                )
+            except RunnerRpcError as exc:
+                logger.warning(
+                    "orchestra-runner re-attach rejected for %s (turn=%s, after_seq=%d): %s",
+                    proc.proc_id,
+                    tid,
+                    after_seq,
+                    exc,
+                )
+                proc._on_transport_lost(f"turn/attach rejected after reconnect: {exc}")
+                continue
+            proc._handle_reattach_result(
+                info,
+                transport_seq=self._transport_seq,
+                generation=self.controller_generation,
+                instance_id=self.instance_id,
+            )
+            reattached += 1
+        logger.info(
+            "orchestra-runner reconnected (gen=%s, transport=%s); re-attached %d/%d active process(es)",
+            self.controller_generation,
+            self._transport_seq,
+            reattached,
+            len(procs),
+        )
+        return reattached
+
     async def connect(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         """Connect to the runner socket and perform the `hello` handshake if not ready."""
         if self.ready and self._last_hello is not None:
@@ -246,7 +357,9 @@ class RunnerClient:
                 return await self._open_and_hello(timeout_s=timeout_s)
             rpc_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
             try:
-                return await self._send_hello(timeout_s=rpc_timeout)
+                res = await self._send_hello(timeout_s=rpc_timeout)
+                await self._reattach_active_processes(timeout_s=rpc_timeout)
+                return res
             except RunnerConnectionError:
                 return await self._open_and_hello(timeout_s=timeout_s)
 
@@ -259,7 +372,8 @@ class RunnerClient:
             await self._open_and_hello(timeout_s=timeout_s)
 
     async def _open_and_hello(self, *, timeout_s: float | None = None) -> dict[str, Any]:
-        await self._close_transport()
+        self._closing = False
+        await self._close_transport(trigger_reconnect=False)
         sock_path = self.socket_path
         conn_timeout = (
             min(self.connect_timeout_s, float(timeout_s))
@@ -282,9 +396,11 @@ class RunnerClient:
         self._authenticated = False
         self._reader_task = asyncio.create_task(self._read_loop(reader, writer))
         try:
-            return await self._send_hello(timeout_s=rpc_timeout)
+            hello_res = await self._send_hello(timeout_s=rpc_timeout)
+            await self._reattach_active_processes(timeout_s=rpc_timeout)
+            return hello_res
         except BaseException:
-            await self._close_transport()
+            await self._close_transport(expected_writer=writer, trigger_reconnect=False)
             raise
 
     async def _send_hello(self, *, timeout_s: float) -> dict[str, Any]:
@@ -317,6 +433,7 @@ class RunnerClient:
         writer: asyncio.StreamWriter,
     ) -> None:
         disconnect_reason = "orchestra-runner connection closed (EOF)"
+        unexpected_drop = False
         try:
             while line := await reader.readline():
                 try:
@@ -333,15 +450,19 @@ class RunnerClient:
                     fut = self._pending.pop(req_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
+            unexpected_drop = True
         except asyncio.CancelledError:
             disconnect_reason = "orchestra-runner client closed"
             raise
         except (ConnectionError, OSError, asyncio.LimitOverrunError) as exc:
             disconnect_reason = f"orchestra-runner read error: {exc}"
+            unexpected_drop = True
         except Exception as exc:
             disconnect_reason = f"orchestra-runner reader error: {type(exc).__name__}: {exc}"
             logger.warning("%s", disconnect_reason)
+            unexpected_drop = True
         finally:
+            should_reconnect = False
             if self._writer is writer:
                 self._authenticated = False
                 self._writer = None
@@ -351,9 +472,13 @@ class RunnerClient:
                 for fut in pending:
                     if not fut.done():
                         fut.set_exception(RunnerConnectionError(disconnect_reason))
+                if unexpected_drop and not self._closing and self._has_active_remote_procs():
+                    should_reconnect = True
             with suppress(Exception):
                 if not writer.is_closing():
                     writer.close()
+            if should_reconnect:
+                self._schedule_background_reconnect(disconnect_reason)
 
     def _dispatch_notification(self, method: Any, params: Any) -> None:
         if not isinstance(method, str):
@@ -416,10 +541,10 @@ class RunnerClient:
                     await writer.drain()
                 resp = await fut
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError, OSError) as exc:
-            await self._close_transport()
+            await self._close_transport(expected_writer=writer, trigger_reconnect=True)
             raise RunnerConnectionError(f"runner RPC {method} failed: {exc}") from exc
         except asyncio.TimeoutError as exc:
-            await self._close_transport()
+            await self._close_transport(expected_writer=writer, trigger_reconnect=True)
             raise RunnerConnectionError(
                 f"runner RPC {method} timed out after {timeout_s:.1f}s"
             ) from exc
@@ -456,13 +581,20 @@ class RunnerClient:
         seq = self._transport_seq
         try:
             return await self._rpc_raw(method, payload_params, timeout_s=rpc_timeout)
-        except RunnerConnectionError:
+        except RunnerConnectionError as exc:
             if not (retry_on_disconnect and was_ready):
+                if not self._closing and self._has_active_remote_procs():
+                    self._schedule_background_reconnect(str(exc))
                 raise
             logger.info("orchestra-runner connection dropped during %s; reconnecting once", method)
-            async with self._connect_lock:
-                if self._transport_seq == seq or not self.ready:
-                    await self._open_and_hello(timeout_s=rpc_timeout)
+            try:
+                async with self._connect_lock:
+                    if self._transport_seq == seq or not self.ready:
+                        await self._open_and_hello(timeout_s=rpc_timeout)
+            except BaseException:
+                if not self._closing and self._has_active_remote_procs():
+                    self._schedule_background_reconnect(str(exc))
+                raise
             return await self._rpc_raw(method, payload_params, timeout_s=rpc_timeout)
 
     # ── Background run job RPCs (PR-3B) ──
@@ -684,7 +816,14 @@ class RunnerClient:
         """Alias for `turn/list_active`."""
         return await self.turn_list_active(timeout_s=timeout_s)
 
-    async def _close_transport(self) -> None:
+    async def _close_transport(
+        self,
+        *,
+        expected_writer: asyncio.StreamWriter | None = None,
+        trigger_reconnect: bool = False,
+    ) -> None:
+        if expected_writer is not None and self._writer is not expected_writer:
+            return
         writer = self._writer
         reader_task = self._reader_task
         self._writer = None
@@ -715,8 +854,18 @@ class RunnerClient:
                     with suppress(Exception):
                         transport.abort()
 
+        if trigger_reconnect and not self._closing and self._has_active_remote_procs():
+            self._schedule_background_reconnect("orchestra-runner transport closed on RPC error")
+
     async def close(self) -> None:
         """Close the UDS connection cleanly without affecting remote runner processes."""
+        self._closing = True
+        reconnect_task = self._reconnect_task
+        self._reconnect_task = None
+        if reconnect_task is not None and not reconnect_task.done():
+            reconnect_task.cancel()
+            with suppress(asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(reconnect_task, timeout=DEFAULT_CLOSE_TIMEOUT_S)
         tasks = list(self._notification_tasks)
         for task in tasks:
             if not task.done():
@@ -728,7 +877,7 @@ class RunnerClient:
                     timeout=DEFAULT_CLOSE_TIMEOUT_S,
                 )
         self._notification_tasks.clear()
-        await self._close_transport()
+        await self._close_transport(trigger_reconnect=False)
 
 
 _SHARED_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, RunnerClient]]" = (
@@ -835,6 +984,11 @@ class RemoteProcess:
         self._exit_event = asyncio.Event()
         self._write_seq = 0
         self._subscribed = False
+        self._attach_active = False
+        self._attached_transport_seq = 0
+        self._attached_generation: int | None = None
+        self._attached_instance_id: str | None = None
+        self._eof_after_seq: int | None = None
         self._max_fed_seq_by_turn: dict[str, int] = {}
         self._stdout_fed_bytes = 0
         self._stdout_read_bytes = 0
@@ -894,12 +1048,87 @@ class RemoteProcess:
     def _ensure_subscribed(self) -> None:
         if not self._subscribed:
             self.client.add_notification_handler("turn/frame", self._frame_handler)
+            self.client._register_remote_proc(self)
             self._subscribed = True
 
     def _unsubscribe(self) -> None:
+        self._attach_active = False
+        self._eof_after_seq = None
         if self._subscribed:
             self.client.remove_notification_handler("turn/frame", self._frame_handler)
+            self.client._unregister_remote_proc(self)
             self._subscribed = False
+
+    def _is_active_subscription(self) -> bool:
+        return bool(
+            self._attach_active
+            and not self._detached
+            and not self._exit_event.is_set()
+            and self.turn_id
+        )
+
+    def _needs_reattach(self, transport_seq: int, generation: int | None) -> bool:
+        if not self._is_active_subscription():
+            return False
+        if self._attached_transport_seq != transport_seq:
+            return True
+        if generation is not None and self._attached_generation != generation:
+            return True
+        return False
+
+    def _reattach_after_seq(self) -> int:
+        tid = self.turn_id
+        if not tid:
+            return 0
+        return int(self._max_fed_seq_by_turn.get(tid, 0))
+
+    def _handle_reattach_result(
+        self,
+        info: dict[str, Any],
+        *,
+        transport_seq: int,
+        generation: int | None,
+        instance_id: str | None,
+    ) -> None:
+        if self._detached or self._exit_event.is_set():
+            return
+        runner_restarted = bool(
+            self._attached_instance_id
+            and instance_id
+            and instance_id != self._attached_instance_id
+        )
+        self._attached_transport_seq = transport_seq
+        self._attached_generation = generation
+        if instance_id:
+            self._attached_instance_id = instance_id
+        self._apply_attach_info(info)
+        state = str(info.get("state") or "")
+        info_last_seq = int(info.get("last_seq") or 0)
+        fed_seq = self._reattach_after_seq()
+        if runner_restarted or state in ("terminal_unacked", "done"):
+            if info_last_seq <= fed_seq:
+                self._attach_active = False
+                self._eof_after_seq = None
+                if self.returncode is None:
+                    self.returncode = -1
+                self._finish_streams()
+            else:
+                self._eof_after_seq = info_last_seq
+
+    def _on_transport_lost(self, reason: str) -> None:
+        if self._detached or self._exit_event.is_set():
+            return
+        self._attach_active = False
+        self._eof_after_seq = None
+        if self.returncode is None:
+            self.returncode = -1
+        logger.warning(
+            "RemoteProcess %s (turn=%s) terminating local streams after runner loss: %s",
+            self.proc_id,
+            self.turn_id,
+            reason,
+        )
+        self._finish_streams()
 
     async def begin_turn(
         self,
@@ -913,6 +1142,8 @@ class RemoteProcess:
         """Start a new runner turn on this process and subscribe to its frames from seq 0."""
         if self._detached:
             raise RuntimeError("RemoteProcess is detached")
+        self._attach_active = False
+        self._eof_after_seq = None
         self._ensure_subscribed()
         self.turn_id = turn_id
         self.last_seen_seq = 0
@@ -935,6 +1166,11 @@ class RemoteProcess:
             after_seq=0,
             timeout_s=timeout_s,
         )
+        self._attached_transport_seq = self.client._transport_seq
+        self._attached_generation = self.client.controller_generation
+        self._attached_instance_id = self.client.instance_id
+        if not self._exit_event.is_set():
+            self._attach_active = True
         self._apply_attach_info(info)
         return info
 
@@ -948,6 +1184,8 @@ class RemoteProcess:
         """Register the frame listener BEFORE sending `turn/attach` so replay frames are never missed."""
         if self._detached:
             raise RuntimeError("RemoteProcess is detached")
+        self._attach_active = False
+        self._eof_after_seq = None
         self.turn_id = turn_id
         self.last_seen_seq = max(0, int(after_seq))
         self.acked_seq = max(0, int(after_seq))
@@ -964,6 +1202,11 @@ class RemoteProcess:
         except BaseException:
             self._unsubscribe()
             raise
+        self._attached_transport_seq = self.client._transport_seq
+        self._attached_generation = self.client.controller_generation
+        self._attached_instance_id = self.client.instance_id
+        if not self._exit_event.is_set():
+            self._attach_active = True
         self._apply_attach_info(info)
         return info
 
@@ -1014,6 +1257,8 @@ class RemoteProcess:
             if raw:
                 self.stderr.feed_data(raw)
         elif stream == "terminal":
+            self._attach_active = False
+            self._eof_after_seq = None
             self.terminal_seq = seq
             if params.get("terminal_digest"):
                 self.terminal_digest = str(params["terminal_digest"])
@@ -1025,6 +1270,14 @@ class RemoteProcess:
             except (ValueError, TypeError):
                 rc = None
             self.returncode = rc if rc is not None else -1
+            self._finish_streams()
+            return
+
+        if self._eof_after_seq is not None and seq >= self._eof_after_seq:
+            self._attach_active = False
+            self._eof_after_seq = None
+            if self.returncode is None:
+                self.returncode = -1
             self._finish_streams()
 
     def _finish_streams(self) -> None:
