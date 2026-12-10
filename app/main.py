@@ -802,7 +802,8 @@ async def lifespan(app: FastAPI):
             from app.models import refresh_models, is_proxy_connected
             with _timed_startup_phase("refresh_models"):
                 await refresh_models()
-            if is_auth_enabled() and not is_proxy_connected():
+            has_model_proxy = bool(os.environ.get("ANTHROPIC_BASE_URL") or os.environ.get("UPSTREAM_API"))
+            if is_auth_enabled() and has_model_proxy and not is_proxy_connected():
                 async def _proxy_retry_loop():
                     while not is_proxy_connected():
                         await asyncio.sleep(60)

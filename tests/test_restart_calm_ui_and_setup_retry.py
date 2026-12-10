@@ -460,3 +460,66 @@ async def test_list_orchestrators_offloads_db_reads_via_to_thread(tmp_path, monk
     assert len(matched) == 1
     assert matched[0]["last_assistant_log_id"] == expected_reply_id
     assert "system_prompt" not in matched[0]
+
+
+@pytest.mark.asyncio
+async def test_quota_map_and_usage_history_offload_to_thread_and_use_index(tmp_path, monkeypatch):
+    """build_quota_map() and usage_history() run off the event loop and use idx_usage_ts (no SCAN)."""
+    from datetime import datetime, timezone
+    from app.routes import system as system_routes
+
+    db.init_db()
+    t_iso = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc).timestamp()
+    t_num = t_iso + 60.0
+    db.usage_save_snapshot(10.0, 50.0, "", "", 0.0, 0, providers={"codex": {"label": "Codex", "windows": []}}, observed_at=t_iso)
+    with db._conn() as c:
+        # Also insert a legacy numeric-string ts row to verify backwards compatibility.
+        c.execute(
+            """INSERT INTO usage_snapshots
+               (ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
+                seven_day_resets_at, total_cost_usd, active_agents, provider_usage)
+               VALUES (?, NULL, NULL, '', '', 0.0, 0, '{}')""",
+            (str(t_num),),
+        )
+        start_iso = datetime.fromtimestamp(t_iso - 10, tz=timezone.utc).isoformat()
+        end_iso = datetime.fromtimestamp(t_num + 10, tz=timezone.utc).isoformat()
+        rows = system_routes._fetch_usage_snapshot_window_rows(c, start_iso, end_iso, t_iso - 10, t_num + 10)
+        assert len(rows) == 2
+
+        plan = c.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
+                      seven_day_resets_at, provider_usage
+               FROM (
+                   SELECT ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
+                          seven_day_resets_at, provider_usage
+                   FROM usage_snapshots
+                   WHERE ts >= ? AND ts <= ?
+                   UNION ALL
+                   SELECT ts, five_hour_pct, seven_day_pct, five_hour_resets_at,
+                          seven_day_resets_at, provider_usage
+                   FROM usage_snapshots
+                   WHERE ts < '2000'
+                     AND ts NOT LIKE '%-%' AND ts NOT LIKE '%T%'
+                     AND CAST(ts AS REAL) BETWEEN ? AND ?
+               )
+               ORDER BY ts ASC""",
+            (start_iso, end_iso, t_iso - 10, t_num + 10),
+        ).fetchall()
+    plan_text = " ".join(str(tuple(r)) for r in plan)
+    assert "SEARCH usage_snapshots USING INDEX idx_usage_ts" in plan_text
+    assert "SCAN usage_snapshots" not in plan_text
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _spy_to_thread(func, *args, **kwargs):
+        to_thread_calls.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(system_routes.asyncio, "to_thread", _spy_to_thread)
+    monkeypatch.setattr(system_routes, "is_owner_mode", lambda: True)
+    await system_routes.build_quota_map()
+    await system_routes.usage_history(hours=24)
+    assert "_build_quota_map_sync" in to_thread_calls
+    assert "usage_history_data" in to_thread_calls
