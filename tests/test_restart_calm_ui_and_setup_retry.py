@@ -288,3 +288,175 @@ def test_get_last_assistant_log_map_tracks_only_text_replies(tmp_path):
     db.add_log("orch-text-1", now, "text", "Second reply")
     second = db.get_last_assistant_log_map(["orch-text-1"])["orch-text-1"]
     assert second > first
+    # Also verify None (all sessions) and deduplication work identically.
+    assert db.get_last_assistant_log_map(None)["orch-text-1"] == second
+    assert db.get_last_assistant_log_map(["orch-text-1", "orch-text-1"]) == {"orch-text-1": second}
+
+
+def test_get_last_assistant_log_map_avoids_group_by_history_scan(tmp_path):
+    """Per-session ORDER BY id DESC LIMIT 1 must stop at the latest text row in O(1)."""
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+
+    db.init_db()
+    now = datetime.now(timezone.utc)
+    db.save_session({
+        "id": "orch-fast-1",
+        "name": "orch-fast-1",
+        "scope": str(tmp_path),
+        "cwd": str(tmp_path),
+        "model": "hub-gemini-4-neon",
+        "backend_type": "antigravity",
+        "system_prompt": "",
+        "status": "idle",
+        "session_id": None,
+        "cost_usd": 0.0,
+        "role": "orchestrator",
+        "is_orchestrator": True,
+        "parent_id": None,
+        "parent_name": None,
+        "worktree_path": "",
+        "branch": "",
+        "color": "",
+        "created_at": now.isoformat(),
+        "finished_at": None,
+    })
+    for i in range(400):
+        db.add_log("orch-fast-1", now, "tool_result", f"payload-{i}-" + ("x" * 200))
+    db.add_log("orch-fast-1", now, "text", "Latest reply")
+
+    traced_sql: list[str] = []
+    real_conn = db._conn
+
+    def _traced_conn():
+        c = real_conn()
+        c.set_trace_callback(traced_sql.append)
+        return c
+
+    with patch.object(db, "_conn", _traced_conn):
+        result = db.get_last_assistant_log_map(["orch-fast-1"])
+
+    assert result["orch-fast-1"] == db.get_last_log_id("orch-fast-1")
+    selects = [q for q in traced_sql if "FROM logs" in q]
+    assert selects, f"Expected logs query in trace: {traced_sql}"
+    assert all("GROUP BY" not in q.upper() for q in selects), selects
+    assert any("ORDER BY id DESC LIMIT 1" in q for q in selects), selects
+
+    with db._conn() as c:
+        plan = c.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM logs "
+            "WHERE session_id = ? AND type = 'text' ORDER BY id DESC LIMIT 1",
+            ("orch-fast-1",),
+        ).fetchall()
+    plan_text = " ".join(str(tuple(r)) for r in plan)
+    assert "idx_logs_session" in plan_text
+    assert "TEMP B-TREE" not in plan_text.upper()
+
+
+@pytest.mark.asyncio
+async def test_tg_stream_logs_uses_max_id_cursor_without_loading_history(tmp_path, monkeypatch):
+    """On a real SQLite DB, stream_logs() must start from get_last_log_id() without get_logs(after_id=0)."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app import tg_bridge as tb
+
+    db.init_db()
+    now = datetime.now(timezone.utc)
+    db.save_session({
+        "id": "orch-tg-fast",
+        "name": "orch-tg-fast",
+        "scope": str(tmp_path),
+        "cwd": str(tmp_path),
+        "model": "hub-gemini-4-neon",
+        "backend_type": "antigravity",
+        "system_prompt": "",
+        "status": "idle",
+        "session_id": None,
+        "cost_usd": 0.0,
+        "role": "orchestrator",
+        "is_orchestrator": True,
+        "parent_id": None,
+        "parent_name": None,
+        "worktree_path": "",
+        "branch": "",
+        "color": "",
+        "created_at": now.isoformat(),
+        "finished_at": None,
+    })
+    for i in range(25):
+        db.add_log("orch-tg-fast", now, "text", f"old-{i}")
+    expected_last = db.get_last_log_id("orch-tg-fast")
+    assert expected_last > 0
+    assert db.get_last_log_id("nonexistent-session") == 0
+
+    last_id_calls: list[str] = []
+    orig_get_last = db.get_last_log_id
+
+    def _spy_get_last(session_id: str, conn=None) -> int:
+        last_id_calls.append(session_id)
+        return orig_get_last(session_id, conn=conn)
+
+    monkeypatch.setattr(db, "get_last_log_id", _spy_get_last)
+    monkeypatch.setattr(tb, "_schedule_topic_status", lambda *a, **kw: None)
+    monkeypatch.setattr(tb, "_any_running_in_scope", lambda scope: False)
+    monkeypatch.setattr(tb, "_mirror_send", AsyncMock())
+    monkeypatch.setattr(tb, "bot", SimpleNamespace())
+
+    async def _stop_after_first_poll(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(tb.asyncio, "sleep", _stop_after_first_poll)
+
+    with pytest.raises(asyncio.CancelledError):
+        await tb.stream_logs("orch-tg-fast", 77)
+
+    assert last_id_calls == ["orch-tg-fast"]
+
+
+@pytest.mark.asyncio
+async def test_list_orchestrators_offloads_db_reads_via_to_thread(tmp_path, monkeypatch):
+    """GET /api/orchestrators runs DB queries in asyncio.to_thread and returns last_assistant_log_id."""
+    from datetime import datetime, timezone
+    from app.routes import system as system_routes
+
+    db.init_db()
+    now = datetime.now(timezone.utc)
+    db.save_session({
+        "id": "orch-api-thread",
+        "name": "orch-api-thread",
+        "scope": str(tmp_path),
+        "cwd": str(tmp_path),
+        "model": "hub-gemini-4-neon",
+        "backend_type": "antigravity",
+        "system_prompt": "secret prompt",
+        "status": "idle",
+        "session_id": None,
+        "cost_usd": 0.0,
+        "role": "orchestrator",
+        "is_orchestrator": True,
+        "parent_id": None,
+        "parent_name": None,
+        "worktree_path": "",
+        "branch": "",
+        "color": "",
+        "created_at": now.isoformat(),
+        "finished_at": None,
+    })
+    db.add_log("orch-api-thread", now, "text", "hello")
+    expected_reply_id = db.get_last_log_id("orch-api-thread")
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _spy_to_thread(func, *args, **kwargs):
+        to_thread_calls.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(system_routes.asyncio, "to_thread", _spy_to_thread)
+    rows = await system_routes.list_orchestrators()
+    assert "_load_orchestrator_db_state" in to_thread_calls
+    matched = [r for r in rows if r.get("id") == "orch-api-thread"]
+    assert len(matched) == 1
+    assert matched[0]["last_assistant_log_id"] == expected_reply_id
+    assert "system_prompt" not in matched[0]
