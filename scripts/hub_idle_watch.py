@@ -67,6 +67,11 @@ def idle_hub_workers(sessions, session_logs, now, idle_minutes=IDLE_MINUTES):
     threshold = dt.timedelta(minutes=idle_minutes)
 
     for worker in sessions:
+        if worker.get("is_orchestrator") or worker.get("role") in ORCHESTRATOR_ROLES:
+            continue
+        desc = (worker.get("description") or "").lstrip().lower()
+        if desc.startswith("lifecycle=persistent"):
+            continue
         if worker["status"] != "idle" or not worker["model"].startswith("hub-"):
             continue
         events = session_logs.get(worker["id"], ())
@@ -219,12 +224,23 @@ def send(args, parent, payload):
 def idle_groups(args, now, state):
     groups = defaultdict(list)
     with database(args.db) as db:
-        for row in db.execute("""
+        cols = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+        filters = [
+            "s.status NOT IN ('archived','running')",
+            "(s.backend_type='hub' OR s.model LIKE 'hub%')",
+        ]
+        if "is_orchestrator" in cols:
+            filters.append("COALESCE(s.is_orchestrator, 0) = 0")
+        if "role" in cols:
+            filters.append("COALESCE(s.role, '') NOT IN ('orchestrator', 'sub-orchestrator')")
+        if "description" in cols:
+            filters.append("LOWER(LTRIM(COALESCE(s.description, ''))) NOT LIKE 'lifecycle=persistent%'")
+        where_clause = " AND ".join(filters)
+        for row in db.execute(f"""
             SELECT s.name, s.model, s.scope, s.parent_name,
                 COALESCE((SELECT MAX(ts) FROM logs WHERE session_id=s.id),
                          NULLIF(s.finished_at,''), s.created_at) AS anchor
-            FROM sessions s WHERE s.status NOT IN ('archived','running')
-                AND (s.backend_type='hub' OR s.model LIKE 'hub%')
+            FROM sessions s WHERE {where_clause}
             ORDER BY s.scope, s.parent_name, s.name
         """):
             hours = (now - utc(row["anchor"])).total_seconds() / 3600

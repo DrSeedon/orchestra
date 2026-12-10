@@ -204,3 +204,33 @@ def test_readonly_and_missing_db(config):
     idle.Path(config[1]).unlink()
     assert idle.main(config) == 2
     assert not idle.Path(config[1]).exists()
+
+
+def test_idle_excludes_orchestrators_sub_orchestrators_and_persistent_hub_sessions(
+    tmp_path, monkeypatch, capsys,
+):
+    path = tmp_path / "orch-full.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE sessions(
+                id, name, model, backend_type, scope, parent_name,
+                status, finished_at, created_at, is_orchestrator, role, description
+            );
+            CREATE TABLE logs(session_id, ts);
+        """)
+        rows = [
+            ("o1", "katya-work-orchestrator", "hub-gemini-4-neon", "antigravity", "/p/k", "", "idle", stamp(8), stamp(50), 1, "orchestrator", "lifecycle=persistent | orch"),
+            ("o2", "orchestra-cto", "hub-gemini-4-neon", "antigravity", "/p/o", "Orchestra-orchestrator", "idle", stamp(9), stamp(50), 1, "sub-orchestrator", "lifecycle=persistent | cto"),
+            ("o3", "producer-yama", "hub-gemini-4-neon", "antigravity", "/p/m", "multicode-orchestrator", "idle", stamp(7), stamp(50), 0, "sub-orchestrator", ""),
+            ("p1", "seedon-sales-sol", "hub-gemini-4-neon", "antigravity", "/p/s", "seedon-orchestrator", "idle", stamp(14), stamp(50), 0, "worker", "lifecycle=persistent | sales"),
+            ("w1", "hubopus-hub-gap-audit", "hub-claude-opus-5-5", "claude", "/p/o", "Orchestra-orchestrator", "idle", stamp(8.5), stamp(50), 0, "worker", "lifecycle=one-shot audit"),
+            ("w2", "legacy-hub-worker", "hub-gpt-6.2-sol", "codex", "/p/o", "Orchestra-orchestrator", "idle", stamp(13), stamp(50), 0, "worker", ""),
+        ]
+        db.executemany("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+    monkeypatch.setattr(idle.dt, "datetime", type("Clock", (REAL_DATETIME,), {"now": lambda tz: NOW}))
+    rc = idle.main(["--db", str(path), "--state", str(tmp_path / "state.json"), "--dry-run"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    reported = {w["name"] for g in payload["groups"] for w in g["workers"]}
+    assert reported == {"hubopus-hub-gap-audit", "legacy-hub-worker"}

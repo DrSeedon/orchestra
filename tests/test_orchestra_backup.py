@@ -730,3 +730,73 @@ def test_ops_private_estimate_follows_source_growth(
     _ops_free(monkeypatch, estimate + 20 + backup.FREE_SPACE_RESERVE_BYTES)
     assert backup._backup_private(root, out) is not None
     assert first is not None
+
+
+def test_sigterm_during_daily_backup_cleans_up_all_temp_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+):
+    """V-772: SIGTERM at timeout must unwind try/finally and unlink partial multi-GB temps."""
+    source = _ops_source_db(tmp_path / "orchestra.db")
+    directory = tmp_path / "backups"
+    _ops_free(monkeypatch, 10 ** 12)
+
+    orig_run = backup._run
+
+    def sigterm_during_zstd(args: list[str], **kwargs):
+        if args and args[0] == "zstd":
+            backup._handle_termination(backup.signal.SIGTERM, None)
+        return orig_run(args, **kwargs)
+
+    monkeypatch.setattr(sys, "argv", ["orchestra_backup.py", "--daily"])
+    monkeypatch.setattr(backup, "_service_paths", lambda: (source, tmp_path))
+    monkeypatch.setattr(backup, "_run", sigterm_during_zstd)
+
+    rc = backup.main()
+    assert rc == 128 + int(backup.signal.SIGTERM)
+    assert "BACKUP_FAILURE step=daily-backup terminated" in capsys.readouterr().err
+    leftovers = [p.name for p in directory.iterdir() if p.name != ".orchestra-backup.lock"]
+    assert leftovers == []
+
+
+def test_daily_backup_uses_low_overhead_zstd_t1_level1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    source = _ops_source_db(tmp_path / "orchestra.db")
+    directory = tmp_path / "backups"
+    _ops_free(monkeypatch, 10 ** 12)
+    zstd_cmds: list[list[str]] = []
+    orig_run = backup._run
+
+    def spy_run(args: list[str], **kwargs):
+        if args and args[0] == "zstd" and "-o" in args:
+            zstd_cmds.append(list(args))
+        return orig_run(args, **kwargs)
+
+    monkeypatch.setattr(backup, "_run", spy_run)
+    archive, manifest = backup._make_daily_backup(source, directory)
+    assert archive.exists() and manifest.exists()
+    assert len(zstd_cmds) == 1
+    assert "-T1" in zstd_cmds[0] and "-1" in zstd_cmds[0]
+
+
+def test_hourly_laptop_sync_reaps_stale_temps_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    db_path = tmp_path / "orchestra.db"
+    archive = _write_local_archives(db_path, "2026-12-10")
+    directory = db_path.parent / "backups"
+    manifest = backup._manifest_path(archive)
+    manifest_text = json.dumps({"created_at_utc": datetime.now(timezone.utc).isoformat()})
+    manifest.write_text(manifest_text, encoding="utf-8")
+
+    stale = directory / ".2026-12-10-orphan.sqlite"
+    stale.write_bytes(b"stale")
+    old = time.time() - 2 * backup.STALE_TEMP_SECONDS
+    os.utime(stale, (old, old))
+
+    monkeypatch.setattr(backup, "_laptop_tunnel_available", lambda: True)
+    monkeypatch.setattr(backup, "_laptop_manifest_contents", lambda *_a: manifest_text)
+
+    backup._sync_latest_laptop_backup(db_path)
+    assert not stale.exists()
+    assert archive.exists()

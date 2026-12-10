@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import socket
 import subprocess
@@ -20,6 +21,28 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+
+_TERMINATING = False
+_ACTIVE_SQLITE_CONNS: set[sqlite3.Connection] = set()
+_ACTIVE_PROCS: set[subprocess.Popen[str]] = set()
+
+
+def _handle_termination(signum: int, _frame: Any) -> None:
+    """Turn SIGTERM into SystemExit so try/finally removes partial multi-GB temp files."""
+    global _TERMINATING
+    _TERMINATING = True
+    for conn in list(_ACTIVE_SQLITE_CONNS):
+        try:
+            conn.interrupt()
+        except Exception:
+            pass
+    for proc in list(_ACTIVE_PROCS):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    raise SystemExit(128 + signum)
 
 
 TASK_REMOTE = "backup"
@@ -56,11 +79,33 @@ class BackupError(RuntimeError):
 
 
 def _run(args: list[str], *, input_text: str | None = None) -> str:
-    result = subprocess.run(args, input=input_text, text=True, capture_output=True)
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip()[-2000:]
-        raise RuntimeError(f"{args[0]} exited {result.returncode}: {detail}")
-    return result.stdout
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE if input_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _ACTIVE_PROCS.add(proc)
+    try:
+        stdout, stderr = proc.communicate(input=input_text)
+    except BaseException:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        except OSError:
+            pass
+        raise
+    finally:
+        _ACTIVE_PROCS.discard(proc)
+    if proc.returncode:
+        detail = (stderr or stdout).strip()[-2000:]
+        raise RuntimeError(f"{args[0]} exited {proc.returncode}: {detail}")
+    return stdout
 
 
 def _service_paths() -> tuple[Path, Path]:
@@ -277,24 +322,42 @@ def _make_daily_backup(db_path: Path, directory: Path) -> tuple[Path, Path]:
     try:
         source = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=60)
         target = sqlite3.connect(raw_path, timeout=60)
+        _ACTIVE_SQLITE_CONNS.add(source)
+        _ACTIVE_SQLITE_CONNS.add(target)
         try:
             source.execute("PRAGMA busy_timeout=60000")
-            source.backup(target, pages=2048, sleep=0.1)
+            # Target is a brand-new disposable temp file verified below by integrity_check.
+            # Disabling target rollback-journal/fsync eliminates ~1,100 per-step fsync stalls
+            # under ionice -c 2 -n 7 that pushed 8.4 GiB backups past the 570s timeout.
+            target.execute("PRAGMA journal_mode=OFF")
+            target.execute("PRAGMA synchronous=OFF")
+            target.execute("PRAGMA locking_mode=EXCLUSIVE")
+            target.execute("PRAGMA temp_store=MEMORY")
+
+            def _backup_progress(_status: int, _remaining: int, _total: int) -> None:
+                if _TERMINATING:
+                    raise SystemExit(143)
+
+            source.backup(target, pages=16384, sleep=0.05, progress=_backup_progress)
         finally:
+            _ACTIVE_SQLITE_CONNS.discard(target)
+            _ACTIVE_SQLITE_CONNS.discard(source)
             target.close()
             source.close()
 
         counts = _table_counts(raw_path)
         check = sqlite3.connect(f"file:{raw_path}?mode=ro", uri=True, timeout=60)
+        _ACTIVE_SQLITE_CONNS.add(check)
         try:
             integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
         finally:
+            _ACTIVE_SQLITE_CONNS.discard(check)
             check.close()
         if integrity != "ok":
             raise RuntimeError(f"SQLite backup integrity_check failed: {integrity}")
 
         _run([
-            "zstd", "-q", "-T2", "--long=27", "-3", "-f", "-o",
+            "zstd", "-q", "-T1", "-1", "-f", "-o",
             str(compressed_path), str(raw_path),
         ])
         manifest = {
@@ -527,6 +590,7 @@ def _sync_latest_laptop_backup(db_path: Path) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        _remove_stale_temps(directory)
 
         archives = sorted(
             directory.glob("orchestra-db-????-??-??.sqlite.zst"), reverse=True
@@ -634,7 +698,7 @@ def _backup_private(root: Path, directory: Path) -> Path | None:
     temp = Path(raw_temp)
     try:
         _run([
-            "tar", "-I", "zstd -q -T2 -3", "-cf", str(temp), "-C", str(source.parent), source.name,
+            "tar", "-I", "zstd -q -T1 -1", "-cf", str(temp), "-C", str(source.parent), source.name,
         ])
         _run(["zstd", "-q", "-t", str(temp)])
         os.chmod(temp, 0o600)
@@ -752,6 +816,7 @@ def _sync_auxiliary_laptop(db_path: Path) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise BackupError("laptop", "backup lock is busy") from error
+        _remove_stale_temps(directory)
         private = next((
             path for path in sorted(directory.glob(PRIVATE_PATTERN), reverse=True)
             if not path.is_symlink() and path.is_file()
@@ -835,6 +900,10 @@ def main() -> int:
     parser.add_argument("--temp-root", type=Path, default=Path("/mnt/data"))
     args = parser.parse_args()
     step = "task-store-push" if args.push_task_store else "daily-backup"
+    global _TERMINATING
+    _TERMINATING = False
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_termination)
     try:
         if args.push_task_store:
             db_path, task_repo = _service_paths()
@@ -849,6 +918,13 @@ def main() -> int:
             archive, manifest = map(Path, args.restore_drill)
             counts = _restore_drill(archive, manifest, args.temp_root)
             print(json.dumps({"integrity_check": "ok", "sqlite_table_counts": counts}, sort_keys=True))
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        print(
+            f"BACKUP_FAILURE step={step} terminated signal_exit={code}",
+            file=sys.stderr,
+        )
+        return code
     except Exception as error:
         error_step = getattr(error, "step", step)
         print(
@@ -856,6 +932,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    finally:
+        _TERMINATING = False
+        signal.signal(signal.SIGTERM, prev_sigterm)
     return 0
 
 
