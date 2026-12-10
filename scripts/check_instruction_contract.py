@@ -47,8 +47,9 @@ _OPTIONAL_AGENT_CONFIG_PATHS = {
     ".claude/AGENTS.md",
 }
 _IGNORED_RUNTIME_EXAMPLES = {
-    # git check-ignore can check the generated DB path even in a clean checkout without data/.
+    # git check-ignore can check generated/local runtime paths even in a clean checkout without data/.
     "data/orchestra.db",
+    "data/secrets/forbidden-strings.txt",
 }
 
 

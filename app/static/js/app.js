@@ -1287,10 +1287,12 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#send-after-turn-btn').addEventListener('click', () => sendChat({afterTurn: true}));
     $('#stop-btn').addEventListener('click', stopAgent);
     $('#chat-input').addEventListener('keydown', (e) => {
+        window.OrchestraOwnerActivity?.noteActivity('dashboard_typing');
         if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
     });
     $('#chat-input').addEventListener('paste', handlePaste);
     $('#chat-input').addEventListener('input', () => {
+        window.OrchestraOwnerActivity?.noteActivity('dashboard_typing');
         const text = $('#chat-input').value;
         const container = $('#paste-preview');
         if (container) {
@@ -3320,6 +3322,7 @@ async function onOrchestratorChange() {
     // Dispatch the primary GET before presence, sidebar work and optional panels.
     _showChatFor(selectedAgent, currentScope);
     window.OrchestraOwnerActivity?.setScope(currentScope);
+    window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateAgentInfo(null);
     updateInputState();
     restoreDraft();
@@ -3346,6 +3349,7 @@ async function selectAgent(name) {
     $('#chat').replaceChildren();
     _prepareChatAnchorRestore(false);
     const history = _showChatFor(name, currentScope);
+    window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateInputState();
     restoreDraft();
     const hadContext = Boolean(contextCache[`${currentScope}:${name}`]);

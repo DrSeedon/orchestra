@@ -385,6 +385,12 @@
   ]
  ],
  [
+  "/api/owner/activity",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/pending-deliveries",
   [
    "GET"

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import math
+import os
+import time
 from typing import Iterable
 
 
@@ -13,6 +16,105 @@ INPUT_MAX_AGE = timedelta(minutes=5)
 MESSAGE_BASE = timedelta(minutes=1)
 MESSAGE_LENGTH_STEP = 500
 MESSAGE_MAX = timedelta(minutes=10)
+
+# Owner decision 2026-12-10 19:46: do not restart Orchestra while the owner is
+# actively working/typing; wait for a continuous quiet window (default 600s).
+DEFAULT_RESTART_OWNER_QUIET_S = 600.0
+RESTART_OWNER_QUIET_S = float(os.getenv("ORCHESTRA_RESTART_OWNER_QUIET_S", "600"))
+VALID_OWNER_ACTIVITY_SOURCES = frozenset({
+    "dashboard_send",
+    "dashboard_typing",
+    "dashboard_nav",
+    "telegram_message",
+    "dashboard_voice",
+})
+
+last_owner_activity_ts: float | None = None
+last_owner_activity_source: str = ""
+
+
+def _now() -> float:
+    return time.time()
+
+
+def restart_owner_quiet_seconds() -> float:
+    """Return the active owner quiet threshold in seconds (env overrides default)."""
+    raw = os.getenv("ORCHESTRA_RESTART_OWNER_QUIET_S")
+    if raw is not None and raw.strip() != "":
+        try:
+            value = float(raw.strip())
+            if value >= 0.0 and math.isfinite(value):
+                return value
+        except ValueError:
+            pass
+    try:
+        value = float(RESTART_OWNER_QUIET_S)
+        if value >= 0.0 and math.isfinite(value):
+            return value
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_RESTART_OWNER_QUIET_S
+
+
+def _normalize_activity_source(source: str | None) -> str:
+    cleaned = str(source or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return cleaned or "unknown"
+
+
+def note_owner_activity(source: str, *, now: float | None = None) -> dict:
+    """Record a genuine owner interaction timestamp (monotonic-non-decreasing)."""
+    global last_owner_activity_ts, last_owner_activity_source
+    ts = float(_now() if now is None else now)
+    normalized = _normalize_activity_source(source)
+    if last_owner_activity_ts is None or ts >= last_owner_activity_ts:
+        last_owner_activity_ts = ts
+        last_owner_activity_source = normalized
+    return {
+        "ok": True,
+        "last_activity_ts": last_owner_activity_ts,
+        "source": last_owner_activity_source,
+    }
+
+
+def get_owner_activity_state(
+    *,
+    now: float | None = None,
+    quiet_required_s: float | None = None,
+) -> dict:
+    """Return whether the owner is currently active within the restart quiet window."""
+    required = (
+        restart_owner_quiet_seconds()
+        if quiet_required_s is None
+        else max(0.0, float(quiet_required_s))
+    )
+    if last_owner_activity_ts is None:
+        return {
+            "active": False,
+            "last_activity_ts": None,
+            "last_activity_source": last_owner_activity_source,
+            "owner_idle_s": None,
+            "quiet_required_s": required,
+            "remaining_quiet_s": 0.0,
+        }
+    current = float(_now() if now is None else now)
+    idle = max(0.0, current - last_owner_activity_ts)
+    active = idle < required
+    remaining = max(0.0, required - idle) if active else 0.0
+    return {
+        "active": active,
+        "last_activity_ts": last_owner_activity_ts,
+        "last_activity_source": last_owner_activity_source,
+        "owner_idle_s": round(idle, 3),
+        "quiet_required_s": required,
+        "remaining_quiet_s": round(remaining, 3),
+    }
+
+
+def reset_owner_activity_state() -> None:
+    """Reset in-memory owner activity tracker (for deterministic test isolation)."""
+    global last_owner_activity_ts, last_owner_activity_source
+    last_owner_activity_ts = None
+    last_owner_activity_source = ""
 
 
 def utc(value: datetime | str) -> datetime:

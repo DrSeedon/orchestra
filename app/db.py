@@ -556,16 +556,29 @@ def _record_owner_message_activity(connection: sqlite3.Connection, log_id: int,
                                    session_id: str, ts: datetime, content_length: int,
                                    provenance, *, estimated: bool = False) -> None:
     """Persist only message timing metadata for an owner/orchestrator message."""
+    if provenance is None or provenance.origin != "user":
+        return
+    detail = provenance.detail()
+    subtype = str(detail.get("subtype") or "")
+    if not estimated:
+        from app.owner_activity import note_owner_activity
+
+        if subtype == "dashboard_voice":
+            activity_source = "dashboard_voice"
+        elif subtype in {"telegram", "telegram_fallback"}:
+            activity_source = "telegram_message"
+        else:
+            activity_source = "dashboard_send"
+        note_owner_activity(activity_source)
     try:
         row = connection.execute(
             "SELECT name, scope, is_orchestrator FROM sessions WHERE id=?",
             (session_id,),
         ).fetchone()
-        if not row or not row[2] or provenance.origin != "user":
+        if not row or not row[2]:
             return
-        detail = provenance.detail()
         voice_duration = 0.0
-        if detail.get("subtype") in {"telegram", "dashboard_voice", "telegram_fallback"}:
+        if subtype in {"telegram", "dashboard_voice", "telegram_fallback"}:
             voice_duration = _owner_activity_voice_duration(
                 connection, row[0], row[1], ts,
             )

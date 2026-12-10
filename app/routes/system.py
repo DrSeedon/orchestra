@@ -61,6 +61,7 @@ from app.models import (
     validate_harness_model_spec,
 )
 from app.pipeline import list_pipelines
+from app.owner_activity import get_owner_activity_state, note_owner_activity
 from app import restart_guard
 from app.workspace import WORKTREE_ROOT, _slugify
 from app.runtime_registry import get_runtime
@@ -4287,6 +4288,9 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
     )
     cancel = bool(payload.get("cancel", False))
     force = bool(payload.get("force", False))
+    force_while_owner_active = bool(
+        payload.get("force_while_owner_active") or payload.get("owner_override")
+    )
     target = str(payload.get("target") or "web")
     reason = str(payload.get("reason") or "")
 
@@ -4306,17 +4310,20 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
             force=force,
             cancel=cancel,
             target=target,
+            force_while_owner_active=force_while_owner_active,
         )
 
     if cancel:
-        return get_drain_controller(manager).cancel()
+        return _cancel_pending_or_deferred_restart()
     if (
         force
         or ("mode" not in payload and "drain_timeout_s" not in payload)
         or mode == "force"
     ):
+        _cancel_deferred_owner_restart()
         return await restart_server(background_tasks)
 
+    _cancel_deferred_owner_restart()
     drain = get_drain_controller(manager)
 
     async def _operator_commit(_drain_id: str, _remaining_busy: list[dict], _wake_req: dict | None) -> dict:
@@ -4335,6 +4342,16 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
     )
 
 
+class OwnerActivityPingRequest(BaseModel):
+    source: Literal["dashboard_typing", "dashboard_nav", "dashboard_send", "dashboard_voice"]
+    scope: str = ""
+
+
+@router.post("/api/owner/activity")
+async def owner_activity_ping_route(payload: OwnerActivityPingRequest):
+    return note_owner_activity(payload.source)
+
+
 class RestartOrchestraRequest(BaseModel):
     reason: str = ""
     mode: Literal["graceful", "drain_then_force", "force"] = "force"
@@ -4342,12 +4359,93 @@ class RestartOrchestraRequest(BaseModel):
     force: StrictBool = False
     cancel: StrictBool = False
     target: str = "web"
+    force_while_owner_active: StrictBool = False
+
+
+@dataclass
+class _DeferredOwnerRestart:
+    defer_id: str
+    wake_request: dict
+    mode: str
+    drain_timeout_s: float | int
+    force: bool
+    target: str
+    created_at: str
+    task: asyncio.Task | None = None
+
+
+_deferred_owner_restart: _DeferredOwnerRestart | None = None
+
+
+def _has_active_deferred_owner_restart() -> bool:
+    deferred = _deferred_owner_restart
+    return deferred is not None and (deferred.task is None or not deferred.task.done())
+
+
+def _cancel_deferred_owner_restart() -> dict | None:
+    global _deferred_owner_restart
+    deferred = _deferred_owner_restart
+    if deferred is None:
+        return None
+    _deferred_owner_restart = None
+    task = deferred.task
+    if task is not None and not task.done():
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not current:
+            task.cancel()
+    return {
+        "defer_id": deferred.defer_id,
+        "reason": str(deferred.wake_request.get("reason") or ""),
+        "created_at": deferred.created_at,
+    }
+
+
+def _cancel_pending_or_deferred_restart() -> dict:
+    from app.restart_drain import get_drain_controller
+
+    cancelled_deferred = _cancel_deferred_owner_restart()
+    drain_res = get_drain_controller(manager).cancel()
+    if cancelled_deferred is not None:
+        if drain_res.get("cancelled"):
+            return {
+                **drain_res,
+                "was_deferred_owner_active": True,
+                "deferred_id": cancelled_deferred["defer_id"],
+            }
+        return {
+            "ok": True,
+            "cancelled": True,
+            "status": "cancelled",
+            "state": drain_res.get("state", "open"),
+            "was_deferred_owner_active": True,
+            "deferred_id": cancelled_deferred["defer_id"],
+            "reason": cancelled_deferred["reason"],
+        }
+    return drain_res
 
 
 def _pending_restart_payload() -> dict:
     from app.restart_drain import get_drain_controller
 
-    return get_drain_controller(manager).status_payload()
+    payload = get_drain_controller(manager).status_payload()
+    if _has_active_deferred_owner_restart():
+        deferred = _deferred_owner_restart
+        assert deferred is not None
+        owner_state = get_owner_activity_state()
+        # Keep pending=False / state="open" while only deferred_owner_active is waiting
+        # so the dashboard does not display a scary "~0s" countdown banner.
+        return {
+            **payload,
+            "deferred_owner_active": True,
+            "deferred_id": deferred.defer_id,
+            "deferred_reason": str(deferred.wake_request.get("reason") or ""),
+            "deferred_owner_idle_s": owner_state["owner_idle_s"],
+            "deferred_remaining_quiet_s": owner_state["remaining_quiet_s"],
+        }
+    return {**payload, "deferred_owner_active": False}
 
 
 @router.get("/api/restart/pending")
@@ -4357,13 +4455,11 @@ async def restart_pending_route():
 
 @router.post("/api/restart/cancel")
 async def restart_cancel_route(request: Request = None):
-    from app.restart_drain import get_drain_controller
-
     if request is not None:
         caller_sid = request.headers.get("x-orchestra-session-id", "").strip()
         if caller_sid and _restart_wake_actor(request) is None:
             return _restart_not_authorized()
-    return get_drain_controller(manager).cancel()
+    return _cancel_pending_or_deferred_restart()
 
 
 @router.post("/api/system/restart-orchestra")
@@ -4379,6 +4475,7 @@ async def restart_orchestra_route(request: Request, payload: RestartOrchestraReq
         force=payload.force,
         cancel=payload.cancel,
         target=payload.target,
+        force_while_owner_active=payload.force_while_owner_active,
     )
 
 
@@ -4440,6 +4537,47 @@ async def _notify_drain_timeout(info: dict) -> None:
         )
 
 
+async def _run_deferred_owner_restart(defer_id: str) -> None:
+    """Wait until continuous owner quiet >= quiet_required_s, then execute the restart."""
+    global _deferred_owner_restart
+    state: dict = {}
+    current: _DeferredOwnerRestart | None = None
+    try:
+        while True:
+            current = _deferred_owner_restart
+            if current is None or current.defer_id != defer_id:
+                return
+            state = get_owner_activity_state()
+            if not state["active"]:
+                _deferred_owner_restart = None
+                break
+            wait_s = max(0.02, min(float(state["remaining_quiet_s"]), 30.0))
+            await asyncio.sleep(wait_s)
+    except asyncio.CancelledError:
+        return
+
+    if current is None:
+        return
+    logger.info(
+        "owner quiet window reached (idle=%ss >= %ss); executing deferred restart defer_id=%s",
+        state.get("owner_idle_s"),
+        state.get("quiet_required_s"),
+        defer_id,
+    )
+    try:
+        await _request_wake_restart(
+            current.wake_request,
+            mode=current.mode,
+            drain_timeout_s=current.drain_timeout_s,
+            force=current.force,
+            cancel=False,
+            target=current.target,
+            force_while_owner_active=True,
+        )
+    except BaseException:
+        logger.exception("deferred owner-quiet restart failed defer_id=%s", defer_id)
+
+
 async def _request_wake_restart(
     wake_request: dict,
     *,
@@ -4448,13 +4586,14 @@ async def _request_wake_restart(
     force: bool = False,
     cancel: bool = False,
     target: str = "web",
+    force_while_owner_active: bool = False,
 ) -> dict:
-    global _force_wake_dispatching
+    global _force_wake_dispatching, _deferred_owner_restart
     from app.restart_drain import DEFAULT_RESTART_MODE, DrainState, get_drain_controller
 
     drain = get_drain_controller(manager)
     if cancel:
-        return drain.cancel()
+        return _cancel_pending_or_deferred_restart()
 
     effective_mode = "force" if force else (mode or DEFAULT_RESTART_MODE)
 
@@ -4466,6 +4605,65 @@ async def _request_wake_restart(
             "drain_id": drain.drain_id,
             "message": "Restart already in progress.",
         }
+
+    # Owner decision 2026-12-10 19:46: never interrupt an actively typing/interacting
+    # owner (< quiet_required_s idle). `mode="force"` / `force=True` only controls worker
+    # drain and must NOT bypass this gate; only `force_while_owner_active=True` does.
+    if not force_while_owner_active:
+        owner_state = get_owner_activity_state()
+        if owner_state["active"]:
+            if _has_active_deferred_owner_restart():
+                existing = _deferred_owner_restart
+                assert existing is not None
+                existing.wake_request = dict(wake_request)
+                existing.mode = effective_mode
+                existing.drain_timeout_s = drain_timeout_s
+                existing.force = force
+                existing.target = target
+                defer_id = existing.defer_id
+            else:
+                defer_id = uuid.uuid4().hex[:12]
+                deferred = _DeferredOwnerRestart(
+                    defer_id=defer_id,
+                    wake_request=dict(wake_request),
+                    mode=effective_mode,
+                    drain_timeout_s=drain_timeout_s,
+                    force=force,
+                    target=target,
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
+                _deferred_owner_restart = deferred
+                task = asyncio.create_task(
+                    _run_deferred_owner_restart(defer_id),
+                    name=f"deferred-owner-restart-{defer_id}",
+                )
+                deferred.task = task
+                _restart_tasks.add(task)
+                task.add_done_callback(_restart_tasks.discard)
+                logger.info(
+                    "restart deferred while owner active: defer_id=%s idle=%ss remaining=%ss source=%s reason=%s",
+                    defer_id,
+                    owner_state["owner_idle_s"],
+                    owner_state["remaining_quiet_s"],
+                    owner_state["last_activity_source"],
+                    str(wake_request.get("reason") or ""),
+                )
+            return {
+                "ok": True,
+                "status": "deferred_owner_active",
+                "scheduled": True,
+                "deferred": True,
+                "deferred_id": defer_id,
+                "owner_idle_s": owner_state["owner_idle_s"],
+                "quiet_required_s": owner_state["quiet_required_s"],
+                "remaining_quiet_s": owner_state["remaining_quiet_s"],
+                "last_activity_source": owner_state["last_activity_source"],
+                "reason": str(wake_request.get("reason") or ""),
+            }
+
+    # Immediate execution (owner is quiet or force_while_owner_active=True):
+    # cancel any prior deferred watcher so it cannot fire a second time.
+    _cancel_deferred_owner_restart()
 
     if effective_mode == "force":
         if drain.state is DrainState.SOFT_DRAIN:

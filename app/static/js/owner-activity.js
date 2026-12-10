@@ -17,6 +17,23 @@
     let pingTimer = null;
     let sequence = 0;
     let lastSentInputAt = Date.now();
+    const ACTIVITY_DEBOUNCE_MS = 15000;
+    let lastActivityPingAt = 0;
+
+    function noteActivity(source, opts) {
+        if (!source) return;
+        const immediate = Boolean(opts && opts.immediate);
+        const now = Date.now();
+        if (!immediate && now - lastActivityPingAt < ACTIVITY_DEBOUNCE_MS) return;
+        lastActivityPingAt = now;
+        const payload = scope ? {source, scope} : {source};
+        fetch('/api/owner/activity', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+        }).catch(() => {});
+    }
 
     function activeState() {
         return !document.hidden && document.hasFocus()
@@ -74,5 +91,5 @@
         window.addEventListener('beforeunload', () => send('blur', true));
     }
 
-    window.OrchestraOwnerActivity = {init, setScope};
+    window.OrchestraOwnerActivity = {init, setScope, noteActivity};
 })();
