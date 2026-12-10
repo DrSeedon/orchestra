@@ -3420,17 +3420,28 @@ async def antigravity_mcp_turn(request: Request):
 async def list_orchestrators():
     from app.prompting import is_orchestrator_role
     from app.db import get_last_assistant_log_map, get_last_turn_map
-    active = [s.to_dict() for s in manager.sessions.values() if s.is_orchestrator]
-    active_ids = {s["id"] for s in active}
-    db_orchs = [s for s in get_all_sessions() if is_orchestrator_role(s.get("role", "worker")) and s["id"] not in active_ids]
-    result = active + db_orchs
-    running_scopes = {s.scope for s in manager.sessions.values() if s.status.value == "running"}
-    waiting_scopes = {s.scope for s in manager.sessions.values() if s.status.value == "waiting"}
-    turn_map = get_last_turn_map()
-    reply_map = get_last_assistant_log_map([o["id"] for o in result if o.get("id")])
     from app.limit_wake import safe_limit_wake_marks
 
-    marks = await asyncio.to_thread(safe_limit_wake_marks)
+    active = [s.to_dict() for s in manager.sessions.values() if s.is_orchestrator]
+    active_ids = {s["id"] for s in active}
+    running_scopes = {s.scope for s in manager.sessions.values() if s.status.value == "running"}
+    waiting_scopes = {s.scope for s in manager.sessions.values() if s.status.value == "waiting"}
+
+    def _load_orchestrator_db_state():
+        db_orchs = [
+            s for s in get_all_sessions()
+            if is_orchestrator_role(s.get("role", "worker")) and s["id"] not in active_ids
+        ]
+        all_ids = [o["id"] for o in active if o.get("id")] + [
+            o["id"] for o in db_orchs if o.get("id")
+        ]
+        turn_map = get_last_turn_map()
+        reply_map = get_last_assistant_log_map(all_ids)
+        marks = safe_limit_wake_marks()
+        return db_orchs, turn_map, reply_map, marks
+
+    db_orchs, turn_map, reply_map, marks = await asyncio.to_thread(_load_orchestrator_db_state)
+    result = active + db_orchs
     for o in result:
         if o.get("id") in marks:
             o["limit_wake"] = marks[o["id"]]

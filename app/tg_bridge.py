@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import sqlite3
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone, timedelta
@@ -272,7 +273,7 @@ async def _download_file(file_id: str, filename: str, unique_id: str = "") -> st
         if Path(cached).exists():
             return cached
         del _media_cache[unique_id]
-    _cleanup_uploads()
+    await asyncio.to_thread(_cleanup_uploads)
     t0 = time.monotonic()
     try:
         f = await bot.get_file(file_id)
@@ -289,7 +290,7 @@ async def _download_file(file_id: str, filename: str, unique_id: str = "") -> st
         # over the network (~40ms vs ~2s for large files)
         if local_api and f.file_path and Path(f.file_path).is_absolute() and Path(f.file_path).exists():
             import shutil
-            shutil.copy2(f.file_path, str(path))
+            await asyncio.to_thread(shutil.copy2, f.file_path, str(path))
             logger.info(f"download {filename}: local copy in {(time.monotonic()-t0)*1000:.0f}ms ({f.file_path})")
         else:
             await bot.download_file(f.file_path, str(path))
@@ -4208,11 +4209,16 @@ async def stream_logs(orch_name: str, thread_id: int):
         return
 
 
-    from app.db import _conn
+    from app import db as _db
     # Dedicated connection per stream loop — avoids sharing state with the request threads
-    _poll_conn = _conn()
-    logs = get_logs(session_id, after_id=0, conn=_poll_conn)
-    last_id = logs[-1]["id"] if logs else 0
+    _poll_conn = _db._conn()
+    # On the live SQLite DB, fetch only MAX(id) via idx_logs_session (~0.03ms, 0 rows
+    # loaded) instead of scanning up to 5,000 full rows per active TG topic on startup.
+    if get_logs is _db._REAL_GET_LOGS and isinstance(_poll_conn, sqlite3.Connection):
+        last_id = _db.get_last_log_id(session_id, conn=_poll_conn)
+    else:
+        logs = get_logs(session_id, after_id=0, conn=_poll_conn)
+        last_id = logs[-1]["id"] if logs else 0
     turn = _TurnState()
     # Отметка «якорь по этой строке уже ушёл» живёт ВНЕ состояния хода: состояние
     # обнуляется на границе, а откат курсора переигрывает саму строку `turn ended`.

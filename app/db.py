@@ -1109,26 +1109,32 @@ def get_last_turn_map() -> dict[str, str]:
 def get_last_assistant_log_map(session_ids: list[str] | None = None) -> dict[str, int]:
     """{session_id: max logs.id of type='text'} for unread orchestrator detection.
 
-    Uses idx_logs_session when scoped to explicit orchestrator session_ids (< 1 ms).
+    Uses per-session ``ORDER BY id DESC LIMIT 1`` over ``idx_logs_session(session_id, id DESC)``
+    so SQLite stops at the latest assistant reply instead of scanning every historical
+    row per session (``GROUP BY session_id`` with non-indexed ``type='text'`` reads
+    hundreds of thousands of table rows across an 8+ GiB ``logs`` table).
     """
     with _conn() as c:
         if session_ids is not None:
-            ids = [sid for sid in session_ids if sid]
-            if not ids:
-                return {}
-            placeholders = ",".join("?" * len(ids))
-            rows = c.execute(
-                f"SELECT session_id, MAX(id) AS last_id FROM logs "
-                f"WHERE session_id IN ({placeholders}) AND type='text' "
-                f"GROUP BY session_id",
-                tuple(ids),
-            ).fetchall()
+            ids = list(dict.fromkeys(sid for sid in session_ids if sid))
         else:
-            rows = c.execute(
-                "SELECT session_id, MAX(id) AS last_id FROM logs "
-                "WHERE type='text' GROUP BY session_id"
-            ).fetchall()
-        return {r["session_id"]: int(r["last_id"]) for r in rows if r["last_id"] is not None}
+            ids = [
+                r["id"]
+                for r in c.execute("SELECT id FROM sessions WHERE id <> ''").fetchall()
+                if r["id"]
+            ]
+        if not ids:
+            return {}
+        result: dict[str, int] = {}
+        for sid in ids:
+            row = c.execute(
+                "SELECT id FROM logs WHERE session_id = ? AND type = 'text' "
+                "ORDER BY id DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if row is not None and row["id"] is not None:
+                result[sid] = int(row["id"])
+        return result
 
 
 def delete_session(session_id: str) -> None:
@@ -1860,6 +1866,20 @@ def get_logs_forward(session_id: str, after_id: int = 0, limit: int = 100, conn=
             c.close()
 
 
+def get_last_log_id(session_id: str, conn=None) -> int:
+    """Return latest logs.id for a session using idx_logs_session without reading row payloads."""
+    c = conn or _conn()
+    try:
+        row = c.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM logs WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    finally:
+        if conn is None:
+            c.close()
+
+
 def get_logs(session_id: str, after_id: int = 0, limit: int = 5000, conn=None) -> list[dict]:
     c = conn or _conn()
     try:
@@ -1878,6 +1898,9 @@ def get_logs(session_id: str, after_id: int = 0, limit: int = 5000, conn=None) -
     finally:
         if conn is None:
             c.close()
+
+
+_REAL_GET_LOGS = get_logs
 
 
 def get_compact_segment(session_id: str, tool_cap: int = 4000) -> list[dict]:
