@@ -3208,11 +3208,42 @@ def _session_uses_primary_topic(session: dict) -> bool:
     return (
         bool(session.get("tg_topic"))
         or "argon" in str(session.get("model") or "").lower()
-        or session.get("role", "worker") in (
-            "orchestrator",
-            "sub-orchestrator",
-        )
+        or session.get("role", "worker") == "orchestrator"
     )
+
+
+def _stale_sub_orchestrator_topics(
+    sessions: list[dict],
+    enabled_names: set[str],
+) -> list[str]:
+    """Return sub-orchestrator names with tg_topic=0 that still linger in config['topics'].
+
+    Never touches root orchestrators (`role == 'orchestrator'`), manually enabled
+    `tg_topic=1` sessions, or any name currently in `enabled_names`.
+    """
+    topics = config.get("topics") or {}
+    if not topics:
+        return []
+    from app.db import get_all_sessions
+
+    try:
+        candidates = get_all_sessions(include_archived=True)
+    except TypeError:
+        candidates = sessions
+
+    stale: list[str] = []
+    seen: set[str] = set()
+    for session in candidates:
+        name = session.get("name")
+        if not name or name in seen or name in enabled_names or name not in topics:
+            continue
+        if session.get("role", "worker") != "sub-orchestrator":
+            continue
+        if _session_uses_primary_topic(session):
+            continue
+        seen.add(name)
+        stale.append(name)
+    return stale
 
 
 async def _stop_primary_streams(name: str) -> None:
@@ -4068,7 +4099,17 @@ async def ensure_topics():
     from app.db import get_all_sessions
     sessions = get_all_sessions()
     orchs = [s for s in sessions if _session_uses_primary_topic(s)]
+    enabled_names = {s["name"] for s in orchs}
     await _sync_primary_streams(sessions)
+
+    stale_sub_orchs = _stale_sub_orchestrator_topics(sessions, enabled_names)
+    if stale_sub_orchs:
+        outcome = await remove_topics_for_orchs(stale_sub_orchs)
+        logger.info(
+            "Reconciled sub-orchestrator TG topics: deleted=%s failed=%s",
+            outcome.get("deleted"),
+            outcome.get("failed"),
+        )
 
     for o in orchs:
         if o["name"] not in config["topics"]:

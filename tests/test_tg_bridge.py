@@ -6149,3 +6149,102 @@ async def test_flush_batch_marks_telegram_channel(tb, monkeypatch, admission_ope
         assert sid == "sid"
         manager.send.assert_not_awaited()
     assert re.fullmatch(r"\[\d{2}:\d{2} TG\] графики", content)
+
+
+class TestSubOrchestratorNoTgTopics:
+    def test_session_uses_primary_topic_excludes_sub_orchestrator_with_tg_topic_zero(self, tb):
+        assert tb._session_uses_primary_topic(
+            {"name": "orchestra-cto", "role": "sub-orchestrator", "tg_topic": 0, "model": "hub-gemini-4-neon"}
+        ) is False
+        assert tb._session_uses_primary_topic(
+            {"name": "producer-yama", "role": "sub-orchestrator", "tg_topic": False, "model": "hub-gemini-4-neon"}
+        ) is False
+        assert tb._session_uses_primary_topic(
+            {"name": "Orchestra-orchestrator", "role": "orchestrator", "tg_topic": 0, "model": "hub-gemini-4-neon"}
+        ) is True
+        assert tb._session_uses_primary_topic(
+            {"name": "myata", "role": "worker", "tg_topic": 1, "model": "gpt-6-luna"}
+        ) is True
+        assert tb._session_uses_primary_topic(
+            {"name": "manual-sub", "role": "sub-orchestrator", "tg_topic": 1, "model": "hub-gemini-4-neon"}
+        ) is True
+        assert tb._session_uses_primary_topic(
+            {"name": "legacy-argon", "role": "worker", "tg_topic": 0, "model": "antigravity/gemini-4-argon"}
+        ) is True
+
+    @pytest.mark.asyncio
+    async def test_ensure_topics_reconciles_sub_orchestrators_and_keeps_root_and_manual_workers(
+        self, tb, monkeypatch,
+    ):
+        active_sessions = [
+            {"name": "Orchestra-orchestrator", "role": "orchestrator", "tg_topic": 1, "status": "idle", "model": "hub-gemini-4-neon"},
+            {"name": "new-root-orch", "role": "orchestrator", "tg_topic": 0, "status": "idle", "model": "hub-gemini-4-neon"},
+            {"name": "myata", "role": "worker", "tg_topic": 1, "status": "idle", "model": "gpt-6-luna"},
+            {"name": "orchestra-cto", "role": "sub-orchestrator", "tg_topic": 0, "status": "running", "model": "hub-gemini-4-neon"},
+            {"name": "producer-yama", "role": "sub-orchestrator", "tg_topic": 0, "status": "idle", "model": "hub-gemini-4-neon"},
+            {"name": "producer-fresh", "role": "sub-orchestrator", "tg_topic": 0, "status": "idle", "model": "hub-gemini-4-neon"},
+        ]
+        archived_sessions = [
+            {"name": "bench-master", "role": "sub-orchestrator", "tg_topic": 0, "status": "archived", "model": "hub-gpt-6.2-sol"},
+            {"name": "ai-table-lead", "role": "sub-orchestrator", "tg_topic": 1, "status": "archived", "model": "hub-gpt-6.2-sol"},
+        ]
+
+        def fake_get_all_sessions(scope=None, include_archived=False):
+            return list(active_sessions) + (list(archived_sessions) if include_archived else [])
+
+        deleted_threads: list[int] = []
+
+        async def fake_delete_forum_topic(*, chat_id, message_thread_id):
+            deleted_threads.append(message_thread_id)
+            if message_thread_id == 201426:
+                raise RuntimeError("Bad Request: TOPIC_ID_INVALID")
+
+        tb.bot = AsyncMock()
+        tb.bot.delete_forum_topic.side_effect = fake_delete_forum_topic
+        tb.bot.create_forum_topic.return_value = SimpleNamespace(message_thread_id=999001)
+        tb.config["group_id"] = REDACTED
+        tb.config["topics"] = {
+            "Orchestra-orchestrator": 82134,
+            "myata": 307671,
+            "orchestra-cto": 314619,
+            "producer-yama": 315198,
+            "bench-master": 201426,
+            "ai-table-lead": 147266,
+        }
+        tb.config["topic_names"] = {
+            "Orchestra-orchestrator": "Orchestra",
+            "orchestra-cto": "orchestra-cto",
+            "producer-yama": "producer-yama",
+            "bench-master": "bench-master",
+        }
+        saved = []
+        monkeypatch.setattr(tb, "save_config", lambda: saved.append(dict(tb.config["topics"])))
+        monkeypatch.setattr(tb, "_manager", object())
+        started_streams: list[tuple[str, int]] = []
+        monkeypatch.setattr(tb, "_ensure_stream", lambda n, tid: started_streams.append((n, tid)))
+        monkeypatch.setattr("app.db.get_all_sessions", fake_get_all_sessions)
+
+        # Simulate an active leftover stream for orchestra-cto before reconciliation
+        blocker = asyncio.Event()
+        old_sub_task = asyncio.create_task(blocker.wait())
+        tb._stream_tasks[("orchestra-cto", 314619)] = old_sub_task
+
+        await tb.ensure_topics()
+
+        assert old_sub_task.cancelled()
+        # Sub-orchestrators with tg_topic=0 (active + archived) were deleted via Bot API and removed from config
+        assert set(deleted_threads) == {314619, 315198, 201426}
+        assert "orchestra-cto" not in tb.config["topics"]
+        assert "producer-yama" not in tb.config["topics"]
+        assert "bench-master" not in tb.config["topics"]
+        assert "producer-fresh" not in tb.config["topics"]
+        # Root orchestrators, manual tg_topic=1 worker, and tg_topic=1 archived session stay untouched
+        assert tb.config["topics"]["Orchestra-orchestrator"] == 82134
+        assert tb.config["topics"]["new-root-orch"] == 999001
+        assert tb.config["topics"]["myata"] == 307671
+        assert tb.config["topics"]["ai-table-lead"] == 147266
+        # Only the missing root orchestrator got a new forum topic (never producer-fresh)
+        assert tb.bot.create_forum_topic.await_count == 1
+        assert tb.bot.create_forum_topic.await_args.kwargs["name"] == "new-root-orch"
+        assert saved
+        assert all(name not in {"orchestra-cto", "producer-yama", "producer-fresh", "bench-master"} for name, _ in started_streams)
