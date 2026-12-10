@@ -40,6 +40,7 @@ ADMISSION_ENABLED = os.getenv("TG_FILE_OUTBOX_ADMISSION", "1").strip().lower() n
 }
 SENT_SNAPSHOT_RETENTION_SECONDS = 86400
 FAILED_SNAPSHOT_RETENTION_SECONDS = 604800
+QUARANTINE_SNAPSHOT_RETENTION_SECONDS = 14 * 86400
 MAINTENANCE_INTERVAL_SECONDS = 21600
 
 _MAX_FILE_BYTES = MAX_UPLOAD_BYTES
@@ -1832,6 +1833,13 @@ def _delete_snapshot(parent: sqlite3.Row, deleted_at: str) -> None:
     if path is None:
         return
     path.unlink(missing_ok=True)
+    quarantine_root = (Path(SPOOL_ROOT) / "quarantine").resolve()
+    parent_dir = path.parent.resolve(strict=False)
+    if parent_dir.parent == quarantine_root:
+        try:
+            parent_dir.rmdir()
+        except OSError:
+            pass
     _set_snapshot_deleted(parent["event_id"], raw_path, deleted_at)
 
 
@@ -1898,6 +1906,12 @@ def _cleanup_file_deliveries_sync(now: datetime) -> None:
             if not states or any(state in _ACTIVE_STATES for state in states):
                 continue
             if "UNKNOWN" in states:
+                quarantined_at = parent["quarantined_at"]
+                if quarantined_at:
+                    quarantine_age = (now - _parse_time(quarantined_at)).total_seconds()
+                    if quarantine_age >= QUARANTINE_SNAPSHOT_RETENTION_SECONDS:
+                        _delete_snapshot(parent, timestamp)
+                        continue
                 _quarantine_snapshot(parent, timestamp)
                 continue
             age = (now - _parse_time(parent["updated_at"])).total_seconds()
@@ -1916,7 +1930,7 @@ def _cleanup_file_deliveries_sync(now: datetime) -> None:
 
 
 async def cleanup_file_deliveries(*, now: datetime | None = None) -> None:
-    """Delete only expired bulky snapshots; receipts and UNKNOWN evidence remain."""
+    """Delete expired bulky snapshots (including quarantined UNKNOWN blobs past TTL); receipts remain."""
     await asyncio.to_thread(_cleanup_file_deliveries_sync, now or _utcnow())
 
 

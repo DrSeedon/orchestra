@@ -376,3 +376,84 @@ async def test_send_files_mcp_posts_one_batch_event_without_wrapping_send_file(m
     assert "Files accepted" in output
     assert ROOT_EVENT in output
     assert "2 files" in output
+
+
+@pytest.mark.asyncio
+async def test_quarantine_snapshot_respects_14_day_ttl_and_preserves_receipt(batch_world):
+    from datetime import datetime, timedelta, timezone
+
+    world = batch_world
+    path = world.root / "quarantined-archive.zip"
+    path.write_bytes(b"zip-blob-evidence")
+
+    event_id = "78d0d47a-31c7-5c15-a442-742141ab060f"
+    await world.deliveries.accept_file_delivery(
+        event_id=event_id,
+        source_session_id="source-q",
+        source_name="worker-q",
+        source_scope="/scope-q",
+        source_path=str(path),
+        caption="archive",
+        as_document=True,
+        orch_name="orch-q",
+        targets=[{
+            "target_kind": "primary",
+            "chat_id": PRIMARY_CHAT,
+            "thread_id": PRIMARY_THREAD,
+        }],
+    )
+    with world.db._conn() as connection:
+        connection.execute(
+            "UPDATE tg_file_delivery_targets SET state='UNKNOWN' WHERE event_id=?",
+            (event_id,),
+        )
+
+    t0 = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
+    # 1) First cleanup moves UNKNOWN blob into quarantine/ and stamps quarantined_at.
+    await world.deliveries.cleanup_file_deliveries(now=t0)
+    with world.db._conn() as connection:
+        row = connection.execute(
+            "SELECT snapshot_path, quarantined_at, snapshot_deleted_at FROM tg_file_deliveries WHERE event_id=?",
+            (event_id,),
+        ).fetchone()
+    q_path = Path(row["snapshot_path"])
+    assert "quarantine" in q_path.parts
+    assert q_path.is_file()
+    assert row["quarantined_at"] == t0.isoformat()
+    assert row["snapshot_deleted_at"] is None
+
+    # 2) Below 14-day TTL (<14d): quarantined blob is preserved untouched.
+    await world.deliveries.cleanup_file_deliveries(now=t0 + timedelta(days=13, hours=23))
+    assert q_path.is_file()
+    with world.db._conn() as connection:
+        row = connection.execute(
+            "SELECT snapshot_path, snapshot_deleted_at FROM tg_file_deliveries WHERE event_id=?",
+            (event_id,),
+        ).fetchone()
+    assert row["snapshot_path"] == str(q_path)
+    assert row["snapshot_deleted_at"] is None
+
+    # 3) At/past 14-day TTL (>=14d): bulky blob copy and empty event dir are removed,
+    #    while DB receipt metadata and UNKNOWN target state stay intact.
+    t_expire = t0 + timedelta(days=14, seconds=1)
+    await world.deliveries.cleanup_file_deliveries(now=t_expire)
+    assert not q_path.exists()
+    assert not q_path.parent.exists()
+    assert path.is_file()  # original project source file is never touched
+    with world.db._conn() as connection:
+        row = connection.execute(
+            "SELECT event_id, original_name, content_sha256, snapshot_path, quarantined_at, snapshot_deleted_at "
+            "FROM tg_file_deliveries WHERE event_id=?",
+            (event_id,),
+        ).fetchone()
+        target_state = connection.execute(
+            "SELECT state FROM tg_file_delivery_targets WHERE event_id=?",
+            (event_id,),
+        ).fetchone()[0]
+    assert row["event_id"] == event_id
+    assert row["original_name"] == "quarantined-archive.zip"
+    assert row["content_sha256"]
+    assert row["snapshot_path"] == ""
+    assert row["quarantined_at"] == t0.isoformat()
+    assert row["snapshot_deleted_at"] == t_expire.isoformat()
+    assert target_state == "UNKNOWN"
