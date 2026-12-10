@@ -9,6 +9,7 @@ description: "Create and deliver a 30–90 s MP4 explainer in the light paper st
 
 - Picture-only preview uses no speech credits. Check the generation cache and outstanding request markers before retry.
 - Check the exact spoken text, timing and full render after a voice or engine change.
+- Keep strictly one active focal zone per frame (zero duplicated formula/calculation across card + bottom banner + subtitles; dim inactive elements) and log every owner video-review lesson back into local rules and global skills (owner decision, 2026-12-10).
 
 A video is a scene voiced step by step: load `html-artifacts` and read its
 `references/animation.md` for HTML diagrams, or use Manim for charts and mathematics in motion.
@@ -99,16 +100,12 @@ analysis and before/after frames: `.orchestra/tasks/V-904/report.md`.
   the human situation); everything in between is a flat diagram on the light background. The
   opening picture ends by pushing the camera into the object the diagram starts from (a
   monitor, a sheet), and the diagram appears at exactly that place: a match cut, not a jump.
-- **Few objects, large.** Two or three objects in a frame. Data in JetBrains Mono at 32–40
-  scene units (≈48–60 px in the video), labels at least 30 units; the caption is one line.
-  Shorten rows instead of shrinking type: 8 bytes, not 16; one hex word, not a paragraph.
-  When a new idea needs room, fade or move the previous block away first.
+- **Few objects, large & single point of focus (owner decision, 2026-12-10).** Two or three objects in a frame, with strictly ONE active zone of attention at any moment (dim inactive elements). Never duplicate the same formula or calculation simultaneously in 2–3 zones (e.g., right card + bottom banner + subtitles) — the viewer loses where to look. Data in JetBrains Mono at 32–40 scene units (≈48–60 px in the video), labels at least 30 units; the caption is one line. Shorten rows instead of shrinking type: 8 bytes, not 16; one hex word, not a paragraph. When a new idea needs room, fade or move the previous block away first.
 - **Two meaning colors only.** Blue `#0e5e9c` (tint `#d6e8f4`) = known, matched, confirmed;
   orange `#c9551b` (tint `#fde4d0`) = hidden, wrong, unexplained. Everything else is ink
   `#16171b`, muted `#6b7280`, cells `#eef0f3`, lines `#d9dce3` on background `#f6f7f9`.
   No green/red pair. The palette is also in `Paper.BLUE`, `Paper.ORANGE`, … .
-- **Only real numbers.** Every value on screen comes from the source: real bytes, real sizes,
-  real counts. A counter ticks through the real range in `draw`; never round for looks.
+- **Real measurements vs first-intuition math (owner decision, 2026-12-10).** For reports, data and benchmarks, every value comes from the source (real bytes, sizes, counts — never round for looks). For conceptual math/ML explainers, teach mechanics on living nodes/cells of one concrete example (canon `v-dense-softmax`, not abstract metaphors or walls of 4-decimal fractions) using integers or 1–2 decimals, voicing signs ("minus times minus gives plus") and `bias` (`input = 1`); see `explainer-craft`.
 - **Order of presenting data:** show the raw value → split it into parts → highlight the one
   part that matters → verdict mark ✓ (blue) or ✗ (orange) → the next step reuses the
   marked part. Text appears by typing with a block cursor when a person or program "writes" it.
@@ -353,7 +350,9 @@ their `CREDITS.md` stay in the external kit directory. `make.py` runs sound QA a
 ## Check before sending
 
 - Open the contact sheet and inspect every frame: nothing is clipped or overlaid, the step result
-  is visible, and text is readable. Inspect a doubtful `frames/<name>/stepNN.png` at full size.
+  is visible, text is readable, and each frame keeps strictly ONE active focal zone (no formula or
+  calculation duplicated across side card, bottom banner and subtitles; inactive elements dimmed).
+  Inspect a doubtful `frames/<name>/stepNN.png` at full size.
 - The build prints a short `check.json`. `onset_offset_max_abs_s` is where phrase audio actually
   begins in the MP4 versus the plan; it must be ≤ 0.1 s. `offset_s` is the first recognized-word
   start: ±0.3 s is normal; one large negative after a pause can be a Deepgram artifact stretching
@@ -362,6 +361,9 @@ their `CREDITS.md` stay in the external kit directory. `make.py` runs sound QA a
   Latin). Below 0.85, or a missing name/key word, means unclear synthesis: rephrase. A number
   written differently («два» → «2») is not a problem. Recognition does not score intonation.
 - Send with `send_file(path_to_mp4)`; MP4 goes as an inline video.
+- **Continuous skill feedback loop (owner decision, 2026-12-10):** after every owner video review,
+  immediately log concrete "what worked / what confused" findings in the project's local video rules
+  and escalate universal lessons into the global `explainer-craft` and `video-artifact` skills.
 
 ## Environment (already on VPS; restore if missing)
 
