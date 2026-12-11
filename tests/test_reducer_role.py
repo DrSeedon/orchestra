@@ -95,27 +95,13 @@ def test_t4_spawn_path_sets_reducer_mode():
     )
 
 
-def test_t5_reducer_prompt_delivers_anchors():
-    """DELIVERY-проверка: текст читает модель, а не тест.
-
-    ВАЖНО, что этот тест НЕ несёт: полноту сводки. Ревью плана (blocking 8) справедливо
-    показало, что «редьюсер забыл правило» означает «редьюсер сократил», то есть потерю
-    отчётов. Полнота поэтому обеспечивается кодом и проверяется в
-    `tests/test_fan_enable.py::test_t6_parent_payload_survives_a_silent_reducer`.
-    Здесь — только доставка формулировок до модели.
-
-    Якоря — ЦЕЛЬНЫЕ фразы (грабля #210: клаузы, выведенные из уже переформатированного файла,
-    слепы к переносу строки внутри проверяемой фразы). И обязательна вторая половина: роль
-    БЕЗ этого шага якорей содержать не должна, иначе тест зелен на любом промпте.
-    """
+def test_t5_reducer_role_retired_from_default_pipeline():
+    """V-1439: reducer role retired from default pipeline (0 spawns all-time);
+    legacy app/ access-mode guards above remain intact for compatibility."""
     import app.pipeline as P
 
-    try:
-        out = P.build_system_prompt("default", "reducer")
-    except Exception as exc:  # роли ещё нет — это и есть красный
-        pytest.fail(f"роль reducer не собирается: {type(exc).__name__}: {exc}")
-
-    assert out.count("# Role: Reducer") == 1
-
+    assert "reducer" not in P.load_pipeline("default").roles
+    with pytest.raises(KeyError):
+        P.build_system_prompt("default", "reducer")
     worker_out = P.build_system_prompt("default", "worker")
     assert "# Role: Reducer" not in worker_out

@@ -40,17 +40,17 @@ class TestDefaultManifestLoads:
         assert cfg.validation == "fail-open"  # дух апстрима — мягкая валидация
 
     def test_role_set_is_exactly_this(self):
-        """4 роли апстрима v2.18 + `reducer` (#231 T5).
+        """5 active roles in default pipeline after V-1439 retired dead roles
+        (`reducer`, `implementer`, `reviewer` — 0 spawns all-time).
 
         Набор ТОЧНЫЙ, а не «не меньше»: тест затем и существует, чтобы роль нельзя
-        было добавить незаметно. `reducer` добавлен осознанно — дешёвый сборщик
-        отчётов веера, `can_spawn: []`, права отняты отсутствием тулов (#231 T4).
-        Обновляется РУКАМИ вместе с каждой новой ролью; ослаблять до `>=` нельзя.
+        было добавить незаметно. Обновляется РУКАМИ вместе с каждой сменой состава;
+        ослаблять до `>=` нельзя.
         """
         cfg = P.load_pipeline(PIPELINE)
         assert set(cfg.roles) == {
             "orchestrator", "sub-orchestrator", "worker",
-            "full-cycle", "reducer", "specialist", "implementer", "reviewer"}
+            "full-cycle", "specialist"}
 
     def test_kinds_match_upstream(self):
         """orchestrator и sub-orchestrator — kind:orchestrator; worker/full-cycle — kind:worker."""
@@ -156,18 +156,18 @@ class TestDefaultRolesResolve:
     def test_shared_conduct_modules_reach_every_role(self):
         """#490: блоки из base.md стали модулями — роль без них теряет действующие правила."""
         shared = {"safety", "knowledge"}
-        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer"):
+        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
             assert shared <= set(P.get_role(PIPELINE, role).modules), role
 
     @pytest.mark.parametrize("module_name,readers", [
-        ("safety", {"orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer"}),
-        ("code-quality", {"orchestrator", "sub-orchestrator", "worker", "full-cycle"}),
+        ("safety", {"orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"}),
+        ("code-quality", {"orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"}),
     ])
     def test_shared_project_rules_are_delivered_once_to_their_readers(self, module_name, readers):
         """Missing routing leaves a role without filesystem or maintenance rules."""
         module = P.prompt_path(PIPELINE, f"modules/{module_name}.md").read_text().strip()
         assert module
-        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer"):
+        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
             out = P.build_system_prompt(PIPELINE, role)
             assert out.count(module) == int(role in readers), (module_name, role)
 
@@ -185,17 +185,13 @@ class TestDefaultRolesResolve:
         больше нет в файлах ролей. Без второй половины тест зелёный и на возвращённой копии.
         """
         module = P.prompt_path(PIPELINE, "modules/code-quality.md").read_text().strip()
-        for role in ("worker", "full-cycle", "orchestrator", "sub-orchestrator"):
+        for role in ("worker", "full-cycle", "orchestrator", "sub-orchestrator", "specialist"):
             out = P.build_system_prompt(PIPELINE, role)
             assert out.count(module) == 1, f"{role}: code-quality должен прийти ровно из модуля"
             src = P.prompt_path(PIPELINE, f"roles/{role}.md").read_text()
             assert "<code-quality>" not in src, (
                 f"roles/{role}.md: копия блока вернулась в файл роли"
             )
-
-        for role in ("reducer",):
-            out = P.build_system_prompt(PIPELINE, role)
-            assert "<code-quality>" not in out, f"{role}: правила написания кода протекли"
 
     def test_model_routing_reaches_only_spawn_capable_roles(self):
         """The canonical module reaches spawning roles once and not terminal workers."""
@@ -405,13 +401,15 @@ class TestDefaultModulesInline:
 
 class TestUpstreamCharacterization:
     def test_base_layer_file_starts_at_platform(self):
-        """base.md портирован дословно (frontmatter у него нет) — начинается с <platform>,
-        заканчивается закрывающим </rules>."""
+        """base.md starts with <platform> and closes with </rules>, using calm
+        imperative prose without ALL-CAPS boosters (V-1439)."""
         base = P.prompt_path(PIPELINE, "base.md").read_text()
         assert base.startswith("<platform>")
+        assert "<rules>" in base
         assert "</rules>" in base
-        # critical-правила апстрима (NEVER ...) — характеризация base.md (v2.16: 5)
-        assert base.count("- NEVER ") >= 5
+        rules_block = base[base.index("<rules>"):base.index("</rules>")]
+        assert rules_block.count("\n- ") >= 5
+        assert "- NEVER " not in rules_block
 
     def test_role_files_have_frontmatter_stripped(self):
         """У ролей frontmatter срезан — тело начинается с <role>, без YAML '---'/'name:'."""
@@ -436,7 +434,7 @@ class TestUpstreamCharacterization:
 
     def test_vps_deploy_skill_routes_only_to_orchestrators(self):
         expected = {"orchestrator", "sub-orchestrator"}
-        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer"):
+        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
             assert ("vps-deploy" in P.get_role(PIPELINE, role).skills) == (role in expected)
 
     def test_build_prompt_matches_concatenation_of_layers(self):
@@ -462,8 +460,16 @@ class TestDefaultValidateSpawn:
         assert P.validate_spawn(PIPELINE, "orchestrator", "full-cycle") is None
 
     def test_orchestrator_spawns_v216_roles_ok(self):
-        for child in ("worker", "full-cycle", "reducer"):
+        for child in ("worker", "full-cycle", "specialist"):
             assert P.validate_spawn(PIPELINE, "orchestrator", child) is None
+
+    @pytest.mark.parametrize("retired", ("reducer", "implementer", "reviewer"))
+    def test_retired_dead_roles_are_rejected(self, retired):
+        """V-1439: dead roles with 0 all-time spawns are retired from default pipeline."""
+        assert retired not in P.load_pipeline(PIPELINE).roles
+        assert not P.prompt_path(PIPELINE, f"roles/{retired}.md").exists()
+        with pytest.raises(ValueError, match="unknown role"):
+            P.validate_spawn(PIPELINE, "orchestrator", retired)
 
     def test_orchestrator_can_delegate_to_sub_orchestrator(self):
         assert P.validate_spawn(PIPELINE, "orchestrator", "sub-orchestrator") is None
@@ -609,3 +615,48 @@ def test_telegram_infographics_is_a_default_skill():
     assert "tg-metrics-charts" in P.load_pipeline(PIPELINE).defaults.skills
     for role in ("orchestrator", "worker"):
         assert "tg-metrics-charts" in P.get_role(PIPELINE, role).skills
+
+
+def test_unhobbling_pr3_clean_prompts_no_ghosts_or_duplicates():
+    """V-1439: verify retired ghosts, SkillCache deduplication, calm boosters, and CTO small-edit rule."""
+    import re
+
+    pipeline_root = P.PIPELINES_DIR / PIPELINE
+    manifest_text = (pipeline_root / "pipeline.yaml").read_text(encoding="utf-8")
+    assert "Argon" not in manifest_text
+    assert "hub-gemini-4-neon" in P.get_role(PIPELINE, "specialist").description
+
+    # No stale wf_run / dynamic_workflow / codex_review / Argon across default prompts/skills
+    for md in (pipeline_root / "prompts").rglob("*.md"):
+        text = md.read_text(encoding="utf-8")
+        for ghost in ("wf_run", "dynamic_workflow", "codex_review", "Argon"):
+            assert ghost not in text, f"{md}: stale ghost {ghost!r} remained"
+
+    # No ALL-CAPS boosters in core prompts (base, modules, roles, hub)
+    booster_re = re.compile(r"\b(NEVER|STRICTLY|ALWAYS|MUST|CRITICAL|IMPORTANT)\b")
+    core_files = [
+        pipeline_root / "prompts/base.md",
+        pipeline_root / "prompts/hub/worker.md",
+        *(pipeline_root / "prompts/modules").glob("*.md"),
+        *(pipeline_root / "prompts/roles").glob("*.md"),
+    ]
+    for path in core_files:
+        assert not booster_re.search(path.read_text(encoding="utf-8")), (
+            f"{path}: ALL-CAPS booster remained"
+        )
+
+    # SkillCache appears exactly once (via base.md <skillcache>) in assembled prompts
+    for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
+        assembled = P.build_system_prompt(PIPELINE, role)
+        assert assembled.count("<skillcache>") == 1, role
+        assert "<skillcache-governance>" not in assembled, role
+
+    # No banned local sol worker recommendation in orchestrator / model-routing
+    orch = P.prompt_path(PIPELINE, "roles/orchestrator.md").read_text(encoding="utf-8")
+    assert "`hubsol` / `sol`" not in orch
+    routing = P.prompt_path(PIPELINE, "modules/model-routing.md").read_text(encoding="utf-8")
+    assert "`gpt-6-luna`/`gpt-6.2-sol`" not in routing
+
+    # CTO / sub-orchestrator explicitly permitted 1-2 file surgical prompt/config/doc edits
+    sub_orch = P.prompt_path(PIPELINE, "roles/sub-orchestrator.md").read_text(encoding="utf-8")
+    assert "1–2 file" in sub_orch or "1-2 file" in sub_orch

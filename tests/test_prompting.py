@@ -73,6 +73,7 @@ async def test_resume_prompt_injection_respects_hub_preamble(
     from app import session as session_module
     from app.events import MessageProvenance
 
+    monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", raising=False)
     native_prompt = "NATIVE_CLI_PROMPT: git commit and report_done"
     tmp_path = tmp_path / "multicode"
     tmp_path.mkdir()

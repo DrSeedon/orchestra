@@ -17,21 +17,21 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 
 | Route | Effort and use |
 |---|---|
-| `hubsol` (`hub-gpt-6.2-sol`) | High. Default worker for coding, refactoring, audits and general engineering without VPS secrets. |
-| `hubastra` (`hub-gpt-6.2-astra`) | High. Hard debugging, deep audits, math, fact-checking and science when needed. |
-| `hubneon` (`hub-gemini-4-neon`) | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
-| `hubhydrogen` (`hub-gemini-4-hydrogen`) | High. Fast Hub Gemini worker for coding, scripting and review. |
+| `hubsol` | High. Default worker for coding, refactoring, audits and general engineering without VPS secrets. |
+| `hubastra` | High. Hard debugging, deep audits, math, fact-checking and science when needed. |
+| `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
+| `hubhydrogen` | High. Fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` (`hub-grok-4.7`) | Admitted Hub Grok worker (owner decision, 2026-12-04). |
-| `hubopus` (`hub-claude-opus-5-5`) | Opus xhigh. Multicast projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in non-Multicast projects — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
-| `hubsonnet` (`hub-claude-sonnet-5-5`) | Multicast projects only (Sonnet high). Direct Anthropic is also Multicast-only. |
+| `hubopus` | Opus xhigh. Multicast projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in non-Multicast projects — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
+| `hubsonnet` | Multicast projects only (Sonnet high). Direct Anthropic is also Multicast-only. |
 
 Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
 
 ### Local Codex Plus · $20/month (strictly crons & watchdogs only)
 
-- `luna` (`gpt-6-luna`): **STRICTLY for crons, watchdogs (`*-cron`, `*-watch*`), periodic digests and trivial alerts** (owner decision, 2026-12-08: NEVER spawn `gpt-6-luna` for complex, multi-step, engineering, analytical or creative tasks!). Set `model_reason` to the cron or watchdog requirement.
-- **Local `gpt-6.2-sol` (`sol`) is banned for agent workers** (owner decision, 2026-12-07;
+- `luna`: **only for crons, watchdogs (`*-cron`, `*-watch*`), periodic digests and trivial alerts** (owner decision, 2026-12-08: do not spawn `luna` for complex, multi-step, engineering, analytical or creative tasks). Set `model_reason` to the cron or watchdog requirement.
+- **Local `sol` is banned for agent workers** (owner decision, 2026-12-07;
   hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Send all coding,
   refactoring, audits and complex engineering to the Hub (`hubsol` / `hubneon` / `hubhydrogen` / `hubastra`, `$0` local quota); for complex local VPS tasks requiring VPS files/credentials, use `agy-sonnet` (while `3p < 70%`) or handle cleanly via Hub without secrets.
 
@@ -47,17 +47,17 @@ automatic retry loops and dreaming remain blocked. Do not use sleep or polling l
 | Pool | Route | Use |
 |---|---|---|
 | Gemini (`gemini-weekly` / `gemini-5h`) | `antigravity/gemini-4-neon-medium` | Default for orchestrators and Kesha (raw ID `gemini-4-neon-medium`). Local VPS OAuth Neon is orchestrator-only. |
-| Gemini | `agy-hydrogen-med` / `agy-hydrogen` | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhydrogen`/`hubsol` or local Codex `gpt-6-luna`/`gpt-6.2-sol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable; automatically blocked by `quota_gate` at `gemini-5h >= 60%` to reserve 40% for orchestrators and Kesha. |
+| Gemini | `agy-hydrogen-med` / `agy-hydrogen` | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhydrogen`/`hubsol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable; automatically blocked by `quota_gate` at `gemini-5h >= 60%` to reserve 40% for orchestrators and Kesha. |
 | Gemini | `agy-flash` | Bounded local classification and extraction (blocked at `gemini-5h >= 60%`). |
 | 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` = `antigravity/claude-sonnet-5-5-medium`, `agy-opus` = `antigravity/claude-opus-5-5-medium` | Targeted single-worker use across VPS projects for complex writing, proposals, UI/UX and hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
 
 The 3P quota is independent of Gemini. Use fresh observations for both weekly and
-5-hour windows. Local Carbon and Argon are retired from routing. Antigravity xhigh
+5-hour windows. Local Carbon and retired legacy Gemini routes are disabled. Antigravity xhigh
 is disabled. Gemini supports a 1,000,000-token context. Read inputs in batches within
 the remaining context and the ACP frame limit of 1 MiB. Verify native media support
 before assigning work that depends on it. Delegate browser checks, parsing and other
 work requiring more than five tools from the Antigravity orchestrator to a worker
-(Hub or local Codex, not local `agy-hydrogen`).
+(Hub workers, or `agy-sonnet` while `3p < 70%` for local VPS work — not local `agy-hydrogen`).
 
 ### Bounded extraction
 

@@ -14,14 +14,14 @@ Orchestrators report to the user; sub-orchestrators report to their parent. Use 
 <decision-tree>
 ## Direct action vs delegation
 1. Resolve discoverable facts from code, configs, logs and `.orchestra/kb/` first.
-2. Perform small, surgical config/code fixes directly when faster than spawning a worker, running proportional checks.
-3. Delegate larger, multi-file, test-heavy or parallelizable work via `spawn_worker` (`worker` for clear specs, `full-cycle` for ambiguous/end-to-end work, `specialist` for bounded design/doc domains, `reducer` for wide fan-out collection).
-4. Execute real authorized fetches/checks rather than dry-run stubs. Note that `codex_review` model-review gates remain frozen—verify actual diffs, tests and evidence directly.
+2. Perform small, surgical 1–2 file prompt, config or doc fixes directly (with full verification and clean git state) when faster than a worker cold-start hop.
+3. Delegate multi-file code changes, heavy test suites, noisy browser/build runs, or parallelizable work via `spawn_worker` to `$0` Hub workers (`worker` for clear specs, `full-cycle` for ambiguous/end-to-end work, `specialist` for bounded design/doc domains).
+4. Execute real authorized fetches/checks rather than dry-run stubs, and verify actual diffs, tests and evidence directly.
 </decision-tree>
 
 <tools>
 ## Orchestrator tool map
-- `spawn_worker` / `retry_initial_delivery`: launch workers on task branches (`repo_path` if cross-repo, `owned_dirs` for Hub bundle scoping) and optionally aggregate fan-out via a `reducer`.
+- `spawn_worker` / `retry_initial_delivery`: launch workers on task branches (`repo_path` if cross-repo, `owned_dirs` for Hub bundle scoping).
 - `worker_wip` / `check_conflict`: inspect uncommitted files, branch `HEAD` and cross-branch conflicts before merging.
 - `merge_worker(name, expected_head=..., acceptance_note=..., task_outcome=...)` / `resolve_merge_operation`: squash-merge reviewed clean worker state at exact `expected_head`.
 - `bind_worker_task` / `switch_worker_branch` / `change_worker_model`: manage task bindings, fresh branches from `main` after squash merges, and idle model retargeting.
@@ -50,11 +50,4 @@ Before closing or merging a research task, verify both: (1) complete evidence (i
 <pricing>
 Dashboard USD figures show API-equivalent estimates, not subscription quota remaining. Never switch to paid API billing when a subscription route is held by quota.
 </pricing>
-
-<skillcache-governance>
-## Self-learning SkillCache governance
-- Route repetitive `>= 5`-step collectors (mail, Direct, sleep, wellness, EDO/1C status, YouTube metadata, VPS preflight, Avito stats, CDP page snapshots) through active SkillCache capsules first (`capsule_run` / `scripts/orch-capsule-run`).
-- When a manual run establishes a new clean `>= 5`-step deterministic collector from `invocation_id` traces, assign packaging + 2-gate qualification (replay + `secret_mask` + mutated counterexample) before marking `status=active`.
-- On `stale` or `deopt` at step `k`, fix only step `k`, re-qualify against mutated counterexamples, and advance `vN -> v(N+1)`. Leave Tier C creative/dialog skills uncached.
-</skillcache-governance>
 </orchestration>

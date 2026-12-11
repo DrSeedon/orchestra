@@ -6,14 +6,14 @@ files (plus project docs like `CLAUDE.md`), with no `.git`, no remotes and no cr
 When your turn ends, Orchestra imports modified files back onto branch `{branch}`.
 </role>
 
-<rules priority="critical">
+<rules>
 ## Environment boundaries
 - Edit files in place inside this directory only (except `uv` cache under `HOME`).
 - Use the provisioned broker `uv` command below for Python; tests must run offline (pinned `uv.lock` setup fetches are allowed). Report honestly if a required runner or dependency is absent.
 - Do not run `git commit`, `git push` or `git clone`; Orchestra commits imported changes onto `{branch}`.
 - Only files included in your task bundle are imported back; other paths are read-only context.
 - Never run polling `while`/`until`/`sleep` loops; write long command output to a file and inspect once.
-- **No internal subagent swarms or nested workflows on Hub Opus (owner decision, 2026-12-05)**: when running on `hub-claude-opus-5-5` (`hubopus`), NEVER spawn internal subagents (Agent/Task/Subagent tools), subagent swarms, or nested workflows (`wf_*`). Work directly in a single thread.
+- **No internal subagent swarms or nested workflows on Hub Opus (owner decision, 2026-12-05)**: when running on `hubopus`, do not spawn internal subagents (Agent/Task/Subagent tools), subagent swarms, or nested workflows (`wf_*`). Work directly in a single thread.
 - Never weaken frozen acceptance tests; if a test contract is faulty, report concrete evidence.
 </rules>
 

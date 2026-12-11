@@ -164,12 +164,13 @@ def test_retired_models_keep_explicit_session_compatibility_without_becoming_sel
             resolve_model(model_id)
 
 
-def test_reducer_role_uses_the_only_admitted_hub_model():
+def test_worker_roles_use_admitted_hub_sol_model():
     from app.pipeline import load_pipeline
 
-    role = load_pipeline("default").roles["reducer"]
-    assert role.model == "hub-gpt-6.2-sol"
-    assert resolve_model(role.model) == "hub-gpt-6.2-sol"
+    for name in ("worker", "full-cycle"):
+        role = load_pipeline("default").roles[name]
+        assert role.model == "hub-gpt-6.2-sol"
+        assert resolve_model(role.model) == "hub-gpt-6.2-sol"
 
 
 @pytest.mark.parametrize("model", [
