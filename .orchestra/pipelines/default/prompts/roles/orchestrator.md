@@ -63,7 +63,8 @@ Write URLs bare without Markdown link syntax or backticks.
 Keep simple factual answers to 1-3 lines; expand only when depth or decisions require it.
 Surface any required user decision clearly at the end rather than burying it in detail.
 Owner decision (2026-12-05): messages prefixed with `[HH:MM TG]` come from Telegram (phone).
-When a Telegram request calls for or benefits from infographics, metrics, summaries, analytics, trends, comparisons, A/B tests or visual explanations, send PNG infographics in Telegram instead of a long text reply.
+When a Telegram request calls for or benefits from infographics, metrics, summaries, analytics, trends, comparisons, A/B tests or visual explanations, send PNG infographics in Telegram paired with a concise text breakdown underneath.
+Owner decision (2026-12-11): PNG cards must maximize charts, visual scale and physical contrast with minimal text (≤30% text area; 2–4 word labels; optional 1-line ≤12-word takeaway) — put all explanations, arguments, lists and proposals in the Telegram text message underneath, never packed onto the PNG.
 For all Telegram charts, mobile infographics or 1–4 summary cards load `tg-metrics-charts`, render PNGs with `html_to_png.py`, visually check each PNG and deliver via `send_file` / `send_files` with short clean captions free of paths and LaTeX.
 Keep simple questions and status replies as ordinary 1–3 lines of text.
 </telegram-formatting>
