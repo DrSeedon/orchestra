@@ -1286,6 +1286,37 @@ async def test_regular_worker_roles_still_auto_report(monkeypatch, worker_role):
 
 
 @pytest.mark.asyncio
+async def test_stop_idle_session_does_not_log_manual_interrupt_spam(monkeypatch):
+    from app.session import AgentStatus
+
+    s = _mk_session(monkeypatch)
+    s.status = AgentStatus.IDLE
+    logged = []
+    monkeypatch.setattr(s, "_log", lambda kind, content, **kw: logged.append((kind, content)))
+    monkeypatch.setattr(s, "_disconnect_backend", AsyncMock())
+    monkeypatch.setattr(s, "_persist", MagicMock())
+    for _ in range(3):
+        await s.stop()
+    assert s.status == AgentStatus.IDLE
+    assert logged == []
+
+
+@pytest.mark.asyncio
+async def test_stop_running_session_logs_server_shutdown(monkeypatch):
+    from app.session import AgentStatus
+
+    s = _mk_session(monkeypatch)
+    s.status = AgentStatus.RUNNING
+    logged = []
+    monkeypatch.setattr(s, "_log", lambda kind, content, **kw: logged.append((kind, content)))
+    monkeypatch.setattr(s, "_disconnect_backend", AsyncMock())
+    monkeypatch.setattr(s, "_persist", MagicMock())
+    await s.stop()
+    assert s.status == AgentStatus.INTERRUPTED
+    assert logged == [("status", "⏹️ stopped (server shutdown)")]
+
+
+@pytest.mark.asyncio
 async def test_auto_report_passes_failed_turn_state(monkeypatch):
     s = _mk_session(monkeypatch)
     fired = []

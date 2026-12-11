@@ -6525,10 +6525,11 @@ class AgentSession:
         self._cancel_precompact_timer("stop")
         detached = await self._detach_backend_for_shutdown()
         if detached:
-            self._log("status", "⏸️ detached (server shutdown; turn continues on mux)")
+            if interrupted:
+                self._log("status", "⏸️ detached (server shutdown; turn continues on mux)")
         else:
-            self._log("status", "⏹️ stopped (server shutdown)" if interrupted
-                      else "⏹️ stopped (manual interrupt)")
+            if interrupted:
+                self._log("status", "⏹️ stopped (server shutdown)")
             await self._disconnect_backend()
         self._hibernated = False
         self.status = AgentStatus.INTERRUPTED if interrupted else AgentStatus.IDLE
