@@ -53,7 +53,8 @@ async def main():
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     names = {t.name for t in (await client.list_tools()).tools}
-                    assert 'get_worker_info' in names
+                    assert ('get_worker_info' in names) is not compact
+                    assert 'get_worker_logs' in names
                     assert ('list_timers' in names) is not compact
                     assert ('orchestra_tool_call' in names) is compact
                     if role == 'worker':

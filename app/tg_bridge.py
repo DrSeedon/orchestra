@@ -214,13 +214,53 @@ def _attention_from_tool_result(content: str) -> dict | None:
     return {"event_id": match.group(1).lower()} if match else None
 
 
+def _unwrap_orchestra_tool_call(tool_name: str, body: str) -> tuple[str, str]:
+    """Resolve deferred orchestra_tool_call wrapper to its inner canonical Orchestra tool."""
+    from app.acp_tools import canonical_orchestra_tool_name
+
+    clean = str(tool_name or "").strip().removeprefix("default_api:")
+    if canonical_orchestra_tool_name(clean) != "mcp__orchestra__orchestra_tool_call":
+        return tool_name, body
+    try:
+        payload = json.loads(str(body or "").strip())
+    except Exception:
+        return tool_name, body
+    if not isinstance(payload, dict):
+        return tool_name, body
+    inner_raw = payload.get("tool")
+    if not isinstance(inner_raw, str) or not inner_raw.strip():
+        return tool_name, body
+    inner_name = canonical_orchestra_tool_name(inner_raw)
+    if not inner_name or inner_name == "mcp__orchestra__orchestra_tool_call":
+        return tool_name, body
+    inner_args = payload.get("arguments")
+    if isinstance(inner_args, str):
+        try:
+            parsed_args = json.loads(inner_args)
+            if isinstance(parsed_args, dict):
+                inner_args = parsed_args
+        except Exception:
+            return tool_name, body
+    if inner_args is not None and not isinstance(inner_args, dict):
+        return tool_name, body
+    return inner_name, json.dumps(inner_args or {}, ensure_ascii=False)
+
+
 def _notify_reason_from_args(content: str) -> str:
     """Best-effort reason for the fail-loud explicit-call fallback (#241)."""
-    _, _, raw = content.partition(":")
-    try:
-        return str(json.loads(raw).get("reason") or "").strip()
-    except Exception:
-        return ""
+    text = str(content or "").strip()
+    candidates = [text] if text.startswith("{") else []
+    _, sep, raw = text.partition(":")
+    if sep:
+        candidates.append(raw.strip())
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return str(parsed.get("reason") or "").strip()
+        except Exception:
+            continue
+    return ""
 
 
 def _durable_attention_from_tool_result(
@@ -4435,10 +4475,10 @@ async def stream_logs(orch_name: str, thread_id: int):
                         )
                         continue
                     elif t == "tool":
-                        if log.get("tool_name") == TG_NOTIFY_TOOL:
-                            _notify_reason = _notify_reason_from_args(c)
                         from app.acp_tg_delivery import parts
-                        tool_name,tool_body = parts(log)
+                        tool_name, tool_body = _unwrap_orchestra_tool_call(*parts(log))
+                        if tool_name == TG_NOTIFY_TOOL:
+                            _notify_reason = _notify_reason_from_args(tool_body)
                         turn.add(log["id"], _tool_line(tool_name, tool_body),
                                  log.get("tool_use_id") or "")
                         turn.raw[log["id"]] = tool_body
@@ -4459,8 +4499,18 @@ async def stream_logs(orch_name: str, thread_id: int):
                             _tu_name, _tu_body = parts(log)
                             if _tu_name == "tool" and turn.names.get(_tu_aid):
                                 _tu_name = turn.names[_tu_aid]
+                            _tu_name, _tu_body = _unwrap_orchestra_tool_call(_tu_name, _tu_body)
+                            if _tu_name == TG_NOTIFY_TOOL:
+                                _notify_reason = _notify_reason_from_args(_tu_body)
+                            prev_name = turn.names.get(_tu_aid, "")
+                            if not (
+                                _tu_name == "mcp__orchestra__orchestra_tool_call"
+                                and prev_name.startswith("mcp__orchestra__")
+                                and prev_name != "mcp__orchestra__orchestra_tool_call"
+                            ):
+                                turn.names[_tu_aid] = _tu_name
                             turn.raw[_tu_aid] = _tu_body
-                            turn.actions[_tu_aid] = _tool_line(_tu_name, _tu_body)
+                            turn.actions[_tu_aid] = _tool_line(turn.names.get(_tu_aid, _tu_name), _tu_body)
                             await _update_progress(turn, thread_id, orch_name)
                         continue
                     elif t == "native_request":
