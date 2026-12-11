@@ -854,12 +854,23 @@ def _journal_is_only_change(repository: Path, dirty_paths: list[str]) -> bool:
 def _ensure_not_ignored(repository: Path, managed: list[str]) -> None:
     gitignore = repository / ".gitignore"
     text = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
-    block = "# Orchestra project state is canonical Git data.\n!.orchestra/\n!.orchestra/**\n"
-    if block not in text:
+    block = (
+        "# Orchestra project state is canonical Git data.\n"
+        "!.orchestra/\n"
+        "!.orchestra/**\n"
+        ".orchestra/tasks/\n"
+    )
+    if "!.orchestra/**\n" not in text:
         if text and not text.endswith("\n"):
             text += "\n"
         gitignore.write_text(text + block, encoding="utf-8")
+    elif ".orchestra/tasks/" not in text:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        gitignore.write_text(text + ".orchestra/tasks/\n", encoding="utf-8")
     for name in managed:
+        if name == "tasks":
+            continue
         _, target = OLD_TO_NEW[name]
         candidate = repository / target
         files = [path for path in candidate.rglob("*") if path.is_file()]
@@ -1032,8 +1043,11 @@ def migrate_project_layout(
             migration_paths = [
                 path
                 for path in migration_candidates
-                if (repository / path).exists()
-                or bool(_run(repository, "ls-files", "--", path).stdout)
+                if path != ".orchestra/tasks"
+                and (
+                    (repository / path).exists()
+                    or bool(_run(repository, "ls-files", "--", path).stdout)
+                )
             ]
             _run(repository, "add", "-A", "--", *migration_paths)
             _run(repository, "reset", "-q", "--", JOURNAL_FILE.as_posix())

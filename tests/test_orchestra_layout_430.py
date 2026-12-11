@@ -171,6 +171,10 @@ def test_t1_forced_project_migration_is_committed_and_idempotent(tmp_path: Path)
         repo, "check-ignore", ".orchestra/workers/workers.md", check=False
     )
     assert ignored.returncode == 1, ignored.stdout
+    ignored_new_task = _git(
+        repo, "check-ignore", "--no-index", ".orchestra/tasks/new-task/report.md", check=False
+    )
+    assert ignored_new_task.returncode == 0, ignored_new_task.stdout
 
     second = layout.migrate_project_layout(repo, repair=False)
     assert second["status"] == "already_current"
@@ -401,13 +405,18 @@ def test_t3_repository_move_has_content_receipt_and_no_old_roots():
         assert not (ROOT / path).exists(), f"T3 old root remains: {path}"
 
     receipt_ref = "68d32a4b4a6ad0130d08894791f68c5e84152c2c:.orchestra/tasks/430/move-receipt.json"
+    has_tasks_history = subprocess.run(
+        ["git", "-C", str(ROOT), "log", _mainline_ref(), "-n", "1", "--format=%H", "--", ".orchestra/tasks"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     probe = subprocess.run(
         ["git", "cat-file", "-e", receipt_ref],
         cwd=ROOT,
         capture_output=True,
     )
-    if probe.returncode != 0:
-        pytest.skip("Pre-rewrite .orchestra/tasks/430/move-receipt.json history not present")
+    if probe.returncode != 0 or not has_tasks_history:
+        pytest.skip("Pre-rewrite .orchestra/tasks history not present on mainline")
     receipt = json.loads(subprocess.check_output(["git", "show", receipt_ref], cwd=ROOT))
     assert receipt["mismatches"] == []
     assert receipt["fields"] == ["mode", "lines", "bytes", "sha256"]
