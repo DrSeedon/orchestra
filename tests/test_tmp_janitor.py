@@ -385,3 +385,83 @@ def test_unreadable_socket_table_keeps_every_socket_tree(root):
     args.dead_sockets = True
     report = janitor.run(args, now=_later(), refs_source=_no_refs, host=host)
     assert tree.exists() and report["deleted"] == []
+
+
+def test_many_chromium_dirs_use_constant_proc_scans_not_quadratic(root):
+    """P2 regression: thousands of Chromium temp dirs must not trigger O(N) /proc scans."""
+    count = 1_000
+    for i in range(count):
+        (root / f"org.chromium.Chromium.{i:06d}").mkdir()
+    noise_refs = [(1000 + (i % 50), f"/usr/lib/x86_64-linux-gnu/libfake_{i}.so") for i in range(5_000)]
+    scan_calls = 0
+
+    def refs_source():
+        nonlocal scan_calls
+        scan_calls += 1
+        return noise_refs
+
+    t0 = time.monotonic()
+    report = janitor.run(_args(root, apply=True), now=_later(), refs_source=refs_source)
+    elapsed = time.monotonic() - t0
+    assert len(report["deleted"]) == count
+    assert scan_calls == 3, f"expected 3 batched /proc scans, got {scan_calls}"
+    assert elapsed < 3.0, f"batched cleanup too slow: {elapsed:.2f}s"
+
+
+def test_batch_delete_preserves_late_holder_while_deleting_siblings(root):
+    a = _tree(root, "alpha")
+    b = _tree(root, "beta")
+    c = _tree(root, "gamma")
+    d = _tree(root, "delta")
+    trash_c = root / f"{janitor.TRASH_PREFIX}{os.getpid()}-gamma"
+    calls = iter([
+        [],
+        [(77, str(b))],
+        [(88, str(trash_c))],
+    ])
+    scan_calls = 0
+
+    def refs_source():
+        nonlocal scan_calls
+        scan_calls += 1
+        return next(calls)
+
+    report = janitor.run(_args(root, apply=True), now=_later(), refs_source=refs_source)
+    assert scan_calls == 3
+    assert sorted(_paths(report["deleted"])) == ["alpha", "delta"]
+    assert not a.exists() and not d.exists()
+    assert b.exists() and c.exists() and not trash_c.exists()
+    kept = {Path(item["path"]).name: item["reason"] for item in report["kept"]}
+    assert "изменилось" in kept["beta"]
+    assert "переименования" in kept["gamma"]
+
+
+def test_holder_index_handles_spaces_and_multiple_refs_in_single_string(root):
+    spaced = _tree(root, "my scratch dir")
+    first = _tree(root, "first")
+    second = _tree(root, "second")
+    free = _tree(root, "free")
+    refs = [
+        (11, f"PATH={first}:{second}/bin"),
+        (22, f"{spaced}/sub/data.bin"),
+        (33, f"/var{free}/sub"),
+        (44, f"{free}2"),
+    ]
+    index = janitor._HolderIndex(refs, [str(root)])
+    assert index.holders(str(first)) == [11]
+    assert index.holders(str(second)) == [11]
+    assert index.holders(str(spaced)) == [22]
+    assert index.holders(str(free)) == []
+
+
+def test_process_refs_with_roots_filters_noise_and_keeps_matching_child(root):
+    tree = _tree(root, "active-cwd")
+    proc = subprocess.Popen(["sleep", "30"], cwd=tree)
+    try:
+        all_refs = janitor._process_refs()
+        filtered = janitor._process_refs(roots=[str(root)])
+    finally:
+        proc.kill()
+        proc.wait()
+    assert (proc.pid, str(tree)) in filtered
+    assert len(filtered) < len(all_refs)

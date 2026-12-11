@@ -53,6 +53,8 @@ PROTECTED_NAMES = (
 FIXTURE_PARTS = ("pytest*", "popen-gw*")
 # A tree this large is reported instead of walked further.
 MAX_ENTRIES = 2_000_000
+# Bound how many renamed trees stay in .tmp-janitor-* between pre- and post-rename checks.
+DELETE_BATCH_SIZE = 5_000
 FUTURE_SLACK_SECONDS = 86400
 REMIND_SECONDS = 7 * 86400
 _PATH_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -196,10 +198,32 @@ def inspect_tree(path: str, uid: int, host: Host, *, dead_sockets: bool = False)
     return tree
 
 
-def _process_refs(proc: Path = Path("/proc")) -> list[tuple[int, str]]:
-    """Every path-like reference of every readable process: (pid, text)."""
+def _root_prefix(root: str) -> str:
+    return "/" if root == "/" else root + "/"
+
+
+def _process_refs(
+    proc: Path = Path("/proc"),
+    roots: Iterable[str] | None = None,
+) -> list[tuple[int, str]]:
+    """Every path-like reference of every readable process: (pid, text).
+
+    When ``roots`` is given, skips lines/blobs that cannot mention any root
+    (e.g. ``/usr/lib/...`` mappings in ``/proc/<pid>/maps``), cutting a full
+    host scan from ~90k tuples to only references touching the target roots.
+    """
     refs: list[tuple[int, str]] = []
     own = os.getpid()
+    root_prefixes: tuple[str, ...] = tuple(
+        _root_prefix(os.path.normpath(r)) for r in roots
+    ) if roots is not None else ()
+    root_prefixes_bytes: tuple[bytes, ...] = tuple(
+        os.fsencode(p) for p in root_prefixes
+    )
+
+    def _matches_roots(text: str) -> bool:
+        return not root_prefixes or any(p in text for p in root_prefixes)
+
     for entry in proc.iterdir():
         if not entry.name.isdigit() or int(entry.name) == own:
             continue
@@ -210,40 +234,62 @@ def _process_refs(proc: Path = Path("/proc")) -> list[tuple[int, str]]:
                 target = os.readlink(entry / link)
             except OSError:
                 continue
-            refs.append((pid, target))
             if link == "cwd":
                 cwd = target
+            if _matches_roots(target):
+                refs.append((pid, target))
         try:
             for fd in (entry / "fd").iterdir():
                 try:
-                    refs.append((pid, os.readlink(fd)))
+                    target = os.readlink(fd)
                 except OSError:
-                    pass
+                    continue
+                if _matches_roots(target):
+                    refs.append((pid, target))
         except OSError:
             pass
         try:
-            for line in (entry / "maps").read_text(errors="replace").splitlines():
+            maps_raw = (entry / "maps").read_bytes()
+        except OSError:
+            maps_raw = b""
+        if maps_raw and (
+            not root_prefixes_bytes
+            or any(pb in maps_raw for pb in root_prefixes_bytes)
+        ):
+            for line in maps_raw.decode("utf-8", errors="replace").splitlines():
+                if root_prefixes and not any(p in line for p in root_prefixes):
+                    continue
                 parts = line.split(maxsplit=5)
                 if len(parts) == 6:
                     refs.append((pid, parts[5]))
-        except OSError:
-            pass
         for blob in ("cmdline", "environ"):
             try:
-                items = (entry / blob).read_bytes().split(b"\0")
+                raw_blob = (entry / blob).read_bytes()
             except OSError:
                 continue
-            for raw in items:
+            if not raw_blob:
+                continue
+            # Relative cmdline args can resolve into a root when cwd is that root
+            # or a parent of it, so only pre-skip environ when no root prefix appears.
+            if (
+                blob == "environ"
+                and root_prefixes_bytes
+                and not any(pb in raw_blob for pb in root_prefixes_bytes)
+            ):
+                continue
+            for raw in raw_blob.split(b"\0"):
                 item = os.fsdecode(raw)
                 if not item:
                     continue
-                if "/" in item:
+                if "/" in item and _matches_roots(item):
                     refs.append((pid, item))
                 if blob == "cmdline" and cwd:
                     # `cd /tmp && python3 x/serve.py` names x only relative to its cwd.
                     for token in (item, item.partition("=")[2]):
                         if token and not token.startswith(("/", "-")):
-                            refs.append((pid, os.path.normpath(os.path.join(cwd, token))))
+                            resolved = os.path.normpath(os.path.join(cwd, token))
+                            if _matches_roots(resolved):
+                                refs.append((pid, resolved))
     return refs
 
 
@@ -261,6 +307,57 @@ def _mentions(text: str, path: str) -> bool:
 
 def holders(path: str, refs: Iterable[tuple[int, str]]) -> list[int]:
     return sorted({pid for pid, text in refs if _mentions(text, path)})
+
+
+class _HolderIndex:
+    """Single-pass index from process refs to direct children under `roots`.
+
+    Gives O(1) lookup for normal child names (all characters in ``_PATH_CHARS``)
+    and falls back to exact ``_mentions()`` over root-filtered refs for exotic
+    names (e.g. spaces or non-ASCII), preserving 100% behavioral parity with
+    ``holders()`` while eliminating O(N_candidates * N_refs) scans.
+    """
+
+    def __init__(self, refs: Iterable[tuple[int, str]], roots: Iterable[str]):
+        self._exact: dict[str, set[int]] = {}
+        self._root_refs: dict[str, list[tuple[int, str]]] = {}
+        root_pairs = [(r, _root_prefix(r)) for r in roots]
+        for pid, text in refs:
+            for root, prefix in root_pairs:
+                start = text.find(prefix)
+                if start == -1:
+                    continue
+                matched_root = False
+                plen = len(prefix)
+                tlen = len(text)
+                while start != -1:
+                    before = text[start - 1] if start else ""
+                    if not before or before not in _PATH_CHARS:
+                        matched_root = True
+                        child_start = start + plen
+                        end = child_start
+                        while end < tlen and text[end] in _PATH_CHARS:
+                            end += 1
+                        if end > child_start and (
+                            end == tlen or text[end] == "/" or text[end] not in _PATH_CHARS
+                        ):
+                            key = prefix + text[child_start:end]
+                            bucket = self._exact.get(key)
+                            if bucket is None:
+                                self._exact[key] = {pid}
+                            else:
+                                bucket.add(pid)
+                    start = text.find(prefix, start + 1)
+                if matched_root:
+                    self._root_refs.setdefault(root, []).append((pid, text))
+
+    def holders(self, path: str) -> list[int]:
+        name = os.path.basename(path)
+        if name and all(ch in _PATH_CHARS for ch in name):
+            pids = self._exact.get(path)
+            return sorted(pids) if pids else []
+        root = os.path.dirname(path)
+        return holders(path, self._root_refs.get(root, ()))
 
 
 def real_roots(roots: Iterable[str]) -> list[str]:
@@ -315,9 +412,15 @@ def run(args: argparse.Namespace, now: float | None = None,
     report = {"deleted": [], "kept": [], "owner": [], "errors": []}
     if args.apply:
         _purge_leftover_trash(roots, uid, report)
-    refs = refs_source()
+    fetch_refs = (
+        (lambda: _process_refs(roots=roots))
+        if refs_source is _process_refs
+        else refs_source
+    )
+    index = _HolderIndex(fetch_refs(), roots)
     big = args.report_mb * 2**20
     dead = getattr(args, "dead_sockets", False)
+    pending: list[dict] = []
     for path in candidates(roots):
         tree = inspect_tree(path, uid, host, dead_sockets=dead)
         item = {"path": path, "bytes": tree.bytes, "newest": tree.newest}
@@ -334,27 +437,86 @@ def run(args: argparse.Namespace, now: float | None = None,
         if tree.newest >= cutoff:
             report["kept"].append({**item, "reason": "менялось меньше срока назад"})
             continue
-        users = holders(path, refs)
+        users = index.holders(path)
         if users:
             report["kept"].append({**item, "reason": f"используется процессами {users[:5]}"})
             continue
         if not args.apply:
             report["deleted"].append({**item, "dry_run": True})
             continue
-        outcome = _delete_checked(path, uid, host, cutoff, refs_source, dead)
-        if outcome == "deleted":
-            report["deleted"].append(item)
-            if args.log:
-                _append_log(Path(args.log), {**item, "deleted_at": now})
-        elif outcome.startswith("kept:"):
-            report["kept"].append({**item, "reason": outcome[5:]})
-        else:
-            report["errors"].append({**item, "reason": outcome})
+        pending.append(item)
+    if pending:
+        for offset in range(0, len(pending), DELETE_BATCH_SIZE):
+            batch = pending[offset:offset + DELETE_BATCH_SIZE]
+            _delete_batch_checked(
+                batch, roots, uid, host, cutoff, fetch_refs, dead, now, args.log, report,
+            )
     return report
 
 
+def _delete_batch_checked(
+    batch: list[dict],
+    roots: list[str],
+    uid: int,
+    host: Host,
+    cutoff: float,
+    fetch_refs: Callable[[], list[tuple[int, str]]],
+    dead: bool,
+    now: float,
+    log_path: str | None,
+    report: dict,
+) -> None:
+    """Two-pass TOCTOU-safe batch deletion: 1 /proc scan before rename, 1 after."""
+    pre_index = _HolderIndex(fetch_refs(), roots)
+    renamed: list[tuple[dict, str]] = []
+    pid = os.getpid()
+    for item in batch:
+        path = item["path"]
+        again = inspect_tree(path, uid, host, dead_sockets=dead)
+        if again.skip or again.newest >= cutoff or pre_index.holders(path):
+            report["kept"].append({**item, "reason": "изменилось во время проверки"})
+            continue
+        trash = os.path.join(
+            os.path.dirname(path), f"{TRASH_PREFIX}{pid}-{os.path.basename(path)}",
+        )
+        try:
+            os.rename(path, trash)
+        except OSError as error:
+            report["errors"].append({**item, "reason": f"{type(error).__name__}: {error}"})
+            continue
+        renamed.append((item, trash))
+    if not renamed:
+        return
+    # A process holding any tree by cwd or fd now shows the trash name.
+    post_index = _HolderIndex(fetch_refs(), roots)
+    for item, trash in renamed:
+        path = item["path"]
+        if post_index.holders(trash):
+            try:
+                os.rename(trash, path)
+            except OSError as error:
+                report["errors"].append({
+                    **item,
+                    "reason": f"занят после переименования, оставлен как {trash}: {error}",
+                })
+                continue
+            report["kept"].append({**item, "reason": "занят после переименования"})
+            continue
+        try:
+            _remove(trash)
+        except OSError as error:
+            report["errors"].append({
+                **item,
+                "reason": f"{type(error).__name__}: {error} (остаток {trash} удалится следующим запуском)",
+            })
+            continue
+        report["deleted"].append(item)
+        if log_path:
+            _append_log(Path(log_path), {**item, "deleted_at": now})
+
+
 def _delete_checked(path, uid, host, cutoff, refs_source, dead) -> str:
-    # Re-check right before deleting: a worker may have started using it meanwhile.
+    # Kept as single-item helper for backwards compatibility.
     again = inspect_tree(path, uid, host, dead_sockets=dead)
     if again.skip or again.newest >= cutoff or holders(path, refs_source()):
         return "kept:изменилось во время проверки"
@@ -363,7 +525,6 @@ def _delete_checked(path, uid, host, cutoff, refs_source, dead) -> str:
         os.rename(path, trash)
     except OSError as error:
         return f"{type(error).__name__}: {error}"
-    # A process holding it by cwd or fd now shows the trash name.
     if holders(trash, refs_source()):
         try:
             os.rename(trash, path)
