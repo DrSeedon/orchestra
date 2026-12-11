@@ -2498,3 +2498,221 @@ html[data-theme^="winter"] .chat-jump-latest {
 html[data-theme^="winter"] .status-running {
     text-shadow: 0 0 8px rgba(45, 212, 191, 0.35);
 }
+
+/* ── Clickable file:/// reference links (V-1433) ───────────────────────── */
+.markdown-body a.file-ref-link,
+a.file-ref-link {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.34em;
+    max-width: 100%;
+    padding: 0.06em 0.48em 0.08em 0.42em;
+    margin: 0 0.08em;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--accent-alt) 38%, transparent);
+    background: color-mix(in srgb, var(--accent-alt) 13%, var(--surface-2));
+    color: var(--accent-ink);
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    font-weight: 600;
+    line-height: 1.35;
+    text-decoration: none;
+    vertical-align: baseline;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+.markdown-body a.file-ref-link::before,
+a.file-ref-link::before {
+    content: '';
+    display: inline-block;
+    flex: none;
+    width: 0.92em;
+    height: 0.92em;
+    align-self: center;
+    background-color: currentColor;
+    opacity: 0.84;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 2.5h5.5l3.5 3.5v7.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z'/%3E%3Cpath d='M9 2.5V6h3.5'/%3E%3C/svg%3E") no-repeat center / contain;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 2.5h5.5l3.5 3.5v7.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z'/%3E%3Cpath d='M9 2.5V6h3.5'/%3E%3C/svg%3E") no-repeat center / contain;
+}
+.markdown-body a.file-ref-link:hover,
+a.file-ref-link:hover {
+    background: color-mix(in srgb, var(--accent-alt) 24%, var(--surface-2));
+    border-color: color-mix(in srgb, var(--accent-alt) 72%, transparent);
+    color: var(--ink-strong);
+    text-decoration: none;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-alt) 14%, transparent);
+}
+.markdown-body a.file-ref-link:focus-visible,
+a.file-ref-link:focus-visible {
+    outline: 2px solid var(--accent-alt);
+    outline-offset: 1px;
+}
+.markdown-body a.file-ref-link code,
+a.file-ref-link code {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    color: inherit;
+    font-size: inherit;
+}
+.file-ref-lines {
+    display: inline-block;
+    margin-left: 0.15em;
+    padding: 0 0.34em;
+    border-radius: 4px;
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    font-size: 0.85em;
+    font-weight: 500;
+    opacity: 0.92;
+    white-space: nowrap;
+}
+.rich-callout a.file-ref-link,
+.rich-badge a.file-ref-link {
+    border-color: color-mix(in srgb, var(--rich-accent) 48%, transparent);
+    background: color-mix(in srgb, var(--rich-accent) 16%, rgba(8, 15, 20, 0.56));
+    color: var(--ink-strong);
+}
+.rich-callout a.file-ref-link:hover,
+.rich-badge a.file-ref-link:hover {
+    border-color: color-mix(in srgb, var(--rich-accent) 82%, transparent);
+    background: color-mix(in srgb, var(--rich-accent) 28%, rgba(8, 15, 20, 0.68));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--rich-accent) 18%, transparent);
+}
+
+/* ── File Preview Modal polish & line-numbered code viewer (V-1433) ────── */
+#file-preview-modal.file-preview-backdrop {
+    background: rgba(3, 7, 18, 0.64);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+}
+#file-preview-modal > .file-preview-card {
+    width: min(860px, 92vw);
+    max-width: 92vw;
+    max-height: 86vh;
+}
+.fp-header-path {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+    margin-right: 12px;
+}
+#file-preview-modal .fp-header-path > #file-preview-path {
+    max-width: none;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.fp-lines-badge {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--accent-alt) 42%, transparent);
+    background: color-mix(in srgb, var(--accent-alt) 15%, transparent);
+    color: var(--accent-ink);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.fp-header-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--surface-2) 85%, transparent);
+    color: var(--ink-body);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.fp-header-btn:hover {
+    background: var(--surface-3);
+    border-color: var(--border-strong);
+    color: var(--ink-strong);
+}
+.fp-header-btn[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 22%, var(--surface-2));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--accent-ink);
+}
+.fp-header-btn.fp-copied {
+    background: color-mix(in srgb, var(--ok) 22%, var(--surface-2));
+    border-color: color-mix(in srgb, var(--ok) 55%, transparent);
+    color: var(--ok-ink);
+}
+#file-preview-content.file-preview-md {
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.62;
+    color: var(--ink);
+    padding: 18px 24px;
+}
+#file-preview-content.file-preview-md h1 { font-size: 1.45em; margin: 0.35em 0 0.5em; }
+#file-preview-content.file-preview-md h2 { font-size: 1.22em; margin: 1.0em 0 0.45em; }
+#file-preview-content.file-preview-md h3 { font-size: 1.08em; margin: 0.85em 0 0.35em; }
+#file-preview-content.file-preview-md p { margin: 0.55em 0; }
+#file-preview-content.file-preview-md ul,
+#file-preview-content.file-preview-md ol { margin: 0.45em 0; }
+#file-preview-content.file-preview-md table { margin: 0.75em 0; table-layout: auto; }
+#file-preview-content.file-preview-md pre {
+    padding: 10px 14px;
+    margin: 0.65em 0;
+    background: rgba(9, 15, 22, 0.88) !important;
+    border: 1px solid var(--border-soft);
+    border-radius: 8px;
+}
+#file-preview-content.file-preview-code {
+    padding: 10px 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+}
+.fp-code-lines {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+.fp-line {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr);
+    align-items: baseline;
+    padding: 0 16px 0 0;
+    border-left: 3px solid transparent;
+}
+.fp-line:hover {
+    background: color-mix(in srgb, var(--surface-3) 35%, transparent);
+}
+.fp-line-num {
+    user-select: none;
+    text-align: right;
+    padding: 0 12px 0 8px;
+    color: var(--ink-faintest);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+}
+.fp-line-code {
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    color: var(--ink-body);
+}
+.fp-line.fp-line-hl {
+    background: color-mix(in srgb, var(--warn-strong) 18%, transparent);
+    border-left-color: var(--warn-strong);
+}
+.fp-line.fp-line-hl .fp-line-num {
+    color: var(--warn-ink);
+    font-weight: 700;
+}
