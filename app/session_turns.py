@@ -513,7 +513,9 @@ class TurnManager:
 
     def fire_auto_report(self, *, include_owner_initiated: bool = False) -> None:
         """Send auto-report to parent immediately when worker goes idle.
-        Root orchestrators don't auto-report — they reply to user directly.
+        Root orchestrators and sub-orchestrators do not auto-report on normal
+        turn end — they report explicitly via send_message (sub-orchestrators
+        still surface failed/abnormal turns so parent hears about crashes).
         Workers that finish without calling send_message rely on this report
         to notify their parent.
         """
@@ -522,7 +524,9 @@ class TurnManager:
         def skipped(reason: str) -> None:
             s._log("status", f"auto-report skipped: {reason}")
 
-        if s.is_root_orchestrator or not s.on_idle:
+        if getattr(s, "is_root_orchestrator", False) or not s.on_idle:
+            return
+        if (getattr(s, "is_orchestrator", False) or getattr(s, "role", "") == "sub-orchestrator") and s._last_turn_ok:
             return
         if s._manually_interrupted:
             skipped("manual interrupt")
@@ -1345,7 +1349,7 @@ class TurnManager:
         # really "done", so reporting now spams a half-status to the orchestrator.
         if allow_auto_report and s.status != AgentStatus.WAITING:
             self.fire_auto_report()
-        elif s.on_idle and not s.is_root_orchestrator:
+        elif s.on_idle and not s.is_orchestrator and getattr(s, "role", "") != "sub-orchestrator":
             reason = "background jobs pending" if s.status == AgentStatus.WAITING else "server error retry pending"
             s._log("status", f"auto-report skipped: {reason}")
 
