@@ -1032,10 +1032,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if path.startswith("/api/") and internal_request and sid:
             from app.db import get_session
             from app.mcp_proof import ACP_MCP_TOKEN_HEADER, check_mcp_proof
+            from app.models import antigravity_account_for_model as _antigravity_account_for_model
 
             acp_token = request.headers.get(ACP_MCP_TOKEN_HEADER, "")
             source = get_session(sid)
-            if acp_token or (source and str(source.get("model") or "").startswith("antigravity/")):
+            source_model = str((source or {}).get("model") or "")
+            if acp_token or (source and (
+                source_model.startswith("antigravity/") or _antigravity_account_for_model(source_model)
+            )):
                 from app.routes.system import acp_mcp_turn_active
 
                 if not check_mcp_proof(sid, proof):

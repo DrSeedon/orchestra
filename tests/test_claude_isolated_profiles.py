@@ -548,11 +548,14 @@ async def test_profile_egress_requires_residential_proxy_even_with_datacenter_ov
 
 @pytest.mark.asyncio
 async def test_profile_egress_fail_closed_matrix(iso, monkeypatch):
-    iso.write({PROFILE: iso.cfg()})
     kwargs = {"enforce_in_tests": True, "profile_id": PROFILE, "require_residential_proxy": True}
 
+    # Each case configures the profile's own proxy: an isolated profile only ever
+    # egresses through it, and an explicit proxy_url must match it exactly.
+    closed = f"http://127.0.0.1:{_closed_port()}"
+    iso.write({PROFILE: iso.cfg(proxy_url=closed)})
     with pytest.raises(ps.EgressSafetyError, match="unreachable"):
-        await ps.verify_provider_egress("claude", proxy_url=f"http://127.0.0.1:{_closed_port()}", **kwargs)
+        await ps.verify_provider_egress("claude", proxy_url=closed, **kwargs)
 
     with pytest.raises(ps.EgressSafetyError) as invalid:
         await ps.verify_provider_egress(
@@ -562,6 +565,7 @@ async def test_profile_egress_fail_closed_matrix(iso, monkeypatch):
 
     with _listener() as port:
         proxy = f"http://127.0.0.1:{port}"
+        iso.write({PROFILE: iso.cfg(proxy_url=proxy)})
         monkeypatch.setattr(ps, "_probe_proxy_egress_identity", AsyncMock(
             return_value=_identity("DE", asn=51167, org="Contabo GmbH", hosting=True),
         ))
@@ -570,6 +574,7 @@ async def test_profile_egress_fail_closed_matrix(iso, monkeypatch):
 
     with _listener() as port:
         proxy = f"http://127.0.0.1:{port}"
+        iso.write({PROFILE: iso.cfg(proxy_url=proxy)})
         ps.reset_provider_safety_state_for_tests()
         monkeypatch.setattr(ps, "_probe_proxy_egress_identity", AsyncMock(return_value=_identity("RU", asn=8402)))
         with pytest.raises(ps.EgressSafetyError, match="RU"):
@@ -578,11 +583,14 @@ async def test_profile_egress_fail_closed_matrix(iso, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_country_pin_is_checked_per_call_and_never_cached(iso, monkeypatch):
-    iso.write({PROFILE: iso.cfg(), OTHER: iso.cfg(OTHER, expected_country="DE")})
     probe = AsyncMock(return_value=_identity("DE"))
     monkeypatch.setattr(ps, "_probe_proxy_egress_identity", probe)
     with _listener() as port:
         proxy = f"http://127.0.0.1:{port}"
+        iso.write({
+            PROFILE: iso.cfg(proxy_url=proxy),
+            OTHER: iso.cfg(OTHER, expected_country="DE", proxy_url=proxy),
+        })
         common = {"enforce_in_tests": True, "proxy_url": proxy, "require_residential_proxy": True}
         with pytest.raises(ps.EgressSafetyError, match="does not match expected_country 'NL'"):
             await ps.verify_provider_egress("claude", profile_id=PROFILE, expected_country="NL", **common)

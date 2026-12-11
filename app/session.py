@@ -28,7 +28,7 @@ from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
     execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed,
-    hub_worker_context, claude_profile_for_model,
+    hub_worker_context, claude_profile_for_model, provider_account_for_model,
 )
 from app.prompting import (
     codex_project_doc_preflight, inject_skills_to_worktree,
@@ -2008,9 +2008,14 @@ class AgentSession:
                 self._session_limit_hit = False
 
             if self.backend_type == "antigravity" and not self.model.startswith("hub-"):
+                from app.models import antigravity_account_for_model
                 from app.provider_safety import get_antigravity_cooldown
 
-                cooldown = get_antigravity_cooldown()
+                account_id = antigravity_account_for_model(self.model)
+                cooldown = (
+                    get_antigravity_cooldown(account_id=account_id) if account_id
+                    else get_antigravity_cooldown()
+                )
                 if cooldown is not None:
                     self._session_limit_hit = True
                     self._log("error", cooldown["message"])
@@ -4039,10 +4044,17 @@ class AgentSession:
                 self._server_error_retries = self.SERVER_ERROR_MAX_RETRIES
                 reset_ts = event.metadata.get("cooldown_until")
                 if not isinstance(reset_ts, (int, float)) or isinstance(reset_ts, bool) or not math.isfinite(reset_ts) or reset_ts <= 0:
+                    from app.models import antigravity_account_for_model
                     from app.provider_safety import antigravity_bucket_reset_ts, get_antigravity_cooldown
 
-                    cd = get_antigravity_cooldown()
-                    reset_ts = cd["until"] if cd else antigravity_bucket_reset_ts(self.model)
+                    account_id = antigravity_account_for_model(self.model)
+                    if account_id:
+                        # Never the personal cooldown or personal quota cache.
+                        cd = get_antigravity_cooldown(account_id=account_id)
+                        reset_ts = cd["until"] if cd else None
+                    else:
+                        cd = get_antigravity_cooldown()
+                        reset_ts = cd["until"] if cd else antigravity_bucket_reset_ts(self.model)
                 limit_record = {
                     "status": "rejected",
                     "provider": "antigravity",
@@ -6062,10 +6074,14 @@ class AgentSession:
         new_runtime = execution_backend_for_model(new_model)
         runtime_changed = old_runtime != new_runtime
         relay_model_change = new_runtime == "claude" and new_model.startswith("hub-")
-        # CLAUDE_CONFIG_DIR, credentials and proxy are fixed when an isolated Claude
-        # profile process spawns: crossing a profile boundary (personal ↔ profile,
-        # profile A ↔ profile B) always takes a fresh runtime, never in-place set_model().
-        profile_boundary = claude_profile_for_model(old_model) != claude_profile_for_model(new_model)
+        # CLAUDE_CONFIG_DIR / Antigravity auth_home, credentials and proxy are fixed when
+        # an isolated account process spawns: crossing an account boundary (personal ↔
+        # account, account A ↔ account B, any provider) always takes a fresh runtime,
+        # never in-place set_model()/retarget.
+        profile_boundary = (
+            claude_profile_for_model(old_model) != claude_profile_for_model(new_model)
+            or provider_account_for_model(old_model) != provider_account_for_model(new_model)
+        )
         if (runtime_changed or clean_handoff or relay_model_change or profile_boundary
                 or old_model.startswith("hub-") != new_model.startswith("hub-")):
             return await self._change_runtime_chat_locked(new_model, old_model, old_runtime, clean_handoff=clean_handoff)

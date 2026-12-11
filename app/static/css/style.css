@@ -1714,6 +1714,10 @@ body.panel-resizing, body.panel-resizing * { user-select: none !important; -webk
 .model-picker-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
 .model-picker-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-picker-meta { flex: none; font-size: 10px; color: var(--ink-faint); }
+.model-picker-account-group { color: var(--accent); }
+.model-picker-badge { flex: none; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 1px 6px; border: 1px solid var(--border-strong); border-radius: 999px; font-size: 10px;
+  color: var(--ink-muted, var(--ink-faint)); }
 .model-picker-empty { padding: 12px; color: var(--ink-faint); }
 
 /* Native ACP requests share the dashboard surfaces and readable code styles. */

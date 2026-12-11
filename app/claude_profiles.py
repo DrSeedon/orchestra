@@ -2,9 +2,10 @@
 
 An isolated profile is a separate Claude subscription login that lives in its own
 ``CLAUDE_CONFIG_DIR`` and reaches the provider only through a verified residential
-proxy. Profiles are declared exclusively in the untracked operator file
-``data/claude_profiles.json`` (path override: ``ORCHESTRA_CLAUDE_PROFILES_FILE``);
-tracked code carries no profile names, organizations or credentials.
+proxy. Profiles are declared in the untracked operator file ``data/claude_profiles.json``
+(path override: ``ORCHESTRA_CLAUDE_PROFILES_FILE``) or as ``provider: "claude"``
+accounts in ``data/provider_accounts.json`` (``app.provider_accounts``); tracked code
+carries no profile names, organizations or credentials.
 
 Contract:
 - Missing or empty file means zero profiles and zero behavior change.
@@ -489,7 +490,20 @@ def _parse_profiles_file(path: Path) -> ClaudeProfilesSnapshot:
 
 
 def load_claude_profiles(*, path: Path | None = None) -> ClaudeProfilesSnapshot:
-    """Return validated profiles; invalid entries are reported in ``errors`` and skipped."""
+    """Return validated profiles; invalid entries are reported in ``errors`` and skipped.
+
+    Without ``path`` this is the Claude view of the unified account registry
+    (``app.provider_accounts``): legacy ``claude_profiles.json`` profiles plus
+    ``provider: "claude"`` accounts from ``provider_accounts.json``, with auth homes
+    checked for overlap across every provider. An explicit ``path`` parses only that
+    legacy file.
+    """
+    if path is None:
+        from app.provider_accounts import load_provider_accounts
+
+        view = load_provider_accounts().claude_view
+        if view is not None:
+            return view
     target = Path(path) if path is not None else claude_profiles_file()
     key = _cache_key(target)
     with _cache_lock:
@@ -508,6 +522,9 @@ def reset_claude_profiles_cache_for_tests() -> None:
         _cache["snapshot"] = None
     with _process_latches_lock:
         _process_latches.clear()
+    from app.provider_accounts import reset_provider_accounts_cache_for_tests
+
+    reset_provider_accounts_cache_for_tests()
 
 
 def get_claude_profile(profile_id: str | None) -> ClaudeProfile | None:

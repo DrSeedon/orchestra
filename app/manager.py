@@ -49,7 +49,6 @@ from app.models import (
     backend_for_model,
     execution_backend_for_model,
     cache_policy_for_runtime,
-    claude_profile_for_model,
     ensure_dashboard_visible,
     ensure_spawn_allowed,
     ensure_hub_orchestrator_allowed,
@@ -57,6 +56,7 @@ from app.models import (
     get_model_spec,
     resolve_model,
     runtime_for_record,
+    scope_gate_kwargs,
 )
 from app.pipeline import (
     DEFAULT_PIPELINE,
@@ -844,10 +844,9 @@ class SessionManager:
         if parent_name:
             ensure_spawn_allowed(model, model_reason=model_reason, **route_context)
         else:
-            # Isolated Claude profiles enforce `allowed_scopes` against the session scope.
-            ensure_dashboard_visible(
-                model, **({"scope": scope} if claude_profile_for_model(model) else {}),
-            )
+            # Isolated accounts enforce `allowed_scopes` and pinned scopes enforce
+            # `scope_policies` against the session scope.
+            ensure_dashboard_visible(model, **scope_gate_kwargs(model, scope))
         if not Path(cwd).is_dir():
             raise ValueError(f"cwd does not exist: {cwd}")
         spawn_repo_path = ""

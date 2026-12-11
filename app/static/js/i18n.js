@@ -511,6 +511,7 @@
     'Change model': 'Сменить модель',
     'Current model': 'Текущая модель',
     'No other models available': 'Других моделей нет',
+    'Isolated account': 'Изолированный аккаунт',
     '{usable}/{total} accounts usable': 'аккаунтов доступно: {usable}/{total}',
     '{loaded}/{total} accounts ready': 'аккаунтов готово: {loaded}/{total}',
     'Limit in': 'Лимит через',

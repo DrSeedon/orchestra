@@ -118,13 +118,18 @@ def orchestra_mcp_turn_active(session_id: str, token: str) -> bool:
     )
 
 
-def get_profile(home: Path, *, relay_spec: dict | None = None):
+def get_profile(home: Path, *, relay_spec: dict | None = None, account_id: str | None = None):
+    """Per-home ACP owner. Relay, personal and isolated-account owners never share a home."""
     home = Path(home).resolve()
+    if relay_spec is not None and account_id is not None:
+        raise AcpError("ACP profile cannot be both a Hub relay and an isolated account")
     owner = _owners.get(home)
     if owner is None:
-        owner = _owners[home] = AcpProfile(home, relay_spec=relay_spec)
+        owner = _owners[home] = AcpProfile(home, relay_spec=relay_spec, account_id=account_id)
     elif (relay_spec is not None) != (owner.relay_spec is not None):
         raise AcpError("ACP profile home cannot be shared between relay and local profiles")
+    elif account_id != owner.account_id:
+        raise AcpError("ACP profile home cannot be shared between isolated accounts and other profiles")
     if owner.loop is not asyncio.get_running_loop():
         raise AcpError("ACP profile belongs to another event loop")
     return owner
@@ -146,9 +151,12 @@ class AcpProfile:
     request_timeout = 20.0
     prompt_cancel_timeout = 2.5
 
-    def __init__(self, home: Path, *, relay_spec: dict | None = None):
+    def __init__(self, home: Path, *, relay_spec: dict | None = None, account_id: str | None = None):
         self.home = home
         self.relay_spec = dict(relay_spec) if relay_spec is not None else None
+        # Isolated provider account (data/provider_accounts.json): own auth_home,
+        # own latch/cooldown/egress pin; never the personal profile or a mux.
+        self.account_id = account_id
         from app.native_requests import profile_epoch
         self.epoch = profile_epoch(home)
         self.transport_generation = uuid.uuid4().hex
@@ -351,6 +359,66 @@ class AcpProfile:
         if cli.get("useG1Credits") is not False or config.get("userSettings", {}).get("useAiCredits") is not False:
             raise AcpError("ACP profile credit settings must both be false")
 
+    async def _prepare_account_spawn(self, backend, before_spawn) -> dict:
+        """Fail-closed launch preparation for an isolated Antigravity account.
+
+        Order: account config + latch → private auth_home (must be this owner's home,
+        never personal) → no-credit settings → cached login → lifetime lock →
+        token-store link → isolated env → per-account spawner latch file → egress
+        verification pinned to the account's own proxy and country.
+        """
+        from app.provider_accounts import (
+            ProviderAccountError,
+            ensure_account_auth_home,
+            is_provider_account_disabled,
+            personal_antigravity_auth_homes,
+            require_provider_account,
+            sync_account_spawner_latch,
+        )
+        from app.provider_safety import EgressSafetyError, verify_provider_egress
+
+        account_id = self.account_id
+        try:
+            account = require_provider_account(account_id, provider="antigravity")
+            home = ensure_account_auth_home(account)
+        except (ProviderAccountError, OSError, ValueError) as exc:
+            raise AcpError(f"Isolated Antigravity account {account_id!r} unavailable: {exc}") from None
+        if home != Path(self.home).resolve() or home in personal_antigravity_auth_homes():
+            raise AcpError("Isolated Antigravity account home does not match its ACP owner")
+        if is_provider_account_disabled(account_id):
+            raise AcpError(f"Isolated Antigravity account {account_id!r} is disabled")
+        self._check_settings()
+        if not backend._has_cached_credentials(self.home):
+            raise AcpError(
+                f"Isolated Antigravity account {account_id!r} has no cached login; "
+                "run scripts/gemini_profile_login.py login --account <id>"
+            )
+        self._lock_fd = os.open(self.home / ".orchestra-acp.lock",
+                                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if before_spawn is not None:
+            await before_spawn()
+        from app.antigravity_auth import prepare_acp_token_store
+        prepare_acp_token_store(self.home)
+        try:
+            env = backend.account_cli_environment(account)
+        except EgressSafetyError as exc:
+            raise AcpError(str(exc)) from None
+        try:
+            # The spawner treats a missing latch file as "enabled": always write it.
+            sync_account_spawner_latch(account)
+        except (OSError, ValueError) as exc:
+            raise AcpError(f"Isolated Antigravity account latch unavailable ({type(exc).__name__})") from None
+        # Verified against the trusted service environment (where the account's proxy
+        # was resolved); proxy_url asserts that the CLI really uses the account's proxy.
+        await verify_provider_egress(
+            "antigravity",
+            account_id=account_id,
+            proxy_url=env["ANTIGRAVITY_PROXY_URL"],
+            require_residential_proxy=True,
+        )
+        return env
+
     async def start(self, *, before_spawn=None, executable=None):
         from app import backend_antigravity as backend
         async with self._start_lock:
@@ -413,6 +481,23 @@ class AcpProfile:
                         if use_par_server
                         else {"name": "orchestra", "version": "1"}
                     )
+                elif self.account_id is not None:
+                    env = await self._prepare_account_spawn(backend, before_spawn)
+                    if not os.environ.get("PYTEST_CURRENT_TEST"):
+                        launcher = Path.home() / ".local/bin/agy.real"
+                        if launcher.resolve() != Path("/usr/local/libexec/orchestra-agy-ipc.py"):
+                            raise AcpError("ACP IPC launcher unavailable")
+                        env["ORCHESTRA_AGY_SPAWNER_SOCK"] = "/run/orchestra-agy/spawner.sock"
+                        executable = str(launcher)
+                    cmd = [executable or backend.ANTIGRAVITY_BIN, "acp", "--disable-telemetry"]
+                    if auto_approve_enabled():
+                        cmd.append("--dangerously-skip-permissions")
+                    cmd.extend([
+                        "--gemini-dir", str(self.home / ".gemini"),
+                        "--app-data-dir", "antigravity-acp",
+                    ])
+                    use_par_server = False
+                    client_info = {"name": "orchestra", "version": "1"}
                 else:
                     self._check_settings()
                     if not backend._has_cached_credentials(self.home):
@@ -550,11 +635,19 @@ class AcpProfile:
             from app.models import is_provider_disabled
             from app.provider_safety import get_antigravity_cooldown
 
-            provider_key = "hub" if self.relay_spec is not None else "antigravity"
+            if self.account_id is not None:
+                from app.provider_accounts import is_provider_account_disabled
+
+                disabled = is_provider_account_disabled(self.account_id)
+            else:
+                disabled = is_provider_disabled("hub" if self.relay_spec is not None else "antigravity")
             if (self.failure or generation != self.transport_generation
-                    or sid in self.uncertain_sessions or is_provider_disabled(provider_key)):
+                    or sid in self.uncertain_sessions or disabled):
                 raise AcpSessionError("ACP session unavailable; no prompt submission")
-            if self.relay_spec is None and (cooldown := get_antigravity_cooldown()) is not None:
+            if self.relay_spec is None and (
+                cooldown := (get_antigravity_cooldown() if self.account_id is None
+                             else get_antigravity_cooldown(account_id=self.account_id))
+            ) is not None:
                 raise AcpQuotaCooldownError(message=cooldown["message"], until_ts=cooldown["until"])
             if before_write is not None:
                 await before_write()
@@ -770,17 +863,23 @@ class AcpProfile:
                             if self.relay_spec is None and backend._is_account_disabled_payload(message["error"]):
                                 self._permanent_failure = True
                                 reason = "ACP confirmed account-disabled/Terms-of-Service refusal"
-                                backend._trip_antigravity_circuit_breaker(reason)
+                                backend._trip_antigravity_circuit_breaker(reason, account_id=self.account_id)
                                 await self.close(reason)
                                 return
                             raw_err = (
                                 message["error"] if isinstance(message["error"], str)
                                 else json.dumps(message["error"], ensure_ascii=False)
                             )
-                            late_model = (self.model_states.get(late) or {}).get("current")
+                            # Isolated accounts never consult the personal quota cache.
+                            late_model = (
+                                None if self.account_id is not None
+                                else (self.model_states.get(late) or {}).get("current")
+                            )
                             is_quota, until_ts, _ = parse_antigravity_quota_cooldown(raw_err, model=late_model)
                             if is_quota and self.relay_spec is None:
-                                trip_antigravity_cooldown(raw_err, until_ts=until_ts, model=late_model)
+                                trip_antigravity_cooldown(
+                                    raw_err, until_ts=until_ts, model=late_model, account_id=self.account_id,
+                                )
                         self.uncertain_sessions.discard(late)
                         if late in self._quarantined_slots:
                             self._quarantined_slots.remove(late)
@@ -798,20 +897,28 @@ class AcpProfile:
                         banned = self.relay_spec is None and backend._is_account_disabled_payload(error)
                         if banned:
                             self._permanent_failure = True
-                            backend._trip_antigravity_circuit_breaker("ACP confirmed account-disabled/Terms-of-Service refusal")
+                            backend._trip_antigravity_circuit_breaker(
+                                "ACP confirmed account-disabled/Terms-of-Service refusal",
+                                account_id=self.account_id,
+                            )
                         if banned:
                             refusal = AcpError("ACP RPC rejected; operator recovery required")
                         else:
                             raw_err = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
                             code = error.get("code") if isinstance(error, dict) else None
                             req_sid = self._pending_sessions.get(message.get("id"))
-                            req_model = (self.model_states.get(req_sid) or {}).get("current") if req_sid else None
+                            req_model = (
+                                (self.model_states.get(req_sid) or {}).get("current")
+                                if req_sid and self.account_id is None else None
+                            )
                             is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_err, model=req_model)
                             if is_quota:
                                 if self.relay_spec is not None:
                                     info = {"message": "Hub relay Antigravity limit reached", "until": until_ts}
                                 else:
-                                    info = trip_antigravity_cooldown(raw_err, until_ts=until_ts, model=req_model)
+                                    info = trip_antigravity_cooldown(
+                                        raw_err, until_ts=until_ts, model=req_model, account_id=self.account_id,
+                                    )
                                 refusal = AcpQuotaCooldownError(
                                     code,
                                     message=info["message"],
