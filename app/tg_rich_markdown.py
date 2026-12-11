@@ -28,6 +28,240 @@ _CALLOUT = re.compile(
 )
 _BAR = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\\?\|\s*(.*))?")
 
+# Maximum rendered line width (chars) for a 3+ column numeric table to stay compact <pre>.
+TG_COMPACT_TABLE_MAX_WIDTH = 36
+_EMPTY_CELL_MARKERS = frozenset({"", "-", "—", "–"})
+_TABLE_RICH_OR_LINK_RE = re.compile(
+    r"(?:\[[^\]]+\]\([^)]+\)|https?://|[*`~]|(?<!\w)_[^_\s]+_(?!\w))"
+)
+_COMPACT_VALUE_CELL_RE = re.compile(
+    r"^[A-Za-zА-Яа-яЁё0-9%₽$€£.,:/+\-±×→←≈<>≤≥()\[\]#_ ]+$"
+)
+_BOLD_UNWRAP_RE = re.compile(r"\*\*([^\r\n]+?)\*\*|__([^\r\n]+?)__")
+_ITALIC_UNWRAP_RE = re.compile(r"(?<!\*)\*([^\r\n*]+?)\*(?!\*)")
+_ESCAPED_PIPE_RE = re.compile(r"\\\|")
+
+
+def _transform_outside_code(text: str, fn) -> str:
+    if "`" not in text:
+        return fn(text)
+    return "".join(
+        part if len(part) >= 2 and part[0] == "`" and part[-1] == "`" else fn(part)
+        for part in _CODE_SPAN_SPLIT.split(text)
+    )
+
+
+def _clean_cell_text(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    return _transform_outside_code(text, lambda s: _ESCAPED_PIPE_RE.sub("|", s))
+
+
+def _prepare_bold_content(text: str) -> str:
+    """Strip nested bold markers outside code spans so outer **...** stays clean."""
+    def _clean(s: str) -> str:
+        s = _BOLD_UNWRAP_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), s)
+        return s.replace("**", r"\*\*")
+    return _transform_outside_code(text, _clean).strip()
+
+
+def _prepare_italic_header(text: str) -> str:
+    """Strip bold/italic markers and escape stray '*' outside code spans for *Header:*."""
+    def _clean(s: str) -> str:
+        s = _BOLD_UNWRAP_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), s)
+        s = _ITALIC_UNWRAP_RE.sub(r"\1", s)
+        return s.replace("*", r"\*")
+    return _transform_outside_code(text, _clean).strip()
+
+
+def _is_compact_numeric_table(
+    headers: list[str],
+    data_rows: list[list[str]],
+    *,
+    max_width: int = TG_COMPACT_TABLE_MAX_WIDTH,
+) -> bool:
+    """Keep ultra-compact 3+ col numeric tables (<= max_width chars, no links/markup) as <pre>."""
+    ncols = len(headers)
+    if ncols < 3 or not data_rows:
+        return False
+    all_rows = [headers, *data_rows]
+    col_widths = [0] * ncols
+    has_numeric_data = False
+    for row_idx, row in enumerate(all_rows):
+        for col_idx in range(ncols):
+            cell = row[col_idx] if col_idx < len(row) else ""
+            if _TABLE_RICH_OR_LINK_RE.search(cell):
+                return False
+            if len(cell) > col_widths[col_idx]:
+                col_widths[col_idx] = len(cell)
+            if row_idx > 0 and cell not in _EMPTY_CELL_MARKERS:
+                if not _COMPACT_VALUE_CELL_RE.fullmatch(cell):
+                    return False
+                if col_idx == 0 and len(cell) > 12:
+                    return False
+                if col_idx > 0:
+                    if len(cell.split()) > 2:
+                        return False
+                    if any(ch.isdigit() for ch in cell):
+                        has_numeric_data = True
+    if not has_numeric_data:
+        return False
+    rendered_width = sum(col_widths) + 3 * (ncols - 1)
+    return rendered_width <= max_width
+
+
+def _format_table_for_telegram(
+    headers: list[str],
+    data_rows: list[list[str]],
+    *,
+    quote_prefix: str = "",
+) -> str | None:
+    """Render Markdown table as smart Telegram-friendly list/cards, or None to keep <pre>."""
+    ncols = len(headers)
+    if ncols < 2 or not data_rows:
+        return None
+    if ncols == 2:
+        out_lines: list[str] = []
+        for row in data_rows:
+            k_raw = row[0] if len(row) > 0 else ""
+            v_raw = row[1] if len(row) > 1 else ""
+            if not k_raw and not v_raw:
+                continue
+            k_clean = _prepare_bold_content(k_raw)
+            if k_clean and v_raw:
+                out_lines.append(f"• **{k_clean}:** {v_raw}")
+            elif k_clean:
+                out_lines.append(f"• **{k_clean}**")
+            else:
+                out_lines.append(f"• {v_raw}")
+        if not out_lines:
+            return None
+        if quote_prefix:
+            return "\n".join(f"{quote_prefix}{line}" for line in out_lines)
+        return "\n".join(out_lines)
+
+    if _is_compact_numeric_table(headers, data_rows):
+        return None
+
+    cards: list[str] = []
+    for row_num, row in enumerate(data_rows, start=1):
+        if not any(cell and cell not in _EMPTY_CELL_MARKERS for cell in row):
+            continue
+        title_idx = 0
+        skip_indices = {0}
+        title_raw = row[0] if row else ""
+        if not title_raw or title_raw in _EMPTY_CELL_MARKERS:
+            for idx, cell in enumerate(row):
+                if cell and cell not in _EMPTY_CELL_MARKERS:
+                    title_idx = idx
+                    skip_indices = {idx}
+                    title_raw = cell
+                    break
+        title_clean = _prepare_bold_content(title_raw) or f"#{row_num}"
+        hdr0_clean = _prepare_italic_header(headers[0]) if headers else ""
+        if (
+            title_idx == 0
+            and hdr0_clean in ("#", "№")
+            and title_clean.isdigit()
+            and len(row) > 1
+            and row[1]
+            and row[1] not in _EMPTY_CELL_MARKERS
+        ):
+            title_clean = f"{title_clean}. {_prepare_bold_content(row[1])}"
+            skip_indices.add(1)
+        card_lines = [f"🔹 **{title_clean}**"]
+        limit = max(len(row), ncols)
+        for idx in range(limit):
+            if idx in skip_indices:
+                continue
+            val = row[idx] if idx < len(row) else ""
+            if not val or val in _EMPTY_CELL_MARKERS:
+                continue
+            hdr_raw = headers[idx] if idx < ncols and headers[idx] else f"#{idx + 1}"
+            hdr_clean = _prepare_italic_header(hdr_raw) or f"#{idx + 1}"
+            card_lines.append(f"\u00a0\u00a0• *{hdr_clean}:* {val}")
+        cards.append("\n".join(card_lines))
+    if not cards:
+        return None
+    joined = "\n\n".join(cards)
+    if quote_prefix:
+        return "\n".join(
+            f"{quote_prefix}{line}" if line else quote_prefix.rstrip()
+            for line in joined.split("\n")
+        )
+    return joined
+
+
+def _rewrite_tables_for_telegram(text: str) -> str:
+    """Rewrite Markdown tables outside code blocks into mobile-friendly Telegram lists/cards."""
+    if "|" not in text:
+        return text
+    source = text.encode("utf-8")
+    opts = pyromark.Options.ENABLE_TABLES | pyromark.Options.ENABLE_STRIKETHROUGH
+    edits: list[tuple[int, int, bytes]] = []
+    bq_depth = 0
+    in_table = False
+    table_start = 0
+    table_bq_depth = 0
+    in_head = False
+    headers: list[str] = []
+    rows: list[list[str]] = []
+    cur_row: list[str] | None = None
+    for event, span in pyromark.events_with_range(text, options=opts):
+        if not isinstance(event, dict):
+            continue
+        start_ev = event.get("Start")
+        end_ev = event.get("End")
+        if isinstance(start_ev, dict) and "BlockQuote" in start_ev:
+            bq_depth += 1
+        elif end_ev == "BlockQuote" or (isinstance(end_ev, dict) and "BlockQuote" in end_ev):
+            bq_depth = max(0, bq_depth - 1)
+        elif isinstance(start_ev, dict) and "Table" in start_ev:
+            in_table = True
+            table_start = span["start"]
+            table_bq_depth = bq_depth
+            in_head = False
+            headers = []
+            rows = []
+            cur_row = None
+        elif in_table and start_ev == "TableHead":
+            in_head = True
+            cur_row = headers
+        elif in_table and end_ev == "TableHead":
+            in_head = False
+            cur_row = None
+        elif in_table and start_ev == "TableRow":
+            cur_row = []
+            rows.append(cur_row)
+        elif in_table and end_ev == "TableRow":
+            cur_row = None
+        elif in_table and start_ev == "TableCell" and cur_row is not None:
+            raw_cell = source[span["start"]:span["end"]].decode("utf-8")
+            cur_row.append(_clean_cell_text(raw_cell))
+        elif in_table and (end_ev == "Table" or (isinstance(end_ev, dict) and "Table" in end_ev)):
+            table_end = span["end"]
+            quote_prefix = "> " * table_bq_depth if table_bq_depth > 0 else ""
+            rendered = _format_table_for_telegram(headers, rows, quote_prefix=quote_prefix)
+            if rendered is not None:
+                # Preserve trailing newline if the parsed table span included one.
+                if table_end > table_start and source[table_end - 1:table_end] == b"\n":
+                    rendered += "\n"
+                edits.append((table_start, table_end, rendered.encode("utf-8")))
+            in_table = False
+            in_head = False
+            cur_row = None
+
+    if not edits:
+        return text
+    parts: list[bytes] = []
+    offset = 0
+    for start, end, replacement in sorted(edits):
+        parts.extend((source[offset:start], replacement))
+        offset = end
+    parts.append(source[offset:])
+    return b"".join(parts).decode("utf-8")
+
 
 def _literal(text: str) -> str:
     return re.sub(r"([\\`*_\[\]<>~|])", r"\\\1", text)
@@ -67,7 +301,7 @@ def _badge(kind: bytes, label: str, already_bold: bool) -> str:
     return _BADGES[kind] + label
 
 
-def telegram_rich_fallback(text: str) -> str:
+def _rewrite_semantic_markup(text: str) -> str:
     """Rewrite semantic tokens in prose while keeping the original code bytes."""
     source = text.encode("utf-8")
     if not _INLINE_START.search(source) and b"[!" not in source:
@@ -125,6 +359,12 @@ def telegram_rich_fallback(text: str) -> str:
         offset = end
     parts.append(source[offset:])
     return b"".join(parts).decode()
+
+
+def telegram_rich_fallback(text: str) -> str:
+    """Rewrite semantic markup and wide Markdown tables before Telegram entity conversion."""
+    rewritten = _rewrite_semantic_markup(text)
+    return _rewrite_tables_for_telegram(rewritten)
 
 
 def utf16_len(text: str) -> int:

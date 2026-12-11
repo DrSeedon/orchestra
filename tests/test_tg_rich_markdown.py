@@ -95,3 +95,131 @@ def test_bold_inside_badges_and_callout_titles_never_leaks_asterisks():
     assert "**" not in text
     assert "MVP собран и бьёт в https://example.com!" in text
     assert "🟢 46/46 PASS" in text
+
+
+def test_two_column_table_renders_as_bold_key_value_list_without_pre():
+    source = (
+        "| Параметр | Значение |\n"
+        "| --- | --- |\n"
+        "| **Бюджет** | до `5 000 ₽` |\n"
+        "| Статус | :ok[Готово] · [Ozon](https://ozon.ru/item/1) |\n"
+    )
+    text, entities = convert(telegram_rich_fallback(source))
+    assert "pre" not in {e.type for e in entities}
+    assert "• Бюджет: до 5 000 ₽" in text
+    assert "• Статус: 🟢 Готово · Ozon" in text
+    assert "**" not in text
+    assert {"bold", "code", "text_link"} <= {e.type for e in entities}
+    links = [e for e in entities if e.type == "text_link"]
+    assert len(links) == 1 and links[0].url == "https://ozon.ru/item/1"
+
+
+def test_wide_ozon_5_and_6_column_tables_render_as_mobile_cards():
+    ozon_irons = (
+        "| Модель | Цена | Мощность | Пар | Рейтинг |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| **Philips** `DST3030/70` | **3 490 ₽** | 2400 Вт | 40 / 180 г | :ok[4.9 ★] |\n"
+        "| Tefal FV5718 | 4 290 ₽ | 2500 Вт | — | [Ozon](https://ozon.ru/t/2) |\n"
+    )
+    text, entities = convert(telegram_rich_fallback(ozon_irons))
+    assert "pre" not in {e.type for e in entities}
+    assert "🔹 Philips DST3030/70" in text
+    assert "• Цена: 3 490 ₽" in text
+    assert "• Рейтинг: 🟢 4.9 ★" in text
+    assert "🔹 Tefal FV5718" in text
+    assert "Пар:" not in text.split("🔹 Tefal FV5718", 1)[1]
+    assert {"bold", "italic", "code", "text_link"} <= {e.type for e in entities}
+    assert any(e.type == "text_link" and e.url == "https://ozon.ru/t/2" for e in entities)
+
+    ozon_boards = (
+        "| # | Доска | Цена | Размер | Подставка | Чехол |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| 1 | Nika Валенсия | 2 890 ₽ | 122×40 | Есть | Хлопок |\n"
+        "| 2 | Dogrular Eco | 3 650 ₽ | 125×42 | - | Хлопок\\|тефлон |\n"
+    )
+    text2, entities2 = convert(telegram_rich_fallback(ozon_boards))
+    assert "pre" not in {e.type for e in entities2}
+    assert "🔹 1. Nika Валенсия" in text2
+    assert "🔹 2. Dogrular Eco" in text2
+    assert "Чехол: Хлопок|тефлон" in text2
+    assert "Подставка:" not in text2.split("🔹 2. Dogrular Eco", 1)[1]
+    assert {"bold", "italic"} <= {e.type for e in entities2}
+
+
+def test_compact_numeric_3_col_table_stays_aligned_pre():
+    source = (
+        "| Версия | D1 | D7 |\n"
+        "| --- | --- | --- |\n"
+        "| v1.0 | 42% | 18% |\n"
+        "| v1.1 | 46% | 21% |\n"
+    )
+    text, entities = convert(telegram_rich_fallback(source))
+    assert [e.type for e in entities] == ["pre"]
+    assert "Версия" in text and "42%" in text and "21%" in text
+
+
+def test_narrow_table_with_link_uses_cards_so_links_survive():
+    source = (
+        "| A | B | C |\n"
+        "| --- | --- | --- |\n"
+        "| x | 1 | [url](https://example.com) |\n"
+    )
+    text, entities = convert(telegram_rich_fallback(source))
+    assert "pre" not in {e.type for e in entities}
+    assert "🔹 x" in text
+    assert any(e.type == "text_link" and e.url == "https://example.com" for e in entities)
+
+
+def test_table_without_outer_pipes_and_table_inside_code_fence():
+    source = (
+        "Модель | Цена | Оценка\n"
+        "--- | --- | ---\n"
+        "Braun SI5006 | 5 190 ₽ | 4.8 из 5 (320 отзывов)\n\n"
+        "```markdown\n"
+        "| Модель | Цена | Рейтинг |\n"
+        "| --- | --- | --- |\n"
+        "| Raw | 100 | 5.0 |\n"
+        "```\n"
+    )
+    text, entities = convert(telegram_rich_fallback(source))
+    assert "🔹 Braun SI5006" in text
+    assert "• Цена: 5 190 ₽" in text
+    assert "| Raw | 100 | 5.0 |" in text
+    assert {"bold", "italic", "pre"} <= {e.type for e in entities}
+
+
+def test_table_inside_callout_preserves_blockquote():
+    source = (
+        "> [!ok] Итог\n"
+        "> | Модель | Цена |\n"
+        "> | --- | --- |\n"
+        "> | Philips | 3 490 ₽ |\n"
+    )
+    text, entities = convert(telegram_rich_fallback(source))
+    assert "🟢 Итог" in text
+    assert "• Philips: 3 490 ₽" in text
+    assert "blockquote" in {e.type for e in entities}
+    assert "pre" not in {e.type for e in entities}
+
+
+def test_wide_table_cards_split_cleanly_at_utf16_limit():
+    from app.tg_rich_markdown import split_utf16_entities, utf16_len
+
+    rows = "\n".join(
+        f"| Модель №{i} с длинным названием | {2500 + i * 10} ₽ | 2400 Вт | 4.9 ★ | [Ozon](https://ozon.ru/{i}) |"
+        for i in range(60)
+    )
+    source = "| Модель | Цена | Мощность | Рейтинг | Ссылка |\n| --- | --- | --- | --- | --- |\n" + rows
+    text, entities = convert(telegram_rich_fallback(source))
+    assert utf16_len(text) > 4096
+    assert "pre" not in {e.type for e in entities}
+    chunks = split_utf16_entities(text, entities, limit=4096)
+    assert len(chunks) > 1
+    for chunk_text, chunk_ents in chunks:
+        chunk_u16 = utf16_len(chunk_text)
+        assert chunk_u16 <= 4096
+        assert chunk_ents
+        for ent in chunk_ents:
+            assert 0 <= ent.offset < chunk_u16
+            assert ent.length > 0
+            assert ent.offset + ent.length <= chunk_u16

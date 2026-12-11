@@ -58,8 +58,7 @@ Actively use Orchestra rich semantic markup in user-facing replies, summaries an
 - Verdict/summary cards: `> [!ok] Title`, `> [!warn] Title`, `> [!err] Title`, or `> [!info] Title`, prefixing each body line with `>` (normal Markdown and badges work inside).
 - Dashboard renders colors, cards and bars; Telegram automatically converts them to clean readable text. Leave ordinary sentences plain so the highlights stand out.
 Use bullet lists for parallel points and numbered lists for sequences.
-Place numeric comparisons in Markdown tables; the bridge renders them as aligned monospace.
-Avoid bold markup inside table cells because the bridge strips it.
+Markdown tables are rendered smartly for Telegram: 2-column tables become `• **Key:** Value` lists, wide 3+ column tables become readable mobile cards preserving inline formatting and links, and ultra-compact numeric tables (≤36 chars) stay aligned monospace.
 Write URLs bare without Markdown link syntax or backticks.
 Keep simple factual answers to 1-3 lines; expand only when depth or decisions require it.
 Surface any required user decision clearly at the end rather than burying it in detail.

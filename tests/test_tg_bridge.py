@@ -1616,15 +1616,14 @@ class TestSendFileRouting:
 class TestFormattedChunks:
     def test_splits_after_markdown_expands_table(self, tb):
         raw = (
-            f"| {'A' * 100} | B |\n"
-            "| --- | --- |\n"
-            + "\n".join("| x | y |" for _ in range(40))
+            "| Day | A | B |\n"
+            "| --- | --- | --- |\n"
+            + "\n".join(f"| d{i:03d} | {i}% | {i + 1}% |" for i in range(220))
         )
 
         converted, _ = tb.md_convert(raw)
         chunks = tb._formatted_chunks(raw)
 
-        assert tb._utf16_len(raw) < tb.TG_MSG_LIMIT
         assert tb._utf16_len(converted) > tb.TG_MSG_LIMIT
         assert len(chunks) > 1
         assert all(tb._utf16_len(text) <= tb.TG_MSG_LIMIT for text, _ in chunks)
@@ -1632,6 +1631,31 @@ class TestFormattedChunks:
         for text, entities in chunks:
             chunk_u16 = tb._utf16_len(text)
             assert any(e.type == "pre" for e in entities)
+            for e in entities:
+                assert 0 <= e.offset < chunk_u16
+                assert e.length > 0
+                assert e.offset + e.length <= chunk_u16
+
+    def test_wide_table_renders_as_cards_and_splits_without_pre(self, tb):
+        raw = (
+            "| Модель | Цена | Мощность | Пар | Рейтинг | Ссылка |\n"
+            "| --- | --- | --- | --- | --- | --- |\n"
+            + "\n".join(
+                f"| Модель №{i} для Ozon | {3000 + i} ₽ | 2400 Вт | 180 г | 4.9 | [Ozon](https://ozon.ru/{i}) |"
+                for i in range(55)
+            )
+        )
+
+        chunks = tb._formatted_chunks(raw)
+
+        assert len(chunks) > 1
+        assert all(tb._utf16_len(text) <= tb.TG_MSG_LIMIT for text, _ in chunks)
+        assert all(entities for _, entities in chunks)
+        for text, entities in chunks:
+            chunk_u16 = tb._utf16_len(text)
+            assert "pre" not in {e.type for e in entities}
+            assert any(e.type == "bold" for e in entities)
+            assert any(e.type == "italic" for e in entities)
             for e in entities:
                 assert 0 <= e.offset < chunk_u16
                 assert e.length > 0
