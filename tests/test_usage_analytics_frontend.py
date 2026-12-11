@@ -923,9 +923,9 @@ def test_gemini_web_is_removed_from_usage_bar_and_details(browser):
     page.add_script_tag(path=str(USAGE_JS))
     page.evaluate("""() => {
         _usageData = {disabled_providers: [], gemini_web: {available:true,total:3,usable:2,accounts:[
-            {slot:1,label:'the…ool@gmail.com',status:'ok',sessions:['chat-one'],last_model:'gemini-flash',requests_ok:4,requests_failed:0},
-            {slot:2,label:'max…0as@gmail.com',status:'ready',sessions:[],requests_ok:0,requests_failed:0},
-            {slot:3,label:'kat….ks@gmail.com',status:'error',sessions:[],last_error:'cookies_expired',requests_ok:1,requests_failed:1}
+            {slot:1,label:'acc…one@example.invalid',status:'ok',sessions:['chat-one'],last_model:'gemini-flash',requests_ok:4,requests_failed:0},
+            {slot:2,label:'acc…two@example.invalid',status:'ready',sessions:[],requests_ok:0,requests_failed:0},
+            {slot:3,label:'acc…thr@example.invalid',status:'error',sessions:[],last_error:'cookies_expired',requests_ok:1,requests_failed:1}
         ]}};
         renderUsageBar();
     }""")

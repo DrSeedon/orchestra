@@ -122,8 +122,8 @@ def test_task_store_https_transport_uses_ephemeral_gh_credential_helper(
 def test_task_store_backup_keeps_the_exact_ssh_destination_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    assert backup.TASK_REMOTE_URL == "git@github.com:DrSeedon/orchestra-task-store-backup.git"
-    assert backup.TASK_REMOTE_HTTPS_URL == "https://github.com/DrSeedon/orchestra-task-store-backup.git"
+    monkeypatch.setattr(backup, "TASK_REMOTE_URL", "git@github.com:example-org/task-store-backup.git")
+    monkeypatch.setattr(backup, "TASK_REMOTE_HTTPS_URL", "https://github.com/example-org/task-store-backup.git")
     repo, remote = _task_repo(tmp_path, "tasks")
     monkeypatch.setattr(
         backup, "_git_https", lambda *_args: pytest.fail("unexpected remote was contacted")
@@ -133,6 +133,11 @@ def test_task_store_backup_keeps_the_exact_ssh_destination_guard(
         backup._scan_and_push_tasks(repo)
 
     assert _git(repo, "remote", "get-url", backup.TASK_REMOTE) == str(remote)
+
+    # Unconfigured remote URL must also fail closed.
+    monkeypatch.setattr(backup, "TASK_REMOTE_URL", "")
+    with pytest.raises(RuntimeError, match="not configured"):
+        backup._scan_and_push_tasks(repo)
 
 
 def test_daily_sqlite_backup_restores_and_matches_all_table_counts(tmp_path: Path):

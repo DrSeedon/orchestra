@@ -45,15 +45,44 @@ def _handle_termination(signum: int, _frame: Any) -> None:
     raise SystemExit(128 + signum)
 
 
+def _load_backup_env() -> dict[str, str]:
+    values: dict[str, str] = {}
+    env_file = os.environ.get("ORCHESTRA_BACKUP_ENV_FILE", "").strip()
+    candidates = [Path(env_file)] if env_file else [
+        Path(__file__).resolve().parent.parent / "data" / "backup.env",
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                values[k.strip()] = v.strip()
+            break
+        except OSError:
+            continue
+    return values
+
+
+_LOCAL_BACKUP_ENV = _load_backup_env()
+
+
+def _backup_cfg(key: str, default: str) -> str:
+    return os.environ.get(key) or _LOCAL_BACKUP_ENV.get(key) or default
+
+
 TASK_REMOTE = "backup"
-TASK_REMOTE_URL = "git@github.com:DrSeedon/orchestra-task-store-backup.git"
-TASK_REMOTE_HTTPS_URL = "https://github.com/DrSeedon/orchestra-task-store-backup.git"
+TASK_REMOTE_URL = _backup_cfg("ORCHESTRA_BACKUP_TASK_REMOTE_URL", "")
+TASK_REMOTE_HTTPS_URL = _backup_cfg("ORCHESTRA_BACKUP_TASK_REMOTE_HTTPS_URL", "")
 ZERO_SHA = "0" * 40
-LAPTOP = "pc-home"
-LAPTOP_PORT = "2222"
-LAPTOP_KEY = "/home/kesha/.ssh/agents_to_laptop"
-LAPTOP_DIR = "/mnt/data/orchestra-backups"
-SEEDON_DIR = Path("/home/kesha/.local/share/seedon/backups")
+LAPTOP = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_HOST", "backup-host")
+LAPTOP_PORT = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_PORT", "2222")
+LAPTOP_KEY = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_KEY", str(Path.home() / ".ssh/orchestra_backup"))
+LAPTOP_DIR = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_DIR", "/var/backups/orchestra")
+SEEDON_DIR = Path(_backup_cfg("ORCHESTRA_BACKUP_EXTRA_DIR", str(Path.home() / ".local/share/orchestra/extra-backups")))
 PRIVATE_PATTERN = "orchestra-private-????-??-??.tar.zst"
 SEEDON_PATTERN = re.compile(r"(?P<family>[a-zA-Z0-9_-]+)-(?P<date>[0-9]{8}-[0-9]{6})\.(?:sqlite|db)\.gz")
 LAPTOP_TRANSFER_SLICE_SECONDS = 450
@@ -148,6 +177,10 @@ def _git_https(repo: Path, *args: str) -> str:
 
 
 def _scan_and_push_tasks(repo: Path) -> None:
+    if not TASK_REMOTE_URL or not TASK_REMOTE_HTTPS_URL:
+        raise RuntimeError(
+            "unexpected task-store remote URL: ORCHESTRA_BACKUP_TASK_REMOTE_URL is not configured"
+        )
     remote_url = _git(repo, "remote", "get-url", TASK_REMOTE).strip()
     if remote_url != TASK_REMOTE_URL:
         raise RuntimeError(f"unexpected task-store remote URL: {remote_url}")

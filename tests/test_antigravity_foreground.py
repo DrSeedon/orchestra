@@ -14,8 +14,6 @@ from app import db,native_requests
 from app.events import InjectedMessage
 from app.session import AgentSession,AgentStatus
 
-EVIDENCE=Path(__file__).resolve().parents[1]/".orchestra/tasks/agy-acp-safe-20261117"
-
 
 async def pending(s,count=1):
     async with asyncio.timeout(3):
@@ -67,7 +65,7 @@ async def test_ordered_transcript_two_sessions_two_turns_and_passive_poll(stand,
             assert len({x["event_id"] for x in native})==len(native)
         assert "before tool" in str(bot.sent) and "after tool" in str(bot.sent) and "task_get" in str(bot.sent)
         assert "early output" not in str(bot.sent) and "late output" not in str(bot.sent)
-        (EVIDENCE/"fake-tg-transcript.json").write_text(json.dumps([x[1] for x in bot.sent],ensure_ascii=False,indent=2))
+        (stand.evidence/"fake-tg-transcript.json").write_text(json.dumps([x[1] for x in bot.sent],ensure_ascii=False,indent=2))
         before=len(stand.trace());stand.egress.reset_mock()
         for _ in range(10):
             await antigravity_readiness(RuntimeReadinessContext(a.model))
@@ -76,7 +74,7 @@ async def test_ordered_transcript_two_sessions_two_turns_and_passive_poll(stand,
         methods=Counter(x["method"] for x in stand.trace())
         assert methods["spawn"]==methods["initialize"]==methods["authenticate"]==1
         assert methods["session/new"]==2 and methods["session/prompt"]==4
-        (EVIDENCE/"ordered-transcript.json").write_text(json.dumps({"methods":dict(methods),"logs":db.get_logs(a.id)},ensure_ascii=False,indent=2))
+        (stand.evidence/"ordered-transcript.json").write_text(json.dumps({"methods":dict(methods),"logs":db.get_logs(a.id)},ensure_ascii=False,indent=2))
     finally:await b.abort_unpublished()
 
 

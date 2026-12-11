@@ -130,8 +130,7 @@ async def test_late_input_real_stdio_session_journal_and_tg(stand,real_session,m
         outputs=[x for x in live if isinstance(x,dict) and x.get("type")=="tool_stream"]
         assert [x["content"] for x in outputs][-2:]==["A","AB"]
         assert all(x["replace"] for x in outputs)
-        evidence=Path(__file__).resolve().parents[1]/".orchestra/tasks/agy-acp-safe-20261117/r2/late-input-transcript.json"
-        evidence.parent.mkdir(parents=True,exist_ok=True)
+        evidence = stand.evidence / "late-input-transcript.json"
         evidence.write_text(json.dumps({"logs":tools,"live":outputs},ensure_ascii=False,indent=2))
         await acp_tg_delivery.pump(s.id,77,9,dest,lease,tg)
         texts=[x[1] for x in bot.sent]

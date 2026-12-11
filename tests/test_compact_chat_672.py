@@ -103,7 +103,7 @@ async def test_compact_events_and_statuses_do_not_reach_telegram_or_mirror(tb, m
 def test_compact_journal_rows_render_as_one_separate_collapsible_block(
     dashboard_browser: Browser, tmp_path: Path,
 ):
-    fixture_path = Path(__file__).parent.parent / ".orchestra/tasks/V-672/compact-fixture.json"
+    fixture_path = Path(__file__).parent / "fixtures/compact_chat_672.json"
     fixture = json.loads(fixture_path.read_text())
     assert fixture["source"]["legacy_tool_result_rows_without_tool_use_id"] == 34
     page = _open_tool_correlation_page(dashboard_browser, compact_mode=False)

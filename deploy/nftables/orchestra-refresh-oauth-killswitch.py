@@ -61,20 +61,52 @@ STATIC_V6 = [
     "2606:4700::6812:1350",
 ]
 
+ALLOWLIST_DEFAULT_PATHS = (
+    Path("/etc/orchestra/killswitch-allowlist.conf"),
+    Path(__file__).resolve().parents[2] / "data" / "killswitch-allowlist.conf",
+)
+
 NEVER_BLOCK_NETS = [
-    ipaddress.ip_network("REDACTED/32"),     # Xray NL upstream
-    ipaddress.ip_network("REDACTED/32"),  # Self
-    ipaddress.ip_network("REDACTED/32"),     # Seedon VPS
     ipaddress.ip_network("104.16.0.0/16"),       # registry.npmjs.org
     ipaddress.ip_network("172.217.0.0/16"),      # Google GFE (shared with Google Drive/Storage)
     ipaddress.ip_network("142.250.0.0/15"),      # Google GFE
 ]
 
 
+def _parse_allowlist_entries(raw: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for line in raw.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for token in line.replace(",", " ").split():
+            try:
+                nets.append(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                continue
+    return nets
+
+
+def _never_block_nets() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    nets = list(NEVER_BLOCK_NETS)
+    env_raw = os.environ.get("ORCHESTRA_KILLSWITCH_NEVER_BLOCK", "")
+    if env_raw:
+        nets.extend(_parse_allowlist_entries(env_raw))
+    custom_path = os.environ.get("ORCHESTRA_KILLSWITCH_ALLOWLIST_FILE", "").strip()
+    candidates = [Path(custom_path)] if custom_path else list(ALLOWLIST_DEFAULT_PATHS)
+    for path in candidates:
+        try:
+            if path.is_file():
+                nets.extend(_parse_allowlist_entries(path.read_text(encoding="utf-8")))
+        except OSError:
+            continue
+    return nets
+
+
 def _is_safe_to_block(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
         return False
-    for net in NEVER_BLOCK_NETS:
+    for net in _never_block_nets():
         if addr.version == net.version and addr in net:
             return False
     return True

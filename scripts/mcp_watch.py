@@ -16,6 +16,7 @@ deliberately not inspected.
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -27,10 +28,38 @@ FILES = {
     "claude": ".claude.json",
     "settings": ".claude/settings.json",
 }
-LAPTOP_SSH = [
-    "ssh", "-i", str(Path.home() / ".ssh/tunnel_laptop"), "-o", "IdentitiesOnly=yes",
-    "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-p", "2222", "maxim@127.0.0.1",
-]
+def _load_local_env() -> dict[str, str]:
+    values: dict[str, str] = {}
+    env_path = Path(__file__).resolve().parent.parent / "data" / "backup.env"
+    if not env_path.is_file():
+        return values
+    try:
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            values[k.strip()] = v.strip()
+    except OSError:
+        return {}
+    return values
+
+
+def _cfg(key: str, default: str) -> str:
+    return os.environ.get(key) or _load_local_env().get(key) or default
+
+
+def _laptop_ssh_cmd() -> list[str]:
+    key = _cfg("ORCHESTRA_LAPTOP_SSH_KEY", str(Path.home() / ".ssh/orchestra_laptop"))
+    port = _cfg("ORCHESTRA_LAPTOP_SSH_PORT", "2222")
+    target = _cfg("ORCHESTRA_LAPTOP_SSH_TARGET", "localhost")
+    return [
+        "ssh", "-i", key, "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-p", port, target,
+    ]
+
+
+LAPTOP_SSH = _laptop_ssh_cmd()
 SEP = "\x1e@@MCP_WATCH_FILE@@"
 
 

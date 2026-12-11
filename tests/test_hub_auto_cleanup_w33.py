@@ -40,7 +40,7 @@ def _save_test_session(sid: str, name: str, scope: str, cwd: str, ws_id: str, st
 class RealFsHubSsh:
     """Fake HubSsh executing real filesystem removals & hw._SCRUB_SCRIPT inside temp HOME."""
 
-    def __init__(self, home_dir: Path, host_tag: str = "REDACTED"):
+    def __init__(self, home_dir: Path, host_tag: str = "host-test-01"):
         self.home = home_dir
         self.host_tag = host_tag
         self.ws_root = self.home / "orchestra-ws" / self.host_tag
@@ -149,7 +149,7 @@ async def test_archive_ephemeral_hub_project_deletes_project_dir_and_scrubs_logs
     (remote_dir / "work.txt").write_text("artifact", encoding="utf-8")
 
     # Provider traces that MUST be removed + unrelated traces that MUST stay.
-    claude_dir = home / ".claude" / "projects" / f"-home-u-orchestra-ws-REDACTED-{ws_id}"
+    claude_dir = home / ".claude" / "projects" / f"-home-u-orchestra-ws-host-test-01-{ws_id}"
     claude_dir.mkdir(parents=True)
     (claude_dir / "transcript.jsonl").write_text("{}", encoding="utf-8")
     other_claude = home / ".claude" / "projects" / "-home-u-permanent-repo"
@@ -256,7 +256,7 @@ async def test_janitor_cleans_archived_and_deleted_but_never_touches_live_idle_o
         rdir = ssh.ws_root / ws_id
         rdir.mkdir(parents=True, exist_ok=True)
         (rdir / "data.txt").write_text(ws_id, encoding="utf-8")
-        cdir = home / ".claude" / "projects" / f"-home-u-orchestra-ws-REDACTED-{ws_id}"
+        cdir = home / ".claude" / "projects" / f"-home-u-orchestra-ws-host-test-01-{ws_id}"
         cdir.mkdir(parents=True, exist_ok=True)
         stid = tid.replace(":", "-")
         ev = prov_dir / f"events.{stid}.log"
