@@ -183,7 +183,7 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             ps,
             "_probe_proxy_egress_identity",
             AsyncMock(return_value={
-                "ip": "REDACTED",
+                "ip": "93.184.216.10",
                 "country": "DE",
                 "asn": 51167,
                 "org": "Contabo GmbH",
@@ -202,10 +202,10 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             ps,
             "_probe_proxy_egress_identity",
             AsyncMock(return_value={
-                "ip": "95.24.10.20",
+                "ip": "93.184.216.20",
                 "country": "RU",
                 "asn": 8402,
-                "org": "Vimpelcom",
+                "org": "Example RU ISP",
                 "hosting": False,
                 "source": "ipwho.is",
             }),
@@ -224,10 +224,10 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             calls += 1
             await asyncio.sleep(0.03)
             return {
-                "ip": "REDACTED",
+                "ip": "93.184.216.64",
                 "country": "NL",
-                "asn": 215294,
-                "org": "REDACTED",
+                "asn": 64512,
+                "org": "Example Residential ISP",
                 "hosting": False,
                 "source": "ipwho.is",
             }
@@ -237,7 +237,7 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             *(ps.verify_provider_egress(p) for p in ("codex", "claude", "grok", "antigravity"))
         )
         assert calls == 1
-        assert all(r["ip"] == "REDACTED" and r["country"] == "NL" for r in results)
+        assert all(r["ip"] == "93.184.216.64" and r["country"] == "NL" for r in results)
 
         # Disabled provider is rejected BEFORE touching cache or proxy.
         models.set_provider_disabled("antigravity", True)
@@ -757,9 +757,9 @@ async def test_redteam_egress_identity_strictness_and_upstream_port_check(monkey
     monkeypatch.setenv("ORCHESTRA_ENFORCE_PROVIDER_EGRESS", "1")
 
     for bad_identity in (
-        {"ip": "127.0.0.1", "country": "NL", "asn": 215294, "org": "Lumina"},
-        {"ip": "REDACTED", "country": "", "asn": 215294, "org": "Lumina"},
-        {"ip": "REDACTED", "country": "NL", "asn": None, "org": ""},
+        {"ip": "127.0.0.1", "country": "NL", "asn": 64512, "org": "Example Residential ISP"},
+        {"ip": "93.184.216.64", "country": "", "asn": 64512, "org": "Example Residential ISP"},
+        {"ip": "93.184.216.64", "country": "NL", "asn": None, "org": ""},
     ):
         with pytest.raises(ps.EgressSafetyError):
             ps._evaluate_egress_identity(bad_identity)

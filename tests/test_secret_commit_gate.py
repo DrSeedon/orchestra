@@ -66,7 +66,7 @@ EVASIONS = {
 # Реальные файлы репозитория, где те же формы написаны НАМЕРЕННО.
 MENTIONS = (
     "tests/test_secret_mask.py",
-    ".orchestra/tasks/315/acceptance/fixtures/t5_recovery_records.json",
+    "tests/fixtures/t5_recovery_records.json",
     "CLAUDE.md",
     ".orchestra/kb/runtimes.md",
     "app/runtime_history.py",
@@ -175,7 +175,7 @@ def test_hook_blocks_commit_of_a_secret(scratch_repo):
 def test_hook_lets_a_mention_through(scratch_repo):
     """То же плечо наоборот: правило и фикстура с теми же формами коммитятся."""
     (scratch_repo / "rules.md").write_text(
-        (REPO / ".orchestra/tasks/315/acceptance/fixtures/t5_recovery_records.json").read_text()
+        (REPO / "tests/fixtures/t5_recovery_records.json").read_text()
         + "\nФормы: `y0_`, `sk-or-v1-`, `gh[pousr]_`, `AIza`, `ya29.`, `Bearer <25+>`\n"
     )
     _git(scratch_repo, "add", "rules.md", check=True)

@@ -14,8 +14,6 @@ from tests.test_antigravity_acp import stand, turn, end, USER, wait_prompt
 from app.events import InjectedMessage
 from tests.test_antigravity_acp_r2 import real_session
 
-EVIDENCE = Path(__file__).resolve().parents[1] / ".orchestra/tasks/agy-acp-safe-20261116/submission"
-
 
 @pytest_asyncio.fixture
 async def http_stand(real_session, monkeypatch):
@@ -184,7 +182,7 @@ async def test_lost_post_write_confirmation_is_unknown_and_duplicate_never_repla
     assert json.loads(row["error_json"])["outcome_unknown"] is True
     assert (await client.post(url,json=body)).json()["delivery_state"]=="DELIVERY_UNKNOWN"
     assert Counter(r["method"] for r in stand.trace())["session/prompt"]==1
-    (EVIDENCE/"unknown-post-write.json").write_text(json.dumps({
+    (stand.evidence/"unknown-post-write.json").write_text(json.dumps({
         "receipt_state":row["state"],"error":json.loads(row["error_json"]),
         "methods":dict(Counter(r["method"] for r in stand.trace()))},indent=2))
 

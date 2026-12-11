@@ -42,5 +42,10 @@ media/
 # Secret artifacts of tasks (V-1014): a plain folder, never published; re-ignored after the `!.orchestra/**` above
 .orchestra/private
 
+# Task evidence and live host orchestrator scratchpad (owner decision 2026-12-11):
+# local-only runtime state, never tracked in the public repository; re-ignored after `!.orchestra/**`.
+.orchestra/tasks/
+.orchestra/workers/Orchestra-orchestrator.md
+
 # Candidate uses a read-only link to the existing dependency environment.
 .venv

@@ -13,8 +13,6 @@ from tests.test_antigravity_acp import stand, turn, end, USER
 from app.events import MessageProvenance
 from app.session import AgentSession, AgentStatus
 
-EVIDENCE = Path(__file__).resolve().parents[1] / ".orchestra/tasks/agy-acp-safe-20261116/r2"
-
 
 @pytest_asyncio.fixture
 async def real_session(stand, monkeypatch, tmp_path):
@@ -77,7 +75,7 @@ async def test_real_compact_ack_lifecycle_context_receipt_and_rollback(stand, re
     assert methods["spawn"] == methods["initialize"] == methods["authenticate"] == 1
     assert methods["session/prompt"] == 3 and methods["session/new"] == 2
     assert sum(r["method"] == "prompt_end" for r in stand.trace()) == 3
-    (EVIDENCE / ("real-compact-"+mode+".json")).write_text(json.dumps({
+    (stand.evidence / ("real-compact-"+mode+".json")).write_text(json.dumps({
         "result":result, "context":s._last_context, "last_turn_ok":s._last_turn_ok,
         "methods":dict(methods), "listener_done":s._listen_task is None or s._listen_task.done(),
         "real_ensure_backend":True, "real_event_loop":True}, ensure_ascii=False, indent=2))
@@ -178,7 +176,7 @@ async def test_real_http_receipts_interrupt_and_compact(stand, real_session, mon
             if s._listen_task: await s._listen_task
             methods = Counter(r["method"] for r in stand.trace())
             assert methods["spawn"] == 1 and methods["session/prompt"] == 4 and methods["session/cancel"] == 1
-            (EVIDENCE/"http-receipts-interrupt-compact.json").write_text(json.dumps({
+            (stand.evidence/"http-receipts-interrupt-compact.json").write_text(json.dumps({
                 "receipt":status.json(), "repeat_status":repeat.status_code, "interrupt":interrupted.json(),
                 "compact":compact.json(), "methods":dict(methods), "actual_session_manager":True,
                 "actual_ensure_backend":True, "actual_event_loop":True},ensure_ascii=False,indent=2))

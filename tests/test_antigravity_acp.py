@@ -24,7 +24,6 @@ from app.events import InjectedMessage, MessageProvenance
 from app.runtime_registry import RuntimeReadinessContext
 
 ROOT = Path(__file__).resolve().parents[1]
-EVIDENCE = ROOT / ".orchestra/tasks/agy-acp-safe-20261116"
 FAKE = ROOT / "tests/acp_mock/fake_agy_acp.py"
 USER = MessageProvenance("user", ("owner",))
 
@@ -70,11 +69,16 @@ async def stand(tmp_path, monkeypatch, request):
     def trace():
         return [json.loads(row) for row in trace_file.read_text().splitlines()] if trace_file.exists() else []
 
-    yield SimpleNamespace(home=home, trace=trace, backend=backend, egress=egress)
+    evidence_dir = (
+        Path(os.environ["ORCHESTRA_ACP_EVIDENCE_DIR"])
+        if os.environ.get("ORCHESTRA_ACP_EVIDENCE_DIR")
+        else tmp_path / "evidence"
+    )
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    yield SimpleNamespace(home=home, trace=trace, backend=backend, egress=egress, evidence=evidence_dir)
     await acp.shutdown_profiles()
     assert not list(home.rglob("*token*")), "no token copies may be created"
-    EVIDENCE.mkdir(parents=True, exist_ok=True)
-    with (EVIDENCE / "mock-counters.jsonl").open("a") as f:
+    with (evidence_dir / "mock-counters.jsonl").open("a") as f:
         f.write(json.dumps({"test": request.node.name, "methods": dict(Counter(r["method"] for r in trace())),
                            "pids": sorted({r["pid"] for r in trace()}), "token_files": 0}) + "\n")
 
@@ -524,7 +528,7 @@ async def test_loopback_http_and_real_orchestra_sse_smoke(stand, monkeypatch):
             assert len(stand.trace()) == before
         assert any("http-sse" in f.get("content", "") for f in frames)
         assert Counter(r["method"] for r in stand.trace())["spawn"] == 1
-        (EVIDENCE / "http-sse-smoke.json").write_text(json.dumps({
+        (stand.evidence / "http-sse-smoke.json").write_text(json.dumps({
             "url": "http://127.0.0.1:18889", "database": str(db.DB_PATH),
             "imported_app": str(__import__("app").__path__[0]),
             "passive_http_polls": 15, "spawn_before_prompt": 0,

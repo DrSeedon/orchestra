@@ -6,7 +6,7 @@
 
 | # | Категория | Что внутри | Примеры из нашей экосистемы |
 |---|---|---|---|
-| 1 | **Library & API reference** | Края SDK/CLI, частые ошибки, сниппеты в `references/` | `skillcache`, `mcp-builder`, `edo-1c` |
+| 1 | **Library & API reference** | Края SDK/CLI, частые ошибки, сниппеты в `references/` | `skillcache`, `mcp-builder`, `video-artifact` |
 | 2 | **Product verification ★** | Playwright/HTTP/ассерты состояния, скриншоты/видео проверки | `product-verify`, `game-ui-art-gate`, `webapp-testing` |
 | 3 | **Data fetching & analysis** | Источники, канонические поля, хелперы с граблями в docstring | `direct-reports`, `tg-metrics-charts`, `research-sources` |
 | 4 | **Business process & automation** | Повторяемый SOP + лог прошлых запусков (`*.log`/`state.json`) | `content-factory`, `tender-apply`, `dream-queue` |
@@ -14,7 +14,7 @@
 | 6 | **Code quality & review** | Детерминированные чеки, adversarial review, стиль | `skill-craft`, `self-analysis`, `game-full-roast` |
 | 7 | **CI/CD & deployment** | Сборка → smoke → деплой → откат | `vps-deploy`, `google-play-publish`, `deploy-client` |
 | 8 | **Runbooks** | Симптом → инструменты диагностики → структурированный отчёт | `ops-runbook` |
-| 9 | **Infrastructure operations** | Рутина инфры с обязательными подтверждениями и гардами | `laptop-access`, `orchestra-agents`, `careful`, `freeze` |
+| 9 | **Infrastructure operations** | Рутина инфры с обязательными подтверждениями и гардами | `vps-deploy`, `orchestra-agents`, `careful`, `freeze` |
 
 ## 2. Шаблон нового `SKILL.md`
 

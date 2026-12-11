@@ -23,7 +23,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 STAND = Path('/tmp/orchestra-live-stand-20261117')
-SOURCE = Path('/home/kesha/orchestra/.orchestra/tasks/katya-nl-pro-probe-20261116/sandbox_home')
+SOURCE = Path(os.environ.get('AGY_LIVE_STAND_SOURCE', str(ROOT / '.orchestra/private/agy-live-stand-source')))
 PERSIST = SOURCE.parent/'acp_stand_profile'
 PROFILE_FILES = ('.config/antigravity/credential-user-scope','.gemini/config/config.json',
     '.gemini/antigravity-cli/antigravity-oauth-token','.gemini/antigravity-cli/installation_id',
@@ -528,7 +528,12 @@ def main():
         # Explicit authorized preflight: proxy identity only, no model/auth request.
         ip=json.loads(run(['curl','-sS','--max-time','5','-x','http://127.0.0.1:18080','https://ipinfo.io/json']))
         REPORT['proxy']={k:ip.get(k) for k in ('ip','country','org','city')}
-        assert ip['ip']=='REDACTED' and ip['country']=='NL' and 'REDACTED' in ip['org']
+        expected_ip = os.environ.get('EXPECTED_PROXY_IP', '').strip()
+        expected_country = os.environ.get('EXPECTED_PROXY_COUNTRY', 'NL').strip().upper()
+        expected_asn = os.environ.get('EXPECTED_PROXY_ASN', '').strip()
+        assert ip.get('ip') and (not expected_ip or ip['ip'] == expected_ip)
+        assert (ip.get('country') or '').upper() == expected_country
+        assert not expected_asn or expected_asn in (ip.get('org') or '')
         REPORT['nft_before']=nft_counter();event('safety_preflight_pass',proxy=REPORT['proxy'],nft_before=REPORT['nft_before'])
         sys.addaudithook(audit)
         asyncio.run(exercise(quota))

@@ -969,9 +969,9 @@ class TestInjectSkillsRealCopy:
     def test_copies_pipeline_skills_to_worktree(self, tmp_path):
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
-        # laptop-access + html-artifacts are both real files in prompts/skills/
-        inject_skills_to_worktree(["laptop-access", "html-artifacts"], str(wt))
-        for name in ("laptop-access", "html-artifacts"):
+        # vps-deploy + html-artifacts are both real files in prompts/skills/
+        inject_skills_to_worktree(["vps-deploy", "html-artifacts"], str(wt))
+        for name in ("vps-deploy", "html-artifacts"):
             assert (wt / ".claude" / "skills" / name / "SKILL.md").is_file(), \
                 f"{name} not injected into worktree"
 
@@ -982,13 +982,13 @@ class TestInjectSkillsRealCopy:
         import subprocess
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
-        own = wt / ".claude" / "skills" / "laptop-access" / "SKILL.md"
+        own = wt / ".claude" / "skills" / "vps-deploy" / "SKILL.md"
         own.parent.mkdir(parents=True)
         own.write_text("# repo's own skill\n")
         subprocess.run(["git", "add", "-A"], cwd=wt, capture_output=True, check=True)
         subprocess.run(["git", "commit", "-m", "skill"], cwd=wt, capture_output=True, check=True)
 
-        inject_skills_to_worktree(["laptop-access", "html-artifacts"], str(wt))
+        inject_skills_to_worktree(["vps-deploy", "html-artifacts"], str(wt))
 
         assert own.read_text() == "# repo's own skill\n"
         # untracked skills are still injected — only the repo's own file is off limits
@@ -1011,18 +1011,18 @@ class TestRefreshSkills:
     The destination may be the user's real working repository, hence the safety assertions.
     """
 
-    def _source(self, name="laptop-access"):
+    def _source(self, name="vps-deploy"):
         from app.prompting import _SKILLS_DIR
         return _SKILLS_DIR / f"{name}.md"
 
     def test_stale_copy_is_refreshed(self, tmp_path):
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
-        dest = wt / ".claude" / "skills" / "laptop-access" / "SKILL.md"
+        dest = wt / ".claude" / "skills" / "vps-deploy" / "SKILL.md"
         dest.parent.mkdir(parents=True)
         dest.write_text("# ancient version from spawn day\n")
 
-        written = inject_skills_to_worktree(["laptop-access"], str(wt))
+        written = inject_skills_to_worktree(["vps-deploy"], str(wt))
 
         assert dest.read_bytes() == self._source().read_bytes()
         assert written == 1
@@ -1188,11 +1188,11 @@ class TestRefreshSkills:
         under a running CLI for no reason."""
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
-        inject_skills_to_worktree(["laptop-access"], str(wt))
-        dest = wt / ".claude" / "skills" / "laptop-access" / "SKILL.md"
+        inject_skills_to_worktree(["vps-deploy"], str(wt))
+        dest = wt / ".claude" / "skills" / "vps-deploy" / "SKILL.md"
         before_mtime = dest.stat().st_mtime_ns
 
-        written = inject_skills_to_worktree(["laptop-access"], str(wt))
+        written = inject_skills_to_worktree(["vps-deploy"], str(wt))
 
         assert written == 0
         assert dest.stat().st_mtime_ns == before_mtime
@@ -1203,13 +1203,13 @@ class TestRefreshSkills:
         import subprocess
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
-        own = wt / ".claude" / "skills" / "laptop-access" / "SKILL.md"
+        own = wt / ".claude" / "skills" / "vps-deploy" / "SKILL.md"
         own.parent.mkdir(parents=True)
         own.write_text("# repo's own skill\n")
         subprocess.run(["git", "add", "-Af"], cwd=wt, capture_output=True, check=True)
         subprocess.run(["git", "commit", "-m", "own skill"], cwd=wt, capture_output=True, check=True)
 
-        inject_skills_to_worktree(["laptop-access", "html-artifacts"], str(wt))
+        inject_skills_to_worktree(["vps-deploy", "html-artifacts"], str(wt))
 
         assert own.read_text() == "# repo's own skill\n"
         assert (wt / ".claude" / "skills" / "html-artifacts" / "SKILL.md").read_bytes() \
@@ -1223,7 +1223,7 @@ class TestRefreshSkills:
         wt = _git_repo(tmp_path)
         assert not (wt / ".gitignore").exists()
 
-        inject_skills_to_worktree(["laptop-access"], str(wt))
+        inject_skills_to_worktree(["vps-deploy"], str(wt))
 
         status = subprocess.run(
             ["git", "status", "--short"], cwd=wt, capture_output=True, text=True,
@@ -1248,7 +1248,7 @@ class TestRefreshSkills:
         plain = tmp_path / "not-a-repo"
         plain.mkdir()
 
-        assert inject_skills_to_worktree(["laptop-access"], str(plain)) == 0
+        assert inject_skills_to_worktree(["vps-deploy"], str(plain)) == 0
         assert not (plain / ".claude").exists()
 
 
@@ -1259,7 +1259,7 @@ class TestCodexSkillHome:
     which is why `home_dir` is a parameter rather than a second copy of the function.
     """
 
-    def _source(self, name="laptop-access"):
+    def _source(self, name="vps-deploy"):
         from app.prompting import _SKILLS_DIR
         return _SKILLS_DIR / f"{name}.md"
 
@@ -1267,9 +1267,9 @@ class TestCodexSkillHome:
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
 
-        assert inject_skills_to_worktree(["laptop-access"], str(wt), ".codex") == 1
+        assert inject_skills_to_worktree(["vps-deploy"], str(wt), ".codex") == 1
 
-        assert (wt / ".codex" / "skills" / "laptop-access" / "SKILL.md").read_bytes() \
+        assert (wt / ".codex" / "skills" / "vps-deploy" / "SKILL.md").read_bytes() \
             == self._source().read_bytes()
         assert not (wt / ".claude").exists(), "codex injection must not touch the Claude dir"
 
@@ -1278,9 +1278,9 @@ class TestCodexSkillHome:
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
 
-        inject_skills_to_worktree(["laptop-access"], str(wt))
+        inject_skills_to_worktree(["vps-deploy"], str(wt))
 
-        assert (wt / ".claude" / "skills" / "laptop-access" / "SKILL.md").is_file()
+        assert (wt / ".claude" / "skills" / "vps-deploy" / "SKILL.md").is_file()
         assert not (wt / ".codex").exists()
 
     def test_tracked_codex_skill_not_overwritten(self, tmp_path):
@@ -1289,13 +1289,13 @@ class TestCodexSkillHome:
         import subprocess
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
-        own = wt / ".codex" / "skills" / "laptop-access" / "SKILL.md"
+        own = wt / ".codex" / "skills" / "vps-deploy" / "SKILL.md"
         own.parent.mkdir(parents=True)
         own.write_text("# repo's own codex skill\n")
         subprocess.run(["git", "add", "-Af"], cwd=wt, capture_output=True, check=True)
         subprocess.run(["git", "commit", "-m", "own"], cwd=wt, capture_output=True, check=True)
 
-        inject_skills_to_worktree(["laptop-access", "html-artifacts"], str(wt), ".codex")
+        inject_skills_to_worktree(["vps-deploy", "html-artifacts"], str(wt), ".codex")
 
         assert own.read_text() == "# repo's own codex skill\n"
         assert (wt / ".codex" / "skills" / "html-artifacts" / "SKILL.md").is_file()
@@ -1307,7 +1307,7 @@ class TestCodexSkillHome:
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
 
-        inject_skills_to_worktree(["laptop-access"], str(wt), ".codex")
+        inject_skills_to_worktree(["vps-deploy"], str(wt), ".codex")
 
         status = subprocess.run(
             ["git", "status", "--short"], cwd=wt, capture_output=True, text=True,
@@ -1333,13 +1333,13 @@ class TestCodexSkillHome:
 
         with caplog.at_level(logging.WARNING, logger="app.prompting"):
             written = inject_skills_to_worktree(
-                ["laptop-access", "html-artifacts"], str(wt), ".codex",
+                ["vps-deploy", "html-artifacts"], str(wt), ".codex",
             )
 
         assert written == 0
         assert (wt / ".codex").read_text() == "", "the repo's own file must be untouched"
         report = inject_skills_to_worktree_report(
-            ["laptop-access"], str(wt), ".codex",
+            ["vps-deploy"], str(wt), ".codex",
         )
         assert report.home_path_is_file is True
         assert report.home_path_tracked is True
@@ -1355,7 +1355,7 @@ class TestCodexSkillHome:
         from app.prompting import inject_skills_to_worktree
         wt = _git_repo(tmp_path)
 
-        inject_skills_to_worktree(["laptop-access"], str(wt), ".codex")
+        inject_skills_to_worktree(["vps-deploy"], str(wt), ".codex")
 
         exclude = (wt / ".git" / "info" / "exclude").read_text()
         assert ".codex/" in exclude

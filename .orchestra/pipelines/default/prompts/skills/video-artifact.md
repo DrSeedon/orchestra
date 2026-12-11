@@ -88,7 +88,7 @@ when chosen with `--tts-engine` (see "Local engines" below), and their stress ru
 ## Execution environment
 
 - On Orchestra VPS use the repository build procedure below.
-- For a Hub production context consult [the Hub production notes](references/hub-production.md) before choosing an engine. Resource limits take precedence over historical benchmark job counts in examples.
+- For a remote/hub production context consult your local host production notes (kept outside the public repository) before choosing an engine. Resource limits take precedence over historical benchmark job counts in examples.
 
 ## Paper style (default)
 

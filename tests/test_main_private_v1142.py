@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 import subprocess
 from unittest.mock import AsyncMock
 
@@ -48,18 +49,23 @@ def test_old_behavior_negation_exposes_private(tmp_path):
     assert "?? .orchestra/private/" in _git(repo, "status", "--short")
 
 
-def test_main_private_ignored_and_public_tasks_trackable(tmp_path):
+def test_main_private_ignored_and_repo_tasks_gitignored(tmp_path):
     repo = _repo(tmp_path / "p")
     assert private_folder.ensure_main_private(repo) == repo / ".orchestra" / "private"
     _write_private(repo)
-    task = repo / ".orchestra" / "tasks" / "V-1" / "report.md"
-    task.parent.mkdir(parents=True)
-    task.write_text("public\n")
+    kb_note = repo / ".orchestra" / "kb" / "public.md"
+    kb_note.write_text("public\n")
     status = _git(repo, "status", "--short", "--untracked-files=all")
     assert "private" not in status
-    assert "tasks/V-1/report.md" in status
-    assert _git(repo, "check-ignore", ".orchestra/tasks/V-1/report.md", check=False) == ""
+    assert "kb/public.md" in status
+    assert _git(repo, "check-ignore", ".orchestra/kb/public.md", check=False) == ""
     assert (repo / ".gitignore").read_text() == NEGATION
+
+    # Owner decision 2026-12-11: public Orchestra repo gitignores .orchestra/tasks/
+    # and live host orchestrator scratchpad .orchestra/workers/Orchestra-orchestrator.md.
+    orchestra_root = Path(__file__).resolve().parents[1]
+    assert _git(orchestra_root, "check-ignore", "--no-index", ".orchestra/tasks/V-1/report.md", check=False) != ""
+    assert _git(orchestra_root, "check-ignore", "--no-index", ".orchestra/workers/Orchestra-orchestrator.md", check=False) != ""
 
 
 def test_linked_worker_still_shares_main_folder(tmp_path):

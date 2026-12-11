@@ -99,14 +99,15 @@ def test_three_account_pool_round_trip_and_single_compatibility(private_auth):
     assert list(private_auth.parent.iterdir()) == [private_auth]
 
 
-def test_disabled_accounts_are_excluded_from_active_pool(private_auth):
-    excluded = {**AUTH, "expected_email": "REDACTED@GMAIL.COM"}
+def test_disabled_accounts_are_excluded_from_active_pool(private_auth, monkeypatch):
+    monkeypatch.setenv("GEMINI_WEB_DISABLED_EMAILS", "disabled-env@example.invalid")
+    excluded = {**AUTH, "expected_email": "DISABLED-ENV@EXAMPLE.INVALID"}
     disabled = {**POOL["accounts"][0], "disabled": True}
-    katya = {**POOL["accounts"][1], "expected_email": "REDACTED.ks@gmail.com", "disabled": False}
-    maxim = {**POOL["accounts"][2], "expected_email": "REDACTED@gmail.com"}
-    auth.write_auth({"accounts": [AUTH, excluded, disabled, katya, maxim]})
-    assert "REDACTED@gmail.com" in auth.DISABLED_ACCOUNT_EMAILS
-    assert auth.read_accounts(private_auth) == [AUTH, katya, maxim]
+    member_a = {**POOL["accounts"][1], "expected_email": "member-a@example.invalid", "disabled": False}
+    member_b = {**POOL["accounts"][2], "expected_email": "member-b@example.invalid"}
+    auth.write_auth({"accounts": [AUTH, excluded, disabled, member_a, member_b]})
+    assert "disabled-env@example.invalid" in auth.disabled_account_emails()
+    assert auth.read_accounts(private_auth) == [AUTH, member_a, member_b]
     assert auth.read_auth()["accounts"][2]["disabled"] is True
 
 

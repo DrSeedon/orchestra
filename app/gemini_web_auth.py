@@ -21,12 +21,15 @@ MODELS = {
     "gemini-argon": "4 Argon", "gemini-pro": "3.1 Pro",
     "gemini-flash": "3.8 Flash", "gemini-flash-lite": "3.5 Flash-Lite",
 }
-# Disabled per owner request (REDACTED commented out / excluded from active pool):
-# "REDACTED@gmail.com"
-DISABLED_ACCOUNT_EMAILS = frozenset({
-    "REDACTED@gmail.com",
-})
+# Optional static exclusions; host-specific exclusions come from GEMINI_WEB_DISABLED_EMAILS.
+DISABLED_ACCOUNT_EMAILS: frozenset[str] = frozenset()
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def disabled_account_emails() -> frozenset[str]:
+    raw = os.environ.get("GEMINI_WEB_DISABLED_EMAILS", "")
+    from_env = {item.strip().lower() for item in re.split(r"[\s,;]+", raw) if item.strip()}
+    return DISABLED_ACCOUNT_EMAILS | frozenset(from_env)
 
 
 def auth_path() -> Path:
@@ -112,8 +115,9 @@ def read_auth(path: Path | None = None) -> dict:
 def read_accounts(path: Path | None = None) -> list[dict]:
     payload = read_auth(path)
     accounts = payload["accounts"] if "accounts" in payload else [payload]
+    excluded = disabled_account_emails()
     return [account for account in accounts
-            if account.get("expected_email", "").lower() not in DISABLED_ACCOUNT_EMAILS
+            if account.get("expected_email", "").lower() not in excluded
             and account.get("disabled") is not True]
 
 

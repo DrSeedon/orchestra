@@ -6331,20 +6331,20 @@ class TestSubOrchestratorNoTgTopics:
 
         async def fake_delete_forum_topic(*, chat_id, message_thread_id):
             deleted_threads.append(message_thread_id)
-            if message_thread_id == 201426:
+            if message_thread_id == 1005:
                 raise RuntimeError("Bad Request: TOPIC_ID_INVALID")
 
         tb.bot = AsyncMock()
         tb.bot.delete_forum_topic.side_effect = fake_delete_forum_topic
         tb.bot.create_forum_topic.return_value = SimpleNamespace(message_thread_id=999001)
-        tb.config["group_id"] = REDACTED
+        tb.config["group_id"] = -1001234567890
         tb.config["topics"] = {
-            "Orchestra-orchestrator": 82134,
-            "myata": 307671,
-            "orchestra-cto": 314619,
-            "producer-yama": 315198,
-            "bench-master": 201426,
-            "ai-table-lead": 147266,
+            "Orchestra-orchestrator": 1001,
+            "myata": 1002,
+            "orchestra-cto": 1003,
+            "producer-yama": 1004,
+            "bench-master": 1005,
+            "ai-table-lead": 1006,
         }
         tb.config["topic_names"] = {
             "Orchestra-orchestrator": "Orchestra",
@@ -6362,22 +6362,22 @@ class TestSubOrchestratorNoTgTopics:
         # Simulate an active leftover stream for orchestra-cto before reconciliation
         blocker = asyncio.Event()
         old_sub_task = asyncio.create_task(blocker.wait())
-        tb._stream_tasks[("orchestra-cto", 314619)] = old_sub_task
+        tb._stream_tasks[("orchestra-cto", 1003)] = old_sub_task
 
         await tb.ensure_topics()
 
         assert old_sub_task.cancelled()
         # Sub-orchestrators with tg_topic=0 (active + archived) were deleted via Bot API and removed from config
-        assert set(deleted_threads) == {314619, 315198, 201426}
+        assert set(deleted_threads) == {1003, 1004, 1005}
         assert "orchestra-cto" not in tb.config["topics"]
         assert "producer-yama" not in tb.config["topics"]
         assert "bench-master" not in tb.config["topics"]
         assert "producer-fresh" not in tb.config["topics"]
         # Root orchestrators, manual tg_topic=1 worker, and tg_topic=1 archived session stay untouched
-        assert tb.config["topics"]["Orchestra-orchestrator"] == 82134
+        assert tb.config["topics"]["Orchestra-orchestrator"] == 1001
         assert tb.config["topics"]["new-root-orch"] == 999001
-        assert tb.config["topics"]["myata"] == 307671
-        assert tb.config["topics"]["ai-table-lead"] == 147266
+        assert tb.config["topics"]["myata"] == 1002
+        assert tb.config["topics"]["ai-table-lead"] == 1006
         # Only the missing root orchestrator got a new forum topic (never producer-fresh)
         assert tb.bot.create_forum_topic.await_count == 1
         assert tb.bot.create_forum_topic.await_args.kwargs["name"] == "new-root-orch"
