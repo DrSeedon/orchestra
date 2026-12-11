@@ -72,6 +72,12 @@ _CATALOG_SANDBOX = Path(tempfile.mkdtemp(prefix="orchestra-test-catalog-"))
 os.environ["ORCHESTRA_PROJECT_CATALOG"] = str(_CATALOG_SANDBOX / "projects.yaml")
 os.environ["ORCHESTRA_PROJECT_CATALOG_ROOT"] = str(_CATALOG_SANDBOX / "scopes")
 
+# Isolated Claude profiles are untracked operator config (`data/claude_profiles.json`),
+# registered into the model registry at import time. A test run must never pick up the
+# operator's real profiles; tests opt in with their own synthetic file. Missing = 0 profiles.
+os.environ["ORCHESTRA_CLAUDE_PROFILES_FILE"] = str(_CATALOG_SANDBOX / "claude_profiles.json")
+os.environ.pop("ORCHESTRA_DISABLED_CLAUDE_PROFILES", None)
+
 
 def _sqlite_file_path(database, *, uri=False):
     try:

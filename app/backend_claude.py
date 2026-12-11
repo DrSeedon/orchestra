@@ -1105,6 +1105,8 @@ class ClaudeBackend:
     # Class-level defaults so disconnect() / helpers work on a backend built without __init__.
     _append_prompt_path: Path | None = None
     _runner_socket_override: str | Path | None = None
+    _profile_spec = None
+    _catalog_model: str = ""
 
     def __init__(self, model: str, cwd: str, system_prompt: str = "",
                  resume_session_id: str | None = None,
@@ -1123,6 +1125,26 @@ class ClaudeBackend:
         if self._relay_spec:
             effort = relay_effort(model, effort)
             model = relay_underlying_model(model)
+        # Catalog identity (context window, prices, profile boundary); `self.model` is
+        # what the CLI receives. They differ only for isolated Claude profiles.
+        self._catalog_model = model
+        self._profile_spec = None
+        if not self._relay_spec:
+            from app.models import claude_profile_for_model
+
+            profile_id = claude_profile_for_model(model)
+            if profile_id:
+                from app.claude_profiles import ensure_isolated_config_dir, require_claude_profile
+                from app.models import get_model_spec, resolve_model
+
+                self._catalog_model = resolve_model(model)
+                spec = get_model_spec(self._catalog_model)
+                if spec.claude_profile != profile_id or not spec.underlying_model:
+                    raise ValueError(f"model {model!r} is not a registered isolated Claude profile model")
+                self._profile_spec = require_claude_profile(profile_id)
+                model = spec.underlying_model
+                # Fixed at process spawn: never the personal ~/.claude, always 0700.
+                config_dir = str(ensure_isolated_config_dir(self._profile_spec))
         self.model = model
         self.cwd = cwd
         self.system_prompt = system_prompt
@@ -1206,24 +1228,45 @@ class ClaudeBackend:
 
     async def retarget_model(self, model: str) -> None:
         """Switch the persistent SDK conversation at a native turn boundary."""
+        from app.models import claude_profile_for_model
+
+        catalog_model = model
+        current_profile = self._profile_spec.profile_id if self._profile_spec else None
+        # CLAUDE_CONFIG_DIR and the proxy are fixed at spawn: a profile boundary can
+        # never be crossed in place (the session layer starts a fresh runtime instead).
+        if claude_profile_for_model(model) != current_profile:
+            raise RuntimeError("cannot retarget a Claude process across isolated profile boundaries")
         if self._relay_spec:
             from app.hub_relay import relay_underlying_model
             model = relay_underlying_model(model)
+        elif self._profile_spec is not None:
+            from app.models import get_model_spec, resolve_model
+
+            catalog_model = resolve_model(model)
+            model = get_model_spec(catalog_model).underlying_model or model
 
         if self._client is None:
             raise RuntimeError("Claude backend is not connected")
         await self._client.set_model(model)
         self.model = model
+        self._catalog_model = catalog_model
         # Keep the inspectable launch options aligned with the live control-protocol state.
         self._client.options.model = model
 
+    def _window_model_id(self) -> str:
+        from app.models import resolve_model
+
+        if self._profile_spec is not None:
+            return self._catalog_model
+        return resolve_model(self.model) if self._relay_spec else self.model
+
     def build_handoff_manifest(self, prepared, *, validation_profile: bool):
-        from app.models import get_model_spec, resolve_model
+        from app.models import get_model_spec
 
         return build_model_visible_manifest(
             runtime="claude",
             model=self.model,
-            effective_window=get_model_spec(resolve_model(self.model) if self._relay_spec else self.model).context_length,
+            effective_window=get_model_spec(self._window_model_id()).context_length,
             system_prompt=self.system_prompt,
             prepared=prepared,
             validation_profile=validation_profile,
@@ -1236,13 +1279,13 @@ class ClaudeBackend:
         )
 
     def handoff_expected_capabilities(self) -> dict:
-        from app.models import get_model_spec, resolve_model
+        from app.models import get_model_spec
 
         tool_material = self._expected_normal_tool_material()
         return {
             "runtime": "claude",
             "model": self.model,
-            "effective_window": get_model_spec(resolve_model(self.model) if self._relay_spec else self.model).context_length,
+            "effective_window": get_model_spec(self._window_model_id()).context_length,
             "cli_version": CLAUDE_CLI_HISTORY_VERSION,
             "sdk_version": CLAUDE_SDK_HISTORY_VERSION,
             "system_prompt_sha256": hashlib.sha256(
@@ -1593,11 +1636,17 @@ class ClaudeBackend:
 
         cli = self._relay_spec["binary_path"] if self._relay_spec else (shutil.which("claude") or os.environ.get("CLAUDE_CLI_PATH", "claude"))
         resume_id = self._session_id or self._resume_id
+        # Relay and isolated-profile CLIs get an explicit replacement environment:
+        # nothing from the orchestra.service environment (.env secrets, personal
+        # auth/proxy variables) is inherited.
+        replace_env = bool(self._relay_spec or self._profile_spec)
         if self._relay_spec:
             from app.hub_relay import relay_cli_env
 
             env = relay_cli_env("claude", self._relay_spec)
             Path(env["CLAUDE_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True, mode=0o700)
+        elif self._profile_spec is not None:
+            env = self._isolated_process_env()
         else:
             env = build_claude_sdk_env_overlay(config_dir=self._config_dir)
         use_runner = self._use_runner()
@@ -1605,7 +1654,7 @@ class ClaudeBackend:
         if not self._is_orchestrator and not use_runner:
             cli_path = str(Path(__file__).with_name("agent_cli_exec.py"))
             env["ORCHESTRA_AGENT_CLI"] = cli
-            if self._relay_spec:
+            if replace_env:
                 for name in ("ORCHESTRA_AGENT_CGROUP", "ORCHESTRA_AGENT_CGROUP_REQUIRED"):
                     if name in os.environ:
                         env[name] = os.environ[name]
@@ -1682,14 +1731,73 @@ class ClaudeBackend:
                 options=options,
                 cgroup_leaf=cgroup_leaf,
                 proc_key=self._mcp_config_key,
-                replace_env=bool(self._relay_spec),
+                replace_env=replace_env,
                 socket_path=self._runner_socket_override,
             )
-        if self._relay_spec:
+        if replace_env:
+            # Legacy path: the stock SDK transport merges os.environ; this transport
+            # launches (and version-probes) the CLI with options.env only.
             from app.claude_relay_transport import RelayClaudeSDKClient
 
             return RelayClaudeSDKClient(options=options)
         return ClaudeSDKClient(options=options)
+
+    def _isolated_process_env(self) -> dict[str, str]:
+        from app.provider_safety import build_isolated_claude_process_env
+
+        return build_isolated_claude_process_env(self._profile_spec)
+
+    def _egress_kwargs(self) -> dict:
+        """Keyword arguments for verify_provider_egress: empty for personal Claude."""
+        profile = self._profile_spec
+        if profile is None:
+            return {}
+        from app.claude_profiles import ClaudeProfileError, resolve_profile_proxy_url
+        from app.provider_safety import EgressSafetyError
+
+        try:
+            proxy_url = resolve_profile_proxy_url(profile)
+        except ClaudeProfileError as exc:
+            raise EgressSafetyError(f"claude-profile:{profile.profile_id}: {exc}") from exc
+        return {
+            "profile_id": profile.profile_id,
+            "proxy_url": proxy_url,
+            "expected_country": profile.expected_country,
+            "require_residential_proxy": profile.require_residential_proxy,
+        }
+
+    def _ban_kwargs(self) -> dict:
+        """Keyword arguments for classify_and_trip_if_banned: trip only the own latch."""
+        return {"profile_id": self._profile_spec.profile_id} if self._profile_spec is not None else {}
+
+    def _refresh_profile_spec(self) -> None:
+        """Re-read the profile at (re)connect: removal or invalidation fails closed."""
+        if self._profile_spec is None:
+            return
+        from app.claude_profiles import get_claude_profile
+        from app.provider_safety import ProviderDisabledError
+
+        current = get_claude_profile(self._profile_spec.profile_id)
+        if current is None:
+            raise ProviderDisabledError(
+                f"Isolated Claude profile 'claude-profile:{self._profile_spec.profile_id}' "
+                "is no longer configured; refusing launch"
+            )
+        if os.path.realpath(current.config_dir) != os.path.realpath(self._config_dir or ""):
+            raise ProviderDisabledError(
+                "Isolated Claude profile config_dir changed; start a new session"
+            )
+        self._profile_spec = current
+
+    async def _verify_egress(self) -> None:
+        from app.provider_safety import record_provider_activity, verify_provider_egress
+
+        if self._relay_spec:
+            return
+        await verify_provider_egress("claude", **self._egress_kwargs())
+        if self._profile_spec is None:
+            # Isolated profiles are not personal-subscription activity.
+            record_provider_activity("claude")
 
     async def _verify_pinned_versions(self) -> dict[str, str]:
         sdk_version = importlib.metadata.version("claude-agent-sdk")
@@ -1708,7 +1816,11 @@ class ClaudeBackend:
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=relay_cli_env("claude", self._relay_spec) if self._relay_spec else None,
+                env=(
+                    relay_cli_env("claude", self._relay_spec) if self._relay_spec
+                    else self._isolated_process_env() if self._profile_spec is not None
+                    else None
+                ),
                 **agent_process_options(self._is_orchestrator),
             )
         except OSError as error:
@@ -1795,23 +1907,20 @@ class ClaudeBackend:
                 raise
 
     async def _connect(self) -> None:
-        from app.provider_safety import (
-            classify_and_trip_if_banned,
-            record_provider_activity,
-            verify_provider_egress,
-        )
+        from app.provider_safety import classify_and_trip_if_banned
 
         self.resume_failed = False
         self._stderr_tail = ""
-        if not self._relay_spec:
-            await verify_provider_egress("claude")
-            record_provider_activity("claude")
+        self._refresh_profile_spec()
+        await self._verify_egress()
         try:
             await self._launch_client(verify_history=True)
         except asyncio.CancelledError:
             raise
         except BaseException as e:
-            classify_and_trip_if_banned("claude", payload=f"{err_text(e)}\n{self._stderr_tail}")
+            classify_and_trip_if_banned(
+                "claude", payload=f"{err_text(e)}\n{self._stderr_tail}", **self._ban_kwargs(),
+            )
             history_rejection = self._history_rejection(e)
             if history_rejection:
                 raise history_rejection from e
@@ -1873,13 +1982,9 @@ class ClaudeBackend:
             return False
 
     async def send(self, message: str) -> None:
-        from app.provider_safety import record_provider_activity, verify_provider_egress
-
         if not self._client:
             raise RuntimeError("ClaudeBackend not connected")
-        if not self._relay_spec:
-            await verify_provider_egress("claude")
-            record_provider_activity("claude")
+        await self._verify_egress()
         self._assistant_usage_by_message_id.clear()
         self._assistant_usage_incomplete = False
         await self._client.query(message)
@@ -1964,11 +2069,8 @@ class ClaudeBackend:
             await self._reconnect()
 
     async def _reconnect(self) -> None:
-        from app.provider_safety import record_provider_activity, verify_provider_egress
-
-        if not self._relay_spec:
-            await verify_provider_egress("claude")
-            record_provider_activity("claude")
+        self._refresh_profile_spec()
+        await self._verify_egress()
         try:
             await self._verify_history_versions()
         finally:
@@ -2253,7 +2355,9 @@ class ClaudeBackend:
             if is_err and err_list:
                 from app.provider_safety import classify_and_trip_if_banned
 
-                if classify_and_trip_if_banned("claude", payload=err_list) == "credentials":
+                if classify_and_trip_if_banned(
+                    "claude", payload=err_list, **self._ban_kwargs(),
+                ) == "credentials":
                     model_error = "credentials"
                     if "credentials" not in err_list:
                         err_list.append("credentials")

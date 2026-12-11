@@ -21,6 +21,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlparse
 
+from app.claude_profiles import (
+    ClaudeProfileError,
+    describe_proxy_url,
+    is_claude_profile_disabled,
+    sanitize_profile_env_overrides,
+    set_claude_profile_disabled,
+    validate_proxy_url,
+)
 from app.models import is_provider_disabled, normalize_provider_key, set_provider_disabled
 
 logger = logging.getLogger("orchestra.provider_safety")
@@ -71,6 +79,48 @@ SHELL_TOOL_EXCLUDED_PROXY_VARS: tuple[str, ...] = (
     "https_proxy",
     "all_proxy",
     "grpc_proxy",
+)
+
+# Claude Code's own proxy variables; worker Bash subshells must not inherit them either.
+CLAUDE_BASH_EXTRA_PROXY_VARS: tuple[str, ...] = (
+    "CLAUDE_CODE_HTTP_PROXY",
+    "CLAUDE_CODE_HTTPS_PROXY",
+)
+
+# Explicit anti-telemetry / remote-DNS flags for every subscription Claude CLI launch
+# (previously only present via host-level defaults and ~/.claude/settings.json, which an
+# isolated CLAUDE_CONFIG_DIR does not load).
+CLAUDE_PRIVACY_ENV: dict[str, str] = {
+    "DISABLE_NON_ESSENTIAL_MODEL_CALLS": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_ERROR_REPORTING": "1",
+    "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING": "1",
+    "CLAUDE_CODE_PROXY_RESOLVES_HOSTS": "1",
+    "DISABLE_GROWTHBOOK": "1",
+    "DO_NOT_TRACK": "1",
+    "DISABLE_BUG_COMMAND": "1",
+    "DISABLE_FEEDBACK_COMMAND": "1",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+    "CLAUDE_CODE_DISABLE_VITALS_EMITTER": "1",
+}
+
+# Ambient auth/billing variables blanked for every subscription Claude CLI launch so an
+# inherited token, API key or alternate endpoint can never select a different account.
+CLAUDE_BLANKED_AUTH_ENV: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ORCHESTRA_CLAUDE_CREDIT_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_SUBSCRIPTION_TYPE",
+)
+
+# The only operator variables an isolated Claude profile process inherits
+# (`replace_env=True`): no Orchestra `.env` secret ever reaches it.
+ISOLATED_CLAUDE_BASE_ENV_KEYS: tuple[str, ...] = (
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "LANG", "LC_ALL", "TZ",
 )
 
 BLOCKED_DATACENTER_ASNS: frozenset[int] = frozenset({
@@ -404,12 +454,16 @@ def has_recent_provider_activity(
     if last_ts > 0 and 0 <= (checked_at - last_ts) < window_seconds:
         return True
     try:
-        from app.models import get_model_runtime
+        from app.models import claude_profile_for_model, get_model_runtime
         from app.state import manager
 
         for session in list(manager.sessions.values()):
             status_val = getattr(getattr(session, "status", None), "value", None)
             if status_val != "running":
+                continue
+            # Isolated Claude profiles are separate accounts: their turns are not
+            # personal-subscription activity and must not trigger personal quota polling.
+            if claude_profile_for_model(getattr(session, "model", "")):
                 continue
             runtime = normalize_provider_key(get_model_runtime(getattr(session, "model", "")))
             if runtime == key:
@@ -579,22 +633,55 @@ def resolve_provider_proxy(
     return ""
 
 
+_CLAUDE_BASH_UNSET_LINE = (
+    "unset " + " ".join((*SHELL_TOOL_EXCLUDED_PROXY_VARS, *CLAUDE_BASH_EXTRA_PROXY_VARS)) + "\n"
+)
+
+
+def _write_managed_script(path: Path, content: str) -> str:
+    try:
+        if not path.is_file() or path.read_text(encoding="utf-8") != content:
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(content, encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        return str(path)
+    except OSError:
+        return ""
+
+
 def ensure_claude_bash_clean_script() -> str:
     """Write a tiny 0644 script sourced via CLAUDE_ENV_FILE so Claude's Bash tool drops proxy vars."""
     content = (
         "# Managed by Orchestra provider_safety: prevent worker Bash tools from burning residential proxy\n"
-        "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY GRPC_PROXY "
-        "http_proxy https_proxy all_proxy grpc_proxy\n"
+        + _CLAUDE_BASH_UNSET_LINE
     )
-    try:
-        if not _CLAUDE_BASH_CLEAN_SCRIPT.is_file() or _CLAUDE_BASH_CLEAN_SCRIPT.read_text(encoding="utf-8") != content:
-            tmp = _CLAUDE_BASH_CLEAN_SCRIPT.with_name(f".{_CLAUDE_BASH_CLEAN_SCRIPT.name}.{os.getpid()}.tmp")
-            tmp.write_text(content, encoding="utf-8")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, _CLAUDE_BASH_CLEAN_SCRIPT)
-        return str(_CLAUDE_BASH_CLEAN_SCRIPT)
-    except OSError:
-        return ""
+    return _write_managed_script(_CLAUDE_BASH_CLEAN_SCRIPT, content)
+
+
+def _claude_bash_env_file(operator_hook: str = "") -> str:
+    """CLAUDE_ENV_FILE value: the proxy-strip script, chained after a trusted operator hook.
+
+    `CLAUDE_ENV_FILE` holds a single path. When the trusted service environment already
+    names an operator hook, a chained script sources that hook first and then drops the
+    proxy variables, so neither behavior is lost.
+    """
+    base = ensure_claude_bash_clean_script()
+    hook = (operator_hook or "").strip()
+    if not base or not hook or hook == base or not os.path.isabs(hook):
+        return base
+    import hashlib
+    import shlex
+
+    digest = hashlib.sha256(hook.encode("utf-8")).hexdigest()[:12]
+    chained = _CLAUDE_BASH_CLEAN_SCRIPT.with_name(f"orchestra-claude-bash-clean-{digest}.sh")
+    quoted = shlex.quote(hook)
+    content = (
+        "# Managed by Orchestra provider_safety: operator hook, then residential-proxy strip\n"
+        f"if [ -r {quoted} ]; then . {quoted}; fi\n"
+        + _CLAUDE_BASH_UNSET_LINE
+    )
+    return _write_managed_script(chained, content) or base
 
 
 # Relay CLI children inherit only these operator runtime settings. Authenticated
@@ -678,50 +765,101 @@ def build_claude_sdk_env_overlay(
     base_env: Mapping[str, str] | None = None,
     *,
     config_dir: str | None = None,
+    proxy_url: str | None = None,
+    extra_safe_env: Mapping[str, object] | None = None,
 ) -> dict[str, str]:
     """Build the explicit `ClaudeAgentOptions.env` overlay dict.
 
     `claude-agent-sdk` merges `{**os.environ, **options.env}`, so clearing ambient
     API-key / proxy variables requires explicit empty-string overrides in `options.env`
     without copying unrelated host variables into `options.env`.
+
+    `proxy_url=None` resolves the provider proxy from the trusted environment; an
+    explicit string is validated fail-closed (empty string = no proxy, vars cleared).
+    `extra_safe_env` accepts locale/TZ keys only; anything else is stripped.
     """
     source_env = os.environ if base_env is None else base_env
-    proxy_url = resolve_provider_proxy("claude", source_env)
+    if proxy_url is None:
+        resolved_proxy = resolve_provider_proxy("claude", source_env)
+    else:
+        try:
+            resolved_proxy = validate_proxy_url(proxy_url)
+        except ClaudeProfileError as exc:
+            raise EgressSafetyError(f"claude: invalid explicit proxy URL ({exc})") from exc
     safe_no_proxy = sanitize_no_proxy(source_env.get("NO_PROXY") or source_env.get("no_proxy") or "")
 
     env: dict[str, str] = {}
-    if proxy_url:
+    if resolved_proxy:
         for var in PROXY_ENV_VARS:
-            env[var] = proxy_url
+            env[var] = resolved_proxy
         for var in NO_PROXY_ENV_VARS:
             env[var] = safe_no_proxy
     else:
         for var in PROXY_ENV_VARS:
-            if source_env.get(var):
+            if proxy_url is not None or source_env.get(var):
                 env[var] = ""
         if source_env.get("NO_PROXY") or source_env.get("no_proxy"):
             env["NO_PROXY"] = safe_no_proxy
             env["no_proxy"] = safe_no_proxy
+    # Claude Code's private proxy variables must never point anywhere else.
+    for var in CLAUDE_BASH_EXTRA_PROXY_VARS:
+        if proxy_url is not None or source_env.get(var):
+            env[var] = ""
 
-    env["DISABLE_NON_ESSENTIAL_MODEL_CALLS"] = "1"
-    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-    env["DISABLE_AUTOUPDATER"] = "1"
-    env["DISABLE_TELEMETRY"] = "1"
-    env["DISABLE_ERROR_REPORTING"] = "1"
-    env["CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"] = "1"
-    env["ORCHESTRA_CLAUDE_CREDIT_API_KEY"] = ""
-    env["ANTHROPIC_API_KEY"] = ""
-    if source_env.get("ANTHROPIC_AUTH_TOKEN"):
-        env["ANTHROPIC_AUTH_TOKEN"] = ""
-    if source_env.get("ANTHROPIC_BASE_URL"):
-        env["ANTHROPIC_BASE_URL"] = ""
-    bash_clean = ensure_claude_bash_clean_script()
-    if bash_clean and not source_env.get("CLAUDE_ENV_FILE"):
-        env["CLAUDE_ENV_FILE"] = bash_clean
+    env.update(sanitize_profile_env_overrides(extra_safe_env))
+    env.update(CLAUDE_PRIVACY_ENV)
+    for var in CLAUDE_BLANKED_AUTH_ENV:
+        env[var] = ""
+    bash_env_file = _claude_bash_env_file(str(source_env.get("CLAUDE_ENV_FILE") or ""))
+    if bash_env_file:
+        env["CLAUDE_ENV_FILE"] = bash_env_file
     if config_dir:
         env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(config_dir)
-    if proxy_url:
-        assert_safe_provider_env("claude", env, expected_proxy=proxy_url)
+    if resolved_proxy:
+        assert_safe_provider_env("claude", env, expected_proxy=resolved_proxy)
+    return env
+
+
+def build_isolated_claude_process_env(
+    profile,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Complete `replace_env=True` environment for an isolated Claude profile CLI.
+
+    Starts from ISOLATED_CLAUDE_BASE_ENV_KEYS only (no Orchestra `.env` secret, no
+    ambient proxy/auth variable), then the hardened SDK overlay pinned to the
+    profile's residential proxy and `CLAUDE_CONFIG_DIR`, then sanitized locale/TZ
+    overrides. Fails closed when the profile requires a proxy and none resolves.
+    """
+    from app.claude_profiles import ensure_isolated_config_dir, resolve_profile_proxy_url
+
+    source = os.environ if base_env is None else base_env
+    env = {key: str(source[key]) for key in ISOLATED_CLAUDE_BASE_ENV_KEYS if source.get(key)}
+    try:
+        proxy_url = resolve_profile_proxy_url(profile, env=source)
+    except ClaudeProfileError as exc:
+        raise EgressSafetyError(f"claude-profile:{profile.profile_id}: {exc}") from exc
+    if profile.require_residential_proxy and not proxy_url:
+        raise EgressSafetyError(
+            f"claude-profile:{profile.profile_id}: residential proxy is required but not configured "
+            f"(set proxy_url or {profile.proxy_env})"
+        )
+    config_dir = ensure_isolated_config_dir(profile)
+    overrides = sanitize_profile_env_overrides(profile.env_overrides)
+    env.update(build_claude_sdk_env_overlay(
+        env,
+        config_dir=str(config_dir),
+        proxy_url=proxy_url,
+        extra_safe_env=overrides,
+    ))
+    # Locale/TZ overrides from the profile win over the inherited operator locale.
+    env.update(overrides)
+    operator_hook = str(source.get("CLAUDE_ENV_FILE") or "")
+    if operator_hook:
+        chained = _claude_bash_env_file(operator_hook)
+        if chained:
+            env["CLAUDE_ENV_FILE"] = chained
     return env
 
 
@@ -770,7 +908,7 @@ async def _check_local_proxy_listener(
     host = parsed.hostname or ""
     port = parsed.port
     if not host or not port:
-        raise EgressSafetyError(f"Invalid proxy endpoint in {proxy_url!r}")
+        raise EgressSafetyError(f"Invalid proxy endpoint ({describe_proxy_url(proxy_url)})")
     try:
         await _probe_tcp_port(host, port, timeout)
     except Exception as exc:
@@ -916,23 +1054,73 @@ async def _probe_proxy_egress_identity(proxy_url: str) -> dict:
     )
 
 
+def _check_expected_country(result: dict, expected_country: str, label: str) -> dict:
+    """Country pin evaluated per call on the (shared) proxy identity; never cached."""
+    want = (expected_country or "").strip().upper()
+    if not want:
+        return result
+    got = str(result.get("country") or "").strip().upper()
+    if got != want:
+        raise EgressSafetyError(
+            f"{label}: residential proxy exit country {got or '?'!r} does not match "
+            f"expected_country {want!r}"
+        )
+    return result
+
+
 async def verify_provider_egress(
     provider: str,
     *,
     env: Mapping[str, str] | None = None,
     enforce_in_tests: bool = False,
+    proxy_url: str | None = None,
+    profile_id: str | None = None,
+    expected_country: str | None = None,
+    require_residential_proxy: bool = False,
 ) -> dict:
     """Fail-Closed preflight before launching or sending to a subscription OAuth provider.
 
     - Zero background timers: runs only on real demand.
     - Always checks disabled latch (`0 bytes`) and local TCP proxy listener (`<2ms`, `0 bytes` upstream).
     - Singleflight caches verified exit IP/ASN for `ORCHESTRA_EGRESS_VERIFY_TTL_SECONDS` (default 3600s).
+
+    Isolated Claude profiles pass `profile_id` (own latch `claude-profile:<id>` instead of
+    the personal `claude` latch), an explicit `proxy_url`, an optional ISO-2
+    `expected_country` pin and `require_residential_proxy=True`, which refuses an
+    unproxied launch even when `ALLOW_DATACENTER_OAUTH_EGRESS=1`.
+
+    The identity cache is keyed by proxy URL only and stores proxy facts (exit IP,
+    ASN, generic datacenter/country blocks); the per-profile country pin is applied
+    to every call and never cached, so different pins can never collide.
     """
     key = normalize_provider_key(provider)
+    if profile_id is not None and key != "claude":
+        raise EgressSafetyError(f"isolated Claude profile egress requires provider 'claude', got {provider!r}")
     if key not in SUBSCRIPTION_OAUTH_RUNTIMES:
         return {"ok": True, "provider": key or provider, "mode": "non_oauth"}
+    label = f"claude-profile:{profile_id}" if profile_id is not None else key
+
+    def _ensure_enabled() -> None:
+        if profile_id is not None:
+            if is_claude_profile_disabled(profile_id):
+                raise ProviderDisabledError(
+                    f"Isolated Claude profile {label!r} is disabled; refusing egress"
+                )
+        elif is_provider_disabled(key):
+            raise ProviderDisabledError(
+                f"Subscription OAuth provider {key!r} is disabled; refusing egress"
+            )
 
     effective_env = os.environ if env is None else env
+
+    def _resolve_proxy() -> str:
+        if proxy_url is None:
+            return resolve_provider_proxy(key, effective_env)
+        try:
+            return validate_proxy_url(proxy_url)
+        except ClaudeProfileError as exc:
+            raise EgressSafetyError(f"{label}: invalid proxy URL ({exc})") from exc
+
     in_unforced_pytest = (
         not enforce_in_tests
         and bool(os.environ.get("PYTEST_CURRENT_TEST"))
@@ -941,6 +1129,13 @@ async def verify_provider_egress(
     if in_unforced_pytest:
         from app.models import _disabled_providers_file
 
+        if profile_id is not None:
+            _ensure_enabled()
+            if require_residential_proxy and not _resolve_proxy():
+                raise EgressSafetyError(
+                    f"Refusing egress for {label!r}: residential proxy required but not configured"
+                )
+            return {"ok": True, "provider": key, "profile_id": profile_id, "mode": "pytest_bypass"}
         env_disabled = {
             normalize_provider_key(v)
             for v in effective_env.get("ORCHESTRA_DISABLED_PROVIDERS", "").split(",")
@@ -952,24 +1147,34 @@ async def verify_provider_egress(
             )
         return {"ok": True, "provider": key, "mode": "pytest_bypass"}
 
-    if is_provider_disabled(key):
-        raise ProviderDisabledError(
-            f"Subscription OAuth provider {key!r} is disabled; refusing egress"
-        )
+    _ensure_enabled()
 
-    proxy_url = resolve_provider_proxy(key, effective_env)
-    if not proxy_url:
+    resolved_proxy = _resolve_proxy()
+    if not resolved_proxy:
+        if require_residential_proxy:
+            raise EgressSafetyError(
+                f"Refusing subscription OAuth egress for {label!r}: residential proxy required "
+                "but not configured (ALLOW_DATACENTER_OAUTH_EGRESS is ignored for this profile)"
+            )
         if effective_env.get("ALLOW_DATACENTER_OAUTH_EGRESS") == "1":
             logger.warning(
                 "ALLOW_DATACENTER_OAUTH_EGRESS=1 active: allowing unproxied OAuth egress for %s",
-                key,
+                label,
             )
             return {"ok": True, "provider": key, "mode": "datacenter_override"}
         raise EgressSafetyError(
-            f"Refusing subscription OAuth egress for {key!r}: no residential proxy configured "
+            f"Refusing subscription OAuth egress for {label!r}: no residential proxy configured "
             f"(set {PROVIDER_PROXY_ENV_KEYS[key]} or ORCHESTRA_RESIDENTIAL_PROXY_URL)"
         )
 
+    result = await _verify_proxy_identity(key, resolved_proxy, effective_env)
+    if profile_id is None:
+        return result
+    _check_expected_country(result, expected_country or "", label)
+    return {**result, "profile_id": profile_id, "expected_country": (expected_country or "").upper()}
+
+
+async def _verify_proxy_identity(key: str, proxy_url: str, effective_env: Mapping[str, str]) -> dict:
     # Local TCP socket check: catches a dead tinyproxy/xray in <2ms with 0 residential bytes.
     await _check_local_proxy_listener(proxy_url, env=effective_env)
 
@@ -1139,9 +1344,23 @@ def _record_durable_ban_incident(provider: str, reason: str) -> None:
         logger.debug("Durable ban incident persistence skipped: %s", exc)
 
 
-def trip_provider_circuit_breaker(provider: str, reason: str) -> None:
-    """Atomically disable a banned provider and emit a deduplicated critical incident."""
+def trip_provider_circuit_breaker(provider: str, reason: str, *, profile_id: str | None = None) -> None:
+    """Atomically disable a banned provider and emit a deduplicated critical incident.
+
+    With `profile_id`, ONLY that isolated profile's latch `claude-profile:<id>` is set:
+    the personal `claude` provider and every other profile stay untouched.
+    """
     key = normalize_provider_key(provider)
+    if profile_id is not None:
+        label = f"claude-profile:{profile_id}"
+        try:
+            set_claude_profile_disabled(profile_id, True)
+        except (ClaudeProfileError, ValueError, OSError) as exc:
+            # Never fall through to the personal latch; the profile path keeps failing
+            # closed because its own admission re-checks the profile on every call.
+            logger.critical("Isolated Claude profile latch write failed for %s: %s", label, type(exc).__name__)
+        _record_durable_ban_incident(label, reason[:240])
+        return
     if key not in SUBSCRIPTION_OAUTH_RUNTIMES:
         return
     set_provider_disabled(key, True)
@@ -1153,12 +1372,13 @@ def classify_and_trip_if_banned(
     *,
     status_code: int | None = None,
     payload: object = None,
+    profile_id: str | None = None,
 ) -> str | None:
     """Detect unambiguous account/ToS bans, trip durable circuit-breaker, and return 'credentials'."""
     reason = is_account_ban_payload(payload, status_code=status_code)
     if not reason:
         return None
-    trip_provider_circuit_breaker(provider, reason)
+    trip_provider_circuit_breaker(provider, reason, profile_id=profile_id)
     return "credentials"
 
 ANTIGRAVITY_COOLDOWN_KV_KEY = "antigravity_quota_cooldown"

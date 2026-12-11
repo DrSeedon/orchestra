@@ -6,6 +6,19 @@
 
 ## Unreleased
 
+- **Isolated Claude subscription profiles** (V-1448). Operators can declare extra
+  Claude subscription logins in an untracked config file. Each profile gets its own
+  config directory, residential proxy, optional exit-country and organization pins,
+  and its own disable/ban latch. Profile models appear as `<profile>/<model>`.
+  Launches are fail-closed: a missing, unreachable, datacenter or wrong-country proxy
+  refuses the turn. The CLI starts with a minimal replacement environment that carries
+  no service secrets. A ban disables only that profile, and personal Claude can stay
+  disabled while a profile works. Switching across profiles always starts a fresh
+  runtime. Profiles never use or read the personal Claude quota. An operator script
+  runs preflight, login and account checks.
+- **Known tradeoff:** a profile ban latch is cleared only by an explicit operator
+  action, and new or removed profile models register on model refresh or restart.
+
 - **Faster chat switching** (V-1430). Opening an agent fetches a fresh history
   snapshot with smaller folded tool steps. Expanding a step loads its full
   details. Reopening the same chat restores its cards and images after

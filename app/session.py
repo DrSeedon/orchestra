@@ -26,7 +26,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from app import agentic_compact, temp_rules
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
-from app.models import execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed, hub_worker_context
+from app.models import (
+    execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed,
+    hub_worker_context, claude_profile_for_model,
+)
 from app.prompting import (
     codex_project_doc_preflight, inject_skills_to_worktree,
     inject_skills_to_worktree_report, is_orchestrator_role,
@@ -3923,7 +3926,10 @@ class AgentSession:
             self._last_text_output = event.content
         elif event.type == "provider_limit":
             # This event is produced by the provider adapter, never assistant prose.
-            if event.metadata.get("raw") and not self.model.startswith("hub-"):
+            # Isolated Claude profiles are separate accounts: their limits never feed the
+            # personal Claude quota cache.
+            if (event.metadata.get("raw") and not self.model.startswith("hub-")
+                    and not claude_profile_for_model(self.model)):
                 from app.routes.system import record_claude_rate_limit_event
                 record_claude_rate_limit_event(event.metadata)
             self._log("provider_limit", json.dumps(event.metadata, ensure_ascii=False))
@@ -4948,7 +4954,8 @@ class AgentSession:
             return {"ok": False, "error": "compact already in progress"}
         if self.status == AgentStatus.RUNNING:
             return {"ok": False, "error": "cannot compact while agent is running"}
-        if self.backend_type == "claude" and not self.model.startswith("hub-") and _claude_subscription_limit_active():
+        if (self.backend_type == "claude" and not self.model.startswith("hub-")
+                and not claude_profile_for_model(self.model) and _claude_subscription_limit_active()):
             error = "Claude subscription limit active; compact postponed until quota reset"
             self._log("error", error)
             return {"ok": False, "error": error}
@@ -6055,7 +6062,11 @@ class AgentSession:
         new_runtime = execution_backend_for_model(new_model)
         runtime_changed = old_runtime != new_runtime
         relay_model_change = new_runtime == "claude" and new_model.startswith("hub-")
-        if (runtime_changed or clean_handoff or relay_model_change
+        # CLAUDE_CONFIG_DIR, credentials and proxy are fixed when an isolated Claude
+        # profile process spawns: crossing a profile boundary (personal ↔ profile,
+        # profile A ↔ profile B) always takes a fresh runtime, never in-place set_model().
+        profile_boundary = claude_profile_for_model(old_model) != claude_profile_for_model(new_model)
+        if (runtime_changed or clean_handoff or relay_model_change or profile_boundary
                 or old_model.startswith("hub-") != new_model.startswith("hub-")):
             return await self._change_runtime_chat_locked(new_model, old_model, old_runtime, clean_handoff=clean_handoff)
         runtime_capabilities = get_runtime(new_runtime).capabilities
