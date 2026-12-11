@@ -233,6 +233,17 @@ def _claude_factory(context: BackendBuildContext) -> BackendLike:
     if direct_backend_type(context.model) == "claude":
         profile_config_dir = relay_cli_spec("claude")["env_overrides"]["CLAUDE_CONFIG_DIR"]
         config_dir = profile_config_dir
+    else:
+        from app.models import claude_profile_for_model
+
+        isolated_profile = claude_profile_for_model(context.model)
+        if isolated_profile:
+            # Isolated Claude profile: user-level MCP servers come from its own config
+            # dir, never from the personal ~/.claude.json (ClaudeBackend enforces the dir).
+            from app.claude_profiles import require_claude_profile
+
+            profile_config_dir = require_claude_profile(isolated_profile).config_dir
+            config_dir = profile_config_dir
     user_mcp = (
         _load_user_mcp_servers(profile_config_dir)
         if not context.validation_profile

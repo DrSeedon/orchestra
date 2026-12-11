@@ -646,6 +646,8 @@ async def list_models(response: Response):
             entry["price_input"] = spec.price_input
         if spec.price_output is not None:
             entry["price_output"] = spec.price_output
+        if spec.claude_profile is not None:
+            entry["claude_profile"] = spec.claude_profile
         models.append(entry)
     from app.pipeline import get_role
     from app.models import resolve_model
@@ -682,6 +684,15 @@ async def refresh_models_endpoint():
     from app.models import refresh_models
     await refresh_models()
     return {"ok": True, "proxy_connected": is_proxy_connected(), "model_count": len(MODELS)}
+
+
+def _catalog_provider_disabled(spec) -> bool:
+    """Isolated Claude profiles answer to their own latch, not the personal `claude` one."""
+    if spec.claude_profile is not None:
+        from app.claude_profiles import is_claude_profile_disabled
+
+        return is_claude_profile_disabled(spec.claude_profile)
+    return is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider)
 
 
 @router.get("/api/models/catalog")
@@ -747,7 +758,8 @@ async def get_models_catalog():
             "runtime": spec.runtime,
             "provider": spec.provider,
             "flags": get_model_flags(model_id),
-            "provider_disabled": is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider),
+            "provider_disabled": _catalog_provider_disabled(spec),
+            **({"claude_profile": spec.claude_profile} if spec.claude_profile is not None else {}),
         })
     return {
         "catalog": catalog, "fetched_at": payload["fetched_at"],
@@ -914,7 +926,13 @@ def _read_grok_token() -> str | None:
 
 
 async def _fetch_anthropic_usage(token: str) -> dict:
-    """Call Anthropic OAuth usage API through the verified residential proxy."""
+    """Call Anthropic OAuth usage API through the verified residential proxy.
+
+    Personal subscription only: callers pass the token from `_CREDENTIALS_PATH`
+    (`~/.claude/.credentials.json`). Isolated Claude profiles keep their credentials in
+    their own CLAUDE_CONFIG_DIR, which no usage poller reads, and are mapped to no
+    quota bucket (`quota_gate._model_target`).
+    """
     import httpx
     from app.provider_safety import (
         classify_and_trip_if_banned,

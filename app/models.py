@@ -43,6 +43,11 @@ class ModelSpec:
     cache_write_1h_multiplier: float = 2.0
     prompt_price_threshold: int | None = None
     prompt_over_threshold_multiplier: float = 1.0
+    # Isolated Claude profile identity (app/claude_profiles.py). None for every
+    # built-in route; set only on config-driven `<profile_id>/<underlying>` models.
+    claude_profile: str | None = None
+    # Model name passed to the provider CLI when the catalog id is namespaced.
+    underlying_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1115,15 +1120,11 @@ def list_disabled_providers() -> list[str]:
 _DISABLED_PROVIDERS_LOCK = threading.RLock()
 
 
-def set_provider_disabled(provider: str, disabled: bool) -> list[str]:
+@contextlib.contextmanager
+def _disabled_state_lock():
+    """Process + inter-process lock shared by every disabled/ban latch file."""
     import fcntl
-    import tempfile
 
-    from app.db import kv_set
-
-    key = normalize_provider_key(provider)
-    if key is None:
-        raise ValueError(f"unknown provider {provider!r}")
     with _DISABLED_PROVIDERS_LOCK:
         path = _disabled_providers_file()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1131,36 +1132,131 @@ def set_provider_disabled(provider: str, disabled: bool) -> list[str]:
         lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            current = set(list_disabled_providers())
-            if disabled:
-                current.add(key)
-            else:
-                current.discard(key)
-            updated = sorted(current)
-            payload = json.dumps({DISABLED_PROVIDERS_KV_KEY: updated})
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-            )
-            try:
-                with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, path)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name)
-                raise
-            try:
-                kv_set(DISABLED_PROVIDERS_KV_KEY, json.dumps(updated))
-            except sqlite3.OperationalError:
-                pass
-            return updated
+            yield
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             finally:
                 os.close(lock_fd)
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    import tempfile
+
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def set_provider_disabled(provider: str, disabled: bool) -> list[str]:
+    from app.db import kv_set
+
+    key = normalize_provider_key(provider)
+    if key is None:
+        raise ValueError(f"unknown provider {provider!r}")
+    with _disabled_state_lock():
+        path = _disabled_providers_file()
+        current = set(list_disabled_providers())
+        if disabled:
+            current.add(key)
+        else:
+            current.discard(key)
+        updated = sorted(current)
+        _atomic_write_json(path, {DISABLED_PROVIDERS_KV_KEY: updated})
+        try:
+            kv_set(DISABLED_PROVIDERS_KV_KEY, json.dumps(updated))
+        except sqlite3.OperationalError:
+            pass
+        return updated
+
+
+# Isolated Claude profile latches (`claude-profile:<id>`) live in a sibling file of
+# disabled_providers.json, written under the same lock with the same atomic
+# fsync+replace discipline. A separate file keeps the personal provider list and its
+# frozen format untouched: a profile ban can never re-enable or disable personal Claude.
+DISABLED_CLAUDE_PROFILES_KV_KEY = "disabled_claude_profiles"
+_CLAUDE_PROFILE_LATCH_RE = re.compile(r"^claude-profile:[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _claude_profile_latches_file() -> Path:
+    return _disabled_providers_file().with_name("disabled_claude_profiles.json")
+
+
+def _persisted_claude_profile_latches() -> tuple[set[str], bool]:
+    """File first (authoritative when valid), then the SQLite mirror.
+
+    A corrupt file with no readable mirror is reported unreadable so callers fail closed.
+    """
+    from app.db import kv_get
+
+    path = _claude_profile_latches_file()
+    stored: object = None
+    file_corrupt = False
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            stored = data.get(DISABLED_CLAUDE_PROFILES_KV_KEY) if isinstance(data, dict) else None
+            if not isinstance(stored, list):
+                stored, file_corrupt = None, True
+        except (OSError, ValueError):
+            file_corrupt = True
+    if stored is None:
+        try:
+            kv_stored = json.loads(kv_get(DISABLED_CLAUDE_PROFILES_KV_KEY, "[]"))
+            stored = kv_stored if isinstance(kv_stored, list) else None
+        except (OSError, ValueError, sqlite3.OperationalError):
+            stored = None
+        if stored is None:
+            if file_corrupt:
+                return set(), False
+            stored = []
+    return {
+        item for item in stored
+        if isinstance(item, str) and _CLAUDE_PROFILE_LATCH_RE.fullmatch(item)
+    }, True
+
+
+def list_claude_profile_latches() -> tuple[list[str], bool]:
+    """Return (latch keys, readable). Env `ORCHESTRA_DISABLED_CLAUDE_PROFILES=a,b` adds latches."""
+    keys, readable = _persisted_claude_profile_latches()
+    for raw in os.environ.get("ORCHESTRA_DISABLED_CLAUDE_PROFILES", "").split(","):
+        token = raw.strip().lower()
+        if token:
+            key = token if token.startswith("claude-profile:") else f"claude-profile:{token}"
+            if _CLAUDE_PROFILE_LATCH_RE.fullmatch(key):
+                keys.add(key)
+    return sorted(keys), readable
+
+
+def set_claude_profile_latch(latch_key: str, disabled: bool) -> list[str]:
+    from app.db import kv_set
+
+    if not isinstance(latch_key, str) or not _CLAUDE_PROFILE_LATCH_RE.fullmatch(latch_key):
+        raise ValueError("invalid isolated Claude profile latch key")
+    with _disabled_state_lock():
+        path = _claude_profile_latches_file()
+        persisted, _readable = _persisted_claude_profile_latches()
+        if disabled:
+            persisted.add(latch_key)
+        else:
+            persisted.discard(latch_key)
+        updated = sorted(persisted)
+        _atomic_write_json(path, {DISABLED_CLAUDE_PROFILES_KV_KEY: updated})
+        try:
+            kv_set(DISABLED_CLAUDE_PROFILES_KV_KEY, json.dumps(updated))
+        except sqlite3.OperationalError:
+            pass
+        return updated
 
 
 def is_provider_disabled(provider_or_runtime: str | None) -> bool:
@@ -1191,6 +1287,22 @@ def get_model_flags(model_id: str) -> dict[str, bool]:
     )
     stored = _load_model_flags().get(model_id) or {}
     spec = MODEL_SPECS.get(model_id)
+    if spec is not None and spec.claude_profile is not None:
+        # Isolated profiles are governed by their own latch and config ceiling, never
+        # by the personal `claude` provider latch; stored flags can only narrow them.
+        from app.claude_profiles import get_claude_profile, is_claude_profile_disabled
+
+        profile = get_claude_profile(spec.claude_profile)
+        if profile is None or is_claude_profile_disabled(spec.claude_profile):
+            return {"dashboard": False, "agents": False}
+        return {
+            "dashboard": profile.allow_dashboard and bool(stored.get("dashboard", True)),
+            "agents": (
+                profile.allow_agents
+                and model_id not in MANUAL_ONLY_MODEL_IDS
+                and bool(stored.get("agents", True))
+            ),
+        }
     if model_id in BLOCKED_HARNESS_ROUTES or (
         spec is not None and (
             is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider)
@@ -1382,6 +1494,23 @@ def ensure_spawn_allowed(
     """
     _ensure_model_not_retired(model_id)
     spec = get_model_spec(model_id)
+    if spec.claude_profile is not None:
+        # Isolated profile: own latch, own allow_agents/allowed_scopes policy. It is
+        # admitted without AGENT_HUB_ROUTE_RULE (it is not the personal subscription)
+        # and never with API-credit billing.
+        ensure_claude_profile_admitted(spec, surface="agents", scope=scope)
+        if billing != "subscription":
+            raise ValueError(
+                f"model {model_id!r} belongs to an isolated Claude profile; "
+                "billing must be 'subscription'"
+            )
+        ensure_hub_worker_allowed(model_id, role=role, pipeline=pipeline, scope=scope, task_id=task_id)
+        if not get_model_flags(model_id)["agents"]:
+            raise ValueError(
+                f"model '{model_id}' is disabled for agents — re-enable it in the "
+                "Models catalog screen"
+            )
+        return
     if is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider):
         raise ValueError(
             f"model {model_id!r} is disabled because provider {spec.runtime!r} "
@@ -1429,10 +1558,50 @@ def ensure_spawn_allowed(
         )
 
 
-def ensure_dashboard_visible(model_id: str) -> None:
+def ensure_claude_profile_admitted(spec: ModelSpec, *, surface: str, scope: str | None = None) -> None:
+    """Fail-closed admission for an isolated Claude profile model.
+
+    Checks, in order: profile configured and valid, profile not disabled in config or
+    latched (`claude-profile:<id>`), the surface (`dashboard`/`agents`) allowed by the
+    profile, and `allowed_scopes` (an unknown caller scope is refused when the list
+    is non-empty). The personal `claude` provider latch is not consulted.
+    """
+    from app.claude_profiles import get_claude_profile, is_claude_profile_disabled, profile_scope_allowed
+
+    profile_id = spec.claude_profile
+    profile = get_claude_profile(profile_id)
+    if profile is None:
+        raise ValueError(
+            f"model {spec.id!r} belongs to isolated Claude profile {profile_id!r}, "
+            "which is not configured or failed validation"
+        )
+    if is_claude_profile_disabled(profile_id):
+        raise ValueError(
+            f"model {spec.id!r} is disabled because isolated Claude profile {profile_id!r} "
+            "is disabled (config flag or ban latch)"
+        )
+    if surface == "dashboard" and not profile.allow_dashboard:
+        raise ValueError(f"isolated Claude profile {profile_id!r} is not allowed on the dashboard")
+    if surface == "agents" and not profile.allow_agents:
+        raise ValueError(f"isolated Claude profile {profile_id!r} is not allowed for agents")
+    if not profile_scope_allowed(profile, scope):
+        raise ValueError(
+            f"isolated Claude profile {profile_id!r} is not allowed in scope {scope or '(unknown)'!r}"
+        )
+
+
+def ensure_dashboard_visible(model_id: str, *, scope: str | None = None) -> None:
     """Hard gate for user-side actions (UI session creation, change-model from UI)."""
     _ensure_model_not_retired(model_id)
     spec = get_model_spec(model_id)
+    if spec.claude_profile is not None:
+        ensure_claude_profile_admitted(spec, surface="dashboard", scope=scope)
+        if not get_model_flags(model_id)["dashboard"]:
+            raise ValueError(
+                f"model '{model_id}' is hidden from the dashboard — re-enable it in "
+                "the Models catalog screen"
+            )
+        return
     if is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider):
         raise ValueError(
             f"model {model_id!r} is disabled because provider {spec.runtime!r} "
@@ -1470,6 +1639,155 @@ def _restore_compatibility_prices() -> None:
 _seed_model_specs()
 
 
+# ── Isolated Claude profiles (config-driven, app/claude_profiles.py) ───────────
+# Registered outside SELECTABLE_MODEL_SPECS (like FREE_POOL_MODEL_SPECS) so frozen
+# tests iterating the manifest stay untouched. Canonical id `<profile_id>/<underlying>`,
+# aliases `<profile_id>` → default model and `<profile_id>-<suffix>`.
+CLAUDE_PROFILE_MODEL_SPECS: tuple[ModelSpec, ...] = ()
+_CLAUDE_PROFILE_ALIASES: dict[str, str] = {}
+CLAUDE_PROFILE_LOAD_ERRORS: tuple[str, ...] = ()
+
+
+def _base_claude_spec(underlying: str) -> ModelSpec | None:
+    target = ALIASES.get(underlying, underlying)
+    for candidate in (underlying, target):
+        for spec in (*SELECTABLE_MODEL_SPECS, *COMPAT_MODEL_SPECS.values()):
+            if spec.id == candidate and spec.runtime == "claude":
+                return spec
+    return None
+
+
+def _claude_profile_model_spec(profile, model) -> ModelSpec:
+    base = _base_claude_spec(model.underlying)
+    pricing = {}
+    if base is not None:
+        pricing = {
+            "context_length": base.context_length,
+            "price_input": base.price_input,
+            "price_output": base.price_output,
+            "cache_read_multiplier": base.cache_read_multiplier,
+            "cache_write_5m_multiplier": base.cache_write_5m_multiplier,
+            "cache_write_1h_multiplier": base.cache_write_1h_multiplier,
+            "prompt_price_threshold": base.prompt_price_threshold,
+            "prompt_over_threshold_multiplier": base.prompt_over_threshold_multiplier,
+        }
+    label = model.name if model.name != model.underlying or base is None else base.name
+    return ModelSpec(
+        id=f"{profile.profile_id}/{model.underlying}",
+        name=f"{profile.display_name} · {label}",
+        runtime="claude",
+        provider="anthropic",
+        default_dashboard=profile.allow_dashboard,
+        default_agents=profile.allow_agents,
+        claude_profile=profile.profile_id,
+        underlying_model=model.underlying,
+        **pricing,
+    )
+
+
+def _claude_profile_registry_conflicts(profile, specs: list[ModelSpec], aliases: dict[str, str]) -> list[str]:
+    taken_ids = set(MODEL_SPECS) | set(COMPAT_MODEL_SPECS)
+    taken_prefixes = {mid.split("/", 1)[0].lower() for mid in taken_ids if "/" in mid}
+    conflicts = []
+    if profile.profile_id in taken_prefixes:
+        conflicts.append(f"profile id {profile.profile_id!r} collides with an existing model namespace")
+    for spec in specs:
+        if spec.id in taken_ids:
+            conflicts.append(f"model id {spec.id!r} already registered")
+    for alias in aliases:
+        if alias in ALIASES or alias in taken_ids:
+            conflicts.append(f"alias {alias!r} already in use")
+    return conflicts
+
+
+def _register_claude_profile_specs() -> None:
+    for spec in CLAUDE_PROFILE_MODEL_SPECS:
+        MODEL_SPECS[spec.id] = spec
+        _apply_derived_views(spec)
+    ALIASES.update(_CLAUDE_PROFILE_ALIASES)
+
+
+def reload_claude_profile_models() -> dict:
+    """(Re)load `data/claude_profiles.json` into the registry; returns a sanitized summary.
+
+    A missing/empty file registers nothing. Invalid profiles and registry collisions
+    are skipped with an error (fail-closed); they never break the built-in catalog.
+    """
+    global CLAUDE_PROFILE_MODEL_SPECS, _CLAUDE_PROFILE_ALIASES, CLAUDE_PROFILE_LOAD_ERRORS
+    from app.claude_profiles import load_claude_profiles
+
+    for spec in CLAUDE_PROFILE_MODEL_SPECS:
+        if MODEL_SPECS.get(spec.id) is spec:
+            unregister_model(spec.id)
+    for alias, target in _CLAUDE_PROFILE_ALIASES.items():
+        if ALIASES.get(alias) == target:
+            del ALIASES[alias]
+    CLAUDE_PROFILE_MODEL_SPECS = ()
+    _CLAUDE_PROFILE_ALIASES = {}
+
+    try:
+        snapshot = load_claude_profiles()
+        errors = list(snapshot.errors)
+        profiles = snapshot.profiles
+    except Exception as exc:  # never let operator config break model registry import
+        logger.error("Isolated Claude profiles unavailable: %s", type(exc).__name__)
+        errors, profiles = [f"profiles unavailable: {type(exc).__name__}"], {}
+
+    registered: list[ModelSpec] = []
+    aliases: dict[str, str] = {}
+    for profile_id in sorted(profiles):
+        profile = profiles[profile_id]
+        specs = [_claude_profile_model_spec(profile, model) for model in profile.models]
+        profile_aliases = {f"{profile_id}-{model.suffix}": f"{profile_id}/{model.underlying}"
+                           for model in profile.models}
+        profile_aliases[profile_id] = f"{profile_id}/{profile.default_model}"
+        conflicts = _claude_profile_registry_conflicts(profile, specs, profile_aliases)
+        if conflicts:
+            message = f"profile {profile_id}: " + "; ".join(conflicts)
+            logger.error("Isolated Claude profile not registered: %s", message)
+            errors.append(message)
+            continue
+        registered.extend(specs)
+        aliases.update(profile_aliases)
+
+    CLAUDE_PROFILE_MODEL_SPECS = tuple(registered)
+    _CLAUDE_PROFILE_ALIASES = aliases
+    CLAUDE_PROFILE_LOAD_ERRORS = tuple(errors)
+    _register_claude_profile_specs()
+    return {
+        "profiles": len({spec.claude_profile for spec in registered}),
+        "models": len(registered),
+        "errors": list(errors),
+    }
+
+
+def claude_profile_for_model(model_id: str | None) -> str | None:
+    """Isolated profile id owning a model id/alias, else None (personal/other routes).
+
+    An unregistered id shaped `<profile_id>/claude-*` (profile removed or not yet
+    loaded) still reports its profile so session boundary checks stay fail-closed.
+    """
+    if not isinstance(model_id, str) or not model_id.strip():
+        return None
+    raw = model_id.strip()
+    spec = MODEL_SPECS.get(raw) or COMPAT_MODEL_SPECS.get(raw)
+    if spec is None:
+        low = raw.lower()
+        spec = MODEL_SPECS.get(ALIASES.get(low, low))
+    if spec is not None:
+        return spec.claude_profile
+    from app.claude_profiles import PROFILE_ID_RE, UNDERLYING_MODEL_RE, is_reserved_profile_id
+
+    prefix, sep, rest = raw.lower().partition("/")
+    if sep and PROFILE_ID_RE.fullmatch(prefix) and not is_reserved_profile_id(prefix) \
+            and UNDERLYING_MODEL_RE.fullmatch(rest):
+        return prefix
+    return None
+
+
+reload_claude_profile_models()
+
+
 def validate_model_registry() -> None:
     """Fail if model, runtime, provider, or legacy lookup views disagree."""
     from app.runtime_registry import get_runtime
@@ -1500,6 +1818,18 @@ def validate_model_registry() -> None:
                                    (spec.runtime == "harness" and spec.provider == "gemini-web"))
         if spec.context_length < 0 or (spec.context_length == 0 and not unknown_context_allowed):
             errors.append(f"{model_id}: context_length must be positive (zero means unknown on Hub/Gemini Web)")
+        if spec.claude_profile is not None:
+            if spec.runtime != "claude" or spec.provider != "anthropic":
+                errors.append(f"{model_id}: isolated Claude profile models must use runtime claude/anthropic")
+            if not spec.underlying_model or spec.id != f"{spec.claude_profile}/{spec.underlying_model}":
+                errors.append(f"{model_id}: isolated Claude profile id must be <profile>/<underlying_model>")
+        elif spec.underlying_model is not None:
+            errors.append(f"{model_id}: underlying_model is reserved for isolated Claude profile models")
+
+    for alias, target in _CLAUDE_PROFILE_ALIASES.items():
+        target_spec = MODEL_SPECS.get(target)
+        if ALIASES.get(alias) != target or target_spec is None or target_spec.claude_profile is None:
+            errors.append(f"alias {alias!r}: isolated Claude profile alias does not resolve to its model")
 
     for model_id, spec in MODEL_SPECS.items():
         if MODELS.get(model_id) != spec.name:
@@ -1561,6 +1891,8 @@ def _clear_selectable_models() -> None:
     ALIASES.update(_GIGACHAT_ALIASES)
     ALIASES.update(_GEMINI_WEB_ALIASES)
     ALIASES.update(_FREE_POOL_ALIASES)
+    # Isolated Claude profiles are operator config, independent of the proxy catalog.
+    _register_claude_profile_specs()
 
 
 def _proxy_model_spec(raw: dict) -> ModelSpec | None:
@@ -1732,6 +2064,10 @@ def _generate_semantic_aliases():
         if alias in ALIASES:
             continue
         for mid in MODELS:
+            spec = MODEL_SPECS.get(mid)
+            if spec is not None and spec.claude_profile is not None:
+                # A generic alias such as `opus` must never land on an isolated profile.
+                continue
             if pattern in mid:
                 ALIASES[alias] = mid
                 break
@@ -1742,6 +2078,7 @@ async def refresh_models() -> None:
     from app.model_catalog import apply_model_catalog
 
     apply_model_catalog()
+    reload_claude_profile_models()
     from app.auth import is_auth_enabled
     enterprise = is_auth_enabled()
     # HTTPS_PROXY is only transport. Treating it as a model-registry endpoint makes a

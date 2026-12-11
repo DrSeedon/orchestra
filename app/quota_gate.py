@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
 
-from app.models import backend_for_model, resolve_model
+from app.models import backend_for_model, claude_profile_for_model, resolve_model
 from app.runtime_registry import get_runtime
 
 
@@ -995,6 +995,10 @@ def _model_target(model: str) -> tuple[str, str | None, str]:
     if runtime in ("grok", "harness", "hub", "opencode"):
         return resolved, None, runtime
     if runtime == "claude":
+        # Isolated Claude profiles are separate subscriptions: the personal
+        # `anthropic` bucket (and its ~/.claude polling) never governs them.
+        if claude_profile_for_model(resolved):
+            return resolved, None, runtime
         return resolved, "anthropic", runtime
     if runtime == "codex":
         return resolved, "codex_spark" if resolved == SPARK_MODEL else "codex", runtime
@@ -1218,8 +1222,10 @@ def evaluate_worker_admission(
         resolved, bucket, runtime = _model_target(model)
     except (TypeError, ValueError) as error:
         return unknown(str(error))
-    if runtime in ("grok", "harness", "hub") and bucket is None:
-        label = {"grok": "Grok", "hub": "MultiCode Hub"}.get(runtime, "OpenRouter")
+    if runtime in ("grok", "harness", "hub", "claude") and bucket is None:
+        label = {
+            "grok": "Grok", "hub": "MultiCode Hub", "claude": "Isolated Claude profile",
+        }.get(runtime, "OpenRouter")
         return QuotaDecision(
             state="not_applicable", model=resolved, provider=runtime, provider_label=label,
             lane=None, gated=False, utilization=None, progress=None,
