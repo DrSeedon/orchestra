@@ -986,6 +986,7 @@ class AntigravityBackend:
         self._mcp_servers = self.mcp_servers
         self.context_limit = context.context_limit
         self.session_id = context.resume_session_id
+        self._resumed_from_id = context.resume_session_id or ""
         self._owner = None
         self._mux = None
         self._mux_lease = None
@@ -1834,9 +1835,10 @@ class AntigravityBackend:
                 )
                 env = {key: env[key] for key in allowed_env if key in env}
             servers.append({"name": name, "command": config.get("command"), "args": args, "env": env})
+        requested_resume = None if new else (self.session_id or None)
         lease = await self._mux.prepare_session(
             app_session_id=self.app_session_id, cwd=Path(self.cwd).resolve(), model=self.model,
-            effort=self.effort, mcp_servers=servers, resume_session_id=None if new else (self.session_id or None),
+            effort=self.effort, mcp_servers=servers, resume_session_id=requested_resume,
         )
         self.session_id = lease["sessionId"]
         self._selected_model = lease["model"]
@@ -1846,7 +1848,14 @@ class AntigravityBackend:
         token = lease["mcpGrantToken"]
         if token not in self._secrets:
             self._secrets.append(token)
-        self._instructions_sent = False
+        # Existing resumed/attached ACP sessions already have Turn 1 role instructions
+        # in their native conversation transcript; only brand-new sessions need them.
+        lease_status = lease.get("status")
+        self._instructions_sent = bool(
+            requested_resume
+            and lease.get("sessionId") == requested_resume
+            and lease_status != "created"
+        )
 
     async def _disconnect_mux(self):
         self._mux_lease = None
@@ -2093,10 +2102,17 @@ class AntigravityBackend:
                                         self._owner.mux_config_hashes[session_id] = config_hash
                                     self._owner.remember_model_state(session_id, result)
                                     if method == "session/new":
+                                        self._instructions_sent = False
                                         self._owner.cost_totals[session_id] = 0.0
                                         self._owner.usage_totals[session_id] = dict.fromkeys(
                                             (*_ACP_PRIMARY_COUNTERS, "thinking_tokens", "duration_seconds", "num_turns"), 0,
                                         )
+                                    elif method == "session/resume":
+                                        # Existing ACP conversation already holds Turn 1's role
+                                        # instructions; avoid re-injecting them on every resume.
+                                        self._instructions_sent = True
+                                elif self._resumed_from_id and self.session_id == self._resumed_from_id:
+                                    self._instructions_sent = True
                                 await self._select_model()
                                 if has_orchestra_mcp:
                                     self._owner.orchestra_mcp_registrations[self.session_id] = (self.app_session_id, mcp_token)
@@ -2177,9 +2193,24 @@ class AntigravityBackend:
                                     "(via call_mcp_tool if Lazy). Native send_message only knows local subagent conversation IDs."
                                 )})
                             if self.system_prompt and not self._instructions_sent:
-                                # ACP v1 has no stable system-prompt method; deliver role instructions
-                                # as explicit first-turn context, never a shared agent file in HOME.
-                                blocks.insert(0, {"type": "text", "text": "[Orchestra role instructions]\n" + self.system_prompt})
+                                # Never duplicate the full system prompt in the same turn when
+                                # session.py already prepended a full prompt update note.
+                                base_prompt = getattr(self, "_orchestra_base_system_prompt", "") or ""
+                                already_has_full_role = bool(
+                                    "[Orchestra platform note:" in step_text
+                                    and (
+                                        self.system_prompt in step_text
+                                        or (base_prompt and base_prompt in step_text)
+                                    )
+                                )
+                                if not already_has_full_role:
+                                    # ACP v1 has no stable system-prompt method; deliver role instructions
+                                    # as explicit first-turn context, never a shared agent file in HOME.
+                                    blocks.insert(0, {"type": "text", "text": "[Orchestra role instructions]\n" + self.system_prompt})
+                                elif base_prompt and self.system_prompt.startswith(base_prompt):
+                                    extra_overlay = self.system_prompt[len(base_prompt):].strip()
+                                    if extra_overlay and extra_overlay not in step_text:
+                                        blocks.insert(0, {"type": "text", "text": "[Orchestra runtime instructions]\n" + extra_overlay})
 
                         self._reported_usage = None
                         batch_ref = current_batch

@@ -83,6 +83,79 @@ from app.db import (
 from app.errtext import err_text
 
 
+def _prompt_sha256(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _prompt_parts_fingerprint(prompt: str) -> tuple[str, str, str, str]:
+    """Return (full_hash, static_hash, rules_fp, memory_hash) for a role prompt."""
+    text = prompt or ""
+    memory_blocks = re.findall(r"<worker-memory>.*?</worker-memory>", text, re.S)
+    static_text = temp_rules.strip_block(strip_worker_memory(text)).strip()
+    rules_fp = temp_rules.block_fingerprint(text)
+    return (
+        _prompt_sha256(text),
+        _prompt_sha256(static_text),
+        rules_fp,
+        _prompt_sha256("\n\n".join(memory_blocks)),
+    )
+
+
+def _load_persisted_prompt_state(app_session_id: str) -> dict | None:
+    if not app_session_id:
+        return None
+    try:
+        from app.db import kv_get
+
+        raw = kv_get(f"session_prompt_state:{app_session_id}", "")
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _save_persisted_prompt_state(
+    app_session_id: str,
+    *,
+    native_session_id: str,
+    prompt: str,
+    template_hash: str,
+) -> None:
+    if not app_session_id or not prompt:
+        return
+    full_hash, static_hash, rules_fp, memory_hash = _prompt_parts_fingerprint(prompt)
+    payload = {
+        "native_session_id": native_session_id or "",
+        "prompt_hash": full_hash,
+        "static_hash": static_hash,
+        "rules_fp": rules_fp,
+        "memory_hash": memory_hash,
+        "template_hash": template_hash or "",
+    }
+    try:
+        from app.db import kv_set
+
+        kv_set(
+            f"session_prompt_state:{app_session_id}",
+            json.dumps(payload, separators=(",", ":")),
+        )
+    except Exception:
+        pass
+
+
+def _clear_persisted_prompt_state(app_session_id: str) -> None:
+    if not app_session_id:
+        return
+    try:
+        from app.db import kv_delete
+
+        kv_delete(f"session_prompt_state:{app_session_id}")
+    except Exception:
+        pass
+
+
 logger = logging.getLogger(__name__)
 PERSIST_RETRIES = 3
 PERSIST_RETRY_DELAY = 0.2  # seconds; ×1, ×2 between the bounded retries
@@ -519,6 +592,7 @@ class AgentSession:
     _policy_violation_messages: set[str] = field(default_factory=set, repr=False)
     _output_tails: Any = field(default=None, repr=False)
     _prompt_injected: bool = field(default=False, repr=False)
+    _delivered_prompt_native_id: str = field(default="", repr=False)
     _overflow_compact_scheduled: bool = field(default=False, repr=False)
     _overflow_guard_tokens: int = field(default=-1, repr=False)
     _current_prompt: str = field(default="", repr=False)
@@ -979,7 +1053,14 @@ class AgentSession:
         spec = get_model_spec(model)
         system_prompt = self.system_prompt
         from app.pipeline import provider_prompt_overlay
-        overlay = provider_prompt_overlay(runtime)
+        # providers/antigravity.md carries local VPS OAuth orchestrator rules; do not
+        # inject it into MultiCode Hub relay workers (hub-gemini-*) running on AntigravityBackend.
+        is_hub_model = spec.runtime == "hub" or model.startswith("hub-")
+        overlay = (
+            ""
+            if (runtime == "antigravity" and is_hub_model)
+            else provider_prompt_overlay(runtime)
+        )
         if overlay:
             system_prompt = f"{system_prompt}\n\n{overlay}"
         project_doc_instruction = getattr(self, "_codex_project_doc_instruction", "")
@@ -1031,13 +1112,23 @@ class AgentSession:
             set_hook = getattr(backend, "set_attachment_hook", None)
             if callable(set_hook):
                 set_hook(self._on_runtime_attachment_change)
-        if runtime == "claude" and not validation_profile:
-            # ClaudeBackend hands this exact text to the CLI through
-            # --append-system-prompt-file on every connect, resume included. `send`
-            # compares it with the rebuilt prompt: an equal prompt is already in the
-            # system channel and is not replayed into the user turn a second time.
+        if runtime in ("claude", "codex") and not validation_profile:
+            # ClaudeBackend (--append-system-prompt-file) and CodexBackend
+            # (developerInstructions on thread/start and thread/resume) both hand this
+            # exact prompt to the CLI through the system channel on every connect,
+            # resume included. `send` compares it with the rebuilt prompt: an equal
+            # prompt is already in the system channel and is not replayed into the
+            # user turn a second time.
             try:
-                backend._orchestra_system_channel_prompt = system_prompt
+                backend._orchestra_system_channel_prompt = self.system_prompt
+            except AttributeError:
+                pass
+        elif runtime == "antigravity" and not validation_profile:
+            # Track the base prompt (without runtime overlay) so AntigravityBackend can
+            # prevent 2x back-to-back full prompt injection if a fallback creates a new
+            # native session on a turn where session.py already prepended an update.
+            try:
+                backend._orchestra_base_system_prompt = self.system_prompt
             except AttributeError:
                 pass
         return backend
@@ -2300,28 +2391,106 @@ class AgentSession:
                 new_memory = re.findall(r"<worker-memory>.*?</worker-memory>", self._current_prompt, re.S)
                 static_before = temp_rules.strip_block(strip_worker_memory(prompt_before_refresh)).strip()
                 static_after = temp_rules.strip_block(strip_worker_memory(self._current_prompt)).strip()
-                if (not role_changed and static_before == static_after
-                        and (rules_changed or old_memory != new_memory)
-                        and (self._prompt_injected or old_memory != new_memory)):
-                    # Deliver only changed dynamic layers; keep the full rebuilt role for reconnects.
+                new_full_hash, new_static_hash, new_rules_fp, new_memory_hash = _prompt_parts_fingerprint(
+                    self._current_prompt
+                )
+                persisted_state = (
+                    _load_persisted_prompt_state(self.id)
+                    if (self.session_id and not self._prompt_injected)
+                    else None
+                )
+                persisted_matches_native = bool(
+                    persisted_state
+                    and self.session_id
+                    and persisted_state.get("native_session_id") == self.session_id
+                )
+
+                def _build_delta_prefix(*, include_rules: bool, include_memory: bool) -> str:
                     blocks = []
                     changed = []
-                    if rules_changed:
+                    if include_rules:
                         changed.append("temporary-rules")
                         blocks.append(temp_rules.current_block(self._current_prompt) or (
                             "<temporary-rules>\n(no active temporary rules)\n</temporary-rules>"
                         ))
-                    if old_memory != new_memory:
+                    if include_memory:
                         changed.append("worker-memory")
                         blocks.append("\n\n".join(new_memory) or (
                             "<worker-memory>\n(no current personal memory)\n</worker-memory>"
                         ))
-                    inject_prefix = (
+                    if not changed:
+                        return ""
+                    return (
                         "[Orchestra platform note: your role instructions were updated. Only the "
                         + ", ".join(changed) + " blocks changed: they replace the earlier blocks; "
                         "everything else stays as delivered. This is from the server, not another agent.]\n"
                         + "\n\n".join(blocks) + "\n\n---\n\n"
                     )
+
+                if persisted_matches_native:
+                    prev_th = persisted_state.get("template_hash") or ""
+                    persisted_role_changed = role_changed or bool(prev_th and prev_th != current_th)
+                    persisted_rules_changed = rules_changed or (
+                        persisted_state.get("rules_fp", "") != new_rules_fp
+                    )
+                    persisted_memory_changed = (
+                        persisted_state.get("memory_hash", "") != new_memory_hash
+                    )
+                    persisted_static_unchanged = (
+                        persisted_state.get("static_hash", "") == new_static_hash
+                    )
+                    templates_changed = (
+                        persisted_role_changed
+                        or persisted_rules_changed
+                        or not persisted_static_unchanged
+                    )
+                    if (
+                        not persisted_role_changed
+                        and persisted_state.get("prompt_hash") == new_full_hash
+                    ):
+                        # Exact same prompt was already delivered to this native conversation;
+                        # skip replaying it into the user turn on restart/resume.
+                        inject_prefix = ""
+                    elif (
+                        not persisted_role_changed
+                        and persisted_static_unchanged
+                        and (persisted_rules_changed or persisted_memory_changed)
+                    ):
+                        inject_prefix = _build_delta_prefix(
+                            include_rules=persisted_rules_changed,
+                            include_memory=persisted_memory_changed,
+                        )
+                    else:
+                        inject_prefix = (
+                            "[Orchestra platform note: your role instructions were updated. "
+                            "This is from the server, not another agent.]\n"
+                            f"{self._current_prompt}\n\n---\n\n"
+                        )
+                elif (
+                    not role_changed
+                    and static_before == static_after
+                    and (rules_changed or old_memory != new_memory)
+                    and (self._prompt_injected or old_memory != new_memory)
+                ):
+                    # Deliver only changed dynamic layers; keep the full rebuilt role for reconnects.
+                    inject_prefix = _build_delta_prefix(
+                        include_rules=rules_changed,
+                        include_memory=old_memory != new_memory,
+                    )
+                elif (
+                    self.backend_type == "antigravity"
+                    and self.session_id
+                    and self._backend is None
+                    and not self._prompt_injected
+                    and not role_changed
+                    and not rules_changed
+                    and old_memory == new_memory
+                    and static_before == static_after
+                    and self.system_prompt == self._current_prompt
+                ):
+                    # Legacy pre-upgrade Antigravity resume with zero prompt diff:
+                    # native ACP conversation history already contains Turn 1's role instructions.
+                    inject_prefix = ""
                 else:
                     inject_prefix = f"[Orchestra platform note: {'your role instructions were updated.' if templates_changed else 'refreshed context (worker list, etc.).'} This is from the server, not another agent.]\n{self._current_prompt}\n\n---\n\n"
                 # Any runtime that connects on this turn must start with the rebuilt
@@ -2388,6 +2557,8 @@ class AgentSession:
                     })
                     self.session_id_history = self.session_id_history[-10:]
                 self.session_id = None
+                self._delivered_prompt_native_id = ""
+                _clear_persisted_prompt_state(self.id)
                 self._last_context = empty_context()
                 backend.resume_failed = False
                 self._log("status", f"native {self.backend_type} transcript missing — restored from Orchestra logs")
@@ -2395,12 +2566,13 @@ class AgentSession:
 
             if inject_prefix:
                 if (
-                    self.backend_type == "claude"
+                    self.backend_type in ("claude", "codex")
                     and getattr(backend, "_orchestra_system_channel_prompt", None)
                     == self._current_prompt
                 ):
                     # This CLI was started with exactly the rebuilt prompt in its system
-                    # channel; a copy in the user turn would bake it into the history twice.
+                    # channel (--append-system-prompt-file / developerInstructions); a copy
+                    # in the user turn would bake it into the history twice.
                     self._log("status", "prompt delivered via system channel; not replayed")
                 else:
                     message = f"{inject_prefix}{message}"
@@ -2514,6 +2686,28 @@ class AgentSession:
                 self._temp_rules_fp = temp_rules.block_fingerprint(self._current_prompt)
                 self._prompt_injected = True
                 self.system_prompt = self._current_prompt
+                native_sid = self.session_id or getattr(backend, "session_id", None) or ""
+                _save_persisted_prompt_state(
+                    self.id,
+                    native_session_id=native_sid,
+                    prompt=self._current_prompt,
+                    template_hash=self._template_hash,
+                )
+                self._delivered_prompt_native_id = native_sid
+            elif self.backend_type != "hub" and self._current_prompt and not self._prompt_injected:
+                # Fresh turn 1 delivered self.system_prompt via the backend; mark it injected
+                # and persist its hash so turn 2 and post-restart resumes do not replay it.
+                self._template_hash = self._template_hash or prompt_template_hash(self.role)
+                self._temp_rules_fp = temp_rules.block_fingerprint(self._current_prompt)
+                self._prompt_injected = True
+                native_sid = self.session_id or getattr(backend, "session_id", None) or ""
+                _save_persisted_prompt_state(
+                    self.id,
+                    native_session_id=native_sid,
+                    prompt=self._current_prompt,
+                    template_hash=self._template_hash,
+                )
+                self._delivered_prompt_native_id = native_sid
 
             if capabilities.event_stream == "per_turn" and not receipt_listener_started:
                 self._listen_task = asyncio.create_task(
@@ -5136,6 +5330,8 @@ class AgentSession:
         # on the abort branches the pre-compact session is restored and its prompt
         # is still live, so resetting there would buy a needless full re-inject.
         self._prompt_injected = False
+        self._delivered_prompt_native_id = ""
+        _clear_persisted_prompt_state(self.id)
         if pre_compact_session_id:
             self.session_id_history.append({
                 "session_id": pre_compact_session_id,
@@ -5619,6 +5815,8 @@ class AgentSession:
         self.last_summary = ""
         self._last_context = empty_context()
         self._prompt_injected = False
+        self._delivered_prompt_native_id = ""
+        _clear_persisted_prompt_state(self.id)
         self._hibernated = False
         self._handoff_config_dir = ""
         self._handoff_recovery_required = False
@@ -6074,6 +6272,8 @@ class AgentSession:
         self.backend_type = new_runtime
         self._backend = target_backend
         self._prompt_injected = False
+        self._delivered_prompt_native_id = ""
+        _clear_persisted_prompt_state(self.id)
         self._hibernated = False
         total_tokens = int(self._last_context.get("total_tokens") or 0)
         target_window = get_model_spec(new_model).context_length
@@ -6359,6 +6559,26 @@ class AgentSession:
             snapshot = self._to_db_dict()
             try:
                 await asyncio.get_running_loop().run_in_executor(_db_executor(), save_session, snapshot)
+                if (
+                    self._prompt_injected
+                    and self.session_id
+                    and self._current_prompt
+                    and self._delivered_prompt_native_id != self.session_id
+                ):
+                    delivered_sid = self.session_id
+                    delivered_prompt = self._current_prompt
+                    delivered_th = self._template_hash
+                    await asyncio.get_running_loop().run_in_executor(
+                        _db_executor(),
+                        partial(
+                            _save_persisted_prompt_state,
+                            self.id,
+                            native_session_id=delivered_sid,
+                            prompt=delivered_prompt,
+                            template_hash=delivered_th,
+                        ),
+                    )
+                    self._delivered_prompt_native_id = delivered_sid
                 failures = 0
             except Exception as e:
                 # The flag was cleared before the write: without re-arming it a failed

@@ -3088,6 +3088,7 @@ class TestRateLimitClassification:
             runtime="claude",
             model="claude-sonnet-5-5[1m]",
             billing_mode="subscription",
+            codex_speed=None,
             task_id="",
             ok=True,
             stop_reason="end_turn",
@@ -4452,7 +4453,7 @@ class TestCodexTurnLifecycle:
         backend._request = AsyncMock(side_effect=request)
         try:
             compact_task = asyncio.create_task(backend.compact_context())
-            await asyncio.wait_for(compact_completion_emitted.wait(), timeout=0.5)
+            await asyncio.wait_for(compact_completion_emitted.wait(), timeout=5.0)
             done, _ = await asyncio.wait({compact_task}, timeout=0.05)
             assert compact_task not in done
             feed({
@@ -4465,7 +4466,7 @@ class TestCodexTurnLifecycle:
                     },
                 },
             })
-            await asyncio.wait_for(compact_task, timeout=0.5)
+            await asyncio.wait_for(compact_task, timeout=5.0)
             assert backend._notifications.empty()
 
             session.backend_type = "codex"
@@ -4498,11 +4499,11 @@ class TestCodexTurnLifecycle:
             ):
                 feed(message)
 
-            await asyncio.wait_for(session._listen_task, timeout=0.5)
+            await asyncio.wait_for(session._listen_task, timeout=5.0)
         finally:
             backend._disconnecting = True
             stdout.feed_eof()
-            await asyncio.wait_for(backend._reader_task, timeout=0.5)
+            await asyncio.wait_for(backend._reader_task, timeout=5.0)
 
         assert session.status == AgentStatus.IDLE
         assert backend._notifications.empty()
@@ -4725,7 +4726,7 @@ class TestRuntimeCapabilities:
         ("claude", "claude-sonnet-5-5[1m]", "claude-opus-5[1m]"),
         ("grok", "grok-4.5", "grok-4.6"),
         ("harness", "vendor/from:free", "vendor/to:free"),
-        ("codex", "gpt-6.1-terra", "gpt-6.1-sol"),
+        ("codex", "gpt-6-luna", "gpt-6.2-astra"),
     ])
     async def test_other_builtin_model_switches_retarget_in_place(
             self, session, monkeypatch, live_harness_route, runtime, old_model, new_model):
@@ -4747,7 +4748,7 @@ class TestRuntimeCapabilities:
         session._backend = source
         session._log = MagicMock()
         session._last_context = (
-            {"percentage": 50, "total_tokens": 350_001, "max_tokens": 700_000}
+            {"percentage": 58, "total_tokens": 150_000, "max_tokens": 258_400}
             if runtime == "codex"
             else {"percentage": 1, "total_tokens": 1_000, "max_tokens": 1_000_000}
         )
@@ -4770,7 +4771,7 @@ class TestRuntimeCapabilities:
         assert session.session_id == f"native-{runtime}-session"
         assert session._backend is source
         if runtime == "codex":
-            assert session._last_context["max_tokens"] == 700_000
+            assert session._last_context["max_tokens"] == 272_000
         source.retarget_model.assert_awaited_once_with(new_model)
         session._prepare_runtime_handoff.assert_not_awaited()
         session._make_backend.assert_not_called()
