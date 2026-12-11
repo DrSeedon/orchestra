@@ -896,3 +896,34 @@ async def test_hub_checks_temp_rule_secrets_before_launch_or_resume(env, monkeyp
             await backend._start(SimpleNamespace(tool_call=api), state,
                                  backend._prompt("task", first=not thread_id))
     api.assert_not_awaited()
+
+
+def test_empty_rules_yaml_renders_zero_byte_block(env):
+    """Empty `rules: []` with header comments parses cleanly and injects 0 bytes."""
+    content = (
+        "# Temporary agent rules, managed by the temp_rule_* tools; hand edits and git pulls are honoured.\n"
+        "# An entry without a reason, or without a date in mode expires/review, is skipped with a warning.\n"
+        "rules: []\n"
+    )
+    for scope in (ROOT, ORCH_SCOPE):
+        path = Path(scope) / ".orchestra" / "temp-rules.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        assert temp_rules._read(scope, strict=True) == []
+    assert temp_rules.active_block(role="worker", is_orch=False, scope=ORCH_SCOPE, name="w1") == ""
+    assert temp_rules.active_block(role="orchestrator", is_orch=True, scope=ROOT, name="Orchestra-orchestrator") == ""
+    assert temp_rules.with_block("base prompt", role="worker", is_orch=False, scope=ORCH_SCOPE, name="w1") == "base prompt"
+    assert temp_rules.with_block("base prompt", role="orchestrator", is_orch=True, scope=ROOT, name="Orchestra-orchestrator") == "base prompt"
+
+
+def test_repo_temp_rules_yaml_has_no_legacy_permanent_entries():
+    """Repository `.orchestra/temp-rules.yaml` must parse cleanly and not carry legacy permanent rules."""
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    rules_path = repo_root / ".orchestra" / "temp-rules.yaml"
+    data = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    assert isinstance(data.get("rules"), list)
+    permanent = [r for r in data["rules"] if isinstance(r, dict) and r.get("mode") == "permanent"]
+    assert permanent == [], f"Unexpected legacy permanent rules in {rules_path}: {permanent}"
