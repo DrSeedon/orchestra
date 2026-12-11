@@ -2301,6 +2301,52 @@ class TestSyncAgentsMd:
         assert sync_agents_md(wt.path) is False  # already in sync
         assert "AGENTS.md" in exclude.read_text()
 
+    def test_preserves_ignored_agents_md_symlink_to_claude_md_in_worktree(self, git_repo, wt_root):
+        """Seedon P2: ignored AGENTS.md -> CLAUDE.md symlink in main repo must stay a symlink in worktrees."""
+        from app.workspace import create_worktree, sync_agents_md
+
+        (git_repo / "AGENTS.md").symlink_to("CLAUDE.md")
+        exclude = git_repo / ".git" / "info" / "exclude"
+        exclude.write_text(exclude.read_text() + "\nAGENTS.md\n")
+
+        wt = create_worktree(str(git_repo), "w-seedon-symlink")
+        wt_agents = Path(wt.path) / "AGENTS.md"
+        wt_claude = Path(wt.path) / "CLAUDE.md"
+        assert wt_agents.is_symlink()
+        assert os.readlink(wt_agents) == "CLAUDE.md"
+        assert wt_agents.resolve() == wt_claude.resolve()
+        assert wt_agents.read_text() == "# instructions"
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=wt.path, capture_output=True, text=True,
+        ).stdout
+        assert "AGENTS.md" not in status
+        assert sync_agents_md(wt.path) is False
+        assert wt_agents.is_symlink()
+
+    def test_upgrades_existing_copy_to_symlink_when_main_repo_uses_symlink(self, git_repo, wt_root):
+        from app.workspace import create_worktree, sync_agents_md
+
+        wt = create_worktree(str(git_repo), "w-upgrade")
+        wt_agents = Path(wt.path) / "AGENTS.md"
+        assert not wt_agents.is_symlink()
+        (git_repo / "AGENTS.md").symlink_to("CLAUDE.md")
+        assert sync_agents_md(wt.path) is True
+        assert wt_agents.is_symlink()
+        assert os.readlink(wt_agents) == "CLAUDE.md"
+        assert sync_agents_md(wt.path) is False
+
+    def test_external_agents_symlink_in_repo_is_not_replicated(self, git_repo, wt_root, tmp_path):
+        from app.workspace import create_worktree
+
+        outside = tmp_path / "external-rules.md"
+        outside.write_text("# external")
+        (git_repo / "AGENTS.md").symlink_to(outside)
+
+        wt = create_worktree(str(git_repo), "w-ext-symlink")
+        wt_agents = Path(wt.path) / "AGENTS.md"
+        assert not wt_agents.is_symlink()
+        assert wt_agents.read_text() == "# instructions"
+
     def test_no_tmp_file_left_behind(self, git_repo, wt_root):
         from app.workspace import create_worktree, sync_agents_md
         wt = create_worktree(str(git_repo), "w1")

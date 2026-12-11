@@ -678,13 +678,51 @@ def tracked_paths(worktree_path: str | Path, rels: list[str]) -> set[str]:
     return {p for p in result.stdout.split("\0") if p}
 
 
-def sync_agents_md(worktree_path: str) -> bool:
+def _source_agents_symlinks_to_claude(
+    wt: Path, source_repo: str | Path | None = None,
+) -> bool:
+    """True when the main repository maintains AGENTS.md as a symlink to CLAUDE.md."""
+    repo_root: Path | None = Path(source_repo) if source_repo is not None else None
+    if repo_root is None:
+        res = _git_cmd(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(wt), capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            return False
+        raw_common = res.stdout.strip()
+        if not raw_common:
+            return False
+        common = Path(raw_common)
+        if not common.is_absolute():
+            common = (wt / common).resolve()
+        else:
+            common = common.resolve()
+        if common.name != ".git":
+            return False
+        repo_root = common.parent
+    try:
+        if repo_root.resolve() == wt.resolve():
+            return False
+        src_agents = repo_root / "AGENTS.md"
+        src_claude = repo_root / "CLAUDE.md"
+        if not src_agents.is_symlink() or not src_claude.is_file():
+            return False
+        return src_agents.resolve() == src_claude.resolve()
+    except OSError:
+        return False
+
+
+def sync_agents_md(worktree_path: str, *, source_repo: str | Path | None = None) -> bool:
     """Mirror CLAUDE.md → AGENTS.md: Codex CLI reads project instructions from AGENTS.md only.
 
     Re-runs on every backend (re)connect, not just at worktree creation — a long-lived worker
     would otherwise keep the CLAUDE.md snapshot from the day it was spawned.
     A git-TRACKED AGENTS.md belongs to the repo (Orchestra is public — a third-party project
-    may ship one) → left alone. mtime is useless here (the copy is always newer), compare bytes.
+    may ship one) → left alone. When the main repository maintains an ignored symlink
+    ``AGENTS.md -> CLAUDE.md`` (e.g. Seedon hygiene contract), mirror it as a relative
+    symlink ``AGENTS.md -> CLAUDE.md`` rather than a dereferenced regular-file copy.
+    mtime is useless here (the copy is always newer), compare bytes for regular-file mirrors.
     """
     wt = Path(worktree_path)
     claude_md = wt / "CLAUDE.md"
@@ -709,12 +747,22 @@ def sync_agents_md(worktree_path: str) -> bool:
         logger.info(f"AGENTS.md is tracked by the repo at {wt} — mirror skipped")
         return False
     if agents_md.is_symlink():
-        logger.warning(f"AGENTS.md in {wt} is a symlink — mirror skipped (copy would clobber its target)")
+        try:
+            same_target = agents_md.resolve() == claude_md.resolve()
+        except OSError:
+            same_target = False
+        if same_target:
+            _exclude_worktree_artifacts(wt)
+        else:
+            logger.warning(
+                f"AGENTS.md in {wt} is a symlink — mirror skipped (copy would clobber its target)"
+            )
         return False
     # Old worktrees predate AGENTS.md joining the exclude list — do this even when the mirror is
     # already current, otherwise it keeps showing up as untracked junk and can block merge.
     _exclude_worktree_artifacts(wt)
-    if agents_md.exists() and agents_md.read_bytes() == claude_md.read_bytes():
+    want_symlink = _source_agents_symlinks_to_claude(wt, source_repo=source_repo)
+    if not want_symlink and agents_md.exists() and agents_md.read_bytes() == claude_md.read_bytes():
         return False
     # Write via tmp + mv: a half-written mirror is exactly the silent truncation this whole
     # change exists to prevent. mv through _git_cmd for the same agent-user path as cp.
@@ -722,13 +770,19 @@ def sync_agents_md(worktree_path: str) -> bool:
     # third-party repo, and two concurrent syncs would write into the same inode.
     tmp = wt / f".AGENTS.md.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        _copy_file(claude_md, tmp)
+        if want_symlink:
+            linked = _git_cmd(["ln", "-s", "CLAUDE.md", str(tmp)], capture_output=True, text=True)
+            if linked.returncode != 0:
+                detail = linked.stderr.strip() or linked.stdout.strip() or f"exit {linked.returncode}"
+                raise OSError(f"symlink CLAUDE.md -> AGENTS.md failed: {detail}")
+        else:
+            _copy_file(claude_md, tmp)
         moved = _git_cmd(["mv", "-f", str(tmp), str(agents_md)], capture_output=True, text=True)
         if moved.returncode != 0:
             detail = moved.stderr.strip() or moved.stdout.strip() or f"exit {moved.returncode}"
             raise OSError(f"mirror CLAUDE.md -> AGENTS.md failed: {detail}")
     finally:
-        if tmp.exists():
+        if tmp.is_symlink() or tmp.exists():
             _git_cmd(["rm", "-f", str(tmp)], capture_output=True, text=True)
     return True
 
@@ -969,7 +1023,7 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
             # ignore file would manufacture managed state and break prompt load.
             if private_folder.has_worker_memory_project_state(repo):
                 private_folder.ensure_private(wt_path)
-            sync_agents_md(str(wt_path))
+            sync_agents_md(str(wt_path), source_repo=repo)
         except Exception as setup_error:
             cleanup_errors: list[str] = []
             branch_deleted = False
