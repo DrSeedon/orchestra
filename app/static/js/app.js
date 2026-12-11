@@ -1268,6 +1268,7 @@ function restoreDraft() {
 
 
 document.addEventListener('DOMContentLoaded', () => {
+    _loadAmbientThemes().catch(() => {});
     initResizableFilePanel();
     switchLeftTab('projects');
     $('#mobile-info-open')?.addEventListener('click', () => toggleMobileInfoPanel(true));
@@ -2071,6 +2072,40 @@ const _filePreviewState = {
 let _filePreviewInitialized = false;
 let _filePreviewCopyTimer = null;
 let _filePreviewRenderersPromise = null;
+let _ambientThemesPromise = null;
+
+function _loadAmbientThemes() {
+    if (window.OrchestraAmbientThemes) return Promise.resolve(window.OrchestraAmbientThemes);
+    if (_ambientThemesPromise) return _ambientThemesPromise;
+    _ambientThemesPromise = new Promise((resolve, reject) => {
+        const appScript = document.querySelector('script[src*="/static/js/app.js"]');
+        let appVer = '';
+        if (appScript && appScript.src) {
+            try { appVer = new URL(appScript.src, window.location.origin).searchParams.get('v') || ''; } catch {}
+        }
+        const buildTag = document.body?.dataset?.build || '';
+        const ver = [appVer, buildTag].filter(Boolean).join('-');
+        const script = document.createElement('script');
+        script.src = ver
+            ? `/static/js/ambient-themes.js?v=${encodeURIComponent(ver)}`
+            : '/static/js/ambient-themes.js';
+        script.async = true;
+        script.onload = () => {
+            if (window.OrchestraAmbientThemes) {
+                resolve(window.OrchestraAmbientThemes);
+            } else {
+                _ambientThemesPromise = null;
+                reject(new Error('OrchestraAmbientThemes did not initialize'));
+            }
+        };
+        script.onerror = () => {
+            _ambientThemesPromise = null;
+            reject(new Error('Failed to load ambient-themes.js'));
+        };
+        document.head.appendChild(script);
+    });
+    return _ambientThemesPromise;
+}
 
 const _FILE_PREVIEW_WIDE_RE = /\.(xlsx|xlsm|csv|tsv|pptx|docx|pdf|html?|ipynb|zip|aab|apk|whl|jar|epub)$/i;
 const _FILE_PREVIEW_RENDERER_RE = /\.(xlsx|xlsm|docx|pptx|zip|aab|apk|whl|jar|epub|pdf|mp4|webm|mov|m4v|ogg|oga|mp3|wav|m4a|opus|flac|png|jpe?g|webp|gif|bmp|ico|svg|html?|csv|tsv|ipynb|jsonl|ndjson)$/i;
