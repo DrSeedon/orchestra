@@ -2179,7 +2179,7 @@ html[data-theme^="winter"] body::before {
     content: '';
     position: fixed;
     inset: 0;
-    z-index: -2;
+    z-index: -3;
     pointer-events: none;
     background-color: #0b1215;
     background-image:
@@ -2195,7 +2195,7 @@ html[data-theme^="winter"] body::after {
     content: '';
     position: fixed;
     inset: 0;
-    z-index: -1;
+    z-index: -2;
     pointer-events: none;
     background: linear-gradient(
         180deg,
@@ -3346,4 +3346,178 @@ ol.fp-docx-list { list-style: decimal; }
     font-size: 12px;
     line-height: 1.48;
     color: var(--ink-body);
+}
+
+/* === V-1444: Subtle Animated Ambient Background Themes === */
+html[data-ambient-theme]:not([data-ambient-theme="off"]) body {
+    position: relative;
+    isolation: isolate;
+}
+.ambient-theme-canvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: -1;
+    pointer-events: none !important;
+    display: block;
+    user-select: none;
+}
+.ambient-theme-canvas[hidden] {
+    display: none;
+}
+html[data-theme="classic"][data-ambient-theme]:not([data-ambient-theme="off"]) .orch-sidebar {
+    background: rgba(10, 14, 23, 0.84);
+}
+html[data-theme="classic"][data-ambient-theme]:not([data-ambient-theme="off"]) .top-strip {
+    background: rgba(10, 14, 23, 0.86);
+}
+html[data-theme="classic"][data-ambient-theme]:not([data-ambient-theme="off"]) #usage-bar {
+    background: rgba(10, 14, 23, 0.88);
+}
+
+.ambient-theme-btn {
+    position: relative;
+    width: 28px;
+    height: 26px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-soft);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    transition: background .15s, border-color .15s, color .15s;
+}
+.ambient-theme-btn:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+    color: var(--ink);
+}
+.ambient-theme-btn[data-ambient-active="true"] {
+    color: var(--accent-ink);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.ambient-theme-btn .ambient-svg {
+    flex: none;
+    display: block;
+}
+.ambient-active-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 9999px;
+    background: var(--accent);
+    opacity: 0;
+    transform: scale(0.5);
+    transition: opacity .15s ease, transform .15s ease;
+    pointer-events: none;
+}
+.ambient-theme-btn[data-ambient-active="true"] .ambient-active-dot {
+    opacity: 0.92;
+    transform: scale(1);
+}
+
+.ambient-theme-popover {
+    position: fixed;
+    z-index: 95;
+    width: 264px;
+    padding: 6px;
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel-bg-strong, rgba(15, 23, 42, 0.96));
+    backdrop-filter: blur(14px);
+    box-shadow: 0 14px 36px rgba(2, 6, 12, 0.62), 0 0 0 1px rgba(148, 197, 208, 0.06);
+    color: var(--ink);
+}
+.ambient-theme-popover.hidden {
+    display: none;
+}
+.ambient-popover-head {
+    padding: 4px 8px 6px;
+    border-bottom: 1px solid var(--border-soft);
+    margin-bottom: 4px;
+}
+.ambient-popover-title {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--ink-soft);
+}
+.ambient-popover-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.ambient-theme-option {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 8px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--ink-body);
+    text-align: left;
+    cursor: pointer;
+    transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+.ambient-theme-option:hover {
+    background: var(--surface-2);
+    color: var(--ink-strong);
+}
+.ambient-theme-option.is-active {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    color: var(--accent-ink);
+}
+.ambient-opt-icon {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: color-mix(in srgb, var(--surface-3) 55%, transparent);
+    color: var(--ink-soft);
+}
+.ambient-theme-option.is-active .ambient-opt-icon {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--accent-ink);
+}
+.ambient-opt-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.ambient-opt-name {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.25;
+}
+.ambient-opt-desc {
+    font-size: 10.5px;
+    line-height: 1.25;
+    color: var(--ink-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ambient-theme-option.is-active .ambient-opt-desc {
+    color: color-mix(in srgb, var(--accent-ink) 74%, transparent);
+}
+.ambient-opt-check {
+    flex: none;
+    width: 14px;
+    text-align: center;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--accent);
 }
