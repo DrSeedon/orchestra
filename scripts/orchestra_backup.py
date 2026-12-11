@@ -107,17 +107,32 @@ class BackupError(RuntimeError):
         self.step = step
 
 
-def _run(args: list[str], *, input_text: str | None = None) -> str:
+GIT_NETWORK_TIMEOUT_SECONDS = 60
+
+
+def _run(
+    args: list[str],
+    *,
+    input_text: str | None = None,
+    timeout: float | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    run_env = dict(os.environ if env is None else env)
+    run_env.setdefault("GIT_TERMINAL_PROMPT", "0")
     proc = subprocess.Popen(
         args,
-        stdin=subprocess.PIPE if input_text is not None else None,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=run_env,
     )
     _ACTIVE_PROCS.add(proc)
     try:
-        stdout, stderr = proc.communicate(input=input_text)
+        try:
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{args[0]} timed out after {timeout}s") from exc
     except BaseException:
         try:
             proc.terminate()
@@ -166,14 +181,17 @@ def _gh_credential_helper() -> str:
     return f"!{shlex.quote(executable)} auth git-credential"
 
 
-def _git_https(repo: Path, *args: str) -> str:
+def _git_https(repo: Path, *args: str, timeout: float = GIT_NETWORK_TIMEOUT_SECONDS) -> str:
     """Use the already authenticated gh account without persisting Git credentials."""
-    return _run([
-        "git", "-C", str(repo),
-        "-c", "credential.helper=",
-        "-c", f"credential.helper={_gh_credential_helper()}",
-        *args,
-    ])
+    return _run(
+        [
+            "git", "-C", str(repo),
+            "-c", "credential.helper=",
+            "-c", f"credential.helper={_gh_credential_helper()}",
+            *args,
+        ],
+        timeout=timeout,
+    )
 
 
 def _scan_and_push_tasks(repo: Path) -> None:
