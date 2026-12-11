@@ -660,3 +660,12 @@ def test_unhobbling_pr3_clean_prompts_no_ghosts_or_duplicates():
     # CTO / sub-orchestrator explicitly permitted 1-2 file surgical prompt/config/doc edits
     sub_orch = P.prompt_path(PIPELINE, "roles/sub-orchestrator.md").read_text(encoding="utf-8")
     assert "1–2 file" in sub_orch or "1-2 file" in sub_orch
+
+    # Global orchestrator prompt must stay project-agnostic (no Orchestra-only orchestra-cto hardcode)
+    assert "orchestra-cto" not in orch
+    assert "orchestra-cto" not in P.build_system_prompt(PIPELINE, "orchestrator")
+
+    # Default orchestrator/sub-orchestrator models must not point to manual-only retired worker models
+    from app.models import MANUAL_ONLY_MODEL_IDS
+    for orch_role in ("orchestrator", "sub-orchestrator"):
+        assert P.get_role(PIPELINE, orch_role).model not in MANUAL_ONLY_MODEL_IDS

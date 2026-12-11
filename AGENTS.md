@@ -59,6 +59,9 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
   (in their worktree) may apply small 1–2-file prompt/config/doc/minor fixes directly with
   verification; keep `$0` Hub workers for multi-file code, parallel work and heavy runs
   (`.orchestra/kb/rules-platform.md`).
+- Root Orchestra CEO cadence (`Orchestra-orchestrator` only): keep owner turns to at most
+  two quick read-only checks; delegate SSH, test suites, merges and incident investigation
+  to technical lead `orchestra-cto` or an available worker instead of blocking the dialog.
 
 ## Runtime and safety
 
