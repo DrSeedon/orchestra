@@ -52,7 +52,17 @@ async def test_compact_catalog_and_full_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role,mode", [("worker", "full"), ("orchestrator", "read-only"), ("worker", "read-only")])
+@pytest.mark.parametrize(
+    "role,mode",
+    [
+        ("worker", "full"),
+        ("specialist", "full"),
+        ("implementer", "full"),
+        ("orchestrator", "read-only"),
+        ("worker", "read-only"),
+        ("specialist", "read-only"),
+    ],
+)
 async def test_meta_and_direct_calls_preserve_role_access(monkeypatch, role, mode):
     monkeypatch.setattr(m, "ROLE", role)
     monkeypatch.setattr(m, "ACCESS_MODE", mode)
@@ -60,7 +70,9 @@ async def test_meta_and_direct_calls_preserve_role_access(monkeypatch, role, mod
     api = AsyncMock()
     monkeypatch.setattr(m, "_api", api)
     tools = {tool.name: tool for tool in await m.mcp.list_tools()}
-    assert {"skill_search", "skill_get", "orchestra_tool_call", "orchestra_tool_describe"} <= set(tools)
+    assert {"skill_get", "orchestra_tool_call", "orchestra_tool_describe"} <= set(tools)
+    assert "skill_search" not in tools
+    assert "skill_search" in tools["orchestra_tool_call"].description
     for name in ("spawn_worker", "merge_worker", "kill_worker"):
         assert name not in tools
         assert name not in tools["orchestra_tool_call"].description
@@ -459,7 +471,7 @@ async def test_v1397_tool_registries_scoping_and_schema_budget(monkeypatch):
     for dead_symbol in ("codex_review", "dynamic_workflow", "_normalize_dynamic_task", "_resolve_codex_review_model"):
         assert not hasattr(m, dead_symbol), f"Dead symbol still present on mcp_stdio: {dead_symbol}"
 
-    # Root Orchestra-orchestrator gets all 6 promoted tools eagerly and stays <= 18 KiB (18,432 B).
+    # Root Orchestra-orchestrator keeps core eager tools, defers the 7 low-call tools, and stays <= 16 KiB.
     monkeypatch.setattr(m, "ROLE", "orchestrator")
     monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
     monkeypatch.setattr(m, "SCOPE", m.ORCHESTRA_SCOPE)
@@ -468,26 +480,164 @@ async def test_v1397_tool_registries_scoping_and_schema_budget(monkeypatch):
     monkeypatch.setattr(m, "DISABLED_TOOLS", [])
     monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", "1")
     root_compact = await m.mcp.list_tools()
-    root_names = {tool.name for tool in root_compact}
-    promoted = {
-        "restart_orchestra", "list_orchestrators", "change_worker_model",
-        "get_worker_info", "get_worker_logs", "task_get",
+    root_by_name = {tool.name: tool for tool in root_compact}
+    root_names = set(root_by_name)
+    deferred_seven = {
+        "skill_search", "change_worker_model", "notify_user",
+        "list_orchestrators", "restart_orchestra", "get_worker_info", "task_list",
     }
-    assert promoted <= root_names
+    assert deferred_seven.isdisjoint(root_names)
+    assert deferred_seven.isdisjoint(m.EAGER_ORCHESTRA_TOOLS)
+    assert set(m._COMPACT_TOOL_DESCRIPTIONS) <= m.EAGER_ORCHESTRA_TOOLS
+    for tool_name in deferred_seven:
+        assert tool_name in root_by_name["orchestra_tool_call"].description
+    assert {"get_worker_logs", "task_get"} <= root_names
     assert root_names == m.EAGER_ORCHESTRA_TOOLS
-    assert _wire_size(root_compact) <= 18_432, f"Orchestra-orchestrator compact schema {_wire_size(root_compact)} B > 18432 B"
+    assert _wire_size(root_compact) <= 16_000, f"Orchestra-orchestrator compact schema {_wire_size(root_compact)} B > 16000 B"
 
-    # Ordinary workers do not see notify_user or worker-management tools in catalog or dispatch.
+    # Non-spawning worker roles (worker, specialist, implementer) never see orchestrator-only tools.
     api = AsyncMock()
     monkeypatch.setattr(m, "_api", api)
-    monkeypatch.setattr(m, "ROLE", "worker")
-    monkeypatch.setattr(m, "WORKER_NAME", "plain-worker")
-    worker_compact = {tool.name: tool for tool in await m.mcp.list_tools()}
-    for orch_only in ("notify_user", "stop_worker", "retry_initial_delivery", "update_worker_description", "restart_orchestra"):
-        assert orch_only not in worker_compact
-        assert orch_only not in worker_compact["orchestra_tool_call"].description
-        for caller in (orch_only, "orchestra_tool_describe", "orchestra_tool_call"):
-            args = {"reason": "x"} if caller == "notify_user" else ({"tool": orch_only} if caller != orch_only else {})
-            res = await m.mcp.call_tool(caller, args)
-            assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
+    for role in ("worker", "specialist", "implementer"):
+        monkeypatch.setattr(m, "ROLE", role)
+        monkeypatch.setattr(m, "WORKER_NAME", f"plain-{role}")
+        role_compact = {tool.name: tool for tool in await m.mcp.list_tools()}
+        assert set(role_compact).isdisjoint(tool_scoping._ORCHESTRATOR_ONLY_TOOLS)
+        for orch_only in (
+            "notify_user", "stop_worker", "retry_initial_delivery",
+            "update_worker_description", "restart_orchestra",
+            "spawn_worker", "merge_worker", "kill_worker",
+            "change_worker_model", "list_orchestrators",
+        ):
+            assert orch_only not in role_compact
+            assert orch_only not in role_compact["orchestra_tool_call"].description
+            for caller in (orch_only, "orchestra_tool_describe", "orchestra_tool_call"):
+                args = {"reason": "x"} if caller == "notify_user" else ({"tool": orch_only} if caller != orch_only else {})
+                res = await m.mcp.call_tool(caller, args)
+                assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
     api.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v1438_seven_deferred_tools_work_via_orchestra_tool_call_and_enforce_permissions(monkeypatch, tmp_path):
+    """All 7 newly deferred tools remain 100% functional via orchestra_tool_describe/call with identical permissions."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(mcp_skills, "_PIPELINE_SKILLS", tmp_path / "pipeline")
+    _put(tmp_path / "pipeline/demo.md", "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n")
+    monkeypatch.setattr(m, "ACCESS_MODE", "full")
+    monkeypatch.setattr(m, "DISABLED_TOOLS", [])
+    monkeypatch.setattr(m, "_ACP_MCP_GUARD", False)
+    monkeypatch.setattr(m, "LOOP_DETECT_ENABLED", False)
+    monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", "1")
+
+    api_calls = []
+
+    async def fake_api(method, path, **kwargs):
+        api_calls.append((method, path, kwargs))
+        if path == "/api/orchestrators":
+            return [{"name": "Orchestra-orchestrator", "status": "idle", "scope": m.ORCHESTRA_SCOPE, "cost_usd": 0.0}]
+        if path == "/api/system/restart-orchestra":
+            return {"ok": True, "scheduled": True, "status": "scheduled"}
+        if path == "/api/attention":
+            return {"ok": True, "event_id": "evt-1438", "kind": kwargs["json"]["kind"], "reason": kwargs["json"]["reason"]}
+        if path == "/api/sessions/peer/change-model":
+            return {"changed": True, "old_model": "hubsol", "model": kwargs["json"]["model"], "history_transfer": {"mode": "native"}}
+        if path == "/api/sessions/peer":
+            return {"name": "peer", "status": "idle"}
+        if path == "/api/tm/tasks":
+            return [{"par": "V-1438", "title": "PR #2"}]
+        raise AssertionError(f"Unexpected API call: {method} {path}")
+
+    monkeypatch.setattr(m, "_api", fake_api)
+
+    # 1. Root Orchestra-orchestrator can describe & invoke all 7 deferred tools via orchestra_tool_call.
+    monkeypatch.setattr(m, "ROLE", "orchestrator")
+    monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
+    monkeypatch.setattr(m, "SCOPE", m.ORCHESTRA_SCOPE)
+    monkeypatch.setattr(m, "PARENT_NAME", "")
+
+    cases = [
+        ("skill_search", {"query": "demo"}),
+        ("change_worker_model", {"name": "peer", "model": "hubsol"}),
+        ("notify_user", {"reason": "Decision needed", "kind": "waiting"}),
+        ("list_orchestrators", {}),
+        ("restart_orchestra", {"reason": "PR #2 rollout"}),
+        ("get_worker_info", {"name": "peer"}),
+        ("task_list", {"status": "new"}),
+    ]
+    for tool_name, arguments in cases:
+        desc = await m.mcp.call_tool("orchestra_tool_describe", {"tool": tool_name})
+        assert not desc.isError, f"describe failed for {tool_name}: {desc}"
+        assert desc.structuredContent["result"]["name"] == tool_name
+        assert desc.structuredContent["result"]["description"]
+        res = await m.mcp.call_tool("orchestra_tool_call", {"tool": tool_name, "arguments": arguments})
+        assert not res.isError, f"orchestra_tool_call failed for {tool_name}: {res}"
+
+    assert any(path == "/api/orchestrators" for _, path, _ in api_calls)
+    assert any(path == "/api/system/restart-orchestra" for _, path, _ in api_calls)
+    assert any(path == "/api/attention" for _, path, _ in api_calls)
+    assert any(path == "/api/sessions/peer/change-model" for _, path, _ in api_calls)
+    assert any(path == "/api/sessions/peer" for _, path, _ in api_calls)
+    assert any(path == "/api/tm/tasks" for _, path, _ in api_calls)
+
+    # 2. Non-spawning roles (worker, specialist, implementer) get read-only/task deferred tools,
+    #    and are blocked from orchestrator-only deferred tools with zero API side effects.
+    for role in ("worker", "specialist", "implementer"):
+        api_calls.clear()
+        monkeypatch.setattr(m, "ROLE", role)
+        monkeypatch.setattr(m, "WORKER_NAME", f"test-{role}")
+        for allowed_tool, args in (
+            ("skill_search", {"query": "demo"}),
+            ("get_worker_info", {"name": "peer"}),
+            ("task_list", {}),
+        ):
+            res = await m.mcp.call_tool("orchestra_tool_call", {"tool": allowed_tool, "arguments": args})
+            assert not res.isError, f"{role} should be allowed to call {allowed_tool}: {res}"
+        api_calls.clear()
+        for blocked_tool, args in (
+            ("change_worker_model", {"name": "peer", "model": "hubsol"}),
+            ("notify_user", {"reason": "x"}),
+            ("list_orchestrators", {}),
+            ("restart_orchestra", {"reason": "x"}),
+        ):
+            for meta_caller in ("orchestra_tool_describe", "orchestra_tool_call"):
+                payload = {"tool": blocked_tool} if meta_caller == "orchestra_tool_describe" else {"tool": blocked_tool, "arguments": args}
+                res = await m.mcp.call_tool(meta_caller, payload)
+                assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
+        assert api_calls == []
+
+    # 3. Non-root orchestrator / sub-orchestrator / full-cycle: allowed 6, blocked on restart_orchestra.
+    for role, name, parent in (
+        ("orchestrator", "other-orch", ""),
+        ("sub-orchestrator", "orchestra-cto", "Orchestra-orchestrator"),
+        ("full-cycle", "fc-worker", "Orchestra-orchestrator"),
+    ):
+        api_calls.clear()
+        monkeypatch.setattr(m, "ROLE", role)
+        monkeypatch.setattr(m, "WORKER_NAME", name)
+        monkeypatch.setattr(m, "PARENT_NAME", parent)
+        denied = await m.mcp.call_tool("orchestra_tool_call", {"tool": "restart_orchestra", "arguments": {"reason": "x"}})
+        assert denied.isError and denied.structuredContent["error"]["code"] == "tool_not_allowed"
+        assert api_calls == []
+        allowed = await m.mcp.call_tool("orchestra_tool_call", {"tool": "list_orchestrators", "arguments": {}})
+        assert not allowed.isError
+
+    # 4. DISABLED_TOOLS and ACCESS_MODE="read-only" still gate deferred tools via orchestra_tool_call.
+    monkeypatch.setattr(m, "ROLE", "orchestrator")
+    monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
+    monkeypatch.setattr(m, "PARENT_NAME", "")
+    monkeypatch.setattr(m, "DISABLED_TOOLS", ["task_list"])
+    api_calls.clear()
+    res = await m.mcp.call_tool("orchestra_tool_call", {"tool": "task_list", "arguments": {}})
+    assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
+    assert api_calls == []
+
+    monkeypatch.setattr(m, "DISABLED_TOOLS", [])
+    monkeypatch.setattr(m, "ACCESS_MODE", "read-only")
+    for mutating in ("change_worker_model", "notify_user", "restart_orchestra"):
+        res = await m.mcp.call_tool("orchestra_tool_call", {"tool": mutating, "arguments": {}})
+        assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
+    assert api_calls == []
+    for ro_tool, args in (("skill_search", {"query": "demo"}), ("list_orchestrators", {}), ("get_worker_info", {"name": "peer"}), ("task_list", {})):
+        res = await m.mcp.call_tool("orchestra_tool_call", {"tool": ro_tool, "arguments": args})
+        assert not res.isError, f"read-only deferred tool {ro_tool} failed: {res}"

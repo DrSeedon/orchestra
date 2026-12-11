@@ -22,6 +22,12 @@ from tests.test_antigravity_acp import stand
 pytestmark = pytest.mark.usefixtures("no_real_exit_guard")
 
 
+@pytest.fixture(autouse=True)
+def _offline_acp_env(monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_ACP_OFFLINE", "1")
+    monkeypatch.delenv("ORCHESTRA_EXTERNAL_ACP_MUX", raising=False)
+
+
 def _bind_native_session(home: Path, native_id: str, app_id: str) -> None:
     owner = SimpleNamespace(home=home, epoch=profile_epoch(home))
     bind_session(owner, native_id, app_id)
@@ -215,9 +221,11 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
     monkeypatch.setattr(m, "DISABLED_TOOLS", [])
     monkeypatch.setattr(m, "LOOP_DETECT_ENABLED", False)
 
-    # Hidden & blocked for workers, the technical lead and non-root orchestrators.
+    # Hidden & blocked for workers, non-spawning roles, technical lead and non-root orchestrators.
     cases = [
         ("worker", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE, ""),
+        ("specialist", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE, ""),
+        ("implementer", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE, ""),
         ("full-cycle", "full-worker", m.ORCHESTRA_SCOPE, ""),
         ("sub-orchestrator", "orchestra-cto", m.ORCHESTRA_SCOPE, "Orchestra-orchestrator"),
         ("orchestrator", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE, "parent"),
@@ -242,23 +250,23 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
             assert res.isError and res.structuredContent["error"]["code"] == "tool_not_allowed"
     api.assert_not_awaited()
 
-    # Exposed eagerly and callable directly for Orchestra-orchestrator in Orchestra scope (V-1397).
+    # Exposed as a deferred tool and callable via orchestra_tool_call for Orchestra-orchestrator in Orchestra scope.
     monkeypatch.setattr(m, "ROLE", "orchestrator")
     monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
     monkeypatch.setattr(m, "SCOPE", m.ORCHESTRA_SCOPE)
     monkeypatch.setattr(m, "PARENT_NAME", "")
     monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", "1")
     compact_tools = {t.name: t for t in await m.mcp.list_tools()}
-    assert "restart_orchestra" in compact_tools
-    assert "restart_orchestra" not in compact_tools["orchestra_tool_call"].description
+    assert "restart_orchestra" not in compact_tools
+    assert "restart_orchestra" in compact_tools["orchestra_tool_call"].description
 
     desc = await m.mcp.call_tool("orchestra_tool_describe", {"tool": "restart_orchestra"})
     assert not desc.isError
     assert desc.structuredContent["result"]["name"] == "restart_orchestra"
 
     res = await m.mcp.call_tool(
-        "restart_orchestra",
-        {"reason": "apply V-1321", "force": True},
+        "orchestra_tool_call",
+        {"tool": "restart_orchestra", "arguments": {"reason": "apply V-1321", "force": True}},
     )
     assert not res.isError
     assert res.structuredContent == {"result": api.return_value, "error": None}

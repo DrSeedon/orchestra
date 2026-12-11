@@ -4,9 +4,9 @@ import json
 import re
 
 
-# Tools that act on OTHER agents, merges, workflows or shared rules. An ordinary worker has
-# `can_spawn: []`, so it has nobody to manage: every schema here was pure harness tax (tool
-# definitions resent on each request) and an invitation to act outside its task.
+# Tools that act on OTHER agents, merges, workflows or shared rules. Non-spawning worker roles
+# have `can_spawn: []`, so they have nobody to manage: every schema here was pure harness tax
+# (tool definitions resent on each request) and an invitation to act outside their task.
 _ORCHESTRATOR_ONLY_TOOLS = frozenset({
     "list_orchestrators", "spawn_worker", "retry_initial_delivery", "change_worker_model",
     "compact_worker", "merge_worker", "resolve_merge_operation", "switch_worker_branch",
@@ -17,6 +17,7 @@ _ORCHESTRATOR_ONLY_TOOLS = frozenset({
 
 
 NARROW_TOOL_ROLES = frozenset({"reader", "reviewer"})
+NON_SPAWNING_WORKER_ROLES = frozenset({"worker", "specialist", "implementer", "reducer"})
 
 
 def role_tool_names(names: set[str], role: str) -> set[str]:
@@ -30,7 +31,7 @@ def role_tool_names(names: set[str], role: str) -> set[str]:
                         "get_worker_logs", "search_logs", "get_log_context",
                         "get_worker_info", "task_get", "task_list", "send_message", "update_progress",
                         "skill_search", "skill_get"}
-    if role == "worker":
+    if role in NON_SPAWNING_WORKER_ROLES:
         return names - _ORCHESTRATOR_ONLY_TOOLS
     return set(names)
 

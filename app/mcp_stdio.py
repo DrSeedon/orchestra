@@ -101,12 +101,11 @@ def publish_mcp_identity_canary(environ: dict[str, str] | None = None) -> Path |
 _META_ORCHESTRA_TOOLS = frozenset({"orchestra_tool_describe", "orchestra_tool_call"})
 EAGER_ORCHESTRA_TOOLS = frozenset({
     "send_message", "search_logs", "bg_create", "bg_list", "bg_cancel",
-    "worker_wip", "get_log_context", "list_agents", "list_orchestrators",
-    "get_worker_info", "get_worker_logs", "send_file", "send_files",
-    "update_progress", "task_create", "task_update", "task_list", "task_get",
-    "spawn_worker", "change_worker_model", "merge_worker", "kill_worker",
-    "notify_user", "restart_orchestra",
-    "skill_search", "skill_get",
+    "worker_wip", "get_log_context", "list_agents",
+    "get_worker_logs", "send_file", "send_files",
+    "update_progress", "task_create", "task_update", "task_get",
+    "spawn_worker", "merge_worker", "kill_worker",
+    "skill_get",
 }) | _META_ORCHESTRA_TOOLS
 
 
@@ -115,23 +114,17 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "spawn_worker": "Spawn isolated worktree worker. Follow model routing; pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id.",
     "send_message": "Trigger agent turn. Omit UUID delivery_id normally; retry ambiguous sends with same delivery_id. Quota holds durable. kind=blocked|out_of_scope|false_premise.",
     "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
-    "list_orchestrators": "List all orchestrators across projects.",
     "list_agents": "List orchestrators and workers in project.",
-    "get_worker_info": "Get worker status, model, task_id, description, context and prompt.",
     "get_worker_logs": "Get recent logs from a worker.",
     "get_log_context": "Fetch messages around a log_id from search_logs.",
     "update_progress": "Update progress: percent 0-100 and short status.",
     "worker_wip": "Show uncommitted files and unmerged commits (empty base_ref uses persisted base).",
     "kill_worker": "Stop and archive a worker. Blocked by dirty/unmerged work unless force=True.",
-    "change_worker_model": "Change idle worker model keeping dialog (clean_handoff=True starts fresh). Local luna needs model_reason.",
-    "restart_orchestra": "Orchestra-orchestrator only. Restart Orchestra (deferred while owner active <10m unless force_while_owner_active=True; default mode=force, cancel).",
     "send_file": "Queue local file for Telegram delivery. Retry ambiguous sends with same event_id. as_document forces doc.",
     "send_files": "Queue local files for Telegram album. Retry ambiguous sends with same event_id. Auto-splits mixed/long.",
-    "notify_user": "Orchestrators only. Tag user once at turn end for decision/incident/reversal/plan change; skip if active <10m.",
     "merge_worker": "Squash worker branch durably with exact expected_head and acceptance_note. auto_archive=True archives on SUCCEEDED; STILL RUNNING wakes you.",
     "task_create": "Create task in project. Price in exact currency; lifecycle status platform-owned. Retry with same request_key.",
     "task_update": "Update task fields (tags replace list). Lifecycle status platform-owned; acceptance_command orchestrator-only.",
-    "task_list": "List project tasks and source. Comma tags match any.",
     "task_get": "Get task by par. Optional project overrides scope.",
     "bg_create": "Create durable run/timer/file/command/ssh/cron job; target wakes on trigger. Describe for options.",
 }

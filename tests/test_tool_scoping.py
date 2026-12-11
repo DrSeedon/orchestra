@@ -7,7 +7,13 @@ from mcp.types import CallToolRequest, CallToolRequestParams
 from app import mcp_stdio as m
 from app.manager import SessionManager, _make_mcp_config
 from app.pipeline import RoleSpec
-from app.tool_scoping import parse_disabled_tools
+from app.tool_scoping import (
+    NARROW_TOOL_ROLES,
+    NON_SPAWNING_WORKER_ROLES,
+    _ORCHESTRATOR_ONLY_TOOLS,
+    parse_disabled_tools,
+    role_tool_names,
+)
 
 
 @pytest.mark.parametrize('role,blocked', [('orchestrator', True), ('sub-orchestrator', True), ('full-cycle', False)])
@@ -112,3 +118,23 @@ def test_real_stdio_worker_stand():
         env={**os.environ, 'PYTHONPATH': str(root)}, capture_output=True, text=True, timeout=45,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_non_spawning_worker_roles_drop_orchestrator_only_tools():
+    base = {'read', 'send_message', 'update_progress', 'task_get', 'get_worker_logs', 'skill_get', 'capsule_run'}
+    all_names = base | set(_ORCHESTRATOR_ONLY_TOOLS)
+
+    assert {'worker', 'specialist', 'implementer'} <= NON_SPAWNING_WORKER_ROLES
+    for role in ('worker', 'specialist', 'implementer', 'reducer'):
+        scoped = role_tool_names(all_names, role)
+        assert scoped == base
+        assert scoped.isdisjoint(_ORCHESTRATOR_ONLY_TOOLS)
+
+    for role in ('orchestrator', 'sub-orchestrator', 'full-cycle', 'custom-role'):
+        assert role_tool_names(all_names, role) == all_names
+
+    for role in NARROW_TOOL_ROLES:
+        narrow = role_tool_names(all_names, role)
+        assert narrow.isdisjoint(_ORCHESTRATOR_ONLY_TOOLS)
+        assert {'read', 'send_message', 'update_progress', 'task_get', 'get_worker_logs', 'skill_get'} <= narrow
+        assert 'capsule_run' not in narrow
