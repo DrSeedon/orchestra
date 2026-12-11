@@ -67,7 +67,7 @@ roles:
     kind: orchestrator
     label: Orchestrator
     order: 0
-    model: gpt-6.2-sol
+    model: antigravity/gemini-4-neon-medium
     # Ручной выбор Astra владельцем оставляет ступень для оркестраторского промпта;
     # агентские вызовы блокируются централизованным model gate.
     effort: &effort_policy {gpt-6.2-sol: high, gpt-6.2-astra: high, gpt-6.1-terra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-claude-opus-5-5: xhigh, hub-claude-sonnet-5-5: high, gpt-6-luna: high, harness: medium, default: high}
@@ -85,7 +85,7 @@ roles:
     kind: orchestrator
     label: Sub-Orchestrator
     order: 1
-    model: gpt-6.2-sol
+    model: antigravity/gemini-4-neon-medium
     effort: *effort_policy
     skills: [orchestra-agents, laptop-access, edo-1c, vps-deploy]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]

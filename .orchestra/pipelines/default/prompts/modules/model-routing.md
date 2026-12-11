@@ -46,7 +46,7 @@ automatic retry loops and dreaming remain blocked. Do not use sleep or polling l
 
 | Pool | Route | Use |
 |---|---|---|
-| Gemini (`gemini-weekly` / `gemini-5h`) | `antigravity/gemini-4-neon-medium` | Default for orchestrators and Kesha (raw ID `gemini-4-neon-medium`). Local VPS OAuth Neon is orchestrator-only. |
+| Gemini (`gemini-weekly` / `gemini-5h`) | `agy-neon` (`medium` effort) | Default for orchestrators and Kesha (local VPS OAuth Neon is orchestrator-only). |
 | Gemini | `agy-hydrogen-med` / `agy-hydrogen` | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhydrogen`/`hubsol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable; automatically blocked by `quota_gate` at `gemini-5h >= 60%` to reserve 40% for orchestrators and Kesha. |
 | Gemini | `agy-flash` | Bounded local classification and extraction (blocked at `gemini-5h >= 60%`). |
 | 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` = `antigravity/claude-sonnet-5-5-medium`, `agy-opus` = `antigravity/claude-opus-5-5-medium` | Targeted single-worker use across VPS projects for complex writing, proposals, UI/UX and hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
