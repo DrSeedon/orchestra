@@ -148,3 +148,76 @@ test('semantic badges and bars render inside callout titles, lists and tables wi
     assert.doesNotMatch(xssTitle, /<img\b/);
     assert.match(xssTitle, /<span class="rich-badge rich-warn">&lt;img src=x onerror=alert\(1\)&gt;<\/span>/);
 });
+
+test('consecutive identical status badges coalesce into one row with ×N pill', () => {
+    function makeEl(tag) {
+        const el = {
+            tagName: tag.toUpperCase(),
+            className: '',
+            textContent: '',
+            dataset: {},
+            style: { cssText: '' },
+            children: [],
+            parent: null,
+            get lastElementChild() { return this.children[this.children.length - 1] || null; },
+            get previousElementSibling() {
+                if (!this.parent) return null;
+                const i = this.parent.children.indexOf(this);
+                return i > 0 ? this.parent.children[i - 1] : null;
+            },
+            appendChild(child) {
+                child.parent = this;
+                this.children.push(child);
+                return child;
+            },
+            insertBefore(child, ref) {
+                child.parent = this;
+                const i = ref ? this.children.indexOf(ref) : -1;
+                if (i >= 0) this.children.splice(i, 0, child);
+                else this.children.push(child);
+                return child;
+            },
+            querySelector(sel) {
+                const cls = sel.startsWith('.') ? sel.slice(1) : '';
+                return this.children.find(c => cls && c.className.split(/\s+/).includes(cls)) || null;
+            },
+        };
+        return el;
+    }
+
+    const chat = makeEl('div');
+    context.document.createElement = makeEl;
+    context.document.getElementById = (id) => (id === 'chat' ? chat : null);
+    context._formatChatTime = (d) => d.toISOString().slice(11, 19);
+    context._parseRateLimitStatus = () => null;
+
+    const appendInsert = (el) => chat.appendChild(el);
+    for (let i = 0; i < 40; i++) {
+        const ts = `2026-12-11T10:00:${String(i).padStart(2, '0')}Z`;
+        assert.equal(context._renderStatusEntry('status', '⏹️ stopped (manual interrupt)', ts, null, appendInsert, {}, chat), true);
+    }
+    assert.equal(chat.children.length, 1);
+    const firstBadge = chat.children[0];
+    assert.equal(firstBadge.dataset.statusCount, '40');
+    assert.equal(firstBadge.querySelector('.status-repeat-count').textContent, '×40');
+    assert.equal(firstBadge.querySelector('.chat-time').textContent, '10:00:39');
+
+    // A real message breaks the run; subsequent statuses form a new row.
+    const msg = makeEl('div');
+    msg.className = 'chat-bot';
+    chat.appendChild(msg);
+    assert.equal(context._renderStatusEntry('status', '⏹️ stopped (manual interrupt)', '2026-12-11T11:00:00Z', null, appendInsert, {}, chat), true);
+    assert.equal(chat.children.length, 3);
+    assert.equal(chat.children[2].dataset.statusCount, '1');
+    assert.equal(chat.children[2].querySelector('.status-repeat-count'), null);
+
+    // Prepending older identical statuses before `firstBadge` merges into `firstBadge` without overwriting its newer timestamp.
+    const prependInsert = (el) => chat.insertBefore(el, firstBadge);
+    for (let i = 0; i < 5; i++) {
+        assert.equal(context._renderStatusEntry('status', '⏹️ stopped (manual interrupt)', `2026-12-11T09:00:0${i}Z`, firstBadge, prependInsert, {}, chat), true);
+    }
+    assert.equal(chat.children.length, 3);
+    assert.equal(firstBadge.dataset.statusCount, '45');
+    assert.equal(firstBadge.querySelector('.status-repeat-count').textContent, '×45');
+    assert.equal(firstBadge.querySelector('.chat-time').textContent, '10:00:39');
+});

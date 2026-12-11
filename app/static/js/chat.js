@@ -3589,7 +3589,56 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
     return true;
 }
 
-function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload) {
+function _findAdjacentStatusBadge(chat, anchor, dedupeKey) {
+    if (!chat || !dedupeKey) return null;
+    const isMatch = (el) => Boolean(el && el.dataset && el.dataset.statusKey === dedupeKey);
+    if (anchor) {
+        if (isMatch(anchor.previousElementSibling)) return { el: anchor.previousElementSibling, isPrependJoin: false };
+        if (isMatch(anchor)) return { el: anchor, isPrependJoin: true };
+        return null;
+    }
+    const last = chat.lastElementChild;
+    return isMatch(last) ? { el: last, isPrependJoin: false } : null;
+}
+
+function _bumpStatusBadgeCount(badge, ts, isPrependJoin) {
+    const nextCount = (Number(badge.dataset.statusCount) || 1) + 1;
+    badge.dataset.statusCount = String(nextCount);
+    let pill = badge.querySelector('.status-repeat-count');
+    if (!pill) {
+        pill = document.createElement('span');
+        pill.className = 'status-repeat-count';
+        pill.style.cssText = 'margin-left:6px;padding:0 5px;border-radius:999px;font-size:10px;font-style:normal;background:rgba(148,163,184,0.16);color:#94a3b8;font-variant-numeric:tabular-nums';
+        const timeEl = badge.querySelector('.chat-time');
+        if (timeEl) badge.insertBefore(pill, timeEl);
+        else badge.appendChild(pill);
+    }
+    pill.textContent = `×${nextCount}`;
+    if (!isPrependJoin && ts) {
+        const timeEl = badge.querySelector('.chat-time');
+        if (timeEl) {
+            timeEl.textContent = _formatChatTime(new Date(ts), true);
+        } else {
+            addTimestamp(badge, ts);
+        }
+    }
+}
+
+function _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat) {
+    const dedupeKey = `${badge.className}|${badge.textContent}`;
+    const targetChat = chat || (typeof document !== 'undefined' ? document.getElementById('chat') : null);
+    const adjacent = _findAdjacentStatusBadge(targetChat, anchor, dedupeKey);
+    if (adjacent) {
+        _bumpStatusBadgeCount(adjacent.el, ts, adjacent.isPrependJoin);
+        return;
+    }
+    badge.dataset.statusKey = dedupeKey;
+    badge.dataset.statusCount = '1';
+    addTimestamp(badge, ts);
+    insertAndFollow(badge);
+}
+
+function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload, chat) {
     if (type !== 'status') return false;
     if (payload?.status_hidden === true) return true;
     if (/^(?:compact started \(context |compact done:|agentic compact )/i.test(content || '')) return true;
@@ -3605,8 +3654,7 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload)
         badge.className = 'text-center text-xs py-1 text-emerald-400 italic';
         badge.dataset.i18nSkip = '1';  // строка приходит готовой с сервера
         badge.textContent = `🔌 ${content}`;
-        addTimestamp(badge, ts);
-        insertAndFollow(badge);
+        _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat);
         return true;
     }
 
@@ -3655,8 +3703,7 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload)
         badge.dataset.i18nSkip = '1';  // строка приходит готовой с сервера
         badge.textContent = `⚡ ${content}`;
     }
-    addTimestamp(badge, ts);
-    insertAndFollow(badge);
+    _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat);
     return true;
 }
 
@@ -8355,7 +8402,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         return;
     }
 
-    if (_renderStatusEntry(type, content, ts, anchor, _insertAndFollow, payload)) return;
+    if (_renderStatusEntry(type, content, ts, anchor, _insertAndFollow, payload, chat)) return;
 
     if (_renderSubagentLifecycleEntry(type, content, ts, payload, chat, _insertAndFollow)) return;
 
