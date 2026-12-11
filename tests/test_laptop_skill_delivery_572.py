@@ -11,8 +11,8 @@ def test_operational_roles_discover_laptop_skill(role):
     assert "laptop-access" in pipeline.get_role("default", role).skills
 
 
-def test_report_collector_does_not_receive_laptop_skill():
-    assert "laptop-access" not in pipeline.get_role("default", "reducer").skills
+def test_non_operational_specialist_does_not_receive_laptop_skill():
+    assert "laptop-access" not in pipeline.get_role("default", "specialist").skills
 
 
 @pytest.mark.parametrize("home_dir", [".claude", ".codex"])

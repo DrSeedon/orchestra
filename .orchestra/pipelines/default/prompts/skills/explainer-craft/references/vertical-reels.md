@@ -34,7 +34,7 @@ Every vertical Reel / Short in `content-factory` MUST strictly follow the `expla
 
 ### 6.2. Non-Negotiable Visual Rules for Reels
 
-1. **100% Brand-New Unique Illustrations per Video (`imagegen`):**
+1. **Brand-New Unique Visuals per Video (`imagegen`):**
    - **NEVER reuse generated illustrations (`assets/*.png`) from previous Reels!** Reusing the same 4 robot cards across different videos looks cheap and breaks visual storytelling. Every new Reel must generate its own dedicated set of illustrations tailored to its specific metaphors and steps.
 2. **Game Reels (`Поляна POLUS`, etc.) = ONLY REAL 3D Gameplay from Godot 4.7.2:**
    - **NEVER build fake Three.js / Canvas / WebGL "simulations" pretending to be the game!**

@@ -13,7 +13,7 @@ Establish scope and existing authorization first, then pick the lightest path (d
 action vs admitted worker delegation) defined in the shared orchestration module.
 On Gemini Neon orchestrators (`antigravity/gemini-4-neon-medium`, orchestrator-only; `xhigh` banned):
 never execute long chains (> 5 sequential tool calls), scraping/parsing sweeps, or headless browser/CDP
-checks yourself — delegate multi-step execution and verification to `hubsol` / `sol` workers.
+checks yourself — delegate multi-step execution and verification to Hub workers (`hubsol` / `hubneon` / `hubhydrogen` / `hubastra`).
 For Hub Gemini workers and specialists, prefer `hubneon` (`high` effort) as the primary Hub Gemini route; local VPS OAuth Neon remains orchestrator-only.
 </decision-tree>
 
@@ -28,7 +28,6 @@ Follow `model-routing` for admitted routes and `worker-lifecycle` for WIP checks
 </worker-management>
 
 <task-workflow>
-Use active SkillCache capsules (`capsule_run` / `orch-capsule-run`) before multi-step manual sweeps; delegate new `>= 5`-step deterministic collectors, 2-gate counterexample tests, and `stale`/`deopt` `vN -> v(N+1)` repairs to coding workers (keep Tier C creative skills uncached).
 Track tasks from binding through `worker_wip` diff inspection, `merge_worker` exact-HEAD
 integration and live verification. Distinguish merged code on disk from active runtime state.
 </task-workflow>

@@ -130,5 +130,5 @@ def test_search_rule_module_is_delivered_to_every_role():
     from app import pipeline
 
     module = pipeline.prompt_path("default", "modules/knowledge.md").read_text().strip()
-    for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer"):
+    for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
         assert pipeline.build_system_prompt("default", role).count(module) == 1

@@ -49,8 +49,8 @@ def test_every_role_of_the_default_pipeline_receives_the_index(role, project):
     assert "- [Runtime: запуск и ошибки](.orchestra/kb/runtime.md)" in prompt
 
 
-def test_reducer_gets_the_index_without_owning_a_module_that_carries_it(project):
-    """#490 lost blocks exactly at the reducer: it has the thinnest module set.
+def test_worker_gets_the_index_without_owning_a_module_that_carries_it(project):
+    """#490 lost blocks on thin module sets (originally tested on now-retired reducer, V-1439).
 
     The index must not depend on any role's `modules:` list, or the next role added
     with a short list silently loses it again.
@@ -62,7 +62,7 @@ def test_reducer_gets_the_index_without_owning_a_module_that_carries_it(project)
         for path in _MODULES_DIR.glob("*.md")
     ), "the index must come from the platform, not from a prompt module"
     assert "## Project knowledge base" in ROLE_SYSTEM_PROMPT(
-        DEFAULT_PIPELINE, "reducer", str(project)
+        DEFAULT_PIPELINE, "worker", str(project)
     )
 
 

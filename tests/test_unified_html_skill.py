@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize('role', ['orchestrator', 'sub-orchestrator', 'worker', 'full-cycle', 'reducer'])
+@pytest.mark.parametrize('role', ['orchestrator', 'sub-orchestrator', 'worker', 'full-cycle', 'specialist'])
 @pytest.mark.parametrize('home', ['.claude', '.codex'])
 def test_every_role_receives_the_native_html_skill(tmp_path, role, home):
     from app.pipeline import get_role
@@ -24,7 +24,7 @@ def test_every_role_receives_the_native_html_skill(tmp_path, role, home):
     assert not subprocess.check_output(['git', '-C', str(repo), 'status', '--porcelain'])
 
 
-@pytest.mark.parametrize('role', ['orchestrator', 'sub-orchestrator', 'worker', 'full-cycle', 'reducer'])
+@pytest.mark.parametrize('role', ['orchestrator', 'sub-orchestrator', 'worker', 'full-cycle', 'specialist'])
 @pytest.mark.parametrize('home', ['.claude', '.codex'])
 def test_every_role_receives_explainer_craft_with_its_references(tmp_path, role, home):
     from app.pipeline import get_role

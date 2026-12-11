@@ -45,7 +45,7 @@ defaults:
 # Opus 5.5 у оркестраторов: medium с 23.09, снова high с 03.10 по слову владельца как замер
 # (V-683: жалобы katya-work выросли 8% → 13% после 23.09; модель и effort сменились разом).
 # Сравнение — .orchestra/tasks/V-683/complaint_rate.py через 4–5 дней. Воркеры остаются medium.
-# 18.11.2026: owner-approved section 4 of Sol62 benchmark: local Sol62 orchestrator/reviewer high,
+# 18.11.2026: owner-approved section 4 of Sol62 benchmark: local Sol62 orchestrator high,
 # coding medium; Astra62 high. Standard tier only, no xhigh default.
 # Основания значений:
 #   harness           → medium — бесплатные маршруты OpenRouter, ступень НЕ измерена ни на одном
@@ -73,7 +73,7 @@ roles:
     effort: &effort_policy {gpt-6.2-sol: high, gpt-6.2-astra: high, gpt-6.1-terra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-claude-opus-5-5: xhigh, hub-claude-sonnet-5-5: high, gpt-6-luna: high, harness: medium, default: high}
     skills: [grill-me, orchestra-agents, laptop-access, edo-1c, vps-deploy]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
-    can_spawn: [worker, full-cycle, reducer, specialist, sub-orchestrator]
+    can_spawn: [worker, full-cycle, specialist, sub-orchestrator]
     allow_unrouted_workers: true
     tg: {emoji: "👑"}
     when: Managing a team of workers, decomposing tasks, approving plans
@@ -90,11 +90,11 @@ roles:
     skills: [orchestra-agents, laptop-access, edo-1c, vps-deploy]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
     # V-1380: подчинённый оркестратор делегирует исполнителям, но не создаёт ещё один уровень.
-    can_spawn: [worker, full-cycle, reducer, specialist]
+    can_spawn: [worker, full-cycle, specialist]
     allow_unrouted_workers: true
     tg: {emoji: "🎯"}
     when: Managing a sub-team within a larger hierarchy (department lead, tech lead, team lead)
-    not_for: Direct implementation — delegate to workers
+    not_for: Multi-file coding, heavy tests, or parallel tasks — delegate those to workers
     description: >
       Manages a subset of workers under a parent orchestrator.
       Reports up to parent, delegates down to workers.
@@ -126,7 +126,7 @@ roles:
     effort: *worker_effort_policy
     skills: [laptop-access, edo-1c]
     modules: [safety, code-quality, model-routing, worker-lifecycle, report-format, knowledge]
-    can_spawn: [worker, full-cycle, reducer, specialist]
+    can_spawn: [worker, full-cycle, specialist]
     allow_unrouted_workers: false
     tg: {emoji: "🔄"}
     when: New feature with unknowns, large refactoring (5+ files), external integration, deep research (find out everything about X), empirical measurement / benchmarks, anything where wrong approach = wasted day
@@ -137,25 +137,11 @@ roles:
       approved outcome end-to-end and chooses the depth of each stage. Research-only
       assignments end at findings. Explicit approval boundaries remain in force.
       (owner decision, 2026-10-16)
-  reducer:
-    kind: worker
-    label: Reducer
-    order: 4
-    model: hub-gpt-6.2-sol
-    effort: *effort_policy
-    modules: [safety, knowledge]
-    can_spawn: []
-    tg: {emoji: "🧾"}
-    when: Collecting fan-out child reports into one lossless handoff for the parent
-    not_for: Selecting, summarizing, deciding, implementing, or managing agents
-    description: >
-      Cheap fan-out report collector. Receives child reports, preserves every report,
-      and sends one combined handoff to the parent without selecting or interpreting it.
   # Local g1-pro Neon is orchestrator-only (agy-neon -> medium; xhigh banned).
   specialist:
     kind: worker
     label: Gemini Specialist
-    order: 5
+    order: 4
     model: hub-gemini-4-neon
     effort: {gpt-6.2-sol: medium, gpt-6.2-astra: high, hub-gpt-6.2-sol: high, hub-gpt-6.2-astra: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, default: medium}
     skills: []
@@ -164,34 +150,8 @@ roles:
     can_spawn: []
     allow_unrouted_workers: false
     tg: {emoji: "🎨"}
-    when: Bounded design, document synthesis/comparison, and financial/legal reasoning on project and company material (owner decision 2026-11-04); video only after Hub input support is verified
+    when: Bounded design, UI/visual review, document synthesis/comparison, and financial/legal reasoning on project and company material (owner decision 2026-11-04)
     not_for: General terminal/repository coding, credentials or secrets, live infrastructure, unverified media inputs or paid auxiliary tools
     description: >
-      Dedicated non-spawning specialist for one bound task and project. Uses the existing
-      paid Hub pool on Gemini 4 Argon at medium effort.
-  implementer:
-    kind: worker
-    label: Implementer
-    tg: {emoji: "🛠️"}
-    order: 6
-    model: hub-gpt-6.2-sol
-    effort: *worker_effort_policy
-    modules: [safety, code-quality, report-format, knowledge]
-    can_spawn: []
-    allow_unrouted_workers: false
-    when: Direct implementation of a bounded accepted specification
-    not_for: Independent merge acceptance or agent orchestration
-    description: Terminal coding role; local Sol62 defaults to medium when explicitly selected.
-  reviewer:
-    kind: worker
-    label: Reviewer
-    tg: {emoji: "🔍"}
-    order: 7
-    model: gpt-6.2-sol
-    effort: *effort_policy
-    modules: [safety, code-quality, model-routing, report-format, knowledge]
-    can_spawn: []
-    allow_unrouted_workers: false
-    when: Independent diff review and merge acceptance
-    not_for: Editing the implementation or spawning workers
-    description: Terminal manual reviewer; local Sol62 and Astra62 default to high.
+      Dedicated non-spawning specialist for one bound task and project. Defaults to
+      Hub Gemini 4 Neon (hub-gemini-4-neon) at high effort under model-routing.

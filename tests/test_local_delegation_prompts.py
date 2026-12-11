@@ -31,7 +31,7 @@ def test_each_owner_body_reaches_exactly_the_roles_that_declare_it(role):
 
 def test_routing_owners_reach_orchestrators_and_reports_reach_workers():
     manifest = pipeline.load_pipeline('default')
-    for role in ('worker', 'reducer'):
+    for role in ('worker',):
         modules = set(pipeline.resolve_role(manifest, role).modules)
         assert not modules & {'model-routing', 'orchestration', 'worker-lifecycle'}
     for role in ('orchestrator', 'sub-orchestrator'):
