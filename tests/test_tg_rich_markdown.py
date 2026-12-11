@@ -223,3 +223,35 @@ def test_wide_table_cards_split_cleanly_at_utf16_limit():
             assert 0 <= ent.offset < chunk_u16
             assert ent.length > 0
             assert ent.offset + ent.length <= chunk_u16
+
+
+def test_callout_title_renders_inline_badges_without_duplicate_overlap():
+    source = (
+        "> [!warn] Заявление № `384989` (Seedon Orchestra) — статус :warn[**«Подготовка голосования»**]\n"
+        "> Карточка: :ok[`PASS`] · :info[_проверено_]"
+    )
+    rewritten = telegram_rich_fallback(source)
+    assert ":warn[" not in rewritten
+    assert rewritten.count("«Подготовка голосования»") == 1
+    assert rewritten == (
+        "> 🟡 **Заявление № `384989` (Seedon Orchestra) — статус 🟡 «Подготовка голосования»**\n"
+        "> Карточка: 🟢 **`PASS`** · **_проверено_**"
+    )
+    text, entities = convert(rewritten)
+    assert "🟡 Заявление № 384989 (Seedon Orchestra) — статус 🟡 «Подготовка голосования»" in text
+    assert text.count("«Подготовка голосования»") == 1
+    assert ":warn[" not in text
+    assert {"bold", "blockquote", "code"} <= {e.type for e in entities}
+
+
+def test_callout_title_preserves_code_spans_and_renders_code_inside_badge():
+    source = "> [!info] Литерал `:warn[raw]` и статус :ok[`PASS`] · :bar[64.5% | 7d]\n> Детали"
+    rewritten = telegram_rich_fallback(source)
+    assert "`:warn[raw]`" in rewritten
+    assert "🟢 `PASS`" in rewritten
+    assert "64.5% · 7d" in rewritten
+    assert rewritten.count("PASS") == 1
+    text, _ = convert(rewritten)
+    assert ":warn[raw]" in text
+    assert "🟢 PASS" in text
+    assert "64.5% · 7d" in text

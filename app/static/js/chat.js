@@ -1552,6 +1552,7 @@ const _RICH_CALLOUTS = {
 };
 const _RICH_INLINE_START = /:(?:ok|green|err|red|warn|amber|info|blue|violet|accent|muted|grad|bar)\[/;
 const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/;
+const _RICH_INLINE_IN_LABEL = /(\\*):([a-z]+)\[((?:\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/g;
 const _RICH_CALLOUT = /^( {0,3}>)[ \t]*\[!(ok|err|warn|info|tip|note|warning|important|caution)\](?:[ \t]+([^\n]*))?(?=\n|$)/i;
 const _RICH_MD_LINK = /\[([^\[\]\r\n]+)\]\(((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+)\)/g;
 const _RICH_BARE_FILE_URI = /(?<!\w)(file:\/\/\/[^\s<>\]\)]+)/gi;
@@ -1608,7 +1609,19 @@ function _formatRichEmphasis(text) {
     return escaped;
 }
 
-function _renderRichLabel(label) {
+function _renderRichSemanticSpan(kind, label) {
+    if (kind !== 'bar') {
+        return `<span class="rich-badge rich-${_RICH_BADGES[kind]}">${_renderRichLabel(label, false)}</span>`;
+    }
+    const bar = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/.exec(label);
+    if (!bar) return _escHtml(label);
+    const pct = Math.max(0, Math.min(100, Number(bar[1])));
+    const tone = pct >= 85 ? 'err' : pct >= 60 ? 'warn' : 'ok';
+    const caption = bar[2] ? ` · ${_escHtml(bar[2])}` : '';
+    return `<span class="rich-bar rich-${tone}"><progress max="100" value="${pct}" aria-hidden="true"></progress><span>${pct}%${caption}</span></span>`;
+}
+
+function _renderRichLabel(label, allowBadges = true) {
     const codes = [];
     const rawCodes = [];
     let work = label.replace(/`([^`\r\n]+)`/g, (_, inner) => {
@@ -1616,6 +1629,20 @@ function _renderRichLabel(label) {
         rawCodes.push(inner);
         return `\u0000CODE${idx}\u0000`;
     });
+    const badges = [];
+    if (allowBadges && _RICH_INLINE_START.test(work)) {
+        work = work.replace(_RICH_INLINE_IN_LABEL, (full, slashes, kind, rawInner) => {
+            if (kind !== 'bar' && !Object.hasOwn(_RICH_BADGES, kind)) {
+                return full;
+            }
+            if (slashes.length % 2 === 1) {
+                return slashes.slice(0, -1) + full.slice(slashes.length);
+            }
+            const restored = rawInner.replace(/\u0000CODE(\d+)\u0000/g, (__, i) => `\`${rawCodes[Number(i)]}\``);
+            const idx = badges.push(_renderRichSemanticSpan(kind, restored.trim())) - 1;
+            return `${slashes}\u0000BADGE${idx}\u0000`;
+        });
+    }
     const links = [];
     work = work.replace(_RICH_MD_LINK, (_, rawText, rawUrl) => {
         const labelHtml = _formatRichEmphasis(rawText).replace(/\u0000CODE(\d+)\u0000/g, (__, i) => codes[Number(i)]);
@@ -1647,6 +1674,7 @@ function _renderRichLabel(label) {
         return `\u0000LINK${idx}\u0000${trailing}`;
     });
     let escaped = _formatRichEmphasis(work);
+    escaped = escaped.replace(/\u0000BADGE(\d+)\u0000/g, (_, i) => badges[Number(i)]);
     escaped = escaped.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => links[Number(i)]);
     return escaped.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
 }
@@ -1674,15 +1702,7 @@ function renderRichMarkdown(text) {
                 }
             },
             renderer({kind, label}) {
-                if (kind !== 'bar') {
-                    return `<span class="rich-badge rich-${_RICH_BADGES[kind]}">${_renderRichLabel(label)}</span>`;
-                }
-                const bar = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/.exec(label);
-                if (!bar) return _escHtml(label);
-                const pct = Math.max(0, Math.min(100, Number(bar[1])));
-                const tone = pct >= 85 ? 'err' : pct >= 60 ? 'warn' : 'ok';
-                const caption = bar[2] ? ` · ${_escHtml(bar[2])}` : '';
-                return `<span class="rich-bar rich-${tone}"><progress max="100" value="${pct}" aria-hidden="true"></progress><span>${pct}%${caption}</span></span>`;
+                return _renderRichSemanticSpan(kind, label);
             },
         }],
         tokenizer: {
