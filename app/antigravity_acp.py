@@ -1249,65 +1249,74 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
                             and job["status"] in {"triggering", "triggered", "failed", "expired"}
                             and subtype in {"completed", "success", "failed", "timeout", "timed_out", "expired", "triggered"}):
                         return
-                elif not parent.get("is_orchestrator") and subtype in {"initial_delivery", "direct_message", "direct_message_recovery", "http_send"}:
-                    # Foreground delegated worker input is not a scheduled wake.
-                    # Bind it to the durable direct parent, never a sender label.
-                    source = db.get_session(parent.get("parent_id")) if parent.get("parent_id") else None
-                    if source is None and not parent.get("parent_id") and parent.get("parent_name"):
-                        source = db.get_session_by_name(parent["parent_name"], parent["scope"])
-                    if (source and source.get("is_orchestrator") and source["id"] != parent["id"]
-                            and source["scope"] == parent["scope"] and senders == (source["name"],)
-                            and source.get("status") not in {"archived", "closed"}):
-                        ref = getattr(provenance, "ref", "")
-                        if subtype == "http_send":
-                            return  # HTTP ingress already requires the parent's MCP proof.
-                        if subtype in {"direct_message", "direct_message_recovery"} and ref:
-                            from app.message_deliveries import _row
-                            receipt = _row(ref)
-                            if (receipt and receipt["source_session_id"] == source["id"]
-                                    and receipt["target_session_id"] == parent["id"]):
-                                return
-                        if subtype == "initial_delivery" and ref:
-                            with db._conn() as connection:
-                                receipt = connection.execute(
-                                    "SELECT session_id,scope,sender FROM initial_deliveries WHERE delivery_id=?",
-                                    (ref,)).fetchone()
-                            if (receipt and receipt["session_id"] == parent["id"]
-                                    and receipt["scope"] == parent["scope"] and receipt["sender"] == source["name"]):
-                                return
-                elif parent.get("is_orchestrator") and field(target_session, "is_orchestrator"):
-                    with db._conn() as connection:
-                        for sender in senders:
-                            source_id = None
-                            if (subtype in {"direct_message", "direct_message_recovery", "codex_turn_end_hold"}
-                                    and len(senders) == 1 and getattr(provenance, "ref", "")):
+                else:
+                    has_direct_parent = bool(parent.get("parent_id") or parent.get("parent_name"))
+                    if (
+                        (not parent.get("is_orchestrator") or has_direct_parent)
+                        and subtype in {"initial_delivery", "direct_message", "direct_message_recovery", "http_send"}
+                    ):
+                        # Foreground delegated worker or sub-orchestrator input is not a scheduled wake.
+                        # Bind it to the durable direct parent, never a sender label.
+                        source = db.get_session(parent.get("parent_id")) if parent.get("parent_id") else None
+                        if source is None and not parent.get("parent_id") and parent.get("parent_name"):
+                            source = db.get_session_by_name(parent["parent_name"], parent["scope"])
+                        if (source and source.get("is_orchestrator") and source["id"] != parent["id"]
+                                and source["scope"] == parent["scope"] and senders == (source["name"],)
+                                and source.get("status") not in {"archived", "closed"}):
+                            ref = getattr(provenance, "ref", "")
+                            if subtype == "http_send":
+                                return  # HTTP ingress already requires the parent's MCP proof.
+                            if subtype in {"direct_message", "direct_message_recovery"} and ref:
                                 from app.message_deliveries import _row
-                                receipt = _row(provenance.ref)
-                                if (receipt and receipt["target_session_id"] == parent["id"]
-                                        and receipt["source_name"] == sender and receipt["origin"] == "agent"):
-                                    source_id = receipt["source_session_id"]
-                            if source_id:
-                                row = connection.execute("SELECT * FROM sessions WHERE id=?", (source_id,)).fetchone()
-                            else:
-                                row = connection.execute(
-                                    "SELECT * FROM sessions WHERE name=? AND scope=? "
-                                    "ORDER BY created_at DESC, rowid DESC LIMIT 1", (sender, parent["scope"])).fetchone()
-                                if row is None and subtype in {"direct_message", "http_send", "direct_message_recovery", "codex_turn_end_hold"}:
+                                receipt = _row(ref)
+                                if (receipt and receipt["source_session_id"] == source["id"]
+                                        and receipt["target_session_id"] == parent["id"]):
+                                    return
+                            if subtype == "initial_delivery" and ref:
+                                with db._conn() as connection:
+                                    receipt = connection.execute(
+                                        "SELECT session_id,scope,sender FROM initial_deliveries WHERE delivery_id=?",
+                                        (ref,)).fetchone()
+                                if (receipt and receipt["session_id"] == parent["id"]
+                                        and receipt["scope"] == parent["scope"] and receipt["sender"] == source["name"]):
+                                    return
+                    if parent.get("is_orchestrator") and field(target_session, "is_orchestrator"):
+                        with db._conn() as connection:
+                            for sender in senders:
+                                source_id = None
+                                if (subtype in {"direct_message", "direct_message_recovery", "codex_turn_end_hold"}
+                                        and len(senders) == 1 and getattr(provenance, "ref", "")):
+                                    from app.message_deliveries import _row
+                                    receipt = _row(provenance.ref)
+                                    if (receipt and receipt["target_session_id"] == parent["id"]
+                                            and receipt["source_name"] == sender and receipt["origin"] == "agent"):
+                                        source_id = receipt["source_session_id"]
+                                if source_id:
+                                    row = connection.execute("SELECT * FROM sessions WHERE id=?", (source_id,)).fetchone()
+                                else:
                                     row = connection.execute(
-                                        "SELECT * FROM sessions WHERE name=? AND (is_orchestrator=1 OR role='orchestrator') "
-                                        "AND status NOT IN ('archived', 'closed') "
-                                        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                                        (sender,),
-                                    ).fetchone()
-                            child = dict(row) if row else {}
-                            direct_child = child and (child["parent_id"] == parent["id"] or child["parent_name"] == parent["name"])
-                            peer = (child and (child.get("is_orchestrator") or child.get("role") == "orchestrator")
-                                    and child.get("status") not in {"archived", "closed"}
-                                    and subtype in {"direct_message", "http_send", "direct_message_recovery", "codex_turn_end_hold"})
-                            if not child or child["id"] == parent["id"] or not (direct_child or peer):
-                                break
-                        else:
-                            return
+                                        "SELECT * FROM sessions WHERE name=? AND scope=? "
+                                        "ORDER BY created_at DESC, rowid DESC LIMIT 1", (sender, parent["scope"])).fetchone()
+                                    if row is None and subtype in {"direct_message", "http_send", "direct_message_recovery", "codex_turn_end_hold"}:
+                                        row = connection.execute(
+                                            "SELECT * FROM sessions WHERE name=? AND (is_orchestrator=1 OR role='orchestrator') "
+                                            "AND status NOT IN ('archived', 'closed') "
+                                            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                                            (sender,),
+                                        ).fetchone()
+                                child = dict(row) if row else {}
+                                direct_child = (
+                                    child
+                                    and subtype != "initial_delivery"
+                                    and (child["parent_id"] == parent["id"] or child["parent_name"] == parent["name"])
+                                )
+                                peer = (child and (child.get("is_orchestrator") or child.get("role") == "orchestrator")
+                                        and child.get("status") not in {"archived", "closed"}
+                                        and subtype in {"direct_message", "http_send", "direct_message_recovery", "codex_turn_end_hold"})
+                                if not child or child["id"] == parent["id"] or not (direct_child or peer):
+                                    break
+                            else:
+                                return
         except (sqlite3.Error, ValueError, TypeError, KeyError):
             pass
     raise ValueError("antigravity_interactive_only: user input or verified owned event required")
