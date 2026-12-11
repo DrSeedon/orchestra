@@ -6,6 +6,29 @@
 
 ## Unreleased
 
+- **Isolated Antigravity accounts and project account pins** (V-1454).
+  - One untracked config file now declares isolated subscription accounts for
+    Antigravity, Claude and Codex. Existing Claude profile configs keep working.
+  - Each Antigravity account appears as `<account>/<model>` and runs in its own
+    in-process runtime. It never uses the shared mux, and its login home must not
+    overlap any personal location.
+  - Each account has its own residential proxy, ban latch, quota cooldown and
+    spawner latch file. A ban on one account leaves personal Antigravity, the Hub
+    and other accounts running. A personal latch never opens or closes an account.
+  - Projects can be pinned to specific accounts and can deny personal or Hub models.
+    Pins are enforced on every turn, spawn and model change. An invalid pin locks
+    the project.
+  - The dashboard model picker groups models by account with a badge and only
+    offers models allowed in the current project.
+  - An operator script runs preflight, login and status checks for an account.
+- **Fixed:** the provider-activity check imported a module that does not exist, so
+  the subscription activity window was never consulted. A corrupt latch file with
+  no database mirror entry now keeps a Claude profile or account closed instead of
+  reading as "not latched".
+- **Known tradeoff:** account sessions do not auto-wake when their quota cooldown ends.
+  Codex accounts are validated and listed but cannot run yet. A fresh process with a
+  corrupt account file and no saved pins starts without pins.
+
 - **Isolated Claude subscription profiles** (V-1448). Operators can declare extra
   Claude subscription logins in an untracked config file. Each profile gets its own
   config directory, residential proxy, optional exit-country and organization pins,

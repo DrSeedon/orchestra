@@ -623,6 +623,8 @@ async def list_models(response: Response):
     # раз в 3 с и читает только статус — разбирать ради одного значения несколько
     # килобайт JSON незачем. Тело маршрута при этом не меняется, старый клиент цел.
     response.headers["X-Orchestra-Build"] = build_id()
+    from app.provider_accounts import get_provider_account, sanitized_accounts, sanitized_scope_policies
+
     models = []
     for mid, name in MODELS.items():
         if not get_model_flags(mid)["dashboard"]:
@@ -648,6 +650,8 @@ async def list_models(response: Response):
             entry["price_output"] = spec.price_output
         if spec.claude_profile is not None:
             entry["claude_profile"] = spec.claude_profile
+        if spec.provider_account is not None:
+            entry.update(_account_model_metadata(spec, get_provider_account(spec.provider_account)))
         models.append(entry)
     from app.pipeline import get_role
     from app.models import resolve_model
@@ -669,7 +673,24 @@ async def list_models(response: Response):
         ),
         "provider_metadata": provider_metadata_payload(),
         "proxy_connected": is_proxy_connected(),
+        # Sanitized: ids, names, badges, flags and scopes only — never homes,
+        # proxy URLs, tokens or e-mail addresses.
+        "accounts": sanitized_accounts(),
+        "scope_policies": sanitized_scope_policies(),
     }
+
+
+def _account_model_metadata(spec, account) -> dict:
+    """Dashboard grouping metadata for an isolated-account model (no paths/secrets)."""
+    meta = {"account_id": spec.provider_account}
+    if account is not None:
+        meta.update(
+            account_display_name=account.display_name,
+            account_badge=account.badge,
+            account_provider=account.provider,
+            allowed_scopes=list(account.allowed_scopes),
+        )
+    return meta
 
 
 @router.head("/api/models")
@@ -687,11 +708,15 @@ async def refresh_models_endpoint():
 
 
 def _catalog_provider_disabled(spec) -> bool:
-    """Isolated Claude profiles answer to their own latch, not the personal `claude` one."""
+    """Isolated accounts answer to their own latch, never the personal provider one."""
     if spec.claude_profile is not None:
         from app.claude_profiles import is_claude_profile_disabled
 
         return is_claude_profile_disabled(spec.claude_profile)
+    if spec.provider_account is not None:
+        from app.provider_accounts import is_provider_account_disabled
+
+        return is_provider_account_disabled(spec.provider_account)
     return is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider)
 
 
@@ -760,6 +785,7 @@ async def get_models_catalog():
             "flags": get_model_flags(model_id),
             "provider_disabled": _catalog_provider_disabled(spec),
             **({"claude_profile": spec.claude_profile} if spec.claude_profile is not None else {}),
+            **({"account_id": spec.provider_account} if spec.provider_account is not None else {}),
         })
     return {
         "catalog": catalog, "fetched_at": payload["fetched_at"],

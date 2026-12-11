@@ -77,6 +77,9 @@ os.environ["ORCHESTRA_PROJECT_CATALOG_ROOT"] = str(_CATALOG_SANDBOX / "scopes")
 # operator's real profiles; tests opt in with their own synthetic file. Missing = 0 profiles.
 os.environ["ORCHESTRA_CLAUDE_PROFILES_FILE"] = str(_CATALOG_SANDBOX / "claude_profiles.json")
 os.environ.pop("ORCHESTRA_DISABLED_CLAUDE_PROFILES", None)
+# Same for the unified isolated provider-account registry (`data/provider_accounts.json`).
+os.environ["ORCHESTRA_PROVIDER_ACCOUNTS_FILE"] = str(_CATALOG_SANDBOX / "provider_accounts.json")
+os.environ.pop("ORCHESTRA_DISABLED_PROVIDER_ACCOUNTS", None)
 
 
 def _sqlite_file_path(database, *, uri=False):

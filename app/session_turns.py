@@ -240,11 +240,11 @@ def _cached_quota_snapshot(
     """Select one fresh runtime cache for both DB columns and turn-end text."""
     if model.startswith("hub-"):
         return _unknown_quota_snapshot()
-    from app.models import claude_profile_for_model
+    from app.models import provider_account_for_model
 
-    if claude_profile_for_model(model):
-        # Isolated Claude profile: the personal Claude quota cache describes a
-        # different subscription, so it is never reported for this session.
+    if provider_account_for_model(model):
+        # Isolated Claude profile / provider account: the personal quota caches
+        # describe a different subscription, so they are never reported here.
         return _unknown_quota_snapshot()
     from app.routes import system
 

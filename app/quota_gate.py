@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
 
-from app.models import backend_for_model, claude_profile_for_model, resolve_model
+from app.models import backend_for_model, claude_profile_for_model, provider_account_for_model, resolve_model
 from app.runtime_registry import get_runtime
 
 
@@ -1003,6 +1003,10 @@ def _model_target(model: str) -> tuple[str, str | None, str]:
     if runtime == "codex":
         return resolved, "codex_spark" if resolved == SPARK_MODEL else "codex", runtime
     if runtime == "antigravity":
+        # Isolated Antigravity accounts are separate subscriptions: the personal
+        # antigravity_* buckets (and personal quota polling) never govern them.
+        if provider_account_for_model(resolved):
+            return resolved, None, runtime
         if resolved.startswith("antigravity/gemini-4-argon-") or resolved in {
             "antigravity/gemini-pro-orchestrator-g1-pro",
             "antigravity/gemini-pro-orchestrator-argon",
@@ -1222,9 +1226,28 @@ def evaluate_worker_admission(
         resolved, bucket, runtime = _model_target(model)
     except (TypeError, ValueError) as error:
         return unknown(str(error))
-    if runtime in ("grok", "harness", "hub", "claude") and bucket is None:
+    if runtime == "antigravity" and bucket is None:
+        # Isolated Antigravity account: only its own cooldown can block it.
+        from app.provider_safety import get_antigravity_cooldown
+
+        account_id = provider_account_for_model(resolved)
+        cooldown = get_antigravity_cooldown(now=checked_at, account_id=account_id) if account_id else None
+        if cooldown is not None:
+            return QuotaDecision(
+                state="blocked", model=resolved, provider=f"account:{account_id}",
+                provider_label="Isolated Antigravity account", lane=None, gated=True,
+                utilization=None, progress=None, tolerance_pp=None, limit_pct=None,
+                observed_at=None, valid_until=cooldown["until"], reset_at=None,
+                window_starts_at=None, reason=cooldown["message"],
+                hard_limit_pct=policy.hard_stop_pct, release_status="blocked",
+                release_in_seconds=cooldown["remaining_seconds"],
+                override_seconds_left=override_left, reason_key="antigravity_cooldown",
+                reason_params={"until_krs": cooldown["until_krs"]},
+            )
+    if runtime in ("grok", "harness", "hub", "claude", "antigravity") and bucket is None:
         label = {
             "grok": "Grok", "hub": "MultiCode Hub", "claude": "Isolated Claude profile",
+            "antigravity": "Isolated Antigravity account",
         }.get(runtime, "OpenRouter")
         return QuotaDecision(
             state="not_applicable", model=resolved, provider=runtime, provider_label=label,

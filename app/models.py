@@ -48,6 +48,9 @@ class ModelSpec:
     claude_profile: str | None = None
     # Model name passed to the provider CLI when the catalog id is namespaced.
     underlying_model: str | None = None
+    # Unified isolated provider account (app/provider_accounts.py): set on every
+    # config-driven `<account_id>/<underlying>` model (Claude profiles included).
+    provider_account: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1193,26 +1196,35 @@ def _claude_profile_latches_file() -> Path:
 
 
 def _persisted_claude_profile_latches() -> tuple[set[str], bool]:
+    return _persisted_latches(
+        _claude_profile_latches_file(), DISABLED_CLAUDE_PROFILES_KV_KEY, _CLAUDE_PROFILE_LATCH_RE,
+    )
+
+
+def _persisted_latches(path: Path, kv_key: str, pattern: re.Pattern) -> tuple[set[str], bool]:
     """File first (authoritative when valid), then the SQLite mirror.
 
     A corrupt file with no readable mirror is reported unreadable so callers fail closed.
+    An absent mirror row is "no mirror", not "mirror says nothing is latched".
     """
     from app.db import kv_get
 
-    path = _claude_profile_latches_file()
     stored: object = None
     file_corrupt = False
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            stored = data.get(DISABLED_CLAUDE_PROFILES_KV_KEY) if isinstance(data, dict) else None
+            stored = data.get(kv_key) if isinstance(data, dict) else None
             if not isinstance(stored, list):
                 stored, file_corrupt = None, True
         except (OSError, ValueError):
             file_corrupt = True
     if stored is None:
         try:
-            kv_stored = json.loads(kv_get(DISABLED_CLAUDE_PROFILES_KV_KEY, "[]"))
+            raw = kv_get(kv_key, "")
+            if not raw and not file_corrupt:
+                raw = "[]"
+            kv_stored = json.loads(raw) if raw else None
             stored = kv_stored if isinstance(kv_stored, list) else None
         except (OSError, ValueError, sqlite3.OperationalError):
             stored = None
@@ -1220,10 +1232,7 @@ def _persisted_claude_profile_latches() -> tuple[set[str], bool]:
             if file_corrupt:
                 return set(), False
             stored = []
-    return {
-        item for item in stored
-        if isinstance(item, str) and _CLAUDE_PROFILE_LATCH_RE.fullmatch(item)
-    }, True
+    return {item for item in stored if isinstance(item, str) and pattern.fullmatch(item)}, True
 
 
 def list_claude_profile_latches() -> tuple[list[str], bool]:
@@ -1259,6 +1268,82 @@ def set_claude_profile_latch(latch_key: str, disabled: bool) -> list[str]:
         return updated
 
 
+# Isolated provider-account latches (`account:<id>`, app/provider_accounts.py) use a
+# third sibling file under the same lock and atomic write discipline. Each account also
+# gets a spawner latch `account-latches/<id>.json` in the `disabled_providers` format so
+# the Antigravity IPC launcher enforces that account's ban without reading (or
+# writing) the personal provider list.
+DISABLED_PROVIDER_ACCOUNTS_KV_KEY = "disabled_provider_accounts"
+_PROVIDER_ACCOUNT_LATCH_RE = re.compile(r"^account:[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _provider_account_latches_file() -> Path:
+    return _disabled_providers_file().with_name("disabled_provider_accounts.json")
+
+
+def list_provider_account_latches() -> tuple[list[str], bool]:
+    """Return (latch keys, readable). Env `ORCHESTRA_DISABLED_PROVIDER_ACCOUNTS=a,b` adds latches."""
+    keys, readable = _persisted_latches(
+        _provider_account_latches_file(), DISABLED_PROVIDER_ACCOUNTS_KV_KEY, _PROVIDER_ACCOUNT_LATCH_RE,
+    )
+    for raw in os.environ.get("ORCHESTRA_DISABLED_PROVIDER_ACCOUNTS", "").split(","):
+        token = raw.strip().lower()
+        if token:
+            key = token if token.startswith("account:") else f"account:{token}"
+            if _PROVIDER_ACCOUNT_LATCH_RE.fullmatch(key):
+                keys.add(key)
+    return sorted(keys), readable
+
+
+def write_account_spawner_latch(account_id: str, provider: str, disabled: bool) -> Path:
+    """Atomically write `account-latches/<id>.json` (0600 file in a 0700 directory)."""
+    from app.provider_accounts import account_latch_file
+
+    path = account_latch_file(account_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    if path.is_symlink():
+        raise ValueError("account spawner latch must not be a symlink")
+    items = sorted({provider, "antigravity"} if disabled else set())
+    _atomic_write_json(path, {DISABLED_PROVIDERS_KV_KEY: items})
+    return path
+
+
+def set_provider_account_latch(latch_key: str, disabled: bool) -> list[str]:
+    from app.db import kv_set
+
+    if not isinstance(latch_key, str) or not _PROVIDER_ACCOUNT_LATCH_RE.fullmatch(latch_key):
+        raise ValueError("invalid isolated provider account latch key")
+    account_id = latch_key.removeprefix("account:")
+    with _disabled_state_lock():
+        path = _provider_account_latches_file()
+        persisted, _readable = _persisted_latches(
+            path, DISABLED_PROVIDER_ACCOUNTS_KV_KEY, _PROVIDER_ACCOUNT_LATCH_RE,
+        )
+        if disabled:
+            persisted.add(latch_key)
+        else:
+            persisted.discard(latch_key)
+        updated = sorted(persisted)
+        _atomic_write_json(path, {DISABLED_PROVIDER_ACCOUNTS_KV_KEY: updated})
+        try:
+            kv_set(DISABLED_PROVIDER_ACCOUNTS_KV_KEY, json.dumps(updated))
+        except sqlite3.OperationalError:
+            pass
+    try:
+        from app.provider_accounts import get_provider_account
+
+        account = get_provider_account(account_id)
+        write_account_spawner_latch(
+            account_id, account.provider if account is not None else "antigravity", disabled,
+        )
+    except (OSError, ValueError) as exc:
+        # The authoritative latch above is written; every spawn re-syncs this file and
+        # refuses to start when it cannot.
+        logger.error("Account spawner latch write failed for %s: %s", latch_key, type(exc).__name__)
+    return updated
+
+
 def is_provider_disabled(provider_or_runtime: str | None) -> bool:
     key = normalize_provider_key(provider_or_runtime)
     return key is not None and key in list_disabled_providers()
@@ -1278,9 +1363,20 @@ def _load_model_flags() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def get_model_flags(model_id: str) -> dict[str, bool]:
+def get_model_flags(model_id: str, *, scope: str | None = None) -> dict[str, bool]:
     """Dashboard/agents visibility; manifest models default to both-true, catalog
-    models registered later default to both-false until the user enables them."""
+    models registered later default to both-false until the user enables them.
+
+    With ``scope``, a provider-account scope pin (`scope_policies`) that refuses the
+    route turns both levels off for that scope; without it nothing changes.
+    """
+    flags = _model_flags(model_id)
+    if scope and (flags["dashboard"] or flags["agents"]) and scope_policy_refusal(model_id, scope):
+        return {"dashboard": False, "agents": False}
+    return flags
+
+
+def _model_flags(model_id: str) -> dict[str, bool]:
     manifest = next(
         (spec for spec in (*SELECTABLE_MODEL_SPECS, *FREE_POOL_MODEL_SPECS) if spec.id == model_id),
         None,
@@ -1299,6 +1395,23 @@ def get_model_flags(model_id: str) -> dict[str, bool]:
             "dashboard": profile.allow_dashboard and bool(stored.get("dashboard", True)),
             "agents": (
                 profile.allow_agents
+                and model_id not in MANUAL_ONLY_MODEL_IDS
+                and bool(stored.get("agents", True))
+            ),
+        }
+    if spec is not None and spec.provider_account is not None:
+        # Isolated provider account (e.g. Antigravity): own latch and config ceiling,
+        # never the personal `antigravity` provider latch; stored flags only narrow.
+        from app.provider_accounts import get_provider_account, is_provider_account_disabled
+
+        account = get_provider_account(spec.provider_account)
+        if (account is None or not account.runtime_supported
+                or is_provider_account_disabled(spec.provider_account)):
+            return {"dashboard": False, "agents": False}
+        return {
+            "dashboard": account.allow_dashboard and bool(stored.get("dashboard", True)),
+            "agents": (
+                account.allow_agents
                 and model_id not in MANUAL_ONLY_MODEL_IDS
                 and bool(stored.get("agents", True))
             ),
@@ -1394,8 +1507,11 @@ MULTICAST_PATH_TOKENS = frozenset({"multicode", "multicast"})
 
 
 def ensure_project_model_allowed(model: str, scope: str) -> None:
-    """All active models are open across projects; only retired/disabled/opt-in credit guards apply."""
+    """All active models are open across projects; only retired/disabled/opt-in credit guards
+    apply, plus operator scope pins (`scope_policies` in data/provider_accounts.json), which
+    every spawn, model change and turn re-checks fail-closed."""
     _ensure_model_not_retired(model)
+    enforce_scope_policy(model, scope)
 
 
 def ensure_hub_orchestrator_allowed(
@@ -1494,6 +1610,24 @@ def ensure_spawn_allowed(
     """
     _ensure_model_not_retired(model_id)
     spec = get_model_spec(model_id)
+    enforce_scope_policy(spec.id, scope)
+    if spec.provider_account is not None and spec.claude_profile is None:
+        # Isolated provider account: own latch, allow_agents/allowed_scopes policy,
+        # admitted without AGENT_HUB_ROUTE_RULE (it is not the personal subscription)
+        # and never with API-credit billing.
+        ensure_provider_account_admitted(spec, surface="agents", scope=scope)
+        if billing != "subscription":
+            raise ValueError(
+                f"model {model_id!r} belongs to an isolated provider account; "
+                "billing must be 'subscription'"
+            )
+        ensure_hub_worker_allowed(model_id, role=role, pipeline=pipeline, scope=scope, task_id=task_id)
+        if not get_model_flags(model_id)["agents"]:
+            raise ValueError(
+                f"model '{model_id}' is disabled for agents — re-enable it in the "
+                "Models catalog screen"
+            )
+        return
     if spec.claude_profile is not None:
         # Isolated profile: own latch, own allow_agents/allowed_scopes policy. It is
         # admitted without AGENT_HUB_ROUTE_RULE (it is not the personal subscription)
@@ -1590,10 +1724,94 @@ def ensure_claude_profile_admitted(spec: ModelSpec, *, surface: str, scope: str 
         )
 
 
+def ensure_provider_account_admitted(spec: ModelSpec, *, surface: str, scope: str | None = None) -> None:
+    """Fail-closed admission for an isolated (non-Claude) provider account model.
+
+    Checks, in order: account configured, valid and runnable, its provider matches the
+    model runtime, not disabled in config or latched (`account:<id>`), the surface
+    allowed, and `allowed_scopes` (an unknown scope is refused when the list is
+    non-empty). The personal provider latch is not consulted.
+    """
+    from app.provider_accounts import account_scope_allowed, get_provider_account, is_provider_account_disabled
+
+    account_id = spec.provider_account
+    account = get_provider_account(account_id)
+    if account is None:
+        raise ValueError(
+            f"model {spec.id!r} belongs to isolated provider account {account_id!r}, "
+            "which is not configured or failed validation"
+        )
+    if not account.runtime_supported or account.provider != spec.runtime:
+        raise ValueError(
+            f"isolated provider account {account_id!r} ({account.provider}) cannot run model {spec.id!r}"
+        )
+    if is_provider_account_disabled(account_id):
+        raise ValueError(
+            f"model {spec.id!r} is disabled because isolated provider account {account_id!r} "
+            "is disabled (config flag or ban latch)"
+        )
+    if surface == "dashboard" and not account.allow_dashboard:
+        raise ValueError(f"isolated provider account {account_id!r} is not allowed on the dashboard")
+    if surface == "agents" and not account.allow_agents:
+        raise ValueError(f"isolated provider account {account_id!r} is not allowed for agents")
+    if not account_scope_allowed(account, scope):
+        raise ValueError(
+            f"isolated provider account {account_id!r} is not allowed in scope {scope or '(unknown)'!r}"
+        )
+
+
+def scope_policy_refusal(model_id: str, scope: str | None) -> str | None:
+    """Refusal reason when a provider-account scope pin forbids ``model_id`` in ``scope``."""
+    if not scope:
+        return None
+    from app.provider_accounts import scope_policy_for, scope_policy_violation
+
+    if scope_policy_for(scope) is None:
+        return None
+    normalized = model_id.lower().strip()
+    resolved = ALIASES.get(normalized, model_id.strip())
+    spec = MODEL_SPECS.get(resolved) or COMPAT_MODEL_SPECS.get(resolved)
+    is_hub = resolved.lower().startswith("hub-") or (spec is not None and spec.runtime == "hub")
+    return scope_policy_violation(
+        account_id=provider_account_for_model(resolved), is_hub=is_hub, scope=scope,
+    )
+
+
+def enforce_scope_policy(model_id: str, scope: str | None) -> None:
+    """Fail-closed project pin: a pinned scope admits only its accounts (and, unless
+    denied, personal/Hub routes). Applies to dashboard, agent and change-model gates."""
+    reason = scope_policy_refusal(model_id, scope)
+    if reason:
+        raise ValueError(f"scope_pinned: model {model_id!r} is refused — {reason}")
+
+
+def scope_gate_kwargs(model_id: str, scope: str | None) -> dict:
+    """`{"scope": scope}` when the gate needs it (isolated account or pinned scope).
+
+    Other routes keep the established one-argument gate signature.
+    """
+    if not scope:
+        return {}
+    if provider_account_for_model(model_id):
+        return {"scope": scope}
+    from app.provider_accounts import scope_policy_for
+
+    return {"scope": scope} if scope_policy_for(scope) is not None else {}
+
+
 def ensure_dashboard_visible(model_id: str, *, scope: str | None = None) -> None:
     """Hard gate for user-side actions (UI session creation, change-model from UI)."""
     _ensure_model_not_retired(model_id)
     spec = get_model_spec(model_id)
+    enforce_scope_policy(spec.id, scope)
+    if spec.provider_account is not None and spec.claude_profile is None:
+        ensure_provider_account_admitted(spec, surface="dashboard", scope=scope)
+        if not get_model_flags(model_id)["dashboard"]:
+            raise ValueError(
+                f"model '{model_id}' is hidden from the dashboard — re-enable it in "
+                "the Models catalog screen"
+            )
+        return
     if spec.claude_profile is not None:
         ensure_claude_profile_admitted(spec, surface="dashboard", scope=scope)
         if not get_model_flags(model_id)["dashboard"]:
@@ -1681,16 +1899,23 @@ def _claude_profile_model_spec(profile, model) -> ModelSpec:
         default_agents=profile.allow_agents,
         claude_profile=profile.profile_id,
         underlying_model=model.underlying,
+        provider_account=profile.profile_id,
         **pricing,
     )
 
 
 def _claude_profile_registry_conflicts(profile, specs: list[ModelSpec], aliases: dict[str, str]) -> list[str]:
+    return _account_registry_conflicts(profile.profile_id, specs, aliases, label="profile")
+
+
+def _account_registry_conflicts(
+    account_id: str, specs: list[ModelSpec], aliases: dict[str, str], *, label: str = "account",
+) -> list[str]:
     taken_ids = set(MODEL_SPECS) | set(COMPAT_MODEL_SPECS)
     taken_prefixes = {mid.split("/", 1)[0].lower() for mid in taken_ids if "/" in mid}
     conflicts = []
-    if profile.profile_id in taken_prefixes:
-        conflicts.append(f"profile id {profile.profile_id!r} collides with an existing model namespace")
+    if account_id in taken_prefixes:
+        conflicts.append(f"{label} id {account_id!r} collides with an existing model namespace")
     for spec in specs:
         if spec.id in taken_ids:
             conflicts.append(f"model id {spec.id!r} already registered")
@@ -1788,6 +2013,168 @@ def claude_profile_for_model(model_id: str | None) -> str | None:
 reload_claude_profile_models()
 
 
+# ── Isolated provider accounts (config-driven, app/provider_accounts.py) ───────
+# Non-Claude accounts (Antigravity today) registered like Claude profiles: outside
+# SELECTABLE_MODEL_SPECS, canonical id `<account_id>/<underlying>`, aliases
+# `<account_id>` → default model and `<account_id>-<suffix>`.
+PROVIDER_ACCOUNT_MODEL_SPECS: tuple[ModelSpec, ...] = ()
+_PROVIDER_ACCOUNT_ALIASES: dict[str, str] = {}
+PROVIDER_ACCOUNT_LOAD_ERRORS: tuple[str, ...] = ()
+
+
+def _base_antigravity_spec(underlying: str) -> ModelSpec | None:
+    target = f"antigravity/{underlying}"
+    if target in RETIRED_ANTIGRAVITY_XHIGH_IDS or underlying in RETIRED_ANTIGRAVITY_XHIGH_IDS:
+        return None
+    return next((spec for spec in SELECTABLE_MODEL_SPECS if spec.id == target), None)
+
+
+def _antigravity_account_model_spec(account, model, base: ModelSpec) -> ModelSpec:
+    label = model.name if model.name != model.underlying else base.name.removeprefix("Antigravity: ")
+    return ModelSpec(
+        id=f"{account.account_id}/{model.underlying}",
+        name=f"{account.display_name} · {label}",
+        runtime="antigravity",
+        provider=base.provider,
+        context_length=base.context_length,
+        price_input=base.price_input,
+        price_output=base.price_output,
+        input_modalities=base.input_modalities,
+        default_dashboard=account.allow_dashboard,
+        default_agents=account.allow_agents,
+        cache_read_multiplier=base.cache_read_multiplier,
+        cache_write_5m_multiplier=base.cache_write_5m_multiplier,
+        cache_write_1h_multiplier=base.cache_write_1h_multiplier,
+        underlying_model=model.underlying,
+        provider_account=account.account_id,
+    )
+
+
+def _register_provider_account_specs() -> None:
+    for spec in PROVIDER_ACCOUNT_MODEL_SPECS:
+        MODEL_SPECS[spec.id] = spec
+        _apply_derived_views(spec)
+    ALIASES.update(_PROVIDER_ACCOUNT_ALIASES)
+
+
+def reload_provider_account_models() -> dict:
+    """(Re)load non-Claude accounts from `data/provider_accounts.json`; sanitized summary.
+
+    Claude accounts register through `reload_claude_profile_models()`. Codex accounts
+    are validated but register nothing until a Codex runtime path exists. Unknown
+    models, invalid accounts and registry collisions are skipped (fail-closed).
+    """
+    global PROVIDER_ACCOUNT_MODEL_SPECS, _PROVIDER_ACCOUNT_ALIASES, PROVIDER_ACCOUNT_LOAD_ERRORS
+    from app.provider_accounts import load_provider_accounts
+
+    for spec in PROVIDER_ACCOUNT_MODEL_SPECS:
+        if MODEL_SPECS.get(spec.id) is spec:
+            unregister_model(spec.id)
+    for alias, target in _PROVIDER_ACCOUNT_ALIASES.items():
+        if ALIASES.get(alias) == target:
+            del ALIASES[alias]
+    PROVIDER_ACCOUNT_MODEL_SPECS = ()
+    _PROVIDER_ACCOUNT_ALIASES = {}
+
+    try:
+        snapshot = load_provider_accounts()
+        errors = [e for e in snapshot.errors]
+        accounts = snapshot.accounts
+    except Exception as exc:  # never let operator config break model registry import
+        logger.error("Isolated provider accounts unavailable: %s", type(exc).__name__)
+        errors, accounts = [f"accounts unavailable: {type(exc).__name__}"], {}
+
+    registered: list[ModelSpec] = []
+    aliases: dict[str, str] = {}
+    for account_id in sorted(accounts):
+        account = accounts[account_id]
+        if account.provider != "antigravity":
+            continue
+        specs: list[ModelSpec] = []
+        problems: list[str] = []
+        for model in account.models:
+            base = _base_antigravity_spec(model.underlying)
+            if base is None:
+                problems.append(f"unknown or retired Antigravity model {model.underlying!r}")
+                continue
+            specs.append(_antigravity_account_model_spec(account, model, base))
+        account_aliases = {f"{account_id}-{model.suffix}": f"{account_id}/{model.underlying}"
+                           for model in account.models}
+        account_aliases[account_id] = f"{account_id}/{account.default_model}"
+        problems.extend(_account_registry_conflicts(account_id, specs, account_aliases))
+        if problems:
+            message = f"account {account_id}: " + "; ".join(problems)
+            logger.error("Isolated provider account not registered: %s", message)
+            errors.append(message)
+            continue
+        registered.extend(specs)
+        aliases.update(account_aliases)
+
+    PROVIDER_ACCOUNT_MODEL_SPECS = tuple(registered)
+    _PROVIDER_ACCOUNT_ALIASES = aliases
+    PROVIDER_ACCOUNT_LOAD_ERRORS = tuple(errors)
+    _register_provider_account_specs()
+    return {
+        "accounts": len({spec.provider_account for spec in registered}),
+        "models": len(registered),
+        "errors": list(errors),
+    }
+
+
+def provider_account_for_model(model_id: str | None) -> str | None:
+    """Isolated account id owning a model id/alias (any provider), else None.
+
+    An unregistered id shaped `<account_id>/<provider model>` (account removed or not
+    yet loaded) still reports its account so session boundary checks stay fail-closed.
+    """
+    if not isinstance(model_id, str) or not model_id.strip():
+        return None
+    raw = model_id.strip()
+    spec = MODEL_SPECS.get(raw) or COMPAT_MODEL_SPECS.get(raw)
+    if spec is None:
+        low = raw.lower()
+        spec = MODEL_SPECS.get(ALIASES.get(low, low))
+    if spec is not None:
+        return spec.provider_account or spec.claude_profile
+    from app.claude_profiles import PROFILE_ID_RE, UNDERLYING_MODEL_RE, is_reserved_profile_id
+    from app.provider_accounts import ANTIGRAVITY_UNDERLYING_RE, CODEX_UNDERLYING_RE
+
+    prefix, sep, rest = raw.lower().partition("/")
+    if sep and PROFILE_ID_RE.fullmatch(prefix) and not is_reserved_profile_id(prefix) and (
+        UNDERLYING_MODEL_RE.fullmatch(rest) or ANTIGRAVITY_UNDERLYING_RE.fullmatch(rest)
+        or CODEX_UNDERLYING_RE.fullmatch(rest)
+    ):
+        return prefix
+    return None
+
+
+def account_underlying_model(model_id: str) -> str:
+    """Provider model id behind a registered isolated-account model; ValueError otherwise."""
+    resolved = resolve_model(model_id)
+    spec = MODEL_SPECS.get(resolved)
+    if spec is None or spec.provider_account is None or not spec.underlying_model:
+        raise ValueError(f"{model_id!r} is not a registered isolated provider account model")
+    return spec.underlying_model
+
+
+def antigravity_account_for_model(model_id: str | None) -> str | None:
+    """Isolated Antigravity account owning `model_id`, else None (Claude accounts excluded)."""
+    account_id = provider_account_for_model(model_id)
+    if account_id is None:
+        return None
+    raw = str(model_id).strip()
+    spec = MODEL_SPECS.get(raw) or MODEL_SPECS.get(ALIASES.get(raw.lower(), raw.lower()))
+    if spec is not None:
+        return account_id if spec.runtime == "antigravity" else None
+    from app.provider_accounts import get_provider_account
+
+    account = get_provider_account(account_id)
+    return account_id if account is not None and account.provider == "antigravity" else None
+
+
+reload_provider_account_models()
+
+
 def validate_model_registry() -> None:
     """Fail if model, runtime, provider, or legacy lookup views disagree."""
     from app.runtime_registry import get_runtime
@@ -1823,13 +2210,24 @@ def validate_model_registry() -> None:
                 errors.append(f"{model_id}: isolated Claude profile models must use runtime claude/anthropic")
             if not spec.underlying_model or spec.id != f"{spec.claude_profile}/{spec.underlying_model}":
                 errors.append(f"{model_id}: isolated Claude profile id must be <profile>/<underlying_model>")
+            if spec.provider_account not in (None, spec.claude_profile):
+                errors.append(f"{model_id}: provider_account must equal claude_profile")
+        elif spec.provider_account is not None:
+            if spec.runtime != "antigravity" or spec.provider != "google-antigravity":
+                errors.append(f"{model_id}: isolated Antigravity account models must use runtime antigravity")
+            if not spec.underlying_model or spec.id != f"{spec.provider_account}/{spec.underlying_model}":
+                errors.append(f"{model_id}: isolated account id must be <account>/<underlying_model>")
         elif spec.underlying_model is not None:
-            errors.append(f"{model_id}: underlying_model is reserved for isolated Claude profile models")
+            errors.append(f"{model_id}: underlying_model is reserved for isolated account models")
 
     for alias, target in _CLAUDE_PROFILE_ALIASES.items():
         target_spec = MODEL_SPECS.get(target)
         if ALIASES.get(alias) != target or target_spec is None or target_spec.claude_profile is None:
             errors.append(f"alias {alias!r}: isolated Claude profile alias does not resolve to its model")
+    for alias, target in _PROVIDER_ACCOUNT_ALIASES.items():
+        target_spec = MODEL_SPECS.get(target)
+        if ALIASES.get(alias) != target or target_spec is None or target_spec.provider_account is None:
+            errors.append(f"alias {alias!r}: isolated provider account alias does not resolve to its model")
 
     for model_id, spec in MODEL_SPECS.items():
         if MODELS.get(model_id) != spec.name:
@@ -1891,8 +2289,10 @@ def _clear_selectable_models() -> None:
     ALIASES.update(_GIGACHAT_ALIASES)
     ALIASES.update(_GEMINI_WEB_ALIASES)
     ALIASES.update(_FREE_POOL_ALIASES)
-    # Isolated Claude profiles are operator config, independent of the proxy catalog.
+    # Isolated Claude profiles / provider accounts are operator config, independent of
+    # the proxy catalog.
     _register_claude_profile_specs()
+    _register_provider_account_specs()
 
 
 def _proxy_model_spec(raw: dict) -> ModelSpec | None:
@@ -2065,8 +2465,8 @@ def _generate_semantic_aliases():
             continue
         for mid in MODELS:
             spec = MODEL_SPECS.get(mid)
-            if spec is not None and spec.claude_profile is not None:
-                # A generic alias such as `opus` must never land on an isolated profile.
+            if spec is not None and (spec.claude_profile is not None or spec.provider_account is not None):
+                # A generic alias such as `opus`/`gemini` must never land on an isolated account.
                 continue
             if pattern in mid:
                 ALIASES[alias] = mid
@@ -2079,6 +2479,7 @@ async def refresh_models() -> None:
 
     apply_model_catalog()
     reload_claude_profile_models()
+    reload_provider_account_models()
     from app.auth import is_auth_enabled
     enterprise = is_auth_enabled()
     # HTTPS_PROXY is only transport. Treating it as a model-registry endpoint makes a
@@ -2240,4 +2641,8 @@ def supports_native_audio_input(target: object) -> bool:
         resolved = resolve_model(m)
     except ValueError:
         resolved = ALIASES.get(m, m)
+    spec = MODEL_SPECS.get(resolved)
+    if (spec is not None and spec.provider_account is not None and spec.runtime == "antigravity"
+            and str(spec.underlying_model or "").startswith("gemini-")):
+        return True
     return resolved.startswith("antigravity/gemini-") or resolved in HUB_NATIVE_AUDIO_MODELS

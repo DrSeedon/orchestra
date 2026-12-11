@@ -1350,6 +1350,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const path = $('#orch-cwd').value.trim();
         if (path) $('#orch-name').value = autoNameFromPath(path);
     });
+    // Account models and scope pins depend on the project path.
+    $('#orch-cwd').addEventListener('input', _refreshOrchModelChoices);
+    $('#orch-cwd').addEventListener('change', _refreshOrchModelChoices);
     $('#browse-btn')?.addEventListener('click', showProjectPicker);
     initTabContextMenu();
     initHiddenTabsBtn();
@@ -1753,6 +1756,8 @@ async function loadMoreLogs() {
 // === Models ===
 function _renderModels(data) {
     _disabledProviders = data.disabled_providers || [];
+    _SCOPE_POLICIES = data.scope_policies || {};
+    _modelsPayload = data;
     const models = data.models || [];
     _MODELS = models.map(m => ({ ...m, label: m.name }));
     _modelsLoaded = true;
@@ -1764,16 +1769,30 @@ function _renderModels(data) {
             });
             select.dataset.modelSelectionBound = 'true';
         }
-        const choices = models.filter(model => !_isModelChoiceHidden(model));
+        // The new orchestrator's scope is its project path.
+        const scope = $('#orch-cwd')?.value || '';
+        const choices = models.filter(model => !_isModelChoiceHidden(model) && _modelAllowedInScope(model, scope));
         const selected = select.dataset.userSelectedModel;
         const explicit = choices.some(model => model.id === selected);
         if (!explicit) delete select.dataset.userSelectedModel;
         select.innerHTML = '';
+        const accountGroups = new Map();
         for (const m of choices) {
             const opt = document.createElement('option');
             opt.value = m.id;
             opt.textContent = `${m.name} (${m.id})`;
-            select.appendChild(opt);
+            const account = _modelAccountKey(m);
+            if (!account) {
+                select.appendChild(opt);
+                continue;
+            }
+            if (!accountGroups.has(account)) {
+                const group = document.createElement('optgroup');
+                group.label = _modelAccountTitle(m);
+                accountGroups.set(account, group);
+                select.appendChild(group);
+            }
+            accountGroups.get(account).appendChild(opt);
         }
         const preferred = explicit ? selected : data.default_orchestrator_model;
         if (choices.some(model => model.id === preferred)) select.value = preferred;
@@ -2781,6 +2800,7 @@ async function showProjectPicker() {
                 $('#orch-cwd').value = p.path;
                 $('#orch-name').value = p.name + '-orchestrator';
                 picker.classList.add('hidden');
+                _refreshOrchModelChoices();
             });
             picker.appendChild(item);
         }
@@ -4022,6 +4042,7 @@ async function _ensureModels() {
     try {
         const data = await api('/api/models');
         _disabledProviders = data.disabled_providers || [];
+        _SCOPE_POLICIES = data.scope_policies || {};
         const models = data.models || [];
         _MODELS = models.map(m => ({ ...m, label: m.name }));
         _modelsLoaded = true;
@@ -4133,6 +4154,73 @@ function _isModelChoiceHidden(m) {
     return m.provider === 'gigachat' || /^gigachat/i.test(String(m.id || ''));
 }
 
+// Isolated provider accounts (server: data/provider_accounts.json) arrive with sanitized
+// metadata only: id, display name, badge, provider and allowed scopes. Choices are
+// grouped per account and filtered by the account's allowed_scopes and the project's
+// scope_policies; the server re-checks both on every create/change-model request.
+let _SCOPE_POLICIES = {};
+let _modelsPayload = null;
+
+function _modelAccountKey(m) {
+    return String(m?.account_id || m?.claude_profile || '');
+}
+
+function _modelAccountTitle(m) {
+    const name = String(m?.account_display_name || _modelAccountKey(m));
+    const badge = String(m?.account_badge || '').trim();
+    return badge && badge !== name ? `${name} · ${badge}` : name;
+}
+
+function _normalizeScopePath(scope) {
+    const value = String(scope || '').trim();
+    return value.replace(/\/+$/, '') || value;
+}
+
+function _scopePolicyForPath(scope) {
+    const path = _normalizeScopePath(scope);
+    if (!path) return null;
+    let best = null;
+    let bestKey = '';
+    for (const [key, policy] of Object.entries(_SCOPE_POLICIES || {})) {
+        if ((path === key || path.startsWith(key + '/')) && key.length > bestKey.length) {
+            best = policy;
+            bestKey = key;
+        }
+    }
+    return best;
+}
+
+function _modelAllowedInScope(m, scope) {
+    const account = _modelAccountKey(m);
+    const path = _normalizeScopePath(scope);
+    if (account && Array.isArray(m.allowed_scopes) && m.allowed_scopes.length
+        && !m.allowed_scopes.includes(path)) return false;
+    const policy = _scopePolicyForPath(path);
+    if (!policy) return true;
+    if (policy.locked) return false;
+    if (account) {
+        const allowed = policy.allowed_accounts || [];
+        return !allowed.length || allowed.includes(account);
+    }
+    const hub = (m.runtime || m.backend) === 'hub' || /^hub-/i.test(String(m.id || ''));
+    return hub ? !policy.deny_hub : !policy.deny_personal;
+}
+
+function _modelAccountGroups(choices) {
+    const groups = new Map();
+    for (const m of choices) {
+        const key = _modelAccountKey(m);
+        if (!key) continue;
+        if (!groups.has(key)) groups.set(key, [_modelAccountTitle(m), [], key]);
+        groups.get(key)[1].push(m);
+    }
+    return Array.from(groups.values());
+}
+
+function _refreshOrchModelChoices() {
+    if (_modelsPayload) _renderModels(_modelsPayload);
+}
+
 const _MODEL_PICKER_GROUPS = [['claude', 'Claude'], ['codex', 'Codex'], ['grok', 'Grok'], ['antigravity', 'Antigravity'], ['hub', 'Hub']];
 let _closeModelPicker = null;
 
@@ -4222,10 +4310,14 @@ async function _showModelPicker(agentName, currentModel, anchor) {
     const list = document.createElement('div');
     list.className = 'model-picker-list';
     list.setAttribute('role', 'group');
-    const choices = _MODELS.filter(m => m.id !== currentModel && !_isModelChoiceHidden(m));
+    const choices = _MODELS.filter(m => m.id !== currentModel && !_isModelChoiceHidden(m)
+        && _modelAllowedInScope(m, currentScope));
     const known = new Set(_MODEL_PICKER_GROUPS.map(g => g[0]));
-    const groups = _MODEL_PICKER_GROUPS.map(([key, title]) => [title, choices.filter(m => (m.runtime || m.backend) === key)]);
-    groups.push([T('Other'), choices.filter(m => !known.has(m.runtime || m.backend))]);
+    // Personal/Hub models group by runtime; isolated accounts get one group each.
+    const personal = choices.filter(m => !_modelAccountKey(m));
+    const groups = _MODEL_PICKER_GROUPS.map(([key, title]) => [title, personal.filter(m => (m.runtime || m.backend) === key)]);
+    groups.push(..._modelAccountGroups(choices));
+    groups.push([T('Other'), personal.filter(m => !known.has(m.runtime || m.backend))]);
     const choose = async (m) => {
         close(false);
         try {
@@ -4254,11 +4346,11 @@ async function _showModelPicker(agentName, currentModel, anchor) {
             console.warn('Change model failed:', e);
         }
     };
-    for (const [title, items] of groups) {
+    for (const [title, items, account] of groups) {
         if (!items.length) continue;
-        if (groups.filter(g => g[1].length).length > 1) {
+        if (account || groups.filter(g => g[1].length).length > 1) {
             const h = document.createElement('div');
-            h.className = 'model-picker-group';
+            h.className = account ? 'model-picker-group model-picker-account-group' : 'model-picker-group';
             h.textContent = title;
             list.appendChild(h);
         }
@@ -4274,6 +4366,13 @@ async function _showModelPicker(agentName, currentModel, anchor) {
             name.className = 'model-picker-name';
             name.textContent = m.label;
             row.append(dot, name);
+            if (account) {
+                const badge = document.createElement('span');
+                badge.className = 'model-picker-badge';
+                badge.textContent = String(m.account_badge || m.account_display_name || account);
+                badge.title = `${T('Isolated account')}: ${_modelAccountTitle(m)}`;
+                row.appendChild(badge);
+            }
             const hint = _modelContextHint(m);
             if (hint) {
                 const ctx = document.createElement('span');

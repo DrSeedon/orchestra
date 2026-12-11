@@ -355,10 +355,11 @@ def _is_account_disabled_payload(value: object) -> bool:
     return is_account_ban_payload(value) is not None
 
 
-def _trip_antigravity_circuit_breaker(reason: str) -> None:
+def _trip_antigravity_circuit_breaker(reason: str, *, account_id: str | None = None) -> None:
+    """Personal latch, or ONLY the isolated account's latch when `account_id` is set."""
     from app.provider_safety import trip_provider_circuit_breaker
 
-    trip_provider_circuit_breaker("antigravity", reason)
+    trip_provider_circuit_breaker("antigravity", reason, account_id=account_id)
 
 
 _RELAY_PLACEHOLDER_SIGN_IN = (
@@ -486,6 +487,38 @@ def cli_environment(home: Path) -> dict:
     if Path(ANTIGRAVITY_CLEAN_SHELL).is_file() and os.access(ANTIGRAVITY_CLEAN_SHELL, os.X_OK):
         env["SHELL"] = ANTIGRAVITY_CLEAN_SHELL
     return env
+
+
+_ACCOUNT_CLEAN_SHELL_SNIPPET = (
+    "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY GRPC_PROXY "
+    "http_proxy https_proxy all_proxy grpc_proxy NO_GRPC_PROXY no_grpc_proxy "
+    "ANTIGRAVITY_PROXY_URL ORCHESTRA_RESIDENTIAL_PROXY_URL BASH_ENV\n"
+)
+
+
+def account_cli_environment(account, *, base_env=None) -> dict:
+    """Isolated env for an account's own `agy acp` process (see provider_safety).
+
+    Worker bash tools get the operator clean-shell/BASH_ENV hooks when installed
+    (the spawner re-pins them anyway); otherwise an account-local snippet that also
+    strips the account proxy variable. Nothing is inherited from `cli_environment`.
+    """
+    from app.provider_safety import build_isolated_antigravity_env
+
+    home = Path(account.auth_home).resolve()
+    if Path(ANTIGRAVITY_BASH_ENV).is_file():
+        bash_env_path = ANTIGRAVITY_BASH_ENV
+    else:
+        bash_env_path = str(home / ".gemini/orchestra-clean-bash-env.sh")
+        atomic_private_write(Path(bash_env_path), _ACCOUNT_CLEAN_SHELL_SNIPPET.encode("utf-8"))
+    shell = (
+        ANTIGRAVITY_CLEAN_SHELL
+        if Path(ANTIGRAVITY_CLEAN_SHELL).is_file() and os.access(ANTIGRAVITY_CLEAN_SHELL, os.X_OK)
+        else ""
+    )
+    return build_isolated_antigravity_env(
+        account, base_env=base_env, runtime_env={"BASH_ENV": bash_env_path, "SHELL": shell},
+    )
 
 
 def _normalize_quota_windows(raw: object, keys: tuple[str, ...], window: str) -> dict:
@@ -884,6 +917,32 @@ async def antigravity_readiness(context):
             ),
         )
 
+    from app.acp_mux_policy import isolated_account_for_model
+
+    account_id = isolated_account_for_model(context.model)
+    if account_id:
+        # Isolated account: own latch, own home, never the personal provider state
+        # or the shared external mux.
+        from app.models import account_underlying_model
+        from app.provider_accounts import is_provider_account_disabled
+
+        if is_provider_account_disabled(account_id):
+            return RuntimeReadinessResult(False, False, f"Isolated Antigravity account {account_id!r} is disabled")
+        try:
+            home = mux_home_for_session(context)
+            underlying = account_underlying_model(context.model)
+        except ValueError as exc:
+            return RuntimeReadinessResult(False, False, str(exc))
+        owner = cached_profile(home)
+        if owner and owner.failure and owner._permanent_failure:
+            return RuntimeReadinessResult(False, False, owner.failure)
+        credentials = _has_cached_credentials(home)
+        available = bool(owner and underlying in owner.models)
+        return RuntimeReadinessResult(credentials, available,
+            owner.failure if owner and owner.failure else
+            ("" if available and credentials else
+             "Isolated Antigravity account credentials/catalog unknown; no probe performed"))
+
     if is_provider_disabled("antigravity"):
         return RuntimeReadinessResult(False, False, "Antigravity provider is disabled")
     try:
@@ -970,12 +1029,22 @@ class AntigravityBackend:
         from app.acp_mux_policy import mux_home_for_session
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_effort, relay_underlying_model
 
+        from app.acp_mux_policy import isolated_account_for_model
+
         raw_model = context.model
         self._relay_spec = relay_cli_spec("antigravity") if direct_backend_type(raw_model) == "antigravity" else None
         self._catalog_model = raw_model
+        # Isolated provider account (`<account>/<underlying>`): own auth_home, latch,
+        # cooldown and egress pin; never the external mux or personal quota state.
+        self._account_id = None if self._relay_spec else isolated_account_for_model(raw_model)
         if self._relay_spec:
             self.model = relay_underlying_model(raw_model)
             self.effort = getattr(context, "effort", None) or relay_effort(raw_model, None)
+        elif self._account_id:
+            from app.models import account_underlying_model
+
+            self.model = account_underlying_model(raw_model)
+            self.effort = getattr(context, "effort", None)
         else:
             self.model = raw_model.removeprefix("antigravity/")
             self.effort = getattr(context, "effort", None)
@@ -1180,9 +1249,55 @@ class AntigravityBackend:
             result = result.replace(value, "[redacted]")
         return re.sub(r"ya29\.[A-Za-z0-9_-]+", "[redacted]", result)
 
+    @property
+    def _isolated_account(self) -> str | None:
+        return getattr(self, "_account_id", None)
+
+    @property
+    def _quota_model(self) -> str | None:
+        """Model for personal quota-cache lookups; None for isolated accounts."""
+        return None if self._isolated_account else self.model
+
+    def _account_kwargs(self) -> dict:
+        """Account routing for cooldown/ban helpers; empty for personal/relay turns."""
+        return {"account_id": self._isolated_account} if self._isolated_account else {}
+
+    def _active_cooldown(self):
+        from app.provider_safety import get_antigravity_cooldown
+
+        if self._relay_spec:
+            return None
+        return get_antigravity_cooldown(**self._account_kwargs())
+
+    def _seven_day_utilization(self):
+        if self._relay_spec or self._isolated_account:
+            return None
+        return _current_seven_day_utilization(self.model)
+
+    async def _verify_turn_egress(self, verify_provider_egress) -> None:
+        if self._relay_spec:
+            return
+        if self._isolated_account:
+            await verify_provider_egress(
+                "antigravity", account_id=self._isolated_account, require_residential_proxy=True,
+            )
+        else:
+            await verify_provider_egress("antigravity")
+
+    def _record_personal_activity(self, record_provider_activity) -> None:
+        if not self._relay_spec and not self._isolated_account:
+            record_provider_activity("antigravity")
+
     async def connect(self):
         from app.acp_mux_policy import hub_acp_mux_enabled
 
+        if self._isolated_account:
+            # No per-account mux exists and the shared personal mux socket must never
+            # carry another account: always the direct in-process owner on auth_home.
+            from app.antigravity_acp import get_profile
+
+            self._owner = get_profile(self.home, account_id=self._isolated_account)
+            return
         use_mux = hub_acp_mux_enabled() if self._relay_spec else external_acp_mux_enabled()
         if use_mux:
             if self._mux is None:
@@ -1297,7 +1412,7 @@ class AntigravityBackend:
                                 cost_usd_cached=round(self._cost_total - baseline, 8),
                                 cost_unaccounted=False, cost_is_delta=True)
         start_7d = getattr(self, "_turn_start_seven_day_pct", None)
-        end_7d = None if self._relay_spec else _current_seven_day_utilization(self.model)
+        end_7d = self._seven_day_utilization()
         quota_delta_pct = (
             round(end_7d - start_7d, 4)
             if isinstance(start_7d, (int, float)) and isinstance(end_7d, (int, float))
@@ -1403,16 +1518,15 @@ class AntigravityBackend:
 
     async def send(self, message, *, before_submit=None, on_submitted=None):
         from app.antigravity_acp import AcpSessionError, ensure_interactive_input
-        from app.provider_safety import get_antigravity_cooldown
         from app.session_state import DeliveryDeferred
         from app import db
         target = db.get_session(self.app_session_id) if getattr(self, "app_session_id", "") else None
         ensure_interactive_input(
-            self._catalog_model if self._relay_spec else "antigravity/" + self.model,
+            self._catalog_model if (self._relay_spec or self._isolated_account) else "antigravity/" + self.model,
             message.provenance if isinstance(message, InjectedMessage) else None,
             target_session=target,
         )
-        cooldown = None if self._relay_spec else get_antigravity_cooldown()
+        cooldown = self._active_cooldown()
         if cooldown is not None:
             raise AcpSessionError(cooldown["message"])
         msg_text = message.text if isinstance(message, InjectedMessage) else str(message)
@@ -1468,7 +1582,7 @@ class AntigravityBackend:
         self._assistant_reply = []
         self._turn_thinking_chars = 0
         self._turn_tool_calls = 0
-        self._turn_start_seven_day_pct = None if self._relay_spec else _current_seven_day_utilization(self.model)
+        self._turn_start_seven_day_pct = self._seven_day_utilization()
         initial_fut = asyncio.get_running_loop().create_future()
         initial_fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
         self._before_submit = before_submit
@@ -1585,7 +1699,7 @@ class AntigravityBackend:
             if isinstance(update.get("usage"), dict):
                 self._reported_usage = update["usage"]
             quota = update.get("quota")
-            if isinstance(quota, dict) and not self._relay_spec:
+            if isinstance(quota, dict) and not self._relay_spec and not self._isolated_account:
                 owner_home = self._owner.home if self._owner is not None else self.home
                 if owner_home == canonical_profile():
                     weekly = normalize_antigravity_quota(quota)
@@ -1921,7 +2035,6 @@ class AntigravityBackend:
 
     async def _run(self, message, *, explicit=False, event_id="", origin="interactive", initial_entry=None):
         from app.provider_safety import (
-            get_antigravity_cooldown,
             is_antigravity_quota_banner,
             parse_antigravity_quota_cooldown,
             record_provider_activity,
@@ -1942,7 +2055,7 @@ class AntigravityBackend:
         remote_cost = 0.0
         external = self._mux is not None
         try:
-            cooldown = None if self._relay_spec else get_antigravity_cooldown()
+            cooldown = self._active_cooldown()
             if cooldown is not None:
                 err = AcpSessionError(cooldown["message"])
                 self._settle_submission(err)
@@ -2017,11 +2130,9 @@ class AntigravityBackend:
                                     raise AcpSessionError("ACP profile epoch changed; explicit recovery required")
                                 if self.session_id:
                                     bind_session(self._owner,self.session_id,self.app_session_id,resume=True)
-                                if not self._relay_spec:
-                                    await verify_provider_egress("antigravity")
+                                await self._verify_turn_egress(verify_provider_egress)
                                 await self._owner.start()
-                                if not self._relay_spec:
-                                    record_provider_activity("antigravity")
+                                self._record_personal_activity(record_provider_activity)
                                 replace_session = recovering and self.session_id in self._owner.uncertain_sessions
                                 cwd = Path(self.cwd).resolve()
                                 if has_orchestra_mcp:
@@ -2511,7 +2622,7 @@ class AntigravityBackend:
                     candidate = reply_text
                     if not candidate and isinstance(last_result, dict):
                         candidate = json.dumps(last_result, ensure_ascii=False)
-                    if candidate and parse_antigravity_quota_cooldown(candidate, model=self.model)[0]:
+                    if candidate and parse_antigravity_quota_cooldown(candidate, model=self._quota_model)[0]:
                         quota_text = candidate
                 elif (
                     int(getattr(self, "_turn_tool_calls", 0) or 0) == 0
@@ -2519,11 +2630,13 @@ class AntigravityBackend:
                 ):
                     quota_text = reply_text
                 if quota_text:
-                    _, until_ts, reset_s = parse_antigravity_quota_cooldown(quota_text, model=self.model)
+                    _, until_ts, reset_s = parse_antigravity_quota_cooldown(quota_text, model=self._quota_model)
                     if self._relay_spec:
                         info = {"message": "Hub relay Antigravity limit reached", "until": until_ts}
                     else:
-                        info = trip_antigravity_cooldown(quota_text, until_ts=until_ts, model=self.model)
+                        info = trip_antigravity_cooldown(
+                            quota_text, until_ts=until_ts, model=self._quota_model, **self._account_kwargs(),
+                        )
                     self._queue.put_nowait(
                         AgentEvent(
                             "error",
@@ -2594,12 +2707,14 @@ class AntigravityBackend:
             if external and (self._mux_lease is None or isinstance(exc, MuxRefused)):
                 await self._disconnect_mux()
             raw_exc = str(exc)
-            is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_exc, model=self.model)
+            is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_exc, model=self._quota_model)
             if is_quota:
                 if self._relay_spec:
                     info = {"message": "Hub relay Antigravity limit reached", "until": until_ts}
                 else:
-                    info = trip_antigravity_cooldown(raw_exc, until_ts=until_ts, model=self.model)
+                    info = trip_antigravity_cooldown(
+                        raw_exc, until_ts=until_ts, model=self._quota_model, **self._account_kwargs(),
+                    )
                 cd_err = AcpQuotaCooldownError(
                     message=info["message"],
                     until_ts=info["until"],
@@ -2644,8 +2759,7 @@ class AntigravityBackend:
             self._queue.put_nowait(AgentEvent("error", "Antigravity ACP failure: " + reason[:280]))
             self._queue.put_nowait(self._end(error="protocol", context=self._context))
         finally:
-            if not self._relay_spec:
-                record_provider_activity("antigravity")
+            self._record_personal_activity(record_provider_activity)
             self._accepting_steer = False
             if owns_session_lock and held_session_lock is not None:
                 held_session_lock.release()
@@ -2717,11 +2831,23 @@ class AntigravityBackend:
         previous = self.model
         previous_effort = self.effort
         previous_catalog = getattr(self, "_catalog_model", model)
+        if self._isolated_account:
+            # A runtime only ever serves its own account; cross-account (or personal)
+            # switches go through a full runtime change in the session layer.
+            from app.acp_mux_policy import isolated_account_for_model
+            from app.models import account_underlying_model
+
+            if isolated_account_for_model(model) != self._isolated_account:
+                raise AcpSessionError("Cannot retarget an isolated account runtime to another account")
+            target_underlying = account_underlying_model(model)
         self._catalog_model = model
         if self._relay_spec:
             from app.hub_relay import relay_effort, relay_underlying_model
             self.model = relay_underlying_model(model)
             self.effort = relay_effort(model, None)
+        elif self._isolated_account:
+            self.model = target_underlying
+            self.effort = None
         else:
             self.model = model.removeprefix("antigravity/")
             self.effort = None  # Exact target model suffix takes precedence on retarget.
@@ -2806,6 +2932,10 @@ class AntigravityBackend:
         """
         from app.antigravity_acp import AcpError
 
+        if self._isolated_account:
+            # Mux reattach would open the shared mux socket; isolated accounts run
+            # in-process only and never survive an Orchestra restart mid-turn.
+            return {"reattached": False, "status": "isolated_account_no_mux"}
         if not isinstance(attachment, dict):
             return {"reattached": False, "status": "invalid_attachment"}
         raw_payload = attachment.get("payload")
@@ -2927,7 +3057,7 @@ class AntigravityBackend:
         self._reattach_gap = False
         self._last_reattach_error = None
         self._has_db_session = self._refresh_has_db_session()
-        self._turn_start_seven_day_pct = None if self._relay_spec else _current_seven_day_utilization(self.model)
+        self._turn_start_seven_day_pct = self._seven_day_utilization()
 
         attached_event = asyncio.Event()
         attached_params_box: list[dict] = []
@@ -3332,16 +3462,18 @@ class AntigravityBackend:
             quota_text = ""
             if last_reason != "end_turn":
                 candidate = reply_text or (json.dumps(last_result, ensure_ascii=False) if isinstance(last_result, dict) else "")
-                if candidate and parse_antigravity_quota_cooldown(candidate, model=self.model)[0]:
+                if candidate and parse_antigravity_quota_cooldown(candidate, model=self._quota_model)[0]:
                     quota_text = candidate
             elif int(getattr(self, "_turn_tool_calls", 0) or 0) == 0 and is_antigravity_quota_banner(reply_text):
                 quota_text = reply_text
             if quota_text:
-                _, until_ts, reset_s = parse_antigravity_quota_cooldown(quota_text, model=self.model)
+                _, until_ts, reset_s = parse_antigravity_quota_cooldown(quota_text, model=self._quota_model)
                 info = (
                     {"message": "Hub relay Antigravity limit reached", "until": until_ts}
                     if self._relay_spec
-                    else trip_antigravity_cooldown(quota_text, until_ts=until_ts, model=self.model)
+                    else trip_antigravity_cooldown(
+                            quota_text, until_ts=until_ts, model=self._quota_model, **self._account_kwargs(),
+                        )
                 )
                 self._queue.put_nowait(
                     AgentEvent(
@@ -3425,8 +3557,8 @@ class AntigravityBackend:
             self._queue.put_nowait(AgentEvent("error", "Antigravity ACP reattach failure: " + reason[:280]))
             self._queue.put_nowait(self._end(error="protocol", context=self._context))
         finally:
-            if not self._relay_spec and not self._detached:
-                record_provider_activity("antigravity")
+            if not self._detached:
+                self._record_personal_activity(record_provider_activity)
             self._accepting_steer = False
             if prompt_task is not None:
                 if not prompt_task.done():

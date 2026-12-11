@@ -4,9 +4,13 @@ Single source of truth for:
 - `ProfilePolicy`: separates personal/Kesha `agy-acp-mux.service` (`mode="oauth"`)
   from dedicated `agy-hub-mux.service` (`mode="hub_relay"`).
 - `hub_acp_mux_enabled()`: feature flag `ORCHESTRA_HUB_ACP_MUX` (default `"0"`).
-- `mux_home_for_session()`: maps Hub Gemini sessions to `relay_home` and OAuth
-  sessions to `canonical_profile(profile)` for both `AntigravityBackend` and
+- `mux_home_for_session()`: maps Hub Gemini sessions to `relay_home`, isolated
+  provider-account sessions to their own `auth_home` and OAuth sessions to
+  `canonical_profile(profile)` for both `AntigravityBackend` and
   `app/routes/system.py:acp_mcp_turn_active`.
+- Isolated provider accounts (`data/provider_accounts.json`) never use an external
+  mux: no per-account mux daemon exists and the shared personal mux socket must
+  never carry another account's traffic.
 - `verify_relay_boundary()`: fail-closed loopback reachability check for the
   Hub Antigravity HTTPS proxy (`127.0.0.1:<port>`), never falling back to
   personal OAuth egress.
@@ -64,8 +68,19 @@ def is_hub_antigravity_model(model: str | None) -> bool:
     return direct_backend_type(str(model or "")) == "antigravity"
 
 
+def isolated_account_for_model(model: str | None) -> str | None:
+    """Isolated provider account id owning `model` (registered or not), else None."""
+    if not model:
+        return None
+    from app.models import provider_account_for_model
+
+    return provider_account_for_model(str(model))
+
+
 def use_external_mux_for_model(model: str | None) -> bool:
     """Return True when `model` should use an external ACP mux daemon."""
+    if isolated_account_for_model(model):
+        return False
     if is_hub_antigravity_model(model):
         return hub_acp_mux_enabled()
     from app.acp_mux_client import external_acp_mux_enabled
@@ -101,6 +116,14 @@ def mux_home_for_session(row_or_session: Any) -> Path:
       `canonical_profile(profile)`
     """
     model, profile = _extract_model_and_profile(row_or_session)
+    account_id = isolated_account_for_model(model)
+    if account_id:
+        # Never fall back to the personal home: a removed/invalid/non-Antigravity
+        # account raises (ValueError) instead of reaching canonical_profile().
+        from app.provider_accounts import require_provider_account
+
+        account = require_provider_account(account_id, provider="antigravity")
+        return Path(account.auth_home).resolve()
     if is_hub_antigravity_model(model):
         return relay_home_path()
     from app.backend_antigravity import canonical_profile

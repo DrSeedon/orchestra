@@ -5375,13 +5375,11 @@ async def handle_model_switch(msg: types.Message):
             )
             return
         ensure_hub_worker_allowed(new_model, scope=scope)
-        from app.models import claude_profile_for_model
+        from app.models import scope_gate_kwargs
 
-        # Isolated Claude profiles enforce `allowed_scopes`; other routes keep the
-        # established gate signature.
-        ensure_dashboard_visible(
-            new_model, **({"scope": scope} if claude_profile_for_model(new_model) else {}),
-        )
+        # Isolated accounts enforce `allowed_scopes` and pinned scopes enforce
+        # `scope_policies`; other routes keep the established gate signature.
+        ensure_dashboard_visible(new_model, **scope_gate_kwargs(new_model, scope))
         result = await session.change_model(new_model)
     except Exception as exc:
         detail = err_text(exc)

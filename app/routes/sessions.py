@@ -46,7 +46,7 @@ from app.errtext import err_text
 from app.events import MessageProvenance
 from app.models import (
     ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS,
-    claude_profile_for_model,
+    scope_gate_kwargs,
 )
 from app.manager import LifecycleQuarantineError, SpawnConflict
 from app.quota_gate import QuotaGateError
@@ -2538,9 +2538,9 @@ async def change_model(name: str, req: dict, request: Request = None):
         return JSONResponse({"error": f"unknown model: {new_model}"}, status_code=400)
     try:
         ensure_hub_worker_allowed(new_model, scope=scope)
-        # Isolated Claude profiles enforce `allowed_scopes`; other routes keep the
-        # established gate signature.
-        profile_scope = {"scope": scope} if claude_profile_for_model(new_model) else {}
+        # Isolated accounts enforce `allowed_scopes` and pinned scopes enforce
+        # `scope_policies`; other routes keep the established gate signature.
+        profile_scope = scope_gate_kwargs(new_model, scope)
         if via == "mcp":
             ensure_spawn_allowed(new_model, model_reason=req.get("model_reason") or "", **profile_scope)
         else:

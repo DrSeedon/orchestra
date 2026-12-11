@@ -15,6 +15,7 @@ import math
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -24,7 +25,9 @@ from urllib.parse import urlparse
 from app.claude_profiles import (
     ClaudeProfileError,
     describe_proxy_url,
+    get_claude_profile,
     is_claude_profile_disabled,
+    resolve_profile_proxy_url,
     sanitize_profile_env_overrides,
     set_claude_profile_disabled,
     validate_proxy_url,
@@ -121,6 +124,24 @@ CLAUDE_BLANKED_AUTH_ENV: tuple[str, ...] = (
 # (`replace_env=True`): no Orchestra `.env` secret ever reaches it.
 ISOLATED_CLAUDE_BASE_ENV_KEYS: tuple[str, ...] = (
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "LANG", "LC_ALL", "TZ",
+)
+
+# The only operator variables an isolated Antigravity account process inherits. HOME,
+# SHELL and every XDG_* path are re-pinned under the account auth_home; nothing from
+# Orchestra's `.env`, the personal Antigravity home or the shared ACP mux survives.
+ISOLATED_ANTIGRAVITY_BASE_ENV_KEYS: tuple[str, ...] = (
+    "PATH", "USER", "LOGNAME", "TERM", "TMPDIR", "LANG", "LC_ALL", "TZ",
+)
+
+# Google API-key / Vertex selectors: any of them would route an isolated OAuth account
+# to a different billing identity, so they are never inherited.
+ANTIGRAVITY_FORBIDDEN_AUTH_ENV: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
 )
 
 BLOCKED_DATACENTER_ASNS: frozenset[int] = frozenset({
@@ -453,23 +474,34 @@ def has_recent_provider_activity(
         last_ts = _last_provider_activity_ts.get(key, 0.0)
     if last_ts > 0 and 0 <= (checked_at - last_ts) < window_seconds:
         return True
+    # Only consult the live registry when the server already loaded it: importing
+    # app.deps here would construct a SessionManager as a side effect (scripts, tools).
+    deps = sys.modules.get("app.deps")
+    manager = getattr(deps, "manager", None)
+    if manager is None:
+        return False
     try:
-        from app.models import claude_profile_for_model, get_model_runtime
-        from app.state import manager
+        from app.models import backend_for_model, provider_account_for_model
 
-        for session in list(manager.sessions.values()):
-            status_val = getattr(getattr(session, "status", None), "value", None)
-            if status_val != "running":
-                continue
-            # Isolated Claude profiles are separate accounts: their turns are not
-            # personal-subscription activity and must not trigger personal quota polling.
-            if claude_profile_for_model(getattr(session, "model", "")):
-                continue
-            runtime = normalize_provider_key(get_model_runtime(getattr(session, "model", "")))
-            if runtime == key:
-                return True
+        sessions = list(manager.sessions.values())
     except Exception:
-        pass
+        return False
+    for session in sessions:
+        status_val = getattr(getattr(session, "status", None), "value", None)
+        if status_val != "running":
+            continue
+        model = getattr(session, "model", "") or ""
+        # Isolated Claude profiles / provider accounts are separate accounts: their
+        # turns are not personal-subscription activity and must not trigger personal
+        # quota polling. Hub models resolve to the `hub` runtime and never match.
+        try:
+            if provider_account_for_model(model):
+                continue
+            runtime = normalize_provider_key(backend_for_model(model))
+        except Exception:
+            continue
+        if runtime == key:
+            return True
     return False
 
 
@@ -719,12 +751,7 @@ def build_provider_env(
         source_env.update(sanitize_extra_env(extra_env))
 
     if key == "antigravity":
-        for forbidden in (
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GOOGLE_GENAI_USE_VERTEXAI",
-        ):
+        for forbidden in ANTIGRAVITY_FORBIDDEN_AUTH_ENV:
             source_env.pop(forbidden, None)
     elif key == "claude":
         source_env["ANTHROPIC_API_KEY"] = ""
@@ -860,6 +887,87 @@ def build_isolated_claude_process_env(
         chained = _claude_bash_env_file(operator_hook)
         if chained:
             env["CLAUDE_ENV_FILE"] = chained
+    return env
+
+
+def resolve_isolated_account_proxy(account, env: Mapping[str, str] | None = None) -> str:
+    """The account's own residential proxy, fail-closed; never a provider-wide fallback."""
+    from app.provider_accounts import resolve_account_proxy_url
+
+    label = f"account:{account.account_id}"
+    try:
+        proxy_url = resolve_account_proxy_url(account, env)
+    except ClaudeProfileError as exc:
+        raise EgressSafetyError(f"{label}: {exc}") from exc
+    if not proxy_url:
+        raise EgressSafetyError(
+            f"{label}: residential proxy is required but not configured "
+            f"(set proxy_url or {account.proxy_env}; ALLOW_DATACENTER_OAUTH_EGRESS is ignored)"
+        )
+    return proxy_url
+
+
+def build_isolated_antigravity_env(
+    account,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    runtime_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Complete environment for an isolated Antigravity account `agy` process.
+
+    Starts from ISOLATED_ANTIGRAVITY_BASE_ENV_KEYS only (zero `.env` secrets, zero
+    ambient proxy/auth variables), pins HOME/XDG_*/GEMINI_HOME under the account's
+    validated 0700 auth_home, every proxy variable (incl. the spawner's
+    ANTIGRAVITY_PROXY_URL) to the account's residential proxy, NO_PROXY to loopback
+    and ORCHESTRA_DISABLED_PROVIDERS_FILE to the account's own spawner latch.
+    `runtime_env` carries trusted launcher paths (BASH_ENV, SHELL) from the backend.
+    Fails closed without a proxy or a usable auth_home.
+    """
+    from app.provider_accounts import account_latch_file, ensure_account_auth_home
+
+    if getattr(account, "provider", None) != "antigravity":
+        raise EgressSafetyError("isolated Antigravity env requires an antigravity provider account")
+    label = f"account:{account.account_id}"
+    source = os.environ if base_env is None else base_env
+    env = {key: str(source[key]) for key in ISOLATED_ANTIGRAVITY_BASE_ENV_KEYS if source.get(key)}
+    proxy_url = resolve_isolated_account_proxy(account, source)
+    try:
+        home = ensure_account_auth_home(account)
+    except (ClaudeProfileError, OSError) as exc:
+        raise EgressSafetyError(f"{label}: auth_home is not usable ({type(exc).__name__}: {exc})") from exc
+
+    env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "GEMINI_HOME": str(home / ".gemini"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "BROWSER": "/usr/bin/true",
+        "AGY_ACP_FORCE_FILE_STORAGE": "1",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+        "ALLOW_DATACENTER_OAUTH_EGRESS": "0",
+        "AGY_ALLOW_WHEN_DISABLED": "0",
+        "ORCHESTRA_DISABLED_PROVIDERS_FILE": str(account_latch_file(account.account_id)),
+    })
+    for key in ("BASH_ENV", "SHELL"):
+        value = str((runtime_env or {}).get(key) or "")
+        if value:
+            env[key] = value
+    if not env.get("SHELL"):
+        env["SHELL"] = "/bin/bash"
+    for var in ANTIGRAVITY_FORBIDDEN_AUTH_ENV:
+        env.pop(var, None)
+    for var in PROXY_ENV_VARS:
+        env[var] = proxy_url
+    env["ANTIGRAVITY_PROXY_URL"] = proxy_url
+    safe_no_proxy = sanitize_no_proxy("")
+    for var in NO_PROXY_ENV_VARS:
+        env[var] = safe_no_proxy
+    overrides = sanitize_profile_env_overrides(getattr(account, "env_overrides", None))
+    env.update(overrides)
+    assert_safe_provider_env(label, env, expected_proxy=proxy_url)
     return env
 
 
@@ -1077,6 +1185,7 @@ async def verify_provider_egress(
     profile_id: str | None = None,
     expected_country: str | None = None,
     require_residential_proxy: bool = False,
+    account_id: str | None = None,
 ) -> dict:
     """Fail-Closed preflight before launching or sending to a subscription OAuth provider.
 
@@ -1085,23 +1194,68 @@ async def verify_provider_egress(
     - Singleflight caches verified exit IP/ASN for `ORCHESTRA_EGRESS_VERIFY_TTL_SECONDS` (default 3600s).
 
     Isolated Claude profiles pass `profile_id` (own latch `claude-profile:<id>` instead of
-    the personal `claude` latch), an explicit `proxy_url`, an optional ISO-2
-    `expected_country` pin and `require_residential_proxy=True`, which refuses an
-    unproxied launch even when `ALLOW_DATACENTER_OAUTH_EGRESS=1`.
+    the personal `claude` latch); isolated provider accounts pass `account_id`
+    (`data/provider_accounts.json`, a Claude account maps to its profile). For both,
+    the account's own policy is a floor that callers may tighten but never loosen:
+    - the proxy is always the account's own (`proxy_url` / `proxy_env`, resolved from
+      `env`), never a provider-wide fallback; an explicit `proxy_url` must equal it;
+    - the account's `expected_country` pin always applies, plus any caller pin;
+    - a residential proxy is required when the account requires it (always for
+      non-Claude accounts), and then `ALLOW_DATACENTER_OAUTH_EGRESS=1` is ignored.
 
     The identity cache is keyed by proxy URL only and stores proxy facts (exit IP,
     ASN, generic datacenter/country blocks); the per-profile country pin is applied
     to every call and never cached, so different pins can never collide.
     """
     key = normalize_provider_key(provider)
+    account = None
+    profile = None
+    if account_id is not None:
+        account = _require_egress_account(account_id, key)
+        if profile_id is not None and profile_id != account_id:
+            raise EgressSafetyError("account_id and profile_id name different isolated accounts")
+        if account.provider == "claude":
+            # Claude accounts are V-1448 profiles: same latch/proxy/country path.
+            profile_id, account = account_id, None
     if profile_id is not None and key != "claude":
         raise EgressSafetyError(f"isolated Claude profile egress requires provider 'claude', got {provider!r}")
     if key not in SUBSCRIPTION_OAUTH_RUNTIMES:
         return {"ok": True, "provider": key or provider, "mode": "non_oauth"}
-    label = f"claude-profile:{profile_id}" if profile_id is not None else key
+    if account is not None:
+        label = f"account:{account_id}"
+    else:
+        label = f"claude-profile:{profile_id}" if profile_id is not None else key
+    isolated = profile_id is not None or account is not None
+
+    # The isolated account's own policy is a floor: callers may add a country pin or
+    # demand a residential proxy, but omitted or weaker kwargs never relax the account.
+    own_pin = ""
+    if account is not None:
+        require_residential_proxy = True
+        own_pin = account.expected_country or ""
+    elif profile_id is not None:
+        profile = get_claude_profile(profile_id)
+        if profile is None:
+            raise ProviderDisabledError(
+                f"Isolated Claude profile {label!r} is not configured; refusing egress"
+            )
+        require_residential_proxy = bool(require_residential_proxy or profile.require_residential_proxy)
+        own_pin = profile.expected_country or ""
+    country_pins = [
+        pin for pin in dict.fromkeys(
+            (raw or "").strip().upper() for raw in (own_pin, expected_country)
+        ) if pin
+    ]
 
     def _ensure_enabled() -> None:
-        if profile_id is not None:
+        if account is not None:
+            from app.provider_accounts import is_provider_account_disabled
+
+            if is_provider_account_disabled(account_id):
+                raise ProviderDisabledError(
+                    f"Isolated provider account {label!r} is disabled; refusing egress"
+                )
+        elif profile_id is not None:
             if is_claude_profile_disabled(profile_id):
                 raise ProviderDisabledError(
                     f"Isolated Claude profile {label!r} is disabled; refusing egress"
@@ -1113,13 +1267,31 @@ async def verify_provider_egress(
 
     effective_env = os.environ if env is None else env
 
-    def _resolve_proxy() -> str:
-        if proxy_url is None:
-            return resolve_provider_proxy(key, effective_env)
+    def _own_isolated_proxy() -> str:
+        if account is not None:
+            return resolve_isolated_account_proxy(account, effective_env)
         try:
-            return validate_proxy_url(proxy_url)
+            return resolve_profile_proxy_url(profile, effective_env)
         except ClaudeProfileError as exc:
-            raise EgressSafetyError(f"{label}: invalid proxy URL ({exc})") from exc
+            raise EgressSafetyError(f"{label}: invalid proxy configuration ({exc})") from exc
+
+    def _resolve_proxy() -> str:
+        explicit = None
+        if proxy_url is not None:
+            try:
+                explicit = validate_proxy_url(proxy_url)
+            except ClaudeProfileError as exc:
+                raise EgressSafetyError(f"{label}: invalid proxy URL ({exc})") from exc
+        if not isolated:
+            return explicit if explicit is not None else resolve_provider_proxy(key, effective_env)
+        # Isolated accounts only ever egress through their own proxy. An explicit
+        # proxy_url is an assertion about the launched CLI and must match it exactly.
+        own = _own_isolated_proxy()
+        if explicit is not None and explicit != own:
+            raise EgressSafetyError(
+                f"{label}: proxy_url does not match the account's own proxy; refusing egress"
+            )
+        return own
 
     in_unforced_pytest = (
         not enforce_in_tests
@@ -1129,13 +1301,14 @@ async def verify_provider_egress(
     if in_unforced_pytest:
         from app.models import _disabled_providers_file
 
-        if profile_id is not None:
+        if isolated:
             _ensure_enabled()
             if require_residential_proxy and not _resolve_proxy():
                 raise EgressSafetyError(
                     f"Refusing egress for {label!r}: residential proxy required but not configured"
                 )
-            return {"ok": True, "provider": key, "profile_id": profile_id, "mode": "pytest_bypass"}
+            ident = {"account_id": account_id} if account is not None else {"profile_id": profile_id}
+            return {"ok": True, "provider": key, **ident, "mode": "pytest_bypass"}
         env_disabled = {
             normalize_provider_key(v)
             for v in effective_env.get("ORCHESTRA_DISABLED_PROVIDERS", "").split(",")
@@ -1168,10 +1341,30 @@ async def verify_provider_egress(
         )
 
     result = await _verify_proxy_identity(key, resolved_proxy, effective_env)
-    if profile_id is None:
+    if not isolated:
         return result
-    _check_expected_country(result, expected_country or "", label)
-    return {**result, "profile_id": profile_id, "expected_country": (expected_country or "").upper()}
+    # Re-check the latch after the (possibly slow) identity probe: a concurrent ban trip
+    # must win over an in-flight preflight.
+    _ensure_enabled()
+    for pin in country_pins:
+        _check_expected_country(result, pin, label)
+    ident = {"account_id": account_id} if account is not None else {"profile_id": profile_id}
+    return {**result, **ident, "expected_country": country_pins[0] if country_pins else ""}
+
+
+def _require_egress_account(account_id: str, key: str):
+    """Configured, enabled-or-not account whose provider matches; unknown ids fail closed."""
+    from app.provider_accounts import ProviderAccountError, require_provider_account
+
+    try:
+        account = require_provider_account(account_id)
+    except (ProviderAccountError, ClaudeProfileError) as exc:
+        raise ProviderDisabledError(f"account:{account_id}: {exc}; refusing egress") from exc
+    if normalize_provider_key(account.provider) != key:
+        raise EgressSafetyError(
+            f"account:{account_id} is a {account.provider} account; refusing {key!r} egress"
+        )
+    return account
 
 
 async def _verify_proxy_identity(key: str, proxy_url: str, effective_env: Mapping[str, str]) -> dict:
@@ -1344,13 +1537,37 @@ def _record_durable_ban_incident(provider: str, reason: str) -> None:
         logger.debug("Durable ban incident persistence skipped: %s", exc)
 
 
-def trip_provider_circuit_breaker(provider: str, reason: str, *, profile_id: str | None = None) -> None:
+def trip_provider_circuit_breaker(
+    provider: str,
+    reason: str,
+    *,
+    profile_id: str | None = None,
+    account_id: str | None = None,
+) -> None:
     """Atomically disable a banned provider and emit a deduplicated critical incident.
 
     With `profile_id`, ONLY that isolated profile's latch `claude-profile:<id>` is set:
     the personal `claude` provider and every other profile stay untouched.
+    With `account_id`, ONLY that account's latch is set (`account:<id>`, mirrored to its
+    spawner latch file); the personal provider, Hub relays and other accounts stay open.
     """
     key = normalize_provider_key(provider)
+    if account_id is not None:
+        from app.provider_accounts import get_provider_account, set_provider_account_disabled
+
+        account = get_provider_account(account_id)
+        if account is not None and account.provider == "claude":
+            profile_id = account_id
+        else:
+            label = f"account:{account_id}"
+            try:
+                set_provider_account_disabled(account_id, True)
+            except (ClaudeProfileError, ValueError, OSError) as exc:
+                # Never fall through to the personal latch. The in-process latch was set
+                # first, and an unwritable latch store reads as disabled.
+                logger.critical("Isolated account latch write failed for %s: %s", label, type(exc).__name__)
+            _record_durable_ban_incident(label, reason[:240])
+            return
     if profile_id is not None:
         label = f"claude-profile:{profile_id}"
         try:
@@ -1373,12 +1590,13 @@ def classify_and_trip_if_banned(
     status_code: int | None = None,
     payload: object = None,
     profile_id: str | None = None,
+    account_id: str | None = None,
 ) -> str | None:
     """Detect unambiguous account/ToS bans, trip durable circuit-breaker, and return 'credentials'."""
     reason = is_account_ban_payload(payload, status_code=status_code)
     if not reason:
         return None
-    trip_provider_circuit_breaker(provider, reason, profile_id=profile_id)
+    trip_provider_circuit_breaker(provider, reason, profile_id=profile_id, account_id=account_id)
     return "credentials"
 
 ANTIGRAVITY_COOLDOWN_KV_KEY = "antigravity_quota_cooldown"
@@ -1538,18 +1756,32 @@ def parse_antigravity_quota_cooldown(
     return True, until_ts, reset_seconds
 
 
-def antigravity_cooldown_message(until_ts: float) -> str:
+def antigravity_cooldown_message(until_ts: float, *, account_id: str | None = None) -> str:
+    who = f"Antigravity [{account_id}]" if account_id else "Antigravity"
     return (
-        f"⛔ Antigravity 5h лимит исчерпан — антибан-стоп до "
+        f"⛔ {who} 5h лимит исчерпан — антибан-стоп до "
         f"{_format_krs_hhmm(until_ts)} КРС (переключите на gpt-6.2-sol)"
     )
 
 
-def get_antigravity_cooldown(*, now: float | None = None) -> dict | None:
-    """Return active Antigravity cooldown info or None when expired/absent."""
+def antigravity_cooldown_kv_key(account_id: str | None = None) -> str:
+    """Personal cooldown key, or a per-account key that never shares the personal one."""
+    if account_id is None:
+        return ANTIGRAVITY_COOLDOWN_KV_KEY
+    from app.provider_accounts import account_latch_key
+
+    return f"{ANTIGRAVITY_COOLDOWN_KV_KEY}:{account_latch_key(account_id)}"
+
+
+def get_antigravity_cooldown(*, now: float | None = None, account_id: str | None = None) -> dict | None:
+    """Return active Antigravity cooldown info or None when expired/absent.
+
+    `account_id` reads only that isolated account's cooldown; the personal cooldown
+    (no `account_id`) never blocks an isolated account and vice versa.
+    """
     try:
         from app import db
-        raw = db.kv_get(ANTIGRAVITY_COOLDOWN_KV_KEY)
+        raw = db.kv_get(antigravity_cooldown_kv_key(account_id))
     except Exception:
         return None
     if not raw:
@@ -1578,7 +1810,7 @@ def get_antigravity_cooldown(*, now: float | None = None) -> dict | None:
         "remaining_seconds": remaining,
         "reason": str(payload.get("reason") or ""),
         "tripped_at": payload.get("tripped_at"),
-        "message": antigravity_cooldown_message(until_ts),
+        "message": antigravity_cooldown_message(until_ts, account_id=account_id),
     }
 
 
@@ -1588,9 +1820,17 @@ def trip_antigravity_cooldown(
     until_ts: float | None = None,
     now: float | None = None,
     model: str | None = None,
+    account_id: str | None = None,
 ) -> dict:
-    """Persist Antigravity 5h cooldown breaker to SQLite KV without touching Google again."""
+    """Persist Antigravity 5h cooldown breaker to SQLite KV without touching Google again.
+
+    With `account_id` the breaker is that account's only; the personal quota cache is
+    never consulted for its reset time (`model` is ignored).
+    """
     now_ts = time.time() if now is None else float(now)
+    kv_key = antigravity_cooldown_kv_key(account_id)
+    if account_id is not None:
+        model = None
     parsed_until = until_ts
     if parsed_until is None:
         _, parsed_until, _ = parse_antigravity_quota_cooldown(raw_message, now=now_ts, model=model)
@@ -1600,7 +1840,7 @@ def trip_antigravity_cooldown(
             + ANTIGRAVITY_COOLDOWN_FALLBACK_SECONDS
             + ANTIGRAVITY_COOLDOWN_BUFFER_SECONDS
         )
-    existing = get_antigravity_cooldown(now=now_ts)
+    existing = get_antigravity_cooldown(now=now_ts, account_id=account_id)
     if existing and float(existing["until"]) > parsed_until:
         parsed_until = float(existing["until"])
     record = {
@@ -1610,7 +1850,7 @@ def trip_antigravity_cooldown(
     }
     try:
         from app import db
-        db.kv_set(ANTIGRAVITY_COOLDOWN_KV_KEY, json.dumps(record, ensure_ascii=False))
+        db.kv_set(kv_key, json.dumps(record, ensure_ascii=False))
     except Exception as exc:
         logger.debug("Antigravity cooldown kv_set skipped: %s", exc)
     return {
@@ -1620,14 +1860,14 @@ def trip_antigravity_cooldown(
         "remaining_seconds": max(1, int(math.ceil(parsed_until - now_ts))),
         "reason": record["reason"],
         "tripped_at": now_ts,
-        "message": antigravity_cooldown_message(parsed_until),
+        "message": antigravity_cooldown_message(parsed_until, account_id=account_id),
     }
 
 
-def clear_antigravity_cooldown() -> None:
+def clear_antigravity_cooldown(*, account_id: str | None = None) -> None:
     try:
         from app import db
-        db.kv_set(ANTIGRAVITY_COOLDOWN_KV_KEY, "")
+        db.kv_set(antigravity_cooldown_kv_key(account_id), "")
     except Exception as exc:
         logger.debug("Antigravity cooldown clear skipped: %s", exc)
 
