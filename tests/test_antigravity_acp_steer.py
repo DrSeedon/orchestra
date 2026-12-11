@@ -830,3 +830,85 @@ async def test_user_steer_flushes_held_agent_deliveries_and_mailbox_with_zero_du
             bodies = [r["body"] for r in claimed_again]
             assert "report from multicode" in bodies
             assert "report from cto" in bodies
+
+
+def test_sub_orchestrator_accepts_verified_initial_delivery_from_parent_and_keeps_child_and_forged_guards():
+    from tests.test_message_delivery_receipts_380 import _session_record
+
+    db.init_db()
+    scope = "/tmp/isolated-project"
+    model = "antigravity/gemini-4-neon-medium"
+
+    root_orch = _session_record(session_id="root-orch-1", name="proj-orchestrator", scope=scope)
+    root_orch.update({"model": model, "role": "orchestrator", "is_orchestrator": True})
+    db.save_session(root_orch)
+
+    sub_orch = _session_record(session_id="sub-orch-1", name="proj-cto", scope=scope)
+    sub_orch.update({
+        "model": model,
+        "role": "sub-orchestrator",
+        "is_orchestrator": True,
+        "parent_id": root_orch["id"],
+        "parent_name": root_orch["name"],
+    })
+    db.save_session(sub_orch)
+
+    child_worker = _session_record(session_id="child-w-1", name="proj-worker", scope=scope)
+    child_worker.update({
+        "model": model,
+        "role": "worker",
+        "is_orchestrator": False,
+        "parent_id": sub_orch["id"],
+        "parent_name": sub_orch["name"],
+    })
+    db.save_session(child_worker)
+
+    with db._conn() as conn:
+        conn.execute(
+            "INSERT INTO initial_deliveries("
+            "delivery_id, schema_version, session_id, worker_name, scope, sender, message, "
+            "origin, origin_detail, payload_hash, state, error_json, created_at, updated_at"
+            ") VALUES (?, 1, ?, ?, ?, ?, ?, 'agent', 'initial_delivery', 'hash', 'QUEUED', NULL, ?, ?)",
+            (
+                "deliv-sub-init-1",
+                sub_orch["id"],
+                sub_orch["name"],
+                scope,
+                root_orch["name"],
+                "kickoff",
+                "2026-12-11T00:00:00Z",
+                "2026-12-11T00:00:00Z",
+            ),
+        )
+        conn.commit()
+
+    # 1. Verified initial_delivery from direct parent orchestrator -> ALLOWED.
+    ensure_interactive_input(
+        model,
+        MessageProvenance("agent", (root_orch["name"],), "initial_delivery", "deliv-sub-init-1"),
+        target_session=sub_orch,
+    )
+
+    # 2. Sub-orchestrator still accepts direct_message from its own child worker -> ALLOWED.
+    ensure_interactive_input(
+        model,
+        MessageProvenance("agent", (child_worker["name"],), "direct_message"),
+        target_session=sub_orch,
+    )
+
+    # 3. Forged initial_delivery without matching initial_deliveries receipt -> REJECTED.
+    with pytest.raises(ValueError, match="antigravity_interactive_only"):
+        ensure_interactive_input(
+            model,
+            MessageProvenance("agent", (root_orch["name"],), "initial_delivery", "missing-receipt"),
+            target_session=sub_orch,
+        )
+
+    # 4. Root orchestrator (no parent) receiving initial_delivery -> REJECTED.
+    with pytest.raises(ValueError, match="antigravity_interactive_only"):
+        ensure_interactive_input(
+            model,
+            MessageProvenance("agent", (sub_orch["name"],), "initial_delivery", "deliv-sub-init-1"),
+            target_session=root_orch,
+        )
+
