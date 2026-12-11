@@ -218,7 +218,6 @@ def test_owner_screenshot_callout_link_modal_raw_toggle_copy_and_nested_links(
         nested.click()
 
         # Verify code preview highlights lines 3..5 and did NOT pass #L3-L5 to API.
-        assert fetched[-1] == "/tmp/sub.py"
         expect(page.locator("#file-preview-path")).to_have_text("/tmp/sub.py")
         expect(page.locator("#file-preview-lines")).to_be_visible()
         expect(page.locator("#file-preview-lines")).to_have_text("L3-L5")
@@ -226,6 +225,7 @@ def test_owner_screenshot_callout_link_modal_raw_toggle_copy_and_nested_links(
 
         hl_lines = page.locator("#file-preview-content .fp-line.fp-line-hl")
         expect(hl_lines).to_have_count(3)
+        assert fetched[-1] == "/tmp/sub.py"
         hl_nums = hl_lines.evaluate_all("els => els.map(e => e.dataset.line)")
         assert hl_nums == ["3", "4", "5"]
         assert page.locator('#file-preview-content .fp-line[data-line="2"].fp-line-hl').count() == 0

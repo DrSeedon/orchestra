@@ -167,7 +167,7 @@ function _sendFileRawUrl(path, download = false, preview = false) {
 // у них уже есть превью и лайтбокс по клику, вторая кнопка была бы дублем.
 const _SEND_FILE_OPENABLE = /\.(html?|pdf|txt|md|json|csv|log|xml|ya?ml)$/i;
 // The file viewer has no lightbox, so there media also gets the new-tab button.
-const _FILE_MEDIA_OPENABLE = /\.(png|jpe?g|gif|webp|bmp|svg|mp4|webm|mov|mp3|ogg|oga|wav|m4a)$/i;
+const _FILE_MEDIA_OPENABLE = /\.(png|jpe?g|gif|webp|bmp|ico|svg|mp4|webm|mov|m4v|mp3|ogg|oga|wav|m4a|opus|flac)$/i;
 
 function _openSendFile(path) {
     // `download=1` НЕ ставим: именно этот флаг заставляет браузер сохранять вместо показа.
@@ -2065,9 +2065,56 @@ const _filePreviewState = {
     rawMode: false,
     rawContent: '',
     reqSeq: 0,
+    blobUrls: [],
+    toggleConfig: null,
 };
 let _filePreviewInitialized = false;
 let _filePreviewCopyTimer = null;
+let _filePreviewRenderersPromise = null;
+
+const _FILE_PREVIEW_WIDE_RE = /\.(xlsx|xlsm|csv|tsv|pptx|docx|pdf|html?|ipynb|zip|aab|apk|whl|jar|epub)$/i;
+const _FILE_PREVIEW_RENDERER_RE = /\.(xlsx|xlsm|docx|pptx|zip|aab|apk|whl|jar|epub|pdf|mp4|webm|mov|m4v|ogg|oga|mp3|wav|m4a|opus|flac|png|jpe?g|webp|gif|bmp|ico|svg|html?|csv|tsv|ipynb|jsonl|ndjson)$/i;
+
+function _revokeFilePreviewBlobs() {
+    if (!_filePreviewState.blobUrls.length) return;
+    for (const url of _filePreviewState.blobUrls) {
+        try { URL.revokeObjectURL(url); } catch {}
+    }
+    _filePreviewState.blobUrls = [];
+}
+
+function _loadFilePreviewRenderers() {
+    if (window.FilePreviewRenderers) return Promise.resolve(window.FilePreviewRenderers);
+    if (_filePreviewRenderersPromise) return _filePreviewRenderersPromise;
+    _filePreviewRenderersPromise = new Promise((resolve, reject) => {
+        const appScript = document.querySelector('script[src*="/static/js/app.js"]');
+        let appVer = '';
+        if (appScript && appScript.src) {
+            try { appVer = new URL(appScript.src, window.location.origin).searchParams.get('v') || ''; } catch {}
+        }
+        const buildTag = document.body?.dataset?.build || '';
+        const ver = [appVer, buildTag].filter(Boolean).join('-');
+        const script = document.createElement('script');
+        script.src = ver
+            ? `/static/js/file-preview-renderers.js?v=${encodeURIComponent(ver)}`
+            : '/static/js/file-preview-renderers.js';
+        script.async = true;
+        script.onload = () => {
+            if (window.FilePreviewRenderers) {
+                resolve(window.FilePreviewRenderers);
+            } else {
+                _filePreviewRenderersPromise = null;
+                reject(new Error('FilePreviewRenderers did not initialize'));
+            }
+        };
+        script.onerror = () => {
+            _filePreviewRenderersPromise = null;
+            reject(new Error('Failed to load file-preview-renderers.js'));
+        };
+        document.head.appendChild(script);
+    });
+    return _filePreviewRenderersPromise;
+}
 
 function _resolvePosixPath(baseDir, relPath) {
     const combined = relPath.startsWith('/') ? relPath : `${baseDir}/${relPath}`;
@@ -2162,9 +2209,14 @@ function _rewriteRelativeMarkdownImages(md, dir) {
     }).join('\n');
 }
 
-function _renderCodeWithLines(contentEl, rawText, lang, lineRange) {
-    contentEl.className = 'flex-1 text-xs text-slate-300 file-preview-code';
-    contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;max-height:calc(86vh - 54px)';
+function _renderCodeWithLines(contentEl, rawText, lang, lineRange, opts = {}) {
+    if (!opts.embedded) {
+        contentEl.className = 'flex-1 text-xs text-slate-300 file-preview-code';
+        contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;max-height:calc(86vh - 54px)';
+    } else {
+        contentEl.className = 'file-preview-code fp-code-embedded';
+        contentEl.style.cssText = '';
+    }
     const normalized = String(rawText ?? '').replace(/\r\n/g, '\n');
     let htmlLines = null;
     if (lang && window.hljs) {
@@ -2245,6 +2297,15 @@ function _renderMarkdownPreview(contentEl, rawMd, cleanPath) {
 function _syncFilePreviewRawToggle() {
     const toggleBtn = $('#file-preview-toggle-raw');
     if (!toggleBtn) return;
+    const cfg = _filePreviewState.toggleConfig;
+    if (cfg) {
+        toggleBtn.classList.remove('hidden');
+        const pressed = Boolean(cfg.pressed);
+        toggleBtn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+        toggleBtn.textContent = pressed ? cfg.activeLabel : cfg.label;
+        toggleBtn.title = pressed ? (cfg.activeTitle || cfg.activeLabel) : (cfg.title || cfg.label);
+        return;
+    }
     if (!_filePreviewState.isMarkdown) {
         toggleBtn.classList.add('hidden');
         toggleBtn.setAttribute('aria-pressed', 'false');
@@ -2254,6 +2315,11 @@ function _syncFilePreviewRawToggle() {
     toggleBtn.setAttribute('aria-pressed', _filePreviewState.rawMode ? 'true' : 'false');
     toggleBtn.textContent = _filePreviewState.rawMode ? T('Rendered') : T('Raw');
     toggleBtn.title = _filePreviewState.rawMode ? T('Show formatted Markdown') : T('Show raw source');
+}
+
+function _setFilePreviewModeToggle(cfg) {
+    _filePreviewState.toggleConfig = cfg ? { ...cfg, pressed: Boolean(cfg.pressed) } : null;
+    _syncFilePreviewRawToggle();
 }
 
 function _ensureFilePreviewControls() {
@@ -2287,6 +2353,13 @@ function _ensureFilePreviewControls() {
             toggleBtn.setAttribute('aria-pressed', 'false');
             toggleBtn.textContent = T('Raw');
             toggleBtn.addEventListener('click', () => {
+                if (_filePreviewState.toggleConfig) {
+                    const cfg = _filePreviewState.toggleConfig;
+                    cfg.pressed = !cfg.pressed;
+                    _syncFilePreviewRawToggle();
+                    if (typeof cfg.onToggle === 'function') cfg.onToggle(cfg.pressed);
+                    return;
+                }
                 if (!_filePreviewState.isMarkdown) return;
                 _filePreviewState.rawMode = !_filePreviewState.rawMode;
                 _syncFilePreviewRawToggle();
@@ -2348,12 +2421,24 @@ async function openFilePreview(path, opts = {}) {
     if (!cleanPath) return;
 
     const reqSeq = ++_filePreviewState.reqSeq;
+    _revokeFilePreviewBlobs();
+    const prevVideo = contentEl.querySelector('video');
+    if (prevVideo) { prevVideo.pause(); prevVideo.removeAttribute('src'); prevVideo.load(); }
+    const prevAudio = contentEl.querySelector('audio');
+    if (prevAudio) { prevAudio.pause(); prevAudio.removeAttribute('src'); prevAudio.load(); }
+
     _filePreviewState.path = cleanPath;
     _filePreviewState.lineRange = lineRange;
     _filePreviewState.isMarkdown = false;
     _filePreviewState.rawMode = false;
     _filePreviewState.rawContent = '';
+    _filePreviewState.toggleConfig = null;
     _syncFilePreviewRawToggle();
+
+    const cardEl = modal.firstElementChild;
+    if (cardEl) {
+        cardEl.classList.toggle('fp-card-wide', _FILE_PREVIEW_WIDE_RE.test(cleanPath));
+    }
 
     pathEl.textContent = cleanPath;
     pathEl.title = lineRange ? `${cleanPath} (${lineRange.linesLabel})` : cleanPath;
@@ -2378,7 +2463,9 @@ async function openFilePreview(path, opts = {}) {
     modal.classList.add('flex');
 
     const rawUrl = `/api/files/raw?path=${encodeURIComponent(cleanPath)}`;
+    const contentUrl = `/api/files/content?path=${encodeURIComponent(cleanPath)}`;
     const fileName = cleanPath.split('/').pop() || 'file';
+    const ext = (fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.') + 1) : '').toLowerCase();
     dlBtn.href = rawUrl;
     dlBtn.download = fileName;
     dlBtn.classList.remove('hidden');
@@ -2386,7 +2473,55 @@ async function openFilePreview(path, opts = {}) {
     openBtn.href = rawUrl;
     openBtn.classList.toggle('hidden', !(_SEND_FILE_OPENABLE.test(cleanPath) || _FILE_MEDIA_OPENABLE.test(cleanPath)));
 
-    if (/\.(mp4|webm|mov)$/i.test(cleanPath)) {
+    if (_FILE_PREVIEW_RENDERER_RE.test(cleanPath)) {
+        try {
+            const renderers = await _loadFilePreviewRenderers();
+            if (reqSeq !== _filePreviewState.reqSeq) return;
+            if (renderers && renderers.canHandle(ext)) {
+                const handled = await renderers.render({
+                    path: cleanPath,
+                    ext,
+                    rawUrl,
+                    contentUrl,
+                    lineRange,
+                    contentEl,
+                    cardEl,
+                    isStale: () => reqSeq !== _filePreviewState.reqSeq,
+                    trackBlobUrl: (url) => { _filePreviewState.blobUrls.push(url); return url; },
+                    setModeToggle: _setFilePreviewModeToggle,
+                    renderCode: (rawText, lang, lr) => _renderCodeWithLines(contentEl, rawText, lang, lr),
+                    renderCodeInto: (el, rawText, lang, lr) => _renderCodeWithLines(el, rawText, lang, lr, { embedded: true }),
+                    renderMarkdown: (mdText) => _renderMarkdownPreview(contentEl, mdText, cleanPath),
+                    renderRichMarkdownHtml: (mdText) => {
+                        if (typeof renderRichMarkdown === 'function') return renderRichMarkdown(mdText);
+                        if (typeof _sanitizeHtmlForMarkdown === 'function') return _sanitizeHtmlForMarkdown(marked.parse(mdText));
+                        return DOMPurify.sanitize(marked.parse(mdText), { ADD_ATTR: ['loading', 'data-file-path', 'data-file-lines', 'target', 'rel'] });
+                    },
+                    sanitizeHtml: (html) => {
+                        if (typeof _sanitizeHtmlForMarkdown === 'function') return _sanitizeHtmlForMarkdown(html);
+                        return DOMPurify.sanitize(html, { ADD_ATTR: ['loading', 'data-file-path', 'data-file-lines', 'target', 'rel'] });
+                    },
+                    prettyJsonText: (raw) => (typeof _prettyJsonText === 'function' ? _prettyJsonText(raw) : raw),
+                    autoHideVideoControls: (video) => { if (typeof _autoHideVideoControls === 'function') _autoHideVideoControls(video); },
+                    T: (key) => (typeof T === 'function' ? T(key) : key),
+                });
+                if (handled) return;
+            }
+        } catch (err) {
+            if (reqSeq !== _filePreviewState.reqSeq) return;
+            // If a binary/office/archive format failed to parse (not just script load fallback),
+            // surface the error directly instead of falling through to /api/files/content ("binary file").
+            if (window.FilePreviewRenderers && /\.(xlsx|xlsm|docx|pptx|zip|aab|apk|whl|jar|epub)$/i.test(cleanPath)) {
+                contentEl.className = 'flex-1 overflow-auto text-xs p-4 text-slate-300';
+                contentEl.style.cssText = '';
+                contentEl.textContent = `⚠ ${err.message}`;
+                return;
+            }
+            // Otherwise fall through gracefully to built-in fallback below.
+        }
+    }
+
+    if (/\.(mp4|webm|mov|m4v)$/i.test(cleanPath)) {
         contentEl.className = 'flex-1 p-4';
         contentEl.style.cssText = 'display:flex;align-items:center;justify-content:center;max-height:calc(86vh - 54px)';
         const video = document.createElement('video');
@@ -2416,7 +2551,7 @@ async function openFilePreview(path, opts = {}) {
         return;
     }
     try {
-        const res = await fetch(`/api/files/content?path=${encodeURIComponent(cleanPath)}`);
+        const res = await fetch(contentUrl);
         const data = await res.json();
         if (reqSeq !== _filePreviewState.reqSeq) return;
         if (data.error) {
@@ -2429,7 +2564,7 @@ async function openFilePreview(path, opts = {}) {
             } else {
                 contentEl.textContent = `⚠ ${data.error}${sizeStr}`;
             }
-        } else if (/\.md$/i.test(cleanPath)) {
+        } else if (/\.(md|markdown)$/i.test(cleanPath)) {
             _filePreviewState.isMarkdown = true;
             _filePreviewState.rawContent = String(data.content ?? '');
             _filePreviewState.rawMode = Boolean(lineRange);
@@ -2445,32 +2580,19 @@ async function openFilePreview(path, opts = {}) {
             img.style.cssText = 'max-width:100%;max-height:70vh;border-radius:8px';
             contentEl.replaceChildren(img);
         } else {
-            const ext = (cleanPath.match(/\.(\w+)$/)?.[1] || '').toLowerCase();
             const LANG_MAP = {
-                py:'python',js:'javascript',ts:'typescript',jsx:'javascript',tsx:'typescript',
-                html:'xml',css:'css',json:'json',xml:'xml',yaml:'yaml',yml:'yaml',
-                sh:'bash',bash:'bash',sql:'sql',go:'go',rs:'rust',php:'php',
-                rb:'ruby',java:'java',kt:'kotlin',swift:'swift',c:'c',cpp:'cpp',
-                toml:'ini',ini:'ini',dockerfile:'dockerfile',md:'markdown',
+                py:'python',js:'javascript',mjs:'javascript',cjs:'javascript',
+                ts:'typescript',jsx:'javascript',tsx:'typescript',
+                html:'xml',htm:'xml',css:'css',scss:'scss',less:'less',
+                json:'json',jsonl:'json',ndjson:'json',xml:'xml',yaml:'yaml',yml:'yaml',
+                sh:'bash',bash:'bash',zsh:'bash',sql:'sql',go:'go',rs:'rust',php:'php',
+                rb:'ruby',java:'java',kt:'kotlin',swift:'swift',c:'c',h:'c',cpp:'cpp',hpp:'cpp',
+                toml:'ini',ini:'ini',cfg:'ini',conf:'ini',dockerfile:'dockerfile',
+                makefile:'makefile',diff:'diff',patch:'diff',md:'markdown',markdown:'markdown',
             };
             const raw = String(data.content ?? '').replace(/^\s*\d+\t/gm, '');
 
-            if ((ext === 'csv' || ext === 'tsv') && raw.trim() && !lineRange) {
-                const sep = ext === 'tsv' ? '\t' : ',';
-                const rows = raw.trim().split('\n').map(r => r.split(sep));
-                contentEl.className = 'flex-1 text-xs p-4 markdown-body';
-                contentEl.style.cssText = 'overflow:auto;max-height:calc(86vh - 54px)';
-                let html = '<table><thead><tr>';
-                for (const h of (rows[0] || [])) html += `<th>${DOMPurify.sanitize(h.trim())}</th>`;
-                html += '</tr></thead><tbody>';
-                for (const row of rows.slice(1)) {
-                    html += '<tr>';
-                    for (const cell of row) html += `<td>${DOMPurify.sanitize(cell.trim())}</td>`;
-                    html += '</tr>';
-                }
-                html += '</tbody></table>';
-                contentEl.innerHTML = html;
-            } else if (ext === 'json') {
+            if (ext === 'json') {
                 let pretty = raw;
                 if (!lineRange) {
                     try { JSON.parse(raw); pretty = _prettyJsonText(raw); } catch {}
@@ -2490,15 +2612,19 @@ function closeFilePreview() {
     const modal = $('#file-preview-modal');
     if (!modal) return;
     _filePreviewState.reqSeq += 1;
+    _revokeFilePreviewBlobs();
     _filePreviewState.path = '';
     _filePreviewState.lineRange = null;
     _filePreviewState.isMarkdown = false;
     _filePreviewState.rawMode = false;
     _filePreviewState.rawContent = '';
+    _filePreviewState.toggleConfig = null;
     if (_filePreviewCopyTimer) {
         clearTimeout(_filePreviewCopyTimer);
         _filePreviewCopyTimer = null;
     }
+    const card = modal.firstElementChild;
+    if (card) card.classList.remove('fp-card-wide');
     modal.classList.add('hidden');
     modal.classList.remove('flex');
     const openBtn = $('#file-preview-open');
@@ -2524,6 +2650,8 @@ function closeFilePreview() {
     if (contentEl) {
         const video = contentEl.querySelector('video');
         if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
+        const audio = contentEl.querySelector('audio');
+        if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
         contentEl.innerHTML = '';
     }
 }
