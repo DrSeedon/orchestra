@@ -1551,26 +1551,112 @@ const _RICH_CALLOUTS = {
     caution: ['err', '!', 'Caution'],
 };
 const _RICH_INLINE_START = /:(?:ok|green|err|red|warn|amber|info|blue|violet|accent|muted|grad|bar)\[/;
-const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|[^\[\]\r\n`])+)\]/;
+const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/;
 const _RICH_CALLOUT = /^( {0,3}>)[ \t]*\[!(ok|err|warn|info|tip|note|warning|important|caution)\](?:[ \t]+([^\n]*))?(?=\n|$)/i;
+const _RICH_MD_LINK = /\[([^\[\]\r\n]+)\]\(((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+)\)/g;
+const _RICH_BARE_FILE_URI = /(?<!\w)(file:\/\/\/[^\s<>\]\)]+)/gi;
 let _richMarkdownParser;
 
-function _renderRichLabel(label) {
-    const codes = [];
-    const withPlaceholders = label.replace(/`([^`\r\n]+)`/g, (_, inner) => {
-        const idx = codes.push(`<code>${_escHtml(inner)}</code>`) - 1;
-        return `\u0000CODE${idx}\u0000`;
-    });
-    let escaped = _escHtml(withPlaceholders);
+function _escRichAttr(s) {
+    if (typeof _escAttrValue === 'function') return _escAttrValue(s);
+    return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function _parseRichFileUri(rawUri) {
+    if (typeof parseFileUri === 'function') return parseFileUri(rawUri);
+    if (typeof rawUri !== 'string' || !/^file:\/\/\//i.test(rawUri.trim())) return null;
+    let rest = rawUri.trim().replace(/^file:\/\//i, '');
+    let startLine = null, endLine = null, linesLabel = '';
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx >= 0) {
+        const frag = rest.slice(hashIdx + 1);
+        rest = rest.slice(0, hashIdx);
+        const lm = /^L(\d+)(?:-L?(\d+))?$/i.exec(frag);
+        if (lm) {
+            startLine = Number(lm[1]);
+            endLine = lm[2] && Number(lm[2]) >= startLine ? Number(lm[2]) : startLine;
+            if (startLine >= 1) linesLabel = endLine > startLine ? `L${startLine}-L${endLine}` : `L${startLine}`;
+        }
+    }
+    let decoded = rest;
+    try { decoded = decodeURIComponent(rest); } catch {}
+    if (!decoded.startsWith('/') || decoded.length < 2 || /[\x00-\x1f\x7f]/.test(decoded)) return null;
+    return { path: decoded, startLine, endLine, linesLabel, title: linesLabel ? `${decoded} (${linesLabel})` : decoded };
+}
+
+function _formatRichFileAnchor(labelHtml, parsed, plainLabelText) {
+    if (typeof formatFileRefAnchorHtml === 'function') {
+        return formatFileRefAnchorHtml(labelHtml, parsed, plainLabelText);
+    }
+    const linesAttr = parsed.linesLabel ? ` data-file-lines="${_escRichAttr(parsed.linesLabel)}"` : '';
+    const linesSuffix = (parsed.linesLabel && !new RegExp(`(?:#L|:L?|\\(\\s*L|\\bL)${parsed.startLine}(?:\\b|[-–])`, 'i').test(plainLabelText || ''))
+        ? `<span class="file-ref-lines">${_escRichAttr(parsed.linesLabel)}</span>`
+        : '';
+    return `<a href="#" class="file-ref-link" data-file-path="${_escRichAttr(parsed.path)}"${linesAttr} title="${_escRichAttr(parsed.title)}">${labelHtml}${linesSuffix}</a>`;
+}
+
+function _formatRichEmphasis(text) {
+    let escaped = _escHtml(text);
     escaped = escaped.replace(/\*\*([^\r\n*]+?)\*\*/g, '<strong>$1</strong>');
     escaped = escaped.replace(/(^|[^\w])\*([^\r\n*]+?)\*(?=[^\w]|$)/g, '$1<em>$2</em>');
     escaped = escaped.replace(/(^|[^\w])_([^\r\n_]+?)_(?=[^\w]|$)/g, '$1<em>$2</em>');
+    return escaped;
+}
+
+function _renderRichLabel(label) {
+    const codes = [];
+    const rawCodes = [];
+    let work = label.replace(/`([^`\r\n]+)`/g, (_, inner) => {
+        const idx = codes.push(`<code>${_escHtml(inner)}</code>`) - 1;
+        rawCodes.push(inner);
+        return `\u0000CODE${idx}\u0000`;
+    });
+    const links = [];
+    work = work.replace(_RICH_MD_LINK, (_, rawText, rawUrl) => {
+        const labelHtml = _formatRichEmphasis(rawText).replace(/\u0000CODE(\d+)\u0000/g, (__, i) => codes[Number(i)]);
+        const plainLabel = rawText.replace(/\u0000CODE(\d+)\u0000/g, (__, i) => rawCodes[Number(i)]);
+        const trimmedUrl = rawUrl.trim();
+        let anchorHtml = null;
+        if (/^file:\/\/\//i.test(trimmedUrl)) {
+            const parsed = _parseRichFileUri(trimmedUrl);
+            anchorHtml = parsed ? _formatRichFileAnchor(labelHtml, parsed, plainLabel) : labelHtml;
+        } else if (/^https?:\/\/[^\s<>]+$/i.test(trimmedUrl) && !/[\x00-\x1f\x7f]/.test(trimmedUrl)) {
+            anchorHtml = `<a href="${_escRichAttr(trimmedUrl)}" target="_blank" rel="noopener">${labelHtml}</a>`;
+        } else {
+            anchorHtml = labelHtml;
+        }
+        const idx = links.push(anchorHtml) - 1;
+        return `\u0000LINK${idx}\u0000`;
+    });
+    work = work.replace(_RICH_BARE_FILE_URI, (rawMatch) => {
+        let cleanMatch = rawMatch;
+        let trailing = '';
+        const punctM = /[.,;:!?'")\]}]+$/.exec(cleanMatch);
+        if (punctM) {
+            trailing = punctM[0];
+            cleanMatch = cleanMatch.slice(0, -trailing.length);
+        }
+        const parsed = _parseRichFileUri(cleanMatch);
+        if (!parsed) return rawMatch;
+        const idx = links.push(_formatRichFileAnchor(_escHtml(parsed.path), parsed, parsed.path)) - 1;
+        return `\u0000LINK${idx}\u0000${trailing}`;
+    });
+    let escaped = _formatRichEmphasis(work);
+    escaped = escaped.replace(/\u0000LINK(\d+)\u0000/g, (_, i) => links[Number(i)]);
     return escaped.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
 }
 
 function renderRichMarkdown(text) {
     if (!_RICH_INLINE_START.test(text) && !text.includes('[!')) {
-        return DOMPurify.sanitize(marked.parse(text));
+        const parsed = marked.parse(text);
+        return typeof _sanitizeHtmlForMarkdown === 'function'
+            ? _sanitizeHtmlForMarkdown(parsed)
+            : DOMPurify.sanitize(parsed);
     }
 
     // Keep the extension local to chat. Marked's lexer owns code, escapes and nesting.
@@ -1627,6 +1713,9 @@ function renderRichMarkdown(text) {
         breaks: marked.defaults.breaks,
         gfm: marked.defaults.gfm,
     });
+    if (typeof autolinkText === 'function') {
+        return autolinkText(_sanitizeHtmlForMarkdown(html));
+    }
     return DOMPurify.sanitize(html);
 }
 

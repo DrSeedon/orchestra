@@ -2058,27 +2058,337 @@ function openImageLightbox(src) {
     document.addEventListener('keydown', onKey);
 }
 
-async function openFilePreview(path) {
+const _filePreviewState = {
+    path: '',
+    lineRange: null,
+    isMarkdown: false,
+    rawMode: false,
+    rawContent: '',
+    reqSeq: 0,
+};
+let _filePreviewInitialized = false;
+let _filePreviewCopyTimer = null;
+
+function _resolvePosixPath(baseDir, relPath) {
+    const combined = relPath.startsWith('/') ? relPath : `${baseDir}/${relPath}`;
+    const parts = combined.split('/');
+    const stack = [];
+    for (const part of parts) {
+        if (!part || part === '.') continue;
+        if (part === '..') {
+            if (stack.length) stack.pop();
+        } else {
+            stack.push(part);
+        }
+    }
+    return '/' + stack.join('/');
+}
+
+function _splitFilePathAndLines(rawPath, opts = {}) {
+    let cleanPath = String(rawPath || '').trim();
+    let linesSpec = opts && opts.lines ? String(opts.lines).trim() : '';
+    if (/^file:\/\/\//i.test(cleanPath) && typeof parseFileUri === 'function') {
+        const parsed = parseFileUri(cleanPath);
+        if (parsed) {
+            cleanPath = parsed.path;
+            if (!linesSpec && parsed.linesLabel) linesSpec = parsed.linesLabel;
+        }
+    } else {
+        const hashIdx = cleanPath.indexOf('#');
+        if (hashIdx >= 0) {
+            const frag = cleanPath.slice(hashIdx + 1);
+            const parsedFrag = typeof parseFileLineRange === 'function' ? parseFileLineRange(frag) : null;
+            if (parsedFrag) {
+                cleanPath = cleanPath.slice(0, hashIdx);
+                if (!linesSpec) linesSpec = parsedFrag.linesLabel;
+            }
+        }
+    }
+    const lineRange = typeof parseFileLineRange === 'function' ? parseFileLineRange(linesSpec) : null;
+    return { cleanPath, lineRange };
+}
+
+function _copyTextToClipboard(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+        return navigator.clipboard.writeText(text).catch(() => _copyTextFallback(text));
+    }
+    return Promise.resolve(_copyTextFallback(text));
+}
+
+function _copyTextFallback(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch {}
+    document.body.removeChild(ta);
+}
+
+function _splitHighlightedLines(highlightedHtml) {
+    const rawLines = highlightedHtml.split('\n');
+    const result = [];
+    const openTags = [];
+    for (const line of rawLines) {
+        const prefix = openTags.join('');
+        const tagRe = /<\/?span\b[^>]*>/gi;
+        let m;
+        while ((m = tagRe.exec(line)) !== null) {
+            if (m[0].startsWith('</')) openTags.pop();
+            else openTags.push(m[0]);
+        }
+        result.push(prefix + line + '</span>'.repeat(openTags.length));
+    }
+    return result;
+}
+
+function _rewriteRelativeMarkdownImages(md, dir) {
+    if (!dir) return md;
+    const lines = String(md || '').split('\n');
+    let fence = null;
+    return lines.map((line) => {
+        const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+        if (fm) {
+            if (!fence) fence = fm[1][0];
+            else if (fm[1][0] === fence) fence = null;
+            return line;
+        }
+        if (fence) return line;
+        return line.replace(/!\[([^\]]*)\]\(([^)\s]+)([^)]*)\)/g, (full, alt, href, tail) => {
+            if (/^(?:https?:|data:|file:|\/)/i.test(href)) return full;
+            const resolved = _resolvePosixPath(dir, href);
+            return `![${alt}](/api/files/raw?path=${encodeURIComponent(resolved)}${tail})`;
+        });
+    }).join('\n');
+}
+
+function _renderCodeWithLines(contentEl, rawText, lang, lineRange) {
+    contentEl.className = 'flex-1 text-xs text-slate-300 file-preview-code';
+    contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;max-height:calc(86vh - 54px)';
+    const normalized = String(rawText ?? '').replace(/\r\n/g, '\n');
+    let htmlLines = null;
+    if (lang && window.hljs) {
+        try {
+            const highlighted = hljs.highlight(normalized, { language: lang, ignoreIllegals: true }).value;
+            htmlLines = _splitHighlightedLines(highlighted);
+        } catch {
+            htmlLines = null;
+        }
+    }
+    const plainLines = normalized.split('\n');
+    const count = htmlLines ? htmlLines.length : plainLines.length;
+    const wrap = document.createElement('div');
+    wrap.className = 'fp-code-lines';
+    const start = lineRange ? lineRange.startLine : null;
+    const end = lineRange ? lineRange.endLine : null;
+    let firstHl = null;
+    for (let i = 0; i < count; i++) {
+        const lineNo = i + 1;
+        const row = document.createElement('div');
+        const isHl = start !== null && lineNo >= start && lineNo <= end;
+        row.className = isHl ? 'fp-line fp-line-hl' : 'fp-line';
+        row.dataset.line = String(lineNo);
+        const numEl = document.createElement('span');
+        numEl.className = 'fp-line-num';
+        numEl.textContent = String(lineNo);
+        const codeEl = document.createElement('span');
+        codeEl.className = 'fp-line-code';
+        if (htmlLines) {
+            codeEl.innerHTML = htmlLines[i] || ' ';
+        } else {
+            codeEl.textContent = plainLines[i] || ' ';
+        }
+        row.append(numEl, codeEl);
+        wrap.appendChild(row);
+        if (isHl && !firstHl) firstHl = row;
+    }
+    contentEl.replaceChildren(wrap);
+    if (firstHl) {
+        requestAnimationFrame(() => {
+            if (firstHl.isConnected) firstHl.scrollIntoView({ block: 'center' });
+        });
+    }
+}
+
+function _renderMarkdownPreview(contentEl, rawMd, cleanPath) {
+    contentEl.className = 'flex-1 text-xs text-slate-300 markdown-body file-preview-md';
+    contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;overflow-wrap:anywhere;word-break:break-word;white-space:normal;max-height:calc(86vh - 54px)';
+    const dir = cleanPath.includes('/') ? cleanPath.slice(0, cleanPath.lastIndexOf('/')) || '/' : '/';
+    // Strip prompt-style XML tags (<platform>, <rules>) — they make marked treat
+    // wrapped markdown as raw HTML, so ## headings / - lists never render.
+    const cleanMd = _rewriteRelativeMarkdownImages(_stripXmlTags(rawMd), dir);
+    const rendered = typeof renderRichMarkdown === 'function'
+        ? renderRichMarkdown(cleanMd)
+        : (typeof _sanitizeHtmlForMarkdown === 'function'
+            ? _sanitizeHtmlForMarkdown(marked.parse(cleanMd))
+            : DOMPurify.sanitize(marked.parse(cleanMd), { ADD_ATTR: ['loading', 'data-file-path', 'data-file-lines', 'target', 'rel'] }));
+    contentEl.innerHTML = rendered;
+    contentEl.querySelectorAll('img').forEach((img) => {
+        img.loading = 'lazy';
+        img.style.cursor = 'pointer';
+        const src = img.getAttribute('src') || '';
+        const m = /[?&]path=([^&]+)/.exec(src);
+        if (m) {
+            try { img.dataset.previewPath = decodeURIComponent(m[1]); } catch {}
+        }
+    });
+    contentEl.querySelectorAll('a[href]').forEach((a) => {
+        if (a.classList.contains('file-ref-link')) return;
+        const href = (a.getAttribute('href') || '').trim();
+        if (/^https?:\/\//i.test(href)) {
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener');
+        }
+    });
+}
+
+function _syncFilePreviewRawToggle() {
+    const toggleBtn = $('#file-preview-toggle-raw');
+    if (!toggleBtn) return;
+    if (!_filePreviewState.isMarkdown) {
+        toggleBtn.classList.add('hidden');
+        toggleBtn.setAttribute('aria-pressed', 'false');
+        return;
+    }
+    toggleBtn.classList.remove('hidden');
+    toggleBtn.setAttribute('aria-pressed', _filePreviewState.rawMode ? 'true' : 'false');
+    toggleBtn.textContent = _filePreviewState.rawMode ? T('Rendered') : T('Raw');
+    toggleBtn.title = _filePreviewState.rawMode ? T('Show formatted Markdown') : T('Show raw source');
+}
+
+function _ensureFilePreviewControls() {
     const modal = $('#file-preview-modal');
+    if (!modal) return null;
+    modal.classList.add('file-preview-backdrop');
+    modal.style.pointerEvents = 'auto';
+    const card = modal.firstElementChild;
+    if (card) card.classList.add('file-preview-card');
+
     const pathEl = $('#file-preview-path');
-    const contentEl = $('#file-preview-content');
-    const openBtn = $('#file-preview-open');
+    if (pathEl && !pathEl.parentElement?.classList.contains('fp-header-path')) {
+        const wrap = document.createElement('div');
+        wrap.className = 'fp-header-path';
+        pathEl.parentNode.insertBefore(wrap, pathEl);
+        wrap.appendChild(pathEl);
+        const linesBadge = document.createElement('span');
+        linesBadge.id = 'file-preview-lines';
+        linesBadge.className = 'fp-lines-badge hidden';
+        wrap.appendChild(linesBadge);
+    }
+
     const dlBtn = $('#file-preview-download');
-    pathEl.textContent = path;
+    const actionsBar = dlBtn?.parentElement;
+    if (actionsBar) {
+        if (!$('#file-preview-toggle-raw')) {
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.id = 'file-preview-toggle-raw';
+            toggleBtn.className = 'fp-header-btn hidden';
+            toggleBtn.setAttribute('aria-pressed', 'false');
+            toggleBtn.textContent = T('Raw');
+            toggleBtn.addEventListener('click', () => {
+                if (!_filePreviewState.isMarkdown) return;
+                _filePreviewState.rawMode = !_filePreviewState.rawMode;
+                _syncFilePreviewRawToggle();
+                const contentEl = $('#file-preview-content');
+                if (!contentEl) return;
+                if (_filePreviewState.rawMode) {
+                    _renderCodeWithLines(contentEl, _filePreviewState.rawContent, 'markdown', _filePreviewState.lineRange);
+                } else {
+                    _renderMarkdownPreview(contentEl, _filePreviewState.rawContent, _filePreviewState.path);
+                }
+            });
+            actionsBar.insertBefore(toggleBtn, dlBtn);
+        }
+        if (!$('#file-preview-copy-path')) {
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.id = 'file-preview-copy-path';
+            copyBtn.className = 'fp-header-btn hidden';
+            copyBtn.textContent = `📋 ${T('Copy path')}`;
+            copyBtn.title = T('Copy path');
+            copyBtn.addEventListener('click', () => {
+                const targetPath = _filePreviewState.path;
+                if (!targetPath) return;
+                _copyTextToClipboard(targetPath).then(() => {
+                    if (_filePreviewCopyTimer) clearTimeout(_filePreviewCopyTimer);
+                    copyBtn.classList.add('fp-copied');
+                    copyBtn.textContent = `✓ ${T('Copied')}`;
+                    const toast = document.createElement('div');
+                    toast.className = 'copy-toast';
+                    toast.textContent = `${T('Copied')}: ${targetPath.length > 60 ? '…' + targetPath.slice(-59) : targetPath}`;
+                    document.body.appendChild(toast);
+                    _filePreviewCopyTimer = setTimeout(() => {
+                        copyBtn.classList.remove('fp-copied');
+                        copyBtn.textContent = `📋 ${T('Copy path')}`;
+                        toast.remove();
+                    }, 1400);
+                });
+            });
+            actionsBar.insertBefore(copyBtn, dlBtn);
+        }
+    }
+    return {
+        modal,
+        pathEl,
+        linesBadge: $('#file-preview-lines'),
+        contentEl: $('#file-preview-content'),
+        openBtn: $('#file-preview-open'),
+        dlBtn,
+        copyBtn: $('#file-preview-copy-path'),
+        toggleBtn: $('#file-preview-toggle-raw'),
+    };
+}
+
+async function openFilePreview(path, opts = {}) {
+    const ui = _ensureFilePreviewControls();
+    if (!ui) return;
+    const { modal, pathEl, linesBadge, contentEl, openBtn, dlBtn, copyBtn } = ui;
+    const { cleanPath, lineRange } = _splitFilePathAndLines(path, opts);
+    if (!cleanPath) return;
+
+    const reqSeq = ++_filePreviewState.reqSeq;
+    _filePreviewState.path = cleanPath;
+    _filePreviewState.lineRange = lineRange;
+    _filePreviewState.isMarkdown = false;
+    _filePreviewState.rawMode = false;
+    _filePreviewState.rawContent = '';
+    _syncFilePreviewRawToggle();
+
+    pathEl.textContent = cleanPath;
+    pathEl.title = lineRange ? `${cleanPath} (${lineRange.linesLabel})` : cleanPath;
+    if (linesBadge) {
+        if (lineRange) {
+            linesBadge.textContent = lineRange.linesLabel;
+            linesBadge.classList.remove('hidden');
+        } else {
+            linesBadge.textContent = '';
+            linesBadge.classList.add('hidden');
+        }
+    }
+    if (copyBtn) {
+        copyBtn.classList.remove('hidden', 'fp-copied');
+        copyBtn.textContent = `📋 ${T('Copy path')}`;
+    }
+
+    contentEl.className = 'flex-1 overflow-auto text-xs p-4 whitespace-pre-wrap break-all text-slate-300';
+    contentEl.style.cssText = 'overflow-x:hidden;word-wrap:break-word';
     contentEl.textContent = T('Loading…');
     modal.classList.remove('hidden');
     modal.classList.add('flex');
-    const rawUrl = `/api/files/raw?path=${encodeURIComponent(path)}`;
-    const fileName = path.split('/').pop() || 'file';
+
+    const rawUrl = `/api/files/raw?path=${encodeURIComponent(cleanPath)}`;
+    const fileName = cleanPath.split('/').pop() || 'file';
     dlBtn.href = rawUrl;
     dlBtn.download = fileName;
     dlBtn.classList.remove('hidden');
     // Anything the browser renders natively gets "open in a new tab", not only HTML.
     openBtn.href = rawUrl;
-    openBtn.classList.toggle('hidden', !(_SEND_FILE_OPENABLE.test(path) || _FILE_MEDIA_OPENABLE.test(path)));
-    if (/\.(mp4|webm|mov)$/i.test(path)) {
+    openBtn.classList.toggle('hidden', !(_SEND_FILE_OPENABLE.test(cleanPath) || _FILE_MEDIA_OPENABLE.test(cleanPath)));
+
+    if (/\.(mp4|webm|mov)$/i.test(cleanPath)) {
         contentEl.className = 'flex-1 p-4';
-        contentEl.style.cssText = 'display:flex;align-items:center;justify-content:center;max-height:calc(80vh - 48px)';
+        contentEl.style.cssText = 'display:flex;align-items:center;justify-content:center;max-height:calc(86vh - 54px)';
         const video = document.createElement('video');
         video.src = rawUrl;
         video.controls = true;
@@ -2089,16 +2399,16 @@ async function openFilePreview(path) {
         contentEl.replaceChildren(video);
         return;
     }
-    if (/\.html?$/i.test(path)) {
+    if (/\.html?$/i.test(cleanPath)) {
         contentEl.className = 'flex-1 p-0';
-        contentEl.style.cssText = 'overflow:hidden;max-height:calc(80vh - 48px)';
+        contentEl.style.cssText = 'overflow:hidden;max-height:calc(86vh - 54px)';
         contentEl.innerHTML = `<iframe src="${rawUrl}" style="width:100%;height:100%;border:none;border-radius:0 0 12px 12px;min-height:60vh" sandbox="allow-scripts"></iframe>`;
         return;
     }
-    if (/\.pdf$/i.test(path)) {
+    if (/\.pdf$/i.test(cleanPath)) {
         // No sandbox: Chromium refuses to run its PDF viewer inside a sandboxed frame.
         contentEl.className = 'flex-1 p-0';
-        contentEl.style.cssText = 'overflow:hidden;max-height:calc(80vh - 48px)';
+        contentEl.style.cssText = 'overflow:hidden;max-height:calc(86vh - 54px)';
         const frame = document.createElement('iframe');
         frame.src = rawUrl;
         frame.style.cssText = 'width:100%;height:100%;border:none;border-radius:0 0 12px 12px;min-height:60vh';
@@ -2106,56 +2416,50 @@ async function openFilePreview(path) {
         return;
     }
     try {
-        const res = await fetch(`/api/files/content?path=${encodeURIComponent(path)}`);
+        const res = await fetch(`/api/files/content?path=${encodeURIComponent(cleanPath)}`);
         const data = await res.json();
+        if (reqSeq !== _filePreviewState.reqSeq) return;
         if (data.error) {
             const sizeStr = data.size ? ` (${(data.size / 1024).toFixed(1)} KB)` : '';
-            if (data.error === 'binary file' && /\.(png|jpg|jpeg|gif|webp|bmp|ico|svg)$/i.test(path)) {
+            if (data.error === 'binary file' && /\.(png|jpg|jpeg|gif|webp|bmp|ico|svg)$/i.test(cleanPath)) {
                 const img = document.createElement('img');
-                img.src = `/api/files/raw?path=${encodeURIComponent(path)}&preview=1200`;
+                img.src = `/api/files/raw?path=${encodeURIComponent(cleanPath)}&preview=1200`;
                 img.style.cssText = 'max-width:100%;max-height:70vh;border-radius:8px';
                 contentEl.replaceChildren(img);
             } else {
                 contentEl.textContent = `⚠ ${data.error}${sizeStr}`;
             }
-        } else if (/\.md$/i.test(path)) {
-            contentEl.className = 'flex-1 text-xs text-slate-300 markdown-body p-4';
-            contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;overflow-wrap:anywhere;word-break:break-word;white-space:normal;max-height:calc(80vh - 48px)';
-            const dir = path.substring(0, path.lastIndexOf('/'));
-            const renderer = new marked.Renderer();
-            renderer.image = (token) => {
-                const h = typeof token === 'object' ? (token.href || '') : (token || '');
-                const t = typeof token === 'object' ? (token.title || '') : '';
-                const a = typeof token === 'object' ? (token.text || '') : '';
-                const src = (h && !h.startsWith('http') && !h.startsWith('/api/'))
-                    ? `/api/files/raw?path=${encodeURIComponent(dir + '/' + h)}`
-                    : h;
-                return `<img src="${src}"${a ? ` alt="${a}"` : ''}${t ? ` title="${t}"` : ''} loading="lazy" style="max-width:100%;border-radius:6px;margin:4px 0;cursor:pointer" onclick="openFilePreview('${h}')">`;
-            };
-            // Strip prompt-style XML tags (<platform>, <rules>) — they make marked treat
-            // wrapped markdown as raw HTML, so ## headings / - lists never render.
-            contentEl.innerHTML = DOMPurify.sanitize(marked.parse(_stripXmlTags(data.content), { renderer }), { ADD_ATTR: ['loading'] });
-        } else if (/\.svg$/i.test(path)) {
+        } else if (/\.md$/i.test(cleanPath)) {
+            _filePreviewState.isMarkdown = true;
+            _filePreviewState.rawContent = String(data.content ?? '');
+            _filePreviewState.rawMode = Boolean(lineRange);
+            _syncFilePreviewRawToggle();
+            if (_filePreviewState.rawMode) {
+                _renderCodeWithLines(contentEl, _filePreviewState.rawContent, 'markdown', lineRange);
+            } else {
+                _renderMarkdownPreview(contentEl, _filePreviewState.rawContent, cleanPath);
+            }
+        } else if (/\.svg$/i.test(cleanPath)) {
             const img = document.createElement('img');
-            img.src = `/api/files/raw?path=${encodeURIComponent(path)}&preview=1200`;
+            img.src = `/api/files/raw?path=${encodeURIComponent(cleanPath)}&preview=1200`;
             img.style.cssText = 'max-width:100%;max-height:70vh;border-radius:8px';
             contentEl.replaceChildren(img);
         } else {
-            const ext = (path.match(/\.(\w+)$/)?.[1] || '').toLowerCase();
+            const ext = (cleanPath.match(/\.(\w+)$/)?.[1] || '').toLowerCase();
             const LANG_MAP = {
                 py:'python',js:'javascript',ts:'typescript',jsx:'javascript',tsx:'typescript',
                 html:'xml',css:'css',json:'json',xml:'xml',yaml:'yaml',yml:'yaml',
                 sh:'bash',bash:'bash',sql:'sql',go:'go',rs:'rust',php:'php',
                 rb:'ruby',java:'java',kt:'kotlin',swift:'swift',c:'c',cpp:'cpp',
-                toml:'ini',ini:'ini',dockerfile:'dockerfile',
+                toml:'ini',ini:'ini',dockerfile:'dockerfile',md:'markdown',
             };
-            const raw = data.content.replace(/^\s*\d+\t/gm, '');
+            const raw = String(data.content ?? '').replace(/^\s*\d+\t/gm, '');
 
-            if ((ext === 'csv' || ext === 'tsv') && raw.trim()) {
+            if ((ext === 'csv' || ext === 'tsv') && raw.trim() && !lineRange) {
                 const sep = ext === 'tsv' ? '\t' : ',';
                 const rows = raw.trim().split('\n').map(r => r.split(sep));
                 contentEl.className = 'flex-1 text-xs p-4 markdown-body';
-                contentEl.style.cssText = 'overflow:auto;max-height:calc(80vh - 48px)';
+                contentEl.style.cssText = 'overflow:auto;max-height:calc(86vh - 54px)';
                 let html = '<table><thead><tr>';
                 for (const h of (rows[0] || [])) html += `<th>${DOMPurify.sanitize(h.trim())}</th>`;
                 html += '</tr></thead><tbody>';
@@ -2168,57 +2472,129 @@ async function openFilePreview(path) {
                 contentEl.innerHTML = html;
             } else if (ext === 'json') {
                 let pretty = raw;
-                try { JSON.parse(raw); pretty = _prettyJsonText(raw); } catch {}
-                contentEl.className = 'flex-1 text-xs p-4';
-                contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;max-height:calc(80vh - 48px)';
-                const pre = document.createElement('pre');
-                pre.style.cssText = 'margin:0;background:transparent;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word';
-                const code = document.createElement('code');
-                code.className = 'language-json';
-                code.textContent = pretty;
-                pre.appendChild(code);
-                contentEl.innerHTML = '';
-                contentEl.appendChild(pre);
-                if (window.hljs) hljs.highlightElement(code);
-            } else if (LANG_MAP[ext] && window.hljs) {
-                contentEl.className = 'flex-1 text-xs p-4';
-                contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;max-height:calc(80vh - 48px)';
-                const pre = document.createElement('pre');
-                pre.style.cssText = 'margin:0;background:transparent;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word';
-                const code = document.createElement('code');
-                code.className = `language-${LANG_MAP[ext]}`;
-                code.textContent = raw;
-                pre.appendChild(code);
-                contentEl.innerHTML = '';
-                contentEl.appendChild(pre);
-                hljs.highlightElement(code);
+                if (!lineRange) {
+                    try { JSON.parse(raw); pretty = _prettyJsonText(raw); } catch {}
+                }
+                _renderCodeWithLines(contentEl, pretty, 'json', lineRange);
             } else {
-                contentEl.className = 'flex-1 text-xs p-4 text-slate-300';
-                contentEl.style.cssText = 'overflow-y:auto;overflow-x:hidden;max-height:calc(80vh - 48px);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word';
-                contentEl.textContent = raw;
+                _renderCodeWithLines(contentEl, raw, LANG_MAP[ext] || null, lineRange);
             }
         }
     } catch (e) {
+        if (reqSeq !== _filePreviewState.reqSeq) return;
         contentEl.textContent = `Error: ${e.message}`;
     }
 }
 
 function closeFilePreview() {
     const modal = $('#file-preview-modal');
+    if (!modal) return;
+    _filePreviewState.reqSeq += 1;
+    _filePreviewState.path = '';
+    _filePreviewState.lineRange = null;
+    _filePreviewState.isMarkdown = false;
+    _filePreviewState.rawMode = false;
+    _filePreviewState.rawContent = '';
+    if (_filePreviewCopyTimer) {
+        clearTimeout(_filePreviewCopyTimer);
+        _filePreviewCopyTimer = null;
+    }
     modal.classList.add('hidden');
     modal.classList.remove('flex');
     const openBtn = $('#file-preview-open');
     if (openBtn) openBtn.classList.add('hidden');
     const dlBtn = $('#file-preview-download');
     if (dlBtn) dlBtn.classList.add('hidden');
+    const copyBtn = $('#file-preview-copy-path');
+    if (copyBtn) {
+        copyBtn.classList.add('hidden');
+        copyBtn.classList.remove('fp-copied');
+    }
+    const toggleBtn = $('#file-preview-toggle-raw');
+    if (toggleBtn) {
+        toggleBtn.classList.add('hidden');
+        toggleBtn.setAttribute('aria-pressed', 'false');
+    }
+    const linesBadge = $('#file-preview-lines');
+    if (linesBadge) {
+        linesBadge.textContent = '';
+        linesBadge.classList.add('hidden');
+    }
     const contentEl = $('#file-preview-content');
-    if (contentEl) contentEl.innerHTML = '';
+    if (contentEl) {
+        const video = contentEl.querySelector('video');
+        if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
+        contentEl.innerHTML = '';
+    }
 }
 
 function initFilePreviewModal() {
-    const modal = $('#file-preview-modal');
-    if (!modal) return;
-    $('#file-preview-close').addEventListener('click', closeFilePreview);
+    if (_filePreviewInitialized) return;
+    const ui = _ensureFilePreviewControls();
+    if (!ui) return;
+    _filePreviewInitialized = true;
+    const { modal, contentEl } = ui;
+
+    $('#file-preview-close')?.addEventListener('click', closeFilePreview);
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeFilePreview();
+    });
+
+    // Delegated click handler for all file:/// reference links across the dashboard.
+    document.addEventListener('click', (e) => {
+        const link = e.target?.closest?.('.file-ref-link[data-file-path]');
+        if (!link) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const filePath = link.dataset.filePath;
+        if (!filePath) return;
+        openFilePreview(filePath, { lines: link.dataset.fileLines || '' });
+    });
+
+    // Handle relative file links and inline preview images inside #file-preview-content.
+    contentEl?.addEventListener('click', (e) => {
+        const img = e.target?.closest?.('img[data-preview-path]');
+        if (img && !e.target.closest('a')) {
+            e.preventDefault();
+            e.stopPropagation();
+            openFilePreview(img.dataset.previewPath);
+            return;
+        }
+        const a = e.target?.closest?.('a[href]');
+        if (!a || a.classList.contains('file-ref-link')) return;
+        const rawHref = (a.getAttribute('href') || '').trim();
+        if (!rawHref || rawHref.startsWith('#')) return;
+        if (/^(?:https?:|mailto:|tel:|ftp:)/i.test(rawHref)) {
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener');
+            return;
+        }
+        if (/^[a-z][a-z0-9+.-]*:/i.test(rawHref)) {
+            e.preventDefault();
+            return;
+        }
+        if (/^\/(?:api|static|uploads|charts)\//i.test(rawHref)) return;
+        const curPath = _filePreviewState.path;
+        if (!curPath) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const baseDir = curPath.includes('/') ? curPath.slice(0, curPath.lastIndexOf('/')) || '/' : '/';
+        let relPart = rawHref;
+        let linesSpec = '';
+        const hashIdx = relPart.indexOf('#');
+        if (hashIdx >= 0) {
+            const frag = relPart.slice(hashIdx + 1);
+            relPart = relPart.slice(0, hashIdx);
+            const parsedLines = typeof parseFileLineRange === 'function' ? parseFileLineRange(frag) : null;
+            if (parsedLines) linesSpec = parsedLines.linesLabel;
+        }
+        if (!relPart) return;
+        let decodedRel = relPart;
+        try { decodedRel = decodeURIComponent(relPart); } catch {}
+        if (/[\x00-\x1f\x7f]/.test(decodedRel)) return;
+        const resolved = _resolvePosixPath(baseDir, decodedRel);
+        openFilePreview(resolved, { lines: linesSpec });
+    });
 }
 
 async function showProjectPicker() {

@@ -206,6 +206,117 @@ function _prettyJsonText(raw) {
 
 marked.setOptions({ breaks: true, gfm: true });
 
+function _escAttrValue(s) {
+    return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function parseFileLineRange(spec) {
+    if (!spec) return null;
+    const m = /^#?L?(\d+)(?:-L?(\d+))?$/i.exec(String(spec).trim());
+    if (!m) return null;
+    const startLine = Number(m[1]);
+    if (!Number.isInteger(startLine) || startLine < 1) return null;
+    const rawEnd = m[2] ? Number(m[2]) : startLine;
+    const endLine = Number.isInteger(rawEnd) && rawEnd >= startLine ? rawEnd : startLine;
+    const linesLabel = endLine > startLine ? `L${startLine}-L${endLine}` : `L${startLine}`;
+    return { startLine, endLine, linesLabel };
+}
+
+function parseFileUri(rawUri) {
+    if (typeof rawUri !== 'string') return null;
+    const trimmed = rawUri.trim();
+    if (!/^file:\/\/\//i.test(trimmed)) return null;
+    let rest = trimmed.replace(/^file:\/\//i, '');
+    let startLine = null;
+    let endLine = null;
+    let linesLabel = '';
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx >= 0) {
+        const frag = rest.slice(hashIdx + 1);
+        rest = rest.slice(0, hashIdx);
+        const lineMatch = /^L(\d+)(?:-L?(\d+))?$/i.exec(frag);
+        if (lineMatch) {
+            const parsed = parseFileLineRange(frag);
+            if (parsed) {
+                startLine = parsed.startLine;
+                endLine = parsed.endLine;
+                linesLabel = parsed.linesLabel;
+            }
+        }
+    }
+    let decoded = rest;
+    try {
+        decoded = decodeURIComponent(rest);
+    } catch {
+        decoded = rest;
+    }
+    if (!decoded.startsWith('/') || decoded.length < 2) return null;
+    if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
+    const title = linesLabel ? `${decoded} (${linesLabel})` : decoded;
+    return { path: decoded, startLine, endLine, linesLabel, title };
+}
+
+function _labelMentionsLines(plainText, parsed) {
+    if (!parsed || !parsed.linesLabel) return true;
+    const t = String(plainText || '');
+    const s = parsed.startLine;
+    return new RegExp(`(?:#L|:L?|\\(\\s*L|\\bL)${s}(?:\\b|[-–])`, 'i').test(t);
+}
+
+function formatFileRefAnchorHtml(labelHtml, parsed, plainLabelText) {
+    if (!parsed || !parsed.path) return labelHtml;
+    const linesAttr = parsed.linesLabel ? ` data-file-lines="${_escAttrValue(parsed.linesLabel)}"` : '';
+    const textForCheck = plainLabelText !== undefined
+        ? plainLabelText
+        : String(labelHtml || '').replace(/<[^>]*>/g, '');
+    const linesSuffix = (parsed.linesLabel && !_labelMentionsLines(textForCheck, parsed))
+        ? `<span class="file-ref-lines">${_escAttrValue(parsed.linesLabel)}</span>`
+        : '';
+    return `<a href="#" class="file-ref-link" data-file-path="${_escAttrValue(parsed.path)}"${linesAttr} title="${_escAttrValue(parsed.title)}">${labelHtml}${linesSuffix}</a>`;
+}
+
+// Convert file:/// anchors before DOMPurify strips the disallowed file: URI scheme,
+// keeping full DOMPurify sanitization of all remaining attributes and children.
+DOMPurify.addHook('beforeSanitizeAttributes', (node) => {
+    if (!node || node.tagName !== 'A' || typeof node.getAttribute !== 'function') return;
+    const rawHref = node.getAttribute('href');
+    if (!rawHref || !/^file:\/\/\//i.test(rawHref.trim())) return;
+    const parsed = parseFileUri(rawHref);
+    if (!parsed) {
+        node.removeAttribute('href');
+        return;
+    }
+    node.setAttribute('href', '#');
+    const existingClass = (node.getAttribute('class') || '').trim();
+    const classes = existingClass ? existingClass.split(/\s+/) : [];
+    if (!classes.includes('file-ref-link')) classes.push('file-ref-link');
+    node.setAttribute('class', classes.join(' '));
+    node.setAttribute('data-file-path', parsed.path);
+    if (parsed.linesLabel) {
+        node.setAttribute('data-file-lines', parsed.linesLabel);
+    } else {
+        node.removeAttribute('data-file-lines');
+    }
+    if (!node.getAttribute('title')) {
+        node.setAttribute('title', parsed.title);
+    }
+    node.removeAttribute('target');
+    node.removeAttribute('rel');
+    if (parsed.linesLabel && node.ownerDocument && typeof node.querySelector === 'function'
+        && !node.querySelector('.file-ref-lines')
+        && !_labelMentionsLines(node.textContent || '', parsed)) {
+        const badge = node.ownerDocument.createElement('span');
+        badge.className = 'file-ref-lines';
+        badge.textContent = parsed.linesLabel;
+        node.appendChild(badge);
+    }
+});
+
 // Remove structural tags DOMPurify would leave as text nodes — they'd break layout if injected via agent output
 DOMPurify.addHook('uponSanitizeElement', (node) => {
     if (['STYLE', 'HTML', 'HEAD', 'BODY', 'META', 'LINK', 'TITLE', 'SCRIPT'].includes(node.tagName)) node.remove();
@@ -219,17 +330,19 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     }
 });
 
+const _MARKDOWN_SANITIZE_OPTS = {
+    ADD_TAGS: ['input'],
+    ADD_ATTR: ['checked', 'disabled', 'type', 'loading', 'data-file-path', 'data-file-lines', 'target', 'rel'],
+};
+
 function _sanitizeHtmlForMarkdown(rawHtml) {
     if (typeof DOMPurify !== 'undefined' && typeof DOMPurify.sanitize === 'function') {
-        return DOMPurify.sanitize(rawHtml, {
-            ADD_TAGS: ['input'],
-            ADD_ATTR: ['checked', 'disabled', 'type', 'loading'],
-        });
+        return DOMPurify.sanitize(rawHtml, _MARKDOWN_SANITIZE_OPTS);
     }
     return rawHtml;
 }
 
-const _autolinkRe = /(?<!\w)((?:https?:\/\/|ftp:\/\/)[^\s<>\]\)]+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:\/[^\s<>\]\)]*)?)(?!\w)/g;
+const _autolinkRe = /(?<!\w)((?:https?:\/\/|ftp:\/\/|file:\/\/\/)[^\s<>\]\)]+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:\/[^\s<>\]\)]*)?)(?!\w)/gi;
 // Sanitize before any DOM parsing, use an inert DOMParser document, and walk only text nodes.
 function autolinkText(html) {
     const sanitized = _sanitizeHtmlForMarkdown(html);
@@ -241,8 +354,7 @@ function autolinkText(html) {
     if (!container) {
         if (typeof DOMPurify !== 'undefined' && typeof DOMPurify.sanitize === 'function') {
             const frag = DOMPurify.sanitize(sanitized, {
-                ADD_TAGS: ['input'],
-                ADD_ATTR: ['checked', 'disabled', 'type', 'loading'],
+                ..._MARKDOWN_SANITIZE_OPTS,
                 RETURN_DOM_FRAGMENT: true,
             });
             container = document.createElement('div');
@@ -262,14 +374,45 @@ function autolinkText(html) {
             let last = 0, m;
             while ((m = _autolinkRe.exec(t)) !== null) {
                 if (m.index > last) frag.appendChild(ownerDoc.createTextNode(t.slice(last, m.index)));
-                const a = ownerDoc.createElement('a');
-                const href = m[0].match(/^https?:\/\/|^ftp:\/\//) ? m[0] : 'http://' + m[0];
-                a.href = href;
-                a.target = '_blank';
-                a.rel = 'noopener';
-                a.textContent = m[0];
-                frag.appendChild(a);
-                last = m.index + m[0].length;
+                const rawMatch = m[0];
+                if (/^file:\/\/\//i.test(rawMatch)) {
+                    let cleanMatch = rawMatch;
+                    let trailing = '';
+                    const punctM = /[.,;:!?'")\]}]+$/.exec(cleanMatch);
+                    if (punctM) {
+                        trailing = punctM[0];
+                        cleanMatch = cleanMatch.slice(0, -trailing.length);
+                    }
+                    const parsed = parseFileUri(cleanMatch);
+                    if (parsed) {
+                        const a = ownerDoc.createElement('a');
+                        a.setAttribute('href', '#');
+                        a.setAttribute('class', 'file-ref-link');
+                        a.setAttribute('data-file-path', parsed.path);
+                        if (parsed.linesLabel) a.setAttribute('data-file-lines', parsed.linesLabel);
+                        a.setAttribute('title', parsed.title);
+                        a.textContent = parsed.path;
+                        if (parsed.linesLabel) {
+                            const badge = ownerDoc.createElement('span');
+                            badge.className = 'file-ref-lines';
+                            badge.textContent = parsed.linesLabel;
+                            a.appendChild(badge);
+                        }
+                        frag.appendChild(a);
+                        if (trailing) frag.appendChild(ownerDoc.createTextNode(trailing));
+                    } else {
+                        frag.appendChild(ownerDoc.createTextNode(rawMatch));
+                    }
+                } else {
+                    const a = ownerDoc.createElement('a');
+                    const href = rawMatch.match(/^https?:\/\/|^ftp:\/\//i) ? rawMatch : 'http://' + rawMatch;
+                    a.href = href;
+                    a.target = '_blank';
+                    a.rel = 'noopener';
+                    a.textContent = rawMatch;
+                    frag.appendChild(a);
+                }
+                last = m.index + rawMatch.length;
             }
             if (last < t.length) frag.appendChild(ownerDoc.createTextNode(t.slice(last)));
             node.parentNode.replaceChild(frag, node);
