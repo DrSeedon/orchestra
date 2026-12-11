@@ -805,3 +805,27 @@ def test_hourly_laptop_sync_reaps_stale_temps_under_lock(
     backup._sync_latest_laptop_backup(db_path)
     assert not stale.exists()
     assert archive.exists()
+
+
+def test_run_sets_git_terminal_prompt_zero_devnull_and_timeout(tmp_path: Path):
+    out = backup._run(
+        [sys.executable, "-c", "import os, sys; print(os.environ.get('GIT_TERMINAL_PROMPT'), sys.stdin.read())"]
+    )
+    assert out.strip() == "0"
+    with pytest.raises(RuntimeError, match="timed out"):
+        backup._run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1)
+
+
+def test_git_https_passes_bounded_network_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    captured: dict = {}
+
+    def fake_run(args, *, timeout=None, **kwargs):
+        captured["args"] = args
+        captured["timeout"] = timeout
+        return ""
+
+    monkeypatch.setattr(backup, "_run", fake_run)
+    backup._git_https(tmp_path, "ls-remote", "--heads", "https://example.invalid/repo.git")
+    assert captured["timeout"] == backup.GIT_NETWORK_TIMEOUT_SECONDS
+    assert "ls-remote" in captured["args"]
+
