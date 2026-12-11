@@ -1223,6 +1223,69 @@ async def test_orchestrator_never_auto_reports(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_orch", [True, False])
+async def test_sub_orchestrator_never_auto_reports_on_normal_turn_end(monkeypatch, is_orch):
+    s = _mk_session(monkeypatch)
+    s.role = "sub-orchestrator"
+    s.is_orchestrator = is_orch
+    s.parent_name = "Orchestra-orchestrator"
+    s.last_task_sender = "Orchestra-orchestrator"
+    fired = []
+
+    async def on_idle(name, scope, texts, stop_reason="", turn_ok=True):
+        fired.append((name, stop_reason, turn_ok))
+
+    s.on_idle = on_idle
+    s._did_report = False
+    s._last_turn_ok = True
+    s._turn_logs = ["Запустил воркеров, жду отчётов"]
+    s._turns.fire_auto_report()
+    await asyncio.sleep(0.05)
+    assert fired == []
+
+
+@pytest.mark.asyncio
+async def test_sub_orchestrator_still_reports_failed_turn_to_parent(monkeypatch):
+    s = _mk_session(monkeypatch)
+    s.role = "sub-orchestrator"
+    s.is_orchestrator = True
+    s.parent_name = "Orchestra-orchestrator"
+    s.last_task_sender = "Orchestra-orchestrator"
+    fired = []
+
+    async def on_idle(name, scope, texts, stop_reason="", turn_ok=True):
+        fired.append((name, stop_reason, turn_ok))
+
+    s.on_idle = on_idle
+    s._did_report = False
+    s._turn_logs = ["backend crashed"]
+    s._turns.report_abnormal_end("listener_died")
+    await asyncio.sleep(0.05)
+    assert fired == [(s.name, "listener_died", False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_role", ["worker", "full-cycle", "specialist"])
+async def test_regular_worker_roles_still_auto_report(monkeypatch, worker_role):
+    s = _mk_session(monkeypatch)
+    s.role = worker_role
+    s.is_orchestrator = False
+    s.parent_name = "Orchestra-orchestrator"
+    fired = []
+
+    async def on_idle(name, scope, texts, stop_reason="", turn_ok=True):
+        fired.append((name, turn_ok))
+
+    s.on_idle = on_idle
+    s._did_report = False
+    s._last_turn_ok = True
+    s._turn_logs = ["finished work"]
+    s._turns.fire_auto_report()
+    await asyncio.sleep(0.05)
+    assert fired == [(s.name, True)]
+
+
+@pytest.mark.asyncio
 async def test_auto_report_passes_failed_turn_state(monkeypatch):
     s = _mk_session(monkeypatch)
     fired = []
