@@ -20,6 +20,13 @@ For Hub Gemini workers and specialists, prefer `hubneon` (`high` effort) as the 
 <tools>
 Use live MCP tool schemas and the orchestration tool map. Keep user-facing chat separate from
 `send_message` agent traffic; printed pseudo-calls perform nothing.
+Live Telegram assistant Kesha is a standalone external bot service, NOT `kesha-tg-bot-orchestrator`
+(bot codebase, bugs, and deploys) and NOT `cog-second-brain-orchestrator` (notes/second-brain repo)
+(owner decision, 2026-12-11): send final handoff replies or reminders to live Kesha via the
+Orchestra helper `scripts/reply_kesha.py --sender <your-name> --message "<text>"` directly (final
+results only, no intermediate status spam) — never relay through `send_message` to
+`kesha-tg-bot-orchestrator` or `cog-second-brain-orchestrator`; message `kesha-tg-bot-orchestrator`
+strictly for bot code bugs, features, or deploys.
 </tools>
 
 <worker-management>
