@@ -39,6 +39,7 @@ _COMPACT_VALUE_CELL_RE = re.compile(
 )
 _BOLD_UNWRAP_RE = re.compile(r"\*\*([^\r\n]+?)\*\*|__([^\r\n]+?)__")
 _ITALIC_UNWRAP_RE = re.compile(r"(?<!\*)\*([^\r\n*]+?)\*(?!\*)")
+_UNDERSCORE_ITALIC_RE = re.compile(r"(?<!\w)_([^\r\n_]+?)_(?!\w)")
 _ESCAPED_PIPE_RE = re.compile(r"\\\|")
 
 
@@ -267,13 +268,29 @@ def _literal(text: str) -> str:
     return re.sub(r"([\\`*_\[\]<>~|])", r"\\\1", text)
 
 
+def _literal_preserve_italic(text: str) -> str:
+    if "_" not in text:
+        return _literal(text)
+    out: list[str] = []
+    pos = 0
+    for match in _UNDERSCORE_ITALIC_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            out.append(_literal(text[pos:start]))
+        out.append(f"_{_literal(match.group(1))}_")
+        pos = end
+    if pos < len(text):
+        out.append(_literal(text[pos:]))
+    return "".join(out)
+
+
 def _literal_with_code(text: str, *, unwrap_bold: bool = False) -> str:
     if unwrap_bold:
         text = re.sub(r"\*\*([^\r\n]+?)\*\*", r"\1", text)
     if "`" not in text:
-        return _literal(text)
+        return _literal_preserve_italic(text)
     return "".join(
-        part if len(part) >= 2 and part[0] == "`" and part[-1] == "`" else _literal(part)
+        part if len(part) >= 2 and part[0] == "`" and part[-1] == "`" else _literal_preserve_italic(part)
         for part in _CODE_SPAN_SPLIT.split(text)
     )
 
@@ -299,6 +316,47 @@ def _badge(kind: bytes, label: str, already_bold: bool) -> str:
     if label and not already_bold and kind not in (b"muted", b"bar"):
         label = f"**{label}**"
     return _BADGES[kind] + label
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _rewrite_callout_title(title_bytes: bytes) -> str:
+    """Render inline semantic badges/bars inside a callout title (already bold) without breaking code spans."""
+    title_text = title_bytes.decode("utf-8")
+    if not _INLINE_START.search(title_bytes):
+        return _literal_with_code(title_text, unwrap_bold=True)
+    code_spans: list[tuple[int, int]] = []
+    for event, span in pyromark.events_with_range(title_text):
+        if isinstance(event, dict) and "Code" in event:
+            code_spans.append((span["start"], span["end"]))
+    code_spans = _merge_spans(code_spans)
+    out: list[str] = []
+    pos = 0
+    code_iter = iter(code_spans)
+    c_start, c_end = next(code_iter, (len(title_bytes), len(title_bytes)))
+    for match in _INLINE.finditer(title_bytes):
+        m_start, m_end = match.span(1)
+        while c_end <= m_start:
+            c_start, c_end = next(code_iter, (len(title_bytes), len(title_bytes)))
+        if c_start <= m_start < c_end:
+            continue
+        if m_start > pos:
+            out.append(_literal_with_code(title_bytes[pos:m_start].decode("utf-8"), unwrap_bold=True))
+        out.append(_badge(match[2], match[3].decode("utf-8").strip(), already_bold=True))
+        pos = m_end
+    if pos < len(title_bytes):
+        out.append(_literal_with_code(title_bytes[pos:].decode("utf-8"), unwrap_bold=True))
+    return "".join(out)
 
 
 def _rewrite_semantic_markup(text: str) -> str:
@@ -329,17 +387,20 @@ def _rewrite_semantic_markup(text: str) -> str:
                 if title:
                     title_start = header.start(2)
                     title_end = title_start + len(title)
-                    clean_title = _literal_with_code(title.decode("utf-8"), unwrap_bold=True)
+                    clean_title = _rewrite_callout_title(title)
                     edits.append((start, title_end, f"> {icon} **{clean_title}**".encode()))
                     bold_ranges.append((title_start, title_end))
+                    protected.append((start, title_end))
                 else:
                     edits.append((start, header.end(), f"> {icon} **{default_title}**".encode()))
+                    protected.append((start, header.end()))
 
     bold_ranges.sort()
     # Store sorted start offsets with their outermost end for nested strong spans.
     bold_ends = []
     for _, end in bold_ranges:
         bold_ends.append(max(end, bold_ends[-1]) if bold_ends else end)
+    protected = _merge_spans(protected)
     code = iter(protected)
     code_start, code_end = next(code, (len(source), len(source)))
     for match in _INLINE.finditer(source):

@@ -124,3 +124,27 @@ test('bold, italic and code render inside semantic badges and callout titles', (
     assert.match(html, /<span class="rich-badge rich-ok"><strong>46\/46 PASS<\/strong> и <code>1548867<\/code> <em>ок<\/em><\/span>/);
     assert.doesNotMatch(html, /\*\*46\/46|\*\*MVP/);
 });
+
+test('semantic badges and bars render inside callout titles, lists and tables without XSS', () => {
+    const ownerRepro = '> [!warn] Заявление № `384989` (Seedon Orchestra) — статус :warn[**«Подготовка голосования»**]\n> - Пункт :ok[`code`] и :info[_text_]\n> | Поле | Статус |\n> | --- | --- |\n> | Голос | :warn[**«Подготовка голосования»**] |';
+    const html = render(ownerRepro);
+    assert.match(
+        html,
+        /<div class="rich-callout-title"><span aria-hidden="true">!<\/span> Заявление № <code>384989<\/code> \(Seedon Orchestra\) — статус <span class="rich-badge rich-warn"><strong>«Подготовка голосования»<\/strong><\/span><\/div>/,
+    );
+    assert.doesNotMatch(html, /:warn\[/);
+    assert.match(html, /<span class="rich-badge rich-ok"><code>code<\/code><\/span>/);
+    assert.match(html, /<span class="rich-badge rich-info"><em>text<\/em><\/span>/);
+    assert.match(html, /<td><span class="rich-badge rich-warn"><strong>«Подготовка голосования»<\/strong><\/span><\/td>/);
+
+    const mixedTitle = render('> [!info] Итог :ok[`PASS`] · :bar[64.5% | 7d] · `:warn[raw]` · \\:err[escaped]\n> Тело');
+    assert.match(mixedTitle, /<span class="rich-badge rich-ok"><code>PASS<\/code><\/span>/);
+    assert.match(mixedTitle, /<span class="rich-bar rich-warn"><progress max="100" value="64\.5" aria-hidden="true"><\/progress><span>64\.5% · 7d<\/span><\/span>/);
+    assert.match(mixedTitle, /<code>:warn\[raw\]<\/code>/);
+    assert.ok(mixedTitle.includes(':err[escaped]'), mixedTitle);
+    assert.doesNotMatch(mixedTitle, /rich-badge rich-err/);
+
+    const xssTitle = render('> [!warn] Статус :warn[<img src=x onerror=alert(1)>]\n> Тело');
+    assert.doesNotMatch(xssTitle, /<img\b/);
+    assert.match(xssTitle, /<span class="rich-badge rich-warn">&lt;img src=x onerror=alert\(1\)&gt;<\/span>/);
+});
