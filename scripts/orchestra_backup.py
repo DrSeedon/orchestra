@@ -385,11 +385,14 @@ def _make_daily_backup(db_path: Path, directory: Path) -> tuple[Path, Path]:
             target.execute("PRAGMA locking_mode=EXCLUSIVE")
             target.execute("PRAGMA temp_store=MEMORY")
 
-            def _backup_progress(_status: int, _remaining: int, _total: int) -> None:
-                if _TERMINATING:
-                    raise SystemExit(143)
-
-            source.backup(target, pages=16384, sleep=0.05, progress=_backup_progress)
+            # Copy the entire WAL MVCC snapshot in one pass (pages=-1): chunked
+            # sqlite3_backup_step(pages > 0) restarts from page 0 whenever another
+            # connection commits between chunks, livelocking on live WAL databases.
+            if _TERMINATING:
+                raise SystemExit(143)
+            source.backup(target, pages=-1)
+            if _TERMINATING:
+                raise SystemExit(143)
         finally:
             _ACTIVE_SQLITE_CONNS.discard(target)
             _ACTIVE_SQLITE_CONNS.discard(source)
@@ -408,7 +411,7 @@ def _make_daily_backup(db_path: Path, directory: Path) -> tuple[Path, Path]:
             raise RuntimeError(f"SQLite backup integrity_check failed: {integrity}")
 
         _run([
-            "zstd", "-q", "-T1", "-1", "-f", "-o",
+            "zstd", "-q", "-T2", "-1", "-f", "-o",
             str(compressed_path), str(raw_path),
         ])
         manifest = {
