@@ -159,7 +159,7 @@ def test_factory_keeps_effort_and_policy_context():
     assert (backend._pipeline, backend._role) == ("default", "worker")
 
 
-@pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"])
+@pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle"])
 @pytest.mark.parametrize("model,expected", [
     ("hub-gemini-4-neon", "high"), ("hub-gemini-4-hydrogen", "high"),
 ])

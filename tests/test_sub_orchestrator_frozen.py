@@ -10,7 +10,7 @@ def test_other_roles_cannot_spawn_a_sub_orchestrator(parent):
 
 
 def test_ordinary_roles_are_still_spawnable():
-    for child in ("worker", "full-cycle", "specialist"):
+    for child in ("worker", "full-cycle"):
         validate_spawn("default", "orchestrator", child)
         validate_spawn("default", "full-cycle", child)
 

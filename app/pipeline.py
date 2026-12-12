@@ -539,6 +539,25 @@ def _merge_list(default_val: AllOrList, role_val: AllOrList | None) -> AllOrList
     return sorted(set(default_val) | set(role_val))
 
 
+# Retired roles mapped to their active replacement for read/resume/prompt/effort/skill
+# backward compatibility of existing persisted sessions (e.g. live/archived role='specialist'
+# rows in data/orchestra.db). Spawn validation (`validate_spawn`) still checks `pipeline.roles`
+# directly and rejects creating new sessions with any retired role.
+RETIRED_ROLE_FALLBACKS: dict[str, str] = {
+    "specialist": "worker",
+}
+
+
+def _effective_role_name(pipeline: PipelineConfig, role: str) -> str:
+    """Resolve an active role name, falling back for retired roles in `RETIRED_ROLE_FALLBACKS`."""
+    if role in pipeline.roles:
+        return role
+    fallback = RETIRED_ROLE_FALLBACKS.get(role)
+    if fallback and fallback in pipeline.roles:
+        return fallback
+    return role
+
+
 def resolve_role(pipeline: PipelineConfig, role: str) -> ResolvedRole:
     """Слить роль с defaults в :class:`ResolvedRole` (все поля заполнены).
 
@@ -546,14 +565,15 @@ def resolve_role(pipeline: PipelineConfig, role: str) -> ResolvedRole:
     mcp_servers) — union с поглощением ``"all"``. ``prompt_layers`` — по kind роли
     с подстановкой ``{role}``.
 
-    :raises KeyError: если ``role`` нет в ``pipeline.roles`` (ловит вызывающий).
+    :raises KeyError: если ``role`` нет в ``pipeline.roles`` (и нет fallback-замены).
     """
-    spec = pipeline.roles[role]
+    effective = _effective_role_name(pipeline, role)
+    spec = pipeline.roles[effective]
     d = pipeline.defaults
     layers_tmpl = (d.prompt_layers.orchestrator if spec.kind == "orchestrator"
                    else d.prompt_layers.worker)
     return ResolvedRole(
-        name=role, pipeline=pipeline.name, kind=spec.kind, label=spec.label,
+        name=effective, pipeline=pipeline.name, kind=spec.kind, label=spec.label,
         order=spec.order, can_spawn=spec.can_spawn,
         allow_unrouted_workers=spec.allow_unrouted_workers,
         modules=spec.modules, disabled_tools=spec.disabled_tools,
@@ -566,7 +586,7 @@ def resolve_role(pipeline: PipelineConfig, role: str) -> ResolvedRole:
         docs_scaffold=_merge_scalar(d.docs_scaffold, spec.docs_scaffold),
         docs_dir=spec.docs_dir, tg=spec.tg,
         when=spec.when, not_for=spec.not_for, description=spec.description,
-        prompt_layers=[p.replace("{role}", role) for p in layers_tmpl],
+        prompt_layers=[p.replace("{role}", effective) for p in layers_tmpl],
     )
 
 
@@ -610,9 +630,10 @@ def resolve_effort(effort: EffortSpec | None, model: str, runtime: str) -> str |
 
 
 def get_role(pipeline_name: str, role: str) -> ResolvedRole | None:
-    """Загрузить пайплайн и резолвнуть роль. None, если роли нет в манифесте."""
+    """Загрузить пайплайн и резолвнуть роль. None, если роли (и fallback-замены) нет в манифесте."""
     cfg = load_pipeline(pipeline_name)
-    return resolve_role(cfg, role) if role in cfg.roles else None
+    effective = _effective_role_name(cfg, role)
+    return resolve_role(cfg, effective) if effective in cfg.roles else None
 
 
 def known_roles(pipeline_name: str) -> list[str]:

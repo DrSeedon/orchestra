@@ -11,11 +11,11 @@ def test_operational_orchestrator_roles_discover_vps_deploy_skill(role):
     assert "vps-deploy" in pipeline.get_role("default", role).skills
 
 
-def test_non_operational_specialist_does_not_receive_vps_deploy_skill():
-    assert "vps-deploy" not in pipeline.get_role("default", "specialist").skills
+def test_non_operational_worker_does_not_receive_vps_deploy_skill():
+    assert "vps-deploy" not in pipeline.get_role("default", "worker").skills
 
 
-@pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"])
+@pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle"])
 def test_private_host_skills_excluded_from_public_default_pipeline(role):
     role_skills = set(pipeline.get_role("default", role).skills)
     assert "laptop-access" not in role_skills

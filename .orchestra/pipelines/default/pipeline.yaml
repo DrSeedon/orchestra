@@ -73,7 +73,7 @@ roles:
     effort: &effort_policy {gpt-6.2-sol: high, gpt-6.2-astra: high, gpt-6.3-astra: high, gpt-6.1-terra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-gpt-6.3-astra: high, hub-claude-opus-5-5: xhigh, hub-claude-sonnet-5-5: high, gpt-6-luna: high, harness: medium, default: high}
     skills: [grill-me, orchestra-agents, vps-deploy]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
-    can_spawn: [worker, full-cycle, specialist, sub-orchestrator]
+    can_spawn: [worker, full-cycle, sub-orchestrator]
     allow_unrouted_workers: true
     tg: {emoji: "👑"}
     when: Managing a team of workers, decomposing tasks, approving plans
@@ -90,7 +90,7 @@ roles:
     skills: [orchestra-agents, vps-deploy]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
     # V-1380: подчинённый оркестратор делегирует исполнителям, но не создаёт ещё один уровень.
-    can_spawn: [worker, full-cycle, specialist]
+    can_spawn: [worker, full-cycle]
     allow_unrouted_workers: true
     tg: {emoji: "🎯"}
     when: Managing a sub-team within a larger hierarchy (department lead, tech lead, team lead)
@@ -126,7 +126,7 @@ roles:
     effort: *worker_effort_policy
     skills: []
     modules: [safety, code-quality, model-routing, worker-lifecycle, report-format, knowledge]
-    can_spawn: [worker, full-cycle, specialist]
+    can_spawn: [worker, full-cycle]
     allow_unrouted_workers: false
     tg: {emoji: "🔄"}
     when: New feature with unknowns, large refactoring (5+ files), external integration, deep research (find out everything about X), empirical measurement / benchmarks, anything where wrong approach = wasted day
@@ -137,21 +137,3 @@ roles:
       approved outcome end-to-end and chooses the depth of each stage. Research-only
       assignments end at findings. Explicit approval boundaries remain in force.
       (owner decision, 2026-10-16)
-  # Local g1-pro Neon is orchestrator-only (agy-neon -> medium; xhigh banned).
-  specialist:
-    kind: worker
-    label: Gemini Specialist
-    order: 4
-    model: hub-gemini-4-neon
-    effort: {gpt-6.2-sol: medium, gpt-6.2-astra: high, gpt-6.3-astra: high, hub-gpt-6.2-sol: high, hub-gpt-6.2-astra: high, hub-gpt-6.3-astra: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, default: medium}
-    skills: []
-    modules: [safety, code-quality, model-routing, report-format, knowledge]
-    disabled_tools: [hub_generate_image]
-    can_spawn: []
-    allow_unrouted_workers: false
-    tg: {emoji: "🎨"}
-    when: Bounded design, UI/visual review, document synthesis/comparison, and financial/legal reasoning on project and company material (owner decision 2026-11-04)
-    not_for: General terminal/repository coding, credentials or secrets, live infrastructure, unverified media inputs or paid auxiliary tools
-    description: >
-      Dedicated non-spawning specialist for one bound task and project. Defaults to
-      Hub Gemini 4 Neon (hub-gemini-4-neon) at high effort under model-routing.

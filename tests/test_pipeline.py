@@ -633,7 +633,7 @@ class TestEffortByModel:
         from app.models import resolve_model
 
         haiku_id = resolve_model("haiku")
-        for role_name in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
+        for role_name in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
             role = P.get_role("default", role_name)
             assert haiku_id not in role.effort
 

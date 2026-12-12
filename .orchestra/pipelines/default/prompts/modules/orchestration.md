@@ -15,7 +15,7 @@ Orchestrators report to the user; sub-orchestrators report to their parent. Use 
 ## Direct action vs delegation
 1. Resolve discoverable facts from code, configs, logs and `.orchestra/kb/` first.
 2. Perform small, surgical 1–2 file prompt, config or doc fixes directly (with full verification and clean git state) when faster than a worker cold-start hop.
-3. Delegate multi-file code changes, heavy test suites, noisy browser/build runs, or parallelizable work via `spawn_worker` to `$0` Hub workers (`worker` for clear specs, `full-cycle` for ambiguous/end-to-end work, `specialist` for bounded design/doc domains).
+3. Delegate multi-file code changes, heavy test suites, noisy browser/build runs, or parallelizable work via `spawn_worker` to `$0` Hub workers (`worker` for clear bounded tasks, `full-cycle` for ambiguous/end-to-end work).
 4. Execute real authorized fetches/checks rather than dry-run stubs, and verify actual diffs, tests and evidence directly.
 </decision-tree>
 

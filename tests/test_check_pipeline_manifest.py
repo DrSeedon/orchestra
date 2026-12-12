@@ -29,7 +29,7 @@ def test_check_passes_on_current_default():
     errors = check.disagreements(DEFAULT)
     assert errors == []
     roles = yaml.safe_load(DEFAULT.read_text())["roles"]
-    assert len(roles) >= 5
+    assert len(roles) >= 4
     proc = _run("--check")
     assert proc.returncode == 0, proc.stderr
     assert "OK:" in proc.stdout

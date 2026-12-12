@@ -14,7 +14,7 @@ action vs admitted worker delegation) defined in the shared orchestration module
 On Gemini Neon orchestrators (`agy-neon`, `medium` effort, orchestrator-only; `xhigh` banned):
 never execute long chains (> 5 sequential tool calls), scraping/parsing sweeps, or headless browser/CDP
 checks yourself — delegate multi-step execution and verification to Hub workers (`hubsol` / `hubneon` / `hubhydrogen` / `hubastra`).
-For Hub Gemini workers and specialists, prefer `hubneon` (`high` effort) as the primary Hub Gemini route; local VPS OAuth Neon remains orchestrator-only.
+For Hub Gemini workers, prefer `hubneon` (`high` effort) as the primary Hub Gemini route; local VPS OAuth Neon remains orchestrator-only.
 </decision-tree>
 
 <tools>
