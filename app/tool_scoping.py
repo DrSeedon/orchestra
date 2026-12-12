@@ -8,6 +8,7 @@ import re
 # have `can_spawn: []`, so they have nobody to manage: every schema here was pure harness tax
 # (tool definitions resent on each request) and an invitation to act outside their task.
 _ORCHESTRATOR_ONLY_TOOLS = frozenset({
+    "workflow_run",
     "list_orchestrators", "spawn_worker", "retry_initial_delivery", "change_worker_model",
     "compact_worker", "merge_worker", "resolve_merge_operation", "switch_worker_branch",
     "set_worker_owned_dirs", "bind_worker_task", "kill_worker", "stop_worker",
@@ -17,6 +18,7 @@ _ORCHESTRATOR_ONLY_TOOLS = frozenset({
 
 
 NARROW_TOOL_ROLES = frozenset({"reader", "reviewer"})
+WORKFLOW_ROLES = frozenset({"orchestrator", "sub-orchestrator", "full-cycle"})
 NON_SPAWNING_WORKER_ROLES = frozenset({"worker", "specialist", "implementer", "reducer"})
 
 

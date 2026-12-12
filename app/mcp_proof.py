@@ -32,6 +32,8 @@ PROOF_ENV = "ORCHESTRA_MCP_PROOF"
 PROOF_HEADER = "x-orchestra-mcp-proof"
 ACP_MCP_TOKEN_HEADER = "x-orchestra-acp-mcp-token"
 ACP_MCP_TOKEN_ENV = "ORCHESTRA_ACP_MCP_TOKEN"
+WORKFLOW_ID_HEADER = "x-orchestra-workflow-run-id"
+WORKFLOW_TOKEN_HEADER = "x-orchestra-workflow-token"
 ORCHESTRA_ORCHESTRATOR = "Orchestra-orchestrator"
 ORCHESTRA_SCOPE = str(Path(__file__).resolve().parents[1])
 
@@ -73,6 +75,13 @@ def check_mcp_proof(session_id: str, presented: str) -> bool:
     if not expected or not got or len(expected) != len(got):
         return False
     return hmac.compare_digest(expected, got)
+
+
+def issue_workflow_token(run_id: str, parent_session_id: str) -> str:
+    secret = os.environ.get("INTERNAL_TOKEN", "")
+    if not secret or not run_id or not parent_session_id:
+        return ""
+    return hmac.new(secret.encode(), f"wf-run:{run_id}:{parent_session_id}".encode(), hashlib.sha256).hexdigest()
 
 
 def orchestrator_principal(request: Request) -> str:

@@ -71,7 +71,7 @@ roles:
     # Ручной выбор Astra владельцем оставляет ступень для оркестраторского промпта;
     # агентские вызовы блокируются централизованным model gate.
     effort: &effort_policy {gpt-6.2-sol: high, gpt-6.2-astra: high, gpt-6.3-astra: high, gpt-6.1-terra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-gpt-6.3-astra: high, hub-claude-opus-5-5: xhigh, hub-claude-sonnet-5-5: high, gpt-6-luna: high, harness: medium, default: high}
-    skills: [grill-me, orchestra-agents, vps-deploy]
+    skills: [grill-me, orchestra-agents, vps-deploy, orchestra-workflow]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
     can_spawn: [worker, full-cycle, sub-orchestrator]
     allow_unrouted_workers: true
@@ -87,7 +87,7 @@ roles:
     order: 1
     model: antigravity/gemini-4-neon-medium
     effort: *effort_policy
-    skills: [orchestra-agents, vps-deploy]
+    skills: [orchestra-agents, vps-deploy, orchestra-workflow]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
     # V-1380: подчинённый оркестратор делегирует исполнителям, но не создаёт ещё один уровень.
     can_spawn: [worker, full-cycle]
@@ -124,7 +124,7 @@ roles:
     # переводил его на high по чужим бенчмаркам короче наших сессий. У Sol и Astra ступени
     # свои (#214, #373).
     effort: *worker_effort_policy
-    skills: []
+    skills: [orchestra-workflow]
     modules: [safety, code-quality, model-routing, worker-lifecycle, report-format, knowledge]
     can_spawn: [worker, full-cycle]
     allow_unrouted_workers: false

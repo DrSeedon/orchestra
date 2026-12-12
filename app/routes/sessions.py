@@ -263,6 +263,7 @@ def _unlanded_work(session, worktree_path: str) -> dict:
 
 
 class CreateSessionRequest(BaseModel):
+    keep_branch: bool = False
     name: str
     cwd: str
     model: str = "hub-gpt-6.2-sol"
@@ -573,6 +574,22 @@ async def update_session_checklist(name: str, req: ChecklistUpdateRequest, reque
 
 @router.post("/api/sessions", status_code=201)
 async def create_session(req: CreateSessionRequest, request: Request = None):
+    if _workflow(request):
+        from app.routes.workflows import spawn
+        return await spawn(req, request, _create_session)
+    return await _create_session(req, request)
+
+
+def _workflow(request):
+    run = getattr(getattr(request, "state", None), "workflow_run", None)
+    return run if isinstance(run, dict) else None
+
+
+def _wrong_workflow_target(request, session_id):
+    return _workflow(request) and session_id != request.state.workflow_worker["session_id"]
+
+
+async def _create_session(req: CreateSessionRequest, request: Request = None):
     from app.routes.system import _is_safe_path
     if (req.task_id or "").strip() and (req.auto_task_title or "").strip():
         return JSONResponse(
@@ -597,6 +614,8 @@ async def create_session(req: CreateSessionRequest, request: Request = None):
     scope = req.scope or req.cwd
     try:
         create_kwargs: dict[str, Any] = {}
+        if run := _workflow(request):
+            create_kwargs["parent_id"] = run["parent_session_id"]
         if req.standalone:
             create_kwargs["standalone"] = True
         if req.effort is not None:
@@ -635,6 +654,9 @@ async def create_session(req: CreateSessionRequest, request: Request = None):
             model_policy_override_reason=req.model_policy_override_reason,
             model_reason=req.model_reason,
         )
+        if run:
+            from app.workflow_runs import register
+            register(run, session, req)
         if req.initial_delivery_id:
             from app import initial_deliveries
             initial_deliveries.record_spawn_intent(
@@ -747,6 +769,8 @@ async def get_session(name: str, scope: str, request: Request = None):
     if error_response is not None:
         return error_response
     found = manager.get_by_name(name, resolved_scope)
+    if _wrong_workflow_target(request, found.id if found else None):
+        return JSONResponse({"error": "workflow target changed"}, status_code=403)
     if not found:
         return JSONResponse({"error": "not found"}, status_code=404)
     # detached: raw DB row keeps legacy response shape (richer than to_dict)
@@ -765,10 +789,15 @@ async def accept_initial_delivery(name: str, req: InitialDeliveryRequest, reques
 
     from app import initial_deliveries
     from app.antigravity_acp import is_consumer_model
+    run = _workflow(request)
+    if _wrong_workflow_target(request, found.id):
+        return JSONResponse({"error": "workflow target changed"}, status_code=403)
     if is_consumer_model(found.model) and not found.is_orchestrator:
         from app.mcp_proof import check_mcp_proof
         source_id = request.headers.get("x-orchestra-session-id", "") if request is not None else ""
         proof = request.headers.get("x-orchestra-mcp-proof", "") if request is not None else ""
+        if run:
+            source_id = run["parent_session_id"]
         source = get_session_row(source_id) if source_id else None
         target = get_session_row(found.id)
         direct_parent = bool(target and source and (
@@ -776,7 +805,7 @@ async def accept_initial_delivery(name: str, req: InitialDeliveryRequest, reques
             else source["name"] == target.get("parent_name")))
         if not (direct_parent and source.get("is_orchestrator") and source.get("status") not in {"archived", "closed"}
                 and source["scope"] == req.scope and source["name"] == req.sender
-                and check_mcp_proof(source_id, proof)):
+                and (run or check_mcp_proof(source_id, proof))):
             return JSONResponse({"error": "antigravity_parent_assignment_proof_required"}, status_code=403)
 
     try:
@@ -965,6 +994,8 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
     limit = min(limit, 1000)
     import json
     session_id = manager.get_session_id(name, scope)
+    if _wrong_workflow_target(request, session_id):
+        return JSONResponse({"error": "workflow target changed"}, status_code=403)
     if not session_id:
         return JSONResponse({"error": "not found"}, status_code=404)
     stored = get_session_row(session_id)
@@ -998,6 +1029,9 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
     async def event_generator():
         from app.db import _conn
         from app.live_broker import STREAM_CLOSE, broker, coalesce
+        run = _workflow(request)
+        delivery_id = request.query_params.get("delivery_id") if run else None
+        previous = None
         last_id = after_id
         c = _conn()
         q = broker.subscribe(session_id)  # session_id == manager.get_session_id == session.id
@@ -1056,6 +1090,23 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
                     if _hidden_for_client(log):
                         continue
                     yield f"data: {json.dumps(with_status(log))}\n\n"
+                if run:
+                    from app.routes.workflows import receipt
+                    from app.workflow_runs import active
+                    try:
+                        active(run["run_id"])
+                        if delivery_id:
+                            if not previous or previous["delivery_state"] != "SUBMITTED":
+                                payload = receipt(run, delivery_id, session_id)
+                            else:
+                                payload = previous
+                            state = with_status({"type": "__delivery", "delivery_state": payload["delivery_state"],
+                                                 "user_log_id": payload["user_log_id"]})
+                            if state != previous:
+                                yield f"data: {json.dumps(state)}\n\n"
+                                previous = state
+                    except (ValueError, KeyError, OSError):
+                        return
                 # 3) short poll while active (partials follow quickly), back off when idle
                 await asyncio.sleep(0.1 if (logs or drained) else 0.5)
         finally:
@@ -1151,6 +1202,8 @@ async def get_session_logs(name: str, request: Request, scope: str,
         if error_response is not None:
             return error_response
         session_id = manager.get_session_id(name, resolved_scope)
+        if _wrong_workflow_target(request, session_id):
+            return JSONResponse({"error": "workflow target changed"}, status_code=403)
         if not session_id:
             return JSONResponse({"error": "not found"}, status_code=404)
 
@@ -1335,6 +1388,9 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
 
             source_id = (request.headers.get("x-orchestra-session-id", "")
                          if request is not None else "").strip()
+            run = _workflow(request)
+            if run:
+                source_id = run["parent_session_id"]
             proof = (request.headers.get("x-orchestra-mcp-proof", "")
                      if request is not None else "")
             source = get_session_row(source_id) if source_id else None
@@ -1342,7 +1398,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 request is not None
                 and validate_session(request.cookies.get("session", ""))
             )
-            if not operator and request is not None and not is_auth_enabled():
+            if not run and not operator and request is not None and not is_auth_enabled():
                 _client_host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
                 _is_local_browser = (
                     _client_host in {"127.0.0.1", "::1", "localhost"}
@@ -1361,7 +1417,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
             if operator:
                 source_id = ""
                 source = None
-            elif not source or not check_mcp_proof(source_id, proof):
+            elif not source or not (run or check_mcp_proof(source_id, proof)):
                 return keyed_auth_required(
                     "keyed delivery requires a valid MCP proof", include_ok=True,
                 )
@@ -1394,6 +1450,8 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 f"operator:{os.environ.get('DASHBOARD_USER', '')}"
                 if operator else f"mcp:{source_id}"
             )
+            if run:
+                source_principal = f"workflow:{run['run_id']}"
             source_name = source["name"] if source else ""
             source_scope = source["scope"] if source else req.scope
             source_task_id = (source.get("task_id") or "") if source else ""
@@ -1475,6 +1533,8 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
             target = manager.get_by_name(name, req.scope)
             if not exact_active:
                 target = None
+            if _wrong_workflow_target(request, target.id if target else None):
+                return JSONResponse({"error": "workflow target changed"}, status_code=403)
             if target is None:
                 candidates = [
                     row for row in get_all_sessions(include_archived=True)
@@ -2125,6 +2185,8 @@ async def get_message_delivery_status(delivery_id: str, request: Request = None)
 
     if request is None:
         return keyed_auth_required()
+    if _workflow(request):
+        return request.state.workflow_receipt
     if validate_session(request.cookies.get("session", "")):
         try:
             row = message_deliveries._row(message_deliveries._validate_id(delivery_id))
@@ -2375,6 +2437,8 @@ async def stop_session(name: str, req: ScopeRequest, request: Request = None):
     if error_response is not None:
         return error_response
     found = manager.get_by_name(name, resolved_scope)
+    if _wrong_workflow_target(request, found.id if found else None):
+        return JSONResponse({"error": "workflow target changed"}, status_code=403)
     if not found or not found.loaded:
         return JSONResponse({"error": "agent not running"}, status_code=404)
     await manager.stop_worker(found.id)
@@ -2714,18 +2778,28 @@ async def rename_session(name: str, req: dict):
 
 @router.delete("/api/sessions/{name}")
 async def delete_session(name: str, scope: str, force: bool = False, request: Request = None):
+    if _workflow(request):
+        from app.workflow_sdk import clean_wip
+        if force or not clean_wip(await session_wip(name, scope)):
+            return JSONResponse({"error": "workflow worker has work or unknown WIP"}, status_code=403)
     resolved_scope, error_response = await asyncio.to_thread(
         _resolve_authorized_scope, request, scope,
     )
     if error_response is not None:
         return error_response
-    scope = resolved_scope
+    expected_id = request.state.workflow_worker["session_id"] if _workflow(request) else None
+    return await archive_session_checked(name, resolved_scope, force, expected_id)
+
+
+async def archive_session_checked(name: str, scope: str, force: bool, expected_id: str | None):
     started = time.monotonic()
     try:
         found = manager.get_by_name(name, scope)
         if not found:
             return JSONResponse({"error": "not found"}, status_code=404)
         sid = found.id
+        if expected_id and sid != expected_id:
+            return JSONResponse({"error": "workflow target changed"}, status_code=403)
         if not force:
             if found.loaded and found.status.value == "running":
                 return JSONResponse({"error": "worker is running — stop first (or force=true)"}, status_code=400)
@@ -4383,8 +4457,10 @@ async def switch_branch(name: str, req: dict):
 
 
 @router.get("/api/sessions/{name}/wip")
-async def session_wip(name: str, scope: str = "", base_ref: str = ""):
+async def session_wip(name: str, scope: str = "", base_ref: str = "", request: Request = None):
     found = manager.get_by_name(name, scope)
+    if _wrong_workflow_target(request, found.id if found else None):
+        return JSONResponse({"error": "workflow target changed"}, status_code=403)
     if not found:
         return JSONResponse({"error": "not found"}, status_code=404)
     worktree_path = found.worktree_path

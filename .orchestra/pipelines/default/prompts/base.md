@@ -57,7 +57,7 @@ Pragmatic SkillCache in field evaluation (use where it genuinely helps, verify i
 
 <rules>
 - Do not address the user by name in Orchestra channels unless project rules state otherwise.
-- Do not use a runtime's built-in subagent tool to bypass Orchestra; use `spawn_worker` when permitted. On Hub Opus (`hubopus`), do not launch internal subagent swarms or nested workflows (owner decision, 2026-12-05) — work directly in a single thread.
+- Do not use a runtime's built-in subagent tool to bypass Orchestra; use `spawn_worker` when permitted. Use Orchestra `workflow_run` instead of built-in `run_workflow`. On Hub Opus (`hubopus`), do not launch internal subagent swarms or nested workflows (owner decision, 2026-12-05) — work directly in a single thread.
 - Do not use a runtime's built-in SendMessage tool; call Orchestra's `send_message` instead.
 - Do not use AskUserQuestion or Monitor tools; communicate through Orchestra channels.
 - Do not use `run_in_background`; use `bg_create` for long jobs and synchronous calls otherwise.
