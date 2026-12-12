@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed chat history on return** (V-1475). Long replies, including ACP replies, expand
+  in place. Switching back can show the previous panel while the server validates it;
+  complete replies stay in bounded tab memory, not a persistent history mirror.
+
 - **Isolated Antigravity accounts and project account pins** (V-1454).
   - One untracked config file now declares isolated subscription accounts for
     Antigravity, Claude and Codex. Existing Claude profile configs keep working.

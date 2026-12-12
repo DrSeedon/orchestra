@@ -393,8 +393,11 @@ function _sendFilesResultInfo(content, fallbackCount = 0) {
     return {hasError, count: Math.max(0, count)};
 }
 
-function _attachTruncNotice(node, row, type, ts) {
+const _chatDetailReads = new Map();
+
+function _attachTruncNotice(node, row, type, ts, segment = null) {
     const shown = new TextEncoder().encode(row.content || '').length;
+    if (type === 'text' && !(row.trunc > shown)) return;
     const notice = document.createElement('div');
     notice.className = 'trunc-notice';
     const text = document.createElement('span');
@@ -404,20 +407,65 @@ function _attachTruncNotice(node, row, type, ts) {
     btn.className = 'trunc-load';
     btn.textContent = T('load full');
     btn.addEventListener('click', async () => {
+        const chat = $('#chat');
+        if (!chat?.contains(node) || chat.inert || btn.disabled) return;
+        const generation = _chatLoadGeneration;
+        const agent = selectedAgent, scope = currentScope, sessionId = _chatSessionId;
+        const signal = _chatLoadController?.signal;
+        const key = JSON.stringify([generation, scope, agent, sessionId, row.id, type]);
         btn.disabled = true;
         btn.textContent = T('loading…');
-        let full;
-        try {
-            full = await api(`/api/logs/${row.id}`);
-        } catch (e) {
-            // Молчать нельзя: юзер нажал и должен увидеть, что именно не вышло.
+        const reset = () => {
+            _chatDetailReads.delete(key);
             btn.disabled = false;
-            btn.textContent = T('failed ({name}) — try again', {name: e.name});
-            return;
+            btn.textContent = T('load full');
+        };
+        signal?.addEventListener('abort', reset, {once: true});
+        let pending = _chatDetailReads.get(key);
+        if (!pending) {
+            pending = api(`/api/logs/${row.id}`, {signal, cache: 'no-store'});
+            _chatDetailReads.set(key, pending);
         }
-        // Рисуем заново той же функцией, что и всё остальное: одна отрисовка на все случаи.
-        addChatEntry(type, full.content, ts, node, {...full, trunc: 0});
-        node.remove();
+        try {
+            const full = await pending;
+            if (signal?.aborted || !_chatLoadIsCurrent(generation, agent, scope)
+                || _chatSessionId !== sessionId || chat !== $('#chat') || !chat.contains(node)
+                || !node.contains(btn) || chat.inert) return;
+            if (full?.id !== row.id || full.type !== type || typeof full.content !== 'string'
+                || full.session_id !== (row.session_id || sessionId)
+                || (sessionId && full.session_id !== sessionId)) throw new TypeError('Wrong chat detail');
+            if (type === 'text') {
+                if (_chatNodeLogId(node) !== row.id || !_chatMatchesPrefix(row, full.content)) {
+                    throw new TypeError('Changed chat detail');
+                }
+                const body = document.createElement('div');
+                body.innerHTML = renderRichMarkdown(full.content);
+                renderImages(body, full.content);
+                addCopyBtn(body, full.content);
+                const stamp = node.querySelector(':scope > .chat-time');
+                const top = chat.scrollTop;
+                node.replaceChildren(...body.childNodes, ...(stamp ? [stamp] : []));
+                if (segment) segment.content = full.content;
+                chat.scrollTop = top;
+                _atBottomCache = null;
+                _chatFollow = _chatFollow && _chatAtBottom(chat);
+                _rememberChatBody(chat._snapshot, full);
+                _recomputeChatTimelineFinals();
+                _scheduleChatTimelineHeights();
+            } else {
+                const before = node.previousSibling;
+                addChatEntry(type, full.content, ts, node, {...full, id: null, trunc: 0});
+                if (node.previousSibling === before) throw new TypeError('Unchanged detail');
+                _stampChatLogNode(node.previousSibling, full);
+                node.remove();
+            }
+        } catch (e) {
+            if (!signal?.aborted) btn.textContent = T('failed ({name}) — try again', {name: e.name});
+        } finally {
+            signal?.removeEventListener('abort', reset);
+            _chatDetailReads.delete(key);
+            if (!signal?.aborted) btn.disabled = false;
+        }
     });
     notice.append(text, btn);
     node.appendChild(notice);
@@ -463,7 +511,7 @@ function _prevVisibleChatNode(el) {
 
 function _captureChatReadFrontier(options = {}) {
     if (scrollAfterLoad || _pendingChatRestore) return;
-    if ($('#chat')?.dataset?.offlineSnapshot === '1') return;
+    if ($('#chat')?.dataset?.offlineSnapshot === '1' || $('#chat')?.inert) return;
     const forceWhenHiding = Boolean(options && options.forceWhenHiding);
     if (!_chatIsDocumentVisible() && !(forceWhenHiding && _chatDocumentWasVisible)) return;
     const chat = $('#chat');
@@ -592,6 +640,9 @@ function _pinChatBottom(chat) {
 const MAX_CHAT_NODES_DETACHED = 300;
 function _trimChatNodes(chat) {
     if (!chat || _replayingHistory) return;
+    if (chat.children.length > (_chatFollow ? _chatTrimLimit : Math.max(MAX_CHAT_NODES_DETACHED, _chatTrimLimit))) {
+        chat._trimmed = true;
+    }
     if (_chatFollow) {
         while (chat.children.length > _chatTrimLimit) chat.removeChild(chat.firstChild);
         return;
@@ -607,7 +658,7 @@ function _collapseLoadedArchiveAtBottom(chat) {
     _trimChatNodes(chat);
 }
 function _keepPinnedIfFollowing() {
-    if (!_chatFollow || _followPinRaf || !_chatIsDocumentVisible()) return;
+    if (!_chatFollow || _followPinRaf || !_chatIsDocumentVisible() || $('#chat')?.inert) return;
     _followPinRaf = requestAnimationFrame(() => {
         _followPinRaf = null;
         const chat = $('#chat');
@@ -633,6 +684,7 @@ function _scrollChatToBottom(behavior = 'auto') {
 }
 
 let _chatTimelineObserver = null;
+let _chatTimelineController = null;
 let _chatAnswersOnly = false;
 let _chatTimelineSizeObserver = null;
 let _chatTimelineHeightRaf = 0;
@@ -741,6 +793,7 @@ function _chatTimelineKind(type, node) {
 }
 
 function _chatTimelineText(node) {
+    if (node.textContent.length > 512 && !node.querySelector('.trunc-notice')) return node.textContent.trim();
     const copy = node.cloneNode(true);
     copy.querySelectorAll('.chat-time, .copy-btn, .typing-cursor, .trunc-notice').forEach(el => el.remove());
     return copy.textContent.trim();
@@ -839,7 +892,9 @@ function _tagChatTimelineNode(node, type, ts) {
     let time = '';
     if (ts) {
         const date = new Date(ts);
-        if (!Number.isNaN(date.getTime())) time = `, ${_formatChatTime(date)}`;
+        if (!Number.isNaN(date.getTime()) && typeof _formatChatTime === 'function') {
+            time = `, ${_formatChatTime(date)}`;
+        }
     }
     node.dataset.chatTimelineType = type;
     if (_isChatTimelineAgentText(node)) node.dataset.chatAnswer = '1';
@@ -923,7 +978,7 @@ function _syncChatTimelineViewport(chat, track) {
     viewport.style.height = `${scrollHeight ? Math.min(100, clientHeight / scrollHeight * 100) : 100}%`;
 }
 
-function _initChatTimelineTrack(chat, track) {
+function _initChatTimelineTrack(chat, track, signal) {
     const viewport = document.createElement('div');
     viewport.className = 'chat-timeline-viewport';
     viewport.setAttribute('aria-hidden', 'true');
@@ -936,7 +991,11 @@ function _initChatTimelineTrack(chat, track) {
             viewportRaf = 0;
             _syncChatTimelineViewport(chat, track);
         });
-    }, {passive: true});
+    }, {passive: true, signal});
+    signal.addEventListener('abort', () => {
+        cancelAnimationFrame(viewportRaf);
+        viewport.remove();
+    }, {once: true});
 
     const scrub = (clientY, offset) => {
         const rect = track.getBoundingClientRect();
@@ -965,7 +1024,7 @@ function _initChatTimelineTrack(chat, track) {
         };
         track.setPointerCapture(gesture.id);
         if (gesture.scrubbing) scrub(event.clientY, gesture.offset);
-    });
+    }, {signal});
     track.addEventListener('pointermove', event => {
         if (gesture?.id !== event.pointerId) return;
         if (!gesture.scrubbing) {
@@ -973,7 +1032,7 @@ function _initChatTimelineTrack(chat, track) {
             gesture.scrubbing = true;
         }
         scrub(event.clientY, gesture.offset);
-    });
+    }, {signal});
     const finish = event => {
         if (gesture?.id !== event.pointerId) return;
         const {marker, scrubbing, offset} = gesture;
@@ -990,9 +1049,9 @@ function _initChatTimelineTrack(chat, track) {
         if (_chatFollow) _collapseLoadedArchiveAtBottom(chat);
         _syncChatJumpButton();
     };
-    track.addEventListener('pointerup', finish);
-    track.addEventListener('pointercancel', finish);
-    track.addEventListener('lostpointercapture', finish);
+    track.addEventListener('pointerup', finish, {signal});
+    track.addEventListener('pointercancel', finish, {signal});
+    track.addEventListener('lostpointercapture', finish, {signal});
 }
 
 function _scheduleChatTimelineHeights() {
@@ -1138,6 +1197,8 @@ function _addFinalNav() {
 function initChatTimeline() {
     const chat = $('#chat');
     if (!chat || _chatTimelineObserver) return;
+    _chatTimelineController = new AbortController();
+    const {signal} = _chatTimelineController;
     _initChatAnswersToggle();
     _addNotifyPermissionBtn();
     _addNotifyNav();
@@ -1148,13 +1209,13 @@ function initChatTimeline() {
     _chatTimelineSizeObserver.observe(chat);
     const track = $('#chat-timeline-track');
     if (track) {
-        _initChatTimelineTrack(chat, track);
+        _initChatTimelineTrack(chat, track, signal);
         _chatTimelineSizeObserver.observe(track);
     }
-    chat.addEventListener('load', _scheduleChatTimelineHeights, true);
-    chat.addEventListener('wheel', _cancelFastScrollChat, {passive: true});
-    chat.addEventListener('touchstart', _cancelFastScrollChat, {passive: true});
-    chat.addEventListener('pointerdown', _cancelFastScrollChat, {passive: true});
+    chat.addEventListener('load', _scheduleChatTimelineHeights, {capture: true, signal});
+    chat.addEventListener('wheel', _cancelFastScrollChat, {passive: true, signal});
+    chat.addEventListener('touchstart', _cancelFastScrollChat, {passive: true, signal});
+    chat.addEventListener('pointerdown', _cancelFastScrollChat, {passive: true, signal});
     for (const node of chat.children) {
         _addChatTimelineMarker(node);
         _chatTimelineSizeObserver.observe(node, {box: 'border-box'});
@@ -1180,6 +1241,8 @@ function initChatTimeline() {
         _scheduleChatTimelineHeights();
     });
     _chatTimelineObserver.observe(chat, {childList: true});
+    if (track?.dataset.controlsReady) return;
+    if (track) track.dataset.controlsReady = '1';
     $('#chat-user-prev')?.addEventListener('click', () => _jumpChatTimelineKind('is-user', -1));
     $('#chat-user-next')?.addEventListener('click', () => _jumpChatTimelineKind('is-user', 1));
     $('#chat-notify-prev')?.addEventListener('click', () => _jumpChatTimelineKind('is-notify', -1));
@@ -1287,8 +1350,7 @@ function _scheduleChatInitialSettle() {
 }
 
 // === Актуальный snapshot истории чата ===
-// Единственный первый источник — серверный tail. Локальный кеш не может доказать, что
-// после его watermark ничего не появилось, и поэтому непригоден для live-чата.
+// Only the server tail can confirm a preview and authorize the live cursor.
 const _sessionIds = {};  // _chatPositionKey() -> session.id, сверяется с handshake SSE
 // При первом открытии всегда просим последние 100 строк. Суммарный byte-budget здесь
 // нарушал этот контракт и останавливал страницу на 35–70 строках. От одиночного blob
@@ -1301,6 +1363,9 @@ function initChatPositionMemory() {
     const button = $('#chat-jump-latest');
     if (!chat || !button || chat.dataset.positionReady === '1') return;
     chat.dataset.positionReady = '1';
+    chat.classList.add('chat-scroller');
+    chat._positionController = new AbortController();
+    const {signal} = chat._positionController;
     chat.addEventListener('scroll', () => {
         _atBottomCache = null;   // положение изменилось — кеш кадра больше не годится
         // Состояние следования меняет ТОЛЬКО ввод юзера (см. _userScrolled ниже).
@@ -1316,7 +1381,7 @@ function initChatPositionMemory() {
         }
         _syncChatJumpButton();
         _scheduleChatReadCapture();
-    }, {passive: true});
+    }, {passive: true, signal});
     // Ввод, которым юзер двигает чат: колесо, тач, клавиши, перетаскивание полосы.
     // Отпускание кнопки/пальца тоже считаем вводом — иначе после перетаскивания
     // полосы вниз состояние осталось бы от первого события середины жеста.
@@ -1332,24 +1397,34 @@ function initChatPositionMemory() {
                 _collapseLoadedArchiveAtBottom(chat);
                 _syncChatJumpButton();
             }
-        }, {passive: true});
+        }, {passive: true, signal});
     }
     // Высота растёт не только от новых узлов: поток дописывает текст в УЖЕ вставленный
     // блок инструмента, картинки и подсветка кода дорастают после вставки. На таких
     // изменениях никто не прижимал низ — замер на живом потоке: 44 строки, высота
     // 13583 → 14691, а вид уехал на 716 px от низа (то же самое и в main, это не
     // регрессия #59, а вторая половина той же задачи).
-    new MutationObserver(_keepPinnedIfFollowing)
-        .observe(chat, {childList: true, subtree: true, characterData: true});
+    const mutation = new MutationObserver(records => {
+        if (typeof _trackChatNodeBudget === 'function') _trackChatNodeBudget(chat, records);
+        _keepPinnedIfFollowing();
+    });
+    chat._chatMutation = mutation;
+    mutation.observe(chat, {childList: true, subtree: true, characterData: true});
+    signal.addEventListener('abort', () => mutation.disconnect(), {once: true});
     if (typeof ResizeObserver === 'function') {
-        new ResizeObserver(() => {
+        const resize = new ResizeObserver(() => {
+            if (signal.aborted) return;
             _atBottomCache = null;
             if (_chatFollow && _chatIsDocumentVisible()) _keepPinnedIfFollowing();
             _syncChatJumpButton();
-        }).observe(chat);
+        });
+        resize.observe(chat);
+        signal.addEventListener('abort', () => resize.disconnect(), {once: true});
     }
     // Событие load не всплывает — отсюда capture.
-    chat.addEventListener('load', _keepPinnedIfFollowing, true);
+    chat.addEventListener('load', _keepPinnedIfFollowing, {capture: true, signal});
+    if (button.dataset.positionReady) return;
+    button.dataset.positionReady = '1';
     button.addEventListener('click', () => _scrollChatToBottom('smooth'));
     document.addEventListener('visibilitychange', () => {
         if (_chatIsDocumentVisible()) {
@@ -1641,6 +1716,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initVoiceInput();
     initChatPositionMemory();
     initChatTimeline();
+    $('#logout-btn')?.addEventListener('click', () => _resetChatAuth(), {capture: true});
     $('#restart-btn').addEventListener('click', restartServer);
     // Client modal (available with auth)
     const clientBtn = document.getElementById('client-btn');
@@ -1831,6 +1907,8 @@ let _chatSessionId = null;
 function _onForeignSession(agent, realId) {
     console.warn(`[chat] поток отдаёт сессию ${realId}, а показана ${_chatSessionId} — перезагружаю ${agent}`);
     if (eventSource) { eventSource.close(); eventSource = null; }
+    _forgetChatSession(currentScope, agent);
+    _saveChatOfflineSnapshot(currentScope, agent, []);
     _sessionIds[_chatPositionKey(currentScope, agent)] = realId;
     _chatSessionId = realId;
     _prepareChatAnchorRestore(true);
@@ -1847,6 +1925,9 @@ let _chatLoading = false;
 let _sseErrorCount = 0;
 
 function _closeEventSource() {
+    clearTimeout(_notifyArmTimer);
+    _notifyLiveArmed = false;
+    clearTimeout(_chatReconnectTimer);
     if (eventSource) {
         eventSource._intentionalClose = true;
         eventSource.close();
@@ -1916,6 +1997,7 @@ function connectSSE(fromHistoryLoad) {
                 addChatEntry(l.type, l.content, l.ts, null, l);
             }
             if (Number.isFinite(l.id)) {
+                _cacheChatLiveRow(l);
                 _appendChatOfflineSnapshot(targetScope, targetAgent, l);
             }
             _maybeNotifyCall(l, targetAgent);
@@ -1962,7 +2044,7 @@ function connectSSE(fromHistoryLoad) {
         if (_sseErrorCount >= 3 && !document.hidden) {
             Connection.fail(`/api/sessions/${encodeURIComponent(targetAgent)}/stream`, new TypeError('SSE disconnected'), 1);
         }
-        setTimeout(() => {
+        _chatReconnectTimer = setTimeout(() => {
             if (selectedAgent === targetAgent
                 && currentScope === targetScope
                 && targetGeneration === _chatLoadGeneration) connectSSE();
@@ -1975,7 +2057,7 @@ function _addLoadMoreBtn() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.id = 'load-more-btn';
-    btn.className = 'w-full text-xs text-slate-500 hover:text-indigo-300 py-2 text-center cursor-pointer select-none';
+    btn.className = 'chat-load-more w-full text-xs text-slate-500 hover:text-indigo-300 py-2 text-center cursor-pointer select-none';
     btn.textContent = T('▲ Load previous 100');
     btn.addEventListener('click', loadMoreLogs);
     $('#chat').prepend(btn);
@@ -2018,6 +2100,11 @@ async function loadMoreLogs() {
         );
         if (!_chatLoadIsCurrent(targetGeneration, targetAgent, targetScope)) return;
         if (!Array.isArray(logs)) throw new TypeError('older chat history response is not an array');
+        if (_chatSessionId && logs.some(row => row.session_id && row.session_id !== _chatSessionId)) {
+            _saveChatOfflineSnapshot(targetScope, targetAgent, []);
+            _forgetChatSession(targetScope, targetAgent);
+            return _showChatFor(targetAgent, targetScope);
+        }
         // A full page means older rows may remain: the button comes back for the next page.
         const exhausted = logs.length < _OLDER_PAGE_SIZE;
         chatLogs[targetAgent].olderPageLoaded = exhausted;
@@ -2041,7 +2128,8 @@ async function loadMoreLogs() {
         const anchor = chat.firstChild;
         _replayingHistory = true;
         try {
-            for (const l of logs) {
+            for (const raw of logs) {
+                const l = _chatProjection(chat._snapshot, raw);
                 addChatEntry(l.type, l.content, l.ts, anchor, l);
                 if (!chatLogs[targetAgent]) chatLogs[targetAgent] = _newChatLogState();
                 if (chatLogs[targetAgent].firstId === null || l.id < chatLogs[targetAgent].firstId) {
@@ -2055,6 +2143,7 @@ async function loadMoreLogs() {
         chat.scrollTop = chat.scrollHeight - oldHeight;
     } catch (e) {
         if (!_chatLoadIsCurrent(targetGeneration, targetAgent, targetScope)) return;
+        if (_chatAccessDenied(e)) return _denyChatHistory(targetScope, targetAgent, e);
         if (btn) { btn.textContent = T('▲ Load previous 100'); btn.disabled = false; }
         console.warn('loadMoreLogs error:', e);
     }
@@ -2191,6 +2280,7 @@ function closePromptModal() {
 
 async function compactAgent() {
     if (!selectedAgent || !currentScope) return;
+    const target = [currentScope, selectedAgent];
     const btn = $('#compact-btn');
     btn.disabled = true;
     btn.textContent = '⏳';
@@ -2203,6 +2293,7 @@ async function compactAgent() {
             body: JSON.stringify({scope: currentScope}),
         });
         if (res.error) throw new Error(res.error);
+        _forgetChatSession(...target);
         delete contextCache[`${currentScope}:${selectedAgent}`];
         await fetchAgentContext(selectedAgent);
         btn.textContent = '✅';
@@ -2241,6 +2332,7 @@ async function restartCli() {
 
 async function clearSession() {
     if (!selectedAgent || !currentScope) return;
+    const target = [currentScope, selectedAgent];
     if (!confirm(T('Clear session "{name}"?\n\nAgent will forget the entire conversation and start fresh.\nWorktree, branch, and prompt remain intact.', {name: selectedAgent}))) return;
     const btn = $('#clear-session-btn');
     btn.disabled = true;
@@ -2251,6 +2343,7 @@ async function clearSession() {
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({scope: currentScope}),
         });
+        _forgetChatSession(...target);
         btn.textContent = '✅';
         setTimeout(() => { btn.textContent = '🧹'; btn.disabled = false; }, 1500);
     } catch (e) {
@@ -3265,7 +3358,7 @@ function _buildSeenEntry(orch, prev = null, explicitLastLogId = null) {
 }
 
 function _recordScopeSeen(scope, orch = null, lastLogId = null) {
-    if (!scope) return;
+    if (!scope || (scope === currentScope && $('#chat')?.inert)) return;
     const seenMap = _loadSeenActivity();
     const prev = seenMap[scope] || {};
     const liveOrch = orch || orchData.find(o => o.scope === scope) || null;
@@ -3297,6 +3390,7 @@ function _markUnreadTurns(previous, current) {
     for (const fresh of current) {
         const old = previous.find(o => o.name === fresh.name && o.scope === fresh.scope);
         if (fresh.scope === currentScope) {
+            if ($('#chat')?.inert) continue;
             if (seenMap && _hasAnyActivityWatermark(fresh)) {
                 const prevSeen = seenMap[fresh.scope];
                 const nextEntry = _buildSeenEntry(fresh, prevSeen);
@@ -3363,6 +3457,7 @@ function _renderOrchestrators(allOrchs) {
     const picker = $('#orch-picker');
     picker.innerHTML = '';
     for (const o of orchData) {
+        _noteChatSession(o.scope, o.name, o.id);
         const opt = document.createElement('option');
         opt.value = o.scope;
         opt.dataset.id = o.id;
@@ -4005,7 +4100,8 @@ function _renderHistory(agent, rows, options = {}) {
     _replayingHistory = true;
     _historyRenderRoot = frag;
     try {
-        for (const l of rows) {
+        for (const raw of rows) {
+            const l = _chatProjection(chat?._snapshot, raw);
             addChatEntry(l.type, l.content, l.ts, null, l);
             if (!Number.isFinite(l.id)) continue;
             if (l.id > meta.lastId) meta.lastId = l.id;
@@ -4138,7 +4234,7 @@ async function _backfillEmptyHistory(name, scope, initialRows, signal) {
                 timeoutMs: Math.max(150, Math.ceil(remainingMs)),
             });
         } catch (err) {
-            if (signal?.aborted || err?.name === 'AbortError') throw err;
+            if (signal?.aborted || err?.name === 'AbortError' || _chatAccessDenied(err)) throw err;
             console.warn(`[chat] backfill ${name} before_id=${oldestId} failed — ${err?.name || 'Error'}: ${err?.message || ''}`);
             failedSoft = true;
             hasMore = oldestId > 1;
@@ -4185,9 +4281,209 @@ async function _backfillEmptyHistory(name, scope, initialRows, signal) {
     return { rows: combined, hasMore, backfilled, failedSoft };
 }
 
+const _chatHistorySnapshots = new Map();
+const _chatEncoder = new TextEncoder();
+const _chatEntryBudget = 2 * 1024 * 1024;
+const _chatInactiveMs = 300000;
+let _chatCacheBytes = 0;
+let _chatAuthEpoch = 0;
+let _chatExpiryTimer = null;
+let _parkedChat = null;
+
+function _chatCacheKey(scope, agent, sessionId) {
+    return JSON.stringify([_chatAuthEpoch, scope, agent, sessionId,
+        [1, window.compactMode, window.orchLang?.(), HIDE_THINKING, _chatAnswersOnly, _CHAT_ROW_CAP]]);
+}
+
+function _chatAccessDenied(error) {
+    return [401, 403, 404].includes(Number(error?.status));
+}
+
+function _dropChatSnapshot(entry) {
+    if (!entry || _chatHistorySnapshots.get(entry.key) !== entry) return;
+    _chatHistorySnapshots.delete(entry.key);
+    _chatCacheBytes -= entry.bytes;
+    if (_parkedChat?.entry === entry) _disposeParkedChat();
+    const chat = $('#chat');
+    if (chat?._snapshot === entry) chat._snapshot = null;
+    entry.fullById.clear();
+    entry.rows = entry.wireTail = [];
+    entry.etag = '';
+}
+
+function _forgetChatSession(scope, agent) {
+    for (const entry of _chatHistorySnapshots.values()) {
+        if (entry.scope === scope && entry.agent === agent) _dropChatSnapshot(entry);
+    }
+    delete _sessionIds[_chatPositionKey(scope, agent)];
+}
+
+function _noteChatSession(scope, agent, sessionId) {
+    const key = _chatPositionKey(scope, agent);
+    if (!key) return;
+    if (_sessionIds[key] && sessionId !== _sessionIds[key]) {
+        const preview = $('#chat')?._preview;
+        _forgetChatSession(scope, agent);
+        if (sessionId) _saveChatOfflineSnapshot(scope, agent, []);
+        if (preview && preview.entry.scope === scope && preview.entry.agent === agent) {
+            _clearChatPreview(preview.chat);
+            initChatPositionMemory();
+            initChatTimeline();
+            if (sessionId) _sessionIds[key] = sessionId;
+            void _showChatFor(agent, scope);
+            return;
+        }
+    }
+    if (sessionId) _sessionIds[key] = sessionId;
+}
+
+function _expireChatSnapshots() {
+    clearTimeout(_chatExpiryTimer);
+    const now = Date.now();
+    let next = Infinity;
+    for (const entry of _chatHistorySnapshots.values()) {
+        if (!entry.inactiveAt) continue;
+        const remaining = entry.inactiveAt + _chatInactiveMs - now;
+        if (remaining <= 0) _dropChatSnapshot(entry);
+        else next = Math.min(next, remaining);
+    }
+    if (Number.isFinite(next)) _chatExpiryTimer = setTimeout(_expireChatSnapshots, next);
+}
+
+function _lookupChatSnapshot(scope, agent) {
+    _expireChatSnapshots();
+    const sessionId = _sessionIds[_chatPositionKey(scope, agent)];
+    if (!sessionId) return null;
+    return _chatHistorySnapshots.get(_chatCacheKey(scope, agent, sessionId));
+}
+
+function _sizeChatSnapshot(entry, bytes) {
+    if (bytes > _chatEntryBudget) {
+        _dropChatSnapshot(entry);
+        return false;
+    }
+    _chatCacheBytes += bytes - entry.bytes;
+    entry.bytes = bytes;
+    _chatHistorySnapshots.delete(entry.key);
+    _chatHistorySnapshots.set(entry.key, entry);
+    while (_chatHistorySnapshots.size > 8 || _chatCacheBytes > 8 * 1024 * 1024) {
+        _dropChatSnapshot(_chatHistorySnapshots.values().next().value);
+    }
+    return true;
+}
+
+function _chatPayloadBytes(value) {
+    const wire = JSON.stringify(value);
+    if (wire.length > _chatEntryBudget || /<iframe\b|data:[^,\s]{1,128};base64,|["'](?:data|base64)\\?["']\s*:\s*\\?["'][A-Za-z0-9+/=]{500}/i.test(wire)) return Infinity;
+    return _chatEncoder.encode(wire).length;
+}
+
+function _chatBodyKey(row) {
+    return JSON.stringify([row.session_id, row.id, row.type]);
+}
+
+function _chatMatchesPrefix(row, content) {
+    if (row.type !== 'text' || row.history_deferred || row.projection || !row.content
+        || !content.startsWith(row.content) || row.trunc !== _chatEncoder.encode(content).length) return false;
+    const prefixBytes = _chatEncoder.encode(row.content).length;
+    const next = content.codePointAt(row.content.length);
+    return prefixBytes === _CHAT_ROW_CAP || (prefixBytes < _CHAT_ROW_CAP && next !== undefined
+        && prefixBytes + _chatEncoder.encode(String.fromCodePoint(next)).length > _CHAT_ROW_CAP);
+}
+
+function _rememberChatBody(entry, row) {
+    if (!entry || row.session_id !== entry.sessionId || row.type !== 'text' || !row.id
+        || row.trunc || row.history_deferred || typeof row.content !== 'string') return;
+    const key = _chatBodyKey(row);
+    if (entry.fullById.has(key)) return;
+    const bytes = _chatPayloadBytes([key, row.content]);
+    if (!Number.isFinite(bytes) || entry.bytes + bytes > _chatEntryBudget) {
+        _dropChatSnapshot(entry);
+        return;
+    }
+    entry.fullById.set(key, row.content);
+    entry.bodyBytes += bytes;
+    _sizeChatSnapshot(entry, entry.bytes + bytes);
+}
+
+function _chatProjection(entry, row) {
+    if (!entry || row.session_id !== entry.sessionId || row.type !== 'text' || !row.trunc) return row;
+    const full = entry.fullById.get(_chatBodyKey(row));
+    return full && _chatMatchesPrefix(row, full) ? {...row, content: full, trunc: 0} : row;
+}
+
+function _cacheChatLiveRow(row) {
+    const chat = $('#chat');
+    if (!chat._snapshot && !chatLogs[selectedAgent]?.lastId && _chatSessionId) {
+        const first = row.session_id ? row : {...row, session_id: _chatSessionId};
+        chat._snapshot = _commitChatSnapshot(currentScope, selectedAgent, [first], {wireTail: [], etag: '', hasMore: false});
+        return;
+    }
+    const entry = chat._snapshot;
+    if (!entry || row.id <= entry.rows.at(-1)?.id) return;
+    if (!row.session_id) row = {...row, session_id: _chatSessionId};
+    if (row.session_id !== entry.sessionId || !_sizeChatSnapshot(entry, entry.bytes + _chatPayloadBytes(row) + 1)) return;
+    entry.rows.push(row);
+    _rememberChatBody(entry, row);
+}
+
+function _chatSameRow(old, row) {
+    if (old.id !== row.id || old.session_id !== row.session_id || old.type !== row.type
+        || (old.item_id || old.event_id || null) !== (row.item_id || row.event_id || null)
+        || ['tool_use_id', 'tool_name', 'display_content', 'ts', 'origin', 'status_hidden', 'projection', 'tool_is_error']
+            .some(key => (old[key] ?? null) !== (row[key] ?? null))) return false;
+    if (old.content === row.content) return (old.trunc || 0) === (row.trunc || 0)
+        && Boolean(old.history_deferred) === Boolean(row.history_deferred);
+    return !old.trunc && _chatMatchesPrefix(row, old.content);
+}
+
+function _chatOverlap(entry, tail) {
+    if (!entry || !tail.length) return -1;
+    const start = entry.rows.findIndex(row => row.id === tail[0].id);
+    if (start < 0 || (start && tail.length < _CHAT_PAGE)) return -1;
+    const count = entry.rows.length - start;
+    if (count > tail.length) return -1;
+    for (let index = 0; index < count; index++) {
+        if (!_chatSameRow(entry.rows[start + index], tail[index])) return -1;
+    }
+    return count;
+}
+
+function _chatCoverage(rows, hasMore) {
+    return !hasMore || rows.filter(_isVisibleConversationRow).length >= _CHAT_BACKFILL_MIN_VISIBLE;
+}
+
+function _commitChatSnapshot(scope, agent, rows, meta) {
+    const sessionId = rows.at(-1)?.session_id;
+    const previous = _lookupChatSnapshot(scope, agent);
+    if (!meta || !sessionId || !rows.every(row => row.session_id === sessionId)) {
+        _forgetChatSession(scope, agent);
+        return null;
+    }
+    const key = _chatCacheKey(scope, agent, sessionId);
+    const reuse = meta.reuse && previous?.key === key;
+    if (!reuse) _forgetChatSession(scope, agent);
+    _sessionIds[_chatPositionKey(scope, agent)] = sessionId;
+    const entry = reuse ? previous : {key, scope, agent, sessionId, bytes: 0, bodyBytes: 0, fullById: new Map()};
+    entry.inactiveAt = 0;
+    if (meta.unchanged) return reuse && _sizeChatSnapshot(entry, entry.bytes) ? entry : null;
+    const bytes = _chatPayloadBytes(rows) + _chatPayloadBytes([key, meta.etag]) + entry.bodyBytes;
+    if (!_sizeChatSnapshot(entry, bytes)) return null;
+    entry.rows = rows.slice();
+    entry.wireTail = meta.wireTail;
+    entry.etag = meta.etag;
+    entry.hasMore = meta.hasMore;
+    for (const row of rows) {
+        _rememberChatBody(entry, row);
+        if (!_chatHistorySnapshots.has(key)) return null;
+    }
+    return entry;
+}
+
 async function _fetchHistory(name, scope, signal) {
-    const key = `${scope}\0${name}`;
-    const previous = _chatHistorySnapshots.get(key);
+    const previous = _lookupChatSnapshot(scope, name);
+    const covered = previous && _chatCoverage(previous.rows, previous.hasMore);
+    const validated = covered && previous.wireTail.at(-1)?.id === previous.rows.at(-1)?.id;
     let etag = '';
     const q = new URLSearchParams({
         scope,
@@ -4196,33 +4492,49 @@ async function _fetchHistory(name, scope, signal) {
         compact_tools: '1',
         cap: String(_CHAT_ROW_CAP),
     });
-    const initialRows = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
+    const fetchTail = conditional => api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
         signal,
         priority: 'critical',
         pollKey: 'chat',
         cache: 'no-store',
-        headers: previous?.etag ? {'If-None-Match': previous.etag} : {},
+        headers: conditional && previous?.etag ? {'If-None-Match': previous.etag} : {},
         onResponse: resp => { etag = resp.headers.get('ETag') || ''; },
     });
+    let initialRows = await fetchTail(true);
+    if (initialRows === null && (!validated || previous !== _lookupChatSnapshot(scope, name))) {
+        signal?.throwIfAborted();
+        initialRows = await fetchTail(false);
+    }
     if (initialRows === null) {
-        if (!previous?.etag) throw new TypeError('chat history returned 304 without a validated snapshot');
-        return previous.rows;
+        if (!validated || !previous?.etag || previous !== _lookupChatSnapshot(scope, name)) throw new TypeError('chat history returned 304 without a validated snapshot');
+        const rows = previous.rows.slice();
+        _historyFetchMeta.set(rows, {reuse: true, unchanged: true, hasMore: previous.hasMore, append: [], lastId: previous.rows.at(-1).id});
+        return rows;
     }
     if (!Array.isArray(initialRows)) throw new TypeError('chat history response is not an array');
+    const sessionId = initialRows.at(-1)?.session_id;
+    if (initialRows.some((row, index) => row.session_id !== sessionId || !Number.isSafeInteger(row.id)
+        || row.id <= 0 || (index && row.id <= initialRows[index - 1].id))) throw new TypeError('Invalid chat tail');
+    const overlap = covered && previous === _lookupChatSnapshot(scope, name) ? _chatOverlap(previous, initialRows) : -1;
+    if (overlap >= 0) {
+        const append = initialRows.slice(overlap);
+        const rows = previous.rows.slice(0, previous.rows.length - overlap).concat(initialRows);
+        _historyFetchMeta.set(rows, {reuse: true, append, etag, wireTail: initialRows, hasMore: previous.hasMore, lastId: previous.rows.at(-1).id});
+        return rows;
+    }
     const result = await _backfillEmptyHistory(name, scope, initialRows, signal);
+    if (result.rows.some(row => row.session_id !== sessionId)) throw new TypeError('Mixed chat sessions');
     _historyFetchMeta.set(result.rows, {
         hasMore: result.hasMore,
         backfilled: result.backfilled,
+        etag: result.failedSoft ? '' : etag,
+        wireTail: initialRows,
     });
-    if (!signal?.aborted) {
-        if (etag && !result.failedSoft) _chatHistorySnapshots.set(key, {etag, rows: result.rows});
-        else _chatHistorySnapshots.delete(key);
-    }
     return result.rows;
 }
 
-const _chatHistorySnapshots = new Map();
 let _chatLoadController = null;
+let _chatReconnectTimer = null;
 let _chatLoadGeneration = 0;
 let _chatSnapshotReady = false;
 
@@ -4533,9 +4845,222 @@ function _renderChatOfflineSnapshot(name, scope, snapshot) {
     return true;
 }
 
-// Чат — network-first snapshot. Онлайн свежий серверный snapshot + SSE на 100% авторитетны
-// (0 stale-while-revalidate, 0 IndexedDB). Компактный read-only офлайн-снимок в localStorage
-// используется строго как fallback при офлайне, ошибке сети или зависании >500ms пустого чата.
+function _disposeParkedChat() {
+    if (!_parkedChat) return;
+    _parkedChat.chat.remove();
+    _parkedChat.chat._snapshot = null;
+    _parkedChat = null;
+}
+
+function _resetChatAuth(error = null) {
+    ++_chatAuthEpoch;
+    _chatLoadController?.abort();
+    ++_chatLoadGeneration;
+    _closeEventSource();
+    _chatDetailReads.clear();
+    _chatLoading = _chatSnapshotReady = false;
+    for (const entry of _chatHistorySnapshots.values()) _dropChatSnapshot(entry);
+    _expireChatSnapshots();
+    for (const key of Object.keys(_sessionIds)) delete _sessionIds[key];
+    window.ChatOfflineSnapshot.clear();
+    const chat = $('#chat');
+    _suspendChatBindings(chat);
+    _clearChatPreview(chat);
+    resetChatTransientState();
+    _showChatOfflineBanner(false);
+    delete chat.dataset.offlineSnapshot;
+    chat.replaceChildren();
+    chat._nodeCount = 1;
+    chat.setAttribute('aria-busy', 'false');
+    if (error) _renderChatLoadState(selectedAgent, error);
+    initChatPositionMemory();
+    initChatTimeline();
+    _chatSessionId = null;
+}
+
+function _denyChatHistory(scope, agent, error) {
+    if (error.status === 401) return _resetChatAuth(error);
+    _chatLoadController?.abort();
+    ++_chatLoadGeneration;
+    _closeEventSource();
+    _chatLoading = _chatSnapshotReady = false;
+    _chatSessionId = null;
+    _forgetChatSession(scope, agent);
+    _saveChatOfflineSnapshot(scope, agent, []);
+    const chat = $('#chat');
+    delete chat.dataset.offlineSnapshot;
+    _clearChatPreview(chat);
+    _resetChatFrameState();
+    _showChatOfflineBanner(false);
+    _renderChatLoadState(agent, error);
+    initChatPositionMemory();
+    initChatTimeline();
+}
+
+function _chatTreeSize(node) {
+    if (!node.hasChildNodes()) return 1;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_ALL);
+    let count = 1;
+    while (walker.nextNode()) ++count;
+    return count;
+}
+
+function _trackChatNodeBudget(chat, records) {
+    let count = chat._nodeCount || 1;
+    for (const record of records) {
+        for (const node of record.removedNodes) count -= _chatTreeSize(node);
+        for (const node of record.addedNodes) count += _chatTreeSize(node);
+    }
+    chat._nodeCount = Math.max(1, count);
+    if (_parkedChat && count + _parkedChat.chat._nodeCount > 30000) _disposeParkedChat();
+}
+
+function _suspendChatBindings(chat) {
+    clearTimeout(window._scrollResetTimer);
+    _cancelFastScrollChat();
+    cancelAnimationFrame(_chatTimelineHeightRaf);
+    cancelAnimationFrame(_followPinRaf);
+    cancelAnimationFrame(_chatReadCaptureRaf);
+    _chatTimelineHeightRaf = 0;
+    _followPinRaf = _chatReadCaptureRaf = _atBottomCache = null;
+    _userScrolled = false;
+    _chatTimelineController?.abort();
+    _chatTimelineObserver?.disconnect();
+    _chatTimelineSizeObserver?.disconnect();
+    _chatTimelineObserver = _chatTimelineSizeObserver = null;
+    _chatTimelineController = null;
+    chat._positionController?.abort();
+    delete chat.dataset.positionReady;
+    for (const node of chat.children) _removeChatTimelineMarker(node);
+    $('#chat-timeline-track')?.replaceChildren();
+    for (const card of chat.querySelectorAll('.tool-running')) liveStopToolClock(card);
+    for (const clock of chat.querySelectorAll('.sa-clock')) _stopSubagentClock(clock._clockOwner);
+}
+
+function _canParkChat(chat, entry) {
+    return _chatSnapshotReady && entry && entry === _lookupChatSnapshot(currentScope, selectedAgent)
+        && entry.sessionId === _chatSessionId && entry.rows.at(-1)?.id === chatLogs[selectedAgent]?.lastId
+        && _chatCoverage(entry.rows, entry.hasMore) && !chat.dataset.offlineSnapshot
+        && !chat._trimmed && chat._nodeCount <= 16000 && !streamBubble && !_streamDeferredFinal
+        && !_codexLiveThoughts.size && !_pendingCodexToolUpdates.size && !_pendingAcpToolInputs.size
+        && !localMessages.size && !pendingBubble && !chat.querySelector(
+            '[id]:not(#load-more-btn), iframe, video, audio, img, [data-live-tool-input], .streaming, '
+            + '[data-acp-segment-live="1"], .native-request-card, .tool-running, .sa-clock, '
+            + '[data-workflow-run-id], [data-image-restore], button:disabled:not(.trunc-load)');
+}
+
+function _clearChatPreview(chat) {
+    chat.inert = false;
+    delete chat.dataset.preview;
+    chat._preview = null;
+    $('#chat-sync-hint')?.remove();
+    const timeline = $('#chat-timeline');
+    if (timeline) timeline.inert = false;
+}
+
+function _switchChatPanel(scope, agent) {
+    const chat = $('#chat');
+    _captureChatReadFrontier();
+    _closeEventSource();
+    _chatLoadController?.abort();
+    _trackChatNodeBudget(chat, chat._chatMutation?.takeRecords() || []);
+    const target = _lookupChatSnapshot(scope, agent);
+    const incoming = target && _parkedChat?.entry === target && _parkedChat.chat.isConnected ? _parkedChat : null;
+    const entry = chat._snapshot;
+    const park = entry !== target && _canParkChat(chat, entry) && (!incoming || chat._nodeCount + incoming.chat._nodeCount <= 30000);
+    if (entry) entry.inactiveAt = Date.now();
+    if (incoming) _parkedChat = null;
+    else if (park) _disposeParkedChat();
+    const next = incoming?.chat || (park ? document.createElement('div') : chat);
+    const frame = park ? {
+        chat, entry, indices: _suspendChatIndices(), meta: chatLogs[selectedAgent],
+        follow: _chatFollow && chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 4,
+        trimLimit: _chatTrimLimit, top: chat.scrollTop, width: chat.clientWidth,
+    } : null;
+    if (frame && !frame.follow) {
+        const top = chat.getBoundingClientRect().top;
+        frame.anchor = [...chat.children].find(node => node.getBoundingClientRect().bottom > top);
+        frame.offset = frame.anchor?.getBoundingClientRect().top - top;
+    }
+    _suspendChatBindings(chat);
+    resetChatTransientState();
+    _chatSnapshotReady = false;
+    for (const bubble of chat.querySelectorAll('.chat-pending-queued')) bubble.remove();
+    if (park) {
+        const more = chat.querySelector('#load-more-btn');
+        if (more) more.removeAttribute('id');
+        chat.removeAttribute('id');
+        chat.inert = true;
+        chat.setAttribute('aria-hidden', 'true');
+        _parkedChat = frame;
+    } else {
+        chat._snapshot = null;
+        _clearChatPreview(chat);
+        if (next !== chat) chat.remove();
+    }
+    if (!next.isConnected) {
+        next.className = 'chat-scroller h-full overflow-y-auto overflow-x-hidden p-4 space-y-2';
+        chat.after(next);
+    }
+    next.id = 'chat';
+    next.classList.toggle('chat-answers-only', _chatAnswersOnly);
+    next.removeAttribute('aria-hidden');
+    if (incoming) {
+        incoming.entry.inactiveAt = 0;
+        const more = next.querySelector('.chat-load-more');
+        if (more) more.id = 'load-more-btn';
+        next._preview = incoming;
+        next.dataset.preview = '1';
+        const hint = document.createElement('span');
+        hint.className = 'chat-sync-hint';
+        hint.id = 'chat-sync-hint';
+        hint.textContent = T('Checking for new messages…');
+        next.after(hint);
+        $('#chat-timeline').inert = true;
+    } else {
+        next._nodeCount ??= 1;
+        initChatPositionMemory();
+        initChatTimeline();
+    }
+    _expireChatSnapshots();
+}
+
+function _promoteChatFrame(frame, append) {
+    const {chat, meta} = frame;
+    _resumeChatIndices(frame.indices);
+    chatLogs[selectedAgent] = meta;
+    _chatTrimLimit = frame.trimLimit;
+    _chatFollow = frame.follow;
+    _replayingHistory = true;
+    try {
+        for (const raw of append) {
+            const row = _chatProjection(chat._snapshot, raw);
+            addChatEntry(row.type, row.content, row.ts, null, row);
+            meta.lastId = row.id;
+        }
+    } finally {
+        _replayingHistory = false;
+    }
+    scrollAfterLoad = false;
+    if (frame.follow) {
+        if (append.length && _pendingChatRestore) _restoreChatAnchor(_chatPositionKey());
+        else {
+            chat.querySelector(':scope > .chat-unread-divider')?.remove();
+            chat.scrollTop = chat.scrollHeight;
+        }
+    } else {
+        _chatUserScrolledSinceLoad = true;
+        if (frame.width !== chat.clientWidth && frame.anchor?.isConnected) {
+            chat.scrollTop += frame.anchor.getBoundingClientRect().top - chat.getBoundingClientRect().top - frame.offset;
+        } else chat.scrollTop = frame.top;
+        _chatHasNewBelow = _countUnreadBelowViewport(chat) > 0;
+    }
+    _pendingChatRestore = null;
+    _atBottomCache = null;
+    _syncChatJumpButton();
+    _scheduleChatReadCapture();
+}
+
 async function _showChatFor(name, scope, options = {}) {
     if (!name || !scope) return false;
     const preserveExisting = Boolean(options && options.preserveExisting);
@@ -4545,18 +5070,24 @@ async function _showChatFor(name, scope, options = {}) {
     const generation = ++_chatLoadGeneration;
     _chatLoadController = controller;
     const chatEl = $('#chat');
+    const preview = chatEl?._preview;
     const hasRenderedSameSession = Boolean(
-        preserveExisting
+        (preview || preserveExisting)
         && chatEl
         && chatEl.dataset.agent === name
         && chatEl.dataset.scope === scope
-        && chatEl.querySelector('[data-chat-log-id], .chat-user, .chat-bot, .chat-pending-queued'),
+        && (preview || chatEl.querySelector('[data-chat-log-id], .chat-user, .chat-bot, .chat-pending-queued')),
     );
     _chatSnapshotReady = false;
     _chatSessionId = null;
     chatLogs[name] = _newChatLogState();
     scrollAfterLoad = true;
     _chatLoading = true;
+    if (!hasRenderedSameSession) {
+        if (preview || chatEl.inert) _clearChatPreview(chatEl);
+        chatEl._snapshot = null;
+        chatEl._trimmed = false;
+    }
 
     let slowFallbackTimer = null;
     const clearSlowFallback = () => {
@@ -4565,6 +5096,7 @@ async function _showChatFor(name, scope, options = {}) {
             slowFallbackTimer = null;
         }
     };
+    controller.signal.addEventListener('abort', clearSlowFallback, {once: true});
     const showOfflineFallbackIfAvailable = () => {
         if (!_chatLoadIsCurrent(generation, name, scope) || _chatSnapshotReady) return false;
         const curChat = $('#chat');
@@ -4613,16 +5145,44 @@ async function _showChatFor(name, scope, options = {}) {
         clearSlowFallback();
         if (!_chatLoadIsCurrent(generation, name, scope)) return false;
         const fetchMeta = _historyFetchMeta.get(rows);
+        if (preview && fetchMeta?.reuse) {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            if (!_chatLoadIsCurrent(generation, name, scope) || controller.signal.aborted) return false;
+        }
         _chatSessionId = rows.length ? (rows[rows.length - 1].session_id || rows[0].session_id || null) : null;
         const freshChat = $('#chat');
+        const snapshot = _commitChatSnapshot(scope, name, rows, fetchMeta);
+        const promote = preview && preview === freshChat._preview && fetchMeta?.reuse && snapshot && preview.entry === snapshot
+            && preview.meta.lastId === fetchMeta.lastId;
+        _clearChatPreview(freshChat);
         if (freshChat) {
+            freshChat._snapshot = snapshot;
             delete freshChat.dataset.offlineSnapshot;
             freshChat.dataset.agent = name;
             freshChat.dataset.scope = scope;
-            freshChat.replaceChildren();
+            if (!promote) {
+                freshChat._trimmed = false;
+                freshChat.replaceChildren();
+            }
         }
         _showChatOfflineBanner(false);
-        _renderHistory(name, rows, fetchMeta || {});
+        if (promote) _promoteChatFrame(preview, fetchMeta.append);
+        else _renderHistory(name, rows, fetchMeta || {});
+        if (!freshChat.dataset.positionReady) {
+            if (!promote || fetchMeta.append.length) freshChat._nodeCount = _chatTreeSize(freshChat);
+            _trackChatNodeBudget(freshChat, []);
+            initChatPositionMemory();
+            initChatTimeline();
+        }
+        if (promote || !rows.length) {
+            const orch = orchData.find(item => item.scope === scope && item.name === name);
+            if (orch) _recordScopeSeen(scope, orch, chatLogs[name].lastId);
+        }
+        if (_unreadTabs.has(currentScope)) {
+            _unreadTabs.delete(currentScope);
+            _saveUnreadScopes();
+            updateOrchTabDots();
+        }
         _saveChatOfflineSnapshot(scope, name, rows, _chatSessionId);
         if (typeof _reconcileAndMountPendingSendsForChat === 'function') {
             _reconcileAndMountPendingSendsForChat(scope, name, rows);
@@ -4631,6 +5191,7 @@ async function _showChatFor(name, scope, options = {}) {
         _chatSnapshotReady = true;
         _chatLoading = false;
         connectSSE(true);
+        if (promote) return true;
         _afterPaint(() => {
             if (!_chatLoadIsCurrent(generation, name, scope)) return;
             const chatNode = $('#chat');
@@ -4660,7 +5221,12 @@ async function _showChatFor(name, scope, options = {}) {
         if (controller.signal.aborted || !_chatLoadIsCurrent(generation, name, scope)) return false;
         console.warn(`[chat] история ${name} не пришла — ${error.name}: ${error.message}`);
         _pollNoteFailure('chat', error);
-        if (hasRenderedSameSession) {
+        if (_chatAccessDenied(error)) {
+            _denyChatHistory(scope, name, error);
+            return false;
+        }
+        if (hasRenderedSameSession && (!preview || preview === chatEl._preview)) {
+            $('#chat-sync-hint')?.remove();
             if (chatEl) {
                 chatEl.dataset.offlineSnapshot = '1';
                 chatEl.setAttribute('aria-busy', 'false');
@@ -4685,33 +5251,24 @@ async function _showChatFor(name, scope, options = {}) {
 
 async function onOrchestratorChange() {
     saveDraft();
-    _captureChatReadFrontier();
     if (typeof Connection?.beginSwitch === 'function') Connection.beginSwitch(2000);
-    _closeEventSource();
-    if (_chatLoadController) _chatLoadController.abort();
-    _chatSnapshotReady = false;
     const picker = $('#orch-picker');
     const opt = picker.selectedOptions[0];
+    _switchChatPanel(picker.value, opt?.dataset?.name);
     currentScope = picker.value || null;
     // V-621: чипы тегов другого оркестратора не должны пережить переключение scope.
     _taskTagFilter.clear();
-    _unreadTabs.delete(currentScope);
-    _saveUnreadScopes();
-    _recordScopeSeen(currentScope, orchData.find(o => o.scope === currentScope) || null);
     chatLogs = {};
     currentSessions = [];
-    resetChatTransientState();
     selectedAgent = opt?.dataset?.name || null;
     if (currentScope && selectedAgent) {
         localStorage.setItem('lastOrchScope', currentScope);
         localStorage.setItem('lastOrchName', selectedAgent);
     }
-    resetCompactEventCards();
-    $('#chat').replaceChildren();
-    $('#agent-list')?.replaceChildren();
     _prepareChatAnchorRestore(true);
     // Dispatch the primary GET before presence, sidebar work and optional panels.
     _showChatFor(selectedAgent, currentScope);
+    $('#agent-list')?.replaceChildren();
     window.OrchestraOwnerActivity?.setScope(currentScope);
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateAgentInfo(null);
@@ -4728,16 +5285,12 @@ async function onOrchestratorChange() {
 async function selectAgent(name) {
     if (name === selectedAgent && (_chatSnapshotReady || _chatLoading)) return;
     saveDraft();
-    _captureChatReadFrontier();
     if (typeof Connection?.beginSwitch === 'function') Connection.beginSwitch(2000);
-    _closeEventSource();
-    resetChatTransientState();
+    _switchChatPanel(currentScope, name);
     const previousAgent = selectedAgent;
     selectedAgent = name;
     _hideRateLimitBanner();
     _showChatDropError('');
-    resetCompactEventCards();
-    $('#chat').replaceChildren();
     _prepareChatAnchorRestore(true);
     const history = _showChatFor(name, currentScope);
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
@@ -5383,7 +5936,7 @@ function renderAgentList(sessions) {
             agentColors[s.name] = s.color;
             colorsChanged = true;
         }
-        _sessionIds[_chatPositionKey(currentScope, s.name)] = s.id;  // ключ валидности кеша чата
+        _noteChatSession(currentScope, s.name, s.id);
     }
     if (colorsChanged) _repaintSenderColors();
 
@@ -6019,6 +6572,7 @@ async function refreshSessions(opts = {}) {
             const freshOrchs = await api('/api/orchestrators', { signal });
             _markUnreadTurns(orchData, freshOrchs);
             for (const fo of freshOrchs) {
+                _noteChatSession(fo.scope, fo.name, fo.id);
                 const existing = orchData.find(o => o.name === fo.name && o.scope === fo.scope) || orchData.find(o => o.name === fo.name);
                 if (existing) {
                     existing.status = fo.status;
