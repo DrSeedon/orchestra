@@ -4050,9 +4050,10 @@ async def bg_create(type: str, message: str = "", target: str = "",
                     command: str = "", host: str = "", cron_expr: str = "",
                     interval_seconds: int = 60,
                     timeout_seconds: int = 3600,
+                    command_timeout_seconds: int | None = None,
                     progress_command: str = "", progress_from_output: bool = False,
                     progress_interval_seconds: int = 5) -> str:
-    """Create a durable job and wake its target on trigger; survives hibernate. Returns a job receipt, not command completion. Types: run executes command (optional host); timer uses delay_seconds; file watches path for regex pattern; command checks command output for pattern every interval_seconds; ssh streams host command for pattern; cron uses 5-field UTC cron_expr; cron_command runs on cron_expr and wakes for matching completed output; each run is killed after 600 s without a wake (timeout shows only in bg_list last_output). cron types recur, skip missed downtime fires without backfill. target defaults to caller. timeout_seconds defaults to 3600, max 86400; 0 means no expiry only for file/command/ssh/cron/cron_command. Progress (run only; the model starts it once and is not woken per sample): set progress_command (a short read-only command run every progress_interval_seconds, min 5, 10 s limit, same host/cwd/limits as the run) or progress_from_output=True (read the run's own output). Each sample is one JSON object, either the last stdout line or a line `ORCHESTRA_PROGRESS {json}`: {"status":"running|paused|waiting|done|error","label":"text","completed":N,"total":N,"unit":"MB","percent":0-100,"rate":N per second,"eta_seconds":N}; every field is optional, send only what is really known (no guessed total or ETA). The dashboard job card shows percent, rate, approximate ETA and freshness; only job completion or failure wakes the target."""
+    """Create a durable job and wake its target on trigger; survives hibernate. Returns a job receipt, not command completion. Types: run executes command (optional host); timer uses delay_seconds; file watches path for regex pattern; command checks command output for pattern every interval_seconds; ssh streams host command for pattern; cron uses 5-field UTC cron_expr; cron_command runs on cron_expr and wakes for matching completed output; each run defaults to a 600 s timeout (override via command_timeout_seconds, 1-3600). cron types recur, skip missed downtime fires without backfill. target defaults to caller. timeout_seconds defaults to 3600, max 86400; 0 means no expiry only for file/command/ssh/cron/cron_command. Progress (run only; the model starts it once and is not woken per sample): set progress_command (a short read-only command run every progress_interval_seconds, min 5, 10 s limit, same host/cwd/limits as the run) or progress_from_output=True (read the run's own output). Each sample is one JSON object, either the last stdout line or a line `ORCHESTRA_PROGRESS {json}`: {"status":"running|paused|waiting|done|error","label":"text","completed":N,"total":N,"unit":"MB","percent":0-100,"rate":N per second,"eta_seconds":N}; every field is optional, send only what is really known (no guessed total or ETA). The dashboard job card shows percent, rate, approximate ETA and freshness; only job completion or failure wakes the target."""
     config = {}
     if type == "timer":
         config = {"delay_seconds": delay_seconds}
@@ -4078,6 +4079,8 @@ async def bg_create(type: str, message: str = "", target: str = "",
             "command": command,
             "pattern": pattern,
         }
+        if command_timeout_seconds is not None:
+            config["command_timeout_seconds"] = command_timeout_seconds
     target_name = target or WORKER_NAME
     result = await _api("POST", "/api/bg/jobs", json={
         "type": type, "config": config, "message": message,

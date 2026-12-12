@@ -3939,7 +3939,7 @@ class TestCronCommandTopicBoundary99:
                 "error": b"",
             })()
 
-        async def communicate(process):
+        async def communicate(process, timeout=None):
             return process.output, process.error
 
         monkeypatch.setattr(module, "_spawn_bg_process", create_process)

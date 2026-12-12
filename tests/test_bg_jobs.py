@@ -405,7 +405,7 @@ class TestCronCommand:
         monkeypatch.setattr(module, "_spawn_bg_process", create)
         monkeypatch.setattr(module, "_kill_proc", AsyncMock())
 
-        async def communicate(proc):
+        async def communicate(proc, timeout=None):
             return proc.output, proc.error
 
         monkeypatch.setattr(module, "_communicate_cron_command", communicate)
@@ -448,7 +448,7 @@ class TestCronCommand:
         monkeypatch.setattr(module, "_spawn_bg_process", AsyncMock(return_value=proc))
         monkeypatch.setattr(module, "_kill_proc", AsyncMock())
 
-        async def communicate(process):
+        async def communicate(process, timeout=None):
             return process.output, process.error
 
         monkeypatch.setattr(module, "_communicate_cron_command", communicate)
@@ -494,7 +494,7 @@ class TestCronCommand:
         monkeypatch.setattr(module, "_spawn_bg_process", AsyncMock(return_value=proc))
         monkeypatch.setattr(module, "_kill_proc", AsyncMock())
 
-        async def communicate(process):
+        async def communicate(process, timeout=None):
             return process.output, process.error
 
         monkeypatch.setattr(module, "_communicate_cron_command", communicate)
@@ -546,7 +546,7 @@ async def test_managed_cron_process_inherits_db_path(monkeypatch):
         monkeypatch.setattr(module, "_spawn_bg_process", AsyncMock(return_value=proc))
         monkeypatch.setattr(module, "_kill_proc", AsyncMock())
 
-        async def communicate(process):
+        async def communicate(process, timeout=None):
             return process.output, process.error
 
         monkeypatch.setattr(module, "_communicate_cron_command", communicate)
@@ -583,7 +583,7 @@ async def test_managed_cron_process_inherits_db_path(monkeypatch):
         ]
         monkeypatch.setattr(module, "_spawn_bg_process", AsyncMock(side_effect=procs))
 
-        async def communicate(process):
+        async def communicate(process, timeout=None):
             if process.returncode is None:
                 raise asyncio.TimeoutError
             return process.output, process.error
@@ -634,7 +634,7 @@ async def test_managed_cron_process_inherits_db_path(monkeypatch):
         communicating = asyncio.Event()
         never = asyncio.Event()
 
-        async def blocked(_process):
+        async def blocked(_process, timeout=None):
             communicating.set()
             await never.wait()
 
@@ -656,6 +656,264 @@ async def test_managed_cron_process_inherits_db_path(monkeypatch):
 
         killed.assert_awaited_once_with(proc)
         assert "cron-command-cancel" not in mgr._procs
+
+
+class TestCronCommandTimeout:
+    def test_validate_config_command_timeout_bounds(self):
+        from app.bg_jobs import (
+            _CRON_COMMAND_MAX_TIMEOUT_SECONDS,
+            _CRON_COMMAND_TIMEOUT_SECONDS,
+            _validate_config,
+        )
+
+        assert _CRON_COMMAND_TIMEOUT_SECONDS == 600
+        assert _CRON_COMMAND_MAX_TIMEOUT_SECONDS == 3600
+
+        base = {
+            "cron_expr": "0 3 * * *",
+            "command": "python3 scripts/orchestra_backup.py --daily",
+            "pattern": "BACKUP_FAILURE",
+        }
+        assert _validate_config("cron_command", base) is None
+        assert _validate_config("cron_command", {**base, "command_timeout_seconds": None}) is None
+        for valid in (1, 600, 2700, 3600, 2700.0):
+            assert _validate_config("cron_command", {**base, "command_timeout_seconds": valid}) is None
+        for invalid in (0, -1, 0.5, 3601, True, False, "2700", float("inf"), float("nan")):
+            err = _validate_config("cron_command", {**base, "command_timeout_seconds": invalid})
+            assert err and "command_timeout_seconds" in err
+
+    @pytest.mark.asyncio
+    async def test_create_defaults_to_600_and_preserves_no_expiry(self, db, monkeypatch):
+        from app.bg_jobs import BgJobManager, _CRON_COMMAND_TIMEOUT_SECONDS
+        from app.db import bg_get_job
+
+        mgr = BgJobManager()
+        run_cron = AsyncMock()
+        mgr._run_cron = run_cron
+        result = await mgr.create(
+            "cron_command",
+            {
+                "cron_expr": "0 3 * * *",
+                "command": "python3 monitor.py",
+                "pattern": "ALERT",
+            },
+            "daily alert",
+            "s-1",
+            "w1",
+            "/s",
+            "orch",
+            timeout_seconds=0,
+        )
+        await mgr._tasks[result["id"]]
+
+        assert result["status"] == "active"
+        row = bg_get_job(result["id"])
+        cfg = json.loads(row["config"])
+        assert cfg["no_expiry"] is True
+        assert "command_timeout_seconds" not in cfg
+        assert _CRON_COMMAND_TIMEOUT_SECONDS == 600
+        assert run_cron.await_args.args[5] is None
+        assert run_cron.await_args.kwargs == {
+            "command": "python3 monitor.py",
+            "pattern": "ALERT",
+        }
+
+    @pytest.mark.asyncio
+    async def test_create_honors_explicit_per_job_timeout_with_no_expiry(self, db):
+        from app.bg_jobs import BgJobManager
+        from app.db import bg_get_job
+
+        mgr = BgJobManager()
+        run_cron = AsyncMock()
+        mgr._run_cron = run_cron
+        result = await mgr.create(
+            "cron_command",
+            {
+                "cron_expr": "0 3 * * *",
+                "command": "python3 scripts/orchestra_backup.py --daily",
+                "pattern": "BACKUP_FAILURE",
+                "command_timeout_seconds": 2700,
+            },
+            "daily backup failed",
+            "s-1",
+            "w1",
+            "/s",
+            "orch",
+            timeout_seconds=0,
+        )
+        await mgr._tasks[result["id"]]
+
+        assert result["status"] == "active"
+        row = bg_get_job(result["id"])
+        cfg = json.loads(row["config"])
+        assert cfg["no_expiry"] is True
+        assert cfg["command_timeout_seconds"] == 2700
+        assert (
+            datetime.fromisoformat(row["expires_at"]) - datetime.now(timezone.utc)
+        ).days > 1000
+        assert run_cron.await_args.args[5] is None
+        assert run_cron.await_args.kwargs == {
+            "command": "python3 scripts/orchestra_backup.py --daily",
+            "pattern": "BACKUP_FAILURE",
+            "command_timeout_seconds": 2700,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_timeout", [0, -10, 3601, True, "2700"])
+    async def test_create_rejects_invalid_command_timeout(self, db, bad_timeout):
+        from app.bg_jobs import BgJobManager
+        from app.db import bg_get_active_all
+
+        mgr = BgJobManager()
+        result = await mgr.create(
+            "cron_command",
+            {
+                "cron_expr": "0 3 * * *",
+                "command": "python3 monitor.py",
+                "pattern": "ALERT",
+                "command_timeout_seconds": bad_timeout,
+            },
+            "alert",
+            "s-1",
+            "w1",
+            "/s",
+            "orch",
+            timeout_seconds=0,
+        )
+
+        assert "error" in result
+        assert "command_timeout_seconds" in result["error"]
+        assert bg_get_active_all() == []
+
+    @pytest.mark.asyncio
+    async def test_communicate_cron_command_uses_default_and_explicit_timeout(self, monkeypatch):
+        import app.bg_jobs as module
+
+        seen_timeouts = []
+
+        async def fake_wait_for(coro, timeout):
+            seen_timeouts.append(timeout)
+            return await coro
+
+        class FakeProc:
+            async def communicate(self):
+                return b"ok", b""
+
+        monkeypatch.setattr(module.asyncio, "wait_for", fake_wait_for)
+
+        assert await module._communicate_cron_command(FakeProc()) == (b"ok", b"")
+        assert await module._communicate_cron_command(FakeProc(), timeout=2700) == (b"ok", b"")
+        assert seen_timeouts == [600, 2700]
+
+        with pytest.raises(ValueError, match="command_timeout_seconds"):
+            await module._communicate_cron_command(FakeProc(), timeout=0)
+        with pytest.raises(ValueError, match="command_timeout_seconds"):
+            await module._communicate_cron_command(FakeProc(), timeout=3601)
+
+    @pytest.mark.asyncio
+    async def test_fire_cron_command_uses_effective_timeout_and_reports_it(
+        self, db, mgr_mock, monkeypatch, caplog,
+    ):
+        import app.bg_jobs as module
+        from app.bg_jobs import BgJobManager
+        from app.db import bg_get_job, bg_save_job
+
+        mgr = BgJobManager()
+        manager, session = mgr_mock
+        mgr.set_session_manager(manager)
+        now = datetime.now(timezone.utc)
+        bg_save_job({
+            "id": "bg-backup-timeout",
+            "type": "cron_command",
+            "config": json.dumps({
+                "cron_expr": "0 3 * * *",
+                "command": "python3 scripts/orchestra_backup.py --daily",
+                "pattern": "BACKUP_FAILURE",
+                "no_expiry": True,
+                "command_timeout_seconds": 2700,
+            }),
+            "message": "daily backup failed",
+            "target_session_id": "s-1",
+            "target_name": "w1",
+            "target_scope": "/s",
+            "created_by_name": "orch",
+            "status": "active",
+            "expires_at": (now + timedelta(days=36500)).isoformat(),
+            "trigger_at": None,
+            "created_at": now.isoformat(),
+            "last_output": "",
+        })
+        proc = TestCronCommand._proc(returncode=None)
+        monkeypatch.setattr(module, "_spawn_bg_process", AsyncMock(return_value=proc))
+        killed = AsyncMock()
+        monkeypatch.setattr(module, "_kill_proc", killed)
+
+        seen_timeouts = []
+
+        async def fake_communicate(_process, timeout=None):
+            seen_timeouts.append(timeout)
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(module, "_communicate_cron_command", fake_communicate)
+
+        with caplog.at_level("WARNING", logger="app.bg_jobs"):
+            await mgr._fire_cron_command(
+                "bg-backup-timeout",
+                "python3 scripts/orchestra_backup.py --daily",
+                "BACKUP_FAILURE",
+                "daily backup failed",
+                "w1",
+                "/s",
+            )
+
+        assert seen_timeouts == [2700]
+        killed.assert_awaited_once_with(proc)
+        row = bg_get_job("bg-backup-timeout")
+        assert row["last_output"] == "[command timed out after 2700 seconds]"
+        assert "timed out after 2700s" in caplog.text
+        notified = session.send.await_args.args[0]
+        assert "limit: 2700 seconds" in notified
+        assert "600 seconds" not in notified
+
+    @pytest.mark.asyncio
+    async def test_fire_cron_command_defaults_to_600_when_unconfigured(
+        self, db, mgr_mock, monkeypatch, caplog,
+    ):
+        import app.bg_jobs as module
+        from app.bg_jobs import BgJobManager
+        from app.db import bg_get_job, bg_save_job
+
+        mgr = BgJobManager()
+        manager, session = mgr_mock
+        mgr.set_session_manager(manager)
+        bg_save_job(TestCronCommand._job("bg-default-timeout", datetime.now(timezone.utc)))
+        proc = TestCronCommand._proc(returncode=None)
+        monkeypatch.setattr(module, "_spawn_bg_process", AsyncMock(return_value=proc))
+        monkeypatch.setattr(module, "_kill_proc", AsyncMock())
+
+        seen_timeouts = []
+
+        async def fake_communicate(_process, timeout=None):
+            seen_timeouts.append(timeout)
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(module, "_communicate_cron_command", fake_communicate)
+
+        with caplog.at_level("WARNING", logger="app.bg_jobs"):
+            await mgr._fire_cron_command(
+                "bg-default-timeout",
+                "python monitor.py",
+                "ALERT",
+                "monitor found work",
+                "w1",
+                "/s",
+            )
+
+        assert seen_timeouts == [600]
+        row = bg_get_job("bg-default-timeout")
+        assert row["last_output"] == "[command timed out after 600 seconds]"
+        assert "timed out after 600s" in caplog.text
+        assert "limit: 600 seconds" in session.send.await_args.args[0]
 
 
 class TestRunExecOutcome:

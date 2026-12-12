@@ -785,6 +785,31 @@ def test_daily_backup_uses_low_overhead_zstd_t2_level1(
     assert "-T2" in zstd_cmds[0] and "-1" in zstd_cmds[0]
 
 
+def test_private_backup_uses_zstd_t2_level1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    root, out = tmp_path / "root", tmp_path / "backups"
+    out.mkdir()
+    private = root / ".orchestra" / "private"
+    private.mkdir(parents=True)
+    (private / "report.md").write_text("evidence\n", encoding="utf-8")
+    _ops_free(monkeypatch, 10 ** 12)
+
+    tar_cmds: list[list[str]] = []
+    orig_run = backup._run
+
+    def spy_run(args: list[str], **kwargs):
+        if args and args[0] == "tar":
+            tar_cmds.append(list(args))
+        return orig_run(args, **kwargs)
+
+    monkeypatch.setattr(backup, "_run", spy_run)
+    archive = backup._backup_private(root, out)
+    assert archive is not None and archive.exists()
+    assert len(tar_cmds) == 1
+    assert tar_cmds[0][0:3] == ["tar", "-I", "zstd -q -T2 -1"]
+
+
 def test_daily_backup_completes_under_concurrent_wal_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
