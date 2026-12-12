@@ -77,6 +77,14 @@ def quiet_until(row, now):
     return end_local.timestamp()
 
 
+def _dashboard_log(session_id, event_id, body):
+    with db._conn() as connection:
+        exists = connection.execute("SELECT 1 FROM logs WHERE session_id=? AND event_id=?",
+                                    (session_id, event_id)).fetchone()
+    if not exists:
+        db.add_log(session_id, datetime.now(timezone.utc), "text", body, event_id=event_id)
+
+
 async def _send(row, manager):
     if row["channel"] == "dashboard":
         session = manager.get_by_name(row["target"],row["scope"])
@@ -84,11 +92,7 @@ async def _send(row, manager):
             raise ValueError("dashboard target does not exist")
         event_id = f"outbox:{row['id']}"
         # Replays after a crash reuse the durable log instead of adding another.
-        with db._conn() as c:
-            exists = c.execute("SELECT 1 FROM logs WHERE session_id=? AND event_id=?",
-                               (session.id,event_id)).fetchone()
-        if not exists:
-            db.add_log(session.id,datetime.now(timezone.utc),"text",row["body"],event_id=event_id)
+        await db.run_write(_dashboard_log, session.id, event_id, row["body"])
         from app.live_broker import broker
         broker.publish(session.id,{"type":"text","content":row["body"],"event_id":event_id})
     elif row["channel"] == "telegram":
@@ -119,7 +123,14 @@ async def _send(row, manager):
 
 
 def _claim(now):
+    now = time.time() if now is None else now
     with db._conn() as c:
+        due = c.execute("""SELECT 1 FROM outbox_messages
+                           WHERE (state='pending' AND next_attempt_at<=?)
+                              OR (state='dispatching' AND lease_until<=?) LIMIT 1""",
+                        (now, now)).fetchone()
+        if not due:
+            return None
         c.execute("BEGIN IMMEDIATE")
         c.execute("""UPDATE outbox_messages
                      SET state=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'pending' END,
@@ -153,12 +164,32 @@ def _claim(now):
     return None
 
 
+def _finish(row, now, failure=None):
+    now = time.time() if now is None else now
+    with db._conn() as connection:
+        if failure is not None:
+            state, detail = failure
+            connection.execute("""UPDATE outbox_messages SET state=?,lease_until=NULL,last_error=?,next_attempt_at=?
+                                  WHERE id=? AND state='dispatching' AND attempts=?""",
+                               (state, detail, now + min(3600, 2 ** min(row["attempts"], 12)),
+                                row["id"], row["attempts"]))
+            return
+        connection.execute("BEGIN IMMEDIATE")
+        updated = connection.execute("""UPDATE outbox_messages SET state='sent',sent_at=?,lease_until=NULL
+                                        WHERE id=? AND state='dispatching' AND attempts=?""",
+                                     (now, row["id"], row["attempts"]))
+        if updated.rowcount:
+            connection.execute("""INSERT OR IGNORE INTO outbox_said_ledger
+                (id,channel,target,dedupe_key,content_fingerprint,said_at) VALUES (?,?,?,?,?,?)""",
+                (row["id"], row["channel"], row["target"], row["dedupe_key"], row["content_fingerprint"], now))
+
+
 async def dispatch_outbox(manager=None, *, now=None):
-    now = time.time() if now is None else seconds(now)
+    now = None if now is None else seconds(now)
     sent = 0
     # Bounded pass; transport is outside SQLite transactions.
     for _ in range(100):
-        row = _claim(now)
+        row = await db.run_write(_claim, now)
         if row is None:
             break
         try:
@@ -172,19 +203,9 @@ async def dispatch_outbox(manager=None, *, now=None):
             detail = type(error).__name__
             if isinstance(error,httpx.HTTPStatusError):
                 detail += f": HTTP {error.response.status_code}"
-            with db._conn() as c:
-                c.execute("""UPDATE outbox_messages SET state=?,lease_until=NULL,last_error=?,next_attempt_at=?
-                             WHERE id=? AND state='dispatching'""",
-                          ("pending" if retry else "failed",detail,
-                           now+min(3600,2 ** min(row["attempts"],12)),row["id"]))
+            await db.run_write(_finish, row, now, ("pending" if retry else "failed", detail))
         else:
-            with db._conn() as c:
-                c.execute("BEGIN IMMEDIATE")
-                c.execute("UPDATE outbox_messages SET state='sent',sent_at=?,lease_until=NULL WHERE id=?",
-                          (now,row["id"]))
-                c.execute("""INSERT OR IGNORE INTO outbox_said_ledger
-                    (id,channel,target,dedupe_key,content_fingerprint,said_at) VALUES (?,?,?,?,?,?)""",
-                    (row["id"],row["channel"],row["target"],row["dedupe_key"],row["content_fingerprint"],now))
+            await db.run_write(_finish, row, now)
             sent += 1
     return sent
 

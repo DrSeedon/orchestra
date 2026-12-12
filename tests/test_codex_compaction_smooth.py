@@ -40,7 +40,7 @@ def _session(backend_type="codex", *, role="orchestrator", tokens=THRESHOLD):
         cwd="/repo",
         role=role,
         backend_type=backend_type,
-        model="gpt-6.1-sol" if backend_type == "codex" else "claude-sonnet-5-5[1m]",
+        model="gpt-6-luna" if backend_type == "codex" else "claude-sonnet-5-5[1m]",
         created_at=datetime.now(timezone.utc),
     )
     session.status = AgentStatus.IDLE
@@ -400,19 +400,43 @@ def test_non_manual_interrupted_turn_keeps_todays_replay(tmp_db):
     _close(spawned)
 
 
-def test_claude_stop_keeps_todays_mailbox_continuation(tmp_db):
-    session = _session("claude", tokens=1000)
+def _stopped_claude_with_mail(role):
+    session = _session("claude", role=role, tokens=1000)
     mailbox.enqueue(
         recipient=session.name, scope=session.scope, sender="peer", body="after turn",
         provenance=MessageProvenance(origin="agent", senders=("peer",)),
     )
     spawned = _idle_tail_doubles(session)
     session._manually_interrupted = True
+    return session, spawned
 
-    session._turns.after_turn_idle_actions(1, allow_precompact=False)
 
-    assert any(c.__qualname__ == "TurnManager._deliver_mailbox" for c in spawned)
-    _close(spawned)
+@pytest.mark.asyncio
+async def test_claude_stop_keeps_todays_mailbox_continuation(tmp_db):
+    session, spawned = _stopped_claude_with_mail("worker")
+    session.send = AsyncMock()
+    try:
+        session._turns.after_turn_idle_actions(1, allow_precompact=False)
+        drain, = [c for c in spawned if c.__qualname__ == "TurnManager._deliver_mailbox"]
+        await drain
+        session.send.assert_awaited_once()
+        assert session.send.await_args.args == ("[from:peer] after turn",)
+        assert session.send.await_args.kwargs["require_submit"] is True
+        assert mailbox.pending(session.name, session.scope) == []
+    finally:
+        _close(spawned)
+
+
+def test_claude_orchestrator_stop_holds_mail_until_a_new_turn(tmp_db):
+    session, spawned = _stopped_claude_with_mail("orchestrator")
+    try:
+        session._turns.after_turn_idle_actions(1, allow_precompact=False)
+        assert not any(c.__qualname__ == "TurnManager._deliver_mailbox" for c in spawned)
+        assert session._turns.mailbox_held_by_stop()
+        row, = mailbox.pending(session.name, session.scope)
+        assert row["body"] == "after turn" and row["claimed_at"] is None
+    finally:
+        _close(spawned)
 
 
 def test_unacknowledged_stop_does_not_replay_either(tmp_db):

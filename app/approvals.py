@@ -65,7 +65,7 @@ def _decision_event(c,row,state,note,decided_by,now):
         idempotency_key=f"approval:{row['id']}:resolved",_connection=c)
 
 
-async def resolve_approval(approval_id, decision, *, note="",decided_by="owner",manager=None):
+def _resolve(approval_id, decision, note, decided_by):
     if decision not in {"approved","rejected"}:
         raise ValueError("decision must be approved or rejected")
     with db._conn() as c:
@@ -76,19 +76,30 @@ async def resolve_approval(approval_id, decision, *, note="",decided_by="owner",
         if row["state"] == "pending":
             state = "expired" if row["expires_at"] <= time.time() else decision
             _decision_event(c,row,state,note,decided_by,time.time())
-        result = _resource(c.execute("SELECT * FROM deferred_approvals WHERE id=?",(approval_id,)).fetchone())
+        return _resource(c.execute("SELECT * FROM deferred_approvals WHERE id=?",(approval_id,)).fetchone())
+
+
+async def resolve_approval(approval_id, decision, *, note="",decided_by="owner",manager=None):
+    result = await db.run_write(_resolve, approval_id, decision, note, decided_by)
     if manager is not None and result["state"] in {"approved","rejected","expired"}:
-        await mailbox.wake_recipient(row["recipient"],row["scope"],manager=manager)
+        await mailbox.wake_recipient(result["recipient"],result["scope"],manager=manager)
     return result
 
 
-async def sweep_expired_approvals(*,now=None,manager=None):
-    now = time.time() if now is None else seconds(now)
+def _expire_due(now):
     with db._conn() as c:
+        if not c.execute("SELECT 1 FROM deferred_approvals WHERE state='pending' AND expires_at<=? LIMIT 1", (now,)).fetchone():
+            return []
         c.execute("BEGIN IMMEDIATE")
         rows = c.execute("SELECT * FROM deferred_approvals WHERE state='pending' AND expires_at<=?",(now,)).fetchall()
         for row in rows:
             _decision_event(c,row,"expired","Approval expired","system",now)
+        return rows
+
+
+async def sweep_expired_approvals(*,now=None,manager=None):
+    now = time.time() if now is None else seconds(now)
+    rows = await db.run_write(_expire_due, now)
     if manager is not None:
         import asyncio
         await asyncio.gather(*(mailbox.wake_recipient(r["recipient"],r["scope"],manager=manager) for r in rows))

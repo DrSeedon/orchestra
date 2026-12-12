@@ -56,19 +56,26 @@ async def test_successful_turn_does_not_replay_steer_backup(codex_session, monke
 
     session._cost.apply_turn_result = MagicMock(return_value=(True, "end_turn", 1))
     session._cost.update_context_from_turn = MagicMock(return_value=(True, ""))
-    session._turn_start = 1
+    session._turn_start = asyncio.get_running_loop().time()
+    session._backend.has_pending_step_ack = False
+    session._backend._detached = False
     session._last_context = {"percentage": 0}
     session._submit_db_write = MagicMock()
     session._cancel_precompact_timer = MagicMock()
     session._spawn_bg = lambda coroutine: coroutine.close()
-    session._turns.finish_turn_status = MagicMock()
+    session._turns.finish_turn_status = MagicMock(side_effect=lambda: setattr(session, "status", AgentStatus.IDLE))
     session._turns.after_turn_idle_actions = MagicMock()
     monkeypatch.setattr(turns, "_cached_quota_snapshot", lambda *_args: {"state": {}})
 
-    session._turns.handle_turn_end(AgentEvent("turn_end", metadata={
-        "ok": True, "stop_reason": "end_turn", "event_id": "turn-703",
-        "num_turns": 1,
-    }))
+    async def events():
+        yield AgentEvent("turn_end", metadata={
+            "ok": True, "stop_reason": "end_turn", "event_id": "turn-703",
+            "num_turns": 1,
+        })
+
+    session._backend.events = events
+    await session._turn_event_loop()
+    session._turns.after_turn_idle_actions.assert_called_once()
 
     assert mailbox.pending(session.name, session.scope) == []
     session._backend.send.assert_awaited_once_with("urgent follow-up")
@@ -86,12 +93,11 @@ async def test_failed_codex_turn_replays_steer_backup_exactly_once(codex_session
     session._turns.publish_turn_finished = MagicMock()
     session._turns.report_abnormal_end = MagicMock()
     session._hibernate.schedule = MagicMock()
-    session._spawn_bg = lambda coroutine: asyncio.create_task(coroutine)
     session.send = AsyncMock()
     session.status = AgentStatus.RUNNING
 
     session._finish_failed_running_turn("Codex turn interrupted")
-    await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(*session._background_tasks), timeout=3)
     session.send.assert_awaited_once()
     assert "urgent follow-up" in session.send.await_args.args[0]
     assert mailbox.pending(session.name, session.scope) == []

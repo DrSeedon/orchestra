@@ -2,6 +2,7 @@
 
 from app.task_refs import task_ref as public_task_ref
 
+import asyncio
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ import re
 import sqlite3
 import time
 from contextlib import nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -46,6 +48,7 @@ def _db_path_from_env() -> Path:
 
 DB_PATH = _db_path_from_env()
 SQLITE_BUSY_TIMEOUT_MS = 30000
+_worker_busy_ms = ContextVar("worker_busy_ms", default=None)
 
 
 def is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -60,20 +63,39 @@ def _conn(path: Path | None = None) -> sqlite3.Connection:
     """Open an owned connection, closed by its context or explicitly by its caller."""
     path = DB_PATH if path is None else Path(path)
     path.parent.mkdir(exist_ok=True)
+    busy_ms = _worker_busy_ms.get() or SQLITE_BUSY_TIMEOUT_MS
     conn = sqlite3.connect(
         str(path),
-        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        timeout=busy_ms / 1000.0,
         factory=OwnedConnection,
     )
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+async def run_write(operation, /, *args, **kwargs):
+    """Run one self-contained transaction; never retry a transport or a partial commit."""
+    def attempt():
+        _worker_busy_ms.set(75)
+        return operation(*args, **kwargs)
+
+    deadline = time.monotonic() + SQLITE_BUSY_TIMEOUT_MS / 1000
+    delay = 0.05
+    while True:
+        try:
+            return await asyncio.to_thread(attempt)
+        except sqlite3.OperationalError as error:
+            if not is_sqlite_lock_error(error) or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(delay + random.uniform(0, 0.05))
+            delay = min(1.0, delay * 2)
 
 
 def _run_sqlite_write_with_lock_retry(

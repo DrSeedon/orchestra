@@ -138,11 +138,12 @@ def cancel_timer(timer_id, reason="cancelled_by_agent"):
                          (reason,time.time(),timer_id)).rowcount == 1
 
 
-async def tick_timers(manager=None, *, now=None):
-    now = time.time() if now is None else seconds(now)
+def _fire_due(now):
     addresses = set()
     fired = 0
     with db._conn() as c:
+        if not c.execute("SELECT 1 FROM timers WHERE state='active' AND next_due_at<=? LIMIT 1", (now,)).fetchone():
+            return fired, addresses
         c.execute("BEGIN IMMEDIATE")
         rows = c.execute("SELECT * FROM timers WHERE state='active' AND next_due_at<=? ORDER BY next_due_at", (now,)).fetchall()
         for row in rows:
@@ -162,6 +163,12 @@ async def tick_timers(manager=None, *, now=None):
                 idempotency_key=f"timer:{row['id']}:fire:{fire}", _connection=c)
             addresses.add((row["recipient"],row["scope"]))
             fired += 1
+    return fired, addresses
+
+
+async def tick_timers(manager=None, *, now=None):
+    now = time.time() if now is None else seconds(now)
+    fired, addresses = await db.run_write(_fire_due, now)
     if manager is not None:
         from app.restart_drain import is_draining
 

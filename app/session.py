@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app import agentic_compact, temp_rules
+from app import agentic_compact, db, temp_rules
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
@@ -2022,6 +2022,11 @@ class AgentSession:
                     raise RuntimeError(cooldown["message"])
 
             capabilities = get_runtime(self.backend_type).capabilities
+            if self._turns.codex_turn_settling():
+                if require_submit:
+                    raise DeliveryDeferred("Codex turn is settling; queue this message")
+                if delivery is not None and allow_running_delivery:
+                    return
             if (
                 not self._compacting
                 and not self._overflow_compact_scheduled
@@ -2104,7 +2109,7 @@ class AgentSession:
                     if hold == "hold" and isinstance(delivery_id, str):
                         from app.message_deliveries import hold_message_delivery_for_turn_end
 
-                        if hold_message_delivery_for_turn_end(delivery_id):
+                        if await self._turns.write_turn_mailbox(hold_message_delivery_for_turn_end, delivery_id):
                             self._turns.note_turn_end_hold(provenance)
                             return
                     dispatch_started = False
@@ -2159,6 +2164,12 @@ class AgentSession:
                     except Exception as error:
                         if dispatch_started:
                             await delivery.mark_unknown(error)
+                            from app.backend_codex import CodexSubmissionRejectedError
+
+                            if (isinstance(error, CodexSubmissionRejectedError)
+                                    and self._backend is backend and not backend.active_turn_id
+                                    and (self._listen_task is None or self._listen_task.done())):
+                                self._finish_failed_running_turn("Codex refused steer without a live listener")
                         raise
 
                 deferred_interrupt = (
@@ -2190,7 +2201,8 @@ class AgentSession:
                     # Every sender: one combined auto-report must not read as one worker's.
                     sender = ", ".join(provenance.senders)
                     try:
-                        mailbox.enqueue(
+                        await self._turns.write_turn_mailbox(
+                            mailbox.enqueue,
                             recipient=self.name, scope=self.scope, sender=sender,
                             body=_strip_sender_prefix(message, sender)
                             if provenance.origin == "agent" else message,
@@ -2222,22 +2234,23 @@ class AgentSession:
                     if durable_acp_steer:
                         from app import mailbox
 
-                        mailbox_id = mailbox.enqueue(
+                        mailbox_id = await db.run_write(
+                            mailbox.enqueue,
                             self.name, self.scope, provenance.senders[0], message,
                             provenance=MessageProvenance(
                                 "user", provenance.senders, "acp_steer_backup_pending", active_tool_turn_id,
                             ),
                         )
 
-                        def submitted():
-                            mailbox.mark_delivered([mailbox_id])
-                            self._ack_pending_facts(fact_keys)
+                        async def submitted(accepted):
+                            if accepted:
+                                await db.run_write(mailbox.mark_delivered, [mailbox_id])
+                                self._ack_pending_facts(fact_keys)
 
                         self._exclude_skillcache_turn("steered")
                         self._log("status", "message accepted and queued until the current tool batch finishes")
-                        await backend.send(
-                            InjectedMessage(injected, provenance, message_event_id), on_submitted=submitted,
-                        )
+                        await backend.send(InjectedMessage(injected, provenance, message_event_id))
+                        backend.on_submission_settled(submitted)
                         return
                     if (
                         self.backend_type == "codex"
@@ -2252,7 +2265,8 @@ class AgentSession:
                         prefix = f"[from:{sender}] "
                         if provenance.origin == "agent" and body.startswith(prefix):
                             body = body[len(prefix):]
-                        mailbox_id = mailbox.enqueue(
+                        mailbox_id = await self._turns.write_turn_mailbox(
+                            mailbox.enqueue,
                             recipient=self.name,
                             scope=self.scope,
                             sender=sender,
@@ -2264,6 +2278,8 @@ class AgentSession:
                                 ref=turn_id,
                             ),
                         )
+                        if self._backend is not backend or backend.active_turn_id != turn_id:
+                            raise DeliveryDeferred("Codex turn ended while saving the steer")
                     self._exclude_skillcache_turn("steered")
                     if self.backend_type == "antigravity":
                         steer_payload = InjectedMessage(injected, provenance, message_event_id)
@@ -2278,7 +2294,7 @@ class AgentSession:
                     if mailbox_id is not None:
                         from app import mailbox
 
-                        mailbox.mark_codex_steer_submitted(mailbox_id)
+                        await self._turns.write_turn_mailbox(mailbox.mark_codex_steer_submitted, mailbox_id)
                     self._ack_pending_facts(fact_keys)
                     if self.backend_type == "codex":
                         self._log("status", "message steered into active Codex turn")
@@ -2586,7 +2602,7 @@ class AgentSession:
                     message = f"{inject_prefix}{message}"
 
             # Rows the owner's Stop held back go out first, with this new turn (02.11).
-            held = self._turns.claim_mailbox_held_after_stop()
+            held = await self._turns.claim_mailbox_held_after_stop() if self._mailbox_held_after_stop else []
             provider_accepted = False
             try:
                 if held:
@@ -2598,7 +2614,7 @@ class AgentSession:
                 # agent in RUNNING forever (task #97). Reset to IDLE on failure.
                 message, fact_keys = self._attach_pending_facts(message)
             except BaseException:
-                self._turns.release_mailbox_held_after_stop(held)
+                await self._turns.release_mailbox_held_after_stop(held)
                 raise
             outbound_message = message
             pending_handoff = self.runtime_handoff
@@ -2659,12 +2675,12 @@ class AgentSession:
                     if allow_running_delivery:
                         self._spawn_bg(watch_turn_start(self, delivery.delivery_id))
             except asyncio.CancelledError as error:
-                self._settle_held_mailbox(held, backend, provider_accepted)
+                await self._settle_held_mailbox(held, backend, provider_accepted)
                 if delivery is not None and (dispatch_started or (acp_receipt and delivery.dispatched)):
                     await delivery.mark_unknown(error)
                 raise
             except Exception as error:
-                self._settle_held_mailbox(held, backend, provider_accepted)
+                await self._settle_held_mailbox(held, backend, provider_accepted)
                 if delivery is not None and (dispatch_started or (acp_receipt and delivery.dispatched)):
                     await delivery.mark_unknown(error)
                 if self.status == AgentStatus.RUNNING and (not acp_receipt or self._turn_gen == receipt_turn_gen):
@@ -2672,7 +2688,8 @@ class AgentSession:
                     self._persist()
                     self._turns.publish_turn_finished()
                 raise
-            self._turns.complete_mailbox_held_after_stop(held, backend)
+            if held or self._mailbox_held_after_stop:
+                await self._turns.complete_mailbox_held_after_stop(held, backend)
             self._ack_pending_facts(fact_keys)
             if self.backend_type == "antigravity":
                 from app.db import clear_antigravity_quota_wake
@@ -3369,17 +3386,17 @@ class AgentSession:
             from app import mailbox
 
             queued = (
-                [] if self._turns.hold_mailbox_after_stop()
-                else mailbox.claim(self.name, self.scope)
+                0 if self._turns.hold_mailbox_after_stop()
+                else mailbox.claimable_count(self.name, self.scope)
             )
         except Exception as error:
             logger.warning(
                 "[%s] failed-turn mailbox claim failed: %s: %s",
                 self.name, type(error).__name__, error,
             )
-            queued = []
+            queued = 0
         if queued:
-            self._spawn_bg(self._turns._deliver_mailbox(queued))
+            self._spawn_bg(self._turns._deliver_mailbox(None))
         elif self._pending_messages:
             self._spawn_bg(self._flush_pending())
         else:
@@ -3419,6 +3436,8 @@ class AgentSession:
                 async for event in self._backend.events():
                     self._last_msg_time = asyncio.get_event_loop().time()
                     self._last_event = describe_event(event)
+                    if event.type == "turn_end":
+                        await self._turns.settle_turn_mailbox(event)
                     self._handle_event(event)
                     consecutive_failures = 0
                 # Persistent streams may return without error when the upstream closes.
@@ -3600,6 +3619,10 @@ class AgentSession:
                             "[%s] ACP journal barrier hit transient SQLite lock (%s) on turn_end; proceeding without failing turn",
                             self.name, exc,
                         )
+                if event.type == "turn_end":
+                    await self._turns.settle_turn_mailbox(event)
+                    if self._turn_gen != my_gen:
+                        break
                 self._handle_event(event)
                 if native_loop_guard:
                     meta = event.metadata
@@ -3683,7 +3706,6 @@ class AgentSession:
                 # and avoid emitting a fake abnormal-end report or flushing pending messages.
                 pass
             elif self.status == AgentStatus.RUNNING:
-                backend = self._backend
                 if continuing and not cancelled and not self._manually_interrupted:
                     self.status = AgentStatus.IDLE
                     self._persist()
@@ -3698,12 +3720,15 @@ class AgentSession:
                 else:
                     self.status = AgentStatus.IDLE
                     self._persist()
-                    if not cancelled:
+                    if self._backend is backend and self._has_stale_codex_turn():
+                        await self._discard_stale_codex_backend()
+                    if not cancelled and self._turn_gen == my_gen:
                         self._turns.report_abnormal_end("event stream ended without turn end")
-                    if self._pending_messages:
-                        self._spawn_bg(self._flush_pending())
-                    else:
-                        self._hibernate.schedule()
+                    if self._turn_gen == my_gen:
+                        if self._pending_messages:
+                            self._spawn_bg(self._flush_pending())
+                        else:
+                            self._hibernate.schedule()
             reattached_ref = getattr(self, "_reattached_turn_ref", "")
             if not cancelled and not was_detached and reattached_ref and self._turn_gen == my_gen:
                 self._reattached_turn_ref = ""
@@ -4394,7 +4419,7 @@ class AgentSession:
                         tuple(msgs),
                     )
                 self._turns.sync_backend_shell_policy()
-                held = self._turns.claim_mailbox_held_after_stop()
+                held = await self._turns.claim_mailbox_held_after_stop() if self._mailbox_held_after_stop else []
                 try:
                     if held:
                         self._exclude_skillcache_turn("combined_input")
@@ -4406,9 +4431,10 @@ class AgentSession:
                         combined = InjectedMessage(combined, acp_provenance, "")
                     await backend.send(combined)
                 except BaseException:
-                    self._turns.release_mailbox_held_after_stop(held)
+                    await self._turns.release_mailbox_held_after_stop(held)
                     raise
-                self._turns.complete_mailbox_held_after_stop(held, backend)
+                if held or self._mailbox_held_after_stop:
+                    await self._turns.complete_mailbox_held_after_stop(held, backend)
                 self._ack_pending_facts(fact_keys)
                 if any(getattr(item, "subtype", "") in {"restart", "restart_wake"} for item in acp_inputs):
                     from app.db import acknowledge_restart_cut_turns, clear_restart_orchestra_wake
@@ -4501,9 +4527,26 @@ class AgentSession:
     async def hibernate_now(self) -> dict:
         return await self._hibernate.hibernate_now(manual=True)
 
+    def _has_stale_codex_turn(self) -> bool:
+        return (
+            self.backend_type == "codex" and self.status == AgentStatus.IDLE
+            and not self._compacting and getattr(self._backend, "compact_pending", False) is not True
+            and bool(getattr(self._backend, "active_turn_id", None))
+            and getattr(self._backend, "_detached", False) is not True
+        )
+
+    async def _discard_stale_codex_backend(self) -> None:
+        backend, self._backend = self._backend, None
+        try:
+            await backend.disconnect()
+        except Exception as error:
+            self._log("error", f"stale Codex backend disconnect failed: {err_text(error)}")
+
     async def interrupt(self) -> None:
         async with self._lifecycle_lock:
             self._turn_start_cancel_gen += 1
+            if self._has_stale_codex_turn():
+                await self._discard_stale_codex_backend()
             was_running = self.status == AgentStatus.RUNNING
             backend = self._backend if (
                 was_running or self._compacting
@@ -6818,13 +6861,13 @@ class AgentSession:
             return previous
         return None
 
-    def _settle_held_mailbox(self, held: list[dict], backend, provider_accepted: bool) -> None:
+    async def _settle_held_mailbox(self, held: list[dict], backend, provider_accepted: bool) -> None:
         """A failed new-turn send: held rows the provider took are acknowledged (they are
         in the turn), the others return to the mailbox for the next turn."""
         if provider_accepted:
-            self._turns.complete_mailbox_held_after_stop(held, backend)
+            await self._turns.complete_mailbox_held_after_stop(held, backend)
         else:
-            self._turns.release_mailbox_held_after_stop(held)
+            await self._turns.release_mailbox_held_after_stop(held)
 
     def compaction_state(self) -> dict | None:
         """Codex context compaction in progress, for the dashboard and Telegram (02.11).

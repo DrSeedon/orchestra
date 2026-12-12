@@ -30,6 +30,7 @@ from app.backend_jsonrpc import (
     runner_frame_payload_hash,
 )
 from app.events import AgentEvent
+from app.session_state import DeliveryDeferred
 from app.backend_protocol import CodexWriterConflictError
 from app.runtime_history import (
     CODEX_CLI_HISTORY_VERSION,
@@ -838,6 +839,10 @@ class CodexBackend(JsonRpcStdioTransport):
         return self._active_turn_id
 
     @property
+    def turn_settling(self) -> bool:
+        return self._events_active and not self._active_turn_id
+
+    @property
     def compact_pending(self) -> bool:
         """Includes an unknown remote outcome after a local timeout/cancellation."""
         return self._compact_operation is not None
@@ -1534,11 +1539,12 @@ class CodexBackend(JsonRpcStdioTransport):
             raise RuntimeError("Codex turn is starting; queue this message")
 
         user_input = self._build_user_input_items(message)
-        if self._active_turn_id:
+        turn_id = self._active_turn_id
+        if turn_id:
             try:
                 await self._request("turn/steer", {
                     "threadId": self._thread_id,
-                    "expectedTurnId": self._active_turn_id,
+                    "expectedTurnId": turn_id,
                     "input": user_input,
                 })
             except CodexProtocolError as error:
@@ -1546,13 +1552,15 @@ class CodexBackend(JsonRpcStdioTransport):
                 # protocol/internal errors and transport loss remain ambiguous.
                 if (error.error.get("code") == -32600
                         and error.error.get("message") == "no active turn to steer"):
+                    if self._active_turn_id == turn_id:
+                        self._active_turn_id = None
                     raise CodexSubmissionRejectedError("turn/steer", error.error) from error
                 raise
             return
-        if self._events_active:
+        if self.turn_settling:
             # The server completed the old turn but session.py has not left its event
             # iterator yet. Queue at the session layer so the new turn gets a listener.
-            raise RuntimeError("Codex turn is settling; queue this message")
+            raise DeliveryDeferred("Codex turn is settling; queue this message")
 
         self._clear_deferred_control()
         await self._reload_stale_managed_config_before_turn()

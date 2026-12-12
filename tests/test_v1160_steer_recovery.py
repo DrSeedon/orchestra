@@ -138,6 +138,8 @@ async def _deferred_interrupt(h, *, expect_redelivery: bool = True) -> None:
         if sum(method == "turn/start" for method, _ in h.requests) >= 2:
             break
         await asyncio.sleep(0.05)
+    if expect_redelivery:
+        await _wait_for(lambda: not mailbox.pending(NAME, SCOPE))
 
 
 def _turn_inputs(h) -> list[str]:
@@ -235,6 +237,7 @@ async def test_late_record_and_turn_metadata_never_confirm_a_steer_on_a_new_back
             break
         await asyncio.sleep(0.05)
     assert _turn_inputs(h)[-1] == "[from:user] start the work"
+    await _wait_for(lambda: not mailbox.pending(NAME, SCOPE))
     assert mailbox.pending(NAME, SCOPE) == []
 
 
@@ -261,6 +264,7 @@ async def test_redelivered_initial_input_is_tracked_by_its_new_turn(harness, mon
     await _interrupt_running_turn(h)  # turn 1 → requeue → turn 2 starts with it
     await _wait_for(lambda: len(_turn_inputs(h)) == 2)
     assert _turn_inputs(h)[1] == "[from:worker-1160] keep me"
+    await _wait_for(lambda: not mailbox.pending(NAME, SCOPE))
     second = h.backend.active_turn_id
     row = message_deliveries._row("d-life")
     assert (row["state"], row["provider_ref"]) == ("SUBMITTED", second)
@@ -398,6 +402,7 @@ async def test_mailbox_batch_waits_out_a_compaction_without_a_memory_copy(harnes
     await _wait_for(lambda: len(_turn_inputs(h)) == 2)
     assert _turn_inputs(h)[1] == "[from:worker-1160] during compact"
     assert _occurrences(h, "during compact") == 1
+    await _wait_for(lambda: not mailbox.pending(NAME, SCOPE))
     assert mailbox.pending(NAME, SCOPE) == []
 
 
