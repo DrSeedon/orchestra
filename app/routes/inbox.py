@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
-from app import mailbox
+from app import db, mailbox
 from app.deps import manager
 from app.events import MessageProvenance
 from app.routes.always_on import actor
@@ -25,7 +25,7 @@ async def enqueue_event(req: EventCreate,request: Request):
         if (req.recipient,req.scope) != (who["name"],who["scope"]):
             raise HTTPException(403,"inbox belongs to another session")
     sender = who["name"] if who else req.sender
-    result = mailbox.enqueue_event(req.recipient,req.scope,sender,req.body,
+    result = await db.run_write(mailbox.enqueue_event, req.recipient,req.scope,sender,req.body,
         provenance=MessageProvenance("agent" if who else "platform",(sender,),"inbox_event"),
         idempotency_key=req.idempotency_key)
     await mailbox.wake_recipient(req.recipient,req.scope,manager=manager)

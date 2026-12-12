@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from app.db import turn_usage_add
+from app.db import run_write, turn_usage_add
 from app.harness_guards import CacheBustDetector
 from app.usage_contract import DeferredContext
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
@@ -385,6 +385,7 @@ class TurnManager:
     def __init__(self, s: "AgentSession") -> None:
         self.s = s
         self._cache_bust = CacheBustDetector()
+        self._turn_mailbox_lock = asyncio.Lock()
 
     def cancel_auto_report(self) -> None:
         s = self.s
@@ -652,6 +653,29 @@ class TurnManager:
             logger.warning("[%s] cache_bust_detected %s", s.name, payload)
             s._log("cache_bust_detected", payload)
 
+    async def write_turn_mailbox(self, operation, /, *args, **kwargs):
+        """Keep turn-end cleanup behind already-started holds and steer acknowledgements."""
+        async with self._turn_mailbox_lock:
+            return await run_write(operation, *args, **kwargs)
+
+    async def settle_turn_mailbox(self, event: AgentEvent) -> None:
+        """Settle native steer backups before publishing idle or claiming the next batch."""
+        event_id = str(event.metadata.get("event_id") or "")
+        if not event_id:
+            return
+        if not event.metadata.get("ok", True):
+            await self.recover_failed_turn_steers(event_id)
+        elif self.s.backend_type == "codex":
+            from app import mailbox
+
+            try:
+                await self.write_turn_mailbox(mailbox.complete_codex_steers, self.s.name, self.s.scope, event_id)
+            except Exception as error:
+                logger.warning(
+                    f"[{self.s.name}] successful-turn steer cleanup failed: "
+                    f"{type(error).__name__}: {error}"
+                )
+
     def handle_turn_end(self, event: AgentEvent) -> None:
         s = self.s
         s._cancel_checklist_reminder()
@@ -681,18 +705,6 @@ class TurnManager:
 
             asyncio.create_task(_refresh_antigravity_usage(), name="antigravity-quota-after-turn")
         event_id = str(meta.get("event_id") or "")
-        if ok and event_id and s.backend_type == "codex":
-            from app import mailbox
-
-            try:
-                mailbox.complete_codex_steers(s.name, s.scope, event_id)
-            except Exception as error:
-                logger.warning(
-                    f"[{s.name}] successful-turn steer cleanup failed: "
-                    f"{type(error).__name__}: {error}"
-                )
-        if not ok and event_id:
-            self.recover_failed_turn_steers(event_id)
         try:
             quota_snapshot = _cached_quota_snapshot(s.backend_type, s.model)
         except Exception as error:
@@ -919,7 +931,7 @@ class TurnManager:
         if server_error_retry is not None:
             s._spawn_bg(s._retry_after_server_error(*server_error_retry))
 
-    def recover_failed_turn_steers(self, turn_id: str) -> int:
+    async def recover_failed_turn_steers(self, turn_id: str) -> int:
         """Requeue steers of a turn that ended without success; idempotent.
 
         A failure before the recovery intent is durable retries in-process; one
@@ -929,7 +941,7 @@ class TurnManager:
 
         s = self.s
         try:
-            recovered = message_deliveries.requeue_failed_turn(s.id, turn_id)
+            recovered = await self.write_turn_mailbox(message_deliveries.requeue_failed_turn, s.id, turn_id)
         except Exception as error:
             logger.warning(
                 f"[{s.name}] failed-turn steer recovery unavailable, retrying: "
@@ -948,7 +960,7 @@ class TurnManager:
         for delay in STEER_RECOVERY_RETRY_DELAYS:
             await asyncio.sleep(delay)
             try:
-                recovered = await asyncio.to_thread(
+                recovered = await run_write(
                     message_deliveries.requeue_failed_turn, s.id, turn_id,
                 )
             except Exception as error:
@@ -1016,18 +1028,18 @@ class TurnManager:
             self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
             return
         try:
-            queued = mailbox.claim(s.name, s.scope)
+            queued = mailbox.claimable_count(s.name, s.scope)
         except Exception as exc:
             # Ящик — побочная услуга, жизненный цикл хода важнее. Недоступная таблица
             # (не мигрированная БД, урезанный тестовый стенд) не имеет права ронять
             # завершение хода У ВСЕХ агентов: громко в журнал и обычным путём дальше.
             from app.errtext import err_text as _err
             s._log("error", f"mailbox недоступен, ход завершается обычным путём: {_err(exc)}")
-            queued = []
+            queued = 0
         if queued:
-            s._log("status", f"mailbox: {len(queued)} — продолжаю ход вместо пробуждения")
+            s._log("status", f"mailbox: {queued} — продолжаю ход вместо пробуждения")
             s._spawn_bg(self._deliver_mailbox(
-                queued, live_pct,
+                None, live_pct,
                 allow_auto_report=allow_auto_report,
             ))
             return
@@ -1074,7 +1086,7 @@ class TurnManager:
             or getattr(s, "_mailbox_held_after_stop", False) is True
         )
 
-    def claim_mailbox_held_after_stop(self) -> list[dict]:
+    async def claim_mailbox_held_after_stop(self) -> list[dict]:
         """Claim the rows held by Stop for the turn that is starting now; [] otherwise."""
         s = self.s
         if (not getattr(s, "_mailbox_held_after_stop", False)
@@ -1084,30 +1096,33 @@ class TurnManager:
 
         s._mailbox_held_after_stop = False
         try:
-            return mailbox.claim(s.name, s.scope)
+            return await mailbox.claim_async(s.name, s.scope)
+        except asyncio.CancelledError:
+            s._mailbox_held_after_stop = True
+            raise
         except Exception as exc:
             from app.errtext import err_text as _err
             s._mailbox_held_after_stop = True
             s._log("error", f"mailbox: rows held after Stop stay queued: {_err(exc)}")
             return []
 
-    def release_mailbox_held_after_stop(self, held: list[dict]) -> None:
+    async def release_mailbox_held_after_stop(self, held: list[dict]) -> None:
         """The starting turn was not submitted: the rows wait for the next one."""
         if not held:
             return
         from app import mailbox
 
-        mailbox.release_claim([m["id"] for m in held])
+        await run_write(mailbox.release_claim, [m["id"] for m in held])
         self.s._mailbox_held_after_stop = True
 
-    def complete_mailbox_held_after_stop(self, held: list[dict], backend) -> None:
+    async def complete_mailbox_held_after_stop(self, held: list[dict], backend) -> None:
         """The starting turn was submitted: acknowledge the held rows it carried."""
         if not held:
             if self.s.backend_type in TURN_END_HOLD_STRICT_RUNTIMES and not self.s._manually_interrupted:
                 self.s._mailbox_held_after_stop = False
             return
         started_turn = getattr(backend, "active_turn_id", None)
-        self.complete_mailbox(held, (
+        await self.complete_mailbox(held, (
             "turn", started_turn if isinstance(started_turn, str) and started_turn
             else None, False,
         ))
@@ -1141,7 +1156,7 @@ class TurnManager:
             parts.append(message)
         return "\n\n".join(parts)
 
-    def complete_mailbox(self, queued: list[dict], route=None) -> None:
+    async def complete_mailbox(self, queued: list[dict], route=None) -> None:
         """Acknowledge exactly the rows that were submitted to the provider."""
         from app import mailbox
 
@@ -1156,14 +1171,15 @@ class TurnManager:
         if recovered_delivery_ids:
             from app import message_deliveries
 
-            message_deliveries.complete_recovered_mailbox_delivery(
+            await self.write_turn_mailbox(
+                message_deliveries.complete_recovered_mailbox_delivery,
                 ids, recovered_delivery_ids, route=route,
             )
             wake = getattr(s, "_wake_durable_message_deliveries", None)
             if callable(wake):
                 wake()
         else:
-            mailbox.mark_delivered(ids)
+            await run_write(mailbox.mark_delivered, ids)
 
     def turn_end_hold(self, provenance: MessageProvenance, *,
                       message_kind: str | None = None) -> tuple[str | None, str]:
@@ -1268,13 +1284,13 @@ class TurnManager:
 
         s = self.s
         try:
-            held = mailbox.claim_turn_end_holds(s.name, s.scope)
+            held = await mailbox.claim_async(s.name, s.scope, turn_end_only=True)
         except Exception as error:
             s._log("error", f"mailbox: held messages stay for the turn end: {_err(error)}")
             return 0
         backgrounds = [m for m in held if m["provenance"].origin == "background_task"]
         if backgrounds:
-            mailbox.release_claim([m["id"] for m in backgrounds])
+            await run_write(mailbox.release_claim, [m["id"] for m in backgrounds])
             held = [m for m in held if m not in backgrounds]
         if not held:
             return 0
@@ -1285,21 +1301,19 @@ class TurnManager:
             s.backend_type == "antigravity"
             and isinstance(getattr(backend, "_steer_queue", None), list)
         )
-        acked = False
-
-        def _ack_held() -> None:
-            nonlocal acked
-            if acked:
+        async def _ack_held(accepted: bool) -> None:
+            if not accepted:
+                await run_write(mailbox.release_claim, [m["id"] for m in held])
                 return
-            acked = True
             plain = [m for m in held if m["provenance"].subtype == "codex_turn_end_hold"]
             receipts = [m for m in held if m not in plain]
             try:
                 if s.backend_type == "codex" and plain and turn_id:
-                    mailbox.hold_as_codex_steer_backup([m["id"] for m in plain], turn_id)
+                    await self.write_turn_mailbox(mailbox.hold_as_codex_steer_backup, [m["id"] for m in plain], turn_id)
                 elif plain:
                     receipts = held
-                self.complete_mailbox(receipts, ("steer", turn_id, False))
+                if receipts:
+                    await self.complete_mailbox(receipts, ("steer", turn_id, False))
             except Exception as error:
                 # The turn has the text; an expired claim re-sends it (at least once).
                 s._log("error", f"mailbox: steered held messages not acknowledged: {_err(error)}")
@@ -1309,39 +1323,22 @@ class TurnManager:
             payload: object = InjectedMessage(rendered, flush_prov, "")
         else:
             payload = rendered
-        send_kwargs: dict = {"on_submitted": _ack_held} if deferred_acp_ack else {}
         try:
             from app.restart_drain import admit_execution
 
             admit_execution(s, kind="substep")
             s._exclude_skillcache_turn("steered")
-            await backend.send(payload, **send_kwargs)
+            await backend.send(payload)
         except BaseException as error:
-            if not acked:
-                mailbox.release_claim([m["id"] for m in held])
+            await run_write(mailbox.release_claim, [m["id"] for m in held])
             if not isinstance(error, Exception):
                 raise
             s._log("error", f"mailbox: held messages stay for the turn end: {_err(error)}")
             return 0
         if deferred_acp_ack:
-            steer_fut = getattr(backend, "_submission", None)
-            if not acked and isinstance(steer_fut, asyncio.Future):
-                held_ids = [m["id"] for m in held]
-
-                def _release_on_unsubmitted(fut: asyncio.Future) -> None:
-                    if acked:
-                        return
-                    if fut.cancelled() or fut.exception() is not None:
-                        try:
-                            mailbox.release_claim(held_ids)
-                        except Exception:
-                            pass
-
-                steer_fut.add_done_callback(_release_on_unsubmitted)
-            elif not acked:
-                _ack_held()
+            backend.on_submission_settled(_ack_held)
         else:
-            _ack_held()
+            await _ack_held(True)
         s._log("status", f"mailbox: {len(held)} held message(s) steered into the "
                          f"running turn ({reason})")
         return len(held)
@@ -1365,7 +1362,7 @@ class TurnManager:
 
         s._hibernate.schedule()
 
-    async def _deliver_mailbox(self, queued: list[dict], live_pct: int = 0, *,
+    async def _deliver_mailbox(self, queued: list[dict] | None, live_pct: int = 0, *,
                                allow_auto_report: bool = True) -> None:
         """Гасить ПОСЛЕ фактической выдачи, а не при обнаружении (грабля #158).
 
@@ -1378,6 +1375,18 @@ class TurnManager:
         from app.antigravity_acp import ensure_interactive_input, is_consumer_model
         from app.errtext import err_text
         s = self.s
+        if queued is None:
+            try:
+                queued = await mailbox.claim_async(s.name, s.scope)
+            except Exception as error:
+                s._log("error", f"mailbox claim failed: {err_text(error)}")
+                self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
+                return
+            if not queued:
+                return
+            if self.mailbox_held_by_stop():
+                await run_write(mailbox.release_claim, [item["id"] for item in queued])
+                return
         model = getattr(s, "model", "")
         provenance_override = None
         remaining_ids: list[int] = []
@@ -1391,7 +1400,7 @@ class TurnManager:
                 except ValueError:
                     rejected.append(item)
             if rejected:
-                mailbox.quarantine([m["id"] for m in rejected])
+                await run_write(mailbox.quarantine, [m["id"] for m in rejected])
                 s._log(
                     "status",
                     f"mailbox: {len(rejected)} сообщение(й) отклонены политикой "
@@ -1429,7 +1438,7 @@ class TurnManager:
                         provenance_override = compat[0]["provenance"]
                     queued = compat
                     remaining_ids = [m["id"] for m in rest]
-                    mailbox.release_claim(remaining_ids)
+                    await run_write(mailbox.release_claim, remaining_ids)
 
         ids = [m["id"] for m in queued]
         render = _render_mailbox
@@ -1461,21 +1470,21 @@ class TurnManager:
             # `CancelledError` НЕ наследует `Exception` (3.8+): без отдельной ветки
             # отмена задачи оставляла бы строки под арендой до её протухания
             # (находка раунда 3 ревью реализации).
-            mailbox.release_claim(ids)
+            await run_write(mailbox.release_claim, ids)
             raise
         except DeliveryDeferred as deferred:
-            self._defer_mailbox(ids, deferred)
+            await self._defer_mailbox(ids, deferred)
             return
         except Exception as exc:
             from app.restart_drain import DrainingRefused
 
             if isinstance(exc, DrainingRefused):
-                mailbox.release_claim(ids)
+                await run_write(mailbox.release_claim, ids)
                 s._log("status", f"mailbox: {len(ids)} kept durably during drain")
                 self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
                 return
             if isinstance(exc, ValueError) and "antigravity_interactive_only" in str(exc):
-                mailbox.quarantine(ids)
+                await run_write(mailbox.quarantine, ids)
                 s._log(
                     "status",
                     f"mailbox: {len(ids)} сообщение(й) отклонены политикой "
@@ -1492,38 +1501,41 @@ class TurnManager:
             # Эскалация с удержанием аренды (B12): освобождаем claim только если эскалация не удалась.
             try:
                 from app.deps import manager as _mgr
-                esc_extra = {**extra, "delivery_id": f"mailbox:{ids[0]}:{ids[-1]}"} if "delivery_id" not in extra else extra
-                route = await _mgr.send(s.id, text, provenance=provenance, **esc_extra)
+                batch = InjectedMessage(text, provenance, f"mailbox:{ids[0]}:{ids[-1]}")
+                route = await _mgr.send(s.id, batch, provenance=provenance, **extra)
+            except asyncio.CancelledError:
+                await run_write(mailbox.release_claim, ids)
+                raise
             except DeliveryDeferred as deferred:
-                self._defer_mailbox(ids, deferred)
+                await self._defer_mailbox(ids, deferred)
                 return
             except Exception as esc:
                 if isinstance(esc, ValueError) and "antigravity_interactive_only" in str(esc):
-                    mailbox.quarantine(ids)
+                    await run_write(mailbox.quarantine, ids)
                     s._log(
                         "status",
                         f"mailbox: {len(ids)} сообщение(й) отклонены политикой "
                         "Antigravity и сняты с повторной выдачи",
                     )
                 else:
-                    mailbox.release_claim(ids)
+                    await run_write(mailbox.release_claim, ids)
                     s._log("error", f"mailbox: эскалация тоже не удалась, {len(queued)} "
                                     f"ждут в ящике: {err_text(esc)}")
                 self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
                 return
-            self.complete_mailbox(queued, route)
-            if remaining_ids:
-                s._spawn_bg(self._deliver_mailbox_when_free())
-            return
-        self.complete_mailbox(queued, route)
+        await self.complete_mailbox(queued, route)
         if remaining_ids:
             s._spawn_bg(self._deliver_mailbox_when_free())
 
-    def _defer_mailbox(self, ids: list[int], reason: BaseException) -> None:
+    def codex_turn_settling(self) -> bool:
+        return (getattr(self.s, "backend_type", "") == "codex" and
+                getattr(getattr(self.s, "_backend", None), "turn_settling", False) is True)
+
+    async def _defer_mailbox(self, ids: list[int], reason: BaseException) -> None:
         """Return the rows to the mailbox and deliver them once the session is free."""
         from app import mailbox
 
-        mailbox.release_claim(ids)
+        await run_write(mailbox.release_claim, ids)
         self.s._log("status", f"mailbox: {len(ids)} kept for after this step ({reason})")
         self.s._spawn_bg(self._deliver_mailbox_when_free())
 
@@ -1531,23 +1543,24 @@ class TurnManager:
         # A running turn claims the rows itself when it ends; compaction has no turn
         # end, so this waiter covers it. Dying with the process loses nothing: the
         # rows are still in the mailbox for the next turn end.
-        from app import mailbox
         from app.restart_drain import is_draining
 
         s = self.s
         for _ in range(MAILBOX_DEFER_POLLS):
-            await asyncio.sleep(1)
+            listener = getattr(s, "_listen_task", None)
+            if self.codex_turn_settling() and isinstance(listener, asyncio.Task) and not listener.done():
+                await asyncio.wait({listener}, timeout=1)
+            else:
+                await asyncio.sleep(1)
             if is_draining():
                 return
             if (s._compacting or getattr(s, "_overflow_compact_scheduled", False)
-                    or s.status == AgentStatus.RUNNING):
+                    or s.status == AgentStatus.RUNNING or self.codex_turn_settling()):
                 continue
             if self.mailbox_held_by_stop():
                 # Stop came while this waiter polled: the rows wait for the next turn.
                 return
-            queued = mailbox.claim(s.name, s.scope)
-            if queued:
-                await self._deliver_mailbox(queued)
+            await self._deliver_mailbox(None)
             return
 
     def schedule_context_compaction(self, live_pct: int) -> None:

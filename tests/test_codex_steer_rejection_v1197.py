@@ -30,7 +30,7 @@ async def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(deliveries, "notify_message_delivery_failure", AsyncMock())
     session = AgentSession(
         id="target-1197", name="target-1197", scope="/synthetic-1197",
-        cwd=str(tmp_path), model="gpt-6.1-sol", backend_type="codex",
+        cwd=str(tmp_path), model="gpt-6-luna", backend_type="codex",
         created_at=datetime.now(timezone.utc),
     )
     record = {
@@ -49,6 +49,7 @@ async def harness(tmp_path, monkeypatch):
         returncode=None, stdout=stream, stdin=object(), wait=AsyncMock(return_value=0),
     )
     backend._thread_id = "thread-1197"
+    backend._reload_stale_managed_config_before_turn = AsyncMock()
     backend._active_turn_id = "turn-1197"
     session.status = AgentStatus.RUNNING
     session._backend = backend
@@ -56,17 +57,22 @@ async def harness(tmp_path, monkeypatch):
     session._note_next_precompact_activity = MagicMock()
     session._attach_pending_facts = lambda message: (message, [])
     session._ack_pending_facts = MagicMock()
+    session._notify_scope_running = AsyncMock()
+    session._hibernate.schedule = MagicMock()
+    session._turns.report_abnormal_end = MagicMock()
     session._log = MagicMock()
     session._persist = MagicMock()
     calls = []
 
-    async def write(payload):
+    async def write(payload, *, command_id=None):
         calls.append(payload)
         response = {"id": payload["id"]}
         if len(calls) == 1:
             response["error"] = {"code": -32600, "message": "no active turn to steer"}
+        elif payload["method"] == "turn/start":
+            response["result"] = {"turn": {"id": "turn-new"}}
         else:
-            response["result"] = {"turnId": "turn-1197"}
+            response["result"] = {"turnId": backend.active_turn_id}
         stream.feed_data((json.dumps(response) + "\n").encode())
 
     backend._write = write
@@ -90,10 +96,14 @@ async def harness(tmp_path, monkeypatch):
             ),
         )
 
-    return SimpleNamespace(
+    yield SimpleNamespace(
         session=session, backend=backend, stream=stream, calls=calls,
         manager=Manager(), accept=accept,
     )
+    if session._listen_task is not None:
+        backend._proc.returncode = 0
+        session._listen_task.cancel()
+        await asyncio.gather(session._listen_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -111,6 +121,8 @@ async def test_correlated_rejection_releases_fifo_through_real_session(harness):
         assert first["error"]["code"] == "PROVIDER_REJECTED"
         assert first["error"]["outcome_unknown"] is False
         assert deliveries._row(SECOND)["state"] == "SUBMITTED"
+        assert [request["method"] for request in h.calls] == ["turn/steer", "turn/start"]
+        assert h.session._listen_task is not None and not h.session._listen_task.done()
         assert [p["params"]["input"][0]["text"] for p in h.calls] == [FIRST, SECOND]
         assert h.backend._pending_requests == {}
         assert h.session._pending_messages == []
@@ -137,7 +149,7 @@ async def test_ambiguous_failures_keep_fifo_barrier_and_same_id_dedup(harness, f
     await h.accept(FIRST)
     await h.accept(SECOND)
 
-    async def fail(payload):
+    async def fail(payload, *, command_id=None):
         h.calls.append(payload)
         if failure == "timeout":
             raise TimeoutError("acknowledgement lost")
@@ -187,7 +199,7 @@ async def test_unrelated_response_cannot_reject_current_submission(harness):
     h = harness
     await h.accept(FIRST)
 
-    async def unrelated_then_ack(payload):
+    async def unrelated_then_ack(payload, *, command_id=None):
         h.calls.append(payload)
         for response in (
             {"id": payload["id"] + 1000,
@@ -215,11 +227,11 @@ async def test_concurrent_runners_recovery_and_explicit_retry_have_no_loss_or_du
     entered, release = asyncio.Event(), asyncio.Event()
     original_write = h.backend._write
 
-    async def blocked_write(payload):
+    async def blocked_write(payload, *, command_id=None):
         if not h.calls:
             entered.set()
             await release.wait()
-        await original_write(payload)
+        await original_write(payload, command_id=command_id)
 
     h.backend._write = blocked_write
     reader = asyncio.create_task(h.backend._read_stdout())

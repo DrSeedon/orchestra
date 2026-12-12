@@ -1573,9 +1573,9 @@ async def _unblock_waiting_head(target_session_id, manager=None):
     if (session is None or session.status not in (AgentStatus.IDLE, AgentStatus.WAITING)
             or getattr(session, "_compacting", False)):
         return False
-    ensure_waiting_next_turn_mailbox_copies(target_session_id)
+    await db.run_write(ensure_waiting_next_turn_mailbox_copies, target_session_id)
     session._mailbox_held_after_stop = False
-    queued = mailbox.claim(session.name, session.scope)
+    queued = await mailbox.claim_async(session.name, session.scope)
     if not queued:
         return False
     await session._turns._deliver_mailbox(queued)
@@ -1840,10 +1840,10 @@ async def _wake_idle_waiting_targets(manager) -> int:
         explicit_turn = _has_queued_behind_waiting_head(session.id)
         if callable(held_by_stop) and held_by_stop() is True and not explicit_turn:
             continue
-        ensure_waiting_next_turn_mailbox_copies(session.id)
+        await db.run_write(ensure_waiting_next_turn_mailbox_copies, session.id)
         if explicit_turn:
             session._mailbox_held_after_stop = False
-        queued = mailbox.claim(session.name, session.scope)
+        queued = await mailbox.claim_async(session.name, session.scope)
         if not queued:
             continue
         session._log("status", f"mailbox: {len(queued)} — зависшая доставка выдаётся простаивающей сессии")

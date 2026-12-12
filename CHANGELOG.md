@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed delivery stalls and stuck Codex sessions** (V-1482). Outbox and mailbox
+  writes no longer wait on SQLite writers on the event loop. An idle worker can
+  recover from a stale native turn, and mailbox batches wait for turn teardown
+  or use the existing message identity on escalation.
+
 - **Fixed chat history on return** (V-1475). Long replies, including ACP replies, expand
   in place. Switching back can show the previous panel while the server validates it;
   complete replies stay in bounded tab memory, not a persistent history mirror.

@@ -131,10 +131,11 @@ async def test_wake_caller_cancellation_does_not_cancel_shared_delivery(store):
     event()
     waiter=asyncio.create_task(mailbox.wake_recipient("worker","/scope",manager=manager))
     await asyncio.sleep(0)
+    shared = mailbox._wake_tasks["worker", "/scope"]
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
-    await asyncio.sleep(0.08)
+    assert await asyncio.wait_for(shared, timeout=3)
     assert len(received) == 1
 
 
@@ -448,7 +449,8 @@ def recovery_manager(status):
         def _log(self,*a,**k):
             pass
         def _spawn_bg(self,coro):
-            return asyncio.create_task(coro)
+            self.delivery = asyncio.create_task(coro)
+            return self.delivery
         async def send(self,text,**kwargs):
             received.append(str(text))
     session=Session()
@@ -503,7 +505,7 @@ async def test_stale_orphaned_waiting_head_is_rebuilt_without_new_input(stuck_db
     session._manually_interrupted=False
     session._mailbox_held_after_stop=False
     assert (await message_deliveries.sweep_stuck_deliveries(manager))["woken"] == 1
-    await asyncio.sleep(0.02)
+    await asyncio.wait_for(session.delivery, timeout=3)
     assert "body-orphan" in received[0]
     assert message_deliveries._row("orphan")["state"] == "SUBMITTED"
 

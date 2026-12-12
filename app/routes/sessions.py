@@ -24,6 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, StrictFloat, StrictInt, field_validator, model_validator
 
 from app.db import (
+    run_write,
     get_all_sessions,
     get_logs_forward,
     get_history_logs,
@@ -1294,6 +1295,18 @@ async def _keyed_delivery_preflight(session_id: str):
         yield await _preflight_or_quota_wait(session_id)
 
 
+async def _enqueue_for_busy_session(target, name, req, provenance):
+    from app import mailbox
+
+    queue_id = await run_write(
+        mailbox.enqueue, recipient=name, scope=req.scope, sender=req.sender or "",
+        body=req.message, provenance=provenance,
+    )
+    if target.status == AgentStatus.IDLE and not target._turns.mailbox_held_by_stop():
+        target._spawn_bg(target._turns._deliver_mailbox_when_free())
+    return queue_id
+
+
 @router.post("/api/sessions/{name}/send")
 async def send_message(name: str, req: SendRequest, request: Request = None):
     try:
@@ -1724,14 +1737,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     ensure_interactive_input(getattr(target, "model", ""), provenance, target_session=target)
                 except ValueError as error:
                     return JSONResponse({"error": str(error), "queued": False}, status_code=403)
-                from app import mailbox
-                queue_id = mailbox.enqueue(
-                    recipient=name,
-                    scope=req.scope,
-                    sender=req.sender or "",
-                    body=req.message,
-                    provenance=provenance,
-                )
+                queue_id = await _enqueue_for_busy_session(target, name, req, provenance)
                 return {
                     "ok": True,
                     "queued": True,
@@ -1772,14 +1778,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                         ensure_interactive_input(getattr(target, "model", ""), provenance, target_session=target)
                     except ValueError as error:
                         return JSONResponse({"error": str(error), "queued": False}, status_code=403)
-                    from app import mailbox
-                    mailbox.enqueue(
-                        recipient=name,
-                        scope=req.scope,
-                        sender=req.sender or "",
-                        body=req.message,
-                        provenance=provenance,
-                    )
+                    await _enqueue_for_busy_session(target, name, req, provenance)
                     return {"ok": True, "queued": True}
             # известно, что получатель простаивает → будим, иначе сообщение залежится
         session = await manager.ensure_loaded(name, req.scope)
@@ -1922,14 +1921,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     {"error": f"worker is bound to task #{durable_task_id}"}, status_code=409,
                 )
         if not req.wake and busy:
-            from app import mailbox
-            mailbox.enqueue(
-                recipient=name,
-                scope=req.scope,
-                sender=req.sender or "",
-                body=req.message,
-                provenance=provenance,
-            )
+            await _enqueue_for_busy_session(session, name, req, provenance)
             result = {"ok": True, "queued": True}
             if task_state:
                 result["task"] = task_state
@@ -2121,7 +2113,7 @@ async def cancel_queued_message(name: str, message_id: int, request: Request = N
     scope = (request.query_params.get("scope", "") if request is not None else "").strip()
     if not scope:
         return JSONResponse({"error": "scope is required"}, status_code=400)
-    return {"ok": True, "cancelled": mailbox.cancel(message_id, name, scope)}
+    return {"ok": True, "cancelled": await run_write(mailbox.cancel, message_id, name, scope)}
 
 
 @router.get("/api/message-deliveries/{delivery_id}")
@@ -2325,7 +2317,7 @@ async def restart_cli(name: str, req: ScopeRequest):
             await session._disconnect_backend()
             settled = await message_deliveries.recover_message_deliveries(target_session_id=session.id)
             if isinstance(cut_turn, str) and cut_turn:
-                session._turns.recover_failed_turn_steers(cut_turn)
+                await session._turns.recover_failed_turn_steers(cut_turn)
             session.status = AgentStatus.IDLE
             session._persist()
         if session._pending_messages:

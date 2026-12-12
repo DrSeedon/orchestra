@@ -1,5 +1,7 @@
 """Durable, non-waking message mailbox."""
 
+import asyncio
+import threading
 import time
 
 from app import db
@@ -60,7 +62,6 @@ _wake_tasks = {}
 
 async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.05):
     """One in-flight wake per address; the mailbox remains durable if busy/offline."""
-    import asyncio
     from app.session_state import AgentStatus
     if manager is None:
         from app.deps import manager
@@ -91,7 +92,7 @@ async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.0
                     or getattr(session, "_compacting", False)):
                 return False  # Running turns drain their mailbox at turn end.
             session._mailbox_held_after_stop = False  # An explicit event requests a turn.
-            queued = claim(recipient, scope)
+            queued = await claim_async(recipient, scope)
             if not queued:
                 return False
             await session._turns._deliver_mailbox(queued)
@@ -116,13 +117,11 @@ async def recover_event_wakes(manager):
             """SELECT DISTINCT recipient, scope FROM mailbox WHERE delivered_at IS NULL
                AND json_extract(origin_detail, '$.subtype') IN ('timer', 'approval', 'inbox_event')"""
         ).fetchall()
-    import asyncio
     await asyncio.gather(*(wake_recipient(row["recipient"], row["scope"], manager=manager)
                            for row in rows))
 
 
 async def stop_wakes():
-    import asyncio
     tasks = list(_wake_tasks.values())
     for task in tasks:
         task.cancel()
@@ -233,6 +232,34 @@ def complete_codex_steers(recipient: str, scope: str, turn_id: str) -> int:
 # сообщение дважды, теряет центы, а молча потерянное сообщение стоит работы (#158).
 # Аренда ниже гасит не повтор после краха, а ОДНОВРЕМЕННЫЕ выдачи.
 CLAIM_LEASE_SECONDS = 300.0
+
+
+def claimable_count(recipient: str, scope: str) -> int:
+    with db._conn() as connection:
+        return connection.execute(
+            """SELECT COUNT(*) FROM mailbox WHERE recipient=? AND scope=? AND delivered_at IS NULL
+               AND (claimed_at IS NULL OR claimed_at < ?)""",
+            (recipient, scope, time.time() - CLAIM_LEASE_SECONDS),
+        ).fetchone()[0]
+
+
+async def claim_async(recipient: str, scope: str, *, turn_end_only=False) -> list[dict]:
+    """Cancellation cannot stop a worker already committing a lease. Return its rows."""
+    cancelled = threading.Event()
+    operation = claim_turn_end_holds if turn_end_only else claim
+
+    def attempt():
+        return [] if cancelled.is_set() else operation(recipient, scope)
+
+    task = asyncio.create_task(db.run_write(attempt))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancelled.set()
+        rows = await task
+        if rows:
+            await db.run_write(release_claim, [row["id"] for row in rows])
+        raise
 
 
 def claim(recipient: str, scope: str, lease_seconds: float = CLAIM_LEASE_SECONDS) -> list[dict]:

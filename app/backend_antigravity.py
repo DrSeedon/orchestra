@@ -1081,6 +1081,7 @@ class AntigravityBackend:
         self._instructions_sent = False
         self._submission = None
         self._pending_submissions = []
+        self._submission_acks = {}
         self._before_submit = None
         self._stream_finished = True
         self._steer_queue = []
@@ -1619,6 +1620,31 @@ class AntigravityBackend:
         self._instructions_sent = True
         self._settle_submission()
 
+    def on_submission_settled(self, callback):
+        """Bind a durable acknowledgement to this input, not a later steer in the batch."""
+        submission = self._submission
+
+        async def settle():
+            try:
+                await asyncio.shield(submission)
+            except (Exception, asyncio.CancelledError):
+                if not submission.done():
+                    raise
+            accepted = not submission.cancelled() and submission.exception() is None
+            try:
+                await callback(accepted)
+            except Exception as error:
+                logger.warning("ACP submission acknowledgement failed (%s)", type(error).__name__)
+
+        task = asyncio.create_task(settle())
+        self._submission_acks[task] = submission
+        task.add_done_callback(self._submission_acks.pop)
+
+    async def _drain_submission_acks(self):
+        pending = [task for task, submission in self._submission_acks.items() if submission.done()]
+        if pending:
+            await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
+
     async def wait_for_submission(self):
         """Wait only for prompt write+drain, never for inference or terminal output."""
         submission = self._submission
@@ -1626,6 +1652,7 @@ class AntigravityBackend:
             return
         try:
             await asyncio.shield(submission)
+            await self._drain_submission_acks()
         except asyncio.CancelledError:
             # A cancelled waiter cannot leave a known-not-submitted prompt running.
             await self.interrupt()
@@ -2767,6 +2794,7 @@ class AntigravityBackend:
                 if not prompt_task.done():
                     prompt_task.cancel()
                 await asyncio.gather(prompt_task, return_exceptions=True)
+            await self._drain_submission_acks()
             self._stream_finished = True
             self._queue.put_nowait(None)
 
@@ -2812,6 +2840,8 @@ class AntigravityBackend:
 
     async def events(self):
         while (event := await self._queue.get()) is not None:
+            if event.type == "turn_end":
+                await self._drain_submission_acks()
             yield event
 
     async def interrupt(self):
@@ -3564,6 +3594,7 @@ class AntigravityBackend:
                 if not prompt_task.done():
                     prompt_task.cancel()
                 await asyncio.gather(prompt_task, return_exceptions=True)
+            await self._drain_submission_acks()
             self._stream_finished = True
             self._queue.put_nowait(None)
 
