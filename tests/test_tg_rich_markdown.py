@@ -1,5 +1,5 @@
 import pytest
-from telegramify_markdown import convert
+from telegramify_markdown import convert, markdownify
 
 from app.tg_rich_markdown import telegram_rich_fallback
 
@@ -339,3 +339,107 @@ def test_single_backticked_semantic_badges_and_bars_render_with_bare_parity():
 )
 def test_fenced_indented_mixed_escaped_and_incomplete_backticked_badges_stay_raw(sample):
     assert telegram_rich_fallback(sample) == sample
+
+
+def test_wide_table_bold_title_with_inline_code_never_leaks_asterisks():
+    source = (
+        "| Сценарий | P50 | P95 |\n"
+        "| --- | --- | --- |\n"
+        "| **304 Not Modified (`20–150 KiB`)** | 277,4 мс | 507,0 мс |\n"
+        "| **Чат с хвостом тулов (`multicode`)** | 677,5 мс | 1075,1 мс |\n"
+    )
+    rewritten = telegram_rich_fallback(source)
+    assert "🔹 **304 Not Modified (`20–150 KiB`)**" in rewritten
+    assert "🔹 **Чат с хвостом тулов (`multicode`)**" in rewritten
+    assert r"\*\*" not in rewritten
+    assert "****" not in rewritten
+
+    text, entities = convert(rewritten)
+    assert "**" not in text
+    assert "🔹 304 Not Modified (20–150 KiB)" in text
+    assert "🔹 Чат с хвостом тулов (multicode)" in text
+    assert {"bold", "code", "italic"} <= {e.type for e in entities}
+
+    def _u16_slice(s: str, offset: int, length: int) -> str:
+        raw = s.encode("utf-16-le")
+        return raw[offset * 2 : (offset + length) * 2].decode("utf-16-le")
+
+    bold_slices = [_u16_slice(text, e.offset, e.length) for e in entities if e.type == "bold"]
+    code_slices = [_u16_slice(text, e.offset, e.length) for e in entities if e.type == "code"]
+    assert "304 Not Modified (20–150 KiB)" in bold_slices
+    assert "Чат с хвостом тулов (multicode)" in bold_slices
+    assert "20–150 KiB" in code_slices
+    assert "multicode" in code_slices
+
+    mdv2 = markdownify(rewritten)
+    assert r"\*\*" not in mdv2
+    assert "🔹 *304 Not Modified \\(`20–150 KiB`\\)*" in mdv2
+    assert "🔹 *Чат с хвостом тулов \\(`multicode`\\)*" in mdv2
+
+
+@pytest.mark.parametrize(
+    ("title_cell", "expected_text", "expected_codes"),
+    [
+        ("**Bold**", "🔹 Bold", []),
+        ("Prefix **bold** (`x`)", "🔹 Prefix bold (x)", ["x"]),
+        ("Prefix **bold (`x`)** suffix", "🔹 Prefix bold (x) suffix", ["x"]),
+        ("Plain (`x`)", "🔹 Plain (x)", ["x"]),
+        ("__Under (`x`)__", "🔹 Under (x)", ["x"]),
+        ("****Nested (`x`)****", "🔹 Nested (x)", ["x"]),
+        ("**Code (`a**b`)**", "🔹 Code (a**b)", ["a**b"]),
+    ],
+)
+def test_wide_table_title_variants_render_bold_without_leaked_stars(
+    title_cell, expected_text, expected_codes
+):
+    source = (
+        "| Сценарий | **P50 (`ms`)** | *P95 (`ms`)* |\n"
+        "| --- | --- | --- |\n"
+        f"| {title_cell} | a | b |\n"
+    )
+    rewritten = telegram_rich_fallback(source)
+    assert r"\*\*" not in rewritten
+    assert r"\*" not in rewritten
+
+    text, entities = convert(rewritten)
+    first_line = text.splitlines()[0]
+    assert first_line == expected_text
+    assert "• P50 (ms): a" in text
+    assert "• P95 (ms): b" in text
+
+    def _u16_slice(s: str, offset: int, length: int) -> str:
+        raw = s.encode("utf-16-le")
+        return raw[offset * 2 : (offset + length) * 2].decode("utf-16-le")
+
+    bold_slices = [_u16_slice(text, e.offset, e.length) for e in entities if e.type == "bold"]
+    code_slices = [_u16_slice(text, e.offset, e.length) for e in entities if e.type == "code"]
+    assert expected_text.removeprefix("🔹 ") in bold_slices
+    for code in expected_codes:
+        assert code in code_slices
+
+    mdv2 = markdownify(rewritten)
+    assert r"\*\*" not in mdv2
+
+
+def test_two_column_table_and_callout_header_bold_with_inline_code():
+    table_2col = (
+        "| Сценарий | P50 |\n"
+        "| --- | --- |\n"
+        "| **304 Not Modified (`20–150 KiB`)** | 277,4 мс |\n"
+    )
+    rw_2col = telegram_rich_fallback(table_2col)
+    assert rw_2col == "• **304 Not Modified (`20–150 KiB`):** 277,4 мс\n"
+    text_2col, ents_2col = convert(rw_2col)
+    assert text_2col.strip() == "• 304 Not Modified (20–150 KiB): 277,4 мс"
+    assert "**" not in text_2col
+    assert {"bold", "code"} <= {e.type for e in ents_2col}
+    assert r"\*\*" not in markdownify(rw_2col)
+
+    callout = "> [!ok] **304 Not Modified (`20–150 KiB`)** :warn[check]\n> Детали"
+    rw_callout = telegram_rich_fallback(callout)
+    assert r"\*\*" not in rw_callout
+    text_callout, ents_callout = convert(rw_callout)
+    assert "**" not in text_callout
+    assert "🟢 304 Not Modified (20–150 KiB) 🟡 check" in text_callout
+    assert {"bold", "code", "blockquote"} <= {e.type for e in ents_callout}
+    assert r"\*\*" not in markdownify(rw_callout)

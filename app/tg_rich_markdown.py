@@ -38,10 +38,22 @@ _TABLE_RICH_OR_LINK_RE = re.compile(
 _COMPACT_VALUE_CELL_RE = re.compile(
     r"^[A-Za-zА-Яа-яЁё0-9%₽$€£.,:/+\-±×→←≈<>≤≥()\[\]#_ ]+$"
 )
-_BOLD_UNWRAP_RE = re.compile(r"\*\*([^\r\n]+?)\*\*|__([^\r\n]+?)__")
-_ITALIC_UNWRAP_RE = re.compile(r"(?<!\*)\*([^\r\n*]+?)\*(?!\*)")
+_UNESCAPED_DOUBLE_STAR_RE = re.compile(r"\\.|(\*\*)")
+_UNESCAPED_STAR_RE = re.compile(r"\\.|(\*)")
 _UNDERSCORE_ITALIC_RE = re.compile(r"(?<!\w)_([^\r\n_]+?)_(?!\w)")
 _ESCAPED_PIPE_RE = re.compile(r"\\\|")
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _transform_outside_code(text: str, fn) -> str:
@@ -60,21 +72,79 @@ def _clean_cell_text(raw: str) -> str:
     return _transform_outside_code(text, lambda s: _ESCAPED_PIPE_RE.sub("|", s))
 
 
+def _strip_inline_emphasis(text: str, *, strip_italic: bool, escape_stray: bool = True) -> str:
+    """Strip CommonMark Strong (and optionally Emphasis) delimiters without breaking code spans."""
+    if not text or ("*" not in text and "_" not in text):
+        return text
+    source = text.encode("utf-8")
+    opts = pyromark.Options.ENABLE_STRIKETHROUGH
+    remove_spans: list[tuple[int, int]] = []
+    protected_spans: list[tuple[int, int]] = []
+    for event, span in pyromark.events_with_range(text, options=opts):
+        if not isinstance(event, dict):
+            continue
+        start, end = span["start"], span["end"]
+        start_ev = event.get("Start")
+        if "Code" in event or (isinstance(start_ev, dict) and "CodeBlock" in start_ev):
+            protected_spans.append((start, end))
+        elif start_ev == "Strong":
+            if (
+                end - start >= 4
+                and source[start:start + 2] in (b"**", b"__")
+                and source[end - 2:end] in (b"**", b"__")
+            ):
+                remove_spans.append((start, start + 2))
+                remove_spans.append((end - 2, end))
+        elif strip_italic and start_ev == "Emphasis":
+            if (
+                end - start >= 2
+                and source[start:start + 1] in (b"*", b"_")
+                and source[end - 1:end] in (b"*", b"_")
+            ):
+                remove_spans.append((start, start + 1))
+                remove_spans.append((end - 1, end))
+
+    remove_spans = _merge_spans(remove_spans)
+    protected_spans = _merge_spans(protected_spans)
+
+    escape_re = _UNESCAPED_STAR_RE if strip_italic else _UNESCAPED_DOUBLE_STAR_RE
+    escape_rep = r"\*" if strip_italic else r"\*\*"
+
+    def _process_plain(chunk: bytes) -> str:
+        if not chunk:
+            return ""
+        s = chunk.decode("utf-8")
+        if not escape_stray or "*" not in s:
+            return s
+        return escape_re.sub(lambda m: escape_rep if m.group(1) else m.group(0), s)
+
+    spans_to_walk: list[tuple[int, int, str]] = [
+        *((s, e, "drop") for s, e in remove_spans),
+        *((s, e, "keep") for s, e in protected_spans),
+    ]
+    spans_to_walk.sort()
+
+    out: list[str] = []
+    pos = 0
+    for s, e, kind in spans_to_walk:
+        if s > pos:
+            out.append(_process_plain(source[pos:s]))
+        if kind == "keep":
+            out.append(source[max(pos, s):e].decode("utf-8"))
+        pos = max(pos, e)
+    if pos < len(source):
+        out.append(_process_plain(source[pos:]))
+    return "".join(out)
+
+
 def _prepare_bold_content(text: str) -> str:
     """Strip nested bold markers outside code spans so outer **...** stays clean."""
-    def _clean(s: str) -> str:
-        s = _BOLD_UNWRAP_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), s)
-        return s.replace("**", r"\*\*")
-    return _transform_outside_code(text, _clean).strip()
+    return _strip_inline_emphasis(text.strip(), strip_italic=False).strip()
 
 
 def _prepare_italic_header(text: str) -> str:
     """Strip bold/italic markers and escape stray '*' outside code spans for *Header:*."""
-    def _clean(s: str) -> str:
-        s = _BOLD_UNWRAP_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), s)
-        s = _ITALIC_UNWRAP_RE.sub(r"\1", s)
-        return s.replace("*", r"\*")
-    return _transform_outside_code(text, _clean).strip()
+    return _strip_inline_emphasis(text.strip(), strip_italic=True).strip()
 
 
 def _is_compact_numeric_table(
@@ -287,7 +357,7 @@ def _literal_preserve_italic(text: str) -> str:
 
 def _literal_with_code(text: str, *, unwrap_bold: bool = False) -> str:
     if unwrap_bold:
-        text = re.sub(r"\*\*([^\r\n]+?)\*\*", r"\1", text)
+        text = _strip_inline_emphasis(text, strip_italic=False, escape_stray=False)
     if "`" not in text:
         return _literal_preserve_italic(text)
     return "".join(
@@ -317,18 +387,6 @@ def _badge(kind: bytes, label: str, already_bold: bool) -> str:
     if label and not already_bold and kind not in (b"muted", b"bar"):
         label = f"**{label}**"
     return _BADGES[kind] + label
-
-
-def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    if not spans:
-        return []
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    return merged
 
 
 def _match_single_code_badge(code_text: str, raw_bytes: bytes) -> tuple[bytes, str] | None:
@@ -365,8 +423,11 @@ def _rewrite_callout_title(title_bytes: bytes) -> str:
     code_spans: list[tuple[int, int]] = []
     code_badges: list[tuple[int, int, bytes, str]] = []
     literal_codes: list[tuple[int, int]] = []
+    strong_delims: list[tuple[int, int]] = []
     for event, span in pyromark.events_with_range(title_text):
-        if isinstance(event, dict) and "Code" in event:
+        if not isinstance(event, dict):
+            continue
+        if "Code" in event:
             c_start, c_end = span["start"], span["end"]
             code_spans.append((c_start, c_end))
             matched = _match_single_code_badge(event["Code"], title_bytes[c_start:c_end])
@@ -374,6 +435,15 @@ def _rewrite_callout_title(title_bytes: bytes) -> str:
                 code_badges.append((c_start, c_end, matched[0], matched[1]))
             else:
                 literal_codes.append((c_start, c_end))
+        elif event.get("Start") == "Strong":
+            s_start, s_end = span["start"], span["end"]
+            if (
+                s_end - s_start >= 4
+                and title_bytes[s_start:s_start + 2] in (b"**", b"__")
+                and title_bytes[s_end - 2:s_end] in (b"**", b"__")
+            ):
+                strong_delims.append((s_start, s_start + 2))
+                strong_delims.append((s_end - 2, s_end))
     code_spans = _merge_spans(code_spans)
     replacements: list[tuple[int, int, str]] = []
     inline_spans: list[tuple[int, int]] = []
@@ -384,6 +454,14 @@ def _rewrite_callout_title(title_bytes: bytes) -> str:
         inline_spans.append((m_start, m_end))
         replacements.append((m_start, m_end, _badge(match[2], match[3].decode("utf-8").strip(), already_bold=True)))
     inline_spans = _merge_spans(inline_spans)
+    skip_delims = _merge_spans(inline_spans + code_spans)
+    filtered_delims = [
+        (d_start, d_end)
+        for d_start, d_end in strong_delims
+        if not _in_merged_spans(skip_delims, d_start) and not _in_merged_spans(skip_delims, d_end - 1)
+    ]
+    for d_start, d_end in _merge_spans(filtered_delims):
+        replacements.append((d_start, d_end, ""))
     for c_start, c_end, kind, label in code_badges:
         if not _in_merged_spans(inline_spans, c_start):
             replacements.append((c_start, c_end, _badge(kind, label, already_bold=True)))
