@@ -142,17 +142,34 @@ def test_claude_cache_rates_and_prompt_tier_are_registry_data():
     assert TOKEN_PRICES["claude-haiku-5-5"]["prompt_over_threshold_multiplier"] == 5.0
 
 
-def test_astra_cache_read_multiplier_matches_codex_prices():
+def test_codex_cache_read_multiplier_and_prices_match_codex_token_prices():
     from app.backend_codex import CODEX_TOKEN_PRICES
-    from app.models import TOKEN_PRICES
+    from app.models import COMPAT_MODEL_SPECS, TOKEN_PRICES
 
-    for mid in ("gpt-6.2-astra", "gpt-6.3-astra"):
-        spec = get_model_spec(mid)
-        assert spec.cache_read_multiplier == 0.05
-        assert spec.price_input * spec.cache_read_multiplier == pytest.approx(
-            CODEX_TOKEN_PRICES[mid]["cached"]
-        )
-        assert "cache_read_multiplier" not in TOKEN_PRICES[mid]
+    checked_ids: set[str] = set()
+    for spec in (*SELECTABLE_MODEL_SPECS, *COMPAT_MODEL_SPECS.values()):
+        if spec.runtime != "codex":
+            continue
+        prices = CODEX_TOKEN_PRICES.get(spec.id)
+        if prices is None:
+            continue
+        checked_ids.add(spec.id)
+        assert spec.cache_read_multiplier == pytest.approx(
+            prices["cached"] / prices["input"]
+        ), f"{spec.id}: cache_read_multiplier mismatch"
+        if spec.price_input is not None or spec.price_output is not None:
+            assert spec.price_input == prices["input"], f"{spec.id}: price_input mismatch"
+            assert spec.price_output == prices["output"], f"{spec.id}: price_output mismatch"
+            assert spec.price_input * spec.cache_read_multiplier == pytest.approx(
+                prices["cached"]
+            ), f"{spec.id}: cached price mismatch"
+            assert "cache_read_multiplier" not in TOKEN_PRICES[spec.id]
+        else:
+            assert spec.id not in TOKEN_PRICES
+
+    for mid in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
+        assert mid in checked_ids
+        assert get_model_spec(mid).cache_read_multiplier == 0.05
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6.1-terra"])

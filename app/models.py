@@ -132,7 +132,8 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         runtime="codex", provider="openai", context_length=258400,
     ),
     ModelSpec(id="gpt-6.2-sol", name="GPT-6.2 Sol", runtime="codex", provider="openai",
-              context_length=500000, price_input=2.0, price_output=10.0, default_agents=False),
+              context_length=500000, price_input=2.0, price_output=10.0,
+              cache_read_multiplier=0.05, default_agents=False),
     ModelSpec(id="gpt-6.2-astra", name="GPT-6.2 Astra", runtime="codex", provider="openai",
               context_length=272000, price_input=8.0, price_output=40.0,
               cache_read_multiplier=0.05, default_agents=True),
@@ -145,7 +146,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec(
         id="gpt-6.1-terra", name="GPT-6.1 Terra",
         runtime="codex", provider="openai", context_length=258400,
-        default_agents=False,
+        cache_read_multiplier=0.05, default_agents=False,
     ),
     # Reported by the Grok runtime itself (initialize + session/new agree). The bundled
     # vendor README disagrees with the runtime on other numbers, so the runtime wins.
@@ -827,7 +828,7 @@ COMPAT_MODEL_SPECS: dict[str, ModelSpec] = {
     "gpt-6.1-sol": ModelSpec(
         id="gpt-6.1-sol", name="GPT-6.1 Sol",
         runtime="codex", provider="openai", context_length=258400,
-        default_agents=False,
+        cache_read_multiplier=0.05, default_agents=False,
     ),
 
     "claude-opus-5[1m]": ModelSpec(
