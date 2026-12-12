@@ -2454,8 +2454,13 @@ let _lastFinalizedStreamHasLogId = false;
 let _renderedLogIds = new Set();
 let _streamPacer = new LivePacer();  // paces bursty upstream text (live-activity.js)
 const _RICH_BADGES = {
-    ok: 'ok', green: 'ok', err: 'err', red: 'err', warn: 'warn', amber: 'warn',
-    info: 'info', blue: 'info', violet: 'violet', accent: 'violet', muted: 'muted', grad: 'grad',
+    ok: 'ok', green: 'ok', good: 'ok', success: 'ok', pass: 'ok',
+    err: 'err', red: 'err', bad: 'err', fail: 'err', error: 'err', danger: 'err', crit: 'err',
+    warn: 'warn', amber: 'warn', warning: 'warn', yellow: 'warn',
+    info: 'info', blue: 'info',
+    violet: 'violet', accent: 'violet', purple: 'violet',
+    muted: 'muted', gray: 'muted', grey: 'muted',
+    grad: 'grad',
 };
 const _RICH_CALLOUTS = {
     ok: ['ok', '✓', 'Success'],
@@ -2468,7 +2473,7 @@ const _RICH_CALLOUTS = {
     important: ['violet', '!', 'Important'],
     caution: ['err', '!', 'Caution'],
 };
-const _RICH_INLINE_START = /:(?:ok|green|err|red|warn|amber|info|blue|violet|accent|muted|grad|bar)\[/;
+const _RICH_INLINE_START = new RegExp(':(?:' + [...Object.keys(_RICH_BADGES), 'bar'].join('|') + ')\\[');
 const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/;
 const _RICH_INLINE_IN_LABEL = /(\\*):([a-z]+)\[((?:\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/g;
 const _RICH_BAR = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/;

@@ -34,8 +34,13 @@ function render(text) {
 
 test('semantic badges and aliases work within Markdown', () => {
     for (const [kind, tone] of Object.entries({
-        ok: 'ok', green: 'ok', err: 'err', red: 'err', warn: 'warn', amber: 'warn',
-        info: 'info', blue: 'info', violet: 'violet', accent: 'violet', muted: 'muted', grad: 'grad',
+        ok: 'ok', green: 'ok', good: 'ok', success: 'ok', pass: 'ok',
+        err: 'err', red: 'err', bad: 'err', fail: 'err', error: 'err', danger: 'err', crit: 'err',
+        warn: 'warn', amber: 'warn', warning: 'warn', yellow: 'warn',
+        info: 'info', blue: 'info',
+        violet: 'violet', accent: 'violet', purple: 'violet',
+        muted: 'muted', gray: 'muted', grey: 'muted',
+        grad: 'grad',
     })) {
         const html = render(`**Metric :${kind}[42]**`);
         assert.ok(html.includes(`<strong>Metric <span class="rich-badge rich-${tone}">42</span></strong>`), html);
@@ -163,8 +168,13 @@ test('single backticked semantic badges and bars render everywhere without XSS',
     assert.match(bar, /<span class="rich-bar rich-warn"><progress max="100" value="64\.5" aria-hidden="true"><\/progress><span>64\.5% · 7d<\/span><\/span>/);
 
     for (const [kind, tone] of Object.entries({
-        ok: 'ok', green: 'ok', err: 'err', red: 'err', warn: 'warn', amber: 'warn',
-        info: 'info', blue: 'info', violet: 'violet', accent: 'violet', muted: 'muted', grad: 'grad',
+        ok: 'ok', green: 'ok', good: 'ok', success: 'ok', pass: 'ok',
+        err: 'err', red: 'err', bad: 'err', fail: 'err', error: 'err', danger: 'err', crit: 'err',
+        warn: 'warn', amber: 'warn', warning: 'warn', yellow: 'warn',
+        info: 'info', blue: 'info',
+        violet: 'violet', accent: 'violet', purple: 'violet',
+        muted: 'muted', gray: 'muted', grey: 'muted',
+        grad: 'grad',
     })) {
         const html = render(`\`:${kind}[42]\``);
         assert.equal(html, render(`:${kind}[42]`), kind);
@@ -224,10 +234,52 @@ test('fenced, indented, mixed, escaped, multiline and incomplete backticked badg
         '`:bar[unknown]`',
         '`:ok[line1\nline2]`',
         '`` `:ok[PASS]` ``',
+        '\\:bad[raw]',
+        '`\\:bad[raw]`',
+        '```\n:bad[raw]\n```',
+        '```md\n`:bad[ACTIVE]`\n:fail[raw]\n```',
+        '`status :bad[raw]`',
+        '`:bad[a] :good[b]`',
+        ':unknown[x]',
+        '`:unknown[x]`',
     ]) {
         assert.equal(render(text), marked.parse(text), text);
         assert.doesNotMatch(render(text), /rich-badge|rich-bar/, text);
     }
+});
+
+test('empirical badge aliases render in tables, callout titles and backticks without leaking raw syntax', () => {
+    const md = [
+        '> [!warn] Статус :bad[ACTIVE — жжёт в минус] · `:warning[check]` · :good[OK]',
+        '>',
+        '> | Кампания | Статус | Заметка |',
+        '> | --- | --- | --- |',
+        '> | Direct | :bad[ACTIVE — жжёт в минус] | `:fail[CPA x3]` · :error[500] · :danger[stop] · :crit[P0] |',
+        '> | Search | :good[ROAS 180%] | :success[live] · :pass[QA] · :warning[cap] · :yellow[slow] |',
+        '> | Meta | :purple[test] | :gray[archived] · :grey[old] · `:bad[ACTIVE]` |',
+    ].join('\n');
+    const html = render(md);
+    assert.match(html, /<div class="rich-callout-title">.*<span class="rich-badge rich-err">ACTIVE — жжёт в минус<\/span> · <span class="rich-badge rich-warn">check<\/span> · <span class="rich-badge rich-ok">OK<\/span><\/div>/);
+    assert.match(html, /<td><span class="rich-badge rich-err">ACTIVE — жжёт в минус<\/span><\/td>/);
+    assert.match(html, /<span class="rich-badge rich-err">CPA x3<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-err">500<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-err">stop<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-err">P0<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-ok">ROAS 180%<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-ok">live<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-ok">QA<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-warn">cap<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-warn">slow<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-violet">test<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-muted">archived<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-muted">old<\/span>/);
+    assert.match(html, /<span class="rich-badge rich-err">ACTIVE<\/span>/);
+    assert.doesNotMatch(html, /:(?:bad|fail|error|danger|crit|good|success|pass|warning|yellow|purple|gray|grey)\[/);
+    // Unknown badge next to a real alias stays literal.
+    const mixedUnknown = render(':bad[err] and :unknown[x] and \\:bad[raw]');
+    assert.match(mixedUnknown, /<span class="rich-badge rich-err">err<\/span>/);
+    assert.ok(mixedUnknown.includes(':unknown[x]'), mixedUnknown);
+    assert.ok(mixedUnknown.includes(':bad[raw]'), mixedUnknown);
 });
 
 test('consecutive identical status badges coalesce into one row with ×N pill', () => {
