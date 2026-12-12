@@ -7,6 +7,7 @@ from pathlib import Path
 _MODELS = {
     "hub-gpt-6.2-sol": "codex",
     "hub-gpt-6.2-astra": "codex",
+    "hub-gpt-6.3-astra": "codex",
     "hub-gpt-6-luna": "codex",
     "hub-claude-haiku-5-5": "claude",
     "hub-claude-sonnet-5-5": "claude",

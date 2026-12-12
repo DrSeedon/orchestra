@@ -10,7 +10,7 @@ from app import models
 from app.events import MessageProvenance
 from app.session import AgentSession, AgentStatus
 
-SOL = 'hub-gpt-6.1-sol'
+SOL = models.HUB_SOL_MODEL
 FORBIDDEN = [m.id for m in models.SELECTABLE_MODEL_SPECS
              if m.runtime == 'hub' and m.id not in models.ALLOWED_HUB_WORKER_MODELS]
 REQUESTS = FORBIDDEN + [a for a, m in models.ALIASES.items() if m in FORBIDDEN]
@@ -75,7 +75,7 @@ def test_allowed_hub_models_pass_existing_config_and_catalog_gates(admission, mo
     models.ensure_spawn_allowed(models.resolve_model(model_request), **context)
 
 
-@pytest.mark.parametrize('model', [' HUB-GPT-6.1-SOL ', 'HUBSOL'])
+@pytest.mark.parametrize('model', [f' {models.HUB_SOL_MODEL.upper()} ', 'HUBSOL'])
 def test_sol_metadata_follows_case_insensitive_canonical_resolution(admission, model):
     assert models.resolve_model(model) == SOL
     models.ensure_hub_worker_allowed(model)
@@ -284,6 +284,6 @@ def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(monkeypatch):
     assert enabled == models.ALLOWED_HUB_WORKER_MODELS == {
         'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5',
         'hub-gemini-4-neon', 'hub-gemini-4-hydrogen',
-        'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra',
+        'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra', 'hub-gpt-6.3-astra',
         'hub-grok-4.7',
     }

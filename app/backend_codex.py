@@ -51,6 +51,7 @@ CODEX_BIN = shutil.which("codex") or os.environ.get("CODEX_BIN", "codex")
 CODEX_CONTEXT_LIMITS = {
     "gpt-6.2-sol": 500000,
     "gpt-6.2-astra": 272000,
+    "gpt-6.3-astra": 272000,
     "gpt-5.3-codex-spark": 128000,
     "gpt-5.6-sol":   258400,
     "gpt-6-astra":   258400,
@@ -89,6 +90,7 @@ def context_window_after_retarget(
 CODEX_TOKEN_PRICES = {
     "gpt-6.2-sol": {"input": 2.0, "cached": 0.10, "write": 2.5, "output": 10.0},
     "gpt-6.2-astra": {"input": 8.0, "cached": 0.40, "write": 10.0, "output": 40.0},
+    "gpt-6.3-astra": {"input": 8.0, "cached": 0.40, "write": 10.0, "output": 40.0},
     # Promotional pricing from 22.08.2026, published "at least through November 21, 2026":
     # input −20%, output −33%. Verified in the source table, not from the announcement.
     # Rows already in `turn_usage` keep their own day's price, as with Terra/Luna below.

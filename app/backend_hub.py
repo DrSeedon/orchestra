@@ -41,6 +41,7 @@ HUB_MODELS: dict[str, tuple[str, str]] = {
     "hub-claude-sonnet-5-5": ("claudeAgent", "claude-sonnet-5-5"),
     "hub-claude-opus-5-5": ("claudeAgent", "claude-opus-5-5"),
     "hub-gpt-6.2-astra": ("codex", "gpt-6.2-astra"),
+    "hub-gpt-6.3-astra": ("codex", "gpt-6.3-astra"),
     "hub-gpt-6-luna": ("codex", "gpt-6-luna"),
     "hub-gpt-6.2-sol": ("codex", "gpt-6.2-sol"),
     "hub-gemini-4-argon": ("antigravity", "gemini-4-argon"),
@@ -119,7 +120,7 @@ ORCHESTRATOR_OUTBOX_SECTION = (
     '- `{{"tool":"spawn_worker","args":{{"name":"worker-slug","task":"clear self-contained brief",'
     '"model":"hub-gpt-6.2-sol","role":"worker","base_branch":"main",'
     '"description":"lifecycle=one-shot; short summary","model_reason":""}}}}` '
-    "(allowed worker models: `hub-gpt-6.2-sol` / `hub-gpt-6.2-astra` for Hub Codex, "
+    "(allowed worker models: `hub-gpt-6.2-sol` / `hub-gpt-6.2-astra` / `hub-gpt-6.3-astra` for Hub Codex, "
     "`hub-gemini-4-neon` / `hub-gemini-4-hydrogen` for Hub Gemini, "
     "or local `gpt-6-luna` with a non-empty `model_reason` for strictly local VPS tasks)\n"
     '- `{{"tool":"send_to_worker","args":{{"worker":"worker-slug","message":"follow-up instructions"}}}}`\n'
