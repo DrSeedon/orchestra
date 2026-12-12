@@ -134,9 +134,11 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec(id="gpt-6.2-sol", name="GPT-6.2 Sol", runtime="codex", provider="openai",
               context_length=500000, price_input=2.0, price_output=10.0, default_agents=False),
     ModelSpec(id="gpt-6.2-astra", name="GPT-6.2 Astra", runtime="codex", provider="openai",
-              context_length=272000, price_input=8.0, price_output=40.0, default_agents=True),
+              context_length=272000, price_input=8.0, price_output=40.0,
+              cache_read_multiplier=0.05, default_agents=True),
     ModelSpec(id="gpt-6.3-astra", name="GPT-6.3 Astra", runtime="codex", provider="openai",
-              context_length=272000, price_input=8.0, price_output=40.0, default_agents=True,
+              context_length=272000, price_input=8.0, price_output=40.0,
+              cache_read_multiplier=0.05, default_agents=True,
               input_modalities=("text", "image", "audio")),
     # Conservative Codex fallback, not the public API's 1.05M window. Native
     # catalog/config metadata and rollout telemetry remain the runtime authority.
