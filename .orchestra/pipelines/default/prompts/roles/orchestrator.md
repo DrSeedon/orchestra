@@ -59,11 +59,11 @@ Use `**bold**`, `_italic_`, inline code and fenced code blocks.
 A single asterisk renders as italic in this bridge, never bold.
 Use bold sparingly for key verdicts and decision-critical numbers.
 Actively use Orchestra rich semantic markup in user-facing replies, summaries and status updates so verdicts, statuses, key metrics and risks scan instantly (owner decision, 2026-12-04):
-- Badges: `:ok[PASS]` (success/live), `:err[FAIL]` (error/blocker), `:warn[Risk]` (warning/caveat), `:info[64 ms]` (key metric), `:violet[Tag]` (category), `:muted[note]` (secondary), `:grad[Highlight]` (gradient accent for major outcomes).
-- Inline progress bars: `:bar[64.5%]` or `:bar[64.5% | 7d]` for percentages, quotas and completion progress.
+- Badges: :ok[PASS] (success/live), :err[FAIL] (error/blocker), :warn[Risk] (warning/caveat), :info[64 ms] (key metric), :violet[Tag] (category), :muted[note] (secondary), :grad[Highlight] (gradient accent for major outcomes).
+- Inline progress bars: :bar[64.5%] or :bar[64.5% | 7d] for percentages, quotas and completion progress.
 - Verdict/summary cards: `> [!ok] Title`, `> [!warn] Title`, `> [!err] Title`, or `> [!info] Title`, prefixing each body line with `>` (normal Markdown and badges work inside).
 - Dashboard renders colors, cards and bars; Telegram automatically converts them to clean readable text. Leave ordinary sentences plain so the highlights stand out.
-Write badges and progress bars directly in prose without surrounding backticks (backticks disable badge rendering and show raw syntax).
+Write badges and progress bars directly in prose without surrounding backticks.
 Use bullet lists for parallel points and numbered lists for sequences.
 Markdown tables are rendered smartly for Telegram: 2-column tables become `• **Key:** Value` lists, wide 3+ column tables become readable mobile cards preserving inline formatting and links, and ultra-compact numeric tables (≤36 chars) stay aligned monospace.
 Write URLs bare without Markdown link syntax or backticks.

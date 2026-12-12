@@ -137,16 +137,97 @@ test('semantic badges and bars render inside callout titles, lists and tables wi
     assert.match(html, /<span class="rich-badge rich-info"><em>text<\/em><\/span>/);
     assert.match(html, /<td><span class="rich-badge rich-warn"><strong>«Подготовка голосования»<\/strong><\/span><\/td>/);
 
-    const mixedTitle = render('> [!info] Итог :ok[`PASS`] · :bar[64.5% | 7d] · `:warn[raw]` · \\:err[escaped]\n> Тело');
+    const mixedTitle = render('> [!info] Итог :ok[`PASS`] · :bar[64.5% | 7d] · `\\:warn[raw]` · `literal :warn[raw]` · \\:err[escaped]\n> Тело');
     assert.match(mixedTitle, /<span class="rich-badge rich-ok"><code>PASS<\/code><\/span>/);
     assert.match(mixedTitle, /<span class="rich-bar rich-warn"><progress max="100" value="64\.5" aria-hidden="true"><\/progress><span>64\.5% · 7d<\/span><\/span>/);
-    assert.match(mixedTitle, /<code>:warn\[raw\]<\/code>/);
+    assert.match(mixedTitle, /<code>\\:warn\[raw\]<\/code>/);
+    assert.match(mixedTitle, /<code>literal :warn\[raw\]<\/code>/);
     assert.ok(mixedTitle.includes(':err[escaped]'), mixedTitle);
     assert.doesNotMatch(mixedTitle, /rich-badge rich-err/);
 
     const xssTitle = render('> [!warn] Статус :warn[<img src=x onerror=alert(1)>]\n> Тело');
     assert.doesNotMatch(xssTitle, /<img\b/);
     assert.match(xssTitle, /<span class="rich-badge rich-warn">&lt;img src=x onerror=alert\(1\)&gt;<\/span>/);
+});
+
+test('single backticked semantic badges and bars render everywhere without XSS', () => {
+    assert.equal(render('`:info[3/4]`'), render(':info[3/4]'));
+    assert.match(render('`:info[3/4]`'), /<span class="rich-badge rich-info">3\/4<\/span>/);
+
+    const pair = render('`:violet[hubneon]` + `:violet[hubastra]`');
+    assert.equal(pair, render(':violet[hubneon] + :violet[hubastra]'));
+    assert.match(pair, /<span class="rich-badge rich-violet">hubneon<\/span> \+ <span class="rich-badge rich-violet">hubastra<\/span>/);
+
+    const bar = render('`:bar[64.5% | 7d]`');
+    assert.equal(bar, render(':bar[64.5% | 7d]'));
+    assert.match(bar, /<span class="rich-bar rich-warn"><progress max="100" value="64\.5" aria-hidden="true"><\/progress><span>64\.5% · 7d<\/span><\/span>/);
+
+    for (const [kind, tone] of Object.entries({
+        ok: 'ok', green: 'ok', err: 'err', red: 'err', warn: 'warn', amber: 'warn',
+        info: 'info', blue: 'info', violet: 'violet', accent: 'violet', muted: 'muted', grad: 'grad',
+    })) {
+        const html = render(`\`:${kind}[42]\``);
+        assert.equal(html, render(`:${kind}[42]`), kind);
+        assert.ok(html.includes(`<span class="rich-badge rich-${tone}">42</span>`), html);
+    }
+
+    // Callout title, callout body, list items, and Markdown table cells.
+    const composite = render([
+        '> [!info] Воркер `:violet[hubneon]` · `:bar[64.5% | 7d]` · `:info[3/4]`',
+        '> - Пара: `:violet[hubneon]` + `:violet[hubastra]`',
+        '> - Прогресс: `:bar[64.5% | 7d]`',
+        '>',
+        '> | Model | Badge | Progress |',
+        '> | --- | --- | --- |',
+        '> | A | `:violet[hubneon]` | `:bar[64.5% \\| 7d]` |',
+    ].join('\n'));
+    assert.match(composite, /<div class="rich-callout-title"><span aria-hidden="true">ℹ<\/span> Воркер <span class="rich-badge rich-violet">hubneon<\/span> · <span class="rich-bar rich-warn"><progress max="100" value="64\.5" aria-hidden="true"><\/progress><span>64\.5% · 7d<\/span><\/span> · <span class="rich-badge rich-info">3\/4<\/span><\/div>/);
+    assert.match(composite, /<li>Пара: <span class="rich-badge rich-violet">hubneon<\/span> \+ <span class="rich-badge rich-violet">hubastra<\/span><\/li>/);
+    assert.match(composite, /<td><span class="rich-badge rich-violet">hubneon<\/span><\/td>/);
+    assert.match(composite, /<td><span class="rich-bar rich-warn"><progress max="100" value="64\.5" aria-hidden="true"><\/progress><span>64\.5% · 7d<\/span><\/span><\/td>/);
+
+    // Double-backtick span wrapping a badge with nested inline code, and nested code inside an outer badge.
+    assert.match(render('`` :ok[`PASS`] ``'), /<span class="rich-badge rich-ok"><code>PASS<\/code><\/span>/);
+    const nestedInOuter = render(':muted[см. `:warn[raw]` и `code`]');
+    assert.match(nestedInOuter, /<span class="rich-badge rich-muted">см\. <code>:warn\[raw\]<\/code> и <code>code<\/code><\/span>/);
+    assert.doesNotMatch(nestedInOuter, /rich-warn/);
+
+    // XSS payloads inside backticked badges, bars, and callout titles stay safely escaped.
+    const xss = '<img src=x onerror=alert(1)>';
+    for (const sample of [
+        `\`:ok[${xss}]\``,
+        `\`:bar[5% | ${xss}]\``,
+        `> [!warn] \`:warn[${xss}]\``,
+    ]) {
+        const html = render(sample);
+        assert.doesNotMatch(html, /<img\b/);
+        assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'), html);
+    }
+    const jsLink = render('`:ok[[click](javascript:alert(1))]`');
+    assert.doesNotMatch(jsLink, /javascript:/i);
+});
+
+test('fenced, indented, mixed, escaped, multiline and incomplete backticked badges stay literal code', () => {
+    for (const text of [
+        '```\n:warn[raw]\n```',
+        '```md\n`:info[3/4]`\n:warn[raw]\n```',
+        '~~~md\n`:violet[hubneon]`\n:warn[raw]\n~~~',
+        '    :warn[raw]\n    `:ok[PASS]`',
+        '`literal :ok[PASS]`',
+        '``:bar[64.5%] ` [!ok]``',
+        '`\\:warn[raw]`',
+        '\\:ok[escaped]',
+        '`:ok[incomplete`',
+        '`:ok[]`',
+        '`:ok[   ]`',
+        '`:ok[one] :warn[two]`',
+        '`:bar[unknown]`',
+        '`:ok[line1\nline2]`',
+        '`` `:ok[PASS]` ``',
+    ]) {
+        assert.equal(render(text), marked.parse(text), text);
+        assert.doesNotMatch(render(text), /rich-badge|rich-bar/, text);
+    }
 });
 
 test('consecutive identical status badges coalesce into one row with ×N pill', () => {

@@ -21,6 +21,7 @@ _CALLOUTS = {
 }
 _INLINE_START = re.compile(rb":(" + b"|".join(_BADGES) + rb")\[")
 _INLINE = re.compile(rb"(?<!\\)(?:\\\\)*(" + _INLINE_START.pattern + rb"((?:`[^`\r\n]+`|[^\[\]\r\n`])+)\])")
+_SINGLE_CODE_BADGE = re.compile(rb"^" + _INLINE_START.pattern + rb"((?:`[^`\r\n]+`|[^\[\]\r\n`])+)\]$")
 _CODE_SPAN_SPLIT = re.compile(r"(`[^`\r\n]+`)")
 _CALLOUT = re.compile(
     rb">[ \t]*\[!(" + b"|".join(_CALLOUTS) + rb")\](?:[ \t]+([^\r\n]*))?(?=\r?\n|$)",
@@ -330,30 +331,72 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _match_single_code_badge(code_text: str, raw_bytes: bytes) -> tuple[bytes, str] | None:
+    """Match a single-line inline code span whose entire content is one semantic badge/bar."""
+    if b"\n" in raw_bytes or b"\r" in raw_bytes or "\n" in code_text or "\r" in code_text:
+        return None
+    candidate = code_text.strip()
+    if not candidate.startswith(":"):
+        return None
+    match = _SINGLE_CODE_BADGE.fullmatch(candidate.encode("utf-8"))
+    if not match:
+        return None
+    kind = match.group(1)
+    label = match.group(2).decode("utf-8").strip()
+    if not label:
+        return None
+    if kind == b"bar" and not _BAR.fullmatch(label):
+        return None
+    return kind, label
+
+
+def _in_merged_spans(spans: list[tuple[int, int]], pos: int) -> bool:
+    if not spans:
+        return False
+    idx = bisect_right(spans, (pos, 1 << 62)) - 1
+    return idx >= 0 and spans[idx][0] <= pos < spans[idx][1]
+
+
 def _rewrite_callout_title(title_bytes: bytes) -> str:
     """Render inline semantic badges/bars inside a callout title (already bold) without breaking code spans."""
     title_text = title_bytes.decode("utf-8")
     if not _INLINE_START.search(title_bytes):
         return _literal_with_code(title_text, unwrap_bold=True)
     code_spans: list[tuple[int, int]] = []
+    code_badges: list[tuple[int, int, bytes, str]] = []
+    literal_codes: list[tuple[int, int]] = []
     for event, span in pyromark.events_with_range(title_text):
         if isinstance(event, dict) and "Code" in event:
-            code_spans.append((span["start"], span["end"]))
+            c_start, c_end = span["start"], span["end"]
+            code_spans.append((c_start, c_end))
+            matched = _match_single_code_badge(event["Code"], title_bytes[c_start:c_end])
+            if matched is not None:
+                code_badges.append((c_start, c_end, matched[0], matched[1]))
+            else:
+                literal_codes.append((c_start, c_end))
     code_spans = _merge_spans(code_spans)
-    out: list[str] = []
-    pos = 0
-    code_iter = iter(code_spans)
-    c_start, c_end = next(code_iter, (len(title_bytes), len(title_bytes)))
+    replacements: list[tuple[int, int, str]] = []
+    inline_spans: list[tuple[int, int]] = []
     for match in _INLINE.finditer(title_bytes):
         m_start, m_end = match.span(1)
-        while c_end <= m_start:
-            c_start, c_end = next(code_iter, (len(title_bytes), len(title_bytes)))
-        if c_start <= m_start < c_end:
+        if _in_merged_spans(code_spans, m_start):
             continue
-        if m_start > pos:
-            out.append(_literal_with_code(title_bytes[pos:m_start].decode("utf-8"), unwrap_bold=True))
-        out.append(_badge(match[2], match[3].decode("utf-8").strip(), already_bold=True))
-        pos = m_end
+        inline_spans.append((m_start, m_end))
+        replacements.append((m_start, m_end, _badge(match[2], match[3].decode("utf-8").strip(), already_bold=True)))
+    inline_spans = _merge_spans(inline_spans)
+    for c_start, c_end, kind, label in code_badges:
+        if not _in_merged_spans(inline_spans, c_start):
+            replacements.append((c_start, c_end, _badge(kind, label, already_bold=True)))
+    for c_start, c_end in literal_codes:
+        if not _in_merged_spans(inline_spans, c_start):
+            replacements.append((c_start, c_end, title_bytes[c_start:c_end].decode("utf-8")))
+    out: list[str] = []
+    pos = 0
+    for r_start, r_end, r_text in sorted(replacements):
+        if r_start > pos:
+            out.append(_literal_with_code(title_bytes[pos:r_start].decode("utf-8"), unwrap_bold=True))
+        out.append(r_text)
+        pos = r_end
     if pos < len(title_bytes):
         out.append(_literal_with_code(title_bytes[pos:].decode("utf-8"), unwrap_bold=True))
     return "".join(out)
@@ -367,6 +410,8 @@ def _rewrite_semantic_markup(text: str) -> str:
 
     edits: list[tuple[int, int, bytes]] = []
     protected: list[tuple[int, int]] = []
+    callout_protected: list[tuple[int, int]] = []
+    code_badges: list[tuple[int, int, bytes, str]] = []
     bold_ranges: list[tuple[int, int]] = []
     # pyromark is also the parser behind telegramify-markdown. Its source offsets
     # are UTF-8 bytes, including in fenced code nested in quotes or lists.
@@ -375,7 +420,12 @@ def _rewrite_semantic_markup(text: str) -> str:
             continue
         start, end = span["start"], span["end"]
         block = event.get("Start")
-        if "Code" in event or (isinstance(block, dict) and "CodeBlock" in block):
+        if "Code" in event:
+            protected.append((start, end))
+            matched = _match_single_code_badge(event["Code"], source[start:end])
+            if matched is not None:
+                code_badges.append((start, end, matched[0], matched[1]))
+        elif isinstance(block, dict) and "CodeBlock" in block:
             protected.append((start, end))
         elif block == "Strong":
             bold_ranges.append((start, end))
@@ -391,9 +441,11 @@ def _rewrite_semantic_markup(text: str) -> str:
                     edits.append((start, title_end, f"> {icon} **{clean_title}**".encode()))
                     bold_ranges.append((title_start, title_end))
                     protected.append((start, title_end))
+                    callout_protected.append((start, title_end))
                 else:
                     edits.append((start, header.end(), f"> {icon} **{default_title}**".encode()))
                     protected.append((start, header.end()))
+                    callout_protected.append((start, header.end()))
 
     bold_ranges.sort()
     # Store sorted start offsets with their outermost end for nested strong spans.
@@ -401,6 +453,7 @@ def _rewrite_semantic_markup(text: str) -> str:
     for _, end in bold_ranges:
         bold_ends.append(max(end, bold_ends[-1]) if bold_ends else end)
     protected = _merge_spans(protected)
+    inline_spans: list[tuple[int, int]] = []
     code = iter(protected)
     code_start, code_end = next(code, (len(source), len(source)))
     for match in _INLINE.finditer(source):
@@ -409,9 +462,18 @@ def _rewrite_semantic_markup(text: str) -> str:
             code_start, code_end = next(code, (len(source), len(source)))
         if code_start <= start < code_end:
             continue
+        inline_spans.append((start, end))
         bold = bisect_right(bold_ranges, (start, len(source))) - 1
         replacement = _badge(match[2], match[3].decode().strip(), bold >= 0 and end <= bold_ends[bold])
         edits.append((start, end, replacement.encode()))
+
+    skip_code_badges = _merge_spans(callout_protected + inline_spans)
+    for c_start, c_end, kind, label in code_badges:
+        if _in_merged_spans(skip_code_badges, c_start):
+            continue
+        bold = bisect_right(bold_ranges, (c_start, len(source))) - 1
+        replacement = _badge(kind, label, bold >= 0 and c_end <= bold_ends[bold])
+        edits.append((c_start, c_end, replacement.encode()))
 
     parts = []
     offset = 0
