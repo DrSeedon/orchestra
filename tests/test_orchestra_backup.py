@@ -6,6 +6,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -763,7 +764,7 @@ def test_sigterm_during_daily_backup_cleans_up_all_temp_files(
     assert leftovers == []
 
 
-def test_daily_backup_uses_low_overhead_zstd_t1_level1(
+def test_daily_backup_uses_low_overhead_zstd_t2_level1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     source = _ops_source_db(tmp_path / "orchestra.db")
@@ -781,7 +782,89 @@ def test_daily_backup_uses_low_overhead_zstd_t1_level1(
     archive, manifest = backup._make_daily_backup(source, directory)
     assert archive.exists() and manifest.exists()
     assert len(zstd_cmds) == 1
-    assert "-T1" in zstd_cmds[0] and "-1" in zstd_cmds[0]
+    assert "-T2" in zstd_cmds[0] and "-1" in zstd_cmds[0]
+
+
+def test_daily_backup_completes_under_concurrent_wal_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """V-1463: single-pass pages=-1 WAL snapshot avoids chunked backup livelock."""
+    source = tmp_path / "orchestra.db"
+    directory = tmp_path / "backups"
+    _ops_free(monkeypatch, 10 ** 12)
+
+    initial_rows = 2000
+    payload = "x" * 4096
+    seed = sqlite3.connect(source, timeout=30)
+    try:
+        assert seed.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        seed.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)")
+        seed.executemany("INSERT INTO logs (body) VALUES (?)", [(payload,)] * initial_rows)
+        seed.commit()
+    finally:
+        seed.close()
+
+    backup_calls: list[dict[str, object]] = []
+    real_connect = sqlite3.connect
+
+    class _SpyConnection(sqlite3.Connection):
+        def backup(self, target, *, pages=-1, progress=None, name="main", sleep=0.25):
+            backup_calls.append({"pages": pages, "progress": progress, "sleep": sleep})
+            return super().backup(target, pages=pages, progress=progress, name=name, sleep=sleep)
+
+    def spy_connect(*args, **kwargs):
+        kwargs.setdefault("factory", _SpyConnection)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(backup.sqlite3, "connect", spy_connect)
+
+    started = threading.Event()
+    stop = threading.Event()
+    writer_errors: list[BaseException] = []
+    writes_committed = 0
+
+    def writer_loop() -> None:
+        nonlocal writes_committed
+        conn = real_connect(source, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            while not stop.is_set():
+                try:
+                    conn.execute("INSERT INTO logs (body) VALUES (?)", (f"live-{writes_committed}",))
+                    conn.commit()
+                    writes_committed += 1
+                    started.set()
+                except BaseException as exc:
+                    writer_errors.append(exc)
+                    started.set()
+                    return
+                stop.wait(0.01)
+        finally:
+            conn.close()
+
+    writer = threading.Thread(target=writer_loop, daemon=True)
+    writer.start()
+    try:
+        assert started.wait(timeout=5.0), "concurrent WAL writer did not start"
+        t0 = time.monotonic()
+        archive, manifest_path = backup._make_daily_backup(source, directory)
+        elapsed = time.monotonic() - t0
+    finally:
+        stop.set()
+        writer.join(timeout=5.0)
+
+    assert not writer.is_alive()
+    assert writer_errors == []
+    assert writes_committed >= 1
+    assert elapsed < 15.0
+    assert len(backup_calls) == 1
+    assert backup_calls[0]["pages"] == -1
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["sqlite_integrity_check"] == "ok"
+    counts = backup._restore_drill(archive, manifest_path, tmp_path)
+    assert counts == manifest["sqlite_table_counts"]
+    assert counts["logs"] >= initial_rows
 
 
 def test_hourly_laptop_sync_reaps_stale_temps_under_lock(
