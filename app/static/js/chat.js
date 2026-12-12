@@ -18,6 +18,580 @@ let uiDebounceTimer = null;
 let chatSendInFlight = false;
 let _chatAfterTurnDraft = null;
 
+// === Telegram-style offline upload & pending send queues (#V-1470) ===
+const _OFFLINE_RETRY_BACKOFF_MS = [1500, 3000, 6000, 12000, 20000];
+const _uploadItems = [];
+const _pendingSendQueue = [];
+let _uploadItemSeq = 0;
+let _pendingSendSeq = 0;
+
+function _offlineBackoffDelay(attempt) {
+    const idx = Math.max(0, Math.min(_OFFLINE_RETRY_BACKOFF_MS.length - 1, Number(attempt) || 0));
+    return _OFFLINE_RETRY_BACKOFF_MS[idx];
+}
+
+function _isBrowserOffline() {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+function _isTransientUploadError(error) {
+    if (_isBrowserOffline()) return true;
+    if (!error) return true;
+    const status = Number(error.status);
+    if (Number.isFinite(status) && status > 0) {
+        return status === 408 || status === 429 || (status >= 500 && status <= 599);
+    }
+    if (error.transient === true) return true;
+    const name = String(error.name || '');
+    const msg = String(error.message || '').toLowerCase();
+    return name === 'TypeError'
+        || name === 'TimeoutError'
+        || msg.includes('network error')
+        || msg.includes('failed to fetch')
+        || msg.includes('timed out')
+        || msg.includes('offline');
+}
+
+function _isTransientSendError(error) {
+    if (_isBrowserOffline()) return true;
+    if (!error) return false;
+    if (error.name === 'RestartPendingError') return true;
+    const status = Number(error.status);
+    if (Number.isFinite(status) && status > 0) {
+        return status === 502 || status === 503 || status === 504;
+    }
+    const name = String(error.name || '');
+    const msg = String(error.message || '').toLowerCase();
+    return name === 'TypeError'
+        || msg.includes('failed to fetch')
+        || msg.includes('networkerror')
+        || msg.includes('network error');
+}
+
+function _composeQueuedMessage(text, paths) {
+    const cleanText = String(text || '').trim();
+    const extraPaths = (paths || []).filter(p => p && !cleanText.includes(p));
+    if (!extraPaths.length) return cleanText;
+    if (!cleanText) return extraPaths.join('\n');
+    return `${cleanText}\n${extraPaths.join('\n')}`;
+}
+
+function _activeComposerUploadsFor(scope, agent) {
+    const s = scope || '';
+    const a = agent || '';
+    return _uploadItems.filter(item =>
+        !item.cancelled
+        && !item.claimedBySendId
+        && item.scope === s
+        && item.agent === a
+        && (item.status === 'preparing' || item.status === 'uploading' || item.status === 'waiting_network'),
+    );
+}
+
+function _hasQueuedSendsForSession(scope, agent) {
+    const s = scope || '';
+    const a = agent || '';
+    return _pendingSendQueue.some(q => !q.cancelled && !q.reconciled && !q.sent && q.scope === s && q.agent === a);
+}
+
+function _appendUploadedPathToDraft(scope, agent, path, url) {
+    if (!agent || !path) return;
+    try {
+        const key = typeof _draftStorageKey === 'function' ? _draftStorageKey(scope, agent) : '';
+        const store = typeof _readDraftStore === 'function' ? _readDraftStore() : {};
+        const prev = (key && store[key]) || drafts[agent] || {text: '', images: []};
+        const prevText = String(prev.text || '');
+        const nextText = prevText.includes(path)
+            ? prevText
+            : (prevText.trim() ? `${prevText.trimEnd()}\n${path} ` : `${path} `);
+        const nextImages = Array.isArray(prev.images) ? [...prev.images] : [];
+        if (url && !nextImages.includes(url)) nextImages.push(url);
+        const entry = {text: nextText, images: nextImages};
+        drafts[agent] = entry;
+        if (typeof _setStoredDraft === 'function') _setStoredDraft(scope, agent, entry);
+    } catch {}
+}
+
+function _releasePendingSendResources(item) {
+    if (!item) return;
+    if (item.retryTimer) {
+        clearTimeout(item.retryTimer);
+        item.retryTimer = null;
+    }
+    for (const att of item.attachments || []) {
+        if (att.retryTimer) {
+            clearTimeout(att.retryTimer);
+            att.retryTimer = null;
+        }
+        if (att.xhr && !att.path) {
+            try { att.xhr.abort(); } catch {}
+            att.xhr = null;
+        }
+        att.card?.revokeObjectUrl?.();
+        const idx = _uploadItems.indexOf(att);
+        if (idx !== -1) _uploadItems.splice(idx, 1);
+    }
+}
+
+function _finalizeAndRemovePendingSend(item) {
+    if (!item) return;
+    item.reconciled = true;
+    if (item.node && item.node.parentNode) {
+        item.node.remove();
+    }
+    item.node = null;
+    _releasePendingSendResources(item);
+    const idx = _pendingSendQueue.indexOf(item);
+    if (idx !== -1) _pendingSendQueue.splice(idx, 1);
+}
+
+function _cancelPendingSend(clientMsgId) {
+    const item = _pendingSendQueue.find(q => q.id === clientMsgId);
+    if (!item || item.sent) return;
+    item.cancelled = true;
+    item.status = 'cancelled';
+    for (const att of item.attachments || []) {
+        att.cancelled = true;
+        att.status = 'cancelled';
+        if (att.retryTimer) {
+            clearTimeout(att.retryTimer);
+            att.retryTimer = null;
+        }
+        if (att.xhr) {
+            try { att.xhr.abort(); } catch {}
+            att.xhr = null;
+        }
+        att._resolveSettled?.(null);
+    }
+    _finalizeAndRemovePendingSend(item);
+    _processPendingSendQueue(item.scope, item.agent);
+}
+
+function _retryPendingSend(clientMsgId) {
+    const item = _pendingSendQueue.find(q => q.id === clientMsgId);
+    if (!item || item.cancelled || item.sent || item.sending) return;
+    item.attempt = 0;
+    item.errorMessage = '';
+    if (item.retryTimer) {
+        clearTimeout(item.retryTimer);
+        item.retryTimer = null;
+    }
+    for (const att of item.attachments || []) {
+        if (att.cancelled || att.status === 'uploaded') continue;
+        att.attempt = 0;
+        att.errorMessage = '';
+        if (att.retryTimer) {
+            clearTimeout(att.retryTimer);
+            att.retryTimer = null;
+        }
+        if (att.status === 'waiting_network' || att.status === 'error') {
+            _startUploadAttempt(att);
+        }
+    }
+    _processPendingSendQueue(item.scope, item.agent);
+}
+
+function _pendingBadgeText(item) {
+    if (item.status === 'sending') return T('⏳ Sending…');
+    if (item.status === 'uploading') return T('⏳ Uploading…');
+    if (item.status === 'sent') return T('✅ Sent');
+    if (item.status === 'error') return T('Send failed: {message}', {message: item.errorMessage || T('unknown error')});
+    return T('⏳ Waiting for network');
+}
+
+function _buildPendingSendBubble(item) {
+    const el = document.createElement('div');
+    el.className = 'chat-user chat-pending-queued ml-16 px-3 py-2 rounded-lg text-sm break-words';
+    el.dataset.clientMsgId = item.id;
+    el.dataset.chatAnswer = '1';
+    el.dataset.pendingStatus = item.status;
+
+    const textEl = document.createElement('div');
+    textEl.className = 'chat-pending-text';
+    if (item.text) textEl.textContent = item.text;
+    else textEl.hidden = true;
+    el.appendChild(textEl);
+
+    const attWrap = document.createElement('div');
+    attWrap.className = 'chat-pending-attachments';
+    el.appendChild(attWrap);
+
+    const footer = document.createElement('div');
+    footer.className = 'chat-pending-footer';
+
+    const badge = document.createElement('span');
+    badge.className = 'chat-pending-badge';
+    badge.textContent = _pendingBadgeText(item);
+
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'chat-pending-retry';
+    retryBtn.textContent = '↻';
+    retryBtn.title = T('Retry sending');
+    retryBtn.setAttribute('aria-label', T('Retry sending'));
+    retryBtn.addEventListener('click', () => _retryPendingSend(item.id));
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'chat-pending-cancel';
+    cancelBtn.textContent = '×';
+    cancelBtn.title = T('Cancel queued message');
+    cancelBtn.setAttribute('aria-label', T('Cancel queued message'));
+    cancelBtn.addEventListener('click', () => _cancelPendingSend(item.id));
+
+    footer.append(badge, retryBtn, cancelBtn);
+    el.appendChild(footer);
+    item.node = el;
+    _updatePendingSendBubble(item);
+    return el;
+}
+
+function _updatePendingSendBubble(item) {
+    if (!item || !item.node) return;
+    const el = item.node;
+    el.dataset.pendingStatus = item.status;
+
+    const attWrap = el.querySelector('.chat-pending-attachments');
+    if (attWrap) {
+        attWrap.replaceChildren();
+        for (const att of item.attachments || []) {
+            if (att.cancelled) continue;
+            if (att.isImage && (att.objectUrl || att.url)) {
+                const thumb = document.createElement('div');
+                thumb.className = 'chat-pending-thumb';
+                thumb.dataset.uploadId = att.id;
+                const img = document.createElement('img');
+                img.src = att.objectUrl || att.url;
+                img.alt = att.filename;
+                thumb.appendChild(img);
+                if (att.status !== 'uploaded') {
+                    const st = document.createElement('span');
+                    st.className = 'chat-pending-thumb-state';
+                    st.textContent = att.status === 'waiting_network'
+                        ? T('⏳ Waiting for network')
+                        : att.status === 'error'
+                            ? T('Error')
+                            : (att.progress > 1 ? `${Math.round(att.progress)}%` : T('⏳ Uploading…'));
+                    thumb.appendChild(st);
+                }
+                attWrap.appendChild(thumb);
+            } else {
+                const chip = document.createElement('div');
+                chip.className = 'chat-pending-file';
+                chip.dataset.uploadId = att.id;
+                const ic = document.createElement('span');
+                ic.textContent = _uploadFileIcon(att.filename);
+                const nm = document.createElement('span');
+                nm.className = 'chat-pending-file-name';
+                nm.textContent = att.filename;
+                chip.append(ic, nm);
+                attWrap.appendChild(chip);
+            }
+        }
+    }
+
+    const badge = el.querySelector('.chat-pending-badge');
+    if (badge) badge.textContent = _pendingBadgeText(item);
+    const retryBtn = el.querySelector('.chat-pending-retry');
+    if (retryBtn) retryBtn.hidden = !(item.status === 'waiting_network' || item.status === 'error');
+    const cancelBtn = el.querySelector('.chat-pending-cancel');
+    if (cancelBtn) cancelBtn.hidden = item.sent || item.sending;
+}
+
+function _mountPendingSendBubble(item) {
+    if (!item || item.cancelled || item.reconciled) return;
+    if (item.scope !== (currentScope || '') || item.agent !== (selectedAgent || '')) return;
+    const chat = $('#chat');
+    if (!chat) return;
+    const wasAtBottom = _chatIsCurrentlyAtBottom(chat);
+    const el = item.node || _buildPendingSendBubble(item);
+    if (el.parentNode !== chat) {
+        if (streamBubble && streamBubble.parentNode === chat) {
+            chat.insertBefore(el, streamBubble);
+        } else {
+            chat.appendChild(el);
+        }
+    } else {
+        _updatePendingSendBubble(item);
+    }
+    if (wasAtBottom) {
+        chat.scrollTop = chat.scrollHeight;
+    } else if (typeof _markChatHasNewBelow === 'function') {
+        _markChatHasNewBelow();
+    }
+}
+
+function _enqueuePendingSend({scope, agent, afterTurn = false, text = '', attachments = [], initialStatus = ''}) {
+    const id = `qmsg-${Date.now()}-${++_pendingSendSeq}`;
+    const attList = [...attachments];
+    for (const att of attList) {
+        att.claimedBySendId = id;
+        att.card?.detachFromComposer?.();
+    }
+    const anyWaiting = attList.some(a => a.status === 'waiting_network');
+    const anyActive = attList.some(a => a.status === 'preparing' || a.status === 'uploading');
+    const computedStatus = initialStatus
+        || ((anyWaiting || _isBrowserOffline()) ? 'waiting_network'
+            : anyActive ? 'uploading' : 'waiting_network');
+    const item = {
+        id,
+        scope: scope || '',
+        agent: agent || '',
+        afterTurn: Boolean(afterTurn),
+        text: String(text || '').trim(),
+        attachments: attList,
+        status: computedStatus,
+        sending: false,
+        sent: false,
+        reconciled: false,
+        cancelled: false,
+        finalMessage: '',
+        attempt: 0,
+        retryTimer: null,
+        errorMessage: '',
+        createdAt: Date.now(),
+        sentAt: 0,
+        node: null,
+    };
+    _pendingSendQueue.push(item);
+    _mountPendingSendBubble(item);
+    return item;
+}
+
+function _onQueuedAttachmentChanged(sendId) {
+    if (!sendId) return;
+    const item = _pendingSendQueue.find(q => q.id === sendId);
+    if (!item || item.cancelled || item.reconciled) return;
+    const active = item.attachments.filter(a => !a.cancelled);
+    const errAtt = active.find(a => a.status === 'error');
+    if (errAtt) {
+        item.status = 'error';
+        item.errorMessage = errAtt.errorMessage || T('unknown error');
+        _updatePendingSendBubble(item);
+        return;
+    }
+    const waiting = active.some(a => a.status === 'waiting_network');
+    const uploading = active.some(a => a.status === 'preparing' || a.status === 'uploading');
+    if (waiting) {
+        item.status = 'waiting_network';
+        _updatePendingSendBubble(item);
+        return;
+    }
+    if (uploading) {
+        item.status = 'uploading';
+        _updatePendingSendBubble(item);
+        return;
+    }
+    _updatePendingSendBubble(item);
+    _processPendingSendQueue(item.scope, item.agent);
+}
+
+function _schedulePendingSendRetry(item) {
+    if (!item || item.cancelled || item.sent || item.sending) return;
+    if (item.retryTimer) clearTimeout(item.retryTimer);
+    const delay = _offlineBackoffDelay(item.attempt);
+    item.attempt += 1;
+    item.retryTimer = setTimeout(() => {
+        item.retryTimer = null;
+        if (!item.cancelled && !item.sent && !item.sending) {
+            _processPendingSendQueue(item.scope, item.agent);
+        }
+    }, delay);
+}
+
+async function _dispatchQueuedSendItem(item) {
+    try {
+        window.OrchestraOwnerActivity?.noteActivity('dashboard_send', {immediate: true});
+        const result = await api(`/api/sessions/${encodeURIComponent(item.agent)}/send`, {
+            method: 'POST',
+            body: JSON.stringify({
+                message: item.finalMessage,
+                scope: item.scope,
+                channel: 'dashboard',
+                after_turn: item.afterTurn,
+            }),
+            signal: AbortSignal.timeout(15000),
+        });
+        item.sending = false;
+        item.sent = true;
+        item.sentAt = Date.now();
+        item.status = 'sent';
+        if (item.reconciled || item.cancelled || result?.queued) {
+            _finalizeAndRemovePendingSend(item);
+        } else {
+            _updatePendingSendBubble(item);
+            if (item.scope === (currentScope || '') && item.agent === (selectedAgent || '') && !item.afterTurn) {
+                showWaitingIndicator();
+            }
+        }
+        _processPendingSendQueue(item.scope, item.agent);
+    } catch (error) {
+        item.sending = false;
+        if (item.cancelled || item.reconciled) {
+            _finalizeAndRemovePendingSend(item);
+            return;
+        }
+        if (_isTransientSendError(error)) {
+            item.status = 'waiting_network';
+            _updatePendingSendBubble(item);
+            if (!_isBrowserOffline()) {
+                _schedulePendingSendRetry(item);
+            }
+        } else {
+            item.status = 'error';
+            item.errorMessage = error?.message || String(error || 'error');
+            _updatePendingSendBubble(item);
+        }
+    }
+}
+
+function _processPendingSendQueue(targetScope = null, targetAgent = null) {
+    const pairs = new Map();
+    for (const item of _pendingSendQueue) {
+        if (item.cancelled || item.reconciled || item.sent) continue;
+        if (targetScope !== null && item.scope !== (targetScope || '')) continue;
+        if (targetAgent !== null && item.agent !== (targetAgent || '')) continue;
+        const key = `${item.scope}\u0000${item.agent}`;
+        if (!pairs.has(key)) pairs.set(key, item);
+    }
+    for (const item of pairs.values()) {
+        if (item.sending || item.sent || item.cancelled) continue;
+        const active = item.attachments.filter(a => !a.cancelled);
+        const errAtt = active.find(a => a.status === 'error');
+        if (errAtt) {
+            item.status = 'error';
+            item.errorMessage = errAtt.errorMessage || T('unknown error');
+            _updatePendingSendBubble(item);
+            continue;
+        }
+        const pendingAtt = active.filter(a => a.status !== 'uploaded');
+        if (pendingAtt.length > 0) {
+            item.status = pendingAtt.some(a => a.status === 'waiting_network') || _isBrowserOffline()
+                ? 'waiting_network'
+                : 'uploading';
+            _updatePendingSendBubble(item);
+            continue;
+        }
+        if (_isBrowserOffline()) {
+            item.status = 'waiting_network';
+            _updatePendingSendBubble(item);
+            continue;
+        }
+        const paths = active.map(a => a.path).filter(Boolean);
+        const finalMessage = _composeQueuedMessage(item.text, paths);
+        if (!finalMessage) {
+            _finalizeAndRemovePendingSend(item);
+            continue;
+        }
+        // Synchronous in-flight lock: reconnect + online + backoff can never double-send.
+        item.sending = true;
+        item.status = 'sending';
+        item.finalMessage = finalMessage;
+        if (item.retryTimer) {
+            clearTimeout(item.retryTimer);
+            item.retryTimer = null;
+        }
+        _updatePendingSendBubble(item);
+        void _dispatchQueuedSendItem(item);
+    }
+}
+
+function _pendingSendMatchesLogContent(item, logContent) {
+    const msg = String(item?.finalMessage || '').trim();
+    const content = String(logContent || '');
+    if (!msg || !content) return false;
+    return content === msg || content.endsWith(msg) || content.includes(msg);
+}
+
+function _reconcilePendingSendOnEcho(scope, agent, logRow) {
+    if (!logRow || logRow.type !== 'user_message') return false;
+    const s = scope || '';
+    const a = agent || '';
+    const match = _pendingSendQueue.find(item =>
+        !item.cancelled
+        && !item.reconciled
+        && item.scope === s
+        && item.agent === a
+        && (item.sent || item.sending)
+        && _pendingSendMatchesLogContent(item, logRow.content),
+    );
+    if (!match) return false;
+    match.sent = true;
+    match.sending = false;
+    _finalizeAndRemovePendingSend(match);
+    return true;
+}
+
+function _reconcileAndMountPendingSendsForChat(scope, agent, serverRows = []) {
+    const s = scope || '';
+    const a = agent || '';
+    const recentUserRows = Array.isArray(serverRows)
+        ? serverRows.filter(r => r && r.type === 'user_message').slice(-20)
+        : [];
+    for (const item of [..._pendingSendQueue]) {
+        if (item.cancelled || item.reconciled) continue;
+        if (item.scope !== s || item.agent !== a) continue;
+        if ((item.sent || item.sending) && recentUserRows.some(r => _pendingSendMatchesLogContent(item, r.content))) {
+            item.sent = true;
+            item.sending = false;
+            _finalizeAndRemovePendingSend(item);
+            continue;
+        }
+        _mountPendingSendBubble(item);
+    }
+}
+
+function _syncComposerUploadsForSession(scope, agent) {
+    const s = scope || '';
+    const a = agent || '';
+    for (const item of _uploadItems) {
+        if (item.cancelled || item.claimedBySendId || item.status === 'uploaded') continue;
+        if (item.scope === s && item.agent === a) {
+            item.card?.attachToComposer?.();
+        } else {
+            item.card?.detachFromComposer?.();
+        }
+    }
+}
+
+window._retryOfflineQueues = function _retryOfflineQueues() {
+    if (_isBrowserOffline()) return;
+    for (const item of [..._uploadItems]) {
+        if (item.cancelled || item.status !== 'waiting_network') continue;
+        item.attempt = 0;
+        if (item.retryTimer) {
+            clearTimeout(item.retryTimer);
+            item.retryTimer = null;
+        }
+        _startUploadAttempt(item);
+    }
+    for (const q of [..._pendingSendQueue]) {
+        if (q.cancelled || q.reconciled || q.sent || q.sending) continue;
+        if (q.status === 'waiting_network') {
+            q.attempt = 0;
+            if (q.retryTimer) {
+                clearTimeout(q.retryTimer);
+                q.retryTimer = null;
+            }
+        }
+    }
+    _processPendingSendQueue();
+};
+
+window._offlineQueuesSnapshot = function _offlineQueuesSnapshot() {
+    return {
+        uploads: _uploadItems.map(u => ({
+            id: u.id, scope: u.scope, agent: u.agent, filename: u.filename,
+            status: u.status, attempt: u.attempt, claimedBySendId: u.claimedBySendId, path: u.path,
+        })),
+        sends: _pendingSendQueue.map(q => ({
+            id: q.id, scope: q.scope, agent: q.agent, status: q.status,
+            sending: q.sending, sent: q.sent, reconciled: q.reconciled,
+            text: q.text, attachmentCount: q.attachments.length,
+        })),
+    };
+};
+
 async function sendChat(options = {}) {
     const speedPending = typeof isCodexSpeedPending === 'function' && isCodexSpeedPending();
     if (chatSendInFlight || !currentScope || !selectedAgent || speedPending) return;
@@ -29,16 +603,40 @@ async function sendChat(options = {}) {
         && targetName === selectedAgent && targetScope === currentScope;
     const input = $('#chat-input');
     const actionButton = afterTurn ? $('#send-after-turn-btn') : $('#send-btn');
+    const activeUploads = _activeComposerUploadsFor(targetScope, targetName);
+    const inputText = input.value;
+    const msg = inputText.trim();
+    if (!msg && activeUploads.length === 0) return;
+
+    const isOfflineNow = _isBrowserOffline()
+        || (typeof Connection !== 'undefined' && Connection.state?.phase === 'offline');
+    const mustQueue = activeUploads.length > 0
+        || isOfflineNow
+        || _hasQueuedSendsForSession(targetScope, targetName);
+    if (mustQueue) {
+        const queuedItem = _enqueuePendingSend({
+            scope: targetScope,
+            agent: targetName,
+            afterTurn,
+            text: msg,
+            attachments: activeUploads,
+        });
+        input.value = '';
+        clearPastePreview({preserveActiveUploads: true});
+        if (typeof _syncDraftAfterSend === 'function') _syncDraftAfterSend(targetScope, targetName);
+        if (queuedItem.status === 'waiting_network' && !queuedItem.attachments.length && !_isBrowserOffline()) {
+            _schedulePendingSendRetry(queuedItem);
+        } else {
+            _processPendingSendQueue(targetScope, targetName);
+        }
+        return;
+    }
+
     chatSendInFlight = true;
     if (actionButton) actionButton.disabled = true;
     let afterTurnDraft = null;
     try {
-        // Upload completion must not send another agent's draft after a switch.
-        if (_pendingUploads.size) await Promise.allSettled([..._pendingUploads]);
         if (!isCurrent()) return;
-        const inputText = input.value;
-        const msg = inputText.trim();
-        if (!msg) return;
         if (afterTurn) {
             afterTurnDraft = {targetName, targetScope, generation, inputText, savedDraft: null, restoredGeneration: null};
             _chatAfterTurnDraft = afterTurnDraft;
@@ -86,6 +684,29 @@ async function sendChat(options = {}) {
             }
         }
     } catch (e) {
+        if (_isTransientSendError(e)) {
+            if (!afterTurn) {
+                if (uiDebounceTimer) { clearTimeout(uiDebounceTimer); uiDebounceTimer = null; }
+                localMessages.delete(msg);
+                if (pendingBubble) { pendingBubble.remove(); pendingBubble = null; }
+                if (_finalizedBubble) { _finalizedBubble.remove(); _finalizedBubble = null; }
+                pendingUserMsgs = [];
+                removeWaitingIndicator();
+            } else if (isCurrent()) {
+                input.value = _voiceRemoveSentPrefix(input.value, inputText);
+                if (!input.value) clearPastePreview();
+            }
+            const queuedItem = _enqueuePendingSend({
+                scope: targetScope,
+                agent: targetName,
+                afterTurn,
+                text: msg,
+                attachments: [],
+                initialStatus: 'waiting_network',
+            });
+            if (!_isBrowserOffline()) _schedulePendingSendRetry(queuedItem);
+            return;
+        }
         if (!isCurrent() || e.name === 'TimeoutError') return;
         if (!afterTurn) {
             if (uiDebounceTimer) { clearTimeout(uiDebounceTimer); uiDebounceTimer = null; }
@@ -785,65 +1406,231 @@ function _trackUpload(promise) {
     return promise;
 }
 
-// Одна дорога для paste и drop: ошибку показываем строкой над полем ввода,
-// путь ДОПИСЫВАЕМ в textarea и только после ответа сервера. Трогать input.value
-// во время загрузки нельзя — юзер в это время печатает, и его текст пропадёт.
-async function _uploadToChat(file, filename, uploadCard = null) {
+// Одна дорога для paste и drop: на транзиентных сбоях (offline / network error / 502-504 / timeout)
+// файл НЕ теряется и НЕ падает красной ошибкой — ждёт сеть в очереди с экспоненциальным backoff,
+// авто-повтором на online/recover и кнопками ↻ / ×.
+function _createUploadQueueItem(file, filename, uploadCard = null, initialStatus = 'uploading') {
     const card = uploadCard || (typeof _showUploadingChip === 'function'
         ? _showUploadingChip(file, filename)
-        : {updateProgress() {}, complete() {}, fail() {}});
-    card.setFilename?.(filename);
-    const promise = (async () => {
-        const formData = new FormData();
-        formData.append('file', file, filename);
-        card.updateProgress(1);
-        // fetch does not expose upload progress; XHR does, and its timeout keeps the
-        // existing 60-second bound for a stalled connection.
-        return await new Promise((resolve, reject) => {
-            const xhr = new XMLHttpRequest();
-            card.abort = () => xhr.abort();
-            xhr.open('POST', '/api/upload');
-            xhr.timeout = 60000;
-            xhr.upload.addEventListener('progress', event => {
-                if (event.lengthComputable && event.total > 0) {
-                    card.updateProgress((event.loaded / event.total) * 100);
-                }
-            });
-            xhr.addEventListener('load', () => {
-                let data = {};
-                try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
-                if (xhr.status < 200 || xhr.status >= 300) {
-                    reject(new Error(data.error || `HTTP ${xhr.status}`));
-                    return;
-                }
-                if (!data.path) {
-                    reject(new Error('server returned no file path'));
-                    return;
-                }
-                resolve(data);
-            });
-            xhr.addEventListener('error', () => reject(new Error('network error')));
-            xhr.addEventListener('abort', () => reject(new Error('upload aborted')));
-            xhr.addEventListener('timeout', () => reject(new Error('upload timed out')));
-            xhr.send(formData);
+        : {
+            updateProgress() {}, complete() {}, fail() {}, setUploading() {},
+            setWaitingNetwork() {}, setRetryHandler() {}, setCancelHandler() {},
+            detachFromComposer() {}, attachToComposer() {}, revokeObjectUrl() {},
         });
-    })();
-    try {
-        const data = await promise;
-        if (card.cancelled) return null;
-        card.complete(data.path, data.url || data.path);
-        _insertPathAtCaret($('#chat-input'), data.path, data.url || data.path, false);
-        return data;
-    } catch (error) {
-        if (card.cancelled) return null;
-        card.fail(error);
-        // У TimeoutError и сетевых ошибок message бывает пустой — печатаем и класс.
-        // Дописываем к уже показанной ошибке: при дропе пачки файлов упасть может не один
-        const detail = `${filename}: ${error.name}: ${error.message}`;
-        const shown = $('#chat-drop-error')?.textContent;
-        _showChatDropError(shown ? `${shown}; ${detail}` : `Upload failed — ${detail}`);
-        return null;
+    card.setFilename?.(filename);
+    const isImage = /\.(png|jpe?g|gif|webp|svg)$/i.test(filename) || Boolean(file?.type?.startsWith('image/'));
+    let resolveSettled = null;
+    const settledPromise = new Promise(resolve => { resolveSettled = resolve; });
+    const item = {
+        id: `up-${Date.now()}-${++_uploadItemSeq}`,
+        scope: (typeof currentScope === 'string' && currentScope) ? currentScope : '',
+        agent: (typeof selectedAgent === 'string' && selectedAgent) ? selectedAgent : '',
+        file,
+        filename,
+        isImage,
+        objectUrl: card.objectUrl || '',
+        status: initialStatus,
+        progress: 0,
+        attempt: 0,
+        retryTimer: null,
+        xhr: null,
+        path: '',
+        url: '',
+        errorMessage: '',
+        claimedBySendId: null,
+        cancelled: false,
+        card,
+        settledPromise,
+        _resolveSettled(val) {
+            if (resolveSettled) {
+                const fn = resolveSettled;
+                resolveSettled = null;
+                fn(val);
+            }
+        },
+    };
+    _uploadItems.push(item);
+    card.setRetryHandler?.(() => {
+        if (item.cancelled || item.status === 'uploaded') return;
+        item.attempt = 0;
+        item.errorMessage = '';
+        if (item.retryTimer) {
+            clearTimeout(item.retryTimer);
+            item.retryTimer = null;
+        }
+        _startUploadAttempt(item);
+    });
+    card.setCancelHandler?.(() => {
+        item.cancelled = true;
+        item.status = 'cancelled';
+        if (item.retryTimer) {
+            clearTimeout(item.retryTimer);
+            item.retryTimer = null;
+        }
+        if (item.xhr) {
+            try { item.xhr.abort(); } catch {}
+            item.xhr = null;
+        }
+        const idx = _uploadItems.indexOf(item);
+        if (idx !== -1) _uploadItems.splice(idx, 1);
+        item._resolveSettled(null);
+    });
+    return item;
+}
+
+function _handleUploadAttemptFailure(item, error) {
+    if (item.cancelled || item.card?.cancelled) {
+        item.cancelled = true;
+        item._resolveSettled(null);
+        return;
     }
+    if (_isTransientUploadError(error)) {
+        item.status = 'waiting_network';
+        item.errorMessage = '';
+        item.card.setWaitingNetwork?.();
+        if (item.claimedBySendId) _onQueuedAttachmentChanged(item.claimedBySendId);
+        if (!_isBrowserOffline()) {
+            const delay = _offlineBackoffDelay(item.attempt);
+            item.attempt += 1;
+            if (item.retryTimer) clearTimeout(item.retryTimer);
+            item.retryTimer = setTimeout(() => {
+                item.retryTimer = null;
+                if (!item.cancelled && item.status === 'waiting_network') {
+                    _startUploadAttempt(item);
+                }
+            }, delay);
+        }
+        return;
+    }
+    // Hard client error (4xx such as 413/400/415): show clear error with cancel ×, no infinite loop.
+    item.status = 'error';
+    item.errorMessage = error?.message || String(error || 'error');
+    item.card.fail?.(error);
+    if (item.claimedBySendId) {
+        _onQueuedAttachmentChanged(item.claimedBySendId);
+    } else {
+        const detail = `${item.filename}: ${item.errorMessage}`;
+        const shown = $('#chat-drop-error')?.textContent;
+        _showChatDropError(shown ? `${shown}; ${detail}` : T('Upload failed: {message}', {message: detail}));
+    }
+    const idx = _uploadItems.indexOf(item);
+    if (idx !== -1 && !item.claimedBySendId) _uploadItems.splice(idx, 1);
+    item._resolveSettled(null);
+}
+
+function _startUploadAttempt(item) {
+    if (!item || item.cancelled || item.card?.cancelled) {
+        item && (item.cancelled = true);
+        item?._resolveSettled(null);
+        return;
+    }
+    if (item.status === 'uploaded' || item.status === 'preparing' || item.xhr) return;
+    if (item.retryTimer) {
+        clearTimeout(item.retryTimer);
+        item.retryTimer = null;
+    }
+    if (_isBrowserOffline()) {
+        item.status = 'waiting_network';
+        item.card.setWaitingNetwork?.();
+        if (item.claimedBySendId) _onQueuedAttachmentChanged(item.claimedBySendId);
+        return;
+    }
+    item.status = 'uploading';
+    item.progress = 1;
+    item.card.setUploading?.(1);
+    item.card.updateProgress?.(1);
+    if (item.claimedBySendId) _onQueuedAttachmentChanged(item.claimedBySendId);
+
+    const formData = new FormData();
+    formData.append('file', item.file, item.filename);
+    // fetch does not expose upload progress; XHR does, and its timeout keeps the
+    // existing 60-second bound for a stalled connection.
+    const xhr = new XMLHttpRequest();
+    item.xhr = xhr;
+    item.card.abort = () => xhr.abort();
+    xhr.open('POST', '/api/upload');
+    xhr.timeout = 60000;
+    xhr.upload.addEventListener('progress', event => {
+        if (event.lengthComputable && event.total > 0) {
+            const pct = (event.loaded / event.total) * 100;
+            item.progress = pct;
+            item.card.updateProgress?.(pct);
+            if (item.claimedBySendId) _onQueuedAttachmentChanged(item.claimedBySendId);
+        }
+    });
+    xhr.addEventListener('load', () => {
+        if (item.xhr === xhr) item.xhr = null;
+        if (item.cancelled || item.card?.cancelled) {
+            item._resolveSettled(null);
+            return;
+        }
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+        if (xhr.status < 200 || xhr.status >= 300) {
+            const err = new Error(data.error || data.detail || `HTTP ${xhr.status}`);
+            err.status = xhr.status;
+            _handleUploadAttemptFailure(item, err);
+            return;
+        }
+        if (!data.path) {
+            const err = new Error('server returned no file path');
+            err.transient = true;
+            _handleUploadAttemptFailure(item, err);
+            return;
+        }
+        item.status = 'uploaded';
+        item.progress = 100;
+        item.path = data.path;
+        item.url = data.url || data.path;
+        if (item.claimedBySendId) {
+            _onQueuedAttachmentChanged(item.claimedBySendId);
+        } else {
+            item.card.complete?.(data.path, data.url || data.path);
+            const curScope = (typeof currentScope === 'string' && currentScope) ? currentScope : '';
+            const curAgent = (typeof selectedAgent === 'string' && selectedAgent) ? selectedAgent : '';
+            const isSameTarget = (!item.agent && !curAgent) || (item.agent === curAgent && item.scope === curScope);
+            if (isSameTarget) {
+                _insertPathAtCaret($('#chat-input'), data.path, data.url || data.path, false);
+            } else {
+                _appendUploadedPathToDraft(item.scope, item.agent, data.path, data.url || data.path);
+            }
+            const idx = _uploadItems.indexOf(item);
+            if (idx !== -1) _uploadItems.splice(idx, 1);
+        }
+        item._resolveSettled(data);
+    });
+    xhr.addEventListener('error', () => {
+        if (item.xhr === xhr) item.xhr = null;
+        const err = new Error('network error');
+        err.transient = true;
+        _handleUploadAttemptFailure(item, err);
+    });
+    xhr.addEventListener('abort', () => {
+        if (item.xhr === xhr) item.xhr = null;
+        if (item.cancelled || item.card?.cancelled) {
+            item._resolveSettled(null);
+        }
+    });
+    xhr.addEventListener('timeout', () => {
+        if (item.xhr === xhr) item.xhr = null;
+        const err = new Error('upload timed out');
+        err.name = 'TimeoutError';
+        err.transient = true;
+        _handleUploadAttemptFailure(item, err);
+    });
+    try {
+        xhr.send(formData);
+    } catch (e) {
+        if (item.xhr === xhr) item.xhr = null;
+        e.transient = true;
+        _handleUploadAttemptFailure(item, e);
+    }
+}
+
+async function _uploadToChat(file, filename, uploadCard = null) {
+    const item = _createUploadQueueItem(file, filename, uploadCard, 'uploading');
+    _startUploadAttempt(item);
+    return await item.settledPromise;
 }
 
 // Аплоад с машины юзера идёт на 53-82 КБ/с (замер оттуда же): типичный retina-скриншот
@@ -881,10 +1668,20 @@ async function handlePaste(e) {
         _showChatDropError('');
         const pasteName = `paste-${Date.now()}`;
         const uploadCard = _showUploadingChip(file, `${pasteName}.png`);
-        await _trackUpload((async () => {
+        const queueItem = _createUploadQueueItem(file, `${pasteName}.png`, uploadCard, 'preparing');
+        uploadCard.setUploading?.(0);
+        void _trackUpload((async () => {
             const {blob, ext} = await _compressScreenshot(file);
-            if (uploadCard.cancelled) return;
-            await _uploadToChat(blob, `${pasteName}.${ext}`, uploadCard);
+            if (queueItem.cancelled || uploadCard.cancelled) {
+                queueItem._resolveSettled(null);
+                return null;
+            }
+            queueItem.file = blob;
+            queueItem.filename = `${pasteName}.${ext}`;
+            uploadCard.setFilename?.(queueItem.filename);
+            queueItem.status = 'uploading';
+            _startUploadAttempt(queueItem);
+            return await queueItem.settledPromise;
         })());
         break;
     }
@@ -895,10 +1692,17 @@ async function handlePaste(e) {
 function _showUploadingChip(file, filename = file.name || 'file') {
     let cardFilename = filename;
     const objectUrl = URL.createObjectURL(file);
+    let objectUrlRevoked = false;
+    const revokeObjectUrl = () => {
+        if (objectUrlRevoked) return;
+        objectUrlRevoked = true;
+        URL.revokeObjectURL(objectUrl);
+    };
     const container = _pastePreviewContainer();
     const wrap = document.createElement('div');
-    wrap.className = 'upload-file-card relative';
+    wrap.className = 'upload-file-card is-uploading relative';
     wrap.dataset.fileName = cardFilename;
+    wrap.dataset.uploadStatus = 'uploading';
     wrap.title = cardFilename;
     const isImage = /\.(png|jpe?g|gif|webp|svg)$/i.test(cardFilename) || file.type.startsWith('image/');
     let preview = null;
@@ -948,17 +1752,27 @@ function _showUploadingChip(file, filename = file.name || 'file') {
     progress.value = 0;
     progress.setAttribute('aria-label', T('Uploading…'));
     const progressText = document.createElement('span');
-    progressText.textContent = T('Uploading… 0%');
+    progressText.textContent = T('⏳ Uploading…');
     progressText.className = 'upload-progress-text';
     body.append(name, size, progress, progressText);
     wrap.appendChild(body);
     wrap.appendChild(download);
+    // Keep cancel × as the FIRST <button> in .upload-file-card for DOM/test contract stability.
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.textContent = '×';
-    remove.title = T('Delete file');
+    remove.title = T('Cancel upload');
+    remove.setAttribute('aria-label', T('Cancel upload'));
     remove.className = 'upload-file-remove';
     wrap.appendChild(remove);
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.textContent = '↻';
+    retry.title = T('Retry upload');
+    retry.setAttribute('aria-label', T('Retry upload'));
+    retry.className = 'upload-file-retry';
+    retry.hidden = true;
+    wrap.appendChild(retry);
     const updateName = () => {
         const dot = cardFilename.lastIndexOf('.');
         const ext = dot > 0 ? cardFilename.slice(dot) : '';
@@ -988,13 +1802,42 @@ function _showUploadingChip(file, filename = file.name || 'file') {
     container.appendChild(wrap);
     _updateUploadScrollHint(container);
     const cleanup = () => {
+        const parent = wrap.parentElement;
         wrap.remove();
         nameObserver.disconnect();
-        URL.revokeObjectURL(objectUrl);
-        if (!container.children.length) container.remove();
-        else _updateUploadScrollHint(container);
+        revokeObjectUrl();
+        if (parent && parent.id === 'paste-preview') {
+            if (!parent.children.length) parent.remove();
+            else _updateUploadScrollHint(parent);
+        }
     };
     cleanup.cancelled = false;
+    cleanup.el = wrap;
+    cleanup.objectUrl = objectUrl;
+    cleanup.revokeObjectUrl = revokeObjectUrl;
+    cleanup.detachFromComposer = () => {
+        const parent = wrap.parentElement;
+        if (parent) {
+            wrap.remove();
+            if (parent.id === 'paste-preview') {
+                if (!parent.children.length) parent.remove();
+                else _updateUploadScrollHint(parent);
+            }
+        }
+    };
+    cleanup.attachToComposer = () => {
+        if (cleanup.cancelled) return;
+        const host = _pastePreviewContainer();
+        if (wrap.parentElement !== host) {
+            host.appendChild(wrap);
+            _updateUploadScrollHint(host);
+        }
+    };
+    let retryHandler = null;
+    let cancelHandler = null;
+    cleanup.setRetryHandler = fn => { retryHandler = fn; };
+    cleanup.setCancelHandler = fn => { cancelHandler = fn; };
+    retry.addEventListener('click', () => { retryHandler?.(); });
     const removePath = () => {
         const path = wrap.dataset.filePath;
         if (!path) return;
@@ -1005,13 +1848,39 @@ function _showUploadingChip(file, filename = file.name || 'file') {
     remove.addEventListener('click', () => {
         cleanup.cancelled = true;
         cleanup.abort?.();
+        cancelHandler?.();
         removePath();
         cleanup();
     });
+    cleanup.setUploading = (percent = 0) => {
+        wrap.classList.remove('is-waiting-network', 'is-error', 'is-uploaded');
+        wrap.classList.add('is-uploading');
+        wrap.dataset.uploadStatus = 'uploading';
+        progress.hidden = false;
+        progressText.hidden = false;
+        retry.hidden = true;
+        const value = Math.max(0, Math.min(100, Number(percent) || 0));
+        progress.value = value;
+        progressText.textContent = value > 1
+            ? T('⏳ Uploading… {percent}%', {percent: Math.round(value)})
+            : T('⏳ Uploading…');
+    };
+    cleanup.setWaitingNetwork = () => {
+        wrap.classList.remove('is-uploading', 'is-error', 'is-uploaded');
+        wrap.classList.add('is-waiting-network');
+        wrap.dataset.uploadStatus = 'waiting_network';
+        progress.hidden = true;
+        progressText.hidden = false;
+        progressText.textContent = T('⏳ Waiting for network…');
+        retry.hidden = false;
+        wrap.title = `${cardFilename} — ${T('⏳ Waiting for network…')}`;
+    };
     cleanup.updateProgress = percent => {
         const value = Math.max(0, Math.min(100, Number(percent) || 0));
         progress.value = value;
-        progressText.textContent = T('Uploading… {percent}%', {percent: Math.round(value)});
+        progressText.textContent = value > 1
+            ? T('⏳ Uploading… {percent}%', {percent: Math.round(value)})
+            : T('⏳ Uploading…');
     };
     cleanup.setFilename = nextFilename => {
         cardFilename = String(nextFilename || cardFilename);
@@ -1025,19 +1894,27 @@ function _showUploadingChip(file, filename = file.name || 'file') {
     cleanup.complete = (path, url) => {
         wrap.dataset.filePath = path;
         wrap.dataset.fileUrl = url;
+        wrap.dataset.uploadStatus = 'uploaded';
         download.href = url;
         download.download = cardFilename;
         if (preview) preview.src = url;
+        wrap.classList.remove('is-uploading', 'is-waiting-network', 'is-error');
         wrap.classList.add('is-uploaded');
         progress.value = 100;
         progress.hidden = true;
         progressText.hidden = true;
-        URL.revokeObjectURL(objectUrl);
+        retry.hidden = true;
+        remove.title = T('Delete file');
+        revokeObjectUrl();
     };
     cleanup.fail = error => {
+        wrap.classList.remove('is-uploading', 'is-waiting-network', 'is-uploaded');
+        wrap.classList.add('is-error');
+        wrap.dataset.uploadStatus = 'error';
+        progress.hidden = true;
         progressText.textContent = T('Error: {message}', {message: error.message || error});
         progressText.hidden = false;
-        wrap.classList.add('is-error');
+        retry.hidden = true;
         wrap.title = `${cardFilename}: ${error.message || error}`;
     };
     function iconIfNeeded() {
@@ -1125,8 +2002,15 @@ function showImagePreview(url, filePath) {
     _updateUploadScrollHint(container);
 }
 
-function clearPastePreview() {
+function clearPastePreview(options = {}) {
     pastedImages = [];
+    if (options && options.preserveActiveUploads) {
+        for (const item of _uploadItems) {
+            if (!item.cancelled && !item.claimedBySendId && item.status !== 'uploaded') {
+                item.card?.detachFromComposer?.();
+            }
+        }
+    }
     const el = $('#paste-preview');
     if (el) el.remove();
 }

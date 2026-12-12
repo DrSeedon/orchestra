@@ -55,7 +55,7 @@ window.Connection = (() => {
         const failedHistory = historyPath && state.failures.has(historyPath);
         if (failedHistory && !_chatLoading) {
             if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
-            tasks.push(_showChatFor(agent, currentScope));
+            tasks.push(_showChatFor(agent, currentScope, {preserveExisting: true}));
         }
         if (
             state.stale.has('sessions')
@@ -469,6 +469,8 @@ window.Connection = (() => {
         if (wasDown && !restartPending && state.phase !== 'restarting') {
             reconnecting = false;
             void recover();
+        } else {
+            try { window._retryOfflineQueues?.(); } catch {}
         }
     }
 
@@ -598,6 +600,7 @@ window.Connection = (() => {
             set('recovering', {reason});
             restartPending = false;
             try { window._resetPollBackoff?.(); } catch {}
+            try { window._retryOfflineQueues?.(); } catch {}
             const restartBtn = document.getElementById('restart-btn');
             if (restartBtn) { restartBtn.disabled = false; restartBtn.textContent = '⟳'; }
             // Defer invocation as well as awaiting: one synchronous renderer error
@@ -608,7 +611,7 @@ window.Connection = (() => {
                     resetChatTransientState();
                     if (selectedAgent && currentScope) {
                         if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
-                        return _showChatFor(selectedAgent, currentScope);
+                        return _showChatFor(selectedAgent, currentScope, {preserveExisting: true});
                     }
                     return null;
                 }],
