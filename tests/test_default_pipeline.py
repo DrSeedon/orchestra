@@ -616,6 +616,57 @@ def test_telegram_infographics_is_a_default_skill():
         assert "tg-metrics-charts" in P.get_role(PIPELINE, role).skills
 
 
+def test_pragmatic_audit_is_an_on_demand_default_skill(tmp_path):
+    import re
+    from app import mcp_skills, prompting
+
+    raw = P.prompt_path(PIPELINE, "skills/pragmatic-audit.md").read_text(encoding="utf-8")
+    fm_match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n(.*)$", raw, re.S)
+    assert fm_match, "pragmatic-audit.md must have YAML frontmatter"
+    fm_lines = fm_match.group(1).splitlines()
+    body = fm_match.group(2).strip()
+    body_anchor = next(line.strip() for line in body.splitlines() if line.strip())
+
+    # Raw YAML description must be a single line (no >- / | folded/literal block).
+    desc_idx = next(i for i, line in enumerate(fm_lines) if line.startswith("description:"))
+    desc_val = fm_lines[desc_idx].split(":", 1)[1].strip()
+    assert desc_val and desc_val not in (">-", ">", "|", "|-")
+    if desc_idx + 1 < len(fm_lines):
+        assert not fm_lines[desc_idx + 1].startswith((" ", "\t")), "multiline YAML description"
+
+    assert "pragmatic-audit" in P.load_pipeline(PIPELINE).defaults.skills
+    for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
+        assert "pragmatic-audit" in P.get_role(PIPELINE, role).skills
+        # On-demand only: skill body is never injected into assembled system prompts.
+        assembled = P.build_system_prompt(PIPELINE, role)
+        assert body not in assembled
+        assert body_anchor not in assembled
+
+    index = prompting.build_codex_skills_index(
+        PIPELINE, P.get_role(PIPELINE, "worker").skills, str(tmp_path),
+    )
+    assert "- `pragmatic-audit` — " in index
+    assert body not in index
+    assert body_anchor not in index
+
+    skill = mcp_skills.get(str(tmp_path), "pragmatic-audit")
+    assert skill.name == "pragmatic-audit"
+    assert len(skill.description) <= 250
+    assert "\n" not in skill.description
+    assert re.search(r"(?m)^##\s+Gotchas\b", skill.text)
+
+    for query in (
+        "проведи аудит",
+        "прагматичный аудит",
+        "что чинить / что не трогать",
+        "code/security audit",
+    ):
+        hits = {item["name"] for item in mcp_skills.search(str(tmp_path), query)}
+        assert "pragmatic-audit" in hits, f"expected pragmatic-audit match for {query!r}"
+    pr_hits = {item["name"] for item in mcp_skills.search(str(tmp_path), "проверь PR")}
+    assert "pragmatic-audit" not in pr_hits
+
+
 def test_unhobbling_pr3_clean_prompts_no_ghosts_or_duplicates():
     """V-1439: verify retired ghosts, SkillCache deduplication, calm boosters, and CTO small-edit rule."""
     import re
