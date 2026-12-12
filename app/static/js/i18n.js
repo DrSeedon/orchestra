@@ -1311,6 +1311,20 @@
         'runtime hibernated': 'runtime в гибернации',
         'runtime not loaded': 'runtime не загружен',
         'thread busy with another process': 'тред занят другим процессом',
+
+        // --- Offline upload/send queue & offline snapshot fallback (#V-1470) ---
+        '⏳ Uploading…': '⏳ Загружаю…',
+        '⏳ Uploading… {percent}%': '⏳ Загружаю… {percent}%',
+        '⏳ Waiting for network…': '⏳ Жду сеть…',
+        '⏳ Waiting for network': '⏳ Жду сеть',
+        '⏳ Sending…': '⏳ Отправляю…',
+        'Retry upload': 'Повторить загрузку',
+        'Cancel upload': 'Отменить загрузку',
+        'Cancel queued message': 'Отменить отправку',
+        'Retry sending': 'Повторить отправку',
+        'Offline snapshot · will refresh when connected': 'Офлайн-снимок · обновлю при подключении',
+        'Upload failed: {message}': 'Ошибка загрузки: {message}',
+        'Send failed: {message}': 'Не удалось отправить: {message}',
 };
 
     var ATTRS = [

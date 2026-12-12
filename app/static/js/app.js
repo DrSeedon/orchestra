@@ -419,6 +419,7 @@ function _prevVisibleChatNode(el) {
 
 function _captureChatReadFrontier(options = {}) {
     if (scrollAfterLoad || _pendingChatRestore) return;
+    if ($('#chat')?.dataset?.offlineSnapshot === '1') return;
     const forceWhenHiding = Boolean(options && options.forceWhenHiding);
     if (!_chatIsDocumentVisible() && !(forceWhenHiding && _chatDocumentWasVisible)) return;
     const chat = $('#chat');
@@ -1491,10 +1492,13 @@ function saveDraft() {
 function restoreDraft() {
     const d = (typeof _loadDraftForCurrent === 'function' ? _loadDraftForCurrent() : drafts[selectedAgent]) || {};
     $('#chat-input').value = d.text || '';
-    clearPastePreview();
+    clearPastePreview({preserveActiveUploads: true});
     if (d.images && d.images.length) {
         pastedImages = [...d.images];
         d.images.forEach(url => showImagePreview(url));
+    }
+    if (typeof _syncComposerUploadsForSession === 'function') {
+        _syncComposerUploadsForSession(currentScope, selectedAgent);
     }
     _noteDraftRestored();
 }
@@ -1734,7 +1738,18 @@ function _pollRegister(key, fn, base, immediate = true) {
 function _pollWakeAll() {
     if (!_pollCanRun()) return;
     for (const key of _pollers.keys()) _pollWake(key);
-    if (selectedAgent && currentScope && !eventSource) connectSSE();
+    try { window._retryOfflineQueues?.(); } catch {}
+    if (!currentScope && typeof loadOrchestrators === 'function') {
+        void loadOrchestrators();
+    } else if (selectedAgent && currentScope) {
+        const showingOffline = $('#chat')?.dataset?.offlineSnapshot === '1';
+        if ((!_chatSnapshotReady || showingOffline) && !_chatLoading) {
+            if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
+            void _showChatFor(selectedAgent, currentScope, {preserveExisting: true});
+        } else if (!eventSource) {
+            connectSSE();
+        }
+    }
 }
 
 window._resetPollBackoff = function _resetPollBackoff() {
@@ -1833,6 +1848,9 @@ function connectSSE(fromHistoryLoad) {
             else if (Number.isFinite(l.id)) _wakeStatusRefreshFromStream();
             _refreshContextAfterCompact(targetAgent, l);
             if (l.type === '__session') return;  // рукопожатие: сессию уже сверили выше
+            if (l.type === 'user_message' && typeof _reconcilePendingSendOnEcho === 'function') {
+                _reconcilePendingSendOnEcho(targetScope, targetAgent, l);
+            }
             if (l.type === 'user_message' && localMessages.size > 0) {
                 const isLocal = localMessages.has(l.content) ||
                     [...localMessages].some(m => l.content.endsWith(m)) ||
@@ -1852,6 +1870,9 @@ function connectSSE(fromHistoryLoad) {
                 }
             } else {
                 addChatEntry(l.type, l.content, l.ts, null, l);
+            }
+            if (Number.isFinite(l.id)) {
+                _appendChatOfflineSnapshot(targetScope, targetAgent, l);
             }
             _maybeNotifyCall(l, targetAgent);
             if (!chatLogs[selectedAgent]) chatLogs[selectedAgent] = _newChatLogState();
@@ -1883,6 +1904,7 @@ function connectSSE(fromHistoryLoad) {
         if (eventSource !== source) return;
         _sseErrorCount = 0;
         if (typeof Connection?.ok === 'function') Connection.ok(url);
+        try { window._retryOfflineQueues?.(); } catch {}
         if (window._hasActiveRestartPendingBanner?.()) void checkPendingRestart();
     };
     source.onerror = () => {
@@ -3588,7 +3610,7 @@ async function _handleChatDrop(input, dataTransfer) {
     _showChatDropError('');
     const files = [...(dataTransfer?.files || [])];
     if (files.length) {
-        for (const file of files) await _trackUpload(_uploadToChat(file, file.name));
+        files.forEach(file => { void _trackUpload(_uploadToChat(file, file.name)); });
         input.focus();
         return;
     }
@@ -4057,42 +4079,375 @@ function _renderChatLoadState(name, error = null) {
     chat.appendChild(state);
 }
 
-// Чат — network-first snapshot. IndexedDB не может доказать свежесть без обращения к
-// серверу: его watermark обновляется тем же фоновым poll, который может опоздать. Поэтому
-// кешированный хвост нельзя показывать как актуальный даже на один кадр. Один маленький
-// JSON snapshot приходит целиком, рисуется атомарно, затем SSE продолжает строго после
-// последнего id. При смене агента предыдущий snapshot отменяется и не занимает сетевой слот.
-async function _showChatFor(name, scope) {
+// === Lightweight bounded read-only offline chat fallback snapshot (#V-1470) ===
+// Strictly for offline / failed / slow (>500ms) fallback only; online stays 100% network-authoritative.
+// Bounded LRU in localStorage (0 IndexedDB history mirrors).
+const _CHAT_OFFLINE_SNAPSHOTS_KEY = 'orchestraChatOfflineSnapshots';
+const _CHAT_OFFLINE_MAX_SESSIONS = 20;
+const _CHAT_OFFLINE_MAX_MESSAGES = 30;
+const _CHAT_OFFLINE_MAX_CONTENT_CHARS = 1500;
+const _CHAT_OFFLINE_MAX_TOTAL_BYTES = 450 * 1024;
+const _CHAT_OFFLINE_FALLBACK_DELAY_MS = 500;
+const _CHAT_OFFLINE_ALLOWED_TYPES = new Set(['user_message', 'text', 'status', 'notification', 'error']);
+
+function _utf8ByteLength(str) {
+    const text = String(str || '');
+    if (typeof TextEncoder !== 'undefined') {
+        try { return new TextEncoder().encode(text).length; } catch {}
+    }
+    return text.length * 2;
+}
+
+function _scrubOfflineSnapshotText(raw) {
+    let text = String(raw || '');
+    if (!text) return '';
+    text = text.replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
+    text = text.replace(/\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED]');
+    text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/g, 'Bearer [REDACTED]');
+    if (text.length > _CHAT_OFFLINE_MAX_CONTENT_CHARS) {
+        text = `${text.slice(0, _CHAT_OFFLINE_MAX_CONTENT_CHARS - 1)}…`;
+    }
+    return text;
+}
+
+function _compactOfflineSnapshotRow(row) {
+    if (!row || typeof row !== 'object') return null;
+    const type = String(row.type || '');
+    if (!_CHAT_OFFLINE_ALLOWED_TYPES.has(type)) return null;
+    if (row.status_hidden === true) return null;
+    const rawContent = String(row.content || '');
+    if (!rawContent.trim()) return null;
+    if (type === 'status' && /^EVENT_RAW\b/.test(rawContent)) return null;
+    const content = _scrubOfflineSnapshotText(rawContent);
+    if (!content.trim()) return null;
+    const compact = {
+        type,
+        content,
+        ts: typeof row.ts === 'string' ? row.ts : '',
+    };
+    const numId = Number(row.id);
+    if (Number.isFinite(numId) && numId > 0) compact.id = numId;
+    if (typeof row.origin === 'string' && row.origin) compact.origin = row.origin;
+    const senders = Array.isArray(row.origin_detail?.senders)
+        ? row.origin_detail.senders.filter(s => typeof s === 'string' && s).slice(0, 3)
+        : (Array.isArray(row.senders) ? row.senders.filter(s => typeof s === 'string' && s).slice(0, 3) : []);
+    if (senders.length) compact.origin_detail = {senders};
+    return compact;
+}
+
+function _readChatOfflineSnapshots() {
+    try {
+        if (typeof localStorage === 'undefined') return {};
+        const raw = localStorage.getItem(_CHAT_OFFLINE_SNAPSHOTS_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        return parsed;
+    } catch {
+        return {};
+    }
+}
+
+function _sortedOfflineSnapshotKeys(store) {
+    return Object.keys(store).sort((a, b) => (Number(store[a]?.updatedAt) || 0) - (Number(store[b]?.updatedAt) || 0));
+}
+
+function _writeChatOfflineSnapshots(store, priorityKey = '') {
+    if (typeof localStorage === 'undefined') return false;
+    const next = {...(store || {})};
+    let keys = _sortedOfflineSnapshotKeys(next);
+    while (keys.length > _CHAT_OFFLINE_MAX_SESSIONS) {
+        const victim = keys.find(k => k !== priorityKey) || keys[0];
+        delete next[victim];
+        keys = keys.filter(k => k !== victim);
+    }
+    let serialized = JSON.stringify(next);
+    while (_utf8ByteLength(serialized) > _CHAT_OFFLINE_MAX_TOTAL_BYTES && keys.length > 0) {
+        if (keys.length > 1) {
+            const victim = keys.find(k => k !== priorityKey) || keys[0];
+            delete next[victim];
+            keys = keys.filter(k => k !== victim);
+        } else {
+            const onlyKey = keys[0];
+            const rows = Array.isArray(next[onlyKey]?.rows) ? next[onlyKey].rows : [];
+            if (rows.length > 1) {
+                next[onlyKey] = {...next[onlyKey], rows: rows.slice(Math.ceil(rows.length / 2))};
+            } else {
+                delete next[onlyKey];
+                keys = [];
+            }
+        }
+        serialized = JSON.stringify(next);
+    }
+    while (true) {
+        try {
+            if (!Object.keys(next).length) {
+                localStorage.removeItem(_CHAT_OFFLINE_SNAPSHOTS_KEY);
+            } else {
+                localStorage.setItem(_CHAT_OFFLINE_SNAPSHOTS_KEY, serialized);
+            }
+            return true;
+        } catch {
+            // Graceful QuotaExceededError eviction: drop oldest session and retry.
+            const remaining = _sortedOfflineSnapshotKeys(next);
+            if (!remaining.length) return false;
+            const victim = remaining.find(k => k !== priorityKey) || remaining[0];
+            delete next[victim];
+            serialized = JSON.stringify(next);
+        }
+    }
+}
+
+function _saveChatOfflineSnapshot(scope, agent, rows, sessionId = null) {
+    const key = _chatPositionKey(scope, agent);
+    if (!key || !Array.isArray(rows)) return;
+    const store = _readChatOfflineSnapshots();
+    const compacted = [];
+    for (const row of rows) {
+        const item = _compactOfflineSnapshotRow(row);
+        if (item) compacted.push(item);
+    }
+    const tail = compacted.slice(-_CHAT_OFFLINE_MAX_MESSAGES);
+    if (!tail.length) {
+        if (rows.length === 0 && Object.prototype.hasOwnProperty.call(store, key)) {
+            delete store[key];
+            _writeChatOfflineSnapshots(store);
+        }
+        return;
+    }
+    delete store[key];
+    store[key] = {
+        scope,
+        agent,
+        sessionId: sessionId || null,
+        updatedAt: Date.now(),
+        rows: tail,
+    };
+    _writeChatOfflineSnapshots(store, key);
+}
+
+function _appendChatOfflineSnapshot(scope, agent, row) {
+    const key = _chatPositionKey(scope, agent);
+    if (!key) return;
+    const item = _compactOfflineSnapshotRow(row);
+    if (!item) return;
+    const store = _readChatOfflineSnapshots();
+    const existing = store[key];
+    const rows = Array.isArray(existing?.rows) ? [...existing.rows] : [];
+    if (item.id != null) {
+        const idx = rows.findIndex(r => r && r.id === item.id);
+        if (idx !== -1) rows[idx] = item;
+        else rows.push(item);
+    } else {
+        rows.push(item);
+    }
+    delete store[key];
+    store[key] = {
+        scope,
+        agent,
+        sessionId: row.session_id || existing?.sessionId || null,
+        updatedAt: Date.now(),
+        rows: rows.slice(-_CHAT_OFFLINE_MAX_MESSAGES),
+    };
+    _writeChatOfflineSnapshots(store, key);
+}
+
+function _loadChatOfflineSnapshot(scope, agent) {
+    const key = _chatPositionKey(scope, agent);
+    if (!key) return null;
+    const store = _readChatOfflineSnapshots();
+    const entry = store[key];
+    if (!entry || !Array.isArray(entry.rows) || !entry.rows.length) return null;
+    return entry;
+}
+
+window.ChatOfflineSnapshot = {
+    KEY: _CHAT_OFFLINE_SNAPSHOTS_KEY,
+    MAX_SESSIONS: _CHAT_OFFLINE_MAX_SESSIONS,
+    MAX_MESSAGES: _CHAT_OFFLINE_MAX_MESSAGES,
+    MAX_CONTENT_CHARS: _CHAT_OFFLINE_MAX_CONTENT_CHARS,
+    MAX_TOTAL_BYTES: _CHAT_OFFLINE_MAX_TOTAL_BYTES,
+    save: _saveChatOfflineSnapshot,
+    append: _appendChatOfflineSnapshot,
+    load: _loadChatOfflineSnapshot,
+    readStore: _readChatOfflineSnapshots,
+    clear() {
+        try { localStorage.removeItem(_CHAT_OFFLINE_SNAPSHOTS_KEY); } catch {}
+    },
+};
+
+function _ensureChatOfflineBanner() {
+    let banner = document.getElementById('chat-offline-banner');
+    if (banner) return banner;
+    const chat = $('#chat');
+    const chatFrame = chat?.parentElement;
+    const chatColumn = chatFrame?.parentElement;
+    if (!chatColumn || !chatFrame) return null;
+    banner = document.createElement('div');
+    banner.id = 'chat-offline-banner';
+    banner.className = 'chat-offline-banner hidden';
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('aria-live', 'polite');
+    chatColumn.insertBefore(banner, chatFrame);
+    return banner;
+}
+
+function _showChatOfflineBanner(visible) {
+    const banner = visible ? _ensureChatOfflineBanner() : document.getElementById('chat-offline-banner');
+    if (!banner) return;
+    if (!visible) {
+        banner.classList.add('hidden');
+        banner.replaceChildren();
+        return;
+    }
+    banner.replaceChildren();
+    const pill = document.createElement('span');
+    pill.className = 'chat-offline-banner-pill';
+    const dot = document.createElement('span');
+    dot.className = 'chat-offline-banner-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('span');
+    text.textContent = T('Offline snapshot · will refresh when connected');
+    pill.append(dot, text);
+    banner.appendChild(pill);
+    banner.classList.remove('hidden');
+}
+
+function _renderChatOfflineSnapshot(name, scope, snapshot) {
+    const chat = $('#chat');
+    if (!chat || !snapshot || !Array.isArray(snapshot.rows) || !snapshot.rows.length) return false;
+    _resetChatFrameState();
+    chat.replaceChildren();
+    chat.dataset.offlineSnapshot = '1';
+    chat.dataset.agent = name || '';
+    chat.dataset.scope = scope || '';
+    chat.setAttribute('aria-busy', 'false');
+    const frag = document.createDocumentFragment();
+    _replayingHistory = true;
+    _historyRenderRoot = frag;
+    try {
+        for (const row of snapshot.rows) {
+            addChatEntry(row.type, row.content, row.ts, null, row);
+        }
+    } finally {
+        _historyRenderRoot = null;
+        _replayingHistory = false;
+        chat.appendChild(frag);
+    }
+    if (typeof _reconcileAndMountPendingSendsForChat === 'function') {
+        _reconcileAndMountPendingSendsForChat(scope, name, []);
+    }
+    chat.scrollTop = chat.scrollHeight;
+    _atBottomCache = null;
+    _showChatOfflineBanner(true);
+    return true;
+}
+
+// Чат — network-first snapshot. Онлайн свежий серверный snapshot + SSE на 100% авторитетны
+// (0 stale-while-revalidate, 0 IndexedDB). Компактный read-only офлайн-снимок в localStorage
+// используется строго как fallback при офлайне, ошибке сети или зависании >500ms пустого чата.
+async function _showChatFor(name, scope, options = {}) {
     if (!name || !scope) return false;
+    const preserveExisting = Boolean(options && options.preserveExisting);
     if (eventSource) _closeEventSource();
     if (_chatLoadController) _chatLoadController.abort();
     const controller = new AbortController();
     const generation = ++_chatLoadGeneration;
     _chatLoadController = controller;
+    const chatEl = $('#chat');
+    const hasRenderedSameSession = Boolean(
+        preserveExisting
+        && chatEl
+        && chatEl.dataset.agent === name
+        && chatEl.dataset.scope === scope
+        && chatEl.querySelector('[data-chat-log-id], .chat-user, .chat-bot, .chat-pending-queued'),
+    );
     _chatSnapshotReady = false;
     _chatSessionId = null;
     chatLogs[name] = _newChatLogState();
     scrollAfterLoad = true;
     _chatLoading = true;
-    _renderChatLoadState(name);
+
+    let slowFallbackTimer = null;
+    const clearSlowFallback = () => {
+        if (slowFallbackTimer) {
+            clearTimeout(slowFallbackTimer);
+            slowFallbackTimer = null;
+        }
+    };
+    const showOfflineFallbackIfAvailable = () => {
+        if (!_chatLoadIsCurrent(generation, name, scope) || _chatSnapshotReady) return false;
+        const curChat = $('#chat');
+        if (curChat
+            && curChat.dataset.agent === name
+            && curChat.dataset.scope === scope
+            && curChat.dataset.offlineSnapshot === '1'
+            && curChat.querySelector('[data-chat-log-id], .chat-user, .chat-bot')) {
+            _showChatOfflineBanner(true);
+            return true;
+        }
+        const saved = _loadChatOfflineSnapshot(scope, name);
+        if (!saved) return false;
+        return _renderChatOfflineSnapshot(name, scope, saved);
+    };
+
+    if (hasRenderedSameSession) {
+        if (chatEl) chatEl.setAttribute('aria-busy', 'true');
+    } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (!showOfflineFallbackIfAvailable()) {
+            _showChatOfflineBanner(false);
+            _renderChatLoadState(name);
+            if (typeof _reconcileAndMountPendingSendsForChat === 'function') {
+                _reconcileAndMountPendingSendsForChat(scope, name, []);
+            }
+        }
+    } else {
+        _showChatOfflineBanner(false);
+        _renderChatLoadState(name);
+        slowFallbackTimer = setTimeout(() => {
+            slowFallbackTimer = null;
+            if (!_chatLoadIsCurrent(generation, name, scope) || _chatSnapshotReady) return;
+            const curChat = $('#chat');
+            const stillLoadingEmpty = Boolean(
+                curChat
+                && (!curChat.children.length || curChat.querySelector(':scope > .chat-load-state')),
+            );
+            if (stillLoadingEmpty) {
+                showOfflineFallbackIfAvailable();
+            }
+        }, _CHAT_OFFLINE_FALLBACK_DELAY_MS);
+    }
+
     try {
         const rows = await _fetchHistory(name, scope, controller.signal);
+        clearSlowFallback();
         if (!_chatLoadIsCurrent(generation, name, scope)) return false;
         _chatSessionId = rows.length ? rows[0].session_id : null;
-        $('#chat').replaceChildren();
+        const freshChat = $('#chat');
+        if (freshChat) {
+            delete freshChat.dataset.offlineSnapshot;
+            freshChat.dataset.agent = name;
+            freshChat.dataset.scope = scope;
+            freshChat.replaceChildren();
+        }
+        _showChatOfflineBanner(false);
         _renderHistory(name, rows);
-        $('#chat').setAttribute('aria-busy', 'false');
+        _saveChatOfflineSnapshot(scope, name, rows, _chatSessionId);
+        if (typeof _reconcileAndMountPendingSendsForChat === 'function') {
+            _reconcileAndMountPendingSendsForChat(scope, name, rows);
+        }
+        if (freshChat) freshChat.setAttribute('aria-busy', 'false');
         _chatSnapshotReady = true;
         _chatLoading = false;
         connectSSE(true);
         _afterPaint(() => {
             if (!_chatLoadIsCurrent(generation, name, scope)) return;
-            const chatEl = $('#chat');
-            const divider = chatEl?.querySelector(':scope > .chat-unread-divider');
+            const chatNode = $('#chat');
+            const divider = chatNode?.querySelector(':scope > .chat-unread-divider');
             if (divider && !_chatFollow) {
                 if (!_chatUserScrolledSinceLoad) {
                     _scrollToUnreadDivider(
-                        chatEl,
+                        chatNode,
                         divider,
                         _prevVisibleChatNode(divider),
                         divider.dataset.olderThanWindow === '1',
@@ -4101,8 +4456,8 @@ async function _showChatFor(name, scope) {
                 }
                 if (_chatIsDocumentVisible()) _captureChatReadFrontier();
                 _syncChatJumpButton();
-            } else if (_chatFollow && _chatIsDocumentVisible() && _chatAtBottom(chatEl)) {
-                chatEl.scrollTop = chatEl.scrollHeight;
+            } else if (_chatFollow && _chatIsDocumentVisible() && _chatAtBottom(chatNode)) {
+                chatNode.scrollTop = chatNode.scrollHeight;
                 _atBottomCache = null;
                 _captureChatReadFrontier();
                 _syncChatJumpButton();
@@ -4110,12 +4465,29 @@ async function _showChatFor(name, scope) {
         });
         return true;
     } catch (error) {
+        clearSlowFallback();
         if (controller.signal.aborted || !_chatLoadIsCurrent(generation, name, scope)) return false;
         console.warn(`[chat] история ${name} не пришла — ${error.name}: ${error.message}`);
         _pollNoteFailure('chat', error);
+        if (hasRenderedSameSession) {
+            if (chatEl) {
+                chatEl.dataset.offlineSnapshot = '1';
+                chatEl.setAttribute('aria-busy', 'false');
+            }
+            _showChatOfflineBanner(true);
+            return false;
+        }
+        if (showOfflineFallbackIfAvailable()) {
+            return false;
+        }
+        _showChatOfflineBanner(false);
         _renderChatLoadState(name, error);
+        if (typeof _reconcileAndMountPendingSendsForChat === 'function') {
+            _reconcileAndMountPendingSendsForChat(scope, name, []);
+        }
         return false;
     } finally {
+        clearSlowFallback();
         if (_chatLoadIsCurrent(generation, name, scope)) _chatLoading = false;
     }
 }

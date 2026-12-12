@@ -99,8 +99,10 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
   historical measurements; an index or projection cannot replace its source.
 - Prefer small, explicit changes following surrounding style. Enforce safety at the
   operation it protects; unavailable optional metadata must not block a safe native path.
-- Preserve the chat's fresh network snapshot followed by SSE. Do not add an IndexedDB
-  history mirror or stale-while-revalidate chat cache.
+- Preserve the chat's fresh network snapshot followed by SSE as authoritative online. Do
+  not add an IndexedDB history mirror or online stale-while-revalidate chat cache; a
+  lightweight bounded read-only `localStorage` fallback snapshot is permitted strictly
+  when offline or when the network snapshot fails/stalls (owner decision, 2026-12-12).
 - `data/` is ignored runtime state. `db.add_log`, `live_broker.publish` and delivery
   copies preserve content verbatim for the owner. Do not mask this display path.
 - `app/secret_mask.py` and `scripts/secret_scan.py` own masking and scanning at publication
