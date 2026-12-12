@@ -22,6 +22,7 @@ _REAL_FETCH_RELAY_LIMITS = hub_pool._fetch_relay_limits
 @pytest.mark.parametrize("model,provider,underlying,backend", [
     ("hub-gpt-6.2-sol", "codex", "gpt-6.2-sol", CodexBackend),
     ("hub-gpt-6.2-astra", "codex", "gpt-6.2-astra", CodexBackend),
+    ("hub-gpt-6.3-astra", "codex", "gpt-6.3-astra", CodexBackend),
     ("hub-claude-opus-5-5", "claude", "claude-opus-5-5", ClaudeBackend),
     ("hub-claude-sonnet-5-5", "claude", "claude-sonnet-5-5", ClaudeBackend),
     ("hub-grok-4.7", "grok", "grok-4.7", GrokBackend),

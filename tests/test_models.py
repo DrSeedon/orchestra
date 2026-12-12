@@ -85,10 +85,10 @@ def test_selectable_models_match_the_curated_catalog():
         "claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]", "gpt-6-luna",
         "gpt-5.3-codex-spark", "grok-4.6", "claude-opus-4-6[1m]",
         "claude-haiku-5-5", "claude-fable-5-1[1m]",
-        "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "GigaChat-2", "GigaChat-2-Max", "GigaChat-3-Ultra",
+        "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "GigaChat-2", "GigaChat-2-Max", "GigaChat-3-Ultra",
         "GigaChat-2-Pro", "GigaChat-3-Lightning", "GigaChat-3-Pro",
         "hub-claude-haiku-5-5", "hub-claude-sonnet-5-5", "hub-claude-opus-5-5",
-        "hub-gpt-6-luna", "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-grok-4.7",
+        "hub-gpt-6-luna", "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra", "hub-grok-4.7",
         "hub-gemini-4-neon", "hub-gemini-4-argon", "hub-gemini-4-carbon", "hub-gemini-4-hydrogen",
         "opencode/subq-savant-1.4-free", "opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free",
     }
@@ -213,7 +213,8 @@ def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_loca
         models.ensure_spawn_allowed(models.resolve_model("hubluna"))
 
     for allowed in (
-        "hubsol", "hub-gpt-6.2-sol", "hubastra", "hub-gpt-6.2-astra",
+        "hubsol", "hub-gpt-6.2-sol", "hubastra", "hubastra62", "hub-gpt-6.2-astra",
+        "hubastra63", "hub-gpt-6.3-astra",
         "hubneon", "hubhydrogen", "hubopus", "hubsonnet",
     ):
         resolved = models.resolve_model(allowed)

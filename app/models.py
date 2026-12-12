@@ -135,6 +135,8 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
               context_length=500000, price_input=2.0, price_output=10.0, default_agents=False),
     ModelSpec(id="gpt-6.2-astra", name="GPT-6.2 Astra", runtime="codex", provider="openai",
               context_length=272000, price_input=8.0, price_output=40.0, default_agents=True),
+    ModelSpec(id="gpt-6.3-astra", name="GPT-6.3 Astra", runtime="codex", provider="openai",
+              context_length=272000, price_input=8.0, price_output=40.0, default_agents=True),
     # Conservative Codex fallback, not the public API's 1.05M window. Native
     # catalog/config metadata and rollout telemetry remain the runtime authority.
     ModelSpec(
@@ -165,6 +167,10 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         id="hub-gpt-6.2-astra", name="Hub: GPT-6.2 Astra",
+        runtime="hub", provider="multicode", default_agents=True,
+    ),
+    ModelSpec(
+        id="hub-gpt-6.3-astra", name="Hub: GPT-6.3 Astra",
         runtime="hub", provider="multicode", default_agents=True,
     ),
     ModelSpec(
@@ -459,6 +465,7 @@ ALIASES = {
     "gpt61sol": "gpt-6.1-sol",
     "astra6": "gpt-6-astra",
     "astra62": "gpt-6.2-astra",
+    "astra63": "gpt-6.3-astra",
     "terra": "gpt-6.1-terra",
     "gpt6.1terra": "gpt-6.1-terra",
     "astra": "gpt-6.2-astra",
@@ -477,6 +484,8 @@ ALIASES = {
     "hubluna": "hub-gpt-6-luna",
     "hubsol": "hub-gpt-6.2-sol",
     "hubastra": "hub-gpt-6.2-astra",
+    "hubastra62": "hub-gpt-6.2-astra",
+    "hubastra63": "hub-gpt-6.3-astra",
     "hubargon": "hub-gemini-4-argon",
     "hubneon": "hub-gemini-4-neon",
     "hubcarbon": "hub-gemini-4-carbon",
@@ -1481,16 +1490,18 @@ HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
 HUB_SONNET_MODEL = "hub-claude-sonnet-5-5"
 HUB_OPUS_MODEL = "hub-claude-opus-5-5"
 HUB_ASTRA_MODEL = "hub-gpt-6.2-astra"
+HUB_ASTRA63_MODEL = "hub-gpt-6.3-astra"
 HUB_LUNA_MODEL = "hub-gpt-6-luna"
 HUB_GROK_MODEL = "hub-grok-4.7"
 NATIVE_CODEX_AGENT_MODELS = frozenset({
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "gpt-6-luna",
     "gpt-5.3-codex-spark",
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
     HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL,
-    HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_GROK_MODEL,
+    HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_ASTRA63_MODEL, HUB_GROK_MODEL,
 })
 HUB_SPECIALIST_ROLE = "specialist"
 

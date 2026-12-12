@@ -40,10 +40,51 @@ from app.runtime_history import (
 @pytest.fixture(autouse=True)
 def isolate_managed_codex_home(tmp_path, monkeypatch):
     monkeypatch.setattr("app.backend_codex._CODEX_HOME_ROOT", tmp_path / "managed-codex")
-    # Fake-process fixtures never reach a real provider; a service's delegated-cgroup
-    # requirement inherited from the host must not refuse them before the fake spawn.
-    monkeypatch.delenv("ORCHESTRA_AGENT_CGROUP_REQUIRED", raising=False)
-    monkeypatch.delenv("ORCHESTRA_AGENT_CGROUP", raising=False)
+    # Fake-process fixtures never reach a real provider; service env inherited from
+    # a live orchestra.service process (cgroup, runner routing, residential proxy,
+    # hub direct relay, external mux) must not hijack direct-subprocess unit tests.
+    for var in (
+        "ORCHESTRA_AGENT_CGROUP_REQUIRED",
+        "ORCHESTRA_AGENT_CGROUP",
+        "ORCHESTRA_RUNNER_RUNTIMES",
+        "ORCHESTRA_RUNNER_BG_RUN",
+        "ORCHESTRA_RUNNER_SOCKET",
+        "ORCHESTRA_EXTERNAL_ACP_MUX",
+        "ORCHESTRA_HUB_DIRECT_PROVIDERS",
+        "ORCHESTRA_RESIDENTIAL_PROXY_URL",
+        "CODEX_PROXY_URL",
+        "ORCHESTRA_ENFORCE_PROVIDER_EGRESS",
+        "ORCHESTRA_DISABLED_PROVIDERS",
+        "ORCHESTRA_UPSTREAM_PROXY_PORT",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "GRPC_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+        "grpc_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "NO_GRPC_PROXY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_fake_backend_fixture_isolates_inherited_runner_and_proxy_env(monkeypatch):
+    from app.runner_client import runner_runtime_enabled
+
+    for var in (
+        "ORCHESTRA_RUNNER_RUNTIMES",
+        "ORCHESTRA_RUNNER_BG_RUN",
+        "ORCHESTRA_RUNNER_SOCKET",
+        "ORCHESTRA_RESIDENTIAL_PROXY_URL",
+        "CODEX_PROXY_URL",
+    ):
+        assert var not in os.environ
+    assert not runner_runtime_enabled("codex")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_RUNTIMES", "codex")
+    assert runner_runtime_enabled("codex")
 
 
 def test_fake_backend_fixture_isolates_inherited_cgroup_requirement():
@@ -132,7 +173,7 @@ def test_cached_input_rates_match_each_codex_model():
     for model, price in CODEX_TOKEN_PRICES.items():
         if price is None:
             continue
-        ratio = 0.05 if model in {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"} else 0.1
+        ratio = 0.05 if model in {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"} else 0.1
         assert price["cached"] == pytest.approx(price["input"] * ratio), model
 
 

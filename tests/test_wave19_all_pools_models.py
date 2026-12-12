@@ -158,7 +158,7 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
         ensure_project_model_allowed(mid, "/home/kesha/projects/seedon")
 
     # Native Codex agent models open (local gpt-6.2-sol is banned for agents; use hubsol)
-    for mid in ("gpt-6.2-astra", "gpt-6-luna", "gpt-5.3-codex-spark"):
+    for mid in ("gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.3-codex-spark"):
         ensure_dashboard_visible(mid)
         ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/orchestra")
     ensure_dashboard_visible("gpt-6.2-sol")
@@ -168,7 +168,7 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
     # Hub models open across non-Multicast projects (hub-gpt-6-luna & hub-*terra* banned by V-1318)
     for mid in (
         "hub-claude-sonnet-5-5", "hub-claude-opus-5-5",
-        "hub-gpt-6.2-sol", "hub-gpt-6.2-astra",
+        "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
         "hub-gemini-4-neon", "hub-gemini-4-hydrogen",
     ):
         ensure_dashboard_visible(mid)

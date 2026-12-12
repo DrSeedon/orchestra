@@ -9,6 +9,7 @@ CodexSpeed = Literal["standard", "fast"]
 CODEX_FAST_ALLOWANCE = {
     "gpt-6.2-sol": 2,
     "gpt-6.2-astra": 2,
+    "gpt-6.3-astra": 2,
     "gpt-6.1-terra": 2.5,
     "gpt-6-luna": 2.5,
 }

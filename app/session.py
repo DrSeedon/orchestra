@@ -6361,7 +6361,10 @@ class AgentSession:
                 },
             }
         target_effort = self.effort
-        if runtime == "codex" and new_model in {"gpt-6.2-sol", "gpt-6.2-astra", "hub-gpt-6.2-sol", "hub-gpt-6.2-astra"}:
+        if runtime == "codex" and new_model in {
+            "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra",
+            "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
+        }:
             from app.pipeline import get_role, resolve_effort, default_codex_effort
             rr = get_role(self.pipeline, self.role) if self.pipeline and self.role else None
             target_effort = (resolve_effort(rr.effort, new_model, runtime) if rr else None) or default_codex_effort(
