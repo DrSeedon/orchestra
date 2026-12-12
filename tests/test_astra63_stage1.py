@@ -40,7 +40,15 @@ def test_astra63_model_specs_pricing_and_fast_allowance():
     assert native.context_length == 272000
     assert native.price_input == 8.0
     assert native.price_output == 40.0
+    assert native.cache_read_multiplier == 0.05
     assert native.default_agents is True
+
+    for mid in ("gpt-6.2-astra", "gpt-6.3-astra"):
+        spec = models.get_model_spec(mid)
+        assert spec.cache_read_multiplier == 0.05
+        assert spec.price_input * spec.cache_read_multiplier == pytest.approx(
+            CODEX_TOKEN_PRICES[mid]["cached"]
+        )
 
     hub = models.get_model_spec("hub-gpt-6.3-astra")
     assert hub.name == "Hub: GPT-6.3 Astra"

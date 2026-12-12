@@ -142,6 +142,19 @@ def test_claude_cache_rates_and_prompt_tier_are_registry_data():
     assert TOKEN_PRICES["claude-haiku-5-5"]["prompt_over_threshold_multiplier"] == 5.0
 
 
+def test_astra_cache_read_multiplier_matches_codex_prices():
+    from app.backend_codex import CODEX_TOKEN_PRICES
+    from app.models import TOKEN_PRICES
+
+    for mid in ("gpt-6.2-astra", "gpt-6.3-astra"):
+        spec = get_model_spec(mid)
+        assert spec.cache_read_multiplier == 0.05
+        assert spec.price_input * spec.cache_read_multiplier == pytest.approx(
+            CODEX_TOKEN_PRICES[mid]["cached"]
+        )
+        assert "cache_read_multiplier" not in TOKEN_PRICES[mid]
+
+
 @pytest.mark.parametrize("model_id", ["gpt-6.1-terra"])
 def test_astra_and_sol_are_manual_only_even_if_stored_flags_allow_agents(model_id, monkeypatch):
     monkeypatch.setattr(
