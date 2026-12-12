@@ -4807,6 +4807,7 @@ def test_chat_restores_last_read_boundary_only_when_unread(
         """
         + helper_code
         + """
+        localStorage.clear();
         sessionStorage.clear();
         window.fillChat = (total = 24, start = 1) => {
             const chat = $('#chat');
@@ -4847,11 +4848,11 @@ def test_chat_restores_last_read_boundary_only_when_unread(
     assert page.evaluate(
         """() => Number($('.chat-unread-divider').nextElementSibling.dataset.chatLogId)"""
     ) == read_id + 1
-    # Чат открывается ВНИЗУ, у последнего сообщения: разделитель — метка для того, кто
-    # листает вверх, а не цель прыжка (жалоба юзера 21.08 «показывает далёкие сообщения»).
-    # Кнопки «вниз» при этом быть не должно — ниже ничего не осталось.
-    assert page.evaluate("() => _chatAtBottom()")
-    expect(page.locator("#chat-jump-latest")).to_be_hidden()
+    # V-1464 (Telegram-style): opening with unread messages scrolls to the unread boundary
+    # (NOT bottom) and shows #chat-jump-latest with the unread count remaining below viewport.
+    assert not page.evaluate("() => _chatAtBottom()")
+    expect(page.locator("#chat-jump-latest")).to_be_visible()
+    assert page.evaluate("() => Number($('#chat-jump-latest').dataset.unreadCount)") > 0
 
     # If the saved boundary fell outside the loaded window, start at the first
     # available unread record instead of cascading through older history.
@@ -4922,15 +4923,14 @@ def test_chat_restores_last_read_boundary_only_when_unread(
     expect(page.locator(".chat-unread-divider")).to_have_count(0)
 
     assert "_scheduleChatInitialSettle();" in source
-    assert "const restoreUnreadAnchor = _unreadTabs.delete(currentScope);" in source
-    assert "_prepareChatAnchorRestore(restoreUnreadAnchor);" in source
+    assert "_unreadTabs.delete(currentScope);" in source
+    assert "_prepareChatAnchorRestore(true);" in source
     assert source.count("_unreadTabs.add(") == 1
-    # Интент — «позиция чата не переживает рестарт», то есть localStorage не
-    # ИСПОЛЬЗУЕТСЯ. Проверка на голое вхождение слова ломалась от комментария,
-    # который объясняет, почему его здесь нет: смысл кода не изменился.
+    # V-1464: bounded localStorage map preserves read receipts across page reloads (0 IndexedDB history mirrors).
     code_without_comments = re.sub(r"//[^\n]*", "", helper_code)
-    assert "localStorage" not in code_without_comments
-    assert "sessionStorage" in helper_code
+    assert "localStorage" in code_without_comments
+    assert "_CHAT_READ_RECEIPTS_MAX" in code_without_comments
+    assert "indexedDB" not in code_without_comments
     page.close()
 
 
