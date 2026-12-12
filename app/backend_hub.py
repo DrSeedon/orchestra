@@ -89,13 +89,16 @@ OUTBOX_SECTION = (
 
 
 def _specialist_instructions(who) -> str:
-    """The same role file reaches both native assembly and the trimmed Hub path."""
+    """Legacy specialist role file if present in the pipeline; empty once retired into worker."""
     context = hub_worker_context(who)
     if context["role"] != HUB_SPECIALIST_ROLE:
         return ""
     from app.pipeline import DEFAULT_PIPELINE, prompt_path
 
-    return prompt_path(context["pipeline"] or DEFAULT_PIPELINE, "roles/specialist.md").read_text().rstrip() + "\n\n"
+    path = prompt_path(context["pipeline"] or DEFAULT_PIPELINE, "roles/specialist.md")
+    if not path.is_file():
+        return ""
+    return path.read_text().rstrip() + "\n\n"
 
 
 ORCHESTRATOR_PREAMBLE = (

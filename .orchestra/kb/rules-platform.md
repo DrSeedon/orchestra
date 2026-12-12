@@ -88,3 +88,7 @@
   - Явный откат/резерв сохранён: `hubastra62` → `hub-gpt-6.2-astra` (`HUB_ASTRA62_MODEL`), `astra62` → `gpt-6.2-astra` остаются в каталоге, `ALLOWED_HUB_WORKER_MODELS`, `NATIVE_CODEX_AGENT_MODELS` и `app/hub_relay.py` / `app/backend_hub.py`.
   - Дефолтный effort для всех ролей — **`high`**; режим `persistent` остаётся строго opt-in (только для явных evaluation-акторов, не для обычных воркеров); `xhigh` — точечно для тяжёлого дебага с таймаутами хода `≥ 360–480 с`.
   - **Нативное аудио:** локальный VPS `gpt-6.3-astra` (`astra`, `codex-cli 0.177.3`) поддерживает нативный ввод аудио (`localAudio`), тогда как Hub `hub-gpt-6.3-astra` (`codex-cli 0.174.0`) остаётся на транскрибации Deepgram до обновления Codex CLI на Хабе.
+
+## Вывод роли `specialist` из дефолтного пайплайна (решение владельца, 12.12.2026 `11:40 КРС`)
+- **Действующее правило:** дефолтный пайплайн (`.orchestra/pipelines/default/pipeline.yaml`) содержит ровно **4 роли**: `orchestrator`, `sub-orchestrator`, `worker`, `full-cycle`. Роль `specialist` выведена и слита в `worker`; спавн новых сессий с `role='specialist'` отклоняется через `can_spawn` / `validate_spawn`.
+- **Обратная совместимость:** существующие и архивные сессии с `role='specialist'` в `data/orchestra.db` сохраняют чтение, рестарт, сборку промпта, effort и неспавнящий tool-scoping через совместимый fallback на `worker` (`RETIRED_ROLE_FALLBACKS` в `app/pipeline.py`, `NON_SPAWNING_WORKER_ROLES` в `app/tool_scoping.py`, безопасный fallback в `app/backend_hub.py`).

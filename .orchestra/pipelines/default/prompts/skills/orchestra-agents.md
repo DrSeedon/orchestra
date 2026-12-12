@@ -1,17 +1,17 @@
 ---
 name: orchestra-agents
-description: "Create an Orchestra orchestrator or permanent specialist, or move an agent between environments. Not for one-shot workers. Когда использовать: при запросе на описанную здесь процедуру."
+description: "Create an Orchestra orchestrator or persistent worker, or move an agent between environments. Not for one-shot workers. Когда использовать: при запросе на описанную здесь процедуру."
 ---
 
 # Creating and moving Orchestra agents
 
-Create an orchestrator or permanent specialist so it immediately receives project context and
+Create an orchestrator or persistent worker so it immediately receives project context and
 the accumulated knowledge base instead of a blank slate that must be retrained.
 
 Use this for:
 
 - a new project that needs its own orchestrator;
-- a recurring task class that needs a permanent specialist;
+- a recurring task class that needs a persistent worker;
 - moving an agent between environments (laptop ↔ VPS, one server ↔ another);
 - "make one like mine" requests.
 
@@ -39,7 +39,7 @@ do not belong in this file.
 | Sub-team inside a large project | `sub-orchestrator` | persistent |
 
 For an unfamiliar approach, choose `full-cycle` by default. If the owner explicitly assigned a
-specialist another role, do not recreate it merely for a role label. The task defines method and
+worker another role, do not recreate it merely for a role label. The task defines method and
 required evidence; having a module does not itself prove quality.
 
 ### 2. Orchestrator for a new project
@@ -61,13 +61,13 @@ Create an orchestrator through the session-creation API with `is_orchestrator: t
 `cwd` and `scope` are the project root, not a subdirectory; that is where `CLAUDE.md`, `TODO.md`,
 and `.orchestra/` are loaded.
 
-### 3. Permanent specialist
+### 3. Persistent worker
 
 Use the session API with a stable name, project root, role, and a first task:
 
 ```python
 create_session(
-    name='<specialist-name>',
+    name='<worker-name>',
     role='full-cycle',
     model='sonnet',
     repo_path='/path/to/project',

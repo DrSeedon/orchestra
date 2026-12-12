@@ -40,8 +40,8 @@ class TestDefaultManifestLoads:
         assert cfg.validation == "fail-open"  # дух апстрима — мягкая валидация
 
     def test_role_set_is_exactly_this(self):
-        """5 active roles in default pipeline after V-1439 retired dead roles
-        (`reducer`, `implementer`, `reviewer` — 0 spawns all-time).
+        """4 active roles in default pipeline after V-1439 retired dead roles
+        (`reducer`, `implementer`, `reviewer`) and V-1468 retired `specialist`.
 
         Набор ТОЧНЫЙ, а не «не меньше»: тест затем и существует, чтобы роль нельзя
         было добавить незаметно. Обновляется РУКАМИ вместе с каждой сменой состава;
@@ -49,8 +49,7 @@ class TestDefaultManifestLoads:
         """
         cfg = P.load_pipeline(PIPELINE)
         assert set(cfg.roles) == {
-            "orchestrator", "sub-orchestrator", "worker",
-            "full-cycle", "specialist"}
+            "orchestrator", "sub-orchestrator", "worker", "full-cycle"}
 
     def test_kinds_match_upstream(self):
         """orchestrator и sub-orchestrator — kind:orchestrator; worker/full-cycle — kind:worker."""
@@ -156,18 +155,18 @@ class TestDefaultRolesResolve:
     def test_shared_conduct_modules_reach_every_role(self):
         """#490: блоки из base.md стали модулями — роль без них теряет действующие правила."""
         shared = {"safety", "knowledge"}
-        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
+        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
             assert shared <= set(P.get_role(PIPELINE, role).modules), role
 
     @pytest.mark.parametrize("module_name,readers", [
-        ("safety", {"orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"}),
-        ("code-quality", {"orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"}),
+        ("safety", {"orchestrator", "sub-orchestrator", "worker", "full-cycle"}),
+        ("code-quality", {"orchestrator", "sub-orchestrator", "worker", "full-cycle"}),
     ])
     def test_shared_project_rules_are_delivered_once_to_their_readers(self, module_name, readers):
         """Missing routing leaves a role without filesystem or maintenance rules."""
         module = P.prompt_path(PIPELINE, f"modules/{module_name}.md").read_text().strip()
         assert module
-        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
+        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
             out = P.build_system_prompt(PIPELINE, role)
             assert out.count(module) == int(role in readers), (module_name, role)
 
@@ -185,7 +184,7 @@ class TestDefaultRolesResolve:
         больше нет в файлах ролей. Без второй половины тест зелёный и на возвращённой копии.
         """
         module = P.prompt_path(PIPELINE, "modules/code-quality.md").read_text().strip()
-        for role in ("worker", "full-cycle", "orchestrator", "sub-orchestrator", "specialist"):
+        for role in ("worker", "full-cycle", "orchestrator", "sub-orchestrator"):
             out = P.build_system_prompt(PIPELINE, role)
             assert out.count(module) == 1, f"{role}: code-quality должен прийти ровно из модуля"
             src = P.prompt_path(PIPELINE, f"roles/{role}.md").read_text()
@@ -434,7 +433,7 @@ class TestUpstreamCharacterization:
 
     def test_vps_deploy_skill_routes_only_to_orchestrators(self):
         expected = {"orchestrator", "sub-orchestrator"}
-        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
+        for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
             assert ("vps-deploy" in P.get_role(PIPELINE, role).skills) == (role in expected)
 
     def test_build_prompt_matches_concatenation_of_layers(self):
@@ -460,12 +459,12 @@ class TestDefaultValidateSpawn:
         assert P.validate_spawn(PIPELINE, "orchestrator", "full-cycle") is None
 
     def test_orchestrator_spawns_v216_roles_ok(self):
-        for child in ("worker", "full-cycle", "specialist"):
+        for child in ("worker", "full-cycle"):
             assert P.validate_spawn(PIPELINE, "orchestrator", child) is None
 
-    @pytest.mark.parametrize("retired", ("reducer", "implementer", "reviewer"))
+    @pytest.mark.parametrize("retired", ("reducer", "implementer", "reviewer", "specialist"))
     def test_retired_dead_roles_are_rejected(self, retired):
-        """V-1439: dead roles with 0 all-time spawns are retired from default pipeline."""
+        """V-1439 / V-1468: retired roles are absent from default pipeline and rejected on spawn."""
         assert retired not in P.load_pipeline(PIPELINE).roles
         assert not P.prompt_path(PIPELINE, f"roles/{retired}.md").exists()
         with pytest.raises(ValueError, match="unknown role"):
@@ -624,7 +623,7 @@ def test_unhobbling_pr3_clean_prompts_no_ghosts_or_duplicates():
     pipeline_root = P.PIPELINES_DIR / PIPELINE
     manifest_text = (pipeline_root / "pipeline.yaml").read_text(encoding="utf-8")
     assert "Argon" not in manifest_text
-    assert "hub-gemini-4-neon" in P.get_role(PIPELINE, "specialist").description
+    assert "specialist" not in manifest_text
 
     # No stale wf_run / dynamic_workflow / codex_review / Argon across default prompts/skills
     for md in (pipeline_root / "prompts").rglob("*.md"):
@@ -646,7 +645,7 @@ def test_unhobbling_pr3_clean_prompts_no_ghosts_or_duplicates():
         )
 
     # SkillCache appears exactly once (via base.md <skillcache>) in assembled prompts
-    for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "specialist"):
+    for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
         assembled = P.build_system_prompt(PIPELINE, role)
         assert assembled.count("<skillcache>") == 1, role
         assert "<skillcache-governance>" not in assembled, role
@@ -669,3 +668,65 @@ def test_unhobbling_pr3_clean_prompts_no_ghosts_or_duplicates():
     from app.models import MANUAL_ONLY_MODEL_IDS
     for orch_role in ("orchestrator", "sub-orchestrator"):
         assert P.get_role(PIPELINE, orch_role).model not in MANUAL_ONLY_MODEL_IDS
+
+
+@pytest.mark.asyncio
+async def test_retired_specialist_role_compat_fallback_and_spawn_rejection(tmp_path):
+    """V-1468: specialist is retired from active default pipeline & spawning, while persisted
+    role='specialist' sessions continue resolving prompts, effort, hub preamble and non-spawning
+    tool scoping cleanly as worker."""
+    from app import backend_hub, db
+    from app.manager import ROLE_SYSTEM_PROMPT, SessionManager
+    from app.session import AgentSession
+    from app.tool_scoping import _ORCHESTRATOR_ONLY_TOOLS, role_tool_names
+
+    cfg = P.load_pipeline(PIPELINE)
+    assert "specialist" not in cfg.roles
+    assert not P.prompt_path(PIPELINE, "roles/specialist.md").exists()
+
+    # Spawning NEW role='specialist' is rejected for all spawning roles.
+    for parent in ("orchestrator", "sub-orchestrator", "full-cycle"):
+        assert "specialist" not in cfg.roles[parent].can_spawn
+        with pytest.raises(ValueError, match="unknown role"):
+            P.validate_spawn(PIPELINE, parent, "specialist")
+
+    # Persisted/existing role='specialist' resolves cleanly as non-spawning worker.
+    resolved = P.resolve_role(cfg, "specialist")
+    assert resolved == P.resolve_role(cfg, "worker")
+    assert P.get_role(PIPELINE, "specialist") == P.get_role(PIPELINE, "worker")
+    assert resolved.kind == "worker"
+    assert resolved.is_orchestrator is False
+    assert resolved.can_spawn == []
+    assert P.resolve_effort(resolved.effort, "hub-gemini-4-neon", "hub") == "high"
+    assert P.build_system_prompt(PIPELINE, "specialist") == P.build_system_prompt(PIPELINE, "worker")
+    assert ROLE_SYSTEM_PROMPT(PIPELINE, "specialist", str(tmp_path)) == ROLE_SYSTEM_PROMPT(
+        PIPELINE, "worker", str(tmp_path)
+    )
+
+    # Tool scoping keeps specialist non-spawning (no orchestrator-only tools).
+    base_tools = {"read", "send_message", "update_progress", "task_get"}
+    scoped = role_tool_names(base_tools | set(_ORCHESTRATOR_ONLY_TOOLS), "specialist")
+    assert scoped == base_tools
+    assert scoped.isdisjoint(_ORCHESTRATOR_ONLY_TOOLS)
+
+    # HubBackend preamble / resumed turn do not crash when roles/specialist.md is absent.
+    hb = backend_hub.HubBackend(
+        "hub-gemini-4-neon", str(tmp_path), scope=str(tmp_path), role="specialist", pipeline=PIPELINE,
+    )
+    assert backend_hub._specialist_instructions(hb._worker_context()) == ""
+    assert "Task:\n" in hb._prompt("continue persisted task", first=True)
+    assert "continue persisted task" in hb._prompt("continue persisted task", first=False)
+
+    # Persisted role='specialist' DB row reloads cleanly via SessionManager._load_from_db.
+    db.init_db()
+    persisted = AgentSession(
+        id="legacy-specialist-1", name="legacy-specialist", scope=str(tmp_path), cwd=str(tmp_path),
+        model="hub-gemini-4-neon", role="specialist", pipeline=PIPELINE, backend_type="hub",
+    )
+    db.save_session(persisted._to_db_dict())
+    manager = SessionManager()
+    restored = await manager._load_from_db(db.get_session(persisted.id))
+    assert restored.role == "specialist"
+    assert restored.is_orchestrator is False
+    assert "<role>" in restored.system_prompt
+    assert restored.mcp_servers["orchestra"]["env"]["ORCHESTRA_ROLE"] == "specialist"
