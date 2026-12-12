@@ -7,9 +7,13 @@ from app.tg_rich_markdown import telegram_rich_fallback
 @pytest.mark.parametrize(
     ("kind", "prefix"),
     [
-        ("ok", "🟢 "), ("green", "🟢 "), ("err", "🔴 "), ("red", "🔴 "),
-        ("warn", "🟡 "), ("amber", "🟡 "), ("info", ""), ("blue", ""),
-        ("violet", ""), ("accent", ""), ("grad", ""), ("muted", ""),
+        ("ok", "🟢 "), ("green", "🟢 "), ("good", "🟢 "), ("success", "🟢 "), ("pass", "🟢 "),
+        ("err", "🔴 "), ("red", "🔴 "), ("bad", "🔴 "), ("fail", "🔴 "), ("error", "🔴 "), ("danger", "🔴 "), ("crit", "🔴 "),
+        ("warn", "🟡 "), ("amber", "🟡 "), ("warning", "🟡 "), ("yellow", "🟡 "),
+        ("info", ""), ("blue", ""),
+        ("violet", ""), ("accent", ""), ("purple", ""),
+        ("grad", ""),
+        ("muted", ""), ("gray", ""), ("grey", ""),
     ],
 )
 def test_badges_convert_to_telegram_text_and_entities(kind, prefix):
@@ -17,7 +21,7 @@ def test_badges_convert_to_telegram_text_and_entities(kind, prefix):
     text, entities = convert(telegram_rich_fallback(source))
 
     assert text == f"Метрика 🚀 {prefix}A_B"
-    if kind == "muted":
+    if kind in {"muted", "gray", "grey"}:
         assert entities == []
     else:
         bold, = entities
@@ -335,10 +339,58 @@ def test_single_backticked_semantic_badges_and_bars_render_with_bare_parity():
         "`:bar[unknown]`",
         "`:ok[line1\nline2]`",
         "`` `:ok[PASS]` ``",
+        "\\:bad[raw]",
+        "`\\:bad[raw]`",
+        "```\n:bad[raw]\n```",
+        "```md\n`:bad[ACTIVE]`\n:fail[raw]\n```",
+        "`status :bad[raw]`",
+        "`:bad[a] :good[b]`",
+        ":unknown[x]",
+        "`:unknown[x]`",
     ],
 )
 def test_fenced_indented_mixed_escaped_and_incomplete_backticked_badges_stay_raw(sample):
     assert telegram_rich_fallback(sample) == sample
+
+
+def test_empirical_badge_aliases_in_tables_callouts_and_backticks():
+    source = (
+        "> [!warn] Статус :bad[ACTIVE — жжёт в минус] · `:warning[check]` · :good[OK]\n"
+        "> Пара: :purple[tag] · :gray[dim] · :grey[old]\n"
+        "\n"
+        "| Кампания | Статус | Детали |\n"
+        "| --- | --- | --- |\n"
+        "| Direct | :bad[ACTIVE — жжёт в минус] | `:fail[CPA]` · :error[500] · :danger[stop] · :crit[P0] |\n"
+        "| Search | `:bad[ACTIVE]` | :good[ROAS] · :success[live] · :pass[QA] · :yellow[slow] |\n"
+    )
+    rewritten = telegram_rich_fallback(source)
+    for raw_tag in (
+        ":bad[", ":fail[", ":error[", ":danger[", ":crit[",
+        ":good[", ":success[", ":pass[", ":warning[", ":yellow[",
+        ":purple[", ":gray[", ":grey[",
+    ):
+        assert raw_tag not in rewritten
+    text, entities = convert(rewritten)
+    assert "🟡 Статус 🔴 ACTIVE — жжёт в минус · 🟡 check · 🟢 OK" in text
+    assert "Пара: tag · dim · old" in text
+    assert "• Статус: 🔴 ACTIVE — жжёт в минус" in text
+    assert "🔴 CPA · 🔴 500 · 🔴 stop · 🔴 P0" in text
+    assert "• Статус: 🔴 ACTIVE" in text
+    assert "🟢 ROAS · 🟢 live · 🟢 QA · 🟡 slow" in text
+    assert "code" not in {e.type for e in entities}
+    assert {"blockquote", "bold", "italic"} <= {e.type for e in entities}
+
+    # Backticked alias parity with bare alias (including plain gray/grey vs bold purple).
+    for alias in (
+        "bad", "fail", "error", "danger", "crit",
+        "good", "success", "pass", "warning", "yellow",
+        "purple", "gray", "grey",
+    ):
+        assert telegram_rich_fallback(f"`:{alias}[X]`") == telegram_rich_fallback(f":{alias}[X]")
+
+    # Unknown and escaped badges next to real aliases stay literal.
+    mixed = telegram_rich_fallback(":bad[err] and :unknown[x] and \\:bad[raw]")
+    assert mixed == "🔴 **err** and :unknown[x] and \\:bad[raw]"
 
 
 def test_wide_table_bold_title_with_inline_code_never_leaks_asterisks():

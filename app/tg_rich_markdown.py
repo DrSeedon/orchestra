@@ -8,10 +8,15 @@ import pyromark
 
 
 _BADGES = {
-    b"ok": "🟢 ", b"green": "🟢 ", b"err": "🔴 ", b"red": "🔴 ",
-    b"warn": "🟡 ", b"amber": "🟡 ", b"info": "", b"blue": "",
-    b"violet": "", b"accent": "", b"grad": "", b"muted": "", b"bar": "",
+    b"ok": "🟢 ", b"green": "🟢 ", b"good": "🟢 ", b"success": "🟢 ", b"pass": "🟢 ",
+    b"err": "🔴 ", b"red": "🔴 ", b"bad": "🔴 ", b"fail": "🔴 ", b"error": "🔴 ", b"danger": "🔴 ", b"crit": "🔴 ",
+    b"warn": "🟡 ", b"amber": "🟡 ", b"warning": "🟡 ", b"yellow": "🟡 ",
+    b"info": "", b"blue": "",
+    b"violet": "", b"accent": "", b"purple": "",
+    b"muted": "", b"gray": "", b"grey": "",
+    b"grad": "", b"bar": "",
 }
+_PLAIN_BADGES = frozenset({b"muted", b"gray", b"grey", b"bar"})
 _CALLOUTS = {
     b"ok": ("🟢", "Успех"), b"err": ("🔴", "Ошибка"),
     b"warn": ("🟡", "Предупреждение"), b"info": ("ℹ️", "Сведения"),
@@ -382,9 +387,9 @@ def _badge(kind: bytes, label: str, already_bold: bool) -> str:
                 if fraction := fraction.rstrip("0"):
                     number += "." + fraction
             return f"{number}%" + (f" · {_literal_with_code(caption, unwrap_bold=True)}" if caption else "")
-    is_bold_badge = already_bold or kind not in (b"muted", b"bar")
+    is_bold_badge = already_bold or kind not in _PLAIN_BADGES
     label = _literal_with_code(label, unwrap_bold=is_bold_badge)
-    if label and not already_bold and kind not in (b"muted", b"bar"):
+    if label and not already_bold and kind not in _PLAIN_BADGES:
         label = f"**{label}**"
     return _BADGES[kind] + label
 
