@@ -925,6 +925,18 @@
   ]
  ],
  [
+  "/api/workflows/run",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/workflows/{run_id}",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/charts/{filename:path}",
   [
    "GET"

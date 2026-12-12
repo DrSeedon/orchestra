@@ -579,6 +579,7 @@ class BgJobManager:
         self._tasks: dict[str, asyncio.Task] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._runner_jobs: dict[str, str] = {}
+        self._workflows: dict[str, str] = {}
         self._runner_client: RunnerClient | None = runner_client
         self._runner_socket_path: str | Path | None = socket_path
         self._runner_client_is_shared: bool = False
@@ -768,6 +769,8 @@ class BgJobManager:
 
     def _start_task(self, job_id, job_type, config, message, target_session_id,
                     target_name, target_scope, timeout, trigger_at=None):
+        if job_type == "run" and config.get("workflow_run_id"):
+            self._workflows[job_id] = config["workflow_run_id"]
         watch_timeout = None if config.get("no_expiry") else timeout
         if job_type == "timer":
             delay = config["delay_seconds"]
@@ -798,6 +801,9 @@ class BgJobManager:
                                    progress=config.get("progress"), host=config.get("host"),
                                    cwd=config.get("cwd"),
                                    agent_workload=bool(config.get("agent_workload")))
+        elif job_id in self._workflows:
+            coro = self._run_exec_runner(job_id, config["command"], message, target_name,
+                                         target_scope, timeout, cwd=config["cwd"], agent_workload=True)
         elif job_type == "run":
             host = config.get("host")
             coro = self._run_exec(job_id, config["command"], message, target_name,
@@ -848,6 +854,17 @@ class BgJobManager:
             )
         )
 
+    async def _finish_workflow(self, job_id, status, row=None):
+        run_id = self._workflows.pop(job_id, None)
+        if not run_id and row and row.get("type") == "run":
+            run_id = json.loads(row["config"]).get("workflow_run_id")
+        if run_id:
+            from app.workflow_runs import finish
+            try:
+                await finish(run_id, job_id, status)
+            except Exception:
+                logger.exception("workflow finalization failed: %s", job_id)
+
     async def cancel(self, job_id: str) -> dict:
         row = bg_get_job(job_id) or {}
         ok = bg_cancel_job(job_id)
@@ -856,6 +873,7 @@ class BgJobManager:
         task = self._tasks.pop(job_id, None)
         if task and not task.done():
             task.cancel()
+        await self._finish_workflow(job_id, "cancelled", row)
         proc = self._procs.pop(job_id, None)
         if proc:
             await _kill_proc(proc)
@@ -887,6 +905,7 @@ class BgJobManager:
                 task.cancel()
             proc = self._procs.pop(jid, None)
             row = next((job for job in active if job["id"] == jid), {})
+            await self._finish_workflow(jid, "cancelled", row)
             if proc:
                 await _kill_proc(proc)
             else:
@@ -932,6 +951,7 @@ class BgJobManager:
             if row and row.get("type") != "run":
                 await self._job_ended(jid, "expired")
             if row and row.get("type") == "run":
+                await self._finish_workflow(jid, "failed", row)
                 process = self._row_process(row)
                 if _is_runner_process(process):
                     await self._kill_runner_job(str(process["runner_job_id"]))
@@ -958,7 +978,8 @@ class BgJobManager:
         needs_runner_list = any(
             row.get("type") == "run"
             and row.get("status") == "active"
-            and (runner_bg_run_enabled() or _is_runner_process(self._row_process(row)))
+            and (runner_bg_run_enabled() or _is_runner_process(self._row_process(row))
+                 or "workflow_run_id" in row["config"])
             for row in active
         )
         if needs_runner_list:
@@ -979,6 +1000,8 @@ class BgJobManager:
             if row["status"] != "active":
                 continue
             config = json.loads(row["config"])
+            if row["type"] == "run" and config.get("workflow_run_id"):
+                self._workflows[row["id"]] = config["workflow_run_id"]
             if row["type"] == "run" and (config.get("_process") or {}).get("rc"):
                 if row["id"] in interrupted_delivery:
                     await self._trigger(
@@ -1020,6 +1043,7 @@ class BgJobManager:
                     continue
             remaining = (datetime.fromisoformat(row["expires_at"]) - datetime.now(timezone.utc)).total_seconds()
             if remaining <= 0:
+                await self._finish_workflow(row["id"], "failed")
                 if row["type"] == "run" and _is_runner_process(config.get("_process")):
                     await self._kill_runner_job(str(config["_process"]["runner_job_id"]))
                     _unlink_run_files(config.get("_process"))
@@ -1160,6 +1184,7 @@ class BgJobManager:
 
     async def _trigger(self, job_id: str, message: str,
                        target_name: str, target_scope: str, output: str = "") -> None:
+        await self._finish_workflow(job_id, "completed")
         claimed = await _run_db_with_lock_retry(bg_claim_trigger, job_id, job_id=job_id)
         if not claimed:
             return
@@ -1231,6 +1256,7 @@ class BgJobManager:
                              timeout, output=""):
         """Timeout for a `run` job: NOTIFY the worker instead of expiring silently.
         Without this, a hung process leaves the worker waiting forever."""
+        await self._finish_workflow(job_id, "failed")
         await _run_db_with_lock_retry(bg_expire_job, job_id, job_id=job_id)
         self._procs.pop(job_id, None)
         dur = f"{round(timeout / 60, 1)} min" if timeout >= 60 else f"{int(timeout)}s"
@@ -1249,6 +1275,7 @@ class BgJobManager:
     async def _fail_notify(self, job_id, message, target_name, target_scope,
                            error, output=""):
         """Persist a failed run and wake the waiting agent with an explicit failure."""
+        await self._finish_workflow(job_id, "failed")
         await _run_db_with_lock_retry(bg_fail_job, job_id, error, job_id=job_id)
         body = f"[Background job FAILED] {message}\n{error}"
         if output:
@@ -1264,6 +1291,7 @@ class BgJobManager:
         reason="Прерван рестартом сервиса, повторный запуск не выполнялся.",
         output="",
     ):
+        await self._finish_workflow(job_id, "failed")
         await _run_db_with_lock_retry(bg_fail_job, job_id, reason, job_id=job_id)
         body = f"[Background job INTERRUPTED] {message}\n{reason}"
         if output:
@@ -1825,6 +1853,9 @@ class BgJobManager:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             rc_path.unlink(missing_ok=True)
             runner_env = {"ORCHESTRA_AGENT_WORKLOAD": "1"} if agent_workload else None
+            if job_id in self._workflows:
+                from app.workflow_runs import runner_command
+                inner, runner_env = runner_command(self._workflows[job_id], job_id)
             client = self._get_runner_client()
             self._runner_jobs[job_id] = runner_job_id
             spawned = await client.bg_spawn(

@@ -1,0 +1,260 @@
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from app import workflow_runner, workflow_sdk as sdk
+
+
+def request_data(folder):
+    return dict(run_id="wf-9876543210", description="test", parent_name="parent", scope=str(folder),
+                cwd=str(folder), args={"key": 5})
+
+
+class WorkerAPI:
+    def __init__(self):
+        self.calls = []
+        self.answers = ["hello"]
+        self.states = ["SUBMITTED"]
+        self.user_log_id = None
+        self.wip = dict(status="idle", readiness={"worker_dirty": False}, unmerged_commits=[], worker_head="abc")
+        self.streams = []
+        self.restart = False
+        self.delivery_ids = []
+        self.stream_requests = []
+
+    async def __call__(self, request):
+        path = request.url.path
+        assert "authorization" not in request.headers
+        assert request.headers["X-Orchestra-Workflow-Token"] == "grant"
+        self.calls.append((request.method, path.split("/")[-1]))
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"ok": True})
+        if path == "/api/sessions":
+            payload = json.loads(request.content)
+            assert payload["planned_initial_turn"] and payload["use_worktree"] and payload["initial_delivery_id"]
+            self.spawn = payload
+            data = dict(id="child", branch="task-V-1")
+        elif path.endswith(("/initial-deliveries", "/send")):
+            payload = json.loads(request.content)
+            self.delivery_ids.append(payload["delivery_id"])
+            if self.restart and len(self.delivery_ids) == 1:
+                return httpx.Response(503)
+            if path.endswith("/initial-deliveries"):
+                assert self.spawn["initial_delivery_id"] == payload["delivery_id"]
+                assert self.spawn["initial_task_title"] == payload["message"]
+            data = {"delivery_state": "QUEUED"}
+        elif "/message-deliveries/" in path:
+            data = {"delivery_state": self.states.pop(0) if len(self.states) > 1 else self.states[0],
+                    "user_log_id": self.user_log_id}
+        elif path.endswith("/stream"):
+            self.stream_requests.append(request.url.params)
+            if self.streams:
+                events = self.streams.pop(0)
+                if isinstance(events, Exception):
+                    raise events
+            else:
+                cursor = int(request.url.params["after_id"])
+                events = [dict(id=cursor + 1, type="text", content=self.answers.pop(0), agent_status="running"),
+                          dict(id=cursor + 2, type="status", content="turn ended (ok)", agent_status="idle")]
+            return httpx.Response(200, text="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+        elif path.endswith("/logs"):
+            data = [{"type": "text", "content": "fallback"}]
+        elif path.endswith("/wip"):
+            data = self.wip
+        elif path.endswith("/stop"):
+            self.wip["status"] = "idle"
+            data = {"ok": True}
+        else:
+            raise AssertionError(path)
+        return httpx.Response(200, json=data)
+
+
+@pytest_asyncio.fixture
+async def api(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_URL", "http://test")
+    monkeypatch.setenv("ORCHESTRA_WORKFLOW_TOKEN", "grant")
+    api = WorkerAPI()
+    workflow = sdk.Workflow(tmp_path, request_data(tmp_path))
+    headers = workflow.client.headers
+    await workflow.client.aclose()
+    workflow.client = httpx.AsyncClient(base_url="http://test", headers=headers, transport=httpx.MockTransport(api))
+    sdk.configure(workflow)
+    api.workflow = workflow
+    yield api
+    await workflow.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_partial_order_concurrency_and_pipeline():
+    active = set()
+    seen = []
+
+    async def work(item):
+        active.add(item)
+        seen.append(len(active))
+        await asyncio.sleep(0)
+        active.remove(item)
+        if item == 3:
+            raise RuntimeError("rejected")
+        return item
+
+    results = await sdk.parallel(range(5), work, max_concurrency=2)
+    assert results[:3] == [0, 1, 2] and results[4] == 4
+    assert not results[3].ok and results[3].error == "rejected" and max(seen) == 2
+    seen.clear()
+    assert await sdk.pipeline([1, 2], work) == [1, 2]
+    assert seen == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_parallel_fail_fast_cancels_and_cleans_sibling(api, monkeypatch):
+    started = asyncio.Event()
+    api.wip["status"] = "running"
+
+    async def wait(*unused):
+        started.set()
+        await asyncio.Future()
+
+    async def work(item):
+        if item:
+            await started.wait()
+            raise ValueError("bad")
+        await sdk.agent("work", model="hubastra")
+
+    monkeypatch.setattr(sdk.WorkflowAgent, "_wait", wait)
+    with pytest.raises(ValueError, match="bad"):
+        await sdk.parallel([0, 1], work, fail_fast=True)
+    assert ("POST", "stop") in api.calls and api.calls[-1][0] == "DELETE"
+
+
+@pytest.mark.asyncio
+async def test_lazy_serial_turns_one_worker_and_schema_repair(api):
+    api.answers = ["not JSON", '```json\n{"count": 2}\n```', "second"]
+    worker = sdk.agent(model="brilic-agy/neon")
+    assert not api.calls
+    schema = {"type": "object", "required": ["count"], "properties": {"count": {"type": "integer"}}}
+    first, second = await asyncio.gather(worker("first", schema=schema), worker("next"))
+    assert first.data == {"count": 2} and str(second) == "second" and second.kept
+    assert api.calls.count(("POST", "sessions")) == 1 and api.calls.count(("POST", "send")) == 2
+    assert [query["after_id"] for query in api.stream_requests] == ["0", "2", "4"]
+    await worker.close()
+    assert not first.kept and not second.kept and api.calls[-1][0] == "DELETE"
+
+
+@pytest.mark.asyncio
+async def test_schema_failure_after_only_one_repair(api):
+    api.answers = ['{"bad":true}', "[]"]
+    with pytest.raises(sdk.SchemaValidationError):
+        await sdk.agent("first", model="hubsol", schema={"type": "object", "required": ["count"]})
+    assert api.calls.count(("POST", "send")) == 1 and api.calls[-1][0] == "DELETE"
+
+
+@pytest.mark.asyncio
+async def test_quota_idle_restart_replay_and_sse_cursor(api, monkeypatch):
+    delays = []
+
+    async def delay(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    api.states = ["WAITING_QUOTA", "QUEUED", "SUBMITTED"]
+    api.restart = True
+    api.streams = [
+        [dict(type="__session", agent_status="idle"), dict(type="status", id=5, agent_status="idle")],
+        httpx.RemoteProtocolError("server restart"),
+        [dict(type="text", id=6, content="finished", agent_status="running"),
+         dict(type="status", id=7, content="turn ended (ok)")],
+    ]
+    result = await sdk.agent("wait for quota", model="hubneon")
+    assert result.ok and result.text == "finished"
+    assert len(api.delivery_ids) == 2 and len(set(api.delivery_ids)) == 1
+    assert [query["after_id"] for query in api.stream_requests] == ["0", "5", "5"]
+    assert delays == [0.25, 0.25, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_history_replay_uses_current_delivery_and_last_assistant_message(api):
+    api.user_log_id = 9
+    api.streams = [[dict(type="__session", agent_status="running"),
+                    dict(type="text", id=2, content="old"),
+                    dict(type="status", id=3, content="turn ended (ok)"),
+                    dict(type="text", id=10, content="draft", agent_status="idle"),
+                    dict(type="text", id=11, content="final", agent_status="idle"),
+                    dict(type="status", id=12, content="turn ended (ok)")]]
+    result = await sdk.agent("work", model="hubsol")
+    assert result.ok and result.text == "final"
+
+
+@pytest.mark.asyncio
+async def test_turn_ending_in_provider_error_is_not_success(api):
+    api.streams = [[dict(type="status", id=2, content="turn ended (hub_error, 1 turns)")]]
+    with pytest.raises(sdk.WorkflowError, match="hub_error"):
+        await sdk.agent("work", model="hubsol")
+
+
+@pytest.mark.asyncio
+async def test_wait_for_submission_and_logs_fallback(api):
+    api.states = ["WAITING_QUOTA", "SUBMITTED"]
+    api.streams = [[dict(type="__session", agent_status="idle"),
+                    dict(type="status", content="turn ended (ok)", id=2)]]
+    result = await sdk.agent("work", model="hubsol")
+    assert result.text == "fallback" and ("GET", "logs") in api.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["CANCELLED", "FAILED_BEFORE_SUBMIT", "DELIVERY_UNKNOWN"])
+async def test_terminal_failure_returned_in_slot(api, state):
+    api.states = [state]
+    result, = await sdk.parallel(["hubgrok"], lambda model: sdk.agent("work", model=model))
+    assert not result.ok and state in result.error and result.worker_name and result.model == "hubgrok"
+    assert not api.stream_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep,dirty,commits,kept", [
+    (True, False, [], True), (False, True, [], True), (False, False, ["commit"], True),
+    (False, None, [], True), (False, False, [], False),
+])
+async def test_wip_and_bounded_summary_preserve_full_results(api, keep, dirty, commits, kept):
+    api.wip.update(readiness={"worker_dirty": dirty}, unmerged_commits=commits, uncommitted=[])
+    api.answers = ["X" * 50000]
+    sdk.phase("review")
+    sdk.log("test", "x" * 30000)
+    result = await sdk.agent("review", model="hubopus", keep_branch=keep)
+    assert result.kept == kept and result.dirty == dirty and result.unmerged_commits == len(commits)
+    assert result.head == "abc" and result.branch == "task-V-1"
+    assert any(method == "DELETE" for method, _ in api.calls) == (not kept)
+    summary = workflow_runner.persist(api.workflow, None, 1.5)
+    assert len(summary) <= 8000 and summary.endswith(f"Full structured results saved to: {sdk.RESULTS_PATH}\n")
+    output = json.loads(Path(sdk.RESULTS_PATH).read_text())
+    assert output["phases"] == ["review"] and output["output_truncated"]
+    assert output["results"][0]["text"] == result.text == "X" * 50000
+    assert output["workers"][0]["worker_name"] == result.worker_name
+    assert output["workers"][0]["kept"] == kept
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("await asyncio.sleep(0); print('x' * 50000)", None),
+    ("raise ValueError('bad')", "ValueError: bad"),
+    ("os.kill(os.getpid(), signal.SIGTERM); await asyncio.Future()", "cancelled"),
+])
+def test_real_python_runner(tmp_path, body, expected):
+    (tmp_path / "request.json").write_text(json.dumps(request_data(tmp_path)))
+    (tmp_path / "script.py").write_text(
+        "import asyncio, os, signal, orchestra_wf\nassert orchestra_wf.args == args == {'key': 5}\n"
+        "assert os.getcwd() == CWD\nphase('discover'); log('ready')\n" + body)
+    result = subprocess.run([sys.executable, "-m", "app.workflow_runner", str(tmp_path)],
+                            capture_output=True, text=True, timeout=12, env={
+                                "ORCHESTRA_URL": "http://test", "ORCHESTRA_WORKFLOW_TOKEN": "grant"})
+    assert result.returncode == int(expected == "ValueError: bad"), result.stderr
+    assert len(result.stdout) <= 8000 and str(tmp_path / "results.json") in result.stdout
+    output = json.loads((tmp_path / "results.json").read_text())
+    assert output["ok"] == (not expected) and output["error"] == expected
+    assert output["phases"] == ["discover"] and "ready" in output["logs"][0]
+    assert json.loads((tmp_path / "manifest.json").read_text())["finished"]

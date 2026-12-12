@@ -29,7 +29,7 @@ _ORCHESTRA_MCP_TOOLS = frozenset({
     "acquire_test_lock", "release_test_lock", "test_lock_status", "report_bug",
     "update_worker_description", "set_worker_owned_dirs",
     "get_worker_info", "task_create", "task_update", "task_list", "task_get",
-    "bg_create", "bg_list", "bg_cancel",
+    "bg_create", "bg_list", "bg_cancel", "workflow_run",
     "set_timer", "list_timers", "cancel_timer",
     "request_approval", "list_approvals", "cancel_approval",
     "outbox_list", "restart_orchestra",

@@ -1,0 +1,390 @@
+"""Python primitives for a single native Orchestra workflow process."""
+
+import asyncio
+import json
+import os
+import re
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from app.mcp_proof import WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER
+
+
+@dataclass
+class WorkflowResult:
+    ok: bool
+    text: str = ""
+    data: Any = None
+    worker_name: str = ""
+    model: str = ""
+    branch: str = ""
+    head: str = ""
+    dirty: bool | None = None
+    unmerged_commits: int | None = None
+    kept: bool = True
+    elapsed_s: float = 0
+    error: str | None = None
+    phase: str = ""
+
+    def __str__(self):
+        return self.text
+
+
+class WorkflowError(Exception):
+    result: WorkflowResult | None = None
+
+
+class SchemaValidationError(WorkflowError):
+    pass
+
+
+def wip_fields(wip):
+    if not isinstance(wip, dict) or wip.get("error"):
+        return None, None
+    dirty = (wip.get("readiness") or {}).get("worker_dirty", wip.get("worker_dirty", wip.get("dirty")))
+    if wip.get("uncommitted") or wip.get("dirty") or wip.get("worker_dirty"):
+        dirty = True
+    commits = wip.get("unmerged_commits")
+    if isinstance(commits, list):
+        commits = len(commits)
+    return dirty, commits if type(commits) is int else None
+
+
+def clean_wip(wip):
+    dirty, commits = wip_fields(wip)
+    return dirty is False and commits == 0 and not wip.get("uncommitted")
+
+
+class Workflow:
+    def __init__(self, folder, request):
+        self.folder = Path(folder)
+        self.request = request
+        self.logs = deque(maxlen=200)
+        self.phases = []
+        self.agents = []
+        self.results = []
+        self.current_phase = ""
+        self.truncated = False
+        self.client = httpx.AsyncClient(
+            base_url=os.environ["ORCHESTRA_URL"], trust_env=False, timeout=60,
+            headers={WORKFLOW_ID_HEADER: request["run_id"], WORKFLOW_TOKEN_HEADER: os.environ["ORCHESTRA_WORKFLOW_TOKEN"]},
+        )
+
+    def record(self, kind, **fields):
+        event = dict(type=kind, ts=datetime.now(timezone.utc).isoformat(), phase=self.current_phase, **fields)
+        with (self.folder / "journal.jsonl").open("a", encoding="utf-8") as journal:
+            print(json.dumps(event, ensure_ascii=False), file=journal)
+        return event
+
+    async def close(self):
+        try:
+            await asyncio.gather(*(worker.close() for worker in self.agents), return_exceptions=True)
+        finally:
+            await self.client.aclose()
+
+
+def configure(workflow):
+    global _workflow, args, RUN_ID, SCOPE, CWD, RESULTS_PATH
+    _workflow = workflow
+    request = workflow.request
+    args = request.get("args", {})
+    RUN_ID, SCOPE, CWD = request["run_id"], request["scope"], request["cwd"]
+    RESULTS_PATH = str(workflow.folder / "results.json")
+
+
+def phase(name):
+    _workflow.current_phase = str(name)
+    _workflow.phases.append(str(name))
+    _workflow.record("phase")
+
+
+def log(*values):
+    message = " ".join(map(str, values))
+    event = _workflow.record("log", message=message)
+    line = f"[{event['ts']}] {message}"
+    print(line, flush=True)
+    if len(line) > 4000 or len(_workflow.logs) == _workflow.logs.maxlen:
+        _workflow.truncated = True
+    _workflow.logs.append(line[:4000])
+
+
+def _check(response):
+    if response.status_code in {502, 503, 504}:
+        raise httpx.TransportError(f"HTTP {response.status_code}")
+    if not response.is_success:
+        raise WorkflowError(f"HTTP {response.status_code}: {response.text[:1000]}")
+
+
+async def _backoff(start, attempt, error):
+    delay = min(0.25 * 2 ** min(attempt, 5), 5)
+    if time.monotonic() - start + delay > 90:
+        raise WorkflowError(f"Orchestra unavailable: {error}") from error
+    await asyncio.sleep(delay)
+
+
+async def _api(method, path, **kwargs):
+    start = time.monotonic()
+    attempt = 0
+    while True:
+        try:
+            response = await _workflow.client.request(method, path, **kwargs)
+            _check(response)
+            return response.json()
+        except httpx.TransportError as error:
+            await _backoff(start, attempt, error)
+            attempt += 1
+
+
+def _submitted(receipt):
+    state = receipt.get("delivery_state", receipt.get("state", ""))
+    if state.startswith(("FAILED", "DELIVERY_UNKNOWN")) or state in {"CANCELLED", "UNKNOWN"}:
+        raise WorkflowError(f"delivery {state}: {receipt.get('error')}")
+    return state == "SUBMITTED"
+
+
+def _parse(text, schema):
+    import jsonschema
+
+    block = re.search(r"```(?:json)?\s*(.*?)```", text, re.S | re.I)
+    try:
+        data = json.loads(block[1] if block else text)
+        jsonschema.validate(data, schema)
+        return data
+    except (ValueError, jsonschema.ValidationError) as error:
+        raise SchemaValidationError(str(error)[:800]) from error
+
+
+class WorkflowAgent:
+    def __init__(self, prompt, model, name, schema, timeout, keep_branch, spawn):
+        self.prompt, self.model, self.schema = prompt, model, schema
+        self.timeout, self.keep_branch, self.spawn = timeout, keep_branch, spawn
+        self.lock = asyncio.Lock()
+        self.closed = False
+        self.session_id = None
+        self.cursor = 0
+        self.turns = []
+        self.branch = ""
+        slug = re.sub("[^a-z0-9]+", "-", str(name or model).lower()).strip("-")[:26]
+        self.name = f"{RUN_ID}-{slug}-{len(_workflow.agents) + 1}"
+        self.path = f"/api/sessions/{self.name}"
+        _workflow.agents.append(self)
+
+    def __await__(self):
+        return self._turn(self.prompt, self.schema, once=True).__await__()
+
+    async def __call__(self, turn_prompt, *, schema=None):
+        return await self._turn(turn_prompt, self.schema if schema is None else schema, once=False)
+
+    async def _turn(self, prompt, schema, once):
+        async with self.lock:
+            if self.closed or not isinstance(prompt, str) or not prompt.strip():
+                raise WorkflowError("agent is closed or prompt is empty")
+            start = time.monotonic()
+            result = WorkflowResult(False, worker_name=self.name, model=self.model, phase=_workflow.current_phase)
+            self.turns.append(result)
+            _workflow.results.append(result)
+            try:
+                async with asyncio.timeout(self.timeout):
+                    if schema is not None:
+                        import jsonschema
+                        jsonschema.validators.validator_for(schema).check_schema(schema)
+                        prompt += "\nReturn only JSON matching this schema: " + json.dumps(schema)
+                    result.text = await self._deliver(prompt)
+                    if schema is not None:
+                        try:
+                            result.data = _parse(result.text, schema)
+                        except SchemaValidationError as error:
+                            result.text = await self._deliver(f"Repair the JSON: {error}. Return only valid JSON for {json.dumps(schema)}")
+                            result.data = _parse(result.text, schema)
+                    result.ok = True
+            except asyncio.CancelledError:
+                result.error = "cancelled"
+                raise
+            except Exception as error:
+                result.error = str(error) or type(error).__name__
+                failure = error if isinstance(error, WorkflowError) else WorkflowError(result.error)
+                failure.result = result
+                raise failure
+            finally:
+                if once or not result.ok:
+                    await self._close()
+                else:
+                    await self._inspect()
+                result.elapsed_s = round(time.monotonic() - start, 3)
+                _workflow.record("turn", worker=self.name, ok=result.ok, error=result.error)
+            return result
+
+    async def _deliver(self, prompt):
+        delivery_id = str(uuid.uuid4())
+        initial = self.session_id is None
+        parent = _workflow.request["parent_name"]
+        if initial:
+            _workflow.record("worker", worker=self.name, model=self.model)
+            info = await _api("POST", "/api/sessions", json=dict(
+                self.spawn, name=self.name, scope=SCOPE, parent_name=parent, model=self.model,
+                initial_delivery_id=delivery_id, initial_task_title=prompt, planned_initial_turn=True,
+                keep_branch=self.keep_branch, use_worktree=True,
+            ))
+            self.session_id = info["id"]
+            self.branch = info.get("branch", "")
+            self.turns[-1].branch = self.branch
+        endpoint = "initial-deliveries" if initial else "send"
+        receipt = await _api("POST", f"{self.path}/{endpoint}", json={
+            "scope": SCOPE, "sender": parent, "delivery_id": delivery_id, "message": prompt,
+        })
+        _submitted(receipt)
+        return await self._wait(delivery_id)
+
+    async def _wait(self, delivery_id):
+        path = f"/api/message-deliveries/{delivery_id}"
+        baseline = self.cursor
+        running = False
+        ended_at = None
+        text = ""
+        attempt = 0
+        disconnected = None
+
+        def submission(receipt):
+            nonlocal baseline, text
+            anchor = receipt.get("user_log_id") or 0
+            if anchor > baseline:
+                baseline = anchor
+                text = ""
+            return _submitted(receipt)
+
+        while True:
+            submitted = submission(await _api("GET", path))
+            if submitted and ended_at is not None and ended_at > baseline:
+                break
+            try:
+                params = dict(scope=SCOPE, after_id=self.cursor, delivery_id=delivery_id, limit=1000)
+                async with _workflow.client.stream("GET", self.path + "/stream", params=params,
+                                                   timeout=httpx.Timeout(30, read=None)) as stream:
+                    if not stream.is_success:
+                        await stream.aread()
+                        _check(stream)
+                    async for line in stream.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        event = json.loads(line[5:])
+                        if event.get("session_id", self.session_id) != self.session_id:
+                            raise WorkflowError("worker session changed")
+                        row_id = event.get("id") or 0
+                        if row_id and row_id <= max(self.cursor, baseline):
+                            continue
+                        if row_id:
+                            self.cursor = row_id
+                            attempt, disconnected = 0, None
+                        kind = event.get("type")
+                        content = event.get("content", "")
+                        if kind == "__delivery":
+                            submitted = submission(event)
+                        if kind == "text":
+                            text = content
+                        status = event.get("agent_status")
+                        if status == "running" and submitted:
+                            running = True
+                        terminal = kind == "status" and content.startswith("turn ended")
+                        if terminal or (running and kind in {"__delivery", "status"}
+                                        and status in {"idle", "stopped", "error"}):
+                            if not submitted:
+                                submitted = submission(await _api("GET", path))
+                            if row_id and row_id <= baseline:
+                                continue
+                            if submitted and (status == "error" or re.match(
+                                    r"turn ended \((?:[\w-]*error|interrupted|cancelled|hub_provider_limit)[,)]", content)):
+                                raise WorkflowError(content or "worker failed")
+                            ended_at = row_id or self.cursor + 1
+                        if submitted and ended_at is not None and ended_at > baseline:
+                            break
+                    else:
+                        raise httpx.RemoteProtocolError("workflow event stream interrupted")
+                break
+            except httpx.TransportError as error:
+                disconnected = disconnected or time.monotonic()
+                await _backoff(disconnected, attempt, error)
+                attempt += 1
+        if not text:
+            logs = await _api("GET", self.path + "/logs", params=dict(scope=SCOPE, after_id=baseline))
+            text = next((row["content"] for row in reversed(logs) if row["type"] == "text"), "")
+        return text
+
+    async def _inspect(self):
+        wip = await _api("GET", self.path + "/wip", params={"scope": SCOPE})
+        for result in self.turns:
+            result.dirty, result.unmerged_commits = wip_fields(wip)
+            result.branch = wip.get("branch") or self.branch
+            result.head = wip.get("worker_head") or wip.get("head") or (wip.get("readiness") or {}).get("worker_head", "")
+        return wip
+
+    async def close(self):
+        async with self.lock:
+            await self._close()
+
+    async def _close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if not self.session_id:
+            return
+        try:
+            wip = await self._inspect()
+            if wip.get("status") == "running":
+                await _api("POST", self.path + "/stop", json={"scope": SCOPE})
+                wip = await self._inspect()
+            if not self.keep_branch and clean_wip(wip):
+                await _api("DELETE", self.path, params={"scope": SCOPE})
+                for result in self.turns:
+                    result.kept = False
+        except Exception as error:
+            _workflow.record("cleanup_pending", worker=self.name, error=str(error))
+
+
+def agent(prompt=None, *, model, role="worker", name=None, owned_dirs=None, schema=None,
+          keep_branch=False, timeout=1800, effort=None, repo_path=None, base_branch=None,
+          auto_task_title=None, task_id=None, model_reason=""):
+    title = f"lifecycle=one-shot [workflow {RUN_ID}] {_workflow.request['description']}"
+    spawn = dict(role=role, owned_dirs=owned_dirs or [], effort=effort, repo_path=repo_path or SCOPE,
+                 cwd=repo_path or SCOPE, base_branch=base_branch or "", description=title,
+                 auto_task_title=auto_task_title or ("" if task_id else title), task_id=task_id or "",
+                 model_reason=model_reason)
+    return WorkflowAgent(prompt, model, name, schema, timeout, keep_branch, spawn)
+
+
+async def parallel(items, fn, *, fail_fast=False, max_concurrency=None):
+    if max_concurrency is not None and max_concurrency < 1:
+        raise ValueError("max_concurrency must be positive")
+    slots = asyncio.Semaphore(max_concurrency) if max_concurrency else None
+
+    async def invoke(item):
+        try:
+            if slots:
+                async with slots:
+                    return await fn(item)
+            return await fn(item)
+        except Exception as error:
+            if fail_fast:
+                raise
+            if isinstance(error, WorkflowError) and error.result is not None:
+                return error.result
+            return WorkflowResult(False, error=str(error) or type(error).__name__)
+
+    tasks = [asyncio.create_task(invoke(item)) for item in items]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def pipeline(items, fn):
+    return [await fn(item) for item in items]

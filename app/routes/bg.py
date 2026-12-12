@@ -438,6 +438,8 @@ async def bg_job_create(req: BgJobCreateRequest, request: Request = None):
     target = get_session(session_id) or {}
     run = assignment(scope, session_id, str(target.get("task_id") or ""))
     config = dict(req.config)
+    if "workflow_run_id" in config:
+        return JSONResponse({"error": "reserved workflow job configuration"}, status_code=403)
     from app.antigravity_acp import is_consumer_model
     creator_session_id = ""
     if is_consumer_model(target.get("model")):

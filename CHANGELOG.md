@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Added** native `workflow_run` (V-1491): asynchronous Python workflows with
+  scoped worker access, durable delivery tracking, parallel and multi-turn agents,
+  structured results and cleanup that preserves unfinished Git work.
+
 - **Fixed delivery stalls and stuck Codex sessions** (V-1482). Outbox and mailbox
   writes no longer wait on SQLite writers on the event loop. An idle worker can
   recover from a stale native turn, and mailbox batches wait for turn teardown

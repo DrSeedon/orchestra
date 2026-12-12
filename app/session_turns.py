@@ -533,6 +533,16 @@ class TurnManager:
 
         if getattr(s, "is_root_orchestrator", False) or not s.on_idle:
             return
+        if "workflow_run" in getattr(s, "disabled_tools", ()):
+            from app.db import kv_get
+            from app.workflow_runs import active
+            if run_id := kv_get(f"workflow_child:{s.id}"):
+                try:
+                    active(run_id)
+                except (KeyError, OSError, ValueError):
+                    pass
+                else:
+                    return
         if (getattr(s, "is_orchestrator", False) or getattr(s, "role", "") == "sub-orchestrator") and s._last_turn_ok:
             return
         if s._manually_interrupted:

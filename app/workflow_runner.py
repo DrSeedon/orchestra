@@ -1,0 +1,98 @@
+"""Entrypoint executed by orchestra-runner for one trusted Python workflow."""
+
+import ast
+import asyncio
+import inspect
+import json
+import os
+import signal
+import sys
+import time
+import traceback
+from dataclasses import asdict
+from pathlib import Path
+
+from app import workflow_sdk as sdk
+from app.runner.spool import atomic_write_json
+
+EXPORTS = ("agent", "parallel", "pipeline", "phase", "log", "args", "RUN_ID", "SCOPE", "CWD",
+           "RESULTS_PATH", "WorkflowResult", "WorkflowError", "SchemaValidationError")
+
+
+async def execute(folder):
+    script = folder / "script.py"
+    sys.modules["orchestra_wf"] = sdk
+    namespace = {name: getattr(sdk, name) for name in EXPORTS}
+    namespace.update(__name__="__main__", __file__=str(script))
+    code = compile(script.read_text(encoding="utf-8"), str(script), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    result = eval(code, namespace)
+    if inspect.isawaitable(result):
+        await result
+
+
+def persist(workflow, error, elapsed):
+    request = workflow.request
+    workers = [asdict(worker.turns[-1]) for worker in workflow.agents if worker.turns]
+    for worker in workers:
+        del worker["text"], worker["data"]
+    title = f"Workflow {request['run_id']} {'failed: ' + error if error else 'completed'} ({elapsed:.2f}s)\n"
+    rows = [f"{worker['worker_name']} {'ok' if worker['ok'] else 'failed'} "
+            f"{worker['branch']} {worker['head']} {'kept' if worker['kept'] else 'archived'}"
+            for worker in workers]
+    tail = "\n".join(workflow.logs)
+    location = f"\nFull structured results saved to: {workflow.folder / 'results.json'}\n"
+    table = title[:900] + "\n".join(rows) + "\n"
+    available = 8000 - len(location)
+    budget = max(0, available - len(table))
+    summary = table[:available] + (tail[-budget:] if budget else "") + location
+    output = dict(run_id=request["run_id"], description=request["description"], ok=not error,
+                  error=error, elapsed_s=round(elapsed, 3), phases=workflow.phases, logs=list(workflow.logs),
+                  workers=workers, results=[asdict(result) for result in workflow.results],
+                  output_truncated=workflow.truncated or len(title) > 900 or len(table) + len(tail) > available)
+    atomic_write_json(workflow.folder / "results.json", output)
+    atomic_write_json(workflow.folder / "manifest.json", dict(output, finished=True, complete=not error))
+    return summary
+
+
+async def run(folder):
+    started = time.monotonic()
+    request = json.loads((folder / "request.json").read_text())
+    workflow = sdk.Workflow(folder, request)
+    sdk.configure(workflow)
+    original_tasks = asyncio.all_tasks()
+    main = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, main.cancel)
+    error = None
+    try:
+        os.chdir(sdk.CWD)
+        sys.path.insert(0, sdk.CWD)
+        await execute(folder)
+    except asyncio.CancelledError:
+        error = "cancelled"
+    except BaseException as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        pending = asyncio.all_tasks() - original_tasks
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await workflow.close()
+    return persist(workflow, error, time.monotonic() - started), error
+
+
+def main():
+    folder = Path(sys.argv[1]).resolve()
+    os.environ.pop("LC_CTYPE", None)
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as wakeup, (folder / "stdout.log").open("w") as output:
+        os.dup2(output.fileno(), 1)
+        os.dup2(output.fileno(), 2)
+        summary, error = asyncio.run(run(folder))
+        wakeup.write(summary)
+    return int(error is not None and error != "cancelled")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

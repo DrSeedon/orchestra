@@ -976,6 +976,7 @@ app.mount("/static", VersionedStatic(directory="app/static"), name="static")
 
 from app.routes.tm import router as tm_router
 from app.routes.bg import router as bg_router
+from app.routes import workflows
 from app.routes.sessions import router as sessions_router
 from app.routes.system import router as system_router
 from app.routes.tg import router as tg_router
@@ -988,6 +989,7 @@ from app.routes.owner_activity import router as owner_activity_router
 from app.routes.skillcache import ENDPOINT as SKILLCACHE_ENDPOINT, router as skillcache_router
 app.include_router(tm_router)
 app.include_router(bg_router)
+app.include_router(workflows.router)
 app.include_router(sessions_router)
 app.include_router(system_router)
 app.include_router(tg_router)
@@ -1022,6 +1024,14 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
+        from app.mcp_proof import WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER
+
+        if WORKFLOW_ID_HEADER in request.headers or WORKFLOW_TOKEN_HEADER in request.headers:
+            try:
+                await workflows.authorize(request)
+            except (ValueError, KeyError, TypeError, OSError):
+                return JSONResponse({"error": "workflow_grant_denied"}, status_code=403)
+            return await call_next(request)
         path = request.url.path
         method = request.method
         internal_request = check_internal_token(request.headers.get("authorization", ""))

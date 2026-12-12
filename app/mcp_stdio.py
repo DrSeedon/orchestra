@@ -35,7 +35,7 @@ from app import bg_progress, mcp_skills
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
-from app.tool_scoping import NARROW_TOOL_ROLES, parse_disabled_tools, role_tool_names
+from app.tool_scoping import NARROW_TOOL_ROLES, WORKFLOW_ROLES, parse_disabled_tools, role_tool_names
 from app.tool_output_compactor import TOOL_RESULTS
 
 # Logs go to stderr so they don't pollute the JSON-RPC stdout stream
@@ -296,6 +296,8 @@ class OrchestraMCP(FastMCP):
     @staticmethod
     def _offered_names(names: set[str]) -> set[str]:
         offered = role_tool_names(_tool_names_for_access_mode(names, ACCESS_MODE), ROLE)
+        if ROLE not in WORKFLOW_ROLES:
+            offered.discard("workflow_run")
         if "restart_orchestra" in offered and not _is_orchestra_orchestrator_caller():
             offered.discard("restart_orchestra")
         return offered
@@ -4021,6 +4023,28 @@ async def task_get(par: str, project: str = "") -> str:
     if isinstance(result, dict) and result.get("error"):
         return f"Error: {result['error']}"
     return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+async def workflow_run(description: str, script: str = "", script_path: str = "",
+                       args: dict | str | None = None, cwd: str = "",
+                       timeout_s: int = 3600, max_workers: int = 8) -> dict:
+    """Run Python with top-level await and Orchestra workers. Supply script OR project script_path.
+
+    See skill orchestra-workflow. Returns run_id, bg_job_id and results_path. Parent wakes on
+    completion; cancel with bg_cancel(job_id=bg_job_id). No nested workflows or model fallback.
+    """
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError as error:
+            raise ApiToolError(code="invalid_argument", message="args must be a JSON object") from error
+    if args is not None and not isinstance(args, dict):
+        raise ApiToolError(code="invalid_argument", message="args must be a JSON object")
+    return await _api("POST", "/api/workflows/run", json={
+        "description": description, "script": script, "script_path": script_path,
+        "args": args or {}, "cwd": cwd, "timeout_s": timeout_s, "max_workers": max_workers,
+    })
 
 
 @mcp.tool()
