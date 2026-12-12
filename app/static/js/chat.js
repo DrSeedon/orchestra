@@ -5470,11 +5470,23 @@ function _renderFullToolCall(content, payload, div) {
             if (filePath) div.dataset.filePath = filePath;
             _appendCaption(div, d.caption);
             if (filePath) {
+                const nameWrap = document.createElement('div');
+                nameWrap.style.cssText = 'margin-top:3px;min-width:0;overflow:hidden';
+                const nameEl = typeof _createSendFileNameEl === 'function'
+                    ? _createSendFileNameEl(filePath)
+                    : (() => {
+                        const el = document.createElement('div');
+                        el.className = 'sf-file-name';
+                        el.textContent = fileName;
+                        el.title = filePath;
+                        return el;
+                    })();
+                nameWrap.appendChild(nameEl);
                 const pathEl = document.createElement('div');
-                pathEl.style.cssText = 'font-size:10px;color:var(--ink-ghost);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+                pathEl.style.cssText = 'font-size:10px;color:var(--ink-ghost);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
                 pathEl.textContent = filePath;
                 pathEl.title = filePath;
-                div.appendChild(pathEl);
+                div.append(nameWrap, pathEl);
             }
         } catch {}
     }
@@ -6203,6 +6215,7 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                 btnRow.style.cssText = 'margin-top:4px;display:flex;gap:6px;flex-wrap:wrap';
                 const _fileBtn = (label, onClick) => {
                     const b = document.createElement('button');
+                    b.type = 'button';
                     b.textContent = label;
                     b.style.cssText = 'padding:3px 10px;font-size:11px;border-radius:6px;border:1px solid rgba(99,102,241,0.3);background:rgba(15,23,42,0.95);color:var(--accent-mute);cursor:pointer;transition:all 0.15s;backdrop-filter:blur(8px)';
                     b.onmouseenter = () => { b.style.borderColor = 'rgba(99,102,241,0.6)'; b.style.color = '#c7d2fe'; };
@@ -6213,8 +6226,10 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                 btnRow.appendChild(_fileBtn(T('📥 Download'), () => {
                     window.open(`/api/files/raw?path=${encodeURIComponent(fp)}&download=1`, '_blank');
                 }));
-                if (_SEND_FILE_OPENABLE.test(fp)) {
-                    btnRow.appendChild(_fileBtn(T('🔗 Open'), () => _openSendFile(fp)));
+                if (typeof _isSendFilePreviewable === 'function' ? _isSendFilePreviewable(fp) : _SEND_FILE_OPENABLE.test(fp)) {
+                    btnRow.appendChild(_fileBtn(T('🔗 Open'), () => (
+                        typeof _openSendFilePreview === 'function' ? _openSendFilePreview(fp) : _openSendFile(fp)
+                    )));
                 }
                 lastTool.appendChild(btnRow);
             }
