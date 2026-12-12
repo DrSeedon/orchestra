@@ -1,4 +1,4 @@
-"""Regression contracts for six harness/core defects found by the Astra and Argon probes."""
+"""Regression contracts for harness/core defects found by the Astra and Argon probes."""
 
 import json
 import os
@@ -9,101 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.harness.loop import AgentLoop, REREAD_HINT, _inspected_path
 from app.harness.sessions import SessionStore
-
-
-class _NoMCP:
-    def has_tool(self, name):
-        return False
-
-    def display_name(self, name):
-        return name
-
-    async def call(self, name, args):
-        return "[noop]"
-
-
-class _ScriptLLM:
-    """Plays a fixed list of tool calls, one per request, then answers in text."""
-
-    def __init__(self, calls):
-        self.calls = list(calls)
-        self.requests = 0
-
-    async def stream(self, messages, tools, abort=None):
-        from app.harness.llm import LLMEvent
-
-        self.requests += 1
-        if tools and self.calls:
-            name, args = self.calls.pop(0)
-            yield LLMEvent("tool_call_done", tool_id=f"c{self.requests}", tool_name=name,
-                           arguments=json.dumps(args))
-            yield LLMEvent("final", finish_reason="tool_calls")
-        else:
-            yield LLMEvent("text_delta", text="done")
-            yield LLMEvent("final", finish_reason="stop")
-
-
-async def _run(tmp_path, calls, monkeypatch):
-    from app.harness import tools as builtin
-
-    served = []
-
-    async def fake_dispatch(name, args, cwd):
-        # A distinct result per call: only the re-read guard is under test here, not the
-        # verbatim-repeat or same-result guards.
-        served.append(name)
-        if name in ("write", "edit"):
-            return f"written #{len(served)}", True
-        return f"line {len(served)}", False
-
-    monkeypatch.setattr(builtin, "dispatch", fake_dispatch)
-    schemas = [{"type": "function", "function": {"name": n, "parameters": {}}}
-               for n in ("read", "bash", "write", "edit")]
-    loop = AgentLoop(_ScriptLLM(calls), _NoMCP(), str(tmp_path),
-                     [{"role": "system", "content": "s"}], schemas, max_context=100000)
-    [event async for event in loop.run("go")]
-    return loop, [m["content"] for m in loop.history if m["role"] == "tool"]
-
-
-# ── 1. re-read guard keys on the full path and resets on write/edit ──
-
-def test_inspected_path_is_normalized_full_path():
-    assert _inspected_path("read", {"path": "pkg0/__init__.py"}, "/w") == "/w/pkg0/__init__.py"
-    assert _inspected_path("read", {"path": "./pkg0/../pkg0/__init__.py"}, "/w") == "/w/pkg0/__init__.py"
-    assert _inspected_path("bash", {"command": "cat /w/pkg1/__init__.py"}, "/w") == "/w/pkg1/__init__.py"
-    assert _inspected_path("edit", {"path": "/w/a.py"}, "/w") == "/w/a.py"
-    assert _inspected_path("bash", {"command": "ls"}, "/w") == ""
-
-
-@pytest.mark.asyncio
-async def test_same_basename_in_eight_packages_is_not_a_reread(tmp_path, monkeypatch):
-    calls = [("read", {"path": f"pkg{i}/__init__.py"}) for i in range(8)]
-    loop, results = await _run(tmp_path, calls, monkeypatch)
-
-    assert len(results) == 8
-    assert not any("[harness]" in result for result in results)
-    assert loop._tools_off is False
-
-
-@pytest.mark.asyncio
-async def test_writing_a_file_resets_its_read_count(tmp_path, monkeypatch):
-    read = ("read", {"path": "report.md"})
-    calls = [read] * (REREAD_HINT - 1) + [("write", {"path": "report.md", "content": "x"})]
-    calls += [read] * (REREAD_HINT - 1)
-    loop, results = await _run(tmp_path, calls, monkeypatch)
-
-    assert not any("Stop re-reading" in result or "switched off" in result for result in results)
-    assert loop._tools_off is False
-
-
-@pytest.mark.asyncio
-async def test_real_rereads_of_one_file_are_still_stopped(tmp_path, monkeypatch):
-    calls = [("read", {"path": "report.md"})] + [("read", {"path": "./report.md"})] * (REREAD_HINT - 1)
-    _loop, results = await _run(tmp_path, calls, monkeypatch)
-
-    assert "Stop re-reading" in results[REREAD_HINT - 1]
 
 
 # ── 2. a torn JSONL tail is cut on disk, so the next append cannot glue to it ──

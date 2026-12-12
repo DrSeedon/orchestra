@@ -81,6 +81,21 @@ os.environ.pop("ORCHESTRA_DISABLED_CLAUDE_PROFILES", None)
 os.environ["ORCHESTRA_PROVIDER_ACCOUNTS_FILE"] = str(_CATALOG_SANDBOX / "provider_accounts.json")
 os.environ.pop("ORCHESTRA_DISABLED_PROVIDER_ACCOUNTS", None)
 
+# 2026-12-12: pytest inherited ORCHESTRA_RUNNER_RUNTIMES from live orchestra.service,
+# dialed /run/orchestra-runner/runner.sock, and preempted live controller_generation
+# (breaking bg_create/bg_status across all projects). Strip runner/ACP mux flags and
+# redirect sockets into the sandbox before `app` is imported.
+for _runner_var in (
+    "ORCHESTRA_RUNNER_RUNTIMES",
+    "ORCHESTRA_RUNNER_BG_RUN",
+    "ORCHESTRA_EXTERNAL_ACP_MUX",
+    "ORCHESTRA_HUB_ACP_MUX",
+    "ORCHESTRA_ACP_MUX_SOCKET",
+):
+    os.environ.pop(_runner_var, None)
+os.environ["ORCHESTRA_RUNNER_SOCKET"] = str(_CATALOG_SANDBOX / "runner.sock")
+os.environ["ORCHESTRA_ACP_MUX_SOCKET"] = str(_CATALOG_SANDBOX / "acp-mux.sock")
+
 
 def _sqlite_file_path(database, *, uri=False):
     try:
@@ -132,6 +147,12 @@ def _isolate_production_db(tmp_path):
         # `task repository contains a duplicate identity/reference/request`. Тест обязан
         # работать в своём каталоге; тот, кому нужно боевое, задаёт путь явно.
         guard_patch.setenv("ORCHESTRA_TASK_REPOSITORY", str(tmp_path / "tasks"))
+        guard_patch.delenv("ORCHESTRA_RUNNER_RUNTIMES", raising=False)
+        guard_patch.delenv("ORCHESTRA_RUNNER_BG_RUN", raising=False)
+        guard_patch.delenv("ORCHESTRA_EXTERNAL_ACP_MUX", raising=False)
+        guard_patch.delenv("ORCHESTRA_HUB_ACP_MUX", raising=False)
+        guard_patch.setenv("ORCHESTRA_RUNNER_SOCKET", str(_CATALOG_SANDBOX / "runner.sock"))
+        guard_patch.setenv("ORCHESTRA_ACP_MUX_SOCKET", str(_CATALOG_SANDBOX / "acp-mux.sock"))
         guard_patch.setattr(
             sqlite3,
             "connect",

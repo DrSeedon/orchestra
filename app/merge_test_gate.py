@@ -444,11 +444,16 @@ def run_pytest(
     env = os.environ.copy()
     # Merge-gate runs beside the live Orchestra process.  Its state selectors must never
     # point pytest at the service database/task repository (the latter once consumed a
-    # real task from a test fixture).  Remove them before pytest imports ``app`` and give
-    # every invocation disposable state of its own.  Quota and systemd variables are also
-    # live-process inputs; ordinary tests have their own deterministic fixtures.
+    # real task from a test fixture) or live runner/ACP mux sockets (2026-12-12: pytest
+    # connected to /run/orchestra-runner/runner.sock and preempted controller_generation).
+    # Remove them before pytest imports ``app`` and give every invocation disposable state
+    # of its own.  Quota and systemd variables are also live-process inputs; ordinary tests
+    # have their own deterministic fixtures.
     for name in (
         "ORCHESTRA_DB_PATH", "ORCHESTRA_TASK_REPOSITORY", "ORCHESTRA_TASK_PREFIX",
+        "ORCHESTRA_RUNNER_RUNTIMES", "ORCHESTRA_RUNNER_BG_RUN", "ORCHESTRA_RUNNER_SOCKET",
+        "ORCHESTRA_EXTERNAL_ACP_MUX", "ORCHESTRA_HUB_ACP_MUX",
+        "ORCHESTRA_ACP_MUX_SOCKET", "ORCHESTRA_ACP_OFFLINE",
         "NOTIFY_SOCKET", "SYSTEMD_EXEC_PID", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
         "QUOTA_GATED_LANES", "QUOTA_CURVED_LANES", "QUOTA_HARD_STOP_PCT",
         "QUOTA_LANE_HARD_STOP_PCT", "QUOTA_TOLERANCE_START_PP",
@@ -477,6 +482,9 @@ def run_pytest(
             )
             env["ORCHESTRA_DB_PATH"] = str(Path(isolated) / "orchestra.db")
             env["ORCHESTRA_TASK_REPOSITORY"] = str(Path(isolated) / "tasks")
+            env["ORCHESTRA_RUNNER_SOCKET"] = str(Path(isolated) / "runner.sock")
+            env["ORCHESTRA_ACP_MUX_SOCKET"] = str(Path(isolated) / "acp-mux.sock")
+            env["ORCHESTRA_ACP_OFFLINE"] = "1"
             proc = subprocess.run(
                 argv,
                 cwd=worktree,

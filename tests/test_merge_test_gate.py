@@ -492,16 +492,33 @@ def test_run_pytest_isolates_live_state_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_TASK_REPOSITORY", "/production/tasks")
     monkeypatch.setenv("ORCHESTRA_TASK_PREFIX", "V-")
     monkeypatch.setenv("QUOTA_GATED_LANES", "claude")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_RUNTIMES", "codex,grok,claude")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_BG_RUN", "1")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_SOCKET", "/run/orchestra-runner/runner.sock")
+    monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "1")
+    monkeypatch.setenv("ORCHESTRA_HUB_ACP_MUX", "1")
+    monkeypatch.setenv("ORCHESTRA_ACP_MUX_SOCKET", "/run/orchestra/acp-mux.sock")
+    monkeypatch.setenv("ORCHESTRA_ACP_OFFLINE", "0")
     monkeypatch.setattr(gate, "_git", lambda *_args: None)
     monkeypatch.setattr(gate.subprocess, "run", fake_run)
 
     result = gate.run_pytest(str(tmp_path), ["tests/test_widget.py"])
 
     assert result["status"] == gate.PASSED
+    isolated_dir = Path(seen["ORCHESTRA_DB_PATH"]).parent
     assert seen["ORCHESTRA_DB_PATH"].startswith("/tmp/")
     assert seen["ORCHESTRA_TASK_REPOSITORY"].startswith("/tmp/")
     assert "ORCHESTRA_TASK_PREFIX" not in seen
     assert "QUOTA_GATED_LANES" not in seen
+    assert "ORCHESTRA_RUNNER_RUNTIMES" not in seen
+    assert "ORCHESTRA_RUNNER_BG_RUN" not in seen
+    assert "ORCHESTRA_EXTERNAL_ACP_MUX" not in seen
+    assert "ORCHESTRA_HUB_ACP_MUX" not in seen
+    assert seen["ORCHESTRA_RUNNER_SOCKET"] != "/run/orchestra-runner/runner.sock"
+    assert Path(seen["ORCHESTRA_RUNNER_SOCKET"]) == isolated_dir / "runner.sock"
+    assert seen["ORCHESTRA_ACP_MUX_SOCKET"] != "/run/orchestra/acp-mux.sock"
+    assert Path(seen["ORCHESTRA_ACP_MUX_SOCKET"]) == isolated_dir / "acp-mux.sock"
+    assert seen["ORCHESTRA_ACP_OFFLINE"] == "1"
 
 
 def test_large_mapped_subset_reaches_a_verdict_at_measured_file_costs(monkeypatch):
