@@ -1815,7 +1815,10 @@ function _streamRenderTick() {
     cur.className = 'typing-cursor';
     cur.textContent = '▍';
     lastEl.appendChild(cur);
-    if (wasAtBottom) chat.scrollTo({ top: chat.scrollHeight, behavior: 'smooth' });
+    const canFollow = wasAtBottom
+        && (typeof _chatFollow === 'undefined' || _chatFollow)
+        && (typeof _chatIsDocumentVisible !== 'function' || _chatIsDocumentVisible());
+    if (canFollow) chat.scrollTo({ top: chat.scrollHeight, behavior: 'smooth' });
     else _markChatHasNewBelow();
     if (streamPending) _streamRafId = requestAnimationFrame(_streamRenderTick);
 }
@@ -7248,10 +7251,13 @@ function _t3GetOrCreateGroup(chat, anchor, ts, options) {
     if (typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(group, 'tool', ts);
     const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
     const wasAtBottom = !replaying && !anchor && typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
+    const canFollow = wasAtBottom
+        && (typeof _chatFollow === 'undefined' || _chatFollow)
+        && (typeof _chatIsDocumentVisible !== 'function' || _chatIsDocumentVisible());
     if (insertionPoint) chat.insertBefore(group, insertionPoint);
     else chat.appendChild(group);
-    if (!replaying && !anchor && wasAtBottom && !insertionPoint) chat.scrollTop = chat.scrollHeight;
-    else if (!replaying && !anchor && !wasAtBottom && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
+    if (!replaying && !anchor && canFollow && !insertionPoint) chat.scrollTop = chat.scrollHeight;
+    else if (!replaying && !anchor && !canFollow && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
         _markChatHasNewBelow();
     }
     return group;
@@ -7450,10 +7456,13 @@ function _t3CreateRestartCluster(chat, anchor, ts) {
     const insertionPoint = _t3InsertionPoint(chat, anchor);
     const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
     const wasAtBottom = replaying ? false : _chatAtBottom(chat);
+    const canFollow = wasAtBottom
+        && (typeof _chatFollow === 'undefined' || _chatFollow)
+        && (typeof _chatIsDocumentVisible !== 'function' || _chatIsDocumentVisible());
     if (insertionPoint) chat.insertBefore(cluster, insertionPoint);
     else chat.appendChild(cluster);
-    if (!replaying && !anchor && wasAtBottom && !insertionPoint) chat.scrollTop = chat.scrollHeight;
-    else if (!replaying && !anchor && !wasAtBottom && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
+    if (!replaying && !anchor && canFollow && !insertionPoint) chat.scrollTop = chat.scrollHeight;
+    else if (!replaying && !anchor && !canFollow && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad && typeof _markChatHasNewBelow === 'function') {
         _markChatHasNewBelow();
     }
     return cluster;
@@ -7932,7 +7941,10 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
     if (HIDE_THINKING && isThought) return true;
     const chat = _chatRoot();
     const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
-    const follow = !replaying && typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
+    const follow = !replaying
+        && (typeof _chatFollow === 'undefined' || _chatFollow)
+        && (typeof _chatIsDocumentVisible !== 'function' || _chatIsDocumentVisible())
+        && typeof _chatAtBottom === 'function' && _chatAtBottom(chat);
     const live = type === 'stream' || type === 'thinking_stream';
     let segment = _acpSegments.get(id);
     if (segment && (!segment.node.isConnected || (typeof chat.contains === 'function' && !chat.contains(segment.node)))) {
@@ -8021,7 +8033,14 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         if (type === 'text') addCopyBtn(segment.node, segment.content);
         if (typeof _scheduleChatReadCapture === 'function') _scheduleChatReadCapture();
     }
-    if (follow) chat.scrollTop = chat.scrollHeight;
+    if (follow) {
+        chat.scrollTop = chat.scrollHeight;
+    } else if (!replaying && !anchor && !isThought && typeof scrollAfterLoad !== 'undefined' && !scrollAfterLoad) {
+        if (typeof _markChatHasNewBelow === 'function') _markChatHasNewBelow();
+        else if (typeof _syncChatJumpButton === 'function') _syncChatJumpButton();
+    } else if (!live && !isThought && typeof _syncChatJumpButton === 'function') {
+        _syncChatJumpButton();
+    }
     // Keep only connected recent entries; completed DOM nodes remain in the journal view.
     if (_acpSegments.size > 512) {
         for (const [key, value] of _acpSegments) {
@@ -8106,6 +8125,9 @@ function addChatEntry(type, content, ts, anchor, payload) {
         if (payload && payload.trunc && type !== 'compact_event') _attachTruncNotice(el, payload, type, ts);
         if (anchor) return chat.insertBefore(el, anchor);
         const wasAtBottom = replayingHistory ? false : _chatAtBottom(chat);
+        const canFollow = wasAtBottom
+            && (typeof _chatFollow === 'undefined' || _chatFollow)
+            && (typeof _chatIsDocumentVisible !== 'function' || _chatIsDocumentVisible());
         let inserted;
         const liveInsert = Boolean(insertOptions && insertOptions.live);
         const liveSegment = liveInsert ? null : _firstLiveAcpSegment(chat, insertOptions);
@@ -8118,7 +8140,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         } else {
             inserted = chat.appendChild(el);
         }
-        if (!replayingHistory && !scrollAfterLoad && !wasAtBottom) _markChatHasNewBelow();
+        if (!replayingHistory && !scrollAfterLoad && !canFollow) _markChatHasNewBelow();
         return inserted;
     };
     const _insertAndFollow = (el, afterInsert, insertOptions) => {
@@ -8127,9 +8149,15 @@ function addChatEntry(type, content, ts, anchor, payload) {
             : ((type === 'user_message')
                 ? _chatIsCurrentlyAtBottom(chat)
                 : _chatAtBottom(chat));
+        const canFollow = wasAtBottom
+            && (typeof _chatFollow === 'undefined' || _chatFollow)
+            && (typeof _chatIsDocumentVisible !== 'function' || _chatIsDocumentVisible());
         const inserted = _insert(el, insertOptions);
         if (afterInsert) afterInsert(inserted);
-        if (!replayingHistory && !anchor && !_insertedBeforeStream && wasAtBottom) chat.scrollTop = chat.scrollHeight;
+        if (!replayingHistory && !anchor && !_insertedBeforeStream && canFollow) {
+            chat.scrollTop = chat.scrollHeight;
+            if (typeof _scheduleChatReadCapture === 'function') _scheduleChatReadCapture();
+        }
         return inserted;
     };
 
@@ -8406,11 +8434,13 @@ function addChatEntry(type, content, ts, anchor, payload) {
             _stampChatLogNode(streamBubble, payload);
             _completeStreamBubble(content, ts);
             _scheduleChatReadCapture();
+            if (typeof _syncChatJumpButton === 'function') _syncChatJumpButton();
             return;
         }
         if (content && content === _lastFinalizedStreamText && !(payload && payload.id != null)) {
             _lastFinalizedStreamText = '';
             _scheduleChatReadCapture();
+            if (typeof _syncChatJumpButton === 'function') _syncChatJumpButton();
             return;
         }
         _lastFinalizedStreamText = '';

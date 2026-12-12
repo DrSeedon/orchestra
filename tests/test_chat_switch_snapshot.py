@@ -292,14 +292,16 @@ def test_snapshot_pins_newest_and_tracks_real_group_in_minimap(dashboard_browser
                 gap:chat.scrollHeight-chat.clientHeight-chat.scrollTop,
                 firstUnread: Number(chat.querySelector('.chat-unread-divider').nextElementSibling.dataset.chatLogId),
                 jumpHidden:$('#chat-jump-latest').classList.contains('hidden'),
+                unreadBadge: Number($('#chat-jump-latest').dataset.unreadCount || 0),
                 groups:chat.querySelectorAll('.t3-activity-group').length,
                 groupMarker:group._chatTimelineMarker?.classList.contains('is-tool'),
                 markers:$('#chat-timeline-track').querySelectorAll('.chat-timeline-marker').length,
                 entries:chat.querySelectorAll(':scope > [data-chat-nav-kind]').length,
             };
         }""")
-        assert state["overflow"] and state["gap"] <= 2 and state["jumpHidden"]
+        assert state["overflow"] and state["gap"] > 2 and not state["jumpHidden"]
         assert state["firstUnread"] == 9015
+        assert state["unreadBadge"] > 0
         assert state["groups"] == 12 and state["groupMarker"]
         assert state["markers"] == state["entries"]
     finally:

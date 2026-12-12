@@ -49,12 +49,25 @@ let drafts = {};
 
 const _CHAT_BOTTOM_GAP = 80;
 const _CHAT_READ_RECEIPTS_KEY = 'orchestraChatReadReceipts';
+const _CHAT_READ_RECEIPTS_MAX = 250;
 let _pendingChatRestore = null;
 let _chatHasNewBelow = false;
 let _chatReadCaptureRaf = null;
+let _chatDocumentWasVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+let _chatUserScrolledSinceLoad = false;
+
+function _chatIsDocumentVisible() {
+    return typeof document === 'undefined' || document.visibilityState === 'visible';
+}
 
 function _chatPositionKey(scope = currentScope, agent = selectedAgent) {
     return scope && agent ? `${scope}\u0000${agent}` : '';
+}
+
+function _chatNodeLogId(node) {
+    const raw = node?.dataset?.chatLogId ?? node?.dataset?.logId;
+    const id = Number(raw);
+    return Number.isFinite(id) && id > 0 ? id : null;
 }
 
 // Чтение scrollHeight/scrollTop/clientHeight заставляет браузер посчитать раскладку
@@ -71,27 +84,66 @@ function _chatAtBottom(chat = $('#chat')) {
 }
 
 function _chatReadReceipts() {
+    const merged = {};
     try {
-        const receipts = JSON.parse(sessionStorage.getItem(_CHAT_READ_RECEIPTS_KEY) || '{}');
-        return receipts && typeof receipts === 'object' && !Array.isArray(receipts) ? receipts : {};
+        const legacyRaw = typeof sessionStorage !== 'undefined'
+            ? sessionStorage.getItem(_CHAT_READ_RECEIPTS_KEY)
+            : null;
+        if (legacyRaw) {
+            const legacy = JSON.parse(legacyRaw);
+            if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
+                for (const [k, v] of Object.entries(legacy)) {
+                    const id = Number(v);
+                    if (k && Number.isFinite(id) && id > 0) merged[k] = id;
+                }
+            }
+        }
+    } catch {}
+    try {
+        const raw = typeof localStorage !== 'undefined'
+            ? localStorage.getItem(_CHAT_READ_RECEIPTS_KEY)
+            : null;
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                for (const [k, v] of Object.entries(parsed)) {
+                    const id = Number(v);
+                    if (k && Number.isFinite(id) && id > 0) {
+                        merged[k] = Math.max(Number(merged[k]) || 0, id);
+                    }
+                }
+            }
+        }
     } catch (e) {
         console.warn('Chat read receipts unavailable:', e.name, e.message);
-        return {};
     }
+    return merged;
 }
 
 function _chatReadReceipt(key) {
+    if (!key) return null;
     const id = Number(_chatReadReceipts()[key]);
     return Number.isFinite(id) && id > 0 ? id : null;
 }
 
 function _saveChatReadReceipt(key, id) {
-    if (!key || !Number.isFinite(id) || id <= 0) return;
+    const numId = Number(id);
+    if (!key || !Number.isFinite(numId) || numId <= 0) return;
     try {
         const receipts = _chatReadReceipts();
-        if (Number(receipts[key]) >= id) return;
-        receipts[key] = id;
-        sessionStorage.setItem(_CHAT_READ_RECEIPTS_KEY, JSON.stringify(receipts));
+        if (Number(receipts[key]) >= numId) return;
+        // Bounded LRU map in localStorage (0 IndexedDB history mirrors).
+        delete receipts[key];
+        receipts[key] = numId;
+        const keys = Object.keys(receipts);
+        if (keys.length > _CHAT_READ_RECEIPTS_MAX) {
+            for (const oldKey of keys.slice(0, keys.length - _CHAT_READ_RECEIPTS_MAX)) {
+                delete receipts[oldKey];
+            }
+        }
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(_CHAT_READ_RECEIPTS_KEY, JSON.stringify(receipts));
+        }
     } catch (e) {
         console.warn('Chat read receipt save failed:', e.name, e.message);
     }
@@ -327,27 +379,98 @@ function _attachTruncNotice(node, row, type, ts) {
     node.appendChild(notice);
 }
 
-function _captureChatReadFrontier() {
-    if (scrollAfterLoad) return;
+function _chatStampedNodes(chat = $('#chat')) {
+    if (!chat) return [];
+    const checkLayout = chat.clientHeight > 0 && chat.clientWidth > 0;
+    const nodes = [];
+    for (const node of chat.children) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        if (!_chatNodeLogId(node)) continue;
+        if (node.hidden || node.classList.contains('hidden')) continue;
+        if (node.classList.contains('chat-unread-divider')) continue;
+        if (node.style && node.style.display === 'none') continue;
+        if (node.dataset?.t3ActivityGroup === '1' || node.dataset?.t3RestartCluster === '1') continue;
+        if (checkLayout) {
+            const rect = node.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+        }
+        nodes.push(node);
+    }
+    return nodes;
+}
+
+function _prevVisibleChatNode(el) {
+    let cur = el?.previousElementSibling || null;
+    while (cur) {
+        if (_chatNodeLogId(cur)
+            && !cur.hidden
+            && !cur.classList.contains('hidden')
+            && !cur.classList.contains('chat-unread-divider')
+            && (!cur.style || cur.style.display !== 'none')
+            && cur.dataset?.t3ActivityGroup !== '1'
+            && cur.dataset?.t3RestartCluster !== '1') {
+            const rect = cur.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return cur;
+        }
+        cur = cur.previousElementSibling;
+    }
+    return null;
+}
+
+function _captureChatReadFrontier(options = {}) {
+    if (scrollAfterLoad || _pendingChatRestore) return;
+    const forceWhenHiding = Boolean(options && options.forceWhenHiding);
+    if (!_chatIsDocumentVisible() && !(forceWhenHiding && _chatDocumentWasVisible)) return;
     const chat = $('#chat');
     const key = _chatPositionKey();
     if (!chat || !key) return;
     const bounds = chat.getBoundingClientRect();
+    if (bounds.height <= 0 || bounds.width <= 0) return;
+    const trulyAtBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 4;
     let lastVisibleId = null;
-    for (const node of chat.querySelectorAll(':scope > [data-chat-log-id]')) {
+    let lastStampedId = null;
+    for (const node of _chatStampedNodes(chat)) {
+        const id = _chatNodeLogId(node);
+        if (!id) continue;
+        lastStampedId = Math.max(lastStampedId || 0, id);
         const rect = node.getBoundingClientRect();
         if (rect.top < bounds.bottom - 1 && rect.bottom > bounds.top + 1) {
-            lastVisibleId = Math.max(lastVisibleId || 0, Number(node.dataset.chatLogId));
+            lastVisibleId = Math.max(lastVisibleId || 0, id);
         }
+    }
+    if (trulyAtBottom && lastStampedId) {
+        lastVisibleId = Math.max(lastVisibleId || 0, lastStampedId);
     }
     if (lastVisibleId) _saveChatReadReceipt(key, lastVisibleId);
 }
 
+function _countUnreadBelowViewport(chat = $('#chat')) {
+    if (!chat || chat.scrollHeight <= chat.clientHeight + 1) return 0;
+    if (chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2) return 0;
+    const key = _chatPositionKey();
+    const lastRead = key ? _chatReadReceipt(key) : null;
+    if (lastRead === null) return 0;
+    const bounds = chat.getBoundingClientRect();
+    if (bounds.height <= 0 || bounds.width <= 0) return 0;
+    let count = 0;
+    for (const node of _chatStampedNodes(chat)) {
+        const id = _chatNodeLogId(node);
+        if (!id || id <= lastRead) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.top >= bounds.bottom - 1) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
 function _scheduleChatReadCapture() {
+    if (!_chatIsDocumentVisible()) return;
     if (_chatReadCaptureRaf) cancelAnimationFrame(_chatReadCaptureRaf);
     _chatReadCaptureRaf = requestAnimationFrame(() => {
         _chatReadCaptureRaf = null;
         _captureChatReadFrontier();
+        _syncChatJumpButton();
     });
 }
 
@@ -355,20 +478,50 @@ function _syncChatJumpButton() {
     const chat = $('#chat');
     const button = $('#chat-jump-latest');
     if (!chat || !button) return;
-    if (chat.scrollHeight <= chat.clientHeight + 1 || _chatAtBottom(chat)) {
+    const unreadBelow = _countUnreadBelowViewport(chat);
+    if (chat.scrollHeight <= chat.clientHeight + 1 || (unreadBelow === 0 && _chatAtBottom(chat))) {
         _chatHasNewBelow = false;
         button.classList.add('hidden');
+        button.classList.remove('has-unread');
+        button.dataset.unreadCount = '0';
         return;
     }
-    button.textContent = _chatHasNewBelow ? T('↓ New below') : T('↓ Jump to bottom');
-    button.title = _chatHasNewBelow
-        ? T('New messages below — jump to bottom')
-        : T('Jump to chat bottom');
+    if (unreadBelow > 0) {
+        _chatHasNewBelow = true;
+        button.classList.add('has-unread');
+        button.dataset.unreadCount = String(unreadBelow);
+        const label = document.createElement('span');
+        label.className = 'chat-jump-label';
+        label.textContent = T('↓ New below');
+        const badge = document.createElement('span');
+        badge.className = 'chat-jump-badge';
+        badge.textContent = String(unreadBelow);
+        button.replaceChildren(label, badge);
+        const title = T('{count} unread messages below — jump to bottom', {count: unreadBelow});
+        button.title = title;
+        button.setAttribute('aria-label', title);
+    } else if (_chatHasNewBelow) {
+        button.classList.add('has-unread');
+        button.dataset.unreadCount = '0';
+        button.textContent = T('↓ New below');
+        const title = T('New messages below — jump to bottom');
+        button.title = title;
+        button.setAttribute('aria-label', title);
+    } else {
+        button.classList.remove('has-unread');
+        button.dataset.unreadCount = '0';
+        button.textContent = T('↓ Jump to bottom');
+        const title = T('Jump to chat bottom');
+        button.title = title;
+        button.setAttribute('aria-label', title);
+    }
     button.classList.remove('hidden');
 }
 
 function _markChatHasNewBelow() {
-    if (scrollAfterLoad || _chatAtBottom()) return;
+    const chat = $('#chat');
+    if (scrollAfterLoad) return;
+    if (_chatIsDocumentVisible() && _chatAtBottom(chat) && _countUnreadBelowViewport(chat) === 0) return;
     _chatHasNewBelow = true;
     _syncChatJumpButton();
 }
@@ -409,21 +562,28 @@ function _collapseLoadedArchiveAtBottom(chat) {
     _trimChatNodes(chat);
 }
 function _keepPinnedIfFollowing() {
-    if (!_chatFollow || _followPinRaf) return;
+    if (!_chatFollow || _followPinRaf || !_chatIsDocumentVisible()) return;
     _followPinRaf = requestAnimationFrame(() => {
         _followPinRaf = null;
         const chat = $('#chat');
-        if (_chatFollow && chat) _pinChatBottom(chat);
+        if (_chatFollow && _chatIsDocumentVisible() && chat) _pinChatBottom(chat);
     });
 }
 
 function _scrollChatToBottom(behavior = 'auto') {
     const chat = $('#chat');
     if (!chat) return;
+    _chatUserScrolledSinceLoad = true;
     _chatHasNewBelow = false;
     _chatFollow = true;
     _collapseLoadedArchiveAtBottom(chat);
-    chat.scrollTo({top: chat.scrollHeight, behavior});
+    if (behavior === 'auto') {
+        chat.scrollTop = chat.scrollHeight;
+        _atBottomCache = null;
+        _captureChatReadFrontier();
+    } else {
+        chat.scrollTo({top: chat.scrollHeight, behavior});
+    }
     _syncChatJumpButton();
 }
 
@@ -983,38 +1143,88 @@ function initChatTimeline() {
     $('#chat-final-next')?.addEventListener('click', () => _jumpChatTimelineKind('is-final', 1));
 }
 
-function _prepareChatAnchorRestore(hasUnread) {
+function _prepareChatAnchorRestore(enable = true) {
     clearTimeout(window._scrollResetTimer);
+    if (_chatReadCaptureRaf) {
+        cancelAnimationFrame(_chatReadCaptureRaf);
+        _chatReadCaptureRaf = null;
+    }
+    _chatUserScrolledSinceLoad = false;
     const key = _chatPositionKey();
-    const afterId = hasUnread ? _chatReadReceipt(key) : null;
+    const afterId = enable ? _chatReadReceipt(key) : null;
     _pendingChatRestore = afterId ? {key, afterId} : null;
     _chatHasNewBelow = false;
-    $('#chat-jump-latest')?.classList.add('hidden');
+    const button = $('#chat-jump-latest');
+    if (button) {
+        button.classList.add('hidden');
+        button.classList.remove('has-unread');
+        button.dataset.unreadCount = '0';
+    }
+}
+
+function _scrollToUnreadDivider(chat, divider, prevReadNode, olderThanWindow) {
+    if (!chat || !divider) return;
+    const maxScroll = Math.max(0, chat.scrollHeight - chat.clientHeight);
+    if (olderThanWindow) {
+        chat.scrollTop = 0;
+        return;
+    }
+    const chatRect = chat.getBoundingClientRect();
+    const dividerTop = divider.getBoundingClientRect().top - chatRect.top + chat.scrollTop;
+    let contextAbove = 12;
+    if (prevReadNode) {
+        const prevHeight = prevReadNode.getBoundingClientRect().height;
+        const maxPeek = Math.max(40, Math.floor(chat.clientHeight * 0.35));
+        contextAbove = Math.min(Math.max(prevHeight + 8, 12), maxPeek);
+    }
+    const target = Math.max(0, Math.min(maxScroll, Math.round(dividerTop - contextAbove)));
+    chat.scrollTop = target;
 }
 
 function _restoreChatAnchor(key) {
-    if (!key || key !== _pendingChatRestore?.key || key !== _chatPositionKey()) return;
-    const {afterId} = _pendingChatRestore;
-    _pendingChatRestore = null;
+    if (!key || key !== _chatPositionKey()) return false;
     const chat = $('#chat');
-    if (!chat) return;
-    const firstUnread = [...chat.querySelectorAll(':scope > [data-chat-log-id]')]
-        .find(node => Number(node.dataset.chatLogId) > afterId);
-    if (!firstUnread) {
-        _scrollChatToBottom();
-        return;
+    if (!chat) return false;
+    const pending = _pendingChatRestore && _pendingChatRestore.key === key ? _pendingChatRestore : null;
+    if (!pending) return false;
+    _pendingChatRestore = null;
+    chat.querySelectorAll(':scope > .chat-unread-divider').forEach(node => node.remove());
+    const {afterId} = pending;
+    const nodes = _chatStampedNodes(chat);
+    const firstUnreadIndex = nodes.findIndex(node => (_chatNodeLogId(node) || 0) > afterId);
+    if (firstUnreadIndex === -1) {
+        _scrollChatToBottom('auto');
+        scrollAfterLoad = false;
+        _captureChatReadFrontier();
+        return false;
     }
+    const firstUnread = nodes[firstUnreadIndex];
+    const earliestNodeId = _chatNodeLogId(nodes[0]);
+    const loadedFirstId = typeof chatLogs !== 'undefined' ? chatLogs[selectedAgent]?.firstId : null;
+    const olderThanWindow = firstUnreadIndex === 0
+        && earliestNodeId !== null
+        && afterId < earliestNodeId
+        && (loadedFirstId == null || afterId < loadedFirstId);
     const divider = document.createElement('div');
     divider.className = 'chat-unread-divider';
-    divider.textContent = T('Unread');
+    divider.setAttribute('role', 'separator');
+    if (olderThanWindow) {
+        divider.dataset.olderThanWindow = '1';
+        divider.textContent = T('Unread messages (above loaded window)');
+    } else {
+        divider.textContent = T('Unread messages');
+    }
     chat.insertBefore(divider, firstUnread);
-    // Разделитель — МЕТКА для того, кто листает вверх, а не цель прыжка. Прыжок к нему
-    // открывал чат на сообщениях многодневной давности, и свежие «дорисовывались ниже»
-    // (жалоба юзера 21.08). Открываем внизу, у последнего сообщения; кнопка «вниз»
-    // при этом не нужна — ниже ничего не осталось.
-    _scrollChatToBottom();
-    _chatHasNewBelow = false;
+    const prevReadNode = firstUnreadIndex > 0 ? nodes[firstUnreadIndex - 1] : null;
+    _scrollToUnreadDivider(chat, divider, prevReadNode, olderThanWindow);
+    _atBottomCache = null;
+    scrollAfterLoad = false;
+    const unreadBelow = _countUnreadBelowViewport(chat);
+    _chatFollow = unreadBelow === 0 && _chatAtBottom(chat);
+    _chatHasNewBelow = unreadBelow > 0;
     _syncChatJumpButton();
+    if (_chatIsDocumentVisible()) _scheduleChatReadCapture();
+    return true;
 }
 
 function _scheduleChatInitialSettle() {
@@ -1023,7 +1233,10 @@ function _scheduleChatInitialSettle() {
     window._scrollResetTimer = setTimeout(() => {
         if (key !== _chatPositionKey()) return;
         scrollAfterLoad = false;
-        _restoreChatAnchor(key);
+        const restored = _restoreChatAnchor(key);
+        if (!restored && _chatIsDocumentVisible()) {
+            _captureChatReadFrontier();
+        }
         _syncChatJumpButton();
     }, 500);
 }
@@ -1053,7 +1266,7 @@ function initChatPositionMemory() {
         // в любом случае.
         if (_userScrolled) {
             _userScrolled = false;
-            _chatFollow = _chatAtBottom(chat);
+            _chatFollow = _chatAtBottom(chat) && _countUnreadBelowViewport(chat) === 0;
             _collapseLoadedArchiveAtBottom(chat);
         }
         _syncChatJumpButton();
@@ -1065,11 +1278,12 @@ function initChatPositionMemory() {
     for (const type of ['wheel', 'touchmove', 'touchend', 'keydown', 'pointerdown', 'pointerup']) {
         chat.addEventListener(type, () => {
             _userScrolled = true;
+            _chatUserScrolledSinceLoad = true;
             // pointerup/touchend приходят ПОСЛЕ последнего scroll — пересчитываем сразу,
             // иначе состояние осталось бы от середины жеста.
             if (type === 'pointerup' || type === 'touchend') {
                 _userScrolled = false;
-                _chatFollow = _chatAtBottom(chat);
+                _chatFollow = _chatAtBottom(chat) && _countUnreadBelowViewport(chat) === 0;
                 _collapseLoadedArchiveAtBottom(chat);
                 _syncChatJumpButton();
             }
@@ -1082,9 +1296,28 @@ function initChatPositionMemory() {
     // регрессия #59, а вторая половина той же задачи).
     new MutationObserver(_keepPinnedIfFollowing)
         .observe(chat, {childList: true, subtree: true, characterData: true});
+    if (typeof ResizeObserver === 'function') {
+        new ResizeObserver(() => {
+            _atBottomCache = null;
+            if (_chatFollow && _chatIsDocumentVisible()) _keepPinnedIfFollowing();
+            _syncChatJumpButton();
+        }).observe(chat);
+    }
     // Событие load не всплывает — отсюда capture.
     chat.addEventListener('load', _keepPinnedIfFollowing, true);
     button.addEventListener('click', () => _scrollChatToBottom('smooth'));
+    document.addEventListener('visibilitychange', () => {
+        if (_chatIsDocumentVisible()) {
+            _chatDocumentWasVisible = true;
+            _scheduleChatReadCapture();
+            _syncChatJumpButton();
+        } else {
+            _captureChatReadFrontier({forceWhenHiding: true});
+            _chatDocumentWasVisible = false;
+        }
+    });
+    window.addEventListener('beforeunload', () => _captureChatReadFrontier({forceWhenHiding: true}));
+    window.addEventListener('pagehide', () => _captureChatReadFrontier({forceWhenHiding: true}));
 }
 
 window.compactMode = localStorage.getItem('compactToolMode') === 'true';
@@ -1389,10 +1622,11 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         syncCompactButton();
         compactBtn.addEventListener('click', () => {
+            _captureChatReadFrontier();
             window.compactMode = !window.compactMode;
             localStorage.setItem('compactToolMode', window.compactMode);
             syncCompactButton();
-            _prepareChatAnchorRestore(false);
+            _prepareChatAnchorRestore(true);
             _showChatFor(selectedAgent, currentScope);  // перерисовать всё в новом режиме
         });
     }
@@ -1540,6 +1774,7 @@ function _onForeignSession(agent, realId) {
     if (eventSource) { eventSource.close(); eventSource = null; }
     _sessionIds[_chatPositionKey(currentScope, agent)] = realId;
     _chatSessionId = realId;
+    _prepareChatAnchorRestore(true);
     _showChatFor(agent, currentScope);
 }
 
@@ -1603,6 +1838,9 @@ function connectSSE(fromHistoryLoad) {
                     [...localMessages].some(m => l.content.endsWith(m)) ||
                     [...localMessages].some(m => l.content.includes(m));
                 if (isLocal) {
+                    const localBubble = (typeof _finalizedBubble !== 'undefined' && _finalizedBubble)
+                        || (typeof pendingBubble !== 'undefined' && pendingBubble);
+                    if (localBubble) _stampChatLogNode(localBubble, l);
                     for (const m of localMessages) {
                         if (l.content === m || l.content.endsWith(m) || l.content.includes(m)) {
                             localMessages.delete(m);
@@ -1628,12 +1866,16 @@ function connectSSE(fromHistoryLoad) {
                     chatLogs[selectedAgent].firstId = l.id;
                 }
             }
-            // Следуем за новыми сообщениями ТОЛЬКО если юзер внизу — правило одно для
-            // всех путей вставки. Раньше здесь стоял безусловный прыжок под флагом
-            // scrollAfterLoad, а _scheduleChatInitialSettle перевзводил его таймер на
-            // КАЖДОМ сообщении: у болтливого агента флаг не сбрасывался никогда, и чат
-            // утаскивало вниз, даже когда юзер читал в 11 632 px от низа (замер #59).
-            if (_chatAtBottom()) $('#chat').scrollTop = $('#chat').scrollHeight;
+            _atBottomCache = null;
+            // Следуем за новыми сообщениями ТОЛЬКО если юзер внизу, вкладка видима и
+            // автоследование включено. Иначе не утаскиваем скролл и обновляем счётчик непрочитанных.
+            if (_chatFollow && _chatIsDocumentVisible() && _chatAtBottom()) {
+                $('#chat').scrollTop = $('#chat').scrollHeight;
+                _scheduleChatReadCapture();
+            } else {
+                if (Number.isFinite(l.id)) _markChatHasNewBelow();
+                else _syncChatJumpButton();
+            }
             if (scrollAfterLoad) _scheduleChatInitialSettle();
         } catch (e) { console.warn('SSE parse:', e); }
     };
@@ -3717,9 +3959,18 @@ function _renderHistory(agent, rows) {
         if (activeOrch) _recordScopeSeen(currentScope, activeOrch, meta.lastId);
     }
     updateLoadMoreBtn();
-    if (chat) chat.scrollTop = chat.scrollHeight;
+    const posKey = _chatPositionKey();
+    const restoredUnread = posKey ? _restoreChatAnchor(posKey) : false;
+    if (!restoredUnread) {
+        _chatFollow = true;
+        _chatHasNewBelow = false;
+        if (chat) chat.scrollTop = chat.scrollHeight;
+        _atBottomCache = null;
+        scrollAfterLoad = false;
+        if (_chatIsDocumentVisible()) _scheduleChatReadCapture();
+        _syncChatJumpButton();
+    }
     _scheduleChatInitialSettle();
-    _syncChatJumpButton();
 }
 
 function _afterPaint(fn) {
@@ -3835,8 +4086,26 @@ async function _showChatFor(name, scope) {
         _chatLoading = false;
         connectSSE(true);
         _afterPaint(() => {
-            if (_chatLoadIsCurrent(generation, name, scope) && _chatAtBottom()) {
-                $('#chat').scrollTop = $('#chat').scrollHeight;
+            if (!_chatLoadIsCurrent(generation, name, scope)) return;
+            const chatEl = $('#chat');
+            const divider = chatEl?.querySelector(':scope > .chat-unread-divider');
+            if (divider && !_chatFollow) {
+                if (!_chatUserScrolledSinceLoad) {
+                    _scrollToUnreadDivider(
+                        chatEl,
+                        divider,
+                        _prevVisibleChatNode(divider),
+                        divider.dataset.olderThanWindow === '1',
+                    );
+                    _atBottomCache = null;
+                }
+                if (_chatIsDocumentVisible()) _captureChatReadFrontier();
+                _syncChatJumpButton();
+            } else if (_chatFollow && _chatIsDocumentVisible() && _chatAtBottom(chatEl)) {
+                chatEl.scrollTop = chatEl.scrollHeight;
+                _atBottomCache = null;
+                _captureChatReadFrontier();
+                _syncChatJumpButton();
             }
         });
         return true;
@@ -3863,7 +4132,7 @@ async function onOrchestratorChange() {
     currentScope = picker.value || null;
     // V-621: чипы тегов другого оркестратора не должны пережить переключение scope.
     _taskTagFilter.clear();
-    const restoreUnreadAnchor = _unreadTabs.delete(currentScope);
+    _unreadTabs.delete(currentScope);
     _saveUnreadScopes();
     _recordScopeSeen(currentScope, orchData.find(o => o.scope === currentScope) || null);
     chatLogs = {};
@@ -3877,7 +4146,7 @@ async function onOrchestratorChange() {
     resetCompactEventCards();
     $('#chat').replaceChildren();
     $('#agent-list')?.replaceChildren();
-    _prepareChatAnchorRestore(restoreUnreadAnchor);
+    _prepareChatAnchorRestore(true);
     // Dispatch the primary GET before presence, sidebar work and optional panels.
     _showChatFor(selectedAgent, currentScope);
     window.OrchestraOwnerActivity?.setScope(currentScope);
@@ -3906,7 +4175,7 @@ async function selectAgent(name) {
     _showChatDropError('');
     resetCompactEventCards();
     $('#chat').replaceChildren();
-    _prepareChatAnchorRestore(false);
+    _prepareChatAnchorRestore(true);
     const history = _showChatFor(name, currentScope);
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateInputState();

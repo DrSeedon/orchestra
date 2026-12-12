@@ -53,7 +53,10 @@ window.Connection = (() => {
         const agent = typeof selectedAgent === 'string' && selectedAgent;
         const historyPath = agent && `/api/sessions/${encodeURIComponent(agent)}/logs`;
         const failedHistory = historyPath && state.failures.has(historyPath);
-        if (failedHistory && !_chatLoading) tasks.push(_showChatFor(agent, currentScope));
+        if (failedHistory && !_chatLoading) {
+            if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
+            tasks.push(_showChatFor(agent, currentScope));
+        }
         if (
             state.stale.has('sessions')
             || state.failures.has('/api/stats')
@@ -601,9 +604,13 @@ window.Connection = (() => {
             // must not prevent the other surfaces from recovering.
             const refreshes = [
                 ['chat', () => {
+                    if (typeof _captureChatReadFrontier === 'function') _captureChatReadFrontier();
                     resetChatTransientState();
-                    return selectedAgent && currentScope
-                        ? _showChatFor(selectedAgent, currentScope) : null;
+                    if (selectedAgent && currentScope) {
+                        if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
+                        return _showChatFor(selectedAgent, currentScope);
+                    }
+                    return null;
                 }],
                 ['sessions', () => refreshSessions({force: true})],
                 ['restart_pending', () => typeof checkPendingRestart === 'function' ? checkPendingRestart() : null],
