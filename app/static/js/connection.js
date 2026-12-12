@@ -489,6 +489,8 @@ window.Connection = (() => {
     }
 
     function observe(response, url = '') {
+        if ((response?.status === 401 || (response?.redirected && pathOf(response.url).endsWith('/login')))
+            && typeof _resetChatAuth === 'function') _resetChatAuth(new Error('401: Unauthorized'));
         const header = name => response?.headers?.get?.(name) || '';
         const restarting = header('X-Orchestra-Restarting');
         const generation = header('X-Orchestra-Generation');

@@ -2417,7 +2417,7 @@ let _streamDeferredFinal = null;
 // a second identical `text` must not paint a second bubble.
 let _lastFinalizedStreamText = '';
 let _lastFinalizedStreamHasLogId = false;
-const _renderedLogIds = new Set();
+let _renderedLogIds = new Set();
 let _streamPacer = new LivePacer();  // paces bursty upstream text (live-activity.js)
 const _RICH_BADGES = {
     ok: 'ok', green: 'ok', err: 'err', red: 'err', warn: 'warn', amber: 'warn',
@@ -3272,7 +3272,7 @@ const HIDE_THINKING = document.body.dataset.hideThinking === 'true';
 
 // SDK stream events can beat TaskStarted by a few milliseconds. Buffer those
 // lines by parent tool id, then move them into the task-id card once it exists.
-const _pendingSubagentLogs = new Map();
+let _pendingSubagentLogs = new Map();
 function appendSubagentLog(subId, evType, content, payload) {
     if (HIDE_THINKING && (evType === 'thinking' || evType === 'thinking_stream')) return;
     const chat = $('#chat');
@@ -3400,11 +3400,37 @@ function _resetChatFrameState() {
     if (typeof _renderedLogIds !== 'undefined') _renderedLogIds.clear();
     if (typeof _acpSegments !== 'undefined') _acpSegments.clear();
     if (typeof _pendingAcpToolInputs !== 'undefined') _pendingAcpToolInputs.clear();
+    if (typeof _pendingSubagentLogs !== 'undefined') _pendingSubagentLogs.clear();
     if (typeof _t3LazyToolsById !== 'undefined') _t3LazyToolsById.clear();
     if (typeof _t3LazyToolList !== 'undefined') _t3LazyToolList.length = 0;
     _t3ToolTargetOverride = null;
     _resetCodexActivityState();
     resetCompactEventCards();
+}
+
+function _suspendChatIndices() {
+    const indices = {
+        logIds: _renderedLogIds, segments: _acpSegments, tools: _t3LazyToolsById,
+        lazy: _t3LazyToolList, compact: _compactEventCards, subagents: _pendingSubagentLogs,
+        diff: _codexTurnDiffBubble,
+    };
+    _renderedLogIds = new Set();
+    _acpSegments = new Map();
+    _t3LazyToolsById = new Map();
+    _t3LazyToolList = [];
+    _compactEventCards = new Map();
+    _pendingSubagentLogs = new Map();
+    return indices;
+}
+
+function _resumeChatIndices(indices) {
+    _renderedLogIds = indices.logIds;
+    _acpSegments = indices.segments;
+    _t3LazyToolsById = indices.tools;
+    _t3LazyToolList = indices.lazy;
+    _compactEventCards = indices.compact;
+    _pendingSubagentLogs = indices.subagents;
+    _codexTurnDiffBubble = indices.diff;
 }
 
 function _removeCodexThinkingLive(activity, itemId = '', beforeNode = null) {
@@ -4668,6 +4694,7 @@ function _startSubagentClock(element, ts) {
     if (Date.now() - base > _SA_CLOCK_MAX_AGE_MS) return;
     const clock = document.createElement('span');
     clock.className = 'sa-clock';
+    clock._clockOwner = element;
     clock.style.cssText = 'margin-left:6px;color:var(--accent-violet);font-size:10px;font-variant-numeric:tabular-nums';
     (element.firstElementChild || element).appendChild(clock);
     const tick = () => {
@@ -4681,7 +4708,7 @@ function _startSubagentClock(element, ts) {
         }
         // A foreground Bash call runs as a task too: its own timeout bounds the task.
         const callId = element.dataset.saToolUseId;
-        const call = callId ? document.querySelector(`[data-tool-use-id="${CSS.escape(callId)}"]`) : null;
+        const call = callId ? $('#chat')?.querySelector(`[data-tool-use-id="${CSS.escape(callId)}"]`) : null;
         const timeoutMs = Number(call?.dataset.toolTimeoutMs || 0);
         clock.textContent = timeoutMs
             ? liveRunLabel(Date.now() - base, timeoutMs)
@@ -7101,7 +7128,7 @@ function _agentMessageDisplay(text, subtype) {
     return `${head}\n\n${rest}`;
 }
 
-const _compactEventCards = new Map();
+let _compactEventCards = new Map();
 
 function resetCompactEventCards() {
     _compactEventCards.clear();
@@ -7325,8 +7352,8 @@ function _renderCompactEvent(type, content, ts, anchor, insertAndFollow, payload
 // ── T3 Code-style Technical Noise Collapse & Compact Inter-Agent Rows (V-1403) ──
 let _t3BypassCollapse = false;
 let _t3StepSeq = 0;
-const _t3LazyToolsById = new Map();
-const _t3LazyToolList = [];
+let _t3LazyToolsById = new Map();
+let _t3LazyToolList = [];
 
 function _t3RegisterLazyTool(group, item) {
     const entry = {group, item};
@@ -7439,7 +7466,7 @@ function _t3LoadDetails(group, item) {
             if (_t3NeedsDetail(call)) {
                 pending.push(fetchRow(call).then(full => {
                     // A tool_update may have replaced the call while HTTP was in flight.
-                    if (item.rawPayload === call) {
+                    if (!signal?.aborted && item.rawPayload === call) {
                         item.rawPayload = full;
                         item.rawContent = full.content;
                     }
@@ -7448,6 +7475,7 @@ function _t3LoadDetails(group, item) {
             for (const result of item.results || []) {
                 if (_t3NeedsDetail(result.payload)) {
                     pending.push(fetchRow(result.payload).then(full => {
+                        if (signal?.aborted) return;
                         result.content = full.content;
                         result.payload = full;
                         result.isBase64Image = _isChatImageContent(full.content);
@@ -8099,7 +8127,7 @@ function _t3ScheduleExpandedRender(group) {
     state.renderScheduled = true;
     const flush = () => {
         state.renderScheduled = false;
-        if (group.isConnected && group.dataset.expanded === '1') _t3RenderSteps(group);
+        if (group.isConnected && !group.closest?.('[inert]') && group.dataset.expanded === '1') _t3RenderSteps(group);
     };
     if (typeof queueMicrotask === 'function') queueMicrotask(flush);
     else setTimeout(flush, 0);
@@ -8807,7 +8835,7 @@ function _handleInterAgentToolResult(chat, content, ts, payload, anchor) {
     return true;
 }
 
-const _acpSegments = new Map();
+let _acpSegments = new Map();
 function _acpSegmentOrder(id) {
     if (typeof id !== 'string' || !id) return null;
     const match = /^acp:[^:]+:[^:]+:(?:[^:]+:)?(\d+)$/.exec(id)
@@ -8972,7 +9000,10 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         segment.final = true;
         _stampChatLogNode(segment.node, payload);
         addTimestamp(segment.node, ts);
-        if (type === 'text') addCopyBtn(segment.node, segment.content);
+        if (type === 'text') {
+            addCopyBtn(segment.node, segment.content);
+            if (payload?.trunc) _attachTruncNotice(segment.node, payload, type, ts, segment);
+        }
         if (typeof _scheduleChatReadCapture === 'function') _scheduleChatReadCapture();
     }
     if (follow) {
@@ -9039,7 +9070,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
     if (_renderAcpSegment(type, content, ts, anchor, payload)) return;
     if (type === 'tool_update') { _updateAcpToolInput(content, payload); return; }
     if (type === 'native_request_closed') {
-        const value=JSON.parse(content);const card=[...document.querySelectorAll('[data-native-request-id]')].find(x=>x.dataset.nativeRequestId===value.id);
+        const value=JSON.parse(content);const card=[..._chatRoot().querySelectorAll('[data-native-request-id]')].find(x=>x.dataset.nativeRequestId===value.id);
         if(card){card.querySelectorAll('button').forEach(x=>x.disabled=true);const state=card.querySelector('span');if(state)state.textContent=value.state;}
         return;
     }

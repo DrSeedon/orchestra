@@ -245,13 +245,13 @@ function _liveToolInputFrame(card, now) {
 
 function liveRemoveToolInput(id) {
     const card = _liveToolInputCards.get(id);
+    if (card?._raf) cancelAnimationFrame(card._raf);
     if (card) card.remove();
     _liveToolInputCards.delete(id);
 }
 
 function liveClearToolInputs() {
-    for (const card of _liveToolInputCards.values()) card.remove();
-    _liveToolInputCards.clear();
+    for (const id of _liveToolInputCards.keys()) liveRemoveToolInput(id);
 }
 
 // ── Running tool clock ──

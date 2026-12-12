@@ -1081,6 +1081,7 @@
         '🔗 Open': '🔗 Открыть',
         '✂️ shown {shown} of {total}': '✂️ показано {shown} из {total}',
         'load full': 'загрузить целиком',
+        'Checking for new messages…': 'Проверяю новые сообщения…',
         'loading…': 'гружу…',
         'failed ({name}) — try again': 'не вышло ({name}) — ещё раз',
         '↓ New below': '↓ Новые ниже',
