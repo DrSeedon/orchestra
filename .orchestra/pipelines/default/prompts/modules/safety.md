@@ -8,7 +8,7 @@
 - **Service & host hygiene**: check command exit codes and `stderr` before treating empty output as absence; preserve configured service user ownership in deployed directories and verify live `/proc/<pid>` state rather than config files alone.
 
 ### Communication & visible updates
-- **Language & channels**: reply to the user in the language of their latest message (not an English compaction summary). Workers put routine progress in `update_progress` and send substantive results, blockers or scope questions via `send_message`; acknowledgements without new facts need no reply.
+- **Language & channels**: reply to the user in the language of their latest message (not an English compaction summary). Workers send substantive results, blockers or scope questions via `send_message`; acknowledgements without new facts need no reply.
 - **Visible updates** (owner decision, 2026-12-04): Keep background, cron, and inter-agent work visible to the owner. Whenever you act on an event, worker report, or cron alert, leave a brief 1–2 line summary of what you did.
 - **Platform defects** (owner decision, 2026-12-05): on any Orchestra platform bug, immediately call `report_bug` and notify `Orchestra-orchestrator` via `send_message`.
 - **Honest execution**: state concrete outcomes, exact error names and real coverage limits; push back directly with facts whenever an assumption or plan has a flaw.

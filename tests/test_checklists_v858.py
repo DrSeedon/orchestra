@@ -396,14 +396,18 @@ async def test_checklist_route_binds_tool_to_its_worker_session(checklist_db, mo
     assert orchestrator.status_code == 403
 
 
-def test_checklist_mcp_schema_accepts_per_step_estimates():
+def test_checklist_mcp_tool_retired_while_http_schema_accepts_per_step_estimates():
     import app.mcp_stdio as mcp_stdio
+    from app.routes import sessions as routes
 
-    tool = next(tool for tool in mcp_stdio.mcp._tool_manager.list_tools() if tool.name == "update_checklist")
-    properties = tool.parameters["properties"]
-    assert "estimates_minutes" not in tool.parameters["required"]
-    assert properties["estimates_minutes"]["anyOf"][0]["items"]["anyOf"] == [
-        {"type": "number"}, {"type": "null"},
+    registered = {tool.name for tool in mcp_stdio.mcp._tool_manager.list_tools()}
+    assert "update_checklist" not in registered
+    assert "update_progress" not in registered
+    # Historical HTTP endpoint schema stays backward-compatible.
+    schema = routes.ChecklistUpdateRequest.model_json_schema()
+    assert "estimates_minutes" not in schema.get("required", [])
+    assert schema["properties"]["estimates_minutes"]["anyOf"][0]["items"]["anyOf"] == [
+        {"type": "number"}, {"type": "integer"}, {"type": "null"},
     ]
 
 

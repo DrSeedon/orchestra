@@ -134,6 +134,8 @@ def test_orchestrator_preamble_and_followup_snapshot(isolated_db, tmp_path):
     assert "\"tool\":\"send_to_worker\"" in pre
     assert "\"tool\":\"merge_worker\"" in pre
     assert "\"tool\":\"close_worker\"" in pre
+    assert "update_progress" not in pre
+    assert "update_checklist" not in pre
     assert f"child1 | status=idle | model=hub-gpt-6-luna | role=worker | branch=adhoc-child1 | head={head_sha}" in pre
     assert "foreign-child" not in pre
 
@@ -244,8 +246,9 @@ async def test_orchestrator_outbox_spawn_send_merge_close_and_scope_isolation(is
         "send_to_worker",
         "merge_worker",
         "close_worker",
-        "update_progress",
+        "update_progress (retired no-op)",
     ]
+    assert not any(path.endswith("/progress") for _, path, _ in calls)
     assert len(report.rejected) == 2
     assert all("not a direct child" in r for r in report.rejected)
     assert merge_polls == 1

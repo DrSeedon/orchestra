@@ -6,12 +6,12 @@ broker syncs the turn back it reads that file (it never reaches the worktree or 
 the entries itself, as the session's own identity, through the same local API a native session's
 MCP process uses.
 
-Ordinary workers have three tools only (``send_message``, ``update_checklist``, ``update_progress``),
-and the recipient of ``send_message`` is always the worker's own parent.
-Sessions with ``role == "orchestrator"`` (or ``is_orchestrator=True``) instead receive the
-orchestrator outbox contract (``spawn_worker``, ``send_to_worker``, ``merge_worker``,
-``close_worker``, ``update_checklist``, ``update_progress``), scoped strictly to ``who.scope``
-and direct children owned by ``who``.
+Ordinary workers have one active tool (``send_message``), and its recipient is always the
+worker's own parent. Sessions with ``role == "orchestrator"`` (or ``is_orchestrator=True``)
+instead receive the orchestrator outbox contract (``spawn_worker``, ``send_to_worker``,
+``merge_worker``, ``close_worker``), scoped strictly to ``who.scope`` and direct children
+owned by ``who``. Legacy ``update_progress`` and ``update_checklist`` entries (retired
+2026-12-12, V-1485) are accepted as soft no-ops so already-running sessions finish cleanly.
 """
 
 from __future__ import annotations
@@ -34,15 +34,14 @@ from app.message_deliveries import report_receipt_accepted
 logger = logging.getLogger(__name__)
 
 OUTBOX_NAME = ".orchestra-outbox.jsonl"
-ALLOWED_TOOLS = ("send_message", "update_checklist", "update_progress")
+ALLOWED_TOOLS = ("send_message",)
 ORCHESTRATOR_TOOLS = (
     "spawn_worker",
     "send_to_worker",
     "merge_worker",
     "close_worker",
-    "update_checklist",
-    "update_progress",
 )
+RETIRED_TOOLS = ("update_checklist", "update_progress")
 MAX_OUTBOX_BYTES = 256 * 1024
 MAX_ENTRIES = 50
 MAX_MESSAGE_CHARS = 20_000
@@ -112,7 +111,7 @@ def parse_outbox(
 ) -> tuple[list[dict], list[str]]:
     """(valid entries, reasons for everything dropped). Never raises on hostile content."""
     orch_mode = bool(role == "orchestrator" or is_orchestrator)
-    allowed = ORCHESTRATOR_TOOLS if orch_mode else ALLOWED_TOOLS
+    allowed = (ORCHESTRATOR_TOOLS if orch_mode else ALLOWED_TOOLS) + RETIRED_TOOLS
     dropped: list[str] = []
     if len(data) > MAX_OUTBOX_BYTES:
         dropped.append(f"outbox larger than {MAX_OUTBOX_BYTES // 1024} KiB; the tail was ignored")
@@ -208,21 +207,9 @@ def _request_for(tool: str, args: dict, who: Identity, *, delivery_id: str = "")
         return ("POST", f"/api/sessions/{quote(who.parent_name, safe='')}/send", {
             "message": message[:MAX_MESSAGE_CHARS], "sender": who.name, "scope": who.scope,
             "delivery_id": delivery_id or str(uuid.uuid4())})
-    if tool == "update_progress":
-        percent = args.get("percent")
-        if isinstance(percent, bool) or not isinstance(percent, (int, float)):
-            return "update_progress: percent must be a number"
-        return ("POST", f"/api/sessions/{quote(who.name, safe='')}/progress", {
-            "percent": int(percent), "status": str(args.get("status", ""))[:MAX_STATUS_CHARS],
-            "scope": who.scope})
-    items, completed = args.get("items"), args.get("completed")
-    if not (isinstance(items, list) and all(isinstance(i, str) for i in items)):
-        return "update_checklist: items must be a list of strings"
-    if not (isinstance(completed, list) and all(isinstance(i, int) and not isinstance(i, bool) for i in completed)):
-        return "update_checklist: completed must be a list of step numbers"
-    return ("POST", f"/api/sessions/{quote(who.name, safe='')}/checklist", {
-        "items": items, "completed": completed, "current": args.get("current"),
-        "estimates_minutes": args.get("estimates_minutes")})
+    if tool in RETIRED_TOOLS:
+        return f"{tool}: tool was retired (2026-12-12); no action needed"
+    return f"{tool}: unsupported outbox tool"
 
 
 def _is_client_rejection(result: object) -> bool:
@@ -476,6 +463,10 @@ async def execute(entries: list[dict], who: Identity, call: ApiCall) -> OutboxRe
     report = OutboxReport()
     for entry in entries:
         tool = entry["tool"]
+        if tool in RETIRED_TOOLS:
+            logger.info("hub outbox of %s: retired tool %s acknowledged as no-op", who.name, tool)
+            report.done.append(f"{tool} (retired no-op)")
+            continue
         if tool in {"spawn_worker", "send_to_worker", "merge_worker", "close_worker"}:
             if not is_orchestrator_identity(who):
                 _reject(report, entry, f"{tool}: tool is restricted to role='orchestrator'")

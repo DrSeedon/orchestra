@@ -24,7 +24,7 @@ FORBIDDEN = {
     "release_test_lock", "task_create", "task_update",
     "resolve_merge_operation",
 }
-REQUIRED = {"send_message", "update_progress", "list_agents"}
+REQUIRED = {"send_message", "list_agents"}
 
 
 def _mcp():
@@ -43,7 +43,7 @@ def test_t4_reducer_mode_removes_lifecycle_tools():
     это ловит, — положительный вайтлист: что не разрешено явно, того у редьюсера нет.
     """
     m = _mcp()
-    everything = FORBIDDEN | REQUIRED | {"tool_added_next_week"}
+    everything = FORBIDDEN | REQUIRED | {"tool_added_next_week", "update_progress", "update_checklist"}
     try:
         visible = m._tool_names_for_access_mode(everything, "reducer")
     except ValueError as exc:
@@ -53,6 +53,7 @@ def test_t4_reducer_mode_removes_lifecycle_tools():
         "неизвестный тул достался редьюсеру — набор строится вычитанием списка запретов, "
         "а обязан строиться положительным вайтлистом"
     )
+    assert "update_progress" not in visible and "update_checklist" not in visible
     leaked = visible & FORBIDDEN
     assert not leaked, (
         f"редьюсеру оставлены тулы жизненного цикла: {sorted(leaked)} — "

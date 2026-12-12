@@ -92,3 +92,9 @@
 ## Вывод роли `specialist` из дефолтного пайплайна (решение владельца, 12.12.2026 `11:40 КРС`)
 - **Действующее правило:** дефолтный пайплайн (`.orchestra/pipelines/default/pipeline.yaml`) содержит ровно **4 роли**: `orchestrator`, `sub-orchestrator`, `worker`, `full-cycle`. Роль `specialist` выведена и слита в `worker`; спавн новых сессий с `role='specialist'` отклоняется через `can_spawn` / `validate_spawn`.
 - **Обратная совместимость:** существующие и архивные сессии с `role='specialist'` в `data/orchestra.db` сохраняют чтение, рестарт, сборку промпта, effort и неспавнящий tool-scoping через совместимый fallback на `worker` (`RETIRED_ROLE_FALLBACKS` в `app/pipeline.py`, `NON_SPAWNING_WORKER_ROLES` в `app/tool_scoping.py`, безопасный fallback в `app/backend_hub.py`).
+
+## Вывод `update_progress` и `update_checklist` (решение владельца, 12.12.2026; `#V-1478`, `#V-1483`, `#V-1485`)
+- **verdict:** `hurt / retired` (полные эмпирические замеры — в [self-estimation](self-estimation.md)).
+- **Причина:** `update_progress` после удаления прогресс-бара (`2026-08-24`, `#309`) потерял потребителей (`98.96%` вызовов в пустоту, `#2` MCP-тул, `MdAPE = 69.8%`); `update_checklist` + `estimates_minutes` давал `5–7×` инфляцию «человеко-минут» (`6.48×` на нативных шагах, `31.1%` брошенных шагов) и органически умер после снятия напоминаний.
+- **Действующее правило:** оба инструмента убраны из промптов дефолтного пайплайна, Hub outbox-инструкций, MCP-каталога (`tools/list`, deferred, `orchestra_tool_describe`), `app/acp_tools.py` и `app/tool_scoping.py`. Для уже запущенных сессий сохраняется мягкий no-op без ошибок в `app/mcp_stdio.py` и `app/hub_outbox.py`; архивные маршруты/БД/рендер истории не трогаются.
+- **cue:** перед любой попыткой вернуть LLM-проценты прогресса или оценки в минутах требовать активного UI-потребителя и эмпирическое доказательство калибровки; для наблюдения за ходом работы использовать поток tool-вызовов и wall-clock время.

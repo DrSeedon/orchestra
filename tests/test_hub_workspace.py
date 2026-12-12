@@ -20,6 +20,11 @@ SECRET = "sekret-value-0123456789abcdef"
 def _offline_hub_pool(monkeypatch):
     from app import hub_pool
 
+    # Isolate hub workspace tests from live service .env (direct hub relay / MULTICODE_*).
+    for key in list(os.environ):
+        if key.startswith(("MULTICODE_", "ORCHESTRA_HUB_", "HUB_RELAY")):
+            monkeypatch.delenv(key, raising=False)
+
     async def pool(**kwargs):
         return {"available": True, "providers": {
             provider: {"accounts": 2, "usable": 1, "threshold_pct": 100}
@@ -341,7 +346,7 @@ def _backend(repo, tmp_path, monkeypatch, edit):
     monkeypatch.setenv("MULTICODE_MCP_TOKEN", FakeMc._token)
     # the broker uploads only what the worker owns; the helper owns the fixture's top-level entries
     owned = sorted(p.name for p in Path(repo).iterdir() if p.name != ".git")
-    backend = backend_hub.HubBackend("hub-gpt-6.1-sol", str(repo), paths=owned)
+    backend = backend_hub.HubBackend("hub-gpt-6.2-sol", str(repo), paths=owned)
     mc = FakeMc(edit)
 
     async def client():
@@ -407,7 +412,7 @@ async def test_failed_without_reply_and_without_work_retries_same_thread_then_su
     repo, tmp_path, monkeypatch, status, reason_source,
 ):
     backend, ssh, mc = _backend(repo, tmp_path, monkeypatch, lambda d: None)
-    backend.model = "hub-gpt-6.1-sol"
+    backend.model = "hub-gpt-6.2-sol"
     attempts, sleep = _failed_hub_runs(mc, monkeypatch, status=status, reason="transient provider failure",
                                      reason_source=reason_source)
     events = await _turn(backend, "fix the task")
@@ -415,8 +420,8 @@ async def test_failed_without_reply_and_without_work_retries_same_thread_then_su
     assert any(e.type == "text" and "recovered" in e.content for e in events)
     assert [name for name, _ in attempts] == ["t3_thread_launch", "t3_thread_send"]
     assert attempts[1][1] == {"threadId": "thr-1", "message": attempts[0][1]["message"], "mode": "auto"}
-    assert attempts[0][1]["modelSelection"] == {"instanceId": "codex", "model": "gpt-6.1-sol"}
-    assert backend.model == "hub-gpt-6.1-sol"
+    assert attempts[0][1]["modelSelection"] == {"instanceId": "codex", "model": "gpt-6.2-sol"}
+    assert backend.model == "hub-gpt-6.2-sol"
     assert not any(name == "t3_thread_configure" for name, _ in mc.calls)
     sleep.assert_awaited_once_with(1)
     assert any(e.type == "status" and "retry 1/2" in e.content
@@ -669,7 +674,7 @@ def test_hub_models_resolve_and_spawn_needs_configuration(monkeypatch):
                 "MULTICODE_HUB_SSH", "MULTICODE_HUB_SSH_KEY"):
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(ValueError, match="MULTICODE_MCP_BASE"):
-        models.ensure_spawn_allowed("hub-gpt-6.1-sol")
+        models.ensure_spawn_allowed("hub-gpt-6.2-sol")
 
 
 @pytest.mark.asyncio
@@ -707,7 +712,7 @@ async def test_real_agent_session_drives_a_hub_turn_like_any_runtime(repo, tmp_p
 
     session = AgentSession(
         id="hub-sess", name="hubw", scope=str(repo), cwd=str(repo),
-        model="hub-gpt-6.1-sol", system_prompt="x", role="worker",
+        model="hub-gpt-6.2-sol", system_prompt="x", role="worker",
         backend_type="hub", owned_dirs=["calc.py"], created_at=datetime.now(timezone.utc),
     )
     await session.start("fix add()", provenance=MessageProvenance(origin="user", senders=("user",)))
@@ -898,12 +903,12 @@ def test_hub_sol_is_allowed_for_agents_while_our_own_sol_stays_refused(monkeypat
     for key, value in {"MULTICODE_MCP_BASE": "http://x", "MULTICODE_MCP_TOKEN": "t",
                        "MULTICODE_HUB_SSH": "u@h", "MULTICODE_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
-    assert models.resolve_model("hubsol") == "hub-gpt-6.1-sol"
-    models.ensure_spawn_allowed("hub-gpt-6.1-sol")
-    assert models.resolve_model("sol") == "gpt-6.1-sol"
+    assert models.resolve_model("hubsol") == "hub-gpt-6.2-sol"
+    models.ensure_spawn_allowed("hub-gpt-6.2-sol")
+    assert models.resolve_model("sol") == "gpt-6.2-sol"
     with pytest.raises(ValueError):
         models.ensure_spawn_allowed(models.resolve_model("sol"))
-    assert backend_hub.HUB_MODELS["hub-gpt-6.1-sol"] == ("codex", "gpt-6.1-sol")
+    assert backend_hub.HUB_MODELS["hub-gpt-6.2-sol"] == ("codex", "gpt-6.2-sol")
 
 
 # ── live activity feed ───────────────────────────────────────────────────────────────
@@ -940,7 +945,7 @@ def test_activity_stream_emits_each_item_once_in_order_across_polls():
     out += stream.finish("final answer")
     assert _kinds(out) == [
         ("tool_use", "Bash: pytest -q"), ("tool_use", "Edit: calc.py"),
-        ("tool_result", "2 passed\n".strip()), ("file_change", "update calc.py"), ("tool_result", "applied"),
+        ("tool_result", "2 passed\n".strip()), ("file_change", "update calc.py"), ("tool_result", "+x"),
         ("text", "midway note"), ("tool_use", "Bash: echo done"), ("tool_result", "done"),
     ]
     assert stream.cursor == 7
@@ -980,8 +985,8 @@ async def test_turn_streams_hub_activity_before_the_final_report(repo, tmp_path,
     mc.timeline = [running, done]
     events = await _turn(backend, "go")
     kinds = [e.type for e in events]
-    assert kinds.index("tool_use") < kinds.index("tool_result") < len(kinds) - 2
-    assert kinds[-2:] == ["text", "turn_end"]
+    assert kinds.index("tool_use") < kinds.index("tool_result") < kinds.index("text")
+    assert kinds[-3:] == ["text", "status", "turn_end"]
     texts = [e.content for e in events if e.type == "text"]
     assert len(texts) == 1 and texts[0].startswith("fixed it")      # the final answer is not shown twice
     assert backend._state.activity_pos == 2
@@ -1261,7 +1266,7 @@ async def test_persistent_project_copy_is_reused_and_only_the_delta_is_sent(repo
     assert sorted(sent[0]) == ["calc.py", "src/keep.txt"]            # the first worker uploads everything
     (repo / "extra.txt").write_text("new\n")                         # the repo moved on before worker 2
     (repo / "calc.py").write_text("def add(a, b):\n    return a * b\n")
-    second = backend_hub.HubBackend("hub-gpt-6.1-sol", str(repo), scope=str(repo))
+    second = backend_hub.HubBackend("hub-gpt-6.2-sol", str(repo), scope=str(repo))
     second._client = first._client
     await _turn(second, "two")
     assert sent[1] == ["calc.py", "extra.txt"]                        # only what changed vs the warm copy
@@ -1301,10 +1306,10 @@ async def test_hub_model_change_reconfigures_the_thread_or_says_it_started_a_new
     with pytest.raises(ValueError, match="hub_workers_require_sol"):
         await backend.retarget_model("hub-claude-haiku-5-5")
     assert mc.calls == before
-    assert backend.model == "hub-gpt-6.1-sol" and backend._state.thread_id == "thr-1"
-    await backend.retarget_model("hub-gpt-6.1-sol")
+    assert backend.model == "hub-gpt-6.2-sol" and backend._state.thread_id == "thr-1"
+    await backend.retarget_model("hub-gpt-6.2-sol")
     assert ("t3_thread_configure", {"threadId": "thr-1", "modelSelection": {
-        "instanceId": "codex", "model": "gpt-6.1-sol"}}) in mc.calls
+        "instanceId": "codex", "model": "gpt-6.2-sol"}}) in mc.calls
 
     async def refuse(name, args):
         if name == "t3_thread_configure":
@@ -1312,7 +1317,7 @@ async def test_hub_model_change_reconfigures_the_thread_or_says_it_started_a_new
             raise MultiCodeError("cannot switch provider")
         return await FakeMc.tool_call(mc, name, args)
     mc.tool_call = refuse
-    await backend.retarget_model("hub-gpt-6.1-sol")
+    await backend.retarget_model("hub-gpt-6.2-sol")
     assert backend._state.thread_id == "" and "earlier hub conversation is not available" in backend._early_steer[0]
     with pytest.raises(ValueError):
         await backend.retarget_model("claude-sonnet-5-5[1m]")
@@ -1342,7 +1347,7 @@ def test_session_hands_owned_dirs_and_scope_to_the_hub_backend(monkeypatch):
     for key, value in {"MULTICODE_MCP_BASE": "http://x", "MULTICODE_MCP_TOKEN": "t",
                        "MULTICODE_HUB_SSH": "u@h", "MULTICODE_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
-    session = AgentSession(id="i", name="w", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.1-sol",
+    session = AgentSession(id="i", name="w", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.2-sol",
                            system_prompt="x", role="worker", owned_dirs=["src", "docs"],
                            created_at=datetime.now(timezone.utc))
     backend = session._make_backend()
@@ -1389,7 +1394,7 @@ def test_the_session_hands_its_live_owned_dirs_to_the_hub_backend(monkeypatch):
     for key, value in {"MULTICODE_MCP_BASE": "http://x", "MULTICODE_MCP_TOKEN": "t",
                        "MULTICODE_HUB_SSH": "u@h", "MULTICODE_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
-    session = AgentSession(id="i", name="w", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.1-sol",
+    session = AgentSession(id="i", name="w", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.2-sol",
                            system_prompt="x", role="worker", owned_dirs=["a"],
                            created_at=datetime.now(timezone.utc))
     backend = session._make_backend()
@@ -1497,7 +1502,7 @@ async def test_send_message_always_goes_to_the_parent_and_ignores_to_and_file_pa
 
 
 @pytest.mark.asyncio
-async def test_progress_and_checklist_are_the_workers_own_and_bad_arguments_never_reach_the_api():
+async def test_retired_progress_and_checklist_are_soft_noops_and_never_reach_the_api():
     call = _Calls()
     report = await ob.execute([
         {"tool": "update_progress", "args": {"percent": 40, "status": "halfway", "name": "other"}},
@@ -1506,21 +1511,27 @@ async def test_progress_and_checklist_are_the_workers_own_and_bad_arguments_neve
         {"tool": "update_progress", "args": {"percent": "lots"}},
         {"tool": "update_checklist", "args": {"items": "a", "completed": []}},
     ], _who(), call)
-    assert [c[1] for c in call.calls] == ["/api/sessions/wrk/progress", "/api/sessions/wrk/checklist"]
-    assert call.calls[0][2] == {"percent": 40, "status": "halfway", "scope": "/p/proj"}
-    assert call.calls[1][2]["estimates_minutes"] == [3, 4] and "name" not in call.calls[1][2]
-    assert report.done == ["update_progress", "update_checklist"] and len(report.dropped) == 2
+    assert call.calls == []
+    assert report.done == [
+        "update_progress (retired no-op)",
+        "update_checklist (retired no-op)",
+        "update_progress (retired no-op)",
+        "update_checklist (retired no-op)",
+    ]
+    assert not report.dropped
 
 
 @pytest.mark.asyncio
 async def test_api_refusals_and_failures_are_reported_not_raised():
-    report = await ob.execute([{"tool": "update_progress", "args": {"percent": 1}}], _who(), _Calls(fail="not found"))
-    assert report.dropped == ["update_progress: not found"] and "dropped" in report.summary()
+    report = await ob.execute(
+        [{"tool": "send_message", "args": {"message": "done"}}], _who("boss"), _Calls(fail="not found"),
+    )
+    assert report.dropped == ["send_message: not found"] and "dropped" in report.summary()
 
     async def boom(*a):
         raise RuntimeError("connection refused")
-    report = await ob.execute([{"tool": "update_progress", "args": {"percent": 1}},
-                               {"tool": "update_progress", "args": {"percent": 2}}], _who(), boom)
+    report = await ob.execute([{"tool": "send_message", "args": {"message": "one"}},
+                               {"tool": "send_message", "args": {"message": "two"}}], _who("boss"), boom)
     assert len(report.dropped) == 2 and not report.done
 
 
@@ -1580,15 +1591,16 @@ async def test_hub_outbox_runs_allowed_tools_once_and_never_reaches_the_worktree
     ], call)
     events = await _turn(backend, "go")
     text = events[-2].content
-    assert [c[1] for c in call.calls] == ["/api/sessions/boss/send", "/api/sessions/wrk/progress"]
-    assert "[hub outbox] 2 delivered" in text and "2 dropped" in text and "merge_worker" in text
+    assert [c[1] for c in call.calls] == ["/api/sessions/boss/send"]
+    assert "[hub outbox] 2 delivered" in text and "update_progress (retired no-op)" in text
+    assert "2 dropped" in text and "merge_worker" in text
     assert not (repo / ob.OUTBOX_NAME).exists() and ob.OUTBOX_NAME not in _git(repo, "ls-files")
     assert "calc.py" in _git(repo, "show", "--stat", "--format=", "HEAD")        # the real change was committed
     assert ob.OUTBOX_NAME not in _git(repo, "show", "--stat", "--format=", "HEAD")
     assert not (Path(backend._state.remote_dir) / ob.OUTBOX_NAME).exists()       # emptied on the hub
     assert ob.OUTBOX_NAME not in backend._state.manifest
     await _turn(backend, "again")                                                # the old lines are not re-run
-    assert len(call.calls) == 2
+    assert len(call.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -1649,9 +1661,9 @@ async def test_nested_outbox_is_reported_and_never_executed_or_committed(repo, t
     def edit(workdir):
         path = workdir / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('{"tool":"update_progress","args":{"percent":10}}\n')
+        path.write_text('{"tool":"send_message","args":{"message":"nested"}}\n')
         (workdir / ob.OUTBOX_NAME).write_text(
-            '{"tool":"update_progress","args":{"percent":60}}\n')
+            '{"tool":"send_message","args":{"message":"root"}}\n')
         (workdir / "calc.py").write_text("fixed\n")
 
     monkeypatch.setattr(hw, "known_secret_values", lambda extra=None: [])
@@ -1659,11 +1671,11 @@ async def test_nested_outbox_is_reported_and_never_executed_or_committed(repo, t
     call = _Calls()
     backend._bridge = ob.HubBridge(lambda: _who("boss"), call)
     events = await _turn(backend, "go")
-    text = next(e.content for e in events if e.type == "text" and "[hub sync]" in e.content)
+    text = next(e.content for e in events if e.type == "status" and "[hub sync]" in e.content)
     assert events[-1].metadata["ok"] is False
     assert f"rejected: {rel} (broker outbox file)" in text
     assert "[hub outbox] 1 delivered" in text
-    assert len(call.calls) == 1 and call.calls[0][2]["percent"] == 60
+    assert len(call.calls) == 1 and "root" in call.calls[0][2]["message"] and "nested" not in call.calls[0][2]["message"]
     assert not (repo / rel).exists() and rel not in _git(repo, "ls-files")
     assert rel not in backend._state.manifest
     assert "calc.py" in _git(repo, "show", "--stat", "--format=", "HEAD")
@@ -1695,10 +1707,10 @@ async def test_hub_preamble_examples_are_valid_outbox_requests(parent, has_link)
     who = _who(parent)
     prompt = backend_hub.hub_preamble(who, "V-1147", has_link=has_link)
     entries = _prompt_outbox_examples(prompt)
-    expected = ((["send_message"] if parent else []) + ["update_progress", "update_checklist"]
-                if has_link else [])
+    expected = ["send_message"] if (has_link and parent) else []
     assert [entry["tool"] for entry in entries] == expected
-    assert (ob.OUTBOX_NAME in prompt) == has_link
+    assert (ob.OUTBOX_NAME in prompt) == bool(has_link and parent)
+    assert "update_progress" not in prompt and "update_checklist" not in prompt
     for tool in ob.ALLOWED_TOOLS:
         assert (tool in prompt) == (tool in expected)
 
@@ -1708,16 +1720,10 @@ async def test_hub_preamble_examples_are_valid_outbox_requests(parent, has_link)
     assert len(call.calls) == len(entries)
     for entry, (method, path, body) in zip(entries, call.calls):
         assert method == "POST"
-        if entry["tool"] == "send_message":
-            assert path == f"/api/sessions/{parent}/send"
-            assert body["message"] == entry["args"]["message"]
-            assert body["sender"] == who.name and body["scope"] == who.scope
-        elif entry["tool"] == "update_progress":
-            assert path == f"/api/sessions/{who.name}/progress"
-            assert body == {**entry["args"], "scope": who.scope}
-        else:
-            assert path == f"/api/sessions/{who.name}/checklist"
-            assert body == entry["args"]
+        assert entry["tool"] == "send_message"
+        assert path == f"/api/sessions/{parent}/send"
+        assert body["message"] == entry["args"]["message"]
+        assert body["sender"] == who.name and body["scope"] == who.scope
 
 
 @pytest.mark.asyncio
@@ -1749,7 +1755,8 @@ async def test_hub_prompt_has_no_outbox_section_when_nothing_can_run_it(repo, tm
 
 def test_hub_prompt_without_a_parent_offers_no_send_message():
     text = backend_hub.hub_preamble(_who(""), "V-9", has_link=True)
-    assert "update_progress" in text and "send_message" not in text and ".orchestra/tasks/V-9/" in text
+    assert "send_message" not in text and "update_progress" not in text and "update_checklist" not in text
+    assert ob.OUTBOX_NAME not in text and ".orchestra/tasks/V-9/" in text
 
 
 def test_the_session_gives_the_hub_backend_its_identity_and_bridge(monkeypatch):
@@ -1760,7 +1767,7 @@ def test_the_session_gives_the_hub_backend_its_identity_and_bridge(monkeypatch):
     for key, value in {"MULTICODE_MCP_BASE": "http://x", "MULTICODE_MCP_TOKEN": "t",
                        "MULTICODE_HUB_SSH": "u@h", "MULTICODE_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
-    session = AgentSession(id="i-1", name="w1", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.1-sol",
+    session = AgentSession(id="i-1", name="w1", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.2-sol",
                            system_prompt="x", role="worker", parent_name="orch-9",
                            created_at=datetime.now(timezone.utc))
     backend = session._make_backend()
@@ -2010,7 +2017,7 @@ def test_a_refused_scope_uploads_nothing_through_the_backend(repo, tmp_path, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model,alternative", [
-    ("hub-gpt-6.1-sol", "hubsol"),
+    ("hub-gpt-6.2-sol", "hubsol"),
 ])
 @pytest.mark.parametrize("source", ["reply", "status", "exception"])
 async def test_provider_limit_fails_turn_and_notifies_exact_parent(

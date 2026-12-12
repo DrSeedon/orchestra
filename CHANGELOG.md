@@ -11,6 +11,14 @@
   recover from a stale native turn, and mailbox batches wait for turn teardown
   or use the existing message identity on escalation.
 
+- **Removed:** retired `update_progress` and `update_checklist` from default pipeline
+  prompts, Hub outbox instructions, MCP tool listings (`tools/list`, deferred catalog,
+  `orchestra_tool_describe`), ACP tool normalization and narrow tool scoping (V-1485).
+- **Changed:** legacy `update_progress` and `update_checklist` calls from already-running
+  MCP or Hub outbox sessions now return a soft retired no-op acknowledgement without
+  errors or API writes, while historical database/API reads and dashboard log rendering
+  remain intact (V-1485).
+
 - **Fixed chat history on return** (V-1475). Long replies, including ACP replies, expand
   in place. Switching back can show the previous panel while the server validates it;
   complete replies stay in bounded tab memory, not a persistent history mirror.

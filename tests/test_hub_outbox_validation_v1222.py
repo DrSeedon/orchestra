@@ -86,13 +86,9 @@ async def test_saved_invalid_checklist_recovers_then_allows_valid_action_and_res
     events = await _turn(recovered, 'resume')
     text = '\n'.join(e.content for e in events)
     assert events[-1].metadata['ok'], text
-    assert ERROR in text and 'terminal validation rejection' in text
-    assert '"current": 0' in text and '"completed": [0]' in text
-    assert original[0]['_delivery_id'] in text
-    assert ERROR in caplog.text and '"current": 0' in caplog.text
+    assert 'update_checklist (retired no-op)' in text
     assert not hw.WorkspaceState.load(saved.ws_id).pending_sync
-    assert api.calls[0][1] == INVALID['args'], 'never silently repair model arguments'
-    assert api.calls[1][1] == VALID['args']
+    assert not any(path.endswith('/checklist') for path, _ in api.calls)
     assert len(api.receipts) == 1
     # Recovery delivers the old turn's report without marking the new turn
     # reported; its own eventual auto-report must still be possible.
@@ -101,7 +97,7 @@ async def test_saved_invalid_checklist_recovers_then_allows_valid_action_and_res
     assert any(name == 't3_thread_send' for name, _ in mc.calls), 'resume never reached generation'
     calls = len(api.calls)
     await _turn(recovered, 'another follow-up')
-    assert len(api.calls) == calls, 'terminal rejection retried on later follow-up'
+    assert len(api.calls) == calls, 'recovered outbox entries retried on later follow-up'
 
 
 @pytest.mark.asyncio
@@ -116,17 +112,17 @@ async def test_terminal_diagnostic_is_saved_before_lost_parent_ack_and_replayed_
     assert events[-1].metadata['ok'] is False
     saved = hw.WorkspaceState.load(backend.session_id)
     assert [e['tool'] for e in saved.pending_sync['entries']] == ['send_message']
-    diagnostic, = saved.pending_sync['dropped']
-    assert ERROR in diagnostic and '"current": 0' in diagnostic
+    assert saved.pending_sync['done'] == ['update_checklist (retired no-op)']
+    assert not saved.pending_sync['dropped']
     send = copy.deepcopy(saved.pending_sync['entries'][0])
     assert not api.reported
     recovered = hub.HubBackend(backend.model, str(repo), bridge=backend._bridge)
     summary = await recovered._sync_back(ssh, saved, repo, tmp_path)
-    assert diagnostic in summary
+    assert 'update_checklist (retired no-op)' in summary
     assert len(api.receipts) == len(api.reported) == 1
     assert [body for path, body in api.calls if path.endswith('/send')][0] == api.calls[-1][1]
     assert api.calls[-1][1]['delivery_id'] == send['_delivery_id']
-    assert len([path for path, _ in api.calls if path.endswith('/checklist')]) == 1
+    assert not any(path.endswith('/checklist') for path, _ in api.calls)
     assert not hw.WorkspaceState.load(saved.ws_id).pending_sync
 
 
@@ -149,7 +145,8 @@ async def test_uncertain_or_authority_failure_retains_pending_and_stable_ids(
     assert events[-1].metadata['ok'] is False
     saved = hw.WorkspaceState.load(backend.session_id)
     entries = copy.deepcopy(saved.pending_sync['entries'])
-    assert [e['tool'] for e in entries] == ['update_checklist', 'send_message']
+    assert [e['tool'] for e in entries] == ['send_message']
+    assert saved.pending_sync['done'] == ['update_checklist (retired no-op)']
     events = await _turn(backend, 'retry once')
     assert events[-1].metadata['ok'] is False
     assert hw.WorkspaceState.load(saved.ws_id).pending_sync['entries'] == entries
@@ -162,16 +159,16 @@ async def test_uncertain_or_authority_failure_retains_pending_and_stable_ids(
 
 
 @pytest.mark.asyncio
-async def test_valid_checklist_can_reuse_previous_estimates(monkeypatch):
+async def test_legacy_checklist_outbox_entries_are_retired_noops(monkeypatch):
     api = LocalApi(monkeypatch)
     who = ob.Identity('s', 'worker', '/synthetic', parent_name='boss')
     bridge = api.bridge(lambda: who)
     first = await bridge.run([VALID])
     reuse = {**VALID, 'args': {k: v for k, v in VALID['args'].items() if k != 'estimates_minutes'}}
     second = await bridge.run([reuse])
-    assert first.done == second.done == ['update_checklist']
+    assert first.done == second.done == ['update_checklist (retired no-op)']
     assert not first.dropped and not second.dropped
-    assert [step['estimate_minutes'] for step in api.previous] == [2, 3]
+    assert api.calls == []
 
 
 @pytest.mark.asyncio
@@ -239,25 +236,32 @@ async def test_real_checklist_route_keeps_validation_strict_and_preserves_previo
     transport = httpx.ASGITransport(app=application)
     monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: client(transport=transport, **kw))
     monkeypatch.setenv('ORCHESTRA_URL', 'http://synthetic.invalid')
-    bridge = ob.HubBridge(lambda: ob.Identity('worker', 'worker', '/v858', parent_name='boss'))
-    first = await bridge.run([VALID])
-    assert first.done == ['update_checklist']
+    who = ob.Identity('worker', 'worker', '/v858', parent_name='boss')
+    bridge = ob.HubBridge(lambda: who)
+    # Historical HTTP checklist route stays strict and backward-compatible when called directly.
+    first = await ob.local_api_call(who, 'POST', '/api/sessions/worker/checklist', VALID['args'])
+    assert first.get('ok') is True
     previous = checklists.get_checklist('worker', 'task-1')
-    rejected = await bridge.run([INVALID])
-    assert not rejected.done and rejected.rejected == rejected.dropped
-    assert ERROR in rejected.dropped[0] and '"current": 0' in rejected.dropped[0]
+    with pytest.raises(ob.BookkeepingValidationError, match=ERROR):
+        await ob.local_api_call(who, 'POST', '/api/sessions/worker/checklist', INVALID['args'])
     assert checklists.get_checklist('worker', 'task-1') == previous
-    malformed = {'tool': 'update_checklist', 'args': {**VALID['args'], 'current': 'invalid-index'}}
-    rejected = await bridge.run([malformed])
-    assert rejected.rejected == rejected.dropped and rejected.rejected
+    malformed_args = {**VALID['args'], 'current': 'invalid-index'}
+    with pytest.raises(ob.BookkeepingValidationError):
+        await ob.local_api_call(who, 'POST', '/api/sessions/worker/checklist', malformed_args)
     assert checklists.get_checklist('worker', 'task-1') == previous
-    session.status = AgentStatus.IDLE  # lifecycle/ownership refusal stays pending
-    denied = await bridge.run([VALID])
-    assert denied.dropped and not denied.rejected
+    session.status = AgentStatus.IDLE  # lifecycle/ownership refusal stays intact
+    denied = await ob.local_api_call(who, 'POST', '/api/sessions/worker/checklist', VALID['args'])
+    assert denied.get('error') and denied.get('http_status') == 409
     session.status = AgentStatus.RUNNING
-    reuse = {'tool': 'update_checklist', 'args': {**VALID['args'], 'estimates_minutes': [None, None]}}
-    accepted = await bridge.run([reuse])
-    assert accepted.done == ['update_checklist'] and not accepted.dropped
+    reuse_args = {**VALID['args'], 'estimates_minutes': [None, None]}
+    accepted = await ob.local_api_call(who, 'POST', '/api/sessions/worker/checklist', reuse_args)
+    assert accepted.get('ok') is True
+    # Legacy hub outbox entries for retired update_checklist return soft no-ops without altering DB state.
+    after_http = checklists.get_checklist('worker', 'task-1')
+    legacy = await bridge.run([INVALID, {'tool': 'update_checklist', 'args': malformed_args}])
+    assert legacy.done == ['update_checklist (retired no-op)', 'update_checklist (retired no-op)']
+    assert not legacy.dropped and not legacy.rejected
+    assert checklists.get_checklist('worker', 'task-1') == after_http
 
 
 @pytest.mark.asyncio
@@ -274,9 +278,7 @@ async def test_optional_validation_rejection_is_terminal_and_keeps_original_acti
     api = LocalApi(monkeypatch)
     entry = {'tool': 'update_checklist', 'args': args, '_delivery_id': 'broker-owned-id'}
     report = await api.bridge(lambda: ob.Identity('s', 'worker', '/synthetic')).run([entry])
-    assert not report.done
-    assert report.rejected == report.dropped and len(report.rejected) == 1
-    reason, serialized = report.rejected[0].split('; action=', 1)
-    assert 'terminal validation rejection' in reason
-    assert json.loads(serialized) == entry
-    assert api.previous is None, 'rejected request changed checklist state'
+    assert report.done == ['update_checklist (retired no-op)']
+    assert not report.dropped and not report.rejected
+    assert api.calls == []
+    assert api.previous is None, 'retired no-op changed checklist state'

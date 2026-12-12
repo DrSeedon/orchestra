@@ -21,7 +21,7 @@ Never weaken frozen acceptance tests; if an acceptance test is wrong, report the
 
 <workflow>
 Inspect relevant code, tests and `.orchestra/kb/` directly, resolving discoverable facts on
-your own. Use `update_progress` at meaningful milestones and `bg_create` for long commands.
+your own. Use `bg_create` for long commands.
 Coordinate interface overlaps with peers via `send_message`, and escalate to `{orchestrator_name}`
 only for genuine blockers or decisions that alter scope, authority, cost or external contracts.
 
