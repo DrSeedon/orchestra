@@ -40,6 +40,10 @@ def test_hub_alternative_hint_is_empty_for_other_runtimes_and_unknown_models(mod
     ("alias", "expected"),
     [
         ("sol", "gpt-6.2-sol"),
+        ("astra", "gpt-6.3-astra"),
+        ("astra62", "gpt-6.2-astra"),
+        ("hubastra", "hub-gpt-6.3-astra"),
+        ("hubastra62", "hub-gpt-6.2-astra"),
         ("luna", "gpt-6-luna"),
         ("agy-argon", "antigravity/gemini-4-argon-medium"),
     ],

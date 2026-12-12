@@ -469,7 +469,7 @@ ALIASES = {
     "astra63": "gpt-6.3-astra",
     "terra": "gpt-6.1-terra",
     "gpt6.1terra": "gpt-6.1-terra",
-    "astra": "gpt-6.2-astra",
+    "astra": "gpt-6.3-astra",
     "gpt6astra": "gpt-6-astra",
     # 23.09.2026 владелец перевёл рабочую лошадку на GPT-6 после замера V-616…V-620.
     "luna": "gpt-6-luna",
@@ -484,7 +484,7 @@ ALIASES = {
     "hubopus": "hub-claude-opus-5-5",
     "hubluna": "hub-gpt-6-luna",
     "hubsol": "hub-gpt-6.2-sol",
-    "hubastra": "hub-gpt-6.2-astra",
+    "hubastra": "hub-gpt-6.3-astra",
     "hubastra62": "hub-gpt-6.2-astra",
     "hubastra63": "hub-gpt-6.3-astra",
     "hubargon": "hub-gemini-4-argon",
@@ -1490,8 +1490,9 @@ HUB_NEON_MODEL = "hub-gemini-4-neon"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
 HUB_SONNET_MODEL = "hub-claude-sonnet-5-5"
 HUB_OPUS_MODEL = "hub-claude-opus-5-5"
-HUB_ASTRA_MODEL = "hub-gpt-6.2-astra"
-HUB_ASTRA63_MODEL = "hub-gpt-6.3-astra"
+HUB_ASTRA_MODEL = "hub-gpt-6.3-astra"
+HUB_ASTRA62_MODEL = "hub-gpt-6.2-astra"
+HUB_ASTRA63_MODEL = HUB_ASTRA_MODEL
 HUB_LUNA_MODEL = "hub-gpt-6-luna"
 HUB_GROK_MODEL = "hub-grok-4.7"
 NATIVE_CODEX_AGENT_MODELS = frozenset({
@@ -1502,7 +1503,7 @@ NATIVE_CODEX_AGENT_MODELS = frozenset({
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
     HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL,
-    HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_ASTRA63_MODEL, HUB_GROK_MODEL,
+    HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_ASTRA62_MODEL, HUB_GROK_MODEL,
 })
 HUB_SPECIALIST_ROLE = "specialist"
 
@@ -2614,7 +2615,7 @@ def _ensure_model_not_retired(model: str) -> None:
     normalized = model.lower().strip()
     resolved = ALIASES.get(normalized, normalized)
     if resolved in RETIRED_SOL_ASTRA_IDS:
-        raise ValueError(f"model {model!r} is retired; select Sol 6.2 or Astra 6.2")
+        raise ValueError(f"model {model!r} is retired; select Sol 6.2 or Astra 6.3")
     if resolved in RETIRED_ANTIGRAVITY_XHIGH_IDS:
         raise ValueError(f"model {model!r} is retired; Antigravity xhigh is disabled (use high or medium)")
 

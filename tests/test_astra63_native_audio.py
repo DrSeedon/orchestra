@@ -24,11 +24,14 @@ class TestSupportsNativeAudioInputAstra63:
 
         for target in (
             "gpt-6.3-astra",
+            "astra",
             "astra63",
             "  GPT-6.3-ASTRA  ",
             SimpleNamespace(model="gpt-6.3-astra"),
+            SimpleNamespace(model="astra"),
             SimpleNamespace(model="astra63"),
             {"model": "gpt-6.3-astra"},
+            {"model": "astra"},
             {"model": "astra63"},
         ):
             assert models.supports_native_audio_input(target) is True, f"Expected True for {target!r}"
@@ -37,16 +40,16 @@ class TestSupportsNativeAudioInputAstra63:
         monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", raising=False)
         for target in (
             "hub-gpt-6.3-astra",
+            "hubastra",
             "hubastra63",
             "HUB-GPT-6.3-ASTRA",
             SimpleNamespace(model="hub-gpt-6.3-astra"),
+            SimpleNamespace(model="hubastra"),
             SimpleNamespace(model="hubastra63"),
             {"model": "hub-gpt-6.3-astra"},
             "gpt-6.2-astra",
-            "astra",
             "astra62",
             "hub-gpt-6.2-astra",
-            "hubastra",
             "hubastra62",
             "gpt-6-luna",
             "gpt-6.2-sol",
