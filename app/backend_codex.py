@@ -44,6 +44,7 @@ from app.usage_contract import AggregateUsage, TurnUsage, current_context
 logger = logging.getLogger(__name__)
 
 CODEX_BIN = shutil.which("codex") or os.environ.get("CODEX_BIN", "codex")
+UPLOADS_DIR = Path(__file__).resolve().parent.parent / "data" / "uploads"
 
 # Effective context budgets reported by the ChatGPT-auth Codex runtime. The public API
 # advertises a larger GPT-5.6 window, but that is a different surface; local rollout
@@ -1492,6 +1493,16 @@ class CodexBackend(JsonRpcStdioTransport):
             await self.disconnect()
             raise
 
+    def _build_user_input_items(self, message: str) -> list[dict]:
+        from app.models import NATIVE_CODEX_AUDIO_MODELS
+
+        items: list[dict] = [{"type": "text", "text": message}]
+        if self._relay_spec is None and self.model in NATIVE_CODEX_AUDIO_MODELS:
+            from app.native_voice import build_codex_local_audio_inputs
+
+            items.extend(build_codex_local_audio_inputs(message, UPLOADS_DIR))
+        return items
+
     async def send_turn_guard_hint(self, message: str) -> None:
         turn_id = self._active_turn_id
         if turn_id and self.is_alive and self._thread_id:
@@ -1522,7 +1533,7 @@ class CodexBackend(JsonRpcStdioTransport):
         if self._starting_user_turn is not None:
             raise RuntimeError("Codex turn is starting; queue this message")
 
-        user_input = [{"type": "text", "text": message}]
+        user_input = self._build_user_input_items(message)
         if self._active_turn_id:
             try:
                 await self._request("turn/steer", {
