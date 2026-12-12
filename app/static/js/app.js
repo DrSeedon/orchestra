@@ -220,6 +220,51 @@ function _sendFileRawUrl(path, download = false, preview = false) {
 const _SEND_FILE_OPENABLE = /\.(html?|pdf|txt|md|json|csv|log|xml|ya?ml)$/i;
 // The file viewer has no lightbox, so there media also gets the new-tab button.
 const _FILE_MEDIA_OPENABLE = /\.(png|jpe?g|gif|webp|bmp|ico|svg|mp4|webm|mov|m4v|mp3|ogg|oga|wav|m4a|opus|flac)$/i;
+// Code, config, markup, and structured text formats rendered inside #file-preview-modal.
+const _SEND_FILE_TEXT_PREVIEWABLE = /\.(?:markdown|tsv|jsonl|ndjson|toml|ini|cfg|conf|rels|properties|rst|tex|py|pyi|js|mjs|cjs|ts|tsx|jsx|css|scss|less|sh|bash|zsh|fish|sql|cs|cpp|cc|cxx|c|h|hpp|hh|go|rs|java|kt|kts|swift|rb|php|r|lua|ps1|bat|cmd|dockerfile|makefile|cmake|gradle|tf|tfvars|hcl|proto|graphql|gql|diff|patch|vue|svelte|astro|dart|scala|ex|exs|erl|zig|nim|pl|pm|jl|sol|glsl|hlsl|wgsl|shader|plist|service|timer|socket|gitignore|dockerignore|editorconfig)$/i;
+const _SEND_FILE_SPECIAL_TEXT_NAME = /^(?:Dockerfile(?:\.[^/]+)?|Makefile|GNUmakefile|Procfile|Jenkinsfile|Vagrantfile|README|LICENSE|CHANGELOG|\.env\.(?:example|sample|template)|\.gitignore|\.dockerignore|\.editorconfig)$/i;
+
+function _isSendFilePreviewable(filePath) {
+    const p = String(filePath || '').trim();
+    if (!p) return false;
+    if (_SEND_FILE_OPENABLE.test(p) || _FILE_MEDIA_OPENABLE.test(p)) return true;
+    if (typeof _FILE_PREVIEW_RENDERER_RE !== 'undefined' && _FILE_PREVIEW_RENDERER_RE.test(p)) return true;
+    if (_SEND_FILE_TEXT_PREVIEWABLE.test(p)) return true;
+    return _SEND_FILE_SPECIAL_TEXT_NAME.test(_sendFileName(p));
+}
+
+function _openSendFilePreview(filePath) {
+    if (!filePath) return;
+    if (typeof openFilePreview === 'function') {
+        openFilePreview(filePath);
+    } else {
+        _openSendFile(filePath);
+    }
+}
+
+function _createSendFileNameEl(filePath) {
+    const label = _sendFileName(filePath);
+    if (_isSendFilePreviewable(filePath)) {
+        const link = document.createElement('a');
+        link.className = 'sf-file-name sf-file-name-link';
+        link.href = _sendFileRawUrl(filePath);
+        link.textContent = label;
+        link.title = filePath;
+        link.dataset.sendFilePath = filePath;
+        link.addEventListener('click', (e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            _openSendFilePreview(filePath);
+        });
+        return link;
+    }
+    const name = document.createElement('div');
+    name.className = 'sf-file-name';
+    name.textContent = label;
+    name.title = filePath;
+    return name;
+}
 
 function _openSendFile(path) {
     // `download=1` НЕ ставим: именно этот флаг заставляет браузер сохранять вместо показа.
@@ -282,18 +327,17 @@ function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
 
         const details = document.createElement('div');
         details.style.cssText = 'min-width:0;flex:1;overflow:hidden';
-        const name = document.createElement('div');
-        name.textContent = _sendFileName(path);
-        name.style.cssText = 'font-size:11px;color:var(--ink-body);overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-        name.title = path;
+        const name = _createSendFileNameEl(path);
         const pathEl = document.createElement('div');
         pathEl.textContent = path;
         pathEl.title = path;
         pathEl.style.cssText = 'font-size:10px;color:var(--ink-ghost);overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
         details.append(name, pathEl);
         row.appendChild(details);
-        if (downloads && _SEND_FILE_OPENABLE.test(path)) {
-            row.appendChild(_sendFileButton(T('🔗 Open'), () => _openSendFile(path)));
+        if (downloads && (_SEND_FILE_OPENABLE.test(path) || _isSendFilePreviewable(path))) {
+            row.appendChild(_sendFileButton(T('🔗 Open'), () => (
+                typeof openFilePreview === 'function' ? openFilePreview(path) : _openSendFile(path)
+            )));
         }
         if (downloads) row.appendChild(_sendFileButton(T('📥 Download'), () => _downloadSendFile(path)));
         list.appendChild(row);

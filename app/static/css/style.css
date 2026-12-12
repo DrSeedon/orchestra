@@ -3775,3 +3775,32 @@ html[data-theme="classic"][data-ambient-theme]:not([data-ambient-theme="off"]) #
     font-weight: 700;
     color: var(--accent);
 }
+
+/* ── Send-file / send-files clickable filename (V-1473) ────────────────── */
+.sf-file-name {
+    display: block;
+    font-size: 11px;
+    color: var(--ink-body);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+a.sf-file-name-link {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: top;
+    color: var(--ink-strong, var(--ink-body));
+    text-decoration: none;
+    cursor: pointer;
+    border-radius: 4px;
+    transition: color 0.14s ease, text-decoration-color 0.14s ease;
+}
+a.sf-file-name-link:hover {
+    color: var(--accent-ink, var(--accent-mute));
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+a.sf-file-name-link:focus-visible {
+    outline: 2px solid var(--accent-alt, var(--accent));
+    outline-offset: 1px;
+}
