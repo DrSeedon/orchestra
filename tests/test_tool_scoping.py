@@ -121,7 +121,7 @@ def test_real_stdio_worker_stand():
 
 
 def test_non_spawning_worker_roles_drop_orchestrator_only_tools():
-    base = {'read', 'send_message', 'update_progress', 'task_get', 'get_worker_logs', 'skill_get', 'capsule_run'}
+    base = {'read', 'send_message', 'task_get', 'get_worker_logs', 'skill_get', 'capsule_run'}
     all_names = base | set(_ORCHESTRATOR_ONLY_TOOLS)
 
     assert {'worker', 'specialist', 'implementer'} <= NON_SPAWNING_WORKER_ROLES
@@ -134,7 +134,8 @@ def test_non_spawning_worker_roles_drop_orchestrator_only_tools():
         assert role_tool_names(all_names, role) == all_names
 
     for role in NARROW_TOOL_ROLES:
-        narrow = role_tool_names(all_names, role)
+        narrow = role_tool_names(all_names | {'update_progress', 'update_checklist'}, role)
         assert narrow.isdisjoint(_ORCHESTRATOR_ONLY_TOOLS)
-        assert {'read', 'send_message', 'update_progress', 'task_get', 'get_worker_logs', 'skill_get'} <= narrow
+        assert {'read', 'send_message', 'task_get', 'get_worker_logs', 'skill_get'} <= narrow
         assert 'capsule_run' not in narrow
+        assert {'update_progress', 'update_checklist'}.isdisjoint(narrow)

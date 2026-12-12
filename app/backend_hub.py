@@ -77,11 +77,8 @@ OUTBOX_SECTION = (
     "## Reaching Orchestra (optional)\n"
     "You have no Orchestra tools. To reach it, append one JSON object per line to "
     f"`{OUTBOX_NAME}` in the root of this copy (not inside `.orchestra/`); the platform runs the lines when your turn "
-    "ends. It is not part of your result and no answer arrives during this turn. Only these exist:\n"
+    "ends. It is not part of your result and no answer arrives during this turn. Only this exists:\n"
     "{send_line}"
-    '- `{{"tool":"update_progress","args":{{"percent":40,"status":"short phase description"}}}}`\n'
-    '- `{{"tool":"update_checklist","args":{{"items":["step"],"completed":[],"current":0,'
-    '"estimates_minutes":[5]}}}}` (each new or changed step needs a positive estimate in minutes)\n'
     "Nothing else is available from here: the task text already holds everything you need, and "
     "any other line in the file is dropped.\n"
     "</orchestra-link>\n\n"
@@ -130,9 +127,6 @@ ORCHESTRATOR_OUTBOX_SECTION = (
     '- `{{"tool":"merge_worker","args":{{"worker":"worker-slug","target_branch":"main"}}}}` '
     "(optional: `expected_head` 40-char SHA, `acceptance_note`)\n"
     '- `{{"tool":"close_worker","args":{{"worker":"worker-slug","reason":"merged and verified","force":false}}}}`\n'
-    '- `{{"tool":"update_progress","args":{{"percent":50,"status":"short phase description"}}}}`\n'
-    '- `{{"tool":"update_checklist","args":{{"items":["step"],"completed":[],"current":0,'
-    '"estimates_minutes":[5]}}}}`\n'
     "Only direct child workers in `{scope}` can be targeted; unknown tools or foreign targets are rejected.\n"
     "</orchestra-link>\n\n"
 )
@@ -232,9 +226,9 @@ def hub_preamble(who, task_ref: str = "", *, has_link: bool = False, specialist_
     where = (f"Put any notes, reports or other task artifacts under .orchestra/tasks/{task_ref}/ "
              "(create it); nowhere else outside the source tree.\n\n") if task_ref else ""
     link = ""
-    if has_link:
+    if has_link and parent:
         send = (f'- `{{"tool":"send_message","args":{{"message":"..."}}}}` goes to your orchestrator '
-                f'{parent} only; any "to" is ignored\n') if parent else ""
+                f'{parent} only; any "to" is ignored\n')
         link = OUTBOX_SECTION.replace("{{", "{").replace("}}", "}").replace("{send_line}", send)
     specialist = _specialist_instructions(who if specialist_context is None else specialist_context)
     return f"{role}{specialist}{hw.HUB_UV_INSTRUCTIONS}{where}{link}{rules}Task:\n"

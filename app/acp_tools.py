@@ -23,7 +23,7 @@ _ORCHESTRA_MCP_TOOLS = frozenset({
     "get_log_context", "compact_worker", "temp_rule_set", "temp_rule_list",
     "temp_rule_update", "temp_rule_remove", "kill_worker", "stop_worker",
     "send_file", "send_files", "publish_artifact",
-    "notify_user", "update_progress", "update_checklist",
+    "notify_user",
     "change_worker_model", "merge_worker", "resolve_merge_operation",
     "bind_worker_task", "switch_worker_branch", "check_conflict", "worker_wip",
     "acquire_test_lock", "release_test_lock", "test_lock_status", "report_bug",

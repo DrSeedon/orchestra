@@ -99,11 +99,18 @@ def publish_mcp_identity_canary(environ: dict[str, str] | None = None) -> Path |
     return path
 
 _META_ORCHESTRA_TOOLS = frozenset({"orchestra_tool_describe", "orchestra_tool_call"})
+RETIRED_ORCHESTRA_TOOLS = frozenset({"update_progress", "update_checklist"})
+
+
+def _retired_tool_message(name: str) -> str:
+    return f"Tool {name!r} was retired (2026-12-12); no action needed."
+
+
 EAGER_ORCHESTRA_TOOLS = frozenset({
     "send_message", "search_logs", "bg_create", "bg_list", "bg_cancel",
     "worker_wip", "get_log_context", "list_agents",
     "get_worker_logs", "send_file", "send_files",
-    "update_progress", "task_create", "task_update", "task_get",
+    "task_create", "task_update", "task_get",
     "spawn_worker", "merge_worker", "kill_worker",
     "skill_get",
 }) | _META_ORCHESTRA_TOOLS
@@ -117,7 +124,6 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "list_agents": "List orchestrators and workers in project.",
     "get_worker_logs": "Get recent logs from a worker.",
     "get_log_context": "Fetch messages around a log_id from search_logs.",
-    "update_progress": "Update progress: percent 0-100 and short status.",
     "worker_wip": "Show uncommitted files and unmerged commits (empty base_ref uses persisted base).",
     "kill_worker": "Stop and archive a worker. Blocked by dirty/unmerged work unless force=True.",
     "send_file": "Queue local file for Telegram delivery. Retry ambiguous sends with same event_id. as_document forces doc.",
@@ -154,7 +160,6 @@ READ_ONLY_MCP_TOOLS = frozenset({
 
 REDUCER_MCP_TOOLS = frozenset({
     "send_message",
-    "update_progress",
     "list_agents",
 })
 
@@ -355,6 +360,8 @@ class OrchestraMCP(FastMCP):
 
     async def orchestra_tool_call(self, tool: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
         """Call an Orchestra tool. Get its input schema with orchestra_tool_describe."""
+        if tool in RETIRED_ORCHESTRA_TOOLS:
+            return mcp_tool_result(_retired_tool_message(tool))
         self._meta_target(tool)
         return await self._dispatch_tool(tool, arguments or {}, admitted=True)
 
@@ -420,6 +427,8 @@ class OrchestraMCP(FastMCP):
         try:
             if not admitted:
                 await _require_active_acp_turn()
+            if name in RETIRED_ORCHESTRA_TOOLS:
+                return mcp_tool_result(_retired_tool_message(name))
             if name in DISABLED_TOOLS:
                 raise ApiToolError(
                     code="tool_disabled",
@@ -2958,36 +2967,6 @@ async def notify_user(reason: str, kind: str = "legacy") -> str:
             status=200,
         )
     return f"ATTENTION_DURABLE:{event_id}\n{json.dumps(result, ensure_ascii=False)}"
-
-
-@mcp.tool()
-async def update_progress(percent: int, status: str) -> str:
-    """Update task progress. percent: 0-100, status: short description of current step."""
-    result = await _api("POST", f"/api/sessions/{WORKER_NAME}/progress", json={
-        "percent": percent, "status": status, "scope": SCOPE,
-    })
-    if isinstance(result, dict) and result.get("error"):
-        return f"Progress update failed: {result['error']}"
-    return f"Progress: {percent}% — {status}"
-
-
-@mcp.tool()
-async def update_checklist(
-    items: list[str], completed: list[int], current: int | None = None,
-    estimates_minutes: list[float | None] | None = None,
-) -> str:
-    """Create or update your task checklist. Every new or changed step needs a positive estimate in minutes in estimates_minutes (one per item, same order); steps with unchanged text keep their stored estimate, so null is accepted only for those (owner decision, 2026-10-15)."""
-    result = await _api("POST", f"/api/sessions/{quote(WORKER_NAME, safe='')}/checklist", json={
-        "items": items,
-        "completed": completed,
-        "current": current,
-        "estimates_minutes": estimates_minutes,
-    })
-    if isinstance(result, dict) and result.get("error"):
-        return f"Checklist update failed: {result['error']}"
-    completed_count = result.get("completed", 0) if isinstance(result, dict) else 0
-    total_count = result.get("total", 0) if isinstance(result, dict) else 0
-    return f"Checklist updated: {completed_count} of {total_count} steps complete."
 
 
 @mcp.tool()
