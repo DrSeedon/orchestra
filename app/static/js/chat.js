@@ -2437,6 +2437,7 @@ const _RICH_CALLOUTS = {
 const _RICH_INLINE_START = /:(?:ok|green|err|red|warn|amber|info|blue|violet|accent|muted|grad|bar)\[/;
 const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/;
 const _RICH_INLINE_IN_LABEL = /(\\*):([a-z]+)\[((?:\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/g;
+const _RICH_BAR = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/;
 const _RICH_CALLOUT = /^( {0,3}>)[ \t]*\[!(ok|err|warn|info|tip|note|warning|important|caution)\](?:[ \t]+([^\n]*))?(?=\n|$)/i;
 const _RICH_MD_LINK = /\[([^\[\]\r\n]+)\]\(((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+)\)/g;
 const _RICH_BARE_FILE_URI = /(?<!\w)(file:\/\/\/[^\s<>\]\)]+)/gi;
@@ -2493,11 +2494,39 @@ function _formatRichEmphasis(text) {
     return escaped;
 }
 
+function _normalizeCodeSpanInner(inner) {
+    if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^ ]/.test(inner)) {
+        return inner.slice(1, -1);
+    }
+    return inner;
+}
+
+function _matchSingleRichSemantic(text, raw = '') {
+    if (typeof text !== 'string' || /[\r\n]/.test(text) || /[\r\n]/.test(raw)) {
+        return null;
+    }
+    const candidate = text.trim();
+    if (!candidate.startsWith(':') || !_RICH_INLINE_START.test(candidate)) {
+        return null;
+    }
+    const match = _RICH_INLINE.exec(candidate);
+    if (!match || match[0].length !== candidate.length) {
+        return null;
+    }
+    const [, kind, rawLabel] = match;
+    const label = rawLabel.trim();
+    if (!label) return null;
+    if (kind === 'bar') {
+        return _RICH_BAR.test(label) ? {kind, label} : null;
+    }
+    return Object.hasOwn(_RICH_BADGES, kind) ? {kind, label} : null;
+}
+
 function _renderRichSemanticSpan(kind, label) {
     if (kind !== 'bar') {
         return `<span class="rich-badge rich-${_RICH_BADGES[kind]}">${_renderRichLabel(label, false)}</span>`;
     }
-    const bar = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/.exec(label);
+    const bar = _RICH_BAR.exec(label);
     if (!bar) return _escHtml(label);
     const pct = Math.max(0, Math.min(100, Number(bar[1])));
     const tone = pct >= 85 ? 'err' : pct >= 60 ? 'warn' : 'ok';
@@ -2508,9 +2537,16 @@ function _renderRichSemanticSpan(kind, label) {
 function _renderRichLabel(label, allowBadges = true) {
     const codes = [];
     const rawCodes = [];
-    let work = label.replace(/`([^`\r\n]+)`/g, (_, inner) => {
-        const idx = codes.push(`<code>${_escHtml(inner)}</code>`) - 1;
+    const rawCodeSpans = [];
+    let work = label.replace(/(?<!`)(`+)(?!`)([^\r\n]+?)(?<!`)\1(?!`)/g, (full, _, rawInner) => {
+        const inner = _normalizeCodeSpanInner(rawInner);
+        const semantic = allowBadges ? _matchSingleRichSemantic(inner, full) : null;
+        const rendered = semantic
+            ? _renderRichSemanticSpan(semantic.kind, semantic.label)
+            : `<code>${_escHtml(inner)}</code>`;
+        const idx = codes.push(rendered) - 1;
         rawCodes.push(inner);
+        rawCodeSpans.push(full);
         return `\u0000CODE${idx}\u0000`;
     });
     const badges = [];
@@ -2522,7 +2558,7 @@ function _renderRichLabel(label, allowBadges = true) {
             if (slashes.length % 2 === 1) {
                 return slashes.slice(0, -1) + full.slice(slashes.length);
             }
-            const restored = rawInner.replace(/\u0000CODE(\d+)\u0000/g, (__, i) => `\`${rawCodes[Number(i)]}\``);
+            const restored = rawInner.replace(/\u0000CODE(\d+)\u0000/g, (__, i) => rawCodeSpans[Number(i)]);
             const idx = badges.push(_renderRichSemanticSpan(kind, restored.trim())) - 1;
             return `${slashes}\u0000BADGE${idx}\u0000`;
         });
@@ -2610,6 +2646,13 @@ function renderRichMarkdown(text) {
                 if (!callout) return false;
                 const [tone, icon, defaultTitle] = callout;
                 return `<div class="rich-callout rich-${tone}"><div class="rich-callout-title"><span aria-hidden="true">${icon}</span> ${_renderRichLabel(title || T(defaultTitle))}</div><div class="rich-callout-body">${this.parser.parse(tokens)}</div></div>\n`;
+            },
+            codespan({text, raw}) {
+                const semantic = _matchSingleRichSemantic(text, raw);
+                if (semantic) {
+                    return _renderRichSemanticSpan(semantic.kind, semantic.label);
+                }
+                return false;
             },
         },
     });

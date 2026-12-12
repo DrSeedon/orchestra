@@ -245,13 +245,97 @@ def test_callout_title_renders_inline_badges_without_duplicate_overlap():
 
 
 def test_callout_title_preserves_code_spans_and_renders_code_inside_badge():
-    source = "> [!info] Литерал `:warn[raw]` и статус :ok[`PASS`] · :bar[64.5% | 7d]\n> Детали"
+    source = "> [!info] Литерал `\\:warn[raw]` и `literal :warn[raw]` и статус :ok[`PASS`] · :bar[64.5% | 7d]\n> Детали"
     rewritten = telegram_rich_fallback(source)
-    assert "`:warn[raw]`" in rewritten
+    assert "`\\:warn[raw]`" in rewritten
+    assert "`literal :warn[raw]`" in rewritten
     assert "🟢 `PASS`" in rewritten
     assert "64.5% · 7d" in rewritten
     assert rewritten.count("PASS") == 1
     text, _ = convert(rewritten)
-    assert ":warn[raw]" in text
+    assert "\\:warn[raw]" in text
+    assert "literal :warn[raw]" in text
     assert "🟢 PASS" in text
     assert "64.5% · 7d" in text
+
+
+def test_single_backticked_semantic_badges_and_bars_render_with_bare_parity():
+    assert telegram_rich_fallback("`:info[3/4]`") == telegram_rich_fallback(":info[3/4]")
+    assert convert(telegram_rich_fallback("`:info[3/4]`")) == convert(telegram_rich_fallback(":info[3/4]"))
+
+    pair = "`:violet[hubneon]` + `:violet[hubastra]`"
+    assert telegram_rich_fallback(pair) == telegram_rich_fallback(":violet[hubneon] + :violet[hubastra]")
+    pair_text, pair_entities = convert(telegram_rich_fallback(pair))
+    assert pair_text == "hubneon + hubastra"
+    assert [e.type for e in pair_entities] == ["bold", "bold"]
+
+    bar = "`:bar[64.5% | 7d]`"
+    assert telegram_rich_fallback(bar) == "64.5% · 7d"
+    assert convert(telegram_rich_fallback(bar)) == ("64.5% · 7d", [])
+
+    # Bold wrapper does not produce double bold markers.
+    bold_wrapped = "**`:violet[hubneon]`**"
+    assert telegram_rich_fallback(bold_wrapped) == "**hubneon**"
+    assert convert(telegram_rich_fallback(bold_wrapped))[0] == "hubneon"
+
+    # Callout title, callout body, list items, and Markdown table cells.
+    callout_and_table = (
+        "> [!info] Воркер `:violet[hubneon]` · `:bar[64.5% | 7d]` · `:info[3/4]`\n"
+        "> - Пара: `:violet[hubneon]` + `:violet[hubastra]`\n"
+        "> - Прогресс: `:bar[64.5% | 7d]`\n"
+        "\n"
+        "| Model | Status |\n"
+        "| --- | --- |\n"
+        "| Worker | `:violet[hubneon]` |\n"
+        "| Quota | `:bar[64.5% \\| 7d]` |\n"
+    )
+    rewritten = telegram_rich_fallback(callout_and_table)
+    assert ":violet[" not in rewritten
+    assert ":bar[" not in rewritten
+    assert ":info[" not in rewritten
+    text, entities = convert(rewritten)
+    assert "ℹ️ Воркер hubneon · 64.5% · 7d · 3/4" in text
+    assert "Пара: hubneon + hubastra" in text
+    assert "• Worker: hubneon" in text
+    assert "• Quota: 64.5% · 7d" in text
+    assert "code" not in {e.type for e in entities}
+    assert {"blockquote", "bold"} <= {e.type for e in entities}
+
+    # Double-backtick span wrapping a badge with inline code, and nested code inside an outer badge.
+    assert convert(telegram_rich_fallback("`` :ok[`PASS`] ``")) == convert(telegram_rich_fallback(":ok[`PASS`]"))
+    nested = telegram_rich_fallback(":muted[см. `:warn[raw]` и `code`]")
+    assert nested == "см. `:warn[raw]` и `code`"
+    nested_text, nested_entities = convert(nested)
+    assert nested_text == "см. :warn[raw] и code"
+    assert [e.type for e in nested_entities] == ["code", "code"]
+
+    # XSS / HTML payload inside backticked badge matches bare badge escaping.
+    xss = "`:ok[<img src=x onerror=alert(1)>]`"
+    assert telegram_rich_fallback(xss) == telegram_rich_fallback(":ok[<img src=x onerror=alert(1)>]")
+    xss_text, xss_entities = convert(telegram_rich_fallback(xss))
+    assert xss_text == "🟢 <img src=x onerror=alert(1)>"
+    assert [e.type for e in xss_entities] == ["bold"]
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "```\n:warn[raw]\n```",
+        "```md\n`:info[3/4]`\n:warn[raw]\n```",
+        "~~~md\n`:violet[hubneon]`\n:warn[raw]\n~~~",
+        "    :warn[raw]\n    `:ok[PASS]`",
+        "`literal :ok[PASS]`",
+        "``:bar[64.5%] ` [!ok]``",
+        "`\\:warn[raw]`",
+        "\\:ok[escaped]",
+        "`:ok[incomplete`",
+        "`:ok[]`",
+        "`:ok[   ]`",
+        "`:ok[one] :warn[two]`",
+        "`:bar[unknown]`",
+        "`:ok[line1\nline2]`",
+        "`` `:ok[PASS]` ``",
+    ],
+)
+def test_fenced_indented_mixed_escaped_and_incomplete_backticked_badges_stay_raw(sample):
+    assert telegram_rich_fallback(sample) == sample
