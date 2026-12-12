@@ -1878,8 +1878,7 @@
     }
 
     async function _renderImage(ctx) {
-        const useRawDirect = ctx.ext === 'gif' || ctx.ext === 'ico';
-        const primarySrc = useRawDirect ? ctx.rawUrl : `${ctx.rawUrl}&preview=1600`;
+        const primarySrc = ctx.rawUrl;
 
         ctx.contentEl.className = 'flex-1 text-xs fp-container-rich';
         ctx.contentEl.style.cssText = 'overflow:hidden;display:flex;flex-direction:column;max-height:calc(86vh - 54px)';
@@ -1907,6 +1906,7 @@
 
         const img = document.createElement('img');
         img.className = 'fp-preview-img';
+        img.decoding = 'async';
         img.src = primarySrc;
         img.alt = _baseName(ctx.path);
 
@@ -1922,17 +1922,13 @@
         img.addEventListener('click', _toggleZoom);
         zoomHint.addEventListener('click', _toggleZoom);
 
-        let fellBack = false;
-        img.addEventListener('error', () => {
-            if (!fellBack && !useRawDirect) {
-                fellBack = true;
-                img.src = ctx.rawUrl;
-            }
-        });
         img.addEventListener('load', () => {
             if (img.naturalWidth && img.naturalHeight) {
                 dimBadge.textContent = `${img.naturalWidth} × ${img.naturalHeight} px · ${ctx.ext.toUpperCase()}`;
             }
+        });
+        img.addEventListener('error', () => {
+            dimBadge.textContent = `${ctx.ext.toUpperCase()} · ${_t(ctx, 'Failed to load')}`;
         });
 
         stage.appendChild(img);

@@ -320,6 +320,7 @@ function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
             const media = createMediaPreview(previewUrl, {
                 className: 'sf-thumb', alt: _sendFileName(path),
                 style: 'display:block;width:44px;height:44px;object-fit:cover;border-radius:6px;cursor:pointer;border:1px solid rgba(99,102,241,0.2)',
+                fullSrc: rawUrl,
             });
             media.onerror = () => media.remove();
             row.appendChild(media);
@@ -2431,7 +2432,21 @@ function isVideoMedia(src) {
     }
 }
 
-function createMediaPreview(src, {className = '', alt = '', style = '', openOnClick = true} = {}) {
+function _fullQualityMediaUrl(src) {
+    if (typeof src !== 'string' || !src) return src;
+    if (/^(?:data|blob):/i.test(src)) return src;
+    try {
+        const url = new URL(src, window.location.href);
+        if (url.origin !== window.location.origin) return src;
+        if (url.pathname !== '/api/files/raw' || !url.searchParams.has('preview')) return src;
+        url.searchParams.delete('preview');
+        return `${url.pathname}${url.search}${url.hash}`;
+    } catch {
+        return src;
+    }
+}
+
+function createMediaPreview(src, {className = '', alt = '', style = '', openOnClick = true, fullSrc = ''} = {}) {
     const video = isVideoMedia(src);
     const media = document.createElement(video ? 'video' : 'img');
     media.src = src;
@@ -2449,23 +2464,25 @@ function createMediaPreview(src, {className = '', alt = '', style = '', openOnCl
         media.decoding = 'async';
     }
     if (style) media.style.cssText = style;
-    if (openOnClick) media.addEventListener('click', () => openImageLightbox(src));
+    if (openOnClick) media.addEventListener('click', () => openImageLightbox(fullSrc || _fullQualityMediaUrl(src)));
     return media;
 }
 
 function openImageLightbox(src) {
+    const fullSrc = _fullQualityMediaUrl(src);
     const overlay = document.createElement('div');
     overlay.className = 'img-lightbox';
-    const video = isVideoMedia(src);
+    const video = isVideoMedia(fullSrc);
     const media = document.createElement(video ? 'video' : 'img');
-    media.src = src;
-    media.style.cssText = 'max-width:90vw;max-height:90vh;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.6);object-fit:contain';
+    media.src = fullSrc;
+    media.style.cssText = 'max-width:92vw;max-height:92vh;width:auto;height:auto;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.6);object-fit:contain';
     if (video) {
         media.controls = true;
         media.playsInline = true;
         media.preload = 'metadata';
     } else {
-        media.addEventListener('click', (e) => { e.stopPropagation(); window.open(src, '_blank'); });
+        media.decoding = 'async';
+        media.addEventListener('click', (e) => { e.stopPropagation(); window.open(fullSrc, '_blank', 'noopener'); });
     }
     overlay.appendChild(media);
     document.body.appendChild(overlay);
@@ -3013,7 +3030,7 @@ async function openFilePreview(path, opts = {}) {
             const sizeStr = data.size ? ` (${(data.size / 1024).toFixed(1)} KB)` : '';
             if (data.error === 'binary file' && /\.(png|jpg|jpeg|gif|webp|bmp|ico|svg)$/i.test(cleanPath)) {
                 const img = document.createElement('img');
-                img.src = `/api/files/raw?path=${encodeURIComponent(cleanPath)}&preview=1200`;
+                img.src = rawUrl;
                 img.style.cssText = 'max-width:100%;max-height:70vh;border-radius:8px';
                 contentEl.replaceChildren(img);
             } else {
@@ -3031,7 +3048,7 @@ async function openFilePreview(path, opts = {}) {
             }
         } else if (/\.svg$/i.test(cleanPath)) {
             const img = document.createElement('img');
-            img.src = `/api/files/raw?path=${encodeURIComponent(cleanPath)}&preview=1200`;
+            img.src = rawUrl;
             img.style.cssText = 'max-width:100%;max-height:70vh;border-radius:8px';
             contentEl.replaceChildren(img);
         } else {
