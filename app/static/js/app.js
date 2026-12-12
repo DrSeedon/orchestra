@@ -3950,7 +3950,7 @@ function selectOrchestrator(name, scope) {
 // NB: объявлен выше, рядом с _chatFollow — _trimChatNodes читает его раньше этой строки,
 // а `let` не поднимается: обращение до инициализации бросило бы ReferenceError.
 
-function _renderHistory(agent, rows) {
+function _renderHistory(agent, rows, options = {}) {
     _resetChatFrameState();
     _chatTrimLimit = MAX_CHAT_NODES;
     const meta = chatLogs[agent] = _newChatLogState();
@@ -3975,7 +3975,11 @@ function _renderHistory(agent, rows) {
             chat.appendChild(frag);
         }
     }
-    meta.canLoadOlder = rows.length > 0;
+    if (chat && chat.children.length > _chatTrimLimit) {
+        _chatTrimLimit = chat.children.length + 50;
+    }
+    const explicitHasMore = typeof options?.hasMore === 'boolean' ? options.hasMore : null;
+    meta.canLoadOlder = explicitHasMore !== null ? explicitHasMore : rows.length > 0;
     if (currentScope && Number.isFinite(meta.lastId) && meta.lastId > 0) {
         const activeOrch = orchData.find(o => o.scope === currentScope && o.name === agent);
         if (activeOrch) _recordScopeSeen(currentScope, activeOrch, meta.lastId);
@@ -4000,6 +4004,143 @@ function _afterPaint(fn) {
     requestAnimationFrame(() => requestAnimationFrame(fn));
 }
 
+const _CHAT_BACKFILL_MIN_VISIBLE = 3;
+const _CHAT_BACKFILL_PAGE_SIZE = 200;
+const _CHAT_BACKFILL_MAX_PAGES = 5;
+const _CHAT_BACKFILL_BUDGET_MS = 1500;
+const _CHAT_VISIBLE_CONVERSATION_TYPES = new Set([
+    'user',
+    'user_message',
+    'text',
+    'assistant',
+    'error',
+]);
+const _historyFetchMeta = new WeakMap();
+
+function _isVisibleConversationRow(row) {
+    if (!row || typeof row !== 'object') return false;
+    const type = String(row.type || '');
+    if (!_CHAT_VISIBLE_CONVERSATION_TYPES.has(type)) return false;
+    const rawContent = (type === 'user_message' && typeof row.display_content === 'string' && row.display_content.trim())
+        ? row.display_content
+        : String(row.content || '');
+    if (!rawContent.trim()) return false;
+    if (type === 'error' && /^compact attempt \d+\/\d+ failed:/.test(rawContent)) return false;
+    if (typeof _t3IsHiddenGuardNotice === 'function' && _t3IsHiddenGuardNotice(type, rawContent, row)) return false;
+    if (typeof _t3ParseGuardNotice === 'function' && _t3ParseGuardNotice(type, rawContent, row)) return false;
+    return true;
+}
+
+function _minFiniteRowId(rows) {
+    let minId = Infinity;
+    for (const row of rows) {
+        const id = Number(row?.id);
+        if (Number.isFinite(id) && id > 0 && id < minId) minId = id;
+    }
+    return Number.isFinite(minId) ? minId : null;
+}
+
+// #V-1471: When the newest 100 raw rows are all tool/tool_result/thinking (which collapse into
+// a single .t3-activity-group), auto-backfill older pages within strict count & time bounds so
+// opening a busy running session immediately shows real conversation bubbles instead of an empty chat.
+async function _backfillEmptyHistory(name, scope, initialRows, signal) {
+    const seenIds = new Set();
+    let visibleCount = 0;
+    for (const row of initialRows) {
+        const id = Number(row?.id);
+        if (Number.isFinite(id) && id > 0) seenIds.add(id);
+        if (_isVisibleConversationRow(row)) visibleCount += 1;
+    }
+    let oldestId = _minFiniteRowId(initialRows);
+    if (initialRows.length < _CHAT_PAGE) {
+        return { rows: initialRows, hasMore: false, backfilled: false, failedSoft: false };
+    }
+    if (visibleCount >= _CHAT_BACKFILL_MIN_VISIBLE || !oldestId || oldestId <= 1) {
+        return { rows: initialRows, hasMore: Boolean(oldestId && oldestId > 1), backfilled: false, failedSoft: false };
+    }
+
+    let combined = initialRows;
+    let hasMore = oldestId > 1;
+    let pagesFetched = 0;
+    let backfilled = false;
+    let failedSoft = false;
+    const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now());
+    const startedAt = nowMs();
+
+    while (
+        visibleCount < _CHAT_BACKFILL_MIN_VISIBLE
+        && pagesFetched < _CHAT_BACKFILL_MAX_PAGES
+        && oldestId > 1
+        && !signal?.aborted
+    ) {
+        const elapsed = nowMs() - startedAt;
+        if (elapsed >= _CHAT_BACKFILL_BUDGET_MS) break;
+        const remainingMs = _CHAT_BACKFILL_BUDGET_MS - elapsed;
+        const q = new URLSearchParams({
+            scope,
+            before_id: String(oldestId),
+            limit: String(_CHAT_BACKFILL_PAGE_SIZE),
+            compact_tools: '1',
+            cap: String(_CHAT_ROW_CAP),
+        });
+        let older;
+        try {
+            older = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
+                signal,
+                priority: 'critical',
+                cache: 'no-store',
+                timeoutMs: Math.max(150, Math.ceil(remainingMs)),
+            });
+        } catch (err) {
+            if (signal?.aborted || err?.name === 'AbortError') throw err;
+            console.warn(`[chat] backfill ${name} before_id=${oldestId} failed — ${err?.name || 'Error'}: ${err?.message || ''}`);
+            failedSoft = true;
+            hasMore = oldestId > 1;
+            break;
+        }
+        if (signal?.aborted) break;
+        if (!Array.isArray(older)) {
+            failedSoft = true;
+            hasMore = oldestId > 1;
+            break;
+        }
+        pagesFetched += 1;
+        if (older.length === 0) {
+            hasMore = false;
+            break;
+        }
+        const olderMinId = _minFiniteRowId(older);
+        if (!olderMinId || olderMinId >= oldestId) {
+            hasMore = false;
+            break;
+        }
+        const freshOlder = [];
+        for (const row of older) {
+            const id = Number(row?.id);
+            if (Number.isFinite(id) && id > 0) {
+                if (seenIds.has(id)) continue;
+                seenIds.add(id);
+            }
+            freshOlder.push(row);
+            if (_isVisibleConversationRow(row)) visibleCount += 1;
+        }
+        if (freshOlder.length > 0) {
+            combined = freshOlder.concat(combined);
+            backfilled = true;
+        }
+        oldestId = olderMinId;
+        if (older.length < _CHAT_BACKFILL_PAGE_SIZE || oldestId <= 1) {
+            hasMore = false;
+            break;
+        }
+        hasMore = true;
+    }
+
+    return { rows: combined, hasMore, backfilled, failedSoft };
+}
+
 async function _fetchHistory(name, scope, signal) {
     const key = `${scope}\0${name}`;
     const previous = _chatHistorySnapshots.get(key);
@@ -4011,7 +4152,7 @@ async function _fetchHistory(name, scope, signal) {
         compact_tools: '1',
         cap: String(_CHAT_ROW_CAP),
     });
-    const rows = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
+    const initialRows = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
         signal,
         priority: 'critical',
         pollKey: 'chat',
@@ -4019,16 +4160,21 @@ async function _fetchHistory(name, scope, signal) {
         headers: previous?.etag ? {'If-None-Match': previous.etag} : {},
         onResponse: resp => { etag = resp.headers.get('ETag') || ''; },
     });
-    if (rows === null) {
+    if (initialRows === null) {
         if (!previous?.etag) throw new TypeError('chat history returned 304 without a validated snapshot');
         return previous.rows;
     }
-    if (!Array.isArray(rows)) throw new TypeError('chat history response is not an array');
+    if (!Array.isArray(initialRows)) throw new TypeError('chat history response is not an array');
+    const result = await _backfillEmptyHistory(name, scope, initialRows, signal);
+    _historyFetchMeta.set(result.rows, {
+        hasMore: result.hasMore,
+        backfilled: result.backfilled,
+    });
     if (!signal?.aborted) {
-        if (etag) _chatHistorySnapshots.set(key, {etag, rows});
+        if (etag && !result.failedSoft) _chatHistorySnapshots.set(key, {etag, rows: result.rows});
         else _chatHistorySnapshots.delete(key);
     }
-    return rows;
+    return result.rows;
 }
 
 const _chatHistorySnapshots = new Map();
@@ -4422,7 +4568,8 @@ async function _showChatFor(name, scope, options = {}) {
         const rows = await _fetchHistory(name, scope, controller.signal);
         clearSlowFallback();
         if (!_chatLoadIsCurrent(generation, name, scope)) return false;
-        _chatSessionId = rows.length ? rows[0].session_id : null;
+        const fetchMeta = _historyFetchMeta.get(rows);
+        _chatSessionId = rows.length ? (rows[rows.length - 1].session_id || rows[0].session_id || null) : null;
         const freshChat = $('#chat');
         if (freshChat) {
             delete freshChat.dataset.offlineSnapshot;
@@ -4431,7 +4578,7 @@ async function _showChatFor(name, scope, options = {}) {
             freshChat.replaceChildren();
         }
         _showChatOfflineBanner(false);
-        _renderHistory(name, rows);
+        _renderHistory(name, rows, fetchMeta || {});
         _saveChatOfflineSnapshot(scope, name, rows, _chatSessionId);
         if (typeof _reconcileAndMountPendingSendsForChat === 'function') {
             _reconcileAndMountPendingSendsForChat(scope, name, rows);
