@@ -1,4 +1,4 @@
-"""Helpers for native Gemini audio input (.ogg) without Deepgram transcription."""
+"""Helpers for native audio input (Gemini inline audio / Codex localAudio) without Deepgram."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import re
 from pathlib import Path
 
 NATIVE_AUDIO_INLINE_MAX_BYTES = 20 * 1024 * 1024
+NATIVE_AUDIO_EXTENSIONS = (".ogg", ".wav", ".mp3")
 _VOICE_PATH_RE = re.compile(r"\[(?:voice|video_note):[^\]\n]*?(?:/[^\s\]|]+\.ogg)\b[^\]\n]*?\]")
 _ABS_OGG_RE = re.compile(r"(/[^\s\]|]+\.ogg)\b")
+_AUDIO_TAG_RE = re.compile(r"\[(?:voice|video_note|audio):[^\]\n]+\]")
 
 
 def format_native_voice_tag(
@@ -20,7 +22,7 @@ def format_native_voice_tag(
     companion_video: str | Path | None = None,
     filename: str = "",
 ) -> str:
-    """Format the canonical prompt tag instructing Gemini to listen to audio directly."""
+    """Format the canonical prompt tag instructing audio-capable models to listen directly."""
     dur_part = ""
     if duration_seconds is not None:
         try:
@@ -39,7 +41,10 @@ def format_native_voice_tag(
         )
     if source == "audio":
         label = filename or Path(str(path)).name
-        return f"[audio: {path} | {label}{dur_part} — прослушай аудиофайл сам напрямую через read_file]"
+        return (
+            f"[audio: {path} | {label}{dur_part} — "
+            f"прослушай аудиофайл сам напрямую (через read_file, если аудио не приложено inline)]"
+        )
     if source == "dashboard":
         return (
             f"[voice: {path}{dur_part} — голосовое сообщение с микрофона (без Deepgram): "
@@ -117,6 +122,69 @@ def extract_native_voice_paths(
             seen.add(candidate)
             found.append(candidate)
     return found
+
+
+def extract_native_audio_paths(
+    text: str,
+    allowed_dir: Path,
+    *,
+    max_bytes: int = NATIVE_AUDIO_INLINE_MAX_BYTES,
+    extensions: tuple[str, ...] = NATIVE_AUDIO_EXTENSIONS,
+) -> list[Path]:
+    """Return validated audio file paths referenced in native audio tags inside allowed_dir."""
+    if not text or (
+        "[voice:" not in text
+        and "[video_note:" not in text
+        and "[audio:" not in text
+    ):
+        return []
+    allowed_exts = {ext.lower() for ext in extensions if ext}
+    if not allowed_exts:
+        return []
+    ext_alt = "|".join(re.escape(ext.lstrip(".")) for ext in sorted(allowed_exts, key=len, reverse=True))
+    path_re = re.compile(
+        rf"(/(?:[^\s\]|]| (?!/))+?\.(?:{ext_alt}))(?=$|[\s\]|,;)])",
+        re.IGNORECASE,
+    )
+    root = allowed_dir.resolve()
+    seen: set[Path] = set()
+    found: list[Path] = []
+    for tag_match in _AUDIO_TAG_RE.finditer(text):
+        for path_match in path_re.finditer(tag_match.group(0)):
+            raw_path = path_match.group(1)
+            try:
+                candidate = Path(raw_path).resolve()
+            except (OSError, ValueError):
+                continue
+            if candidate in seen:
+                continue
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                continue
+            if candidate.suffix.lower() not in allowed_exts or not candidate.is_file():
+                continue
+            try:
+                if candidate.stat().st_size > max_bytes:
+                    continue
+            except OSError:
+                continue
+            seen.add(candidate)
+            found.append(candidate)
+    return found
+
+
+def build_codex_local_audio_inputs(
+    text: str,
+    allowed_dir: Path,
+    *,
+    max_bytes: int = NATIVE_AUDIO_INLINE_MAX_BYTES,
+) -> list[dict[str, str]]:
+    """Build Codex app-server LocalAudioUserInput items for validated audio uploads."""
+    return [
+        {"type": "localAudio", "path": str(path)}
+        for path in extract_native_audio_paths(text, allowed_dir, max_bytes=max_bytes)
+    ]
 
 
 def build_inline_audio_blocks(

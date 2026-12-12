@@ -136,7 +136,8 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec(id="gpt-6.2-astra", name="GPT-6.2 Astra", runtime="codex", provider="openai",
               context_length=272000, price_input=8.0, price_output=40.0, default_agents=True),
     ModelSpec(id="gpt-6.3-astra", name="GPT-6.3 Astra", runtime="codex", provider="openai",
-              context_length=272000, price_input=8.0, price_output=40.0, default_agents=True),
+              context_length=272000, price_input=8.0, price_output=40.0, default_agents=True,
+              input_modalities=("text", "image", "audio")),
     # Conservative Codex fallback, not the public API's 1.05M window. Native
     # catalog/config metadata and rollout telemetry remain the runtime authority.
     ModelSpec(
@@ -2633,10 +2634,14 @@ def validate_model_reason(model: str, reason: str = "", **context) -> str:
 
 
 HUB_NATIVE_AUDIO_MODELS = frozenset({HUB_NEON_MODEL, HUB_HYDROGEN_MODEL})
+# Verified empirically on local VPS codex-cli 0.177.3 via LocalAudioUserInput.
+# hub-gpt-6.3-astra is excluded: MultiCode Hub (codex 0.174.0) returns HTTP 400
+# "Audio input is not supported by this model", so Hub stays on Deepgram.
+NATIVE_CODEX_AUDIO_MODELS = frozenset({"gpt-6.3-astra"})
 
 
 def supports_native_audio_input(target: object) -> bool:
-    """Return True for Antigravity Gemini and active Hub Gemini models that listen to .ogg natively."""
+    """Return True for models with empirically verified native audio input."""
     if target is None:
         return False
     if isinstance(target, str):
@@ -2656,4 +2661,8 @@ def supports_native_audio_input(target: object) -> bool:
     if (spec is not None and spec.provider_account is not None and spec.runtime == "antigravity"
             and str(spec.underlying_model or "").startswith("gemini-")):
         return True
-    return resolved.startswith("antigravity/gemini-") or resolved in HUB_NATIVE_AUDIO_MODELS
+    return (
+        resolved.startswith("antigravity/gemini-")
+        or resolved in HUB_NATIVE_AUDIO_MODELS
+        or resolved in NATIVE_CODEX_AUDIO_MODELS
+    )
