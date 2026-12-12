@@ -2477,7 +2477,7 @@ function _resetChatFrameState() {
     resetCompactEventCards();
 }
 
-function _removeCodexThinkingLive(activity, itemId = '') {
+function _removeCodexThinkingLive(activity, itemId = '', beforeNode = null) {
     if (itemId) {
         for (const [k, node] of [..._codexLiveThoughts.entries()]) {
             if ((!activity || node.dataset.activity === activity) && (node.dataset.baseItemId === itemId || k.includes(itemId))) {
@@ -2505,6 +2505,12 @@ function _removeCodexThinkingLive(activity, itemId = '') {
     }
     for (const [k, node] of [..._codexLiveThoughts.entries()]) {
         if (node.dataset.activity === activity) {
+            if (beforeNode && typeof beforeNode.compareDocumentPosition === 'function' && typeof Node !== 'undefined') {
+                const target = node._t3Group || node;
+                if (target.isConnected && (beforeNode.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                    continue;
+                }
+            }
             if (typeof _t3RemoveStepNode === 'function') _t3RemoveStepNode(node);
             node.remove();
             _codexLiveThoughts.delete(k);
@@ -3477,7 +3483,7 @@ function _updateCompactToolResult(card, content, isBase64Image, isError = false)
     card.dataset.resultContent = content;
 }
 
-function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, insertAndFollow, isBase64Image, toolMeta) {
+function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, insertAndFollow, isBase64Image, toolMeta, insertOptions) {
     if (!window.compactMode || (type !== 'tool' && type !== 'tool_result')) return false;
     if (type === 'tool_result') {
         const lazyMatch = _t3FindLazyToolForResult(chat, payload, anchor, true);
@@ -3498,7 +3504,7 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
     if (type === 'tool' && !_t3BypassCollapse) {
         const meta = toolMeta || _t3ExtractToolMeta(content, payload);
         if (_t3IsNoiseCategory(meta.category)) {
-            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts, insertOptions);
             const toolUseId = payload?.tool_use_id || meta.parsed?._codex_item_id || '';
             if (toolUseId) liveRemoveToolInput(toolUseId);
             if (group.dataset.expanded !== '1') {
@@ -3548,14 +3554,14 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
             _adoptOrphanResults(chat, line);
             return true;
         }
-        _t3SealPrecedingGroup(chat, anchor, ts);
+        _t3SealPrecedingGroup(chat, anchor, ts, insertOptions);
     }
 
     const line = buildCompactToolLine(type, content, ts, payload);
     if (type === 'tool' && line.dataset.toolUseId) liveRemoveToolInput(line.dataset.toolUseId);
     if (type === 'tool_result' && !_t3BypassCollapse && !isBase64Image) {
         if (line.hidden && line.style.display === 'none') {
-            insertAndFollow(line);
+            insertAndFollow(line, null, insertOptions);
             return true;
         }
         const cleanPrev = _t3SingleLinePreview(
@@ -3564,7 +3570,7 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
         );
         const isError = payload?.tool_is_error === true || payload?.tool_is_error === 1 || /<tool_use_error>/.test(content);
         if (typeof _stampChatLogNode === 'function') _stampChatLogNode(line, payload);
-        const group = _t3GetOrCreateGroup(chat, anchor, ts);
+        const group = _t3GetOrCreateGroup(chat, anchor, ts, insertOptions);
         _t3AddStep(group, {
             key: payload?.id != null ? `orphan-res:${payload.id}` : `orphan-res:${++_t3StepSeq}`,
             kind: 'tool_result',
@@ -3585,7 +3591,7 @@ function _renderCompactToolEntry(type, content, ts, payload, chat, anchor, inser
         _trimChatNodes(chat);
         if (type === 'tool' && line.dataset.compactTool) liveStartToolClock(line, line.dataset.toolRaw, content, ts);
         if (type === 'tool') _adoptOrphanResults(chat, line);
-    });
+    }, insertOptions);
     return true;
 }
 
@@ -6414,7 +6420,10 @@ function _t3FindLazyToolForResult(chat, payload, anchor, compact) {
         return null;
     }
     // No tool_use_id: match only if there is a single unresolved lazy tool in the immediately preceding group.
-    const insertionPoint = _t3InsertionPoint(chat, anchor);
+    const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
+    const insertionPoint = (!anchor && !replaying && typeof _hasStreamBubbleContent === 'function' && _hasStreamBubbleContent())
+        ? null
+        : _t3InsertionPoint(chat, anchor);
     const prev = _t3PrevMeaningfulSibling(chat, insertionPoint);
     if (!prev || prev.dataset.t3ActivityGroup !== '1' || !prev._t3State) return null;
     const pending = prev._t3State.items.filter(it =>
@@ -6904,12 +6913,23 @@ function _t3FormatCategoryGroupLabel(category, items) {
     return items[0]?.title || (ru ? 'Шаг' : 'Step');
 }
 
-function _t3InsertionPoint(chat, anchor) {
+function _t3InsertionPoint(chat, anchor, options) {
     if (anchor) return anchor;
-    const liveSegment = typeof _firstLiveAcpSegment === 'function' ? _firstLiveAcpSegment(chat) : null;
+    if (options && options.live) return null;
+    const liveSegment = typeof _firstLiveAcpSegment === 'function'
+        ? _firstLiveAcpSegment(chat, options)
+        : null;
     if (liveSegment) return liveSegment;
     if (typeof streamBubble !== 'undefined' && streamBubble && streamBubble.parentNode === chat) return streamBubble;
     return null;
+}
+
+function _t3NextMeaningfulSibling(node) {
+    let cur = node ? (node.nextElementSibling || node.nextSibling || null) : null;
+    while (cur && (cur.id === 'waiting-indicator' || (cur.hidden && cur.style && cur.style.display === 'none'))) {
+        cur = cur.nextElementSibling || cur.nextSibling || null;
+    }
+    return cur;
 }
 
 function _t3PrevMeaningfulSibling(chat, insertionPoint) {
@@ -7140,8 +7160,8 @@ function _t3ScheduleExpandedRender(group) {
     else setTimeout(flush, 0);
 }
 
-function _t3GetOrCreateGroup(chat, anchor, ts) {
-    const insertionPoint = _t3InsertionPoint(chat, anchor);
+function _t3GetOrCreateGroup(chat, anchor, ts, options) {
+    const insertionPoint = _t3InsertionPoint(chat, anchor, options);
     const prev = _t3PrevMeaningfulSibling(chat, insertionPoint);
     if (prev && prev.dataset.t3ActivityGroup === '1' && prev.dataset.t3Sealed !== '1') {
         return prev;
@@ -7237,9 +7257,9 @@ function _t3GetOrCreateGroup(chat, anchor, ts) {
     return group;
 }
 
-function _t3SealPrecedingGroup(chat, anchor, ts) {
+function _t3SealPrecedingGroup(chat, anchor, ts, options) {
     if (!chat) return;
-    const insertionPoint = _t3InsertionPoint(chat, anchor);
+    const insertionPoint = _t3InsertionPoint(chat, anchor, options);
     const prev = _t3PrevMeaningfulSibling(chat, insertionPoint);
     if (!prev || prev.dataset.t3ActivityGroup !== '1') return;
     const state = prev._t3State;
@@ -7837,9 +7857,71 @@ function _handleInterAgentToolResult(chat, content, ts, payload, anchor) {
 }
 
 const _acpSegments = new Map();
-function _firstLiveAcpSegment(chat) {
+function _acpSegmentOrder(id) {
+    if (typeof id !== 'string' || !id) return null;
+    const match = /^acp:[^:]+:[^:]+:(?:[^:]+:)?(\d+)$/.exec(id)
+        || /^rt:acp:[^:]+:(\d+)(?::\d+)?$/.exec(id);
+    if (!match) return null;
+    const order = Number(match[1]);
+    return Number.isSafeInteger(order) ? order : null;
+}
+function _acpSegmentScope(id) {
+    if (typeof id !== 'string' || !id) return null;
+    const match = /^(acp:[^:]+:[^:]+):/.exec(id) || /^(rt:acp:[^:]+):/.exec(id);
+    return match ? match[1] : null;
+}
+function _acpSegmentPrecedesLive(liveNode, segmentId) {
+    if (!liveNode) return false;
+    const newOrder = _acpSegmentOrder(segmentId);
+    if (newOrder === null) return true;
+    const liveId = liveNode.dataset ? (liveNode.dataset.segmentId || '') : '';
+    const liveOrder = _acpSegmentOrder(liveId);
+    if (liveOrder === null) return true;
+    const newScope = _acpSegmentScope(segmentId);
+    const liveScope = _acpSegmentScope(liveId);
+    if (newScope && liveScope && newScope !== liveScope) return false;
+    return newOrder < liveOrder;
+}
+function _hasStreamBubbleContent() {
+    if (typeof streamBubble === 'undefined' || !streamBubble || !streamBubble.isConnected) return false;
+    if ((typeof streamContent === 'string' && streamContent.trim())
+        || (typeof streamPending === 'string' && streamPending.trim())) {
+        return true;
+    }
+    return Boolean(streamBubble.textContent && streamBubble.textContent.trim());
+}
+function _sealPrecedingLiveAcpSegments(chat, excludeId, options) {
+    if (!chat) return;
+    const strictOrderOnly = Boolean(options && options.strictOrderOnly);
+    const exclude = excludeId ? String(excludeId) : '';
+    const newOrder = exclude ? _acpSegmentOrder(exclude) : null;
+    const newScope = exclude ? _acpSegmentScope(exclude) : null;
+    if (strictOrderOnly && newOrder === null) return;
     for (const node of chat.children) {
-        if (node.dataset.acpSegmentLive === '1') return node;
+        if (!node.dataset || node.dataset.acpSegmentLive !== '1') continue;
+        const liveId = node.dataset.segmentId || '';
+        if (exclude && liveId === exclude) continue;
+        const liveOrder = liveId ? _acpSegmentOrder(liveId) : null;
+        const liveScope = liveId ? _acpSegmentScope(liveId) : null;
+        if (strictOrderOnly) {
+            if (liveOrder === null || !newScope || !liveScope || newScope !== liveScope || !(liveOrder < newOrder)) {
+                continue;
+            }
+        } else if (newOrder !== null && liveOrder !== null && newScope && liveScope && newScope === liveScope && liveOrder > newOrder) {
+            continue;
+        }
+        node.dataset.acpSegmentLive = '0';
+        node.classList.remove('streaming');
+    }
+}
+function _firstLiveAcpSegment(chat, options) {
+    if (!chat) return null;
+    if (options && options.live) return null;
+    const segmentId = options && options.segmentId ? String(options.segmentId) : '';
+    for (const node of chat.children) {
+        if (node.dataset && node.dataset.acpSegmentLive === '1') {
+            if (!segmentId || _acpSegmentPrecedesLive(node, segmentId)) return node;
+        }
     }
     return null;
 }
@@ -7874,17 +7956,19 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         }
         return true;
     }
-    if (!isThought) {
-        _t3SealPrecedingGroup(chat, anchor, ts);
+    if (!isThought && segment) {
+        const segAnchor = segment.node.parentNode === chat ? segment.node : anchor;
+        _t3SealPrecedingGroup(chat, segAnchor, ts);
     }
     if (!segment) {
         const node = document.createElement('div');
         node.dataset.segmentId = id;
         if (isThought) {
+            if (!anchor) _sealPrecedingLiveAcpSegments(chat, id, { strictOrderOnly: !live });
             node.dataset.expanded = '0';
             node.className = 'codex-activity-card codex-thinking-card' + (live ? ' codex-thinking-live' : '');
             segment = {node, content:'', final:false}; _acpSegments.set(id, segment);
-            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts, { live, segmentId: id });
             const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
             _t3AddStep(group, {
                 key: `acp-thought:${id}`,
@@ -7900,14 +7984,22 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
                 ts,
             });
         } else {
+            const before = anchor || (!live ? _firstLiveAcpSegment(chat, { live: false, segmentId: id }) : null);
+            if (!anchor) _sealPrecedingLiveAcpSegments(chat, id, { strictOrderOnly: !live });
+            _t3SealPrecedingGroup(chat, before, ts, { live, segmentId: id });
             node.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot markdown-body';
             segment = {node, content:'', final:false}; _acpSegments.set(id, segment);
-            const before = anchor || (!live && _firstLiveAcpSegment(chat));
             if (before) chat.insertBefore(node, before); else chat.appendChild(node);
         }
     }
     segment.content = nextContent;
-    segment.node.dataset.acpSegmentLive = live ? '1' : '0';
+    const supersededByFollowing = !isThought && live && Boolean(
+        segment.node.parentNode === chat
+        && typeof _t3NextMeaningfulSibling === 'function'
+        && _t3NextMeaningfulSibling(segment.node)
+    );
+    const effectiveLive = live && !supersededByFollowing;
+    segment.node.dataset.acpSegmentLive = effectiveLive ? '1' : '0';
     if (isThought) {
         _syncThinkingCard(segment.node, segment.content, live ? T('◇ Reasoning live') : T('◇ Reasoning'), {live});
         segment.node.classList.toggle('streaming', live);
@@ -7918,7 +8010,7 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
             if (segment.node._t3Group.dataset.expanded === '1') _t3ScheduleExpandedRender(segment.node._t3Group);
         }
     } else {
-        segment.node.classList.toggle('streaming', live);
+        segment.node.classList.toggle('streaming', effectiveLive);
         segment.node.innerHTML = renderRichMarkdown(segment.content);
     }
     if (!isThought && typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(segment.node, type, ts);
@@ -8008,30 +8100,34 @@ function addChatEntry(type, content, ts, anchor, payload) {
     const chat = _chatRoot();
     const replayingHistory = typeof _replayingHistory !== 'undefined' && _replayingHistory;
     let _insertedBeforeStream = false;
-    const _insert = (el) => {
+    const _insert = (el, insertOptions) => {
         _tagChatTimelineNode(el, type, ts);
         _stampChatLogNode(el, payload);
         if (payload && payload.trunc && type !== 'compact_event') _attachTruncNotice(el, payload, type, ts);
         if (anchor) return chat.insertBefore(el, anchor);
         const wasAtBottom = replayingHistory ? false : _chatAtBottom(chat);
         let inserted;
-        const liveSegment = _firstLiveAcpSegment(chat);
-        if (liveSegment || (streamBubble && streamBubble.parentNode === chat)) {
+        const liveInsert = Boolean(insertOptions && insertOptions.live);
+        const liveSegment = liveInsert ? null : _firstLiveAcpSegment(chat, insertOptions);
+        const beforeNode = liveInsert
+            ? null
+            : (liveSegment || (streamBubble && streamBubble.parentNode === chat ? streamBubble : null));
+        if (beforeNode) {
             _insertedBeforeStream = true;
-            inserted = chat.insertBefore(el, liveSegment || streamBubble);
+            inserted = chat.insertBefore(el, beforeNode);
         } else {
             inserted = chat.appendChild(el);
         }
         if (!replayingHistory && !scrollAfterLoad && !wasAtBottom) _markChatHasNewBelow();
         return inserted;
     };
-    const _insertAndFollow = (el, afterInsert) => {
+    const _insertAndFollow = (el, afterInsert, insertOptions) => {
         const wasAtBottom = replayingHistory
             ? false
             : ((type === 'user_message')
                 ? _chatIsCurrentlyAtBottom(chat)
                 : _chatAtBottom(chat));
-        const inserted = _insert(el);
+        const inserted = _insert(el, insertOptions);
         if (afterInsert) afterInsert(inserted);
         if (!replayingHistory && !anchor && !_insertedBeforeStream && wasAtBottom) chat.scrollTop = chat.scrollHeight;
         return inserted;
@@ -8048,8 +8144,10 @@ function addChatEntry(type, content, ts, anchor, payload) {
         removeWaitingIndicator();
         const rawToolName = payload?.tool_name || payload?.short_name || '';
         const cat = _t3ClassifyTool(rawToolName);
+        if (!replayingHistory && !anchor) _sealPrecedingLiveAcpSegments(chat, '');
+        const liveOpts = { live: !replayingHistory };
         if (!_t3BypassCollapse && _t3IsNoiseCategory(cat)) {
-            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts, liveOpts);
             const liveInsert = (el) => {
                 const ru = _t3IsRu();
                 const shortName = typeof toolShortName === 'function' ? T(toolShortName(rawToolName)) : (rawToolName || 'tool');
@@ -8071,7 +8169,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
             liveRenderToolInput(payload || {}, content, liveInsert);
             return;
         }
-        liveRenderToolInput(payload || {}, content, _insert);
+        liveRenderToolInput(payload || {}, content, el => _insert(el, liveOpts));
         return;
     }
 
@@ -8134,7 +8232,8 @@ function addChatEntry(type, content, ts, anchor, payload) {
             _codexLiveThoughts.set(key, liveCard);
             _codexThinkingLive = liveCard;
             _codexThinkingKey = key;
-            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            if (!replayingHistory && !anchor) _sealPrecedingLiveAcpSegments(chat, itemId);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts, { live: !replayingHistory, segmentId: itemId });
             _t3AddStep(group, {
                 key: `thought-live:${key}`,
                 kind: 'thinking',
@@ -8189,7 +8288,8 @@ function addChatEntry(type, content, ts, anchor, payload) {
             title.className = 'codex-live-label';
             title.textContent = T('± Live turn diff');
             _codexTurnDiffBubble.appendChild(title);
-            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            if (!replayingHistory && !anchor) _sealPrecedingLiveAcpSegments(chat, '');
+            const group = _t3GetOrCreateGroup(chat, anchor, ts, { live: !replayingHistory });
             _t3AddStep(group, {
                 key: `turn-diff:${++_t3StepSeq}`,
                 kind: 'turn_diff',
@@ -8235,6 +8335,19 @@ function addChatEntry(type, content, ts, anchor, payload) {
     if (type === 'tool_result' && _handleInterAgentToolResult(chat, content, ts, payload, anchor)) {
         return;
     }
+    let _toolInsertOpts = null;
+    if (type === 'tool') {
+        const liveTool = !replayingHistory && !anchor;
+        const hadLiveAcp = liveTool && Boolean(_firstLiveAcpSegment(chat));
+        if (hadLiveAcp) _sealPrecedingLiveAcpSegments(chat, '');
+        const afterStream = liveTool && (hadLiveAcp || _hasStreamBubbleContent());
+        _toolInsertOpts = afterStream
+            ? { live: true }
+            : { segmentId: String(payload?.event_id || payload?.item_id || '') };
+    } else if (type === 'tool_result' && !replayingHistory && !anchor && _hasStreamBubbleContent()) {
+        _toolInsertOpts = { live: true };
+    }
+
     let toolMeta;
     if (type === 'tool' && !_t3BypassCollapse) {
         const pendingInput = _pendingAcpToolInputs.get(payload?.tool_use_id);
@@ -8244,7 +8357,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         if (!pendingInput || !window.compactMode) toolMeta = meta;
         if (meta.category === 'inter_agent_out' || meta.category === 'inter_agent_spawn') {
             if (pendingInput) _pendingAcpToolInputs.delete(payload.tool_use_id);
-            _t3SealPrecedingGroup(chat, anchor, ts);
+            _t3SealPrecedingGroup(chat, anchor, ts, _toolInsertOpts);
             const row = meta.category === 'inter_agent_out'
                 ? _renderOutgoingSendMessageRow(effContent, effPayload, ts, meta)
                 : _renderOutgoingSpawnWorkerRow(effContent, effPayload, ts, meta);
@@ -8252,25 +8365,25 @@ function addChatEntry(type, content, ts, anchor, payload) {
             _insertAndFollow(row, () => {
                 _trimChatNodes(chat);
                 _adoptOrphanResults(chat, row);
-            });
+            }, _toolInsertOpts);
             return;
         }
     }
 
-    if (_renderCompactToolEntry(type, content, ts, payload, chat, anchor, _insertAndFollow, _isBase64Image, toolMeta)) return;
+    if (_renderCompactToolEntry(type, content, ts, payload, chat, anchor, _insertAndFollow, _isBase64Image, toolMeta, _toolInsertOpts)) return;
 
     // Stream events feed the typewriter buffer — RAF loop renders incrementally
     if (type === 'stream') {
         removeWaitingIndicator();
         if (_rateLimitAgent) _hideRateLimitBanner();  // agent resumed → rate limit cleared
         if (!streamBubble) {
-            _t3SealPrecedingGroup(chat, anchor, ts);
+            _t3SealPrecedingGroup(chat, anchor, ts, { live: true });
             streamBubble = document.createElement('div');
             streamBubble.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot markdown-body streaming';
             streamBubble.style.position = 'relative';
             const agentColor = agentColors[selectedAgent];
             if (agentColor) streamBubble.style.borderLeft = `3px solid ${agentColor}`;
-            _insert(streamBubble);
+            _insert(streamBubble, { live: true });
             if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
             if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
             _streamLastParse = 0;
@@ -8285,8 +8398,9 @@ function addChatEntry(type, content, ts, anchor, payload) {
     // 'text' event signals streaming finished — flush typewriter buffer,
     // replace with authoritative DB content, finalize with copy/timestamp.
     if (type === 'text') {
-        _removeCodexThinkingLive('reasoning');
-        _t3SealPrecedingGroup(chat, anchor, ts);
+        const textAnchor = (streamBubble && streamBubble.parentNode === chat) ? streamBubble : anchor;
+        _removeCodexThinkingLive('reasoning', '', textAnchor);
+        _t3SealPrecedingGroup(chat, textAnchor, ts);
         if (streamBubble) {
             _lastFinalizedStreamHasLogId = Boolean(payload && payload.id != null);
             _stampChatLogNode(streamBubble, payload);
@@ -8307,7 +8421,10 @@ function addChatEntry(type, content, ts, anchor, payload) {
         const thItemId = (payload && payload.item_id) || '';
         _removeCodexThinkingLive(thActivity, thItemId);
         if (!thActivity || thActivity === 'reasoning') _removeCodexThinkingLive('reasoning', thItemId);
-        const group = _t3GetOrCreateGroup(chat, anchor, ts);
+        const group = _t3GetOrCreateGroup(chat, anchor, ts, {
+            live: false,
+            segmentId: thItemId || String(payload?.event_id || ''),
+        });
         const thinkingLabel = thActivity === 'plan' ? T('▦ Plan') : T('◇ Reasoning');
         if (group.dataset.expanded !== '1') {
             _t3AddStep(group, {
@@ -8507,7 +8624,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 if (pendingInput) _pendingAcpToolInputs.delete(payload.tool_use_id);
                 const toolUseId = effPayload?.tool_use_id || meta.parsed?._codex_item_id || '';
                 if (toolUseId) liveRemoveToolInput(toolUseId);
-                const group = _t3GetOrCreateGroup(chat, anchor, ts);
+                const group = _t3GetOrCreateGroup(chat, anchor, ts, _toolInsertOpts);
                 if (group.dataset.expanded !== '1') {
                     const item = {
                         key: toolUseId || (effPayload?.id != null ? `log:${effPayload.id}` : `t3:${++_t3StepSeq}`),
@@ -8558,7 +8675,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 return;
             }
             _renderFullToolCall(content, payload, div);
-            _t3SealPrecedingGroup(chat, anchor, ts);
+            _t3SealPrecedingGroup(chat, anchor, ts, _toolInsertOpts);
         } else {
             _renderFullToolCall(content, payload, div);
         }
@@ -8587,7 +8704,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 String(content || '').replace(/^<tool_use_error>([\s\S]*?)<\/tool_use_error>$/, '$1'),
                 84,
             );
-            const group = _t3GetOrCreateGroup(chat, anchor, ts);
+            const group = _t3GetOrCreateGroup(chat, anchor, ts, _toolInsertOpts);
             _t3AddStep(group, {
                 key: payload?.id != null ? `orphan-res:${payload.id}` : `orphan-res:${++_t3StepSeq}`,
                 kind: 'tool_result',
@@ -8631,5 +8748,5 @@ function addChatEntry(type, content, ts, anchor, payload) {
         _trimChatNodes(chat);
         if (type === 'tool' && div.dataset.lastTool) liveStartToolClock(div, div.dataset.toolRawName, content, ts);
         if (type === 'tool') _adoptOrphanResults(chat, div);
-    });
+    }, _toolInsertOpts);
 }
