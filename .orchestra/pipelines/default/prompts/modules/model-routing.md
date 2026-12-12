@@ -18,7 +18,7 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | Route | Effort and use |
 |---|---|
 | `hubsol` | High. Default worker for coding, refactoring, audits and general engineering without VPS secrets. |
-| `hubastra` | High. Hard debugging, deep audits, math, fact-checking and science when needed. |
+| `hubastra` | High default (GPT-6.3 Astra; `persistent` opt-in only for explicit evaluation actors; `hubastra62` / `astra62` kept as explicit fallback/rollback). Hard debugging, deep audits, math, fact-checking and science. Local VPS `astra` supports native audio (`localAudio`); Hub `hubastra` (`codex-cli 0.174.0`) stays on Deepgram until Hub CLI upgrades. |
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhydrogen` | High. Fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` (`hub-grok-4.7`) | Admitted Hub Grok worker (owner decision, 2026-12-04). |

@@ -1,4 +1,4 @@
-"""Stage 1 of GPT-6.3 Astra rollout (V-1456): registration alongside 6.2 control."""
+"""GPT-6.3 Astra rollout (Stage 1 V-1456 + Stage 3 V-1462): 6.3 defaults with 6.2 rollback."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from app import backend_codex, backend_hub, codex_speed, db, hub_pool, hub_relay, models, pipeline, quota_gate
+from app import (
+    backend_codex,
+    backend_hub,
+    codex_speed,
+    db,
+    hub_pool,
+    hub_relay,
+    models,
+    pipeline,
+    provider_accounts,
+    quota_gate,
+)
 from app.backend_codex import (
     CODEX_CONTEXT_LIMITS,
     CODEX_REASONING_EFFORTS,
@@ -60,16 +71,21 @@ def test_astra63_model_specs_pricing_and_fast_allowance():
     }
 
 
-def test_astra63_aliases_preserve_stage1_62_defaults():
+def test_astra63_stage3_canonical_aliases_and_62_rollback():
+    assert models.resolve_model("astra") == "gpt-6.3-astra"
     assert models.resolve_model("astra63") == "gpt-6.3-astra"
+    assert models.resolve_model("hubastra") == "hub-gpt-6.3-astra"
     assert models.resolve_model("hubastra63") == "hub-gpt-6.3-astra"
-    assert models.resolve_model("hubastra62") == "hub-gpt-6.2-astra"
-    # Stage 1 control/rollback invariant: default aliases stay on 6.2 until Stage 3.
-    assert models.resolve_model("astra") == "gpt-6.2-astra"
+    # Stage 3 explicit fallback/rollback aliases preserved on 6.2.
     assert models.resolve_model("astra62") == "gpt-6.2-astra"
-    assert models.resolve_model("hubastra") == "hub-gpt-6.2-astra"
-    assert models.HUB_ASTRA_MODEL == "hub-gpt-6.2-astra"
+    assert models.resolve_model("hubastra62") == "hub-gpt-6.2-astra"
+    assert models.HUB_ASTRA_MODEL == "hub-gpt-6.3-astra"
+    assert models.HUB_ASTRA62_MODEL == "hub-gpt-6.2-astra"
     assert models.HUB_ASTRA63_MODEL == "hub-gpt-6.3-astra"
+    assert provider_accounts.DEFAULT_CODEX_ACCOUNT_MODEL == "gpt-6.3-astra"
+    # Retired error message references current Sol 6.2 / Astra 6.3 routes.
+    with pytest.raises(ValueError, match="select Sol 6.2 or Astra 6.3"):
+        models.resolve_model("gpt-6-astra")
 
 
 def test_astra63_admission_native_and_hub(monkeypatch):
@@ -82,7 +98,7 @@ def test_astra63_admission_native_and_hub(monkeypatch):
     assert "hub-gpt-6.3-astra" in models.ALLOWED_HUB_WORKER_MODELS
     assert "hub-gpt-6.2-astra" in models.ALLOWED_HUB_WORKER_MODELS
 
-    for route in ("gpt-6.3-astra", "astra63", "hub-gpt-6.3-astra", "hubastra63", "hubastra62"):
+    for route in ("gpt-6.3-astra", "astra", "astra63", "astra62", "hub-gpt-6.3-astra", "hubastra", "hubastra63", "hubastra62"):
         resolved = models.resolve_model(route)
         models.ensure_hub_worker_allowed(route)
         models.ensure_hub_worker_allowed(resolved)
@@ -92,7 +108,11 @@ def test_astra63_admission_native_and_hub(monkeypatch):
 
 def test_astra63_hub_relay_and_hub_backend_mappings(monkeypatch):
     assert backend_hub.HUB_MODELS["hub-gpt-6.3-astra"] == ("codex", "gpt-6.3-astra")
+    assert backend_hub.HUB_MODELS["hub-gpt-6.2-astra"] == ("codex", "gpt-6.2-astra")
+    outbox = backend_hub.ORCHESTRATOR_OUTBOX_SECTION
+    assert outbox.index("hub-gpt-6.3-astra") < outbox.index("hub-gpt-6.2-astra")
     assert hub_pool.provider_for_model("hub-gpt-6.3-astra") == "codex"
+    assert hub_pool.provider_for_model("hubastra") == "codex"
     assert hub_pool.provider_for_model("hubastra63") == "codex"
 
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
@@ -174,7 +194,10 @@ def test_astra63_quota_gate_routing_and_alternatives():
     assert quota_gate.quota_bucket_for_model("gpt-6.3-astra") == "codex"
     assert quota_gate.lane_for_model("gpt-6.3-astra", "codex") == "sol"
     assert quota_gate.quota_bucket_for_model("hub-gpt-6.3-astra") is None
-    assert "hub-gpt-6.3-astra" in quota_gate.ANTIGRAVITY_ALTERNATIVES["antigravity_gemini"]
+    alts = quota_gate.ANTIGRAVITY_ALTERNATIVES["antigravity_gemini"]
+    assert "hub-gpt-6.3-astra" in alts
+    assert "hub-gpt-6.2-astra" in alts
+    assert alts.index("hub-gpt-6.3-astra") < alts.index("hub-gpt-6.2-astra")
 
 
 def test_astra63_frontend_selection_and_theme_metadata():

@@ -83,7 +83,7 @@ RUNTIME_SUPPORTED_PROVIDERS: frozenset[str] = frozenset({"antigravity", "claude"
 ACCOUNT_LATCH_PREFIX = "account:"
 ACCOUNT_LATCH_DIR_NAME = "account-latches"
 DEFAULT_ANTIGRAVITY_ACCOUNT_MODEL = "gemini-4-neon-medium"
-DEFAULT_CODEX_ACCOUNT_MODEL = "gpt-6.2-astra"
+DEFAULT_CODEX_ACCOUNT_MODEL = "gpt-6.3-astra"
 SCOPE_LKG_KV_KEY = "provider_accounts:scope_policies_lkg"
 
 ANTIGRAVITY_UNDERLYING_RE = re.compile(r"^(?:gemini|claude|gpt-oss)-[a-z0-9][a-z0-9.-]{0,63}$")

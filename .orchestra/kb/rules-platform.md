@@ -81,3 +81,10 @@
 - **Действующее правило:**
   - `app/orchestra_layout.py` / `scripts/migrate_orchestra_layout.py --repair` по умолчанию добавляет `.orchestra/tasks/` в `.gitignore` любого нового или мигрируемого проекта (сразу после `!.orchestra/**`), чтобы артефакты задач оставались локальными на хосте и не попадали в Git; проект, которому нужно версионировать задачи, может осознанно убрать эту строку.
   - Проектные оркестраторы хранят `.orchestra/tasks/` вне Git (в `.gitignore` / `.orchestra/.gitignore`), не удаляя файлы задач с диска.
+
+## Переключение канонических алиасов Astra на GPT-6.3 Astra (решение владельца, 12.12.2026 `08:27 КРС`)
+- По итогам парного A/B-бенчмарка на Хабе (`#V-1457`: `26/30` (86.7%) strict / `30/30` (100%) combined против `19/30` (63.3%) / `23/30` (76.7%), `2.02×` быстрее `TTFT text` и `-47.9%` wall time на `high`, `0` ошибок протокола/инструментов на Hub Codex `0.174.0`) канонические алиасы и дефолты переведены на **GPT-6.3 Astra**:
+  - `hubastra` → `hub-gpt-6.3-astra` (`HUB_ASTRA_MODEL = "hub-gpt-6.3-astra"`), `astra` → `gpt-6.3-astra`, `DEFAULT_CODEX_ACCOUNT_MODEL = "gpt-6.3-astra"`.
+  - Явный откат/резерв сохранён: `hubastra62` → `hub-gpt-6.2-astra` (`HUB_ASTRA62_MODEL`), `astra62` → `gpt-6.2-astra` остаются в каталоге, `ALLOWED_HUB_WORKER_MODELS`, `NATIVE_CODEX_AGENT_MODELS` и `app/hub_relay.py` / `app/backend_hub.py`.
+  - Дефолтный effort для всех ролей — **`high`**; режим `persistent` остаётся строго opt-in (только для явных evaluation-акторов, не для обычных воркеров); `xhigh` — точечно для тяжёлого дебага с таймаутами хода `≥ 360–480 с`.
+  - **Нативное аудио:** локальный VPS `gpt-6.3-astra` (`astra`, `codex-cli 0.177.3`) поддерживает нативный ввод аудио (`localAudio`), тогда как Hub `hub-gpt-6.3-astra` (`codex-cli 0.174.0`) остаётся на транскрибации Deepgram до обновления Codex CLI на Хабе.
