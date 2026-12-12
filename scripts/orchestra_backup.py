@@ -752,7 +752,7 @@ def _backup_private(root: Path, directory: Path) -> Path | None:
     temp = Path(raw_temp)
     try:
         _run([
-            "tar", "-I", "zstd -q -T1 -1", "-cf", str(temp), "-C", str(source.parent), source.name,
+            "tar", "-I", "zstd -q -T2 -1", "-cf", str(temp), "-C", str(source.parent), source.name,
         ])
         _run(["zstd", "-q", "-t", str(temp)])
         os.chmod(temp, 0o600)

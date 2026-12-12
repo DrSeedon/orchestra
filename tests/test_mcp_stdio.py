@@ -2929,6 +2929,43 @@ async def test_bg_create_cron_command_sends_fail_closed_type(monkeypatch):
     assert receipt["expires_at"] == "2026-09-22T00:00:00+00:00"
 
 
+@pytest.mark.asyncio
+async def test_bg_create_cron_command_forwards_command_timeout_seconds(monkeypatch):
+    import app.mcp_stdio as m
+
+    monkeypatch.setattr(m, "SCOPE", "/scope")
+    monkeypatch.setattr(m, "WORKER_NAME", "backup-watch")
+    captured = {}
+
+    async def fake_api(method, path, **kwargs):
+        captured.update(kwargs["json"])
+        return {
+            "id": "bg-backup", "type": "cron_command", "status": "active",
+            "config": {**kwargs["json"]["config"], "no_expiry": True},
+            "target_name": "backup-watch", "target_scope": "/scope",
+            "timeout_seconds": 0,
+            "expires_at": "2126-12-12T00:00:00+00:00",
+            "trigger_at": None,
+        }
+
+    with patch.object(m, "_api", side_effect=fake_api):
+        result = await m.bg_create(
+            type="cron_command",
+            message="daily backup failed",
+            cron_expr="0 3 * * *",
+            command="python3 scripts/orchestra_backup.py --daily",
+            pattern="BACKUP_FAILURE",
+            timeout_seconds=0,
+            command_timeout_seconds=2700,
+        )
+
+    assert captured["config"]["command_timeout_seconds"] == 2700
+    assert captured["timeout_seconds"] == 0
+    receipt = json.loads(result.split(": ", 1)[1])
+    assert receipt["config"]["command_timeout_seconds"] == 2700
+    assert receipt["config"]["no_expiry"] is True
+
+
 # ── merge_worker: RUNNING не должен читаться как отказ ──
 
 def _merge_payload(operation_id: str, state: str, **over):

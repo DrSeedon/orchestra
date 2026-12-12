@@ -51,6 +51,7 @@ _DB_LOCK_RETRY_ATTEMPTS = 6
 _DB_LOCK_RETRY_BASE_DELAY = 0.25
 _DB_LOCK_RETRY_MAX_DELAY = 4.0
 _CRON_COMMAND_TIMEOUT_SECONDS = 600
+_CRON_COMMAND_MAX_TIMEOUT_SECONDS = 3600
 _NO_EXPIRY_TYPES = frozenset({"file", "command", "ssh", "cron", "cron_command"})
 # A plain cron only sends the agent a recurring message and never completes, so it is a
 # reminder, not a pending result: it must not hold the agent in `waiting` (V-952).
@@ -157,6 +158,20 @@ _SSH_OPTS = [
 ]
 
 
+def _resolve_cron_command_timeout(timeout: int | float | None) -> int | float:
+    if timeout is None:
+        return _CRON_COMMAND_TIMEOUT_SECONDS
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not (1 <= timeout <= _CRON_COMMAND_MAX_TIMEOUT_SECONDS)
+    ):
+        raise ValueError(
+            f"command_timeout_seconds must be between 1 and {_CRON_COMMAND_MAX_TIMEOUT_SECONDS}"
+        )
+    return int(timeout) if isinstance(timeout, float) and timeout.is_integer() else timeout
+
+
 def _validate_regex(
     config: dict, field: str = "pattern", *, required: bool = True,
 ) -> str | None:
@@ -215,7 +230,14 @@ def _validate_config(job_type: str, config: dict) -> str | None:
         if job_type == "cron_command":
             if not config.get("command"):
                 return "command is required"
-            return _validate_regex(config)
+            error = _validate_regex(config)
+            if error:
+                return error
+            if "command_timeout_seconds" in config and config["command_timeout_seconds"] is not None:
+                try:
+                    _resolve_cron_command_timeout(config["command_timeout_seconds"])
+                except ValueError as exc:
+                    return str(exc)
     elif job_type == "idle":
         return ("job type 'idle' was removed: the platform itself tells the parent when a "
                 "worker's turn ends without a report")
@@ -538,10 +560,12 @@ def _orphan_session_stats(session_id: int) -> tuple[int, float]:
 
 async def _communicate_cron_command(
     proc: asyncio.subprocess.Process,
+    timeout: int | float | None = None,
 ) -> tuple[bytes, bytes]:
+    effective_timeout = _resolve_cron_command_timeout(timeout)
     return await asyncio.wait_for(
         proc.communicate(),
-        timeout=_CRON_COMMAND_TIMEOUT_SECONDS,
+        timeout=effective_timeout,
     )
 
 
@@ -663,6 +687,13 @@ class BgJobManager:
         err = _validate_config(job_type, config)
         if err:
             return {"error": err}
+        if job_type == "cron_command" and "command_timeout_seconds" in config:
+            if config["command_timeout_seconds"] is None:
+                config.pop("command_timeout_seconds", None)
+            else:
+                config["command_timeout_seconds"] = _resolve_cron_command_timeout(
+                    config["command_timeout_seconds"]
+                )
         if job_type == "merge":
             from app.merge_operations import get_operation_record
 
@@ -783,10 +814,27 @@ class BgJobManager:
             coro = self._run_cron(job_id, config["cron_expr"], message,
                                   target_name, target_scope, watch_timeout)
         elif job_type == "cron_command":
+            cron_kwargs = {
+                "command": config["command"],
+                "pattern": config["pattern"],
+            }
+            if config.get("command_timeout_seconds") is not None:
+                try:
+                    cron_kwargs["command_timeout_seconds"] = _resolve_cron_command_timeout(
+                        config["command_timeout_seconds"]
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "bg_job %s: ignoring invalid command_timeout_seconds=%r (%s); using default %ss",
+                        job_id,
+                        config.get("command_timeout_seconds"),
+                        exc,
+                        _CRON_COMMAND_TIMEOUT_SECONDS,
+                    )
             coro = self._run_cron(
                 job_id, config["cron_expr"], message,
                 target_name, target_scope, watch_timeout,
-                command=config["command"], pattern=config["pattern"],
+                **cron_kwargs,
             )
         else:
             return
@@ -1298,7 +1346,7 @@ class BgJobManager:
 
     async def _run_cron(
         self, job_id, cron_expr, message, target_name, target_scope, timeout,
-        command="", pattern="",
+        command="", pattern="", command_timeout_seconds=None,
     ):
         deadline = (time.time() + timeout) if timeout else None
         try:
@@ -1311,10 +1359,13 @@ class BgJobManager:
                     break
                 await asyncio.sleep(sleep_s)
                 if command:
+                    fire_kwargs = {"fire_at": nxt}
+                    if command_timeout_seconds is not None:
+                        fire_kwargs["command_timeout_seconds"] = command_timeout_seconds
                     await self._fire_cron_command(
                         job_id, command, pattern, message,
                         target_name, target_scope,
-                        fire_at=nxt,
+                        **fire_kwargs,
                     )
                 else:
                     await self._fire_cron(
@@ -1388,7 +1439,7 @@ class BgJobManager:
 
     async def _fire_cron_command(
         self, job_id, command, pattern, message, target_name, target_scope,
-        *, fire_at=None,
+        *, fire_at=None, command_timeout_seconds=None,
     ):
         proc = None
         output = ""
@@ -1400,6 +1451,28 @@ class BgJobManager:
             delivery_id = self._cron_delivery_id(job_id, fire_at)
             if await _run_db_with_lock_retry(_row, delivery_id, job_id=job_id) is not None:
                 return
+            if command_timeout_seconds is not None:
+                effective_timeout = _resolve_cron_command_timeout(command_timeout_seconds)
+            else:
+                effective_timeout = _CRON_COMMAND_TIMEOUT_SECONDS
+                row = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id) or {}
+                try:
+                    row_cfg = json.loads(row.get("config") or "{}")
+                except (TypeError, ValueError):
+                    row_cfg = {}
+                if isinstance(row_cfg, dict) and row_cfg.get("command_timeout_seconds") is not None:
+                    try:
+                        effective_timeout = _resolve_cron_command_timeout(
+                            row_cfg["command_timeout_seconds"]
+                        )
+                    except ValueError as exc:
+                        logger.warning(
+                            "cron_command %s: ignoring invalid command_timeout_seconds=%r (%s); using default %ss",
+                            job_id,
+                            row_cfg.get("command_timeout_seconds"),
+                            exc,
+                            _CRON_COMMAND_TIMEOUT_SECONDS,
+                        )
             proc = await self._spawn_managed_process(
                 job_id, command,
                 shell=True,
@@ -1408,7 +1481,7 @@ class BgJobManager:
             )
             self._procs[job_id] = proc
             try:
-                stdout, stderr = await _communicate_cron_command(proc)
+                stdout, stderr = await _communicate_cron_command(proc, timeout=effective_timeout)
             except asyncio.TimeoutError:
                 previous = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id) or {}
                 already_notified = str(previous.get("last_output") or "").startswith(
@@ -1416,7 +1489,7 @@ class BgJobManager:
                 )
                 output = (
                     f"[command timed out after "
-                    f"{_CRON_COMMAND_TIMEOUT_SECONDS} seconds]"
+                    f"{effective_timeout} seconds]"
                 )
                 await _try_best_effort_db_write(
                     bg_update_output, job_id, output,
@@ -1425,7 +1498,7 @@ class BgJobManager:
                 logger.warning(
                     "cron_command %s: command timed out after %ss",
                     job_id,
-                    _CRON_COMMAND_TIMEOUT_SECONDS,
+                    effective_timeout,
                 )
                 if not already_notified and await _run_db_with_lock_retry(
                     bg_cron_should_fire, job_id, job_id=job_id,
@@ -1435,7 +1508,7 @@ class BgJobManager:
                         self._restore_report_provenance(session)
                         body = (
                             f"[Cron command timed out] bg job {job_id}; command: {command}; "
-                            f"limit: {_CRON_COMMAND_TIMEOUT_SECONDS} seconds. "
+                            f"limit: {effective_timeout} seconds. "
                             "The command was stopped. Check its runtime/output and adjust "
                             "the command or schedule before the next run."
                         )
