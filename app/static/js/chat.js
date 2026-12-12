@@ -496,6 +496,39 @@ function _processPendingSendQueue(targetScope = null, targetAgent = null) {
     }
 }
 
+const _KESHA_LEGACY_REPLY_HINT_RE = /\[Инструкция ответа Кеше:[^\]]*\]$/;
+
+function _isKeshaIncomingMessage(origin, detail, senders, displayContent, dashboardMessage) {
+    const subtype = detail && typeof detail === 'object' && typeof detail.subtype === 'string'
+        ? detail.subtype
+        : '';
+    const normalizedSenders = Array.isArray(senders)
+        ? senders.map(sender => String(sender || '').trim()).filter(Boolean)
+        : [];
+    if (origin === 'user') {
+        if (subtype === 'kesha_handoff' || subtype === 'kesha_worker') return true;
+        return normalizedSenders.length === 1 && normalizedSenders[0].toLowerCase() === 'kesha';
+    }
+    if (origin === 'unknown' && !dashboardMessage) {
+        return _KESHA_LEGACY_REPLY_HINT_RE.test(String(displayContent || '').trimEnd());
+    }
+    return false;
+}
+
+function _isKeshaIncomingLogRow(row) {
+    if (!row || row.type !== 'user_message') return false;
+    const origin = typeof row.origin === 'string' ? row.origin : 'unknown';
+    const detail = row.origin_detail && typeof row.origin_detail === 'object' && !Array.isArray(row.origin_detail)
+        ? row.origin_detail
+        : null;
+    const senders = detail && Array.isArray(detail.senders)
+        ? detail.senders.filter(sender => typeof sender === 'string' && sender.trim()).map(sender => sender.trim())
+        : [];
+    const displayContent = typeof row.display_content === 'string' ? row.display_content : row.content;
+    const dashboardMessage = origin === 'unknown' && Boolean(detail && detail.subtype === 'dashboard');
+    return _isKeshaIncomingMessage(origin, detail, senders, displayContent, dashboardMessage);
+}
+
 function _pendingSendMatchesLogContent(item, logContent) {
     const msg = String(item?.finalMessage || '').trim();
     const content = String(logContent || '');
@@ -505,6 +538,7 @@ function _pendingSendMatchesLogContent(item, logContent) {
 
 function _reconcilePendingSendOnEcho(scope, agent, logRow) {
     if (!logRow || logRow.type !== 'user_message') return false;
+    if (_isKeshaIncomingLogRow(logRow)) return false;
     const s = scope || '';
     const a = agent || '';
     const match = _pendingSendQueue.find(item =>
@@ -526,7 +560,7 @@ function _reconcileAndMountPendingSendsForChat(scope, agent, serverRows = []) {
     const s = scope || '';
     const a = agent || '';
     const recentUserRows = Array.isArray(serverRows)
-        ? serverRows.filter(r => r && r.type === 'user_message').slice(-20)
+        ? serverRows.filter(r => r && r.type === 'user_message' && !_isKeshaIncomingLogRow(r)).slice(-20)
         : [];
     for (const item of [..._pendingSendQueue]) {
         if (item.cancelled || item.reconciled) continue;
@@ -9565,7 +9599,14 @@ function addChatEntry(type, content, ts, anchor, payload) {
             ? payload.display_content
             : content;
         const dashboardMessage = origin === 'unknown' && validDetail && suppliedDetail.subtype === 'dashboard';
-        if (origin === 'user' || dashboardMessage) {
+        const isKeshaIncoming = _isKeshaIncomingMessage(
+            origin,
+            validDetail ? suppliedDetail : null,
+            senders,
+            displayContent,
+            dashboardMessage,
+        );
+        if (!isKeshaIncoming && (origin === 'user' || dashboardMessage)) {
             if (dashboardMessage) div.setAttribute('aria-label', T('Message from dashboard'));
             div.className += ' markdown-body';
             const voiceParsed = _extractNativeVoiceBadges(displayContent);
@@ -9583,10 +9624,14 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 unknown: T('Unknown'),
             };
             const fromPrefixMatch = String(displayContent || '').match(/^\[from:\s*([^\]]+)\]/i);
-            const effectiveOrigin = (origin === 'unknown' && fromPrefixMatch) ? 'agent' : origin;
-            const effectiveSenders = (origin === 'unknown' && fromPrefixMatch)
-                ? [fromPrefixMatch[1].trim()]
-                : senders;
+            const effectiveOrigin = isKeshaIncoming
+                ? 'agent'
+                : ((origin === 'unknown' && fromPrefixMatch) ? 'agent' : origin);
+            const effectiveSenders = isKeshaIncoming
+                ? ((senders.length && senders[0] !== 'unknown') ? senders : ['kesha'])
+                : ((origin === 'unknown' && fromPrefixMatch)
+                    ? [fromPrefixMatch[1].trim()]
+                    : senders);
             const agentText = _agentMessageDisplay(displayContent, suppliedDetail && suppliedDetail.subtype);
             const isInterAgentRow = ['agent', 'background_task', 'platform', 'system'].includes(effectiveOrigin)
                 || Boolean(fromPrefixMatch);
