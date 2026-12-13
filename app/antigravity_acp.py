@@ -1,7 +1,7 @@
 """One application-owned ACP v1 stdio connection per canonical OAuth HOME.
 
-No background starts, quota requests, auth retries or prompt replay. A failed owner
-may be recreated only on a new explicit caller turn (never replay). Definite bans
+Personal OAuth never retries authentication or replays prompts. A confirmed Hub
+relay placeholder failure can recycle only that relay generation. Definite bans
 remain latched. Profile flock also refuses
 another app process, rather than creating competing daemons for the same account.
 """
@@ -57,6 +57,84 @@ class AcpRPCRejected(AcpSessionError):
     def __init__(self, code=None):
         super().__init__("ACP RPC rejected; operator recovery required")
         self.code = code
+
+
+class AcpRelayOAuthError(AcpRPCRejected):
+    """Confirmed rejection. Never propagate the raw vendor body or proxy credentials."""
+
+    message = "Hub relay OAuth token refresh failed (oauth2.googleapis.com/token blocked)"
+
+    def __init__(self, generation: str):
+        AcpSessionError.__init__(self, self.message)
+        self.code = None
+        self.generation = generation
+
+
+_RELAY_TOKEN_ENDPOINT = re.compile(r"(?<![\w.-])oauth2\.googleapis\.com/token(?![\w./-])", re.I)
+_RELAY_REFRESH = re.compile(r"token refresh after HTTP 401 failed|oauthTransport:\s*token refresh", re.I)
+_RELAY_DENIED = re.compile(r"forbidden|\b403\b|proxy|refused", re.I)
+_RELAY_EXCLUDED = re.compile(
+    r"quota|\b429\b|resource_exhausted|rate[ _-]?limit|too many requests|account[ _-]?(?:banned|disabled)",
+    re.I,
+)
+
+
+def is_relay_oauth_poisoned_error(text: str) -> bool:
+    """Match vendor errors only. Callers must also verify the relay profile."""
+    from app.provider_safety import is_account_ban_payload
+
+    return bool(
+        isinstance(text, str)
+        and (_RELAY_REFRESH.search(text) or (_RELAY_TOKEN_ENDPOINT.search(text) and _RELAY_DENIED.search(text)))
+        and not _RELAY_EXCLUDED.search(text)
+        and not is_account_ban_payload(text)
+    )
+
+
+class _RelayPromptUpdates:
+    """Hold only a possible vendor error banner, including split ACP text chunks."""
+
+    _prefixes = (
+        "agent executor error:", 'post "http', "oauthtransport:", "token refresh after http 401",
+        "request failed:", "https://oauth2.googleapis.com/token", "oauth2.googleapis.com/token",
+    )
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.buffer = []
+        self.text = ""
+        self.error = ""
+
+    def poisoned(self, terminal=""):
+        return is_relay_oauth_poisoned_error("\n".join((self.text, self.error, terminal)))
+
+    def flush(self):
+        for update in self.buffer:
+            self.emit(update)
+        self.buffer.clear()
+        self.text = ""
+
+    def __call__(self, update):
+        kind = update.get("sessionUpdate")
+        if kind == "error":
+            self.error = json.dumps(update, ensure_ascii=False)
+            if is_relay_oauth_poisoned_error(self.error):
+                return
+        elif kind == "agent_message_chunk":
+            chunk = (update.get("content") or {}).get("text")
+            if isinstance(chunk, str):
+                candidate = self.text + chunk
+                prefix = candidate.lstrip().removeprefix("⚠").lstrip("\ufe0f ").lower()
+                if len(candidate) <= 8192 and len(self.buffer) < 512 and (
+                    prefix.startswith(self._prefixes) or any(p.startswith(prefix) for p in self._prefixes)
+                ):
+                    self.buffer.append(update)
+                    self.text = candidate
+                    return
+            self.flush()
+        elif kind in ("agent_thought_chunk", "tool_call", "tool_call_update"):
+            self.flush()
+        self.emit(update)
 
 
 class AcpCancelledAfterDeadline(AcpSessionError):
@@ -200,6 +278,9 @@ class AcpProfile:
         self._setup_lock = asyncio.Lock()
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._start_lock = asyncio.Lock()
+        self._relay_restart_after = 0.0
+        self._relay_blocked_until = 0.0
+        self._relay_prompts = set()
         self._write_lock = asyncio.Lock()
         self.process = None
         self._reader = None
@@ -424,12 +505,16 @@ class AcpProfile:
         async with self._start_lock:
             if self._permanent_failure:
                 raise AcpError(self.failure)
+            if self.relay_spec is not None and self.loop.time() < self._relay_blocked_until:
+                raise AcpSessionError("Hub relay OAuth token refresh failed again; restart cooldown active")
             if self.process is not None and self.process.returncode is not None and not self.failure:
                 await self.close("ACP daemon exited; next explicit turn may recreate transport")
             if self.failure:
-                # Only a NEW caller turn may reopen a dead transport, never replay
-                # the failed prompt. Drain the old reader before replacing its pipes.
-                await self.close(self.failure)
+                # Drain the old reader before replacing its pipes.
+                if self.relay_spec is not None and self._cleanup_task is not None:
+                    await asyncio.shield(self._cleanup_task)
+                else:
+                    await self.close(self.failure)
                 self.process = self._reader = self._stderr = self._cleanup_task = None
                 self.failure = ""
                 self.transport_generation = uuid.uuid4().hex
@@ -563,7 +648,11 @@ class AcpProfile:
                     await self.request("authenticate", {"methodId": chosen["id"]})
             except BaseException as exc:
                 reason = str(exc) if isinstance(exc, AcpError) else "ACP startup failed; operator recovery required"
+                if self.relay_spec is not None and isinstance(exc, AcpRelayOAuthError):
+                    self._note_relay_failure()
                 await self.close(reason)
+                if isinstance(exc, AcpRelayOAuthError):
+                    raise
                 raise AcpError(reason) from None
 
     async def _write(self, message, *, before_write=None, on_written=None, on_started=None):
@@ -608,6 +697,69 @@ class AcpProfile:
         except _SoftCancelDeferred:
             return False
         return True
+
+    def _note_relay_failure(self):
+        # First replacement is immediate. If that child is poisoned too,
+        # retire it but rate-limit subsequent spawns across all sessions.
+        self._relay_blocked_until = self._relay_restart_after
+        self._relay_restart_after = self.loop.time() + 10
+
+    async def recycle_relay_oauth(self, generation: str) -> None:
+        """Fence stale reports and coalesce concurrent failures under the setup lock."""
+        if self.relay_spec is None:
+            return
+        async with self._setup_lock:
+            if generation != self.transport_generation or self.failure or self._permanent_failure:
+                return
+            # Give peers a chance to receive their own definitive terminal. Never
+            # infer a safe replay from another session's error or a broken pipe.
+            if self._relay_prompts:
+                await asyncio.wait(tuple(self._relay_prompts), timeout=2)
+            if generation != self.transport_generation or self.failure:
+                return
+            self._note_relay_failure()
+            await self.close("Hub relay OAuth token refresh failed")
+
+    async def relay_prompt(self, params, **kwargs):
+        """Classify before direct streaming or mux sequence/receipt assignment."""
+        if self.relay_spec is None:
+            raise AcpSessionError("Relay prompt requires a Hub relay profile")
+        sid = params["sessionId"]
+        generation = self.transport_generation
+        updates = _RelayPromptUpdates(self.listeners[sid])
+        self.listeners[sid] = updates
+        done = self.loop.create_future()
+        self._relay_prompts.add(done)
+        try:
+            try:
+                result = await self.request("session/prompt", params, **kwargs)
+            except Exception as exc:
+                poisoned = isinstance(exc, AcpRelayOAuthError) or (
+                    not isinstance(exc, (AcpQuotaCooldownError, AcpCancelledAfterDeadline))
+                    and is_relay_oauth_poisoned_error(str(exc))
+                )
+                if not poisoned or (updates.text.strip() and not is_relay_oauth_poisoned_error(updates.text)):
+                    updates.flush()
+                if not poisoned:
+                    raise
+                raise AcpRelayOAuthError(generation) from None
+            # Keep unrelated counters (e.g. 429 input tokens) out of classification.
+            detail = {k: result[k] for k in (
+                "error", "errorMessage", "message", "detail", "stopReason", "status", "code",
+            ) if k in result}
+            if result.get("stopReason") not in ("end_turn", "cancelled"):
+                detail["response"] = result.get("response")
+            if result.get("stopReason") != "cancelled" and updates.poisoned(json.dumps(detail, ensure_ascii=False)):
+                if updates.text.strip() and not is_relay_oauth_poisoned_error(updates.text):
+                    updates.flush()
+                raise AcpRelayOAuthError(generation)
+            updates.flush()
+            return result
+        finally:
+            if self.listeners.get(sid) is updates:
+                self.listeners[sid] = updates.emit
+            self._relay_prompts.discard(done)
+            done.set_result(None)
 
     async def request(self, method, params, *, timeout=None, before_write=None, on_written=None,
                       prompt_deadline=None, steered=False):
@@ -845,9 +997,13 @@ class AcpProfile:
                             continue
                         reply["error"] = {"code": -32601, "message": "Client method unsupported"}
                         await self._write(reply)
-                    elif method == "session/update":
+                    elif method == "session/update" or (
+                        self.relay_spec is not None and method in ("session/error", "error")
+                    ):
                         sid = params.get("sessionId")
-                        update = params.get("update") or {}
+                        update = (params.get("update") or {}) if method == "session/update" else {
+                            "sessionUpdate": "error", "error": params,
+                        }
                         if sid in self.sessions and update.get("sessionUpdate") == "config_option_update":
                             self.remember_model_state(sid, update)
                         callback = self.listeners.get(sid)
@@ -928,6 +1084,13 @@ class AcpProfile:
                                 )
                             else:
                                 refusal = AcpRPCRejected(code)
+                                if self.relay_spec is not None:
+                                    # A vendor error update can precede a generic RPC refusal.
+                                    listener = self.listeners.get(req_sid)
+                                    matches = (listener.poisoned(raw_err) if isinstance(listener, _RelayPromptUpdates)
+                                               else is_relay_oauth_poisoned_error(raw_err))
+                                    if matches:
+                                        refusal = AcpRelayOAuthError(self.transport_generation)
                         future.set_exception(refusal)
                         if banned:
                             await self.close("ACP confirmed account-disabled/Terms-of-Service refusal")
@@ -1117,6 +1280,12 @@ class AcpProfile:
             for _ in self._quarantined_slots:
                 self._release_turn_slot()
             self._quarantined_slots.clear()
+
+
+async def request_prompt(owner, params, *, relay: bool, **kwargs):
+    if relay:
+        return await owner.relay_prompt(params, **kwargs)
+    return await owner.request("session/prompt", params, **kwargs)
 
 
 async def select_model(owner, sid, model, effort=None):

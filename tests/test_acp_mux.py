@@ -5,7 +5,7 @@ import stat
 
 import pytest
 
-from app import acp_mux, db
+from app import acp_mux, antigravity_acp, db
 from app.antigravity_acp import AcpProfile
 from app.native_requests import bind_session
 
@@ -13,6 +13,8 @@ from app.native_requests import bind_session
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "stand.sqlite")
+    # Exercise the actual home, relay and account checks in get_profile.
+    monkeypatch.setattr(antigravity_acp, "_owners", {})
     return tmp_path
 
 
@@ -26,9 +28,8 @@ def send(writer, ident, method, **params):
 
 @pytest.mark.asyncio
 async def test_mux_is_passive_and_never_attaches_an_orchestra_session(home, monkeypatch):
-    owner = AcpProfile(home)
+    owner = antigravity_acp.get_profile(home)
     bind_session(owner, "orchestra-native", "orchestra-owner")
-    monkeypatch.setattr(acp_mux, "get_profile", lambda _: owner)
     started = []
 
     async def start():
@@ -54,8 +55,7 @@ async def test_mux_is_passive_and_never_attaches_an_orchestra_session(home, monk
 @pytest.mark.asyncio
 async def test_mux_audio_shared_slot_updates_cancel_and_reconnect(home, monkeypatch):
     monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "3")
-    owner = AcpProfile(home)
-    monkeypatch.setattr(acp_mux, "get_profile", lambda _: owner)
+    owner = antigravity_acp.get_profile(home)
 
     async def noop(*args, **kwargs):
         pass
@@ -63,7 +63,6 @@ async def test_mux_audio_shared_slot_updates_cancel_and_reconnect(home, monkeypa
     monkeypatch.setattr(acp_mux, "_egress", noop)
     monkeypatch.setattr(owner, "_check_settings", lambda: None)
     monkeypatch.setattr(owner, "start", noop)
-    monkeypatch.setattr(acp_mux, "cached_profile", lambda _: owner)
     owner.capabilities = {"promptCapabilities": {"audio": True}}
     cancelled = asyncio.Event()
     calls = []

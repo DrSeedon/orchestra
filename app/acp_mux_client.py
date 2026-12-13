@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.antigravity_acp import AcpSessionError
+from app.antigravity_acp import AcpRelayOAuthError, AcpSessionError
 
 SOCKET_NAME = ".acp-mux.sock"
 MAX_FRAME = 32 * 1024 * 1024
@@ -27,12 +27,15 @@ class MuxRefused(AcpSessionError):
         code = error.get("code") if isinstance(error, dict) else None
         self.code = (
             code
-            if code in ("cancelled", "uncertain_session", "quota_stop", "unknown_step", "busy")
+            if code in ("cancelled", "uncertain_session", "quota_stop", "unknown_step", "busy", "relay_oauth", "relay_stale")
             else "refused"
         )
         submission = error.get("submission") if isinstance(error, dict) else None
         self.submission = submission if submission in ("none", "possible", "written") else "unknown"
-        super().__init__(f"ACP mux request failed ({self.code}, submission={self.submission})")
+        if self.code == "relay_oauth":
+            super().__init__(AcpRelayOAuthError.message)
+        else:
+            super().__init__(f"ACP mux request failed ({self.code}, submission={self.submission})")
 
 
 @dataclass(frozen=True)

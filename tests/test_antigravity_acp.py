@@ -200,13 +200,20 @@ async def test_unsupported_resume_never_silently_creates_new(stand, monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["init-death", "auth-error"])
-async def test_start_failure_latches_without_login_or_spawn_loop(stand, monkeypatch, mode):
+async def test_start_failure_allows_one_cached_attempt_per_explicit_turn(stand, monkeypatch, mode):
     monkeypatch.setenv("AGY_MOCK_MODE", mode)
-    for _ in range(3):
-        assert not end(await turn(stand.backend(), "no replay")).metadata["ok"]
-    methods = Counter(r["method"] for r in stand.trace())
-    assert methods["spawn"] == 1 and methods["session/prompt"] == 0
-    assert methods["authenticate"] <= 1
+    for attempt in range(1, 4):
+        backend = stand.backend()
+        assert not end(await turn(backend, "no replay")).metadata["ok"]
+        assert backend._owner.failure and backend._owner.process.returncode is not None
+        trace = stand.trace()
+        methods = Counter(row["method"] for row in trace)
+        assert methods["spawn"] == methods["initialize"] == attempt
+        assert methods["authenticate"] == (attempt if mode == "auth-error" else 0)
+        assert methods["session/prompt"] == methods["session/new"] == 0
+        assert all(row["argv"][0] == "acp" for row in trace if row["method"] == "spawn")
+        assert all(row["params"] == {"methodId": "oauth-personal"}
+                   for row in trace if row["method"] == "authenticate")
 
 
 @pytest.mark.asyncio
@@ -216,10 +223,23 @@ async def test_turn_failure_no_automatic_prompt_replay_or_restart(stand, message
     events = await turn(b, message)
     assert not end(events).metadata["ok"]
     assert "synthetic-secret" not in str(events)
-    for _ in range(3):
-        assert not end(await turn(stand.backend(), "later user action")).metadata["ok"]
-    methods = Counter(r["method"] for r in stand.trace())
-    assert methods["spawn"] == 1 and methods["session/prompt"] == 1
+    owner = b._owner
+    first_child = owner.process
+    assert bool(owner.failure) is (message != "ERROR")
+    assert Counter(r["method"] for r in stand.trace())["spawn"] == 1
+    assert [r["text"] for r in stand.trace() if r["method"] == "prompt_start"] == [message]
+
+    # Only a later explicit input may reopen a dead child. A terminal RPC
+    # rejection is session-local and must leave the existing child intact.
+    followups = [f"later user action {i}" for i in range(3)]
+    for text in followups:
+        assert end(await turn(stand.backend(), text)).metadata["ok"]
+    assert (owner.process is first_child) is (message == "ERROR")
+    trace = stand.trace()
+    methods = Counter(r["method"] for r in trace)
+    assert methods["spawn"] == methods["authenticate"] == (1 if message == "ERROR" else 2)
+    assert methods["session/prompt"] == 4
+    assert [r["text"] for r in trace if r["method"] == "prompt_start"] == [message, *followups]
 
 
 @pytest.mark.asyncio
@@ -315,14 +335,26 @@ async def test_uncertain_session_uses_new_id_while_sibling_is_active(stand):
 
 
 @pytest.mark.asyncio
-async def test_unacknowledged_cancel_closes_profile(stand):
+async def test_unacknowledged_cancel_quarantines_only_affected_session(stand, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "2")
     b = stand.backend()
     await b.send(owner_message("IGNORE_CANCEL"))
     await wait_prompt(stand)
-    await b.interrupt()
-    assert b._owner.failure and b._owner.process.returncode is not None
-    assert not end(await turn(stand.backend(), "no restart")).metadata["ok"]
-    assert sum(r["method"] == "spawn" for r in stand.trace()) == 1
+    assert await b.interrupt()
+    events = [event async for event in b.events()]
+    assert not end(events).metadata["ok"] and end(events).metadata["stop_reason"] == "interrupt"
+    owner = b._owner
+    assert b.session_id in owner.uncertain_sessions
+    assert b.session_id in owner._quarantined_slots
+    assert b.session_id not in owner.listeners
+    assert b.is_alive
+    assert end(await turn(stand.backend(), "healthy sibling")).metadata["ok"]
+    assert b.session_id in owner.uncertain_sessions
+    methods = Counter(r["method"] for r in stand.trace())
+    assert methods["spawn"] == methods["authenticate"] == methods["session/cancel"] == 1
+    assert [r["text"] for r in stand.trace() if r["method"] == "prompt_start"] == [
+        "IGNORE_CANCEL", "healthy sibling",
+    ]
 
 
 @pytest.mark.asyncio
@@ -346,7 +378,8 @@ async def test_cached_observation_does_not_become_fresh_by_polling(stand, monkey
     cache = {"data": {"gemini-weekly": {"utilization": 42}}, "ts": 12.0}
     monkeypatch.setattr(system, "_antigravity_usage_cache", cache)
     for _ in range(4):
-        await system._refresh_antigravity_usage(force_refresh=True, max_age=0)
+        observation = await system.current_quota_observation(required_provider="antigravity_gemini", max_age=0)
+        assert observation["observed_at_by_provider"]["antigravity_gemini"] == 12.0
         assert await agy.fetch_antigravity_usage() == cache["data"]
     assert cache["ts"] == 12.0 and not stand.trace()
     stand.egress.assert_not_awaited()
@@ -436,6 +469,21 @@ async def test_recurring_timer_keeps_mailbox_durable_without_loading_consumer(st
 
 def test_harness_enforces_external_network_and_real_executable_denial():
     import subprocess
+    import sys
+
+    if socket.if_nameindex() != [(1, "lo")]:
+        # A normal merge-gate host cannot run the network probes. Prove that
+        # the real offline launcher rejects this environment before pytest.
+        result = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "scripts/run_antigravity_offline.py"), "--collect-only"],
+            env={"ORCHESTRA_ACP_OFFLINE": "1", "HOME": str(ROOT)},
+            capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == 1
+        assert "AssertionError: namespace must contain only loopback" in result.stderr
+        assert not result.stdout
+        return
+
     assert socket.if_nameindex() == [(1, "lo")]
     with socket.socket() as s, pytest.raises(PermissionError, match="external network denied"):
         s.connect(("192.0.2.1", 9))
@@ -630,8 +678,13 @@ async def test_failed_turn_cost_is_recorded_without_success_or_replay(stand):
     assert event.metadata["ok"] is False
     assert event.metadata["cost_usd"] == pytest.approx(0.01)
     assert b._owner.cost_totals[b.session_id] == pytest.approx(0.01)
-    assert b._owner.failure
+    assert b.is_alive and not b._owner.failure
     assert sum(r["method"] == "session/prompt" for r in stand.trace()) == 1
+    # The next explicit turn must account only for its own increment.
+    followup = end(await turn(b, "COST"))
+    assert followup.metadata["ok"] and followup.metadata["cost_usd"] == pytest.approx(0.01)
+    assert b._owner.cost_totals[b.session_id] == pytest.approx(0.02)
+    assert [r["text"] for r in stand.trace() if r["method"] == "prompt_start"] == ["COST_ERROR", "COST"]
 
 
 @pytest.mark.asyncio
@@ -659,16 +712,33 @@ async def test_invalid_context_is_unknown_without_breaking_terminal_success(stan
 
 
 @pytest.mark.asyncio
-async def test_auth_loss_after_success_latches_without_reauth(stand):
+@pytest.mark.parametrize("refusal", ["RPC_AUTH", "BAN_ROOT"])
+async def test_auth_refusal_never_reauthenticates_and_only_ban_latches(stand, monkeypatch, tmp_path, refusal):
+    from app import db, provider_safety
+
+    db.init_db()
+    monkeypatch.setattr(provider_safety, "_tripped_incidents_mem", set())
+    state = tmp_path / "disabled.json"
+    monkeypatch.setenv("ORCHESTRA_DISABLED_PROVIDERS_FILE", str(state))
+    monkeypatch.setenv("ORCHESTRA_DISABLED_PROVIDERS", "")
     b = stand.backend()
     assert end(await turn(b, "before auth loss")).metadata["ok"]
-    assert not end(await turn(b, "ERROR")).metadata["ok"]
-    assert not end(await turn(b, "never resubmitted")).metadata["ok"]
-    methods = Counter(r["method"] for r in stand.trace())
-    assert methods["spawn"] == methods["authenticate"] == 1
-    assert methods["session/prompt"] == 2
+    assert not end(await turn(b, refusal)).metadata["ok"]
+    banned = refusal == "BAN_ROOT"
+    assert b._owner._permanent_failure is banned
+    assert state.exists() is banned
+    if banned:
+        assert "antigravity" in json.loads(state.read_text())["disabled_providers"]
+    assert end(await turn(b, "new explicit input")).metadata["ok"] is not banned
     readiness = await agy.antigravity_readiness(RuntimeReadinessContext("antigravity/gemini-4-carbon-medium"))
-    assert not readiness.credentials_ready and not readiness.catalog_ready
+    assert readiness.credentials_ready is not banned
+    assert readiness.catalog_ready is not banned
+    trace = stand.trace()
+    methods = Counter(r["method"] for r in trace)
+    assert methods["spawn"] == methods["authenticate"] == 1
+    expected = ["before auth loss", refusal] + ([] if banned else ["new explicit input"])
+    assert methods["session/prompt"] == len(expected)
+    assert [r["text"] for r in trace if r["method"] == "prompt_start"] == expected
 
 
 @pytest.mark.asyncio

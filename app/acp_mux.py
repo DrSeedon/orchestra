@@ -34,8 +34,8 @@ from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_
 from app.acp_mux_policy import ProfilePolicy, oauth_policy, verify_relay_boundary
 from app.backend_antigravity import _cumulative_value
 from app.antigravity_acp import (
-    AcpCancelledAfterDeadline, AcpError, AcpRPCRejected, AcpSessionError, cached_profile, get_profile,
-    _timeout_seconds, mcp_config_hash, select_model,
+    AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
+    AcpSessionError, cached_profile, get_profile, _timeout_seconds, mcp_config_hash, request_prompt, select_model,
 )
 from app.native_requests import (
     acp_legacy_proof_available, acp_mcp_credential, bind_session, orchestra_mcp_name, profile_epoch,
@@ -1520,8 +1520,8 @@ class StepRun:
                 settle_dead = False
                 cancelling = False
                 try:
-                    result = await owner.request(
-                        "session/prompt", {"sessionId": sid, "prompt": blocks},
+                    result = await request_prompt(
+                        owner, {"sessionId": sid, "prompt": blocks}, relay=self.policy.is_hub_relay,
                         before_write=before_write, on_written=self.prompt_written,
                         steered=params.get("steered", False),
                     )
@@ -1604,13 +1604,18 @@ class StepRun:
                 else:
                     self._arm_post_terminal_gc()
         except _FRAME_ERRORS as exc:
+            if self.policy.is_hub_relay and isinstance(exc, AcpRelayOAuthError):
+                await owner.recycle_relay_oauth(exc.generation)
             deadline_cancelled = (
                 isinstance(exc, AcpCancelledAfterDeadline)
                 or (getattr(exc, "terminal_confirmed", False) and not isinstance(exc, AcpRPCRejected))
             )
-            code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
+            code = ("quota_stop" if isinstance(exc, AcpMuxQuotaStop) or (
+                        self.policy.is_hub_relay and isinstance(exc, AcpQuotaCooldownError)
+                    ) else
                     "cancelled" if (self.cancel_requested and not intent) or deadline_cancelled else
                     "uncertain_session" if self.unsettled_step or str(exc) == "uncertain_session" else
+                    "relay_oauth" if self.policy.is_hub_relay and isinstance(exc, AcpRelayOAuthError) else
                     "refused")
             submission = "written" if self.submitted.is_set() else "possible" if intent else "none"
             if deadline_cancelled:
@@ -2168,7 +2173,9 @@ class Connection:
                 result["detachEligible"] = bool(self.detach_grace_s > 0.0 and not self.allow_legacy_proof)
                 result["allowLegacyProof"] = self.allow_legacy_proof
             return result
-        except BaseException:
+        except BaseException as exc:
+            if self.policy.is_hub_relay and isinstance(exc, AcpRelayOAuthError):
+                await self.owner.recycle_relay_oauth(exc.generation)
             self._detach()
             self.owner = self.session_id = self.prompt_generation = self.lease_epoch = None
             self.grant_token = None
@@ -2270,6 +2277,7 @@ class Connection:
             logger.warning("ACP mux %s refused (%s): %s", method, type(exc).__name__, exc)
             code = (exc.code if isinstance(exc, _MuxRpcError) else
                     "quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
+                    "relay_oauth" if self.policy.is_hub_relay and isinstance(exc, AcpRelayOAuthError) else
                     "uncertain_session" if str(exc) == "uncertain_session" else "refused")
             self._v2_error(rpc_id, method, code=code)
 
@@ -2586,6 +2594,12 @@ class Connection:
             self._admit()
             self.setup = asyncio.create_task(self._v2_setup(rpc_id, method, self.prepare(params)))
             return None
+        # An idle sibling can still own a socket leased to the retired child.
+        # Reject before ledger intent or native write so it can safely re-prepare.
+        if (method == "session/prompt" and self.policy.is_hub_relay and self.owner
+                and self.owner._relay_restart_after and params.get("sessionId") == self.session_id
+                and (self.owner.failure or self.prompt_generation != self.owner.transport_generation)):
+            raise _MuxRpcError("Relay generation retired", code="relay_stale")
         self._require_lease(params)
         if method == "session/close":
             return await self._close_v2(params)

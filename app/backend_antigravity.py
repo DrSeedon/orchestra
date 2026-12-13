@@ -23,6 +23,7 @@ from pathlib import Path
 from app.acp_mux_client import (
     MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
+from app.antigravity_acp import AcpRelayOAuthError, request_prompt
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
     atomic_private_write,
@@ -1056,6 +1057,7 @@ class AntigravityBackend:
         self.context_limit = context.context_limit
         self.session_id = context.resume_session_id
         self._resumed_from_id = context.resume_session_id or ""
+        self._relay_generation = None
         self._owner = None
         self._mux = None
         self._mux_lease = None
@@ -2060,7 +2062,44 @@ class AntigravityBackend:
                 else:
                     self._update(event)
 
+    def _relay_rejection(self, exc):
+        if self._relay_spec is None:
+            return False
+        if self._mux is None:
+            return isinstance(exc, AcpRelayOAuthError)
+        return isinstance(exc, MuxRefused) and (
+            exc.code == "relay_oauth" or (exc.code == "relay_stale" and exc.submission == "none")
+        )
+
     async def _run(self, message, *, explicit=False, event_id="", origin="interactive", initial_entry=None):
+        # Re-enter the normal setup path only after the old turn slot, grant,
+        # listener and SID lock have been released. Keep one logical delivery.
+        batch = [initial_entry if initial_entry is not None else {
+            "text": message, "before_submit": self._before_submit,
+            "future": self._submission, "origin": origin,
+        }]
+        try:
+            for attempt in range(2):
+                batch = await self._run_attempt(
+                    message, explicit=explicit, event_id=event_id, origin=origin,
+                    initial_batch=batch, retry=bool(attempt),
+                )
+                if batch is None:
+                    break
+        except asyncio.CancelledError:
+            # Cancellation while retiring a poisoned generation is outside the
+            # prompt cancellation handler. Never start the replacement turn.
+            if not self._detached:
+                err = RuntimeError("ACP submission cancelled")
+                self._settle_submission(err)
+                self._fail_pending_steers(err)
+                self._queue.put_nowait(self._end(reason="interrupt", error="interrupted"))
+        finally:
+            await self._drain_submission_acks()
+            self._stream_finished = True
+            self._queue.put_nowait(None)
+
+    async def _run_attempt(self, message, *, explicit, event_id, origin, initial_batch, retry):
         from app.provider_safety import (
             is_antigravity_quota_banner,
             parse_antigravity_quota_cooldown,
@@ -2081,6 +2120,8 @@ class AntigravityBackend:
         all_steps_timed = True
         remote_cost = 0.0
         external = self._mux is not None
+        step_index = 0
+        batch_ref = initial_batch
         try:
             cooldown = self._active_cooldown()
             if cooldown is not None:
@@ -2161,6 +2202,8 @@ class AntigravityBackend:
                                 await self._owner.start()
                                 self._record_personal_activity(record_provider_activity)
                                 replace_session = recovering and self.session_id in self._owner.uncertain_sessions
+                                if self._relay_spec is not None and self._relay_generation is not None:
+                                    recovering |= self._relay_generation != self._owner.transport_generation
                                 cwd = Path(self.cwd).resolve()
                                 if has_orchestra_mcp:
                                     credential_sid = None if replace_session else self.session_id or None
@@ -2256,6 +2299,8 @@ class AntigravityBackend:
                                     self._owner.orchestra_mcp_registrations[self.session_id] = (self.app_session_id, mcp_token)
                                     authorize_mcp()
                                 self._cost_baseline = self._owner.cost_totals.get(self.session_id)
+                                if self._relay_spec is not None:
+                                    self._relay_generation = self._owner.transport_generation
                                 self._owner.listeners[self.session_id] = self._update
                                 self._owner.permission_handlers[self.session_id] = self
                             break
@@ -2284,17 +2329,9 @@ class AntigravityBackend:
                 self._accepting_steer = True
                 last_reason = "error"
                 last_result = None
-                step_index = 0
                 mux_logical_id = self._turn_id
                 steered = False
-                current_batch = [
-                    initial_entry if initial_entry is not None else {
-                        "text": message,
-                        "before_submit": self._before_submit,
-                        "future": self._submission,
-                        "origin": origin,
-                    }
-                ]
+                current_batch = initial_batch
                 if self._steer_queue:
                     current_batch.extend(self._steer_queue)
                     self._steer_queue.clear()
@@ -2384,7 +2421,8 @@ class AntigravityBackend:
                                     except ValueError:
                                         pass
 
-                        step_id = f"{self._turn_id}:{step_index}"
+                        # The mux ledger keys steps by app session and step ID, across generations.
+                        step_id = f"{self._turn_id}:{step_index + int(retry)}"
                         if external:
                             self._has_db_session = self._refresh_has_db_session()
                             self._active_step_id = step_id
@@ -2445,8 +2483,9 @@ class AntigravityBackend:
                                                       current_batch[0].get("origin", origin),
                                                       _mux_before_write, _mux_on_written)
                         else:
-                            prompt = self._owner.request("session/prompt", {
-                                "sessionId": self.session_id, "prompt": blocks},
+                            prompt = request_prompt(
+                                self._owner, {"sessionId": self.session_id, "prompt": blocks},
+                                relay=self._relay_spec is not None,
                                 before_write=_batch_before_write, on_written=_batch_on_written,
                                 steered=steered)
                         prompt_task = asyncio.create_task(prompt)
@@ -2557,6 +2596,9 @@ class AntigravityBackend:
                             result = prompt_task.result()
                             cancelled_step = True
                         except Exception as step_exc:
+                            if self._relay_rejection(step_exc):
+                                # An unwritten batch is still pending during lease refresh.
+                                raise
                             err = step_exc if isinstance(step_exc, AcpError) else AcpError("ACP submission failed")
                             for item in batch_ref:
                                 fut = item.get("future")
@@ -2731,6 +2773,23 @@ class AntigravityBackend:
             )
         except Exception as exc:
             self._accepting_steer = False
+            relay_failure = self._relay_rejection(exc)
+            if relay_failure and not external:
+                await self._owner.recycle_relay_oauth(exc.generation)
+            if (relay_failure and not retry and not step_index and not self._interrupted
+                    and not self._detached and not self._assistant_reply
+                    and not self._turn_thinking_chars and not self._turn_tool_calls and not self._tools.states):
+                if external:
+                    if self._active_step_id:
+                        await self.ack_committed_step(self._active_step_id, self._last_seen_seq)
+                    await self._disconnect_mux()
+                # Submission hooks own durable delivery transitions. Never fire them
+                # twice for a confirmed write, even if a steer joined the batch.
+                return [
+                    {**item, "before_submit": None, "on_submitted": None}
+                    if item.get("future") is not None and item["future"].done() else item
+                    for item in batch_ref
+                ]
             if external and (self._mux_lease is None or isinstance(exc, MuxRefused)):
                 await self._disconnect_mux()
             raw_exc = str(exc)
@@ -2780,7 +2839,6 @@ class AntigravityBackend:
                 self._active_turn_ref = ""
             # Raw server error bodies and stderr can contain OAuth material.
             # Only bounded, locally authored errors reach the event stream.
-            # Only the transport reader/writer or definite ban owns profile close.
             # A late failed turn must not close a replacement transport generation.
             reason = str(exc) if isinstance(exc, AcpError) else type(exc).__name__
             self._queue.put_nowait(AgentEvent("error", "Antigravity ACP failure: " + reason[:280]))
@@ -2794,9 +2852,6 @@ class AntigravityBackend:
                 if not prompt_task.done():
                     prompt_task.cancel()
                 await asyncio.gather(prompt_task, return_exceptions=True)
-            await self._drain_submission_acks()
-            self._stream_finished = True
-            self._queue.put_nowait(None)
 
     def _orchestra_mcp_name(self, token, *, replacement=False):
         from app.native_requests import orchestra_mcp_name
