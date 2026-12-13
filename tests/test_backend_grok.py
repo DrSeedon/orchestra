@@ -582,11 +582,13 @@ def test_provider_buckets_match_runtime_ids():
     from app.models import cache_policy_for_runtime
     from app.usage_analytics import _PROVIDERS
 
-    assert {"antigravity", "claude", "codex", "grok", "harness", "hub", "unknown"} == set(_PROVIDERS)
+    assert {
+        "antigravity", "claude", "codex", "grok", "harness", "hub", "opencode", "unknown",
+    } == set(_PROVIDERS)
     for provider in _PROVIDERS:
         policy = cache_policy_for_runtime(provider)
         # Antigravity's `agy` CLI publishes no cache window: it shares the unknown policy.
-        if provider in {"antigravity", "harness", "hub", "unknown"}:
+        if provider in {"antigravity", "harness", "hub", "opencode", "unknown"}:
             assert policy == {
                 "cache_ttl_seconds": 0,
                 "cache_ttl_approximate": True,
@@ -1101,6 +1103,77 @@ def test_build_env_forces_orchestra_grok_home(tmp_path, monkeypatch):
     assert _backend()._build_env()["GROK_HOME"] == str(home)
 
 
+@pytest.fixture
+def relay_login(tmp_path, monkeypatch):
+    root = tmp_path / "relay"
+    personal = tmp_path / "personal"
+    personal.mkdir()
+    (personal / "auth.json").write_text("personal fixture")
+    monkeypatch.setenv("GROK_HOME", str(personal))
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "grok")
+    monkeypatch.setenv("T3_VPS_ROOT", str(root))
+    monkeypatch.setattr("app.backend_grok.GROK_HOME_DIR", tmp_path / "grok-home")
+    monkeypatch.setattr("app.backend_grok.GROK_USER_HOME", personal)
+    backend = _backend(model="hub-grok-4.7", cwd=str(tmp_path))
+    # The login must follow the root captured with the wrapper, even on reconnect.
+    monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "other"))
+    return backend, root / "grok-home/.grok/auth.json", tmp_path / "grok-relay-home"
+
+
+@pytest.mark.parametrize("existing", ["absent", "personal", "broken", "file"])
+def test_relay_home_uses_only_relay_auth(relay_login, tmp_path, existing):
+    from app.backend_grok import _GROK_SANDBOX_CONFIG
+
+    backend, source, home = relay_login
+    source.parent.mkdir(parents=True)
+    source.write_text("{}")
+    link = home / "auth.json"
+    personal = tmp_path / "personal/auth.json"
+    if existing != "absent":
+        home.mkdir(mode=0o700)
+        (home / "config.toml").write_text("drift")
+        if existing == "file":
+            link.write_text("stale login")
+        else:
+            link.symlink_to(personal if existing == "personal" else tmp_path / "missing")
+
+    for _ in range(2):
+        assert backend._build_env()["GROK_HOME"] == str(home)
+        assert home.stat().st_mode & 0o777 == 0o700
+        assert (home / "config.toml").read_text() == _GROK_SANDBOX_CONFIG
+        assert link.is_symlink() and link.readlink() == source
+        assert personal.read_text() == "personal fixture"
+        assert source.read_text() == "{}"
+        assert not list(home.glob(".auth.json.*.tmp"))
+
+
+def test_missing_relay_auth_warns_then_recovers_without_personal_fallback(relay_login, caplog):
+    backend, source, home = relay_login
+    assert backend._build_env()["GROK_HOME"] == str(home)
+    assert "Grok relay credentials missing" in caplog.text
+    link = home / "auth.json"
+    assert not link.is_symlink() and not link.exists()
+    source.parent.mkdir(parents=True)
+    source.write_text("{}")
+    backend._build_env()
+    assert link.readlink() == source
+
+
+@pytest.mark.parametrize("symlink", [True, False])
+def test_missing_relay_auth_refuses_unrelated_login(relay_login, tmp_path, symlink):
+    backend, _, home = relay_login
+    home.mkdir()
+    link = home / "auth.json"
+    if symlink:
+        link.symlink_to(tmp_path / "personal/auth.json")
+    else:
+        link.write_text("unrelated fixture")
+    with pytest.raises(RuntimeError, match="Grok relay credentials missing"):
+        backend._build_env()
+    assert link.is_symlink() == symlink
+    assert link.read_text() == ("personal fixture" if symlink else "unrelated fixture")
+
+
 def test_build_env_disables_every_grok_telemetry_channel(tmp_path, monkeypatch):
     home = tmp_path / "grok-home"
     fake_user_home = tmp_path / "user-grok"
@@ -1245,15 +1318,14 @@ def test_session_id_exposed_for_persistence():
 
 def test_explicit_grok_bin_env_beats_path_autodiscovery(monkeypatch):
     """A stray `grok` in PATH must not win over deliberate configuration."""
-    import importlib
+    import runpy
+    from app import backend_grok
+
     monkeypatch.setenv("GROK_BIN", "/opt/pinned/grok")
     monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/grok")
-    module = importlib.reload(importlib.import_module("app.backend_grok"))
-    try:
-        assert module.GROK_BIN == "/opt/pinned/grok"
-    finally:
-        monkeypatch.undo()
-        importlib.reload(module)
+    # Re-evaluate discovery without invalidating classes imported by relay tests.
+    module = runpy.run_path(backend_grok.__file__)
+    assert module["GROK_BIN"] == "/opt/pinned/grok"
 
 
 # ── system prompt delivery ──

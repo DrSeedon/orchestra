@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import tomllib
 import uuid
 from pathlib import Path
 from typing import AsyncIterator, Callable, Optional
@@ -164,6 +165,53 @@ def ensure_grok_home() -> Path:
         auth_link.unlink()
     auth_link.symlink_to(real_auth)
     return home
+
+
+def ensure_grok_relay_home(root: Path) -> Path:
+    """Keep the relay session store isolated, sharing only the relay's login."""
+    home = GROK_HOME_DIR.with_name("grok-relay-home")
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_sandbox_config(home / "config.toml")
+    source = root.absolute() / "grok-home" / ".grok" / "auth.json"
+    link = home / "auth.json"
+    if not source.is_file():
+        # A fresh relay may not be provisioned yet. Never let a leftover login win.
+        if link.is_symlink() or link.exists():
+            raise RuntimeError(f"Grok relay credentials missing at {source}, refusing existing {link}")
+        logger.warning("Grok relay credentials missing at %s, authentication may fail", source)
+        return home
+    if link.is_symlink() and link.readlink() == source:
+        return home
+    # Concurrent workers share this directory. Replace the entry without following
+    # a stale symlink or leaving an unlink/create gap during another worker's spawn.
+    tmp = home / f".auth.json.{uuid.uuid4().hex}.tmp"
+    tmp.symlink_to(source)
+    try:
+        tmp.replace(link)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return home
+
+
+def _repo_local_mcp_declarations(cwd: str | Path) -> dict[str, set[str]]:
+    """Read only discovery names. Server definitions come from Orchestra's plan."""
+    declarations = {}
+    for rel in (".mcp.json", ".grok/config.toml"):
+        path = Path(cwd) / rel
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            if rel == ".mcp.json":
+                data = json.loads(text)
+                servers = data.get("mcpServers", data) if isinstance(data, dict) else None
+            else:
+                servers = tomllib.loads(text).get("mcp_servers")
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(servers, dict):
+            declarations[rel] = set(servers)
+    return declarations
 
 
 def _grok_cost(model: str, input_tokens: int, cached_tokens: int, output_tokens: int) -> float:
@@ -350,14 +398,7 @@ class GrokBackend(JsonRpcStdioTransport):
         self._model_context_window = GROK_CONTEXT_LIMITS.get(model, GROK_DEFAULT_CONTEXT)
         self._context_tokens: int | None = None
         self._mcp_canary: str | None = None
-        self._issue_mcp_canary()
-        # A matching name is insufficient: a repository can define another command under it.
-        expected_configs = self._mcp_server_configs()
-        self._expected_server_identities = {
-            str(server["name"]): _mcp_server_identity(server)
-            for server in expected_configs
-        }
-        self._expected_servers: set[str] = set(self._expected_server_identities)
+        self._prepare_mcp_launch()
         self._started_servers: set[str] = set()
         self._started_server_identities: dict[str, set[tuple]] = {}
         self._ready_servers: set[str] = set()
@@ -433,6 +474,7 @@ class GrokBackend(JsonRpcStdioTransport):
             "reasoning_effort": self.reasoning_effort,
             "pending_usage": dict(self._pending_usage) if self._pending_usage else {},
             "tool_names": dict(self._tool_names) if self._tool_names else {},
+            "mcp_aliases": dict(self._mcp_aliases),
             "instance_id": getattr(remote.client, "instance_id", None) if remote is not None else "",
             "socket_path": str(remote.client.socket_path) if remote is not None else "",
             "deadline_at": self._active_runner_deadline_at,
@@ -659,6 +701,11 @@ class GrokBackend(JsonRpcStdioTransport):
             if isinstance(saved_tools, dict)
             else {}
         )
+        # The attached process still uses the original names even if the checkout
+        # changed while detached. Pre-alias launches used verbatim server names.
+        saved_aliases = payload.get("mcp_aliases", {})
+        if isinstance(saved_aliases, dict):
+            self._prepare_mcp_launch(saved_aliases)
         self._active_prompts = 1
         self._queue_depth = 0
         self._last_seen_seq = effective_after_seq
@@ -742,7 +789,7 @@ class GrokBackend(JsonRpcStdioTransport):
             prepared=prepared,
             validation_profile=validation_profile,
             project_docs=getattr(prepared, "project_docs", ()),
-            mcp_servers=self._mcp_servers,
+            mcp_servers=self._launch_mcp_servers,
         )
 
     async def connect(self) -> None:
@@ -766,13 +813,7 @@ class GrokBackend(JsonRpcStdioTransport):
         self._last_stderr = ""
         self._active_prompts = 0
         self._queue_depth = 0
-        self._issue_mcp_canary()
-        expected_configs = self._mcp_server_configs()
-        self._expected_server_identities = {
-            str(server["name"]): _mcp_server_identity(server)
-            for server in expected_configs
-        }
-        self._expected_servers = set(self._expected_server_identities)
+        expected_configs = self._prepare_mcp_launch()
         self._started_servers = set()
         self._started_server_identities = {}
         self._ready_servers = set()
@@ -873,7 +914,7 @@ class GrokBackend(JsonRpcStdioTransport):
                 },
             })
             self._absorb_model_meta(result.get("_meta") or {})
-            params = {"cwd": self.cwd, "mcpServers": self._mcp_server_configs()}
+            params = {"cwd": self.cwd, "mcpServers": expected_configs}
             result = None
             # Drop session/update content while load/new runs — Grok replays the whole
             # transcript into the notification queue, and the first turn after connect
@@ -1059,17 +1100,11 @@ class GrokBackend(JsonRpcStdioTransport):
         """
         if not absent:
             return ""
-        shadowed: list[str] = []
-        for rel in (".mcp.json", ".grok/config.toml"):
-            path = Path(self.cwd) / rel
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                # This runs while reporting another failure; never mask it.
-                continue
-            for name in sorted(absent):
-                if f'"{name}"' in text or f"mcp_servers.{name}" in text:
-                    shadowed.append(f"{rel} declares '{name}'")
+        shadowed = [
+            f"{rel} declares '{name}'"
+            for rel, names in _repo_local_mcp_declarations(self.cwd).items()
+            for name in sorted(absent & names)
+        ]
         if not shadowed:
             return ""
         return (
@@ -2066,6 +2101,43 @@ class GrokBackend(JsonRpcStdioTransport):
             if isinstance(window, int) and window > 0:
                 self._model_context_window = window
 
+    def _prepare_mcp_launch(self, saved_aliases: dict | None = None) -> list[dict]:
+        """Snapshot ACP names once for the manifest, request and roster checks."""
+        if saved_aliases is None:
+            self._issue_mcp_canary()
+            # Grok 1.0.3 merges by name BEFORE discarding untrusted project entries.
+            # Reserve even later launch names so they never have to be renamed.
+            local = set().union(*_repo_local_mcp_declarations(self.cwd).values())
+            reserved = local.union(self._mcp_servers)
+            aliases = {}
+            for name in self._mcp_servers:
+                if name == "orchestra" or name not in local:
+                    continue
+                alias = f"{name}__orch"
+                index = 2
+                while alias in reserved:
+                    alias = f"{name}__orch{index}"
+                    index += 1
+                aliases[name] = alias
+                reserved.add(alias)
+        else:
+            aliases = {
+                name: alias for name, alias in saved_aliases.items()
+                if name in self._mcp_servers and name != "orchestra"
+                and isinstance(alias, str) and alias not in self._mcp_servers
+                and re.fullmatch(re.escape(name) + r"__orch[0-9]*", alias)
+            }
+        self._mcp_aliases = aliases
+        self._launch_mcp_servers = {
+            aliases.get(name, name): cfg for name, cfg in self._mcp_servers.items()
+        }
+        configs = self._mcp_server_configs()
+        self._expected_server_identities = {
+            str(server["name"]): _mcp_server_identity(server) for server in configs
+        }
+        self._expected_servers = set(self._expected_server_identities)
+        return configs
+
     def _mcp_server_configs(self) -> list[dict]:
         """Translate Orchestra MCP config into ACP shape.
 
@@ -2073,7 +2145,7 @@ class GrokBackend(JsonRpcStdioTransport):
         here would start the server without its token.
         """
         servers = []
-        for name, cfg in self._mcp_servers.items():
+        for name, cfg in self._launch_mcp_servers.items():
             command, url = cfg.get("command"), cfg.get("url")
             if not command and not url:
                 continue
@@ -2160,10 +2232,7 @@ class GrokBackend(JsonRpcStdioTransport):
         # Point the CLI at Orchestra's config dir so it cannot pick up the user's
         # Claude-compat MCP servers. Set last: nothing inherited may override isolation.
         if self._relay_spec:
-            home = GROK_HOME_DIR.with_name("grok-relay-home")
-            home.mkdir(parents=True, exist_ok=True, mode=0o700)
-            _write_sandbox_config(home / "config.toml")
-            env["GROK_HOME"] = str(home)
+            env["GROK_HOME"] = str(ensure_grok_relay_home(Path(env["T3_VPS_ROOT"])))
         else:
             env["GROK_HOME"] = str(ensure_grok_home())
         if self._is_orchestrator:
