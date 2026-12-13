@@ -5784,8 +5784,8 @@ class AgentSession:
                 return {"ok": False, "error": str(exc), "error_code": error_code}
             self._pending_model_reason = (new_model, reason)
             try:
-                use_clean_handoff = clean_handoff or not self._last_turn_ok or bool(self._runtime_error)
-                if use_clean_handoff:
+                # Failure of the previous turn never grants consent to drop its dialogue.
+                if clean_handoff is True:
                     result = await self._change_model_locked(new_model, clean_handoff=True)
                 else:
                     result = await self._change_model_locked(new_model)
@@ -6341,6 +6341,7 @@ class AgentSession:
         self.model = new_model
         self.backend_type = new_runtime
         self._backend = target_backend
+        self._runtime_error = ""
         self._prompt_injected = False
         self._delivered_prompt_native_id = ""
         _clear_persisted_prompt_state(self.id)
@@ -6425,7 +6426,20 @@ class AgentSession:
                     "error": f"cannot change {runtime} model while its turn is settling",
                     "error_code": f"{runtime}_turn_settling",
                 }
-            if not callable(getattr(backend, "retarget_model", None)):
+            if self._runtime_error and getattr(backend, "has_owned_processes", False):
+                # _ensure_backend retained a failed connection only for cleanup.
+                # Reconnect lazily with the same native id on the next send.
+                try:
+                    await self._disconnect_backend()
+                except Exception as error:
+                    return {
+                        "ok": False,
+                        "error": err_text(error),
+                        "error_code": f"{runtime}_in_place_switch_failed",
+                        "history_transfer": {"mode": "blocked"},
+                    }
+                backend = None
+            elif not callable(getattr(backend, "retarget_model", None)):
                 return {
                     "ok": False,
                     "error": f"{runtime} backend cannot retarget the active session",
@@ -6493,6 +6507,7 @@ class AgentSession:
         self.model = new_model
         self.backend_type = runtime
         self.effort = target_effort
+        self._runtime_error = ""
         self._hibernated = False
         self._last_context = {
             "percentage": (

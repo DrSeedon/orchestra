@@ -2586,6 +2586,8 @@ async def change_model(name: str, req: dict, request: Request = None):
     via = req.get("via", "dashboard")
     if not new_model:
         return JSONResponse({"error": "model required"}, status_code=400)
+    if not isinstance(req.get("clean_handoff", False), bool):
+        return JSONResponse({"error": "clean_handoff must be a boolean"}, status_code=400)
     try:
         new_model = resolve_model(new_model)
     except ValueError as exc:

@@ -3001,9 +3001,11 @@ async def notify_user(reason: str, kind: str = "legacy") -> str:
 
 @mcp.tool()
 async def change_worker_model(name: str, model: str, model_reason: str = "", clean_handoff: bool = False, scope: str = "") -> str:
-    """Change an idle worker's model while preserving its dialog. Within one runtime the
-    native session continues. clean_handoff=True (automatic after a failed turn) starts fresh with task, git state and deterministic failure only. Otherwise, between runtimes recent chat history is handed off
-    (chat_history_v1); a refused transfer returns an error. Refused while the worker is
+    """Change an idle worker's model. By default (clean_handoff=False), even after a
+    failed turn, the native session continues when possible and a fresh runtime receives
+    bounded recent dialogue (chat_history_v1). Explicitly pass clean_handoff=True for
+    a fresh task-only handoff with git state and failure evidence (clean_handoff_v1).
+    A refused transfer returns an error. Refused while the worker is
     running or compacting. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a studio project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
     from app.models import validate_model_reason, HUB_SOL_ONLY_RULE, resolve_model
 
@@ -3015,7 +3017,7 @@ async def change_worker_model(name: str, model: str, model_reason: str = "", cle
                            details={"field": "model"}) from exc
     target_scope = (scope or "").strip() or SCOPE
     body = {"scope": target_scope, "model": model, "via": "mcp"}
-    if clean_handoff:
+    if clean_handoff is True:
         body["clean_handoff"] = True
     if model_reason:
         body["model_reason"] = model_reason

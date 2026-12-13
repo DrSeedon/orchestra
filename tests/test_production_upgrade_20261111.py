@@ -47,9 +47,9 @@ def test_gate_override_and_astra(monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL")
     monkeypatch.setenv("ORCHESTRA_studio_PATH_TOKENS", "custom-company")
     models.ensure_project_model_allowed("hubsonnet", "/projects/custom-company")
-    assert models.resolve_model("hubastra") == "hub-gpt-6-astra"
+    assert models.resolve_model("hubastra") == "hub-gpt-6.3-astra"
     models.ensure_hub_worker_allowed("hubastra", scope="/projects/orchestra")
-    assert hub.HUB_MODELS["hub-gpt-6-astra"] == ("codex", "gpt-6-astra")
+    assert hub.HUB_MODELS["hub-gpt-6.3-astra"] == ("codex", "gpt-6.3-astra")
 
 
 @pytest.mark.parametrize("bucket", ["infra", "tool_or_harness", "test_or_fixture", "unknown"])
@@ -347,15 +347,20 @@ def test_preflight_does_not_bulk_load_truncated_instructions(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_clean_model_escalation_automatic_after_error(tmp_path):
-    session = AgentSession(id="handoff", name="handoff", scope=str(tmp_path), cwd=str(tmp_path),
-                           model="hub-gpt-6.1-sol", backend_type="hub", created_at=datetime.now(timezone.utc))
+@pytest.mark.parametrize(("options", "expected"), [
+    ({}, "chat_history_v1"), ({"clean_handoff": True}, "clean_handoff_v1"),
+])
+async def test_clean_model_escalation_requires_opt_in_after_error(isolated_db, options, expected):
+    session = AgentSession(id="handoff", name="handoff", scope=str(isolated_db), cwd=str(isolated_db),
+                           model="gpt-6.2-sol", backend_type="codex")
+    db.save_session(session._to_db_dict())
+    db.add_log(session.id, datetime.now(timezone.utc), "text", "prior dialogue")
     session._last_turn_ok = False
-    session._change_model_locked = AsyncMock(return_value={"ok": True})
-    session._persist = MagicMock()
-    result = await session.change_model("hub-gpt-6-astra")
+    result = await session.change_model("claude-opus-5-5[1m]", **options)
+    await session._drain_handoff_log_writes()
     assert result["ok"]
-    session._change_model_locked.assert_awaited_once_with("hub-gpt-6-astra", clean_handoff=True)
+    assert result["history_transfer"]["mode"] == expected
+    assert ("prior dialogue" in session.runtime_handoff) == (expected == "chat_history_v1")
 
 
 @pytest.mark.asyncio
@@ -368,7 +373,7 @@ async def test_sync_code_commit_artifact_warning_does_not_repeat(tmp_path, monke
     (root / "app.py").write_text("print(1)")
     state = hw.WorkspaceState("hub-bbbbbbbbbbbbbbbb", str(root), "/remote/hub-bbbbbbbbbbbbbbbb",
                               manifest={"app.py": hashlib.sha256(b"print(1)").hexdigest()})
-    backend = hub.HubBackend("hub-gpt-6.1-sol", str(root))
+    backend = hub.HubBackend("hub-gpt-6.2-sol", str(root))
     backend._run_outbox = AsyncMock(return_value="")
     def git(root, *args):
         if args[0] == "rev-parse":
@@ -394,7 +399,7 @@ async def test_sync_code_commit_artifact_warning_does_not_repeat(tmp_path, monke
 
 def test_hub_completion_reports_measured_characters_and_duration():
     import time
-    backend = hub.HubBackend("hub-gpt-6.1-sol", "/repo")
+    backend = hub.HubBackend("hub-gpt-6.2-sol", "/repo")
     backend._turn_started = time.perf_counter() - 1
     backend._prompt_chars = 30
     backend._response_chars = 20
