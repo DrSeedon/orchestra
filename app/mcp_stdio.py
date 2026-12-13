@@ -36,7 +36,7 @@ from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
 from app.tool_scoping import NARROW_TOOL_ROLES, WORKFLOW_ROLES, parse_disabled_tools, role_tool_names
-from app.tool_output_compactor import TOOL_RESULTS
+from app.tool_output_compactor import TOOL_RESULTS, ToolResultUnavailable, validate_tool_result_search
 
 # Logs go to stderr so they don't pollute the JSON-RPC stdout stream
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
@@ -445,6 +445,15 @@ class OrchestraMCP(FastMCP):
             if name in {"temp_rule_set", "temp_rule_update"} and "keep" in arguments:
                 raise ApiToolError(code="invalid_argument",
                                    message="keep is no longer supported; put durable rules in project instructions")
+            if name == "read_log_result_page":
+                try:
+                    validate_tool_result_search(
+                        query=arguments.get("query", ""), regex=arguments.get("regex", False),
+                        cursor=arguments.get("cursor", 0), limit=arguments.get("limit", 12000),
+                        context_lines=arguments.get("context_lines", 2),
+                    )
+                except ValueError as error:
+                    raise ApiToolError(code="invalid_argument", message=str(error)) from error
             converted = await super().call_tool(name, arguments)
         except Exception as exc:
             error = _find_api_tool_error(exc)
@@ -2453,13 +2462,32 @@ def _format_worker_log(log: dict, *, full: bool = False) -> str:
 
 
 @mcp.tool(name="read_log_result_page")
-async def read_tool_result_page(result_id: str, cursor: int = 0, limit: int = 12000) -> str:
-    """Read a raw archived tool result by character offset; expires on restart/after 30 minutes."""
+async def read_tool_result_page(
+    result_id: str,
+    cursor: int = 0,
+    limit: int = 12000,
+    query: str = "",
+    regex: bool = False,
+    context_lines: int = 2,
+) -> str:
+    """Read archived output by character offset or search by query with a hunk cursor.
+
+    Set context_lines to 0–10. Any-term fallback ranks hunks by the most distinct
+    terms on one line, then line number. Regex checks up to 2048 characters per line
+    and supports patterns with bounded backtracking. Archives expire after 30 minutes or restart.
+    """
     try:
-        return json.dumps(TOOL_RESULTS.read(result_id, owner=f"{SCOPE}:{SESSION_ID}",
-                                            cursor=cursor, limit=limit), ensure_ascii=False)
-    except ValueError as error:
+        page = await asyncio.to_thread(
+            TOOL_RESULTS.read, result_id, owner=f"{SCOPE}:{SESSION_ID}", cursor=cursor, limit=limit,
+            query=query, regex=regex, context_lines=context_lines,
+        )
+        return json.dumps(page, ensure_ascii=False)
+    except ToolResultUnavailable as error:
         raise ApiToolError(code="tool_result_unavailable", message=str(error)) from error
+    except ValueError as error:
+        legacy = isinstance(query, str) and regex is False and not query.strip()
+        code = "tool_result_unavailable" if legacy else "invalid_argument"
+        raise ApiToolError(code=code, message=str(error)) from error
 
 
 def _compact_log_payload(value: Any, *, budget: int | None = None) -> Any:

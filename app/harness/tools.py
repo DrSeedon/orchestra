@@ -475,8 +475,14 @@ def tool_schemas() -> list[dict]:
            {"path": s, "offset": i, "limit": i}, ["path"]),
         fn("read_image", "View a PNG, JPEG, WEBP or GIF image inside the workspace. The image is attached to the next model request; paths outside the workspace are refused.",
            {"path": s}, ["path"]),
-        fn("read_tool_result_page", "Read original archived output by character cursor; results expire after 30 minutes or restart.",
-           {"result_id": s, "cursor": i, "limit": i}, ["result_id"]),
+        fn("read_tool_result_page", "Read archived output or search it with a query. "
+           "Results expire after 30 minutes or restart.",
+           {"result_id": s, "limit": i,
+            "cursor": {"type": "integer", "description": "Character offset or, with a query, hunk index."},
+            "query": {"type": "string", "description": "Case-insensitive phrase, up to 512 characters."},
+            "regex": {"type": "boolean", "description": "Use a bounded regex, up to 256 characters."},
+            "context_lines": {"type": "integer", "description": "Context on either side of a match (0–10, default 2)."}},
+           ["result_id"]),
         fn("write", "Create or overwrite a file. Python files are syntax-checked (must parse "
                     "under the harness Python); a broken write is rejected with the error.",
            {"path": s, "content": s}, ["path", "content"]),
@@ -543,8 +549,12 @@ async def dispatch(name: str, args: dict, cwd: str) -> tuple[str, bool]:
     the whole subprocess/file duration (measured: 10ms sleep took 2008ms under grep, #367 D6)."""
     try:
         if name == "read_tool_result_page":
-            page = TOOL_RESULTS.read(args.get("result_id", ""), owner=str(Path(cwd).resolve()),
-                                     cursor=args.get("cursor", 0), limit=args.get("limit", DEFAULT_PREVIEW_CHARS))
+            page = await asyncio.to_thread(
+                TOOL_RESULTS.read, args.get("result_id", ""), owner=str(Path(cwd).resolve()),
+                cursor=args.get("cursor", 0), limit=args.get("limit", DEFAULT_PREVIEW_CHARS),
+                query=args.get("query", ""), regex=args.get("regex", False),
+                context_lines=args.get("context_lines", 2),
+            )
             return json.dumps(page, ensure_ascii=False), False
         if name == "bash":
             command = args.get("command", "")

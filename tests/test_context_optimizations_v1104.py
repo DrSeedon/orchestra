@@ -264,9 +264,10 @@ def test_prefix_tracker_ignores_appends_but_reports_rewrites():
 
 
 @pytest.mark.asyncio
-async def test_mcp_and_harness_pagination_tools_do_not_collide():
+async def test_mcp_and_harness_pagination_tools_do_not_collide(monkeypatch):
     from app import mcp_stdio
     from app.harness import prompts, tools
+    monkeypatch.setenv('ORCHESTRA_MCP_COMPACT', '0')
     mcp_schemas = [
         {'type': 'function', 'function': {'name': tool.name, 'parameters': tool.inputSchema}}
         for tool in await mcp_stdio.mcp.list_tools()
