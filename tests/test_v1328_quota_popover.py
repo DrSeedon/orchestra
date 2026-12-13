@@ -119,6 +119,26 @@ def _mock_usage(page):
             }
 
     usage["grok"] = {"primary": window("primary", 10080, 5040, 25)}
+    corp_short = window("five_hour", 300, 140, 34)
+    corp_weekly = window("seven_day", 10080, 4800, 28)
+    usage["corp_claude_configured"] = True
+    usage["corp_claude"] = {"five_hour": corp_short, "seven_day": corp_weekly}
+    corp_reset = datetime.fromisoformat(corp_short["resets_at"])
+    for row in rows:
+        at = datetime.fromisoformat(row["ts"])
+        cycles_back = (int((corp_reset - at).total_seconds()) - 1) // (5 * 3600)
+        starts = corp_reset - timedelta(hours=5 * (cycles_back + 1))
+        progress = (at - starts).total_seconds() / (5 * 3600)
+        used = round(max(0.0, min(100.0, 34 * max(0.0, progress))), 1)
+        row["providers"]["corp_claude"] = {
+            "label": "Claude corp",
+            "windows": [
+                {**corp_short, "starts_at": starts.isoformat(),
+                 "resets_at": (starts + timedelta(hours=5)).isoformat(),
+                 "utilization": used},
+                corp_weekly,
+            ],
+        }
     # A grid row carried into the outage is still the earlier observation.
     carry_ts = (now - timedelta(hours=82.5)).isoformat()
     carry = next(row for row in rows if row["ts"] == carry_ts)
@@ -261,7 +281,7 @@ def test_provider_quota_popover(dashboard_browser, width, height, focus, bucket,
 
 
 @pytest.mark.browser
-@pytest.mark.parametrize("focus", ["grok", "openrouter", "gate"])
+@pytest.mark.parametrize("focus", ["grok", "corp-claude", "gate"])
 def test_other_usage_popovers_fit(dashboard_browser, focus):  # noqa: F811
     page = dashboard_browser.new_page(viewport={"width": 1280, "height": 800})
     try:

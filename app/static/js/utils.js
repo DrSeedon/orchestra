@@ -118,6 +118,13 @@ const _PROVIDER_META = {
         historyProviders: ['anthropic'],
         windows: c => [['5h', c.five_hour, 300], ['7d', c.seven_day, 10080]],
     },
+    'corp-claude': {
+        title: 'Claude corp', usageTitle: 'Claude corp', compactTitle: 'Claude corp',
+        runtime: 'Claude · corp profile', provider: 'corp-claude', capacityKey: null,
+        windowAccent: 'var(--provider-corp-claude-soft)',
+        historyProviders: ['corp_claude'],
+        windows: c => [['5h', c.five_hour, 300], ['7d', c.seven_day, 10080]],
+    },
     codex: {
         title: 'Codex Pro', usageTitle: '✦ Codex Pro', compactTitle: 'Codex',
         runtime: 'Sol · workers', provider: 'openai', capacityKey: 'codex',

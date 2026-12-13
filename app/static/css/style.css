@@ -727,6 +727,10 @@ textarea:disabled, button:disabled { opacity: 0.4; cursor: not-allowed; }
     border-color: color-mix(in srgb, var(--provider-openrouter) 32%, transparent);
     background: color-mix(in srgb, var(--provider-openrouter) 8%, rgba(15, 23, 42, 0.85));
 }
+[data-usage-compact-provider="corp-claude"] {
+    border-color: color-mix(in srgb, var(--provider-corp-claude) 32%, transparent);
+    background: color-mix(in srgb, var(--provider-corp-claude) 8%, rgba(15, 23, 42, 0.85));
+}
 [data-usage-compact-provider="claude"] {
     border-color: color-mix(in srgb, var(--provider-anthropic) 30%, transparent);
     background: color-mix(in srgb, var(--provider-anthropic) 7%, rgba(15, 23, 42, 0.85));

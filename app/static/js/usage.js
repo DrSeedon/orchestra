@@ -409,12 +409,12 @@ function _renderUsageBarShell(bar, groups) {
     const warnHtml = (_usageError && !Connection.ownsErrors())
         ? `<span style="color:var(--warn)" title="${T('Using cached data')}">⚠️</span>`
         : '';
-    // Gate chip sits right after OpenRouter (or at the end when OpenRouter is hidden).
+    // Gate chip sits right after Claude corp (or at the end when Claude corp is hidden).
     const gateChip = window.QuotaPanel?.gateChipHtml?.() || '';
     const chipGroups = [...groups];
     if (gateChip) {
-        const orIdx = chipGroups.map(g => String(g).includes('data-usage-compact-provider="openrouter"')).lastIndexOf(true);
-        chipGroups.splice(orIdx >= 0 ? orIdx + 1 : chipGroups.length, 0, gateChip);
+        const corpIdx = chipGroups.map(g => String(g).includes('data-usage-compact-provider="corp-claude"')).lastIndexOf(true);
+        chipGroups.splice(corpIdx >= 0 ? corpIdx + 1 : chipGroups.length, 0, gateChip);
     }
     bar.innerHTML = `<div class="usage-limits">${chipGroups.join('')}</div>`
         + `<div class="usage-actions">${warnHtml}${_usageFreshnessHtml()}</div>`;
@@ -449,9 +449,9 @@ function renderUsageBar() {
     bar.title = T('Click to refresh usage data');
 
     const a = _usageData.anthropic || {};
+    const bc = _usageData.corp_claude || null;
     const cx = _usageData.codex || {};
     const gx = _usageData.grok || null;
-    const or = _usageData.openrouter || null;
     const groups = [];
 
     const _renderCompactProvider = (provider) => {
@@ -539,38 +539,43 @@ function renderUsageBar() {
     ].filter(provider => !_isProviderDisabled('codex') && provider.windows.length);
     for (const provider of codexProviders) _renderCompactProvider(provider);
 
-    // 3rd: OpenRouter
-    if (or && !_isProviderDisabled('harness')) {
-        const accent = 'var(--provider-openrouter)';
+    // 3rd: Claude corp (isolated corporate Claude profile)
+    if (bc || _usageData.corp_claude_configured) {
+        const accent = _usageProviderAccent('corp-claude');
         const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
-            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${T('OpenRouter')}</span>`;
-        if (!or.available) {
-            // #368: недоступный счётчик — явное «нет данных», не ноль: ноль
+            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${T('Claude corp')}</span>`;
+        const bcParts = [];
+        const bcFh = bc?.five_hour;
+        if (bcFh && typeof bcFh.utilization === 'number' && Number.isFinite(bcFh.utilization)) {
+            const rpNum = _resetPctNum(bcFh.resets_at, 5 * 3600000);
+            const c = _usageColor(bcFh.utilization, rpNum);
+            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+            const cd = _resetCountdown(bcFh.resets_at);
+            bcParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('5h')}</span>${_miniBar(bcFh.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+        }
+        const bcSd = bc?.seven_day;
+        if (bcSd && typeof bcSd.utilization === 'number' && Number.isFinite(bcSd.utilization)) {
+            const rpNum = _resetPctNum(bcSd.resets_at, 7 * 86400000);
+            const c = _usageColor(bcSd.utilization, rpNum);
+            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+            const cd = _resetCountdown(bcSd.resets_at);
+            bcParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('7d')}</span>${_miniBar(bcSd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+        }
+        if (!bcParts.length) {
+            // V-1495: недоступные данные — явное «нет данных», не ноль: ноль
             // читается как «квота свободна».
             groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="openrouter">'
+                '<span class="usage-provider-group" data-usage-compact-provider="corp-claude">'
                 + titleHtml
                 + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
                 + '</span>',
             );
         } else {
-            const d = or.daily || {};
-            const m = or.minute || {};
-            const dailyLimit = d.limit || 1000;
-            const minuteLimit = m.limit || 20;
-            const used = Math.max(d.count || 0, 0);
-            const util = Math.round(used / dailyLimit * 1000) / 10;
-            const c = _usageColor(util, null);
-            const resetIso = new Date(Date.now() + 86400000).toISOString().slice(0, 13) + ':00:00Z';
-            const cd = _formatShortCountdown(resetIso);
             groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="openrouter">'
+                '<span class="usage-provider-group" data-usage-compact-provider="corp-claude">'
                 + titleHtml
-                + '<span class="usage-provider-values">'
-                + `<span class="usage-win-item"><span class="usage-win-label">${T('daily')}</span>${_miniBar(util, c, 0, 48)}<span class="usage-or-count">${used}/${dailyLimit}</span>${cd ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-reset-time">${cd}</span>` : ''}</span>`
-                + '<span class="usage-win-sep" aria-hidden="true"></span>'
-                + `<span class="usage-win-item"><span class="usage-win-label">${T('minute')}</span><span class="usage-or-minute" style="color:${(m.count || 0) >= minuteLimit ? 'var(--danger-soft)' : 'var(--ink-body)'}">${m.count || 0}/${minuteLimit}</span></span>`
-                + '</span></span>',
+                + `<span class="usage-provider-values">${bcParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
+                + '</span>',
             );
         }
     }
@@ -627,6 +632,7 @@ function renderUsageBar() {
                 if (tip?.isConnected) return;
                 document.getElementById('usage-popover')?.remove();
                 const _a = _usageData?.anthropic || {};
+                const _bc = _usageData?.corp_claude || null;
                 const _c = _usageData?.codex || {};
                 const _g = _usageData?.grok || null;
                 const _o = _usageData?.orchestra || {};
@@ -711,6 +717,24 @@ function renderUsageBar() {
                     antigravityHtml += '<div data-usage-history="antigravity_gemini,antigravity_3p"></div></section>';
                 }
 
+                const corpMeta = _PROVIDER_META['corp-claude'];
+                let corpHtml = '';
+                if (_bc || _usageData?.corp_claude_configured) {
+                    const corpWindows = _usageProviderWindows('corp-claude', _bc)
+                        .filter(item => typeof item.window?.utilization === 'number' && Number.isFinite(item.window.utilization));
+                    corpHtml = '<section data-usage-provider="corp-claude" style="min-width:0">';
+                    corpHtml += `<div style="color:${_usageProviderAccent('corp-claude')};font-weight:700;margin-bottom:7px">${T(corpMeta.usageTitle)}</div>`;
+                    if (corpWindows.length) {
+                        for (const item of corpWindows) {
+                            corpHtml += _windowBlock(item.window, T(item.label), corpMeta.windowAccent);
+                        }
+                    } else {
+                        const errReason = _usageData?.corp_claude_error;
+                        corpHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
+                    }
+                    corpHtml += `<div data-usage-history="${corpMeta.historyProviders.join(',')}"></div></section>`;
+                }
+
                 const orMeta = _usageData?.openrouter || null;
                 let orHtml = '';
                 if (orMeta && !_isProviderDisabled('harness')) {
@@ -743,6 +767,7 @@ function renderUsageBar() {
                     + `<div data-usage-hub-pool style="color:var(--ink-dim);font-style:italic">${T('Loading…')}</div></section>`;
                 h += antigravityHtml
                     + (_isProviderDisabled('codex') ? '' : codexHtml)
+                    + corpHtml
                     + orHtml
                     + claudeHtml
                     + (_isProviderDisabled('grok') ? '' : grokHtml)
@@ -1093,11 +1118,12 @@ function _seriesPointsForPeriod(series, anchorPeriod) {
 function _renderSparklines(slot, providerFilter = null) {
     const data = _sparkData;
     if (!data || data.length < 1) return;
-    const PL = 28, W = 280, H = 50, gw = W - PL, gh = H;
+    const PL = 28, PR = 12, W = 280, H = 50, gw = W - PL - PR, gh = H;
     const DAYS = T('Sun Mon Tue Wed Thu Fri Sat').split(' ');
     // Линии в SVG-атрибутах: нужен вычисленный цвет, var() туда не подставится.
     const providerColors = {
         anthropic: [cssToken('--provider-anthropic', '#94a3b8'), cssToken('--provider-anthropic-soft', '#94a3b8')],
+        corp_claude: [cssToken('--provider-corp-claude', '#c084fc'), cssToken('--provider-corp-claude-soft', '#e9d5ff')],
         codex: [cssToken('--provider-openai', '#94a3b8'), cssToken('--provider-openai-soft', '#94a3b8')],
         codex_spark: [cssToken('--model-spark', '#94a3b8'), cssToken('--model-spark-soft', '#94a3b8')],
         antigravity_gemini: [cssToken('--quota-antigravity-gemini'), cssToken('--quota-antigravity-gemini-5h')],
@@ -1122,14 +1148,15 @@ function _renderSparklines(slot, providerFilter = null) {
             }
             return out;
         };
-        const totalH = H + 12;
+        const totalH = H + 14;
         let s = `<svg width="${W}" height="${totalH}" viewBox="0 0 ${W} ${totalH}" style="display:block">`;
         s += `<text x="${PL - 3}" y="8" text-anchor="end" fill="#64748b" font-size="9">${yMax}%</text>`;
         s += `<text x="${PL - 3}" y="${gh - 1}" text-anchor="end" fill="#64748b" font-size="9">${yMin}%</text>`;
         for (const guide of guides) {
             const mx = PL + guide.t * gw;
+            const lx = Math.max(PL + 12, Math.min(W - 14, mx));
             s += `<line x1="${mx}" y1="0" x2="${mx}" y2="${gh}" stroke="rgba(100,116,139,0.3)" stroke-width="0.5"/>`;
-            s += `<text x="${mx}" y="${H + 11}" text-anchor="middle" fill="#64748b" font-size="8">${guide.label}</text>`;
+            s += `<text x="${lx}" y="${H + 11}" text-anchor="middle" fill="#64748b" font-size="8">${guide.label}</text>`;
         }
         for (const seg of segments(idealPts)) {
             if (seg.length >= 2) s += `<polyline points="${toStr(seg)}" fill="none" stroke="#475569" stroke-width="1" stroke-dasharray="4 3" stroke-linejoin="round" opacity="0.6"/>`;

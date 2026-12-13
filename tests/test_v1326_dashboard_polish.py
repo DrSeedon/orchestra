@@ -215,7 +215,7 @@ def test_each_chip_opens_only_its_own_provider_card_with_its_chart(dashboard_bro
     assert gem["focus"] == "gemini" and gem["providers"] == ["antigravity"]
     assert gem["buckets"] == ["gemini-weekly"]
     assert gem["charts"] == ["gemini"] and gem["svgs"] >= 1
-    assert "Claude/3P" not in gem["text"] and "Codex" not in gem["text"] and "OpenRouter" not in gem["text"]
+    assert "Claude/3P" not in gem["text"] and "Codex" not in gem["text"] and "Claude corp" not in gem["text"] and "OpenRouter" not in gem["text"]
     _shot(page, "03_gemini_popover.png")
     page.locator('[data-antigravity-bucket="gemini-weekly"]').first.click()  # same chip closes
     expect(page.locator("#usage-popover")).to_have_count(0)
@@ -237,9 +237,10 @@ def test_each_chip_opens_only_its_own_provider_card_with_its_chart(dashboard_bro
     assert cl["providers"] == ["claude"] and cl["charts"] == ["claude"]
     page.keyboard.press("Escape")
 
-    orr = click_and_read('[data-usage-compact-provider="openrouter"]')
-    assert orr["providers"] == ["openrouter"] and orr["charts"] == []
-    assert "Daily" in orr["text"] and "Gemini" not in orr["text"]
+    bc = click_and_read('[data-usage-compact-provider="corp-claude"]')
+    assert bc["providers"] == ["corp-claude"] and bc["charts"] == []
+    expect(page.locator('#usage-popover [data-usage-history="corp_claude"] svg')).to_have_count(2)
+    assert "Claude corp" in bc["text"] and "Gemini" not in bc["text"]
     page.keyboard.press("Escape")
 
     # the gate chip keeps its own compact rules card
@@ -251,7 +252,7 @@ def test_each_chip_opens_only_its_own_provider_card_with_its_chart(dashboard_bro
 
 def test_usage_popover_is_clamped_at_a_narrow_viewport(dashboard_browser):  # noqa: F811
     page = _open(dashboard_browser, width=700, usage=True)
-    page.locator('[data-usage-compact-provider="openrouter"]').first.click()
+    page.locator('[data-usage-compact-provider="corp-claude"]').first.click()
     expect(page.locator("#usage-popover")).to_be_visible()
     state = _popover_state(page)
     assert state["left"] >= 8 and state["right"] <= state["vw"] - 8

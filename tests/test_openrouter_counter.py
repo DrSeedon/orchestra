@@ -206,8 +206,14 @@ def test_t3_usage_payload_never_fakes_zero_when_broken(monkeypatch):
 
 def test_t4_usage_bar_has_openrouter_group():
     js = open("app/static/js/usage.js", encoding="utf-8").read()
-    assert 'data-usage-compact-provider="openrouter"' in js, (
-        "usage.js must render an OpenRouter provider group in renderUsageBar()"
+    assert 'data-usage-compact-provider="corp-claude"' in js, (
+        "usage.js must render the Claude corp provider group in renderUsageBar()"
+    )
+    assert 'data-usage-compact-provider="openrouter"' not in js, (
+        "OpenRouter chip must no longer occupy the top #usage-bar slot"
+    )
+    assert 'data-usage-provider="openrouter"' in js, (
+        "OpenRouter section must remain available in the full usage overview"
     )
     # Честные состояния: нет данных — явная подпись, не ноль.
     assert "нет данных" in js, "unavailable state must be explicit"
