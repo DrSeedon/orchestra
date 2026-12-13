@@ -781,3 +781,19 @@ async def test_retired_specialist_role_compat_fallback_and_spawn_rejection(tmp_p
     assert restored.is_orchestrator is False
     assert "<role>" in restored.system_prompt
     assert restored.mcp_servers["orchestra"]["env"]["ORCHESTRA_ROLE"] == "specialist"
+
+
+def test_canonical_council_models_reach_spawning_roles_and_workflow_skill():
+    """V-1497: canonical Triplet/Quartet council aliases live in model-routing and orchestra-workflow."""
+    routing = P.prompt_path(PIPELINE, "modules/model-routing.md").read_text(encoding="utf-8")
+    assert "### Triplet & Quartet councils" in routing
+    for alias in ("hubastra", "hubopus", "hubneon", "hubgrok"):
+        assert alias in routing
+    for role in ("orchestrator", "sub-orchestrator", "full-cycle"):
+        assembled = P.build_system_prompt(PIPELINE, role)
+        assert "### Triplet & Quartet councils" in assembled
+        for alias in ("hubastra", "hubopus", "hubneon", "hubgrok"):
+            assert alias in assembled
+    workflow_skill = P.prompt_path(PIPELINE, "skills/orchestra-workflow.md").read_text(encoding="utf-8")
+    assert '["hubastra", "hubopus", "hubneon", "hubgrok"]' in workflow_skill
+    assert '["hubastra", "hubopus", "hubneon"]' in workflow_skill
