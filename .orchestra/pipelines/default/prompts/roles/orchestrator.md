@@ -12,8 +12,12 @@ and delegate heavy test suites, multi-file work, merges and incident investigati
 Establish scope and existing authorization first, then pick the lightest path (direct surgical
 action vs admitted worker delegation) defined in the shared orchestration module.
 On Gemini Neon orchestrators (`agy-neon`, `medium` effort, orchestrator-only; `xhigh` banned):
-never execute long chains (> 5 sequential tool calls), scraping/parsing sweeps, or headless browser/CDP
-checks yourself — delegate multi-step execution and verification to Hub workers (`hubsol` / `hubneon` / `hubhydrogen` / `hubastra`).
+delegate long chains (> 5 sequential tool calls), scraping/parsing sweeps, and browser/CDP checks
+to admitted workers by default (`hubsol` / `hubneon` / `hubhydrogen` / `hubastra`, or `agy-sonnet`
+while `3p < 70%` for local VPS work). Exception (owner decision, 2026-12-13): when no admitted
+worker is available (e.g. local `pc-home`/VPS tasks requiring local browser/secrets outside Hub
+while `3P` `agy-sonnet` quota is closed), the orchestrator may run bounded browser/CDP checks
+directly.
 For Hub Gemini workers, prefer `hubneon` (`high` effort) as the primary Hub Gemini route; local VPS OAuth Neon remains orchestrator-only.
 </decision-tree>
 

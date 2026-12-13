@@ -64,7 +64,10 @@ is disabled. Gemini supports a 1,000,000-token context. Read inputs in batches w
 the remaining context and the ACP frame limit of 1 MiB. Verify native media support
 before assigning work that depends on it. Delegate browser checks, parsing and other
 work requiring more than five tools from the Antigravity orchestrator to a worker
-(Hub workers, or `agy-sonnet` while `3p < 70%` for local VPS work — not local `agy-hydrogen`).
+(Hub workers, or `agy-sonnet` while `3p < 70%` for local VPS work — not local `agy-hydrogen`);
+exception (owner decision, 2026-12-13): if no admitted worker is available for local
+`pc-home`/VPS work (e.g. local browser/secrets outside Hub while `3P` `agy-sonnet` quota is
+closed), the orchestrator may run bounded browser/CDP checks directly.
 
 ### Bounded extraction
 
