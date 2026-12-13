@@ -242,7 +242,7 @@ async def spawn(req, request, create):
             resolved = ALIASES.get(req.model.strip().lower(), req.model.strip())
             ensure_project_model_allowed(resolved, str(repo))
             ensure_project_model_allowed(resolved, run["scope"])
-            if resolved in {HUB_OPUS_MODEL, HUB_SONNET_MODEL} and not any(
+            if resolved == HUB_SONNET_MODEL and not any(
                     re.split(r"[^a-z0-9]+", part.lower())[0] in studio_PATH_TOKENS
                     for part in Path(run["scope"]).parts):
                 raise PermissionError(f"{resolved} requires a studio project")

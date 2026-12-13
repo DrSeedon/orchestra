@@ -70,11 +70,11 @@ await editor.close()
   `result.text`; `schema` requests JSON, validates `result.data` and allows
   one repair turn before `SchemaValidationError`.
 - Every worker needs an explicit admitted model or alias. No fallback or quota
-  bypass. `workflow_run` currently enforces the studio scope check for
-  `hubopus` and `hubsonnet` (`app/routes/workflows.py`), whereas `spawn_worker`
-  allows `hubopus` in non-studio projects on an explicit owner Triplet/Quartet
-  council order. Neither `hubopus` nor workflow children can launch workflows.
-  Never use a runtime's built-in `run_workflow`.
+  bypass. `hubopus` is admitted in `workflow_run` across Hub-admitted projects
+  (e.g. canonical Triplet/Quartet councils; still subject to scope policies like
+  `deny_hub`), while `hubsonnet` remains studio-only. Neither `hubopus` nor
+  workflow children can launch nested workflows. Never use a runtime's built-in
+  `run_workflow`.
 - `max_workers` (1–24) counts distinct workers, not turns. Run timeout is
   30–14400 seconds; agent `timeout` defaults to 1800. Queued is not completed.
 - Clean workers are archived unless `keep_branch=True`. Dirty, committed or

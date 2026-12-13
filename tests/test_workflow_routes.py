@@ -5,6 +5,7 @@ import json
 import os
 import runpy
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,8 @@ async def site(monkeypatch, tmp_path, request):
                           role="orchestrator", model="antigravity/gemini-4-neon-medium")
     db.save_session(parent._to_db_dict())
     monkeypatch.setattr(manager, "sessions", {})
+    if not Path(runs.PYTHON).exists():
+        monkeypatch.setattr(runs, "PYTHON", sys.executable)
     monkeypatch.setattr(bg, "WORKFLOW_RUNS_DIR", tmp_path / "runs")
     jobs = BgJobManager()
     monkeypatch.setattr(workflows, "bg_manager", jobs)
@@ -158,6 +161,7 @@ async def test_launch_rejections(site, tmp_path):
         response = await site.client.post("/api/workflows/run", headers=site.headers, json={**data, **fields})
         assert response.status_code == code, response.text
     for role, model, disabled in [("worker", "hubastra", []), ("orchestrator", "hubopus", []),
+                                  ("orchestrator", "hub-claude-opus-5-5", []),
                                   ("full-cycle", "hubastra", ["workflow_run"])]:
         site.parent.role, site.parent.model, site.parent.disabled_tools = role, model, disabled
         db.save_session(site.parent._to_db_dict())
@@ -234,7 +238,7 @@ async def test_hard_allowlist_and_token_binding(site):
         assert response.status_code == 403, url
     for change in [dict(parent_name="other"), dict(scope="/other"), dict(is_orchestrator=True),
                    dict(role="orchestrator"), dict(role="sub-orchestrator"), dict(role="unknown"),
-                   dict(repo_path="/tmp"), dict(pipeline="other"), dict(standalone=True), dict(model="hubopus")]:
+                   dict(repo_path="/tmp"), dict(pipeline="other"), dict(standalone=True), dict(model="hubsonnet")]:
         response = await site.client.post("/api/sessions", headers=site.grant, json=child(site, **change))
         assert response.status_code == 403, (change, response.text)
     state = json.loads((site.folder / "state.json").read_text())
@@ -243,20 +247,31 @@ async def test_hard_allowlist_and_token_binding(site):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("site,expected", [("ordinary", 403), ("studio", 201)], indirect=["site"])
-@pytest.mark.parametrize("alias,canonical", [
-    ("hubopus", "hub-claude-opus-5-5"), ("hubsonnet", "hub-claude-sonnet-5-5"),
-])
-async def test_hub_claude_aliases_require_studio_scope(site, expected, alias, canonical, monkeypatch):
+@pytest.mark.parametrize("site", ["ordinary", "studio"], indirect=True)
+@pytest.mark.parametrize("model", ["hubopus", "hub-claude-opus-5-5"])
+async def test_hubopus_admitted_across_hub_projects_in_workflow_run(site, model, monkeypatch):
     await site.launch()
     monkeypatch.setattr(manager, "create_session", site.fake_create)
-    response = await site.client.post("/api/sessions", json=child(site, model=alias), headers=site.grant)
+    response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
+    assert response.status_code == 201, response.text
+    assert site.created[0]["model"] == "hub-claude-opus-5-5"
+    assert site.created[0]["disabled_tools"] == ["workflow_run"]
+    assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("site,expected", [("ordinary", 403), ("studio", 201)], indirect=["site"])
+@pytest.mark.parametrize("model", ["hubsonnet", "hub-claude-sonnet-5-5"])
+async def test_hubsonnet_still_requires_studio_scope(site, expected, model, monkeypatch):
+    await site.launch()
+    monkeypatch.setattr(manager, "create_session", site.fake_create)
+    response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
     assert response.status_code == expected, response.text
     if expected == 403:
         assert "studio" in response.text and not site.created
     else:
-        assert site.created[0]["model"] == canonical
-        assert runs.workers(site.run_id)["probe"]["model"] == canonical
+        assert site.created[0]["model"] == "hub-claude-sonnet-5-5"
+        assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-sonnet-5-5"
 
 
 @pytest.mark.asyncio
@@ -268,8 +283,9 @@ async def test_pinned_scope_and_manual_model_refusals(site, tmp_path, monkeypatc
     accounts = tmp_path / "accounts.json"
     accounts.write_text(json.dumps({"accounts": {}, "scope_policies": {site.scope: {"deny_hub": True}}}))
     monkeypatch.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(accounts))
-    response = await site.client.post("/api/sessions", json=child(site), headers=site.grant)
-    assert response.status_code == 403 and "denies hub Hub" in response.text, response.text
+    for model in ["hubastra", "hubopus", "hub-claude-opus-5-5"]:
+        response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
+        assert response.status_code == 403 and "denies hub Hub" in response.text, (model, response.text)
 
 
 @pytest.mark.asyncio
