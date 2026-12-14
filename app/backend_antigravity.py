@@ -64,7 +64,8 @@ ANTIGRAVITY_BASH_ENV = os.environ.get(
 )
 _CLEAN_SHELL_SNIPPET = (
     "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY GRPC_PROXY "
-    "http_proxy https_proxy all_proxy grpc_proxy NO_GRPC_PROXY no_grpc_proxy BASH_ENV\n"
+    "http_proxy https_proxy all_proxy grpc_proxy NO_PROXY no_proxy NO_GRPC_PROXY no_grpc_proxy "
+    "ANTIGRAVITY_PROXY_URL ORCHESTRA_RESIDENTIAL_PROXY_URL BASH_ENV\n"
 )
 QUOTA_KEYS = ("gemini-weekly", "gemini-argon-wtu-weekly", "3p-weekly")
 FIVE_HOUR_QUOTA_KEYS = ("gemini-5h", "3p-5h")
@@ -459,17 +460,23 @@ def relay_cli_environment(home: Path, relay_spec: dict) -> dict:
     return env
 
 
+def _ensure_clean_bash_env(home: Path) -> str:
+    if Path(ANTIGRAVITY_BASH_ENV).is_file():
+        return ANTIGRAVITY_BASH_ENV
+    fallback = home / ".gemini/orchestra-clean-bash-env.sh"
+    if fallback.is_symlink():
+        raise ValueError("Antigravity clean Bash environment cannot be a symlink")
+    atomic_private_write(fallback, _CLEAN_SHELL_SNIPPET.encode("utf-8"))
+    return str(fallback)
+
+
 def cli_environment(home: Path) -> dict:
     """Keep the OAuth route explicit and strip proxy vars from child bash tools."""
     from app.provider_safety import build_provider_env
 
     home = Path(home)
     env = build_provider_env("antigravity")
-    bash_env_path = (
-        ANTIGRAVITY_BASH_ENV
-        if Path(ANTIGRAVITY_BASH_ENV).is_file()
-        else str(home / ".gemini/orchestra-clean-bash-env.sh")
-    )
+    bash_env_path = _ensure_clean_bash_env(home)
     env.update({
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
@@ -490,13 +497,6 @@ def cli_environment(home: Path) -> dict:
     return env
 
 
-_ACCOUNT_CLEAN_SHELL_SNIPPET = (
-    "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY GRPC_PROXY "
-    "http_proxy https_proxy all_proxy grpc_proxy NO_GRPC_PROXY no_grpc_proxy "
-    "ANTIGRAVITY_PROXY_URL ORCHESTRA_RESIDENTIAL_PROXY_URL BASH_ENV\n"
-)
-
-
 def account_cli_environment(account, *, base_env=None) -> dict:
     """Isolated env for an account's own `agy acp` process (see provider_safety).
 
@@ -507,11 +507,7 @@ def account_cli_environment(account, *, base_env=None) -> dict:
     from app.provider_safety import build_isolated_antigravity_env
 
     home = Path(account.auth_home).resolve()
-    if Path(ANTIGRAVITY_BASH_ENV).is_file():
-        bash_env_path = ANTIGRAVITY_BASH_ENV
-    else:
-        bash_env_path = str(home / ".gemini/orchestra-clean-bash-env.sh")
-        atomic_private_write(Path(bash_env_path), _ACCOUNT_CLEAN_SHELL_SNIPPET.encode("utf-8"))
+    bash_env_path = _ensure_clean_bash_env(home)
     shell = (
         ANTIGRAVITY_CLEAN_SHELL
         if Path(ANTIGRAVITY_CLEAN_SHELL).is_file() and os.access(ANTIGRAVITY_CLEAN_SHELL, os.X_OK)
@@ -2347,7 +2343,9 @@ class AntigravityBackend:
             trip_antigravity_cooldown,
             verify_provider_egress,
         )
-        from app.antigravity_acp import AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpSessionError
+        from app.antigravity_acp import (
+            AcpAccountDisabledError, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpSessionError,
+        )
         from app.antigravity_acp import _timeout_seconds, mcp_config_hash
         from app.native_requests import acp_mcp_credential, bind_session, profile_epoch
         prompt_task = None
@@ -3082,7 +3080,8 @@ class AntigravityBackend:
             # A late failed turn must not close a replacement transport generation.
             reason = str(exc) if isinstance(exc, AcpError) else type(exc).__name__
             self._queue.put_nowait(AgentEvent("error", "Antigravity ACP failure: " + reason[:280]))
-            self._queue.put_nowait(self._end(error="protocol", context=self._context))
+            error = "credentials" if isinstance(exc, AcpAccountDisabledError) else "protocol"
+            self._queue.put_nowait(self._end(error=error, context=self._context))
         finally:
             self._record_personal_activity(record_provider_activity)
             self._accepting_steer = False

@@ -66,7 +66,7 @@ async def test_only_authorized_spawn_gets_one_real_owner_http_response(stand,rea
         result=await driver.answer_spawn_permission(client,row,s.cwd)
     await finish(s)
     assert result['option_id']==row['options'][0]['optionId']
-    assert result['tool_name']==(wire_name or 'mcp__orchestra__spawn_worker')
+    assert result['tool_name']=='mcp__orchestra__spawn_worker'
     assert sum(r['method']=='native_reply' for r in stand.trace())==1
     assert sum(r['method']=='session/prompt' for r in stand.trace())==1
 
@@ -170,8 +170,14 @@ async def test_acp_turns_record_turn_usage_and_completed_turns_handles_codex_zer
     await s._await_log_futures()
     assert s.total_turns==2 and driver.completed_turns(db,s)==2
     with db._conn() as connection:
-        rows=connection.execute('SELECT ok,stop_reason,cost_unaccounted,turn_duration_ms FROM turn_usage WHERE session_id=? ORDER BY id',(s.id,)).fetchall()
-    assert len(rows)==2 and all(r['ok']==1 and r['stop_reason']=='end_turn' and r['cost_unaccounted']==1 and r['turn_duration_ms'] is not None for r in rows)
+        rows=connection.execute(
+            'SELECT ok,stop_reason,cost_usd,cost_unaccounted,turn_duration_ms FROM turn_usage WHERE session_id=? ORDER BY id',
+            (s.id,),
+        ).fetchall()
+    assert len(rows)==2
+    for row in rows:
+        assert row['ok']==1 and row['stop_reason']=='end_turn' and row['turn_duration_ms']>0
+        assert row['cost_unaccounted']==0 and row['cost_usd']>0
     # Simulate Codex worker where session.total_turns stays 0 while turn_usage/status logs record completion:
     codex_stub=SimpleNamespace(id=s.id,total_turns=0)
     assert driver.completed_turns(db,codex_stub)==2

@@ -8,7 +8,7 @@ import pytest
 
 from app import backend_antigravity as agy
 from app.events import InjectedMessage, MessageProvenance
-from tests.test_antigravity_acp import stand, turn, end, USER
+from tests.test_antigravity_acp import offline_audit, stand, turn, end, USER
 REAL_CLI_ENVIRONMENT = agy.cli_environment
 
 
@@ -208,7 +208,7 @@ async def test_tool_progress_is_not_premature_terminal_result(stand):
 
 
 @pytest.mark.parametrize("uri", [False, True, "pathlike"])
-def test_native_sqlite_open_is_denied_before_touching_production(uri):
+def test_native_sqlite_open_is_denied_before_touching_production(uri, offline_audit):
     import os, pwd, sqlite3
     from pathlib import Path
     prod_db = Path(pwd.getpwuid(os.getuid()).pw_dir) / "orchestra/data/do-not-open-review.db"

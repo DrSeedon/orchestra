@@ -207,11 +207,11 @@ def test_t2_gemini_and_third_party_models_use_independent_gate_buckets():
 
     assert gemini.state == "blocked"
     assert gemini.provider == "antigravity_gemini"
-    # The other Antigravity bucket first, then the Hub stack (its own pool, not_applicable here).
+    # Current fallback order prefers the separate Hub pool.
     assert [item["model"] for item in gemini.alternatives] == [
-        "antigravity/claude-sonnet-5-5-medium", "hub-gemini-4-argon",
+        "hub-gemini-4-neon", "hub-gpt-6.2-sol", "hub-gpt-6.3-astra", "hub-gpt-6.2-astra",
     ]
-    assert {item["provider"] for item in gemini.alternatives} == {"antigravity_3p", "hub"}
+    assert {item["provider"] for item in gemini.alternatives} == {"hub"}
     assert third_party.state == "available"
     assert third_party.provider == "antigravity_3p"
     assert quota_gate.evaluate_worker_admission(

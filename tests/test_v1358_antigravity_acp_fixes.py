@@ -140,7 +140,7 @@ async def test_rc1_deadline_cancel_confirmed_result_raises_typed_and_settles_mux
             "model_present": True, "thought_present": False,
         }
 
-        monkeypatch.setattr(acp_mux, "get_profile", lambda _h: owner)
+        monkeypatch.setattr(acp_mux, "get_profile", lambda _h, *, relay_spec=None: owner)
         monkeypatch.setattr(acp_mux, "cached_profile", lambda _h: owner)
         monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
         monkeypatch.setattr(acp_mux, "_check_quota", AsyncMock())
@@ -309,7 +309,7 @@ async def test_rc2_late_terminal_in_profile_settles_mux_sqlite_step_row(tmp_path
             "model_present": True, "thought_present": False,
         }
 
-        monkeypatch.setattr(acp_mux, "get_profile", lambda _h: owner)
+        monkeypatch.setattr(acp_mux, "get_profile", lambda _h, *, relay_spec=None: owner)
         monkeypatch.setattr(acp_mux, "cached_profile", lambda _h: owner)
         monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
         monkeypatch.setattr(acp_mux, "_check_quota", AsyncMock())
@@ -934,7 +934,7 @@ async def test_rc7_concrete_diagnostics_logged_for_eof_unconfirmed_and_sqlite_er
             "thought_available": set(), "legacy_available": set(),
             "model_present": True, "thought_present": False,
         }
-        monkeypatch.setattr(acp_mux, "get_profile", lambda _h: owner2)
+        monkeypatch.setattr(acp_mux, "get_profile", lambda _h, *, relay_spec=None: owner2)
         monkeypatch.setattr(acp_mux, "cached_profile", lambda _h: owner2)
         monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
         monkeypatch.setattr(acp_mux, "_check_quota", AsyncMock())

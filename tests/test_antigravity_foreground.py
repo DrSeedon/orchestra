@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from tests.test_antigravity_acp import stand,turn,end,USER
+from tests.test_antigravity_acp import offline_audit,stand,turn,end,USER
 from tests.test_antigravity_acp_r2 import real_session,send_and_finish
 from app import db,native_requests
 from app.events import InjectedMessage
@@ -235,11 +235,11 @@ def test_pending_request_from_a_dead_app_is_stale_without_rpc():
 
 
 
-def test_explicit_google_telegram_and_real_provider_negative_controls():
+def test_explicit_google_telegram_and_real_provider_negative_controls(offline_audit):
     import socket,subprocess
     for host in ("accounts.google.com","generativelanguage.googleapis.com","api.telegram.org"):
-        with pytest.raises(PermissionError,match="external DNS denied"):socket.getaddrinfo(host,443)
-    # Audit rejects before exec; neither a real binary nor its version/help is invoked.
+        with pytest.raises(PermissionError,match="external DNS denied"):
+            socket.getaddrinfo(host,443)
     for executable in ("/blocked-real-provider/agy","/blocked-real-provider/antigravity"):
         with pytest.raises(PermissionError,match="only fake_agy"):
             subprocess.run([executable,"acp"],check=True)

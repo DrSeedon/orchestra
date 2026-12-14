@@ -9,6 +9,7 @@ permissions:
   contents: read
 
 env:
+  ORCHESTRA_ACP_OFFLINE: "1"
   GIT_AUTHOR_NAME: Orchestra CI
   GIT_AUTHOR_EMAIL: orchestra-ci@example.invalid
   GIT_COMMITTER_NAME: Orchestra CI

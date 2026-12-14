@@ -4,6 +4,7 @@ Run via scripts/run_antigravity_offline.sh: a kernel namespace cuts all external
 routes; the runner also forbids real provider binaries and production file reads.
 """
 import asyncio
+import ast
 from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -30,6 +31,32 @@ USER = MessageProvenance("user", ("owner",))
 
 def owner_message(text):
     return InjectedMessage(text, USER, "synthetic-event")
+
+
+@pytest.fixture
+def offline_audit():
+    """Run real audited calls under the launcher's policy in direct pytest."""
+    import pwd
+    import sys
+
+    script = ROOT / "scripts/run_antigravity_offline.py"
+    module = ast.parse(script.read_text(), filename=str(script))
+    audit = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "audit")
+    scope = {"os": os, "pwd": pwd, "Path": Path, "ROOT": ROOT, "FAKE": FAKE,
+             "SANDBOX": ROOT, "LOCAL_CONTRACTS": False}
+    exec(compile(ast.Module(body=[audit], type_ignores=[]), str(script), "exec"), scope)
+    callback = scope["audit"]
+    events = {"socket.getaddrinfo", "subprocess.Popen", "sqlite3.connect"}
+
+    def deny_probe(event, args):
+        if callback is not None and event in events:
+            callback(event, args)
+            # Keep CI isolated if the policy ever stops denying a probe.
+            raise AssertionError(f"offline harness admitted {event}")
+
+    sys.addaudithook(deny_probe)
+    yield
+    callback = None  # Python audit hooks are process-wide and cannot be removed.
 
 
 @pytest_asyncio.fixture

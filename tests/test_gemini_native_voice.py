@@ -57,7 +57,11 @@ class TestSupportsNativeAudioInput:
         ):
             assert supports_native_audio_input(target) is True, f"Expected True for {target}"
 
-    def test_non_gemini_and_missing_model_false(self):
+    def test_hub_astra_63_has_native_audio(self):
+        for model in ("hub-gpt-6.3-astra", "hubastra", "hubastra63"):
+            assert supports_native_audio_input(model) is True
+
+    def test_unsupported_and_missing_model_false(self):
         for target in (
             None,
             "",
@@ -76,10 +80,7 @@ class TestSupportsNativeAudioInput:
             "hub-gpt-6.2-sol",
             "hubsol",
             "hub-gpt-6.2-astra",
-            "hub-gpt-6.3-astra",
-            "hubastra",
             "hubastra62",
-            "hubastra63",
             "hub-claude-opus-5-5",
             "hubopus",
             "hub-claude-sonnet-5-5",

@@ -9,7 +9,7 @@ import signal
 import socket
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -300,7 +300,8 @@ async def test_main_lifecycle_owns_embedded_acp_only_in_legacy_mode(monkeypatch,
     lifespan = functions["lifespan"]
     startup = next(node for node in ast.walk(lifespan) if isinstance(node, ast.If)
                    and any(isinstance(child, ast.Name) and child.id == "_start_embedded_acp_mux"
-                           for child in ast.walk(node)) and isinstance(node.test, ast.Compare))
+                           for child in ast.walk(node)) and isinstance(node.test, ast.Compare)
+                   and isinstance(node.test.left, ast.Constant) and node.test.left.value == "pytest")
     teardown = next(node for node in ast.walk(lifespan) if isinstance(node, ast.If)
                     and any(isinstance(child, ast.Attribute) and child.attr == "close"
                             and isinstance(child.value, ast.Name) and child.value.id == "mux"
@@ -322,7 +323,8 @@ async def test_main_lifecycle_owns_embedded_acp_only_in_legacy_mode(monkeypatch,
     monkeypatch.setattr(antigravity_acp, "shutdown_profiles", shutdown_profiles)
     code = ast.Module(body=[functions["_start_embedded_acp_mux"], functions["_shutdown_acp_sessions"],
                             *run.body], type_ignores=[])
-    scope = {"manager": manager, "_sys": SimpleNamespace(modules={}), "logger": logging.getLogger(__name__)}
+    scope = {"manager": manager, "_sys": SimpleNamespace(modules={}),
+             "_timed_startup_phase": nullcontext, "logger": logging.getLogger(__name__)}
     exec(compile(ast.fix_missing_locations(code), "app/main.py", "exec"), scope)
     await scope["run"]()
     assert manager.shutdown_all.await_count == 1

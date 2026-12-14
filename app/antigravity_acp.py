@@ -45,6 +45,10 @@ class AcpSessionError(AcpError):
     """Refused operation, with no corruption of the shared profile transport."""
 
 
+class AcpAccountDisabledError(AcpError):
+    """Confirmed account ban that closes the affected profile."""
+
+
 class _SoftCancelDeferred(Exception):
     pass
 
@@ -1066,8 +1070,7 @@ class AcpProfile:
                                 "ACP confirmed account-disabled/Terms-of-Service refusal",
                                 account_id=self.account_id,
                             )
-                        if banned:
-                            refusal = AcpError("ACP RPC rejected; operator recovery required")
+                            refusal = AcpAccountDisabledError("ACP account disabled; operator recovery required")
                         else:
                             raw_err = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
                             code = error.get("code") if isinstance(error, dict) else None

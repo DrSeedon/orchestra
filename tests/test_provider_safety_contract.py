@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import socket
 import subprocess
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -16,6 +18,7 @@ import pytest
 from app import backend_antigravity, backend_claude, backend_codex, backend_grok, mcp_stdio, models
 from app import provider_safety as ps
 from app.routes import system
+from tests.test_antigravity_acp import end, owner_message, stand, turn, wait_prompt
 
 
 @pytest.fixture(autouse=True)
@@ -374,74 +377,19 @@ def test_permanent_ban_circuit_breaker_trips_only_on_unambiguous_bans():
     assert models.is_provider_disabled("grok")
 
 
+
 @pytest.mark.asyncio
-async def test_antigravity_partial_stream_never_masks_credentials_ban(tmp_path, monkeypatch):
-    auth_home = tmp_path / "agy-auth"
-    token_file = auth_home / backend_antigravity.TOKEN_RELATIVE_PATH
-    token_file.parent.mkdir(parents=True)
-    token_file.write_bytes(b"oauth-secret-blob")
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_AUTH_HOME", auth_home)
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_HOME_ROOT", tmp_path / "agy-homes")
+async def test_antigravity_partial_stream_never_masks_credentials_ban(stand):
+    from app import db
 
-    class _Ctx:
-        model = "antigravity/gemini-4-carbon"
-        cwd = str(tmp_path)
-        system_prompt = ""
-        context_limit = 200000
-        resume_session_id = None
-        mcp_servers = {"orchestra": {"env": {"ORCHESTRA_SESSION_ID": "sess-agy-1"}}}
-
-    b = backend_antigravity.AntigravityBackend(_Ctx())
-    b.home.mkdir(parents=True, exist_ok=True)
-
-    lines = [
-        json.dumps({"event": "init", "conversation_id": "conv-1"}).encode() + b"\n",
-        json.dumps({
-            "event": "step_update",
-            "step_update": {"step_type": "agent_response", "text_delta": "Partial text before ban", "state": "DONE"},
-        }).encode() + b"\n",
-        json.dumps({
-            "event": "result",
-            "result": {
-                "status": "ERROR",
-                "response": "Partial text before ban",
-                "error": "403 Forbidden: This service has been disabled in this account for violation of Terms of Service.",
-            },
-        }).encode() + b"\n",
-    ]
-
-    class FakeStream:
-        def __init__(self, items):
-            self._items = iter(items)
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            try:
-                return next(self._items)
-            except StopIteration:
-                raise StopAsyncIteration
-
-        async def read(self, _n):
-            return b""
-
-    class FakeProc:
-        pid = 999999
-        returncode = 1
-        stdout = FakeStream(lines)
-        stderr = FakeStream([])
-
-        async def wait(self):
-            return 1
-
-    monkeypatch.setattr(backend_antigravity.asyncio, "create_subprocess_exec", AsyncMock(return_value=FakeProc()))
-    await b.send("ping")
-    collected = [ev async for ev in b.events()]
-    turn_end = [ev for ev in collected if ev.type == "turn_end"][-1]
-    assert turn_end.metadata["ok"] is False
-    assert turn_end.metadata["model_error"] == "credentials"
-    assert models.is_provider_disabled("antigravity")
+    db.init_db()
+    events = await turn(stand.backend(), "BAN")
+    assert [event.content for event in events if event.type == "stream"] == ["partial before ban"]
+    terminal = end(events)
+    assert terminal.metadata["ok"] is False
+    assert terminal.metadata["model_error"] == "credentials"
+    assert "antigravity" in models.list_disabled_providers()
+    assert "synthetic-secret-never-persist" not in repr(events)
 
 
 def test_antigravity_hourly_refresh_keeps_generation_and_harvests_fresher_ya29(tmp_path):
@@ -553,39 +501,32 @@ def test_antigravity_sessions_share_single_installation_id_and_jetski_uuid(tmp_p
         ).read_text()
 
 
-@pytest.mark.asyncio
-async def test_antigravity_cli_env_strips_proxy_in_bash_and_disables_telemetry(tmp_path, monkeypatch):
+def test_antigravity_cli_env_strips_proxy_in_bash_and_disables_telemetry(tmp_path, monkeypatch):
+    from app.antigravity_auth import ensure_credits_disabled
+
+    home = tmp_path / "auth"
     monkeypatch.setenv("ORCHESTRA_RESIDENTIAL_PROXY_URL", "http://127.0.0.1:18080")
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_AUTH_HOME", tmp_path / "auth")
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_HOME_ROOT", tmp_path / "homes")
     monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_BASH_ENV", str(tmp_path / "missing-benv"))
     monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_CLEAN_SHELL", str(tmp_path / "missing-shell"))
-
-    class _Ctx:
-        model = "antigravity/gemini-4-carbon-high"
-        cwd = str(tmp_path)
-        system_prompt = "SYS"
-        context_limit = 200000
-        resume_session_id = None
-        mcp_servers = {"orchestra": {"env": {"ORCHESTRA_SESSION_ID": "sess-clean-1"}}}
-
-    b = backend_antigravity.AntigravityBackend(_Ctx())
-    await b.connect()
-    env = backend_antigravity.cli_environment(b.home)
+    ensure_credits_disabled(home)
+    env = backend_antigravity.cli_environment(home)
     assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:18080"
-    assert Path(env["BASH_ENV"]).is_file()
+    hook = Path(env["BASH_ENV"])
+    assert hook.parent == home / ".gemini" and hook.stat().st_mode & 0o777 == 0o600
 
     # Running /bin/bash -c under cli_environment strips all proxy vars in child commands!
     out = subprocess.check_output(
-        ["/bin/bash", "-c", "env | grep -iE '^(http|https|all|grpc)_proxy=' || true"],
+        ["/bin/bash", "-c", "/usr/bin/env"],
         env=env,
         text=True,
     )
-    assert out.strip() == ""
+    proxy_vars = {*ps.PROXY_ENV_VARS, *ps.NO_PROXY_ENV_VARS, "ANTIGRAVITY_PROXY_URL",
+                  "ORCHESTRA_RESIDENTIAL_PROXY_URL", "BASH_ENV"}
+    assert proxy_vars.isdisjoint(line.partition("=")[0] for line in out.splitlines())
 
-    settings = json.loads((b.home / ".gemini/antigravity-cli/settings.json").read_text())
-    cfg = json.loads((b.home / ".gemini/config/config.json").read_text())
+    settings = json.loads((home / ".gemini/antigravity-cli/settings.json").read_text())
+    cfg = json.loads((home / ".gemini/config/config.json").read_text())
     assert settings["useG1Credits"] is False
     assert settings["telemetryEnabled"] is False
     assert cfg["userSettings"]["useAiCredits"] is False
@@ -599,82 +540,30 @@ async def test_antigravity_cli_env_strips_proxy_in_bash_and_disables_telemetry(t
     assert sanitized == {"SAFE_VAR": "1"}
 
 
+
 @pytest.mark.asyncio
-async def test_antigravity_global_concurrency_semaphore_serializes_turns(tmp_path, monkeypatch):
-    monkeypatch.setenv("ALLOW_DATACENTER_OAUTH_EGRESS", "1")
+async def test_antigravity_profile_concurrency_limit_serializes_turns(stand, monkeypatch):
     monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "1")
-    auth_home = tmp_path / "auth"
-    (auth_home / backend_antigravity.TOKEN_RELATIVE_PATH).parent.mkdir(parents=True)
-    (auth_home / backend_antigravity.TOKEN_RELATIVE_PATH).write_bytes(b"token-blob")
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_AUTH_HOME", auth_home)
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_HOME_ROOT", tmp_path / "homes")
-    backend_antigravity._turn_semaphores.clear()
-
-    active = 0
-    max_active = 0
-
-    async def fake_exec(*_args, **_kwargs):
-        nonlocal active, max_active
-        active += 1
-        max_active = max(max_active, active)
-
-        class _Stream:
-            def __init__(self, lines):
-                self._it = iter(lines)
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                await asyncio.sleep(0.03)
-                try:
-                    return next(self._it)
-                except StopIteration:
-                    raise StopAsyncIteration
-
-            async def read(self, _n):
-                return b""
-
-        class _Proc:
-            pid = 888888
-            returncode = 0
-            stdout = _Stream([
-                json.dumps({"event": "init", "conversation_id": "c1"}).encode() + b"\n",
-                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}).encode() + b"\n",
-            ])
-            stderr = _Stream([])
-
-            async def wait(self):
-                nonlocal active
-                active -= 1
-                return 0
-
-        return _Proc()
-
-    monkeypatch.setattr(backend_antigravity.asyncio, "create_subprocess_exec", fake_exec)
-
-    def _mk(sid: str):
-        class _Ctx:
-            model = "antigravity/gemini-4-carbon-high"
-            cwd = str(tmp_path)
-            system_prompt = ""
-            context_limit = 200000
-            resume_session_id = None
-            mcp_servers = {"orchestra": {"env": {"ORCHESTRA_SESSION_ID": sid}}}
-
-        return backend_antigravity.AntigravityBackend(_Ctx())
-
-    b1, b2 = _mk("s1"), _mk("s2")
-    await b1.connect()
-    await b2.connect()
-
-    async def _run_one(b):
-        await b.send("hi")
-        return [ev async for ev in b.events()]
-
-    await asyncio.gather(_run_one(b1), _run_one(b2))
-    assert max_active == 1
-
+    first = stand.backend()
+    second = stand.backend(model="gemini-4-argon-medium")
+    await first.send(owner_message("BLOCK"))
+    await wait_prompt(stand)
+    second_turn = asyncio.create_task(turn(second, "queued"))
+    try:
+        # The real ACP profile queues the next session behind the same lease.
+        await second.connect()
+        assert second._owner is first._owner
+        assert first._owner.active_turn_count == 1
+        assert await first.interrupt()
+        assert not end([event async for event in first.events()]).metadata["ok"]
+        assert end(await asyncio.wait_for(second_turn, 4)).metadata["ok"]
+        prompt_events = [row for row in stand.trace() if row["method"] in {"prompt_start", "prompt_end"}]
+        assert [row["method"] for row in prompt_events] == ["prompt_start", "prompt_end"] * 2
+        assert [row["active_count"] for row in prompt_events[::2]] == [1, 1]
+    finally:
+        if not second_turn.done():
+            second_turn.cancel()
+            await asyncio.gather(second_turn, return_exceptions=True)
 
 
 def test_redteam_no_proxy_and_extra_env_hardening(tmp_path, monkeypatch):
@@ -784,50 +673,62 @@ def test_redteam_401_ban_marker_trips_while_token_expired_and_429_stay_safe():
 
 
 @pytest.mark.asyncio
-async def test_redteam_antigravity_cli_uses_isolated_probe_home_and_harvests_token(tmp_path, monkeypatch):
-    from app.antigravity_auth import ensure_credits_disabled
+async def test_antigravity_quota_probe_cannot_overwrite_the_live_token(tmp_path, monkeypatch):
+    from app import antigravity_acp, antigravity_auth
 
     auth_home = tmp_path / "auth-home"
-    homes_root = tmp_path / "homes"
-    token_rel = Path(".gemini/antigravity-cli/antigravity-oauth-token")
-    initial_tok = {"auth_method": "oauth", "id_token_email": "u@example.com", "token": {"access_token": "fake-access-old", "refresh_token": "1//same-rt", "expiry": "2026-11-15T10:00:00Z"}}
-    refreshed_tok = {"auth_method": "oauth", "id_token_email": "u@example.com", "token": {"access_token": "fake-access-refreshed", "refresh_token": "1//same-rt", "expiry": "2026-11-15T14:00:00Z"}}
-
-    (auth_home / token_rel).parent.mkdir(parents=True, exist_ok=True)
-    (auth_home / token_rel).write_text(json.dumps(initial_tok), encoding="utf-8")
-    (auth_home / token_rel).chmod(0o600)
-    ensure_credits_disabled(auth_home)
-
+    canonical = auth_home / ".gemini/antigravity-acp/antigravity-oauth-token"
+    legacy = auth_home / backend_antigravity.TOKEN_RELATIVE_PATH
+    antigravity_auth.atomic_private_write(canonical, b"synthetic-original-oauth")
+    antigravity_auth.ensure_credits_disabled(auth_home)
+    settings = canonical.with_name("settings.json")
+    antigravity_auth.atomic_private_write(settings, b'{"useG1Credits": false}')
+    antigravity_auth.prepare_acp_token_store(auth_home)
     monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_AUTH_HOME", auth_home)
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_HOME_ROOT", homes_root)
+    monkeypatch.setattr(backend_antigravity, "_has_cached_credentials", lambda path: path == auth_home)
+    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_BASH_ENV", str(tmp_path / "missing-benv"))
+    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_BIN", "/synthetic/agy")
+    egress = AsyncMock()
+    monkeypatch.setattr(ps, "verify_provider_egress", egress)
+    bucket = {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.6}
+    report = {"status": "SUCCESS", "command": {"data": {"groups": [{"buckets": [bucket]}]}}}
+    probe_homes = []
 
-    seen_homes: list[str] = []
+    async def probe_exec(executable, *args, cwd, env, **kwargs):
+        assert executable == "/synthetic/agy"
+        assert args == ("--print", "/quota", "--output-format", "json")
+        probe_home = Path(env["HOME"])
+        probe_homes.append(probe_home)
+        assert Path(cwd) == probe_home and probe_home != auth_home
+        assert probe_home.stat().st_mode & 0o777 == 0o700
+        cli_token = probe_home / backend_antigravity.TOKEN_RELATIVE_PATH
+        assert cli_token.is_symlink() and cli_token.resolve().is_relative_to(probe_home)
+        assert cli_token.stat().st_mode & 0o777 == 0o600
+        assert cli_token.read_bytes() == b"synthetic-original-oauth"
+        cli_token.write_bytes(b"synthetic-refreshed-oauth")
+        return SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(json.dumps(report).encode(), b"")),
+        )
 
-    async def fake_probe_exec(*args, **kwargs):
-        env_home = Path(kwargs["env"]["HOME"])
-        seen_homes.append(str(env_home))
-        # Simulate CLI refreshing ya29 token inside its execution HOME
-        (env_home / token_rel).write_text(json.dumps(refreshed_tok), encoding="utf-8")
-
-        class _Proc:
-            pid = 999991
-            returncode = 0
-
-            async def communicate(self):
-                return json.dumps({"status": "SUCCESS", "command": {"data": {"groups": []}}}).encode(), b""
-
-            async def wait(self):
-                return 0
-
-        return _Proc()
-
-    monkeypatch.setattr(backend_antigravity.asyncio, "create_subprocess_exec", fake_probe_exec)
-    res = await backend_antigravity._cli("--output-format", "json", "-p", "/quota", home=auth_home)
-    assert res["status"] == "SUCCESS"
-    assert seen_homes == [str(homes_root / "_probe")]
-    assert not (homes_root / "_probe" / token_rel).exists()
-    saved = json.loads((auth_home / token_rel).read_text(encoding="utf-8"))
-    assert saved["token"]["access_token"] == "fake-access-refreshed"
+    launch = AsyncMock(side_effect=probe_exec)
+    monkeypatch.setattr(backend_antigravity.asyncio, "create_subprocess_exec", launch)
+    try:
+        # The retired entry point must refuse before egress, subprocess or token refresh.
+        with pytest.raises(RuntimeError, match="probes are passive"):
+            await backend_antigravity._cli("--print", "/quota", home=auth_home)
+        launch.assert_not_awaited()
+        egress.assert_not_awaited()
+        with (auth_home / ".orchestra-acp.lock").open("w") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            weekly, _ = await backend_antigravity.probe_antigravity_quota()
+        launch.assert_awaited_once()
+        egress.assert_awaited_once()
+        assert weekly["gemini-weekly"] == {"remaining_fraction": 0.6, "reset_time": None}
+        assert len(probe_homes) == 1 and not probe_homes[0].exists()
+        assert legacy.resolve() == canonical
+        assert canonical.read_bytes() == b"synthetic-original-oauth"
+    finally:
+        await antigravity_acp.shutdown_profiles()
 
 
 @pytest.mark.asyncio

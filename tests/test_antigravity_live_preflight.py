@@ -148,13 +148,16 @@ async def test_real_auto_report_callback_delivers_durable_child_signal(stand,rea
 
 @pytest.mark.asyncio
 async def test_queued_child_report_keeps_authorship_through_actual_flush(stand,real_session):
-    from app.session import AgentStatus
     s=real_session;child(s)
-    # Controlled pending boundary, then real backend+event listener; no pretend ACK.
-    s.status=AgentStatus.RUNNING
-    await s.send('queued child result',provenance=MessageProvenance('agent',('stand-worker',),'auto_report'))
-    assert len(s._pending_messages)==1 and s._pending_acp_provenance[0].origin=='agent'
-    s.status=AgentStatus.IDLE
+    # Compaction queues input in memory. Running ACP turns use a durable mailbox.
+    provenance=MessageProvenance('agent',('stand-worker',),'auto_report')
+    s._compacting=True
+    try:
+        await s.send('queued child result',provenance=provenance)
+        assert s._pending_messages==['queued child result']
+        assert s._pending_acp_provenance==[provenance]
+    finally:
+        s._compacting=False
     await s._flush_pending()
     await asyncio.wait_for(s._listen_task,4);await s._await_log_futures()
     assert not s._pending_messages and not s._pending_acp_provenance
