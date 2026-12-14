@@ -215,3 +215,99 @@ async def test_primary_failure_blocks_until_it_is_explicitly_resolved(live_merge
     assert after["operation_id"] == after_id
     assert after["operation_state"] == "SUCCEEDED", after["error"]
     assert "blocked work" in _git("log", "--oneline", "main", cwd=repo)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove_link", [False, True], ids=["untouched", "removed"])
+async def test_merge_with_absolute_symlink_on_target(live_merge, remove_link):
+    repo = live_merge["repo"]
+    worker = Path(live_merge["worktree"].path)
+    operations = live_merge["operations"]
+    (repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    (repo / "app").mkdir()
+    (repo / "app" / "__init__.py").write_text("")
+    (repo / "app" / "widget.py").write_text("VALUE = 1\n")
+    (repo / "links").mkdir()
+    (repo / "links" / "old_abs").symlink_to("/nonexistent/abs/target")
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-m", "Add widget and legacy link", cwd=repo)
+    target_before = _git("rev-parse", "main", cwd=repo)
+    _git("merge", "--ff-only", "main", cwd=worker)
+
+    (worker / "app" / "widget.py").write_text("VALUE = 2\n")
+    (worker / "tests").mkdir()
+    (worker / "tests" / "test_widget.py").write_text(
+        "from app.widget import VALUE\n\ndef test_widget():\n    assert VALUE == 2\n",
+    )
+    if remove_link:
+        (worker / "links" / "old_abs").unlink()
+    _git("add", "-A", cwd=worker)
+    _git("commit", "-m", "Update widget", cwd=worker)
+
+    operation_id = str(uuid.uuid4())
+    result, status = await _merge(operations, operation_id, str(repo))
+
+    assert status == 202
+    assert result["operation_id"] == operation_id
+    assert result["operation_state"] == "SUCCEEDED", result
+    assert result["commit_point"] == "REACHED"
+    assert result["test_gate"]["mutation_gate"]["reason"] == "guarded_source_change"
+    assert _git("rev-list", "--parents", "-1", "main", cwd=repo).split()[1:] == [target_before]
+    assert _git("show", "main:app/widget.py", cwd=repo) == "VALUE = 2"
+    if remove_link:
+        assert not _git("ls-tree", "main", "links/old_abs", cwd=repo)
+        assert not (repo / "links" / "old_abs").is_symlink()
+    else:
+        assert _git("show", "main:links/old_abs", cwd=repo) == "/nonexistent/abs/target"
+        assert (repo / "links" / "old_abs").is_symlink()
+
+
+@pytest.mark.asyncio
+async def test_resolved_unknown_allows_fresh_merge_of_same_head(live_merge, monkeypatch):
+    import json
+
+    from app import merge_test_gate as gate
+    from app.routes.merge_operations import resolve_merge_operation
+
+    repo = live_merge["repo"]
+    worker = live_merge["worktree"]
+    operations = live_merge["operations"]
+    _commit(worker.path, "Work to retry", "work.txt")
+    worker_head = _git("rev-parse", "HEAD", cwd=worker.path)
+    target_before = _git("rev-parse", "main", cwd=repo)
+
+    def interrupted_gate(*_args, **_kwargs):
+        raise RuntimeError("synthetic interruption before Git mutation")
+
+    first_id = str(uuid.uuid4())
+    with monkeypatch.context() as patch:
+        patch.setattr(gate, "evaluate_test_gate", interrupted_gate)
+        first, _ = await _merge(operations, first_id, str(repo))
+    assert first["operation_state"] == "UNKNOWN", first
+    assert _git("rev-parse", "main", cwd=repo) == target_before
+
+    blocked_id = str(uuid.uuid4())
+    blocked, _ = await _merge(operations, blocked_id, str(repo))
+    assert blocked["operation_id"] == first_id
+    assert blocked["next_action"]["code"] == "RESOLVE_BLOCKING_OPERATION"
+    assert operations.get_operation_record(blocked_id) is None
+
+    response = await resolve_merge_operation(first_id, {"reason": "Verified main did not move"})
+    assert response.status_code == 200
+    resolved = json.loads(response.body)["result"]
+    assert resolved["operation_state"] == "UNKNOWN"
+    assert resolved["resolution"]["reason"] == "Verified main did not move"
+    replay, status = await _merge(operations, first_id, str(repo))
+    assert status == 200
+    assert replay == resolved
+    assert _git("rev-parse", "HEAD", cwd=worker.path) == worker_head
+    assert _git("rev-parse", "main", cwd=repo) == target_before
+
+    fresh_id = str(uuid.uuid4())
+    retried, status = await _merge(operations, fresh_id, str(repo))
+    assert status == 202
+    assert retried["operation_id"] == fresh_id
+    assert retried["operation_state"] == "SUCCEEDED", retried
+    assert retried["git"]["worker_head"] == worker_head
+    assert operations.get_operation_result(first_id) == resolved
+    assert _git("show", "main:work.txt", cwd=repo) == "Work to retry"

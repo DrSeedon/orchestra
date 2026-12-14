@@ -783,11 +783,14 @@ def accept_operation_snapshot(
         if active_row:
             return _blocked_by_active(_decode_record(active_row), operation_id)
 
+        # Unresolved UNKNOWN is covered by the active guard above. Once resolved,
+        # its receipt remains available by ID and only a known commit deduplicates
+        # a request with a fresh ID.
         terminal_rows = connection.execute(
             """SELECT * FROM merge_operations
                WHERE session_id=? AND request_hash=?
-                 AND state IN ('SUCCEEDED','PARTIAL','UNKNOWN')
-                 AND commit_point IN ('REACHED','UNKNOWN')
+                 AND state IN ('SUCCEEDED','PARTIAL')
+                 AND commit_point='REACHED'
                ORDER BY finished_at DESC, created_at DESC""",
             (accepted["session_id"], digest),
         ).fetchall()

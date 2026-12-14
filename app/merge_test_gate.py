@@ -822,9 +822,46 @@ def _target_commit(worktree: str, target_ref: str, target_sha: str) -> str | Non
     return resolved.strip() if resolved else None
 
 
+def _snapshot_path(
+    root: Path, name: str, *, allow_leaf_symlink: bool = False,
+    omitted_links: set[Path] | None = None,
+) -> Path:
+    relative = Path(name)
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise tarfile.FilterError(f"invalid snapshot path: {name!r}")
+    path = root
+    parts = relative.parts[:-1] if allow_leaf_symlink else relative.parts
+    for part in parts:
+        path /= part
+        if path.is_symlink() or (omitted_links is not None and path in omitted_links):
+            raise tarfile.FilterError(f"snapshot path crosses a symlink: {name!r}")
+    return root / relative
+
+
+def _extract_target_archive(archive: Path, tree: Path) -> None:
+    omitted_links: set[Path] = set()
+
+    def filter_member(member: tarfile.TarInfo, destination: str | Path) -> tarfile.TarInfo | None:
+        path = _snapshot_path(Path(destination), member.name, omitted_links=omitted_links)
+        if member.islnk():
+            # Git archives contain no hard links.
+            raise tarfile.SpecialFileError(member)
+        try:
+            return tarfile.data_filter(member, destination)
+        except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError):
+            # Omit legacy links that lead outside the snapshot. Their paths remain
+            # reserved so a later member cannot be extracted at or beneath them.
+            omitted_links.add(path)
+            return None
+
+    with tarfile.open(archive, "r:") as tar:
+        tar.extractall(tree, filter=filter_member)
+
+
 def _copy_artifact_into_tree(worker: Path, target: Path, relative: str) -> None:
-    source = worker / relative
-    destination = target / relative
+    # The leaf may itself be copied or removed as a symlink.
+    source = _snapshot_path(worker, relative, allow_leaf_symlink=True)
+    destination = _snapshot_path(target, relative, allow_leaf_symlink=True)
     if not source.exists() and not source.is_symlink():
         if destination.exists() or destination.is_symlink():
             if destination.is_dir() and not destination.is_symlink():
@@ -839,7 +876,10 @@ def _copy_artifact_into_tree(worker: Path, target: Path, relative: str) -> None:
         else:
             destination.unlink()
     if source.is_symlink():
-        destination.symlink_to(os.readlink(source))
+        member = tarfile.TarInfo(relative)
+        member.type = tarfile.SYMTYPE
+        member.linkname = os.readlink(source)
+        destination.symlink_to(tarfile.data_filter(member, target).linkname)
     else:
         shutil.copy2(source, destination)
 
@@ -897,8 +937,7 @@ def _mutation_tree(
         archive = _target_archive(worker, target_commit, root)
         tree = root / "tree"
         tree.mkdir()
-        with tarfile.open(archive, "r:") as tar:
-            tar.extractall(tree, filter="data")
+        _extract_target_archive(archive, tree)
         for path in test_artifacts:
             _copy_artifact_into_tree(Path(worker), tree, path)
         for path in source_artifacts or []:
@@ -998,7 +1037,7 @@ def evaluate_mutation_gate(
                     interpreter=result["interpreter"],
                     exclude_orchestra_markers=exclude_orchestra_markers,
                 )
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, tarfile.TarError) as exc:
         return {
             **result,
             "status": INCONCLUSIVE,

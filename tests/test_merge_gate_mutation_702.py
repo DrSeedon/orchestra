@@ -1,3 +1,127 @@
+import io
+import tarfile
+
+import pytest
+
+
+def _write_archive(path, *members):
+    with tarfile.open(path, "w") as archive:
+        for member in members:
+            if member.isreg():
+                contents = b"snapshot\n"
+                member.size = len(contents)
+                archive.addfile(member, io.BytesIO(contents))
+            else:
+                archive.addfile(member)
+
+
+def _symlink(name, target):
+    member = tarfile.TarInfo(name)
+    member.type = tarfile.SYMTYPE
+    member.linkname = target
+    return member
+
+
+def test_target_archive_omits_external_links_and_keeps_internal_links(tmp_path):
+    from app import merge_test_gate as gate
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    archive = tmp_path / "target.tar"
+    _write_archive(
+        archive,
+        _symlink("links/old_abs", "/nonexistent/abs/target"),
+        _symlink("links/old_relative", "../../outside"),
+        _symlink("links/internal", "../source/value"),
+        tarfile.TarInfo("source/value"),
+    )
+
+    gate._extract_target_archive(archive, tree)
+
+    assert not (tree / "links" / "old_abs").is_symlink()
+    assert not (tree / "links" / "old_relative").is_symlink()
+    assert (tree / "links" / "internal").is_symlink()
+    assert (tree / "links" / "internal").read_text() == "snapshot\n"
+
+
+@pytest.mark.parametrize("name", ["../escape", "nested/../escape", "/escape"])
+def test_target_archive_rejects_non_relative_member_paths(tmp_path, name):
+    from app import merge_test_gate as gate
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    archive = tmp_path / "target.tar"
+    _write_archive(archive, tarfile.TarInfo(name))
+
+    with pytest.raises(tarfile.FilterError, match="invalid snapshot path"):
+        gate._extract_target_archive(archive, tree)
+
+    assert not list(tree.iterdir())
+    assert not (tmp_path / "escape").exists()
+
+
+@pytest.mark.parametrize("link_type", ["absolute", "escaping_relative", "internal"])
+def test_target_archive_rejects_regular_file_through_symlink(tmp_path, link_type):
+    from app import merge_test_gate as gate
+
+    tree = tmp_path / "tree"
+    inside = tree / "inside"
+    inside.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link_target = {
+        "absolute": str(outside),
+        "escaping_relative": "../outside",
+        "internal": "inside",
+    }[link_type]
+    archive = tmp_path / "target.tar"
+    _write_archive(
+        archive,
+        _symlink("link", link_target),
+        tarfile.TarInfo("link/payload"),
+    )
+
+    with pytest.raises(tarfile.FilterError, match="snapshot path crosses a symlink"):
+        gate._extract_target_archive(archive, tree)
+
+    assert not (outside / "payload").exists()
+    assert not (inside / "payload").exists()
+    assert not (tree / "link" / "payload").exists()
+
+
+def test_mutation_overlay_rejects_new_external_link(tmp_path):
+    from app import merge_test_gate as gate
+
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    (worker / "new_link").symlink_to("/nonexistent/abs/target")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+
+    with pytest.raises(tarfile.AbsoluteLinkError):
+        gate._copy_artifact_into_tree(worker, tree, "new_link")
+
+    assert not (tree / "new_link").is_symlink()
+
+
+def test_mutation_overlay_refuses_to_write_through_symlink(tmp_path):
+    from app import merge_test_gate as gate
+
+    worker = tmp_path / "worker"
+    (worker / "link").mkdir(parents=True)
+    (worker / "link" / "payload").write_text("worker content\n")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tree / "link").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(tarfile.FilterError, match="snapshot path crosses a symlink"):
+        gate._copy_artifact_into_tree(worker, tree, "link/payload")
+
+    assert not (outside / "payload").exists()
+
+
 def test_mutation_paths_keep_dot_directories_and_drop_deleted_tests(tmp_path, monkeypatch):
     from contextlib import contextmanager
 
