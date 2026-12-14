@@ -24,10 +24,11 @@ def db(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def session_id(db):
+def session_id(db, tmp_path):
     sid = str(uuid.uuid4())
+    scope = str(tmp_path)
     db.save_session({
-        "id": sid, "name": "worker", "scope": "/s", "cwd": "/s",
+        "id": sid, "name": "worker", "scope": scope, "cwd": scope,
         "model": "claude-sonnet-5-5[1m]", "system_prompt": "", "status": "idle",
         "session_id": None, "cost_usd": 0.0, "worktree_path": "", "branch": "",
         "base_branch": "main", "is_orchestrator": False, "color": "",

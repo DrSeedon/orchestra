@@ -34,10 +34,11 @@ def env(tmp_path, monkeypatch):
     return dbmod
 
 
-def _orch(dbmod, name, sid=None):
+def _orch(dbmod, name, sid=None, *, scope=None):
     sid = sid or str(uuid.uuid4())
+    path = scope or f"/p/{name}"
     dbmod.save_session({
-        "id": sid, "name": name, "scope": f"/p/{name}", "cwd": f"/p/{name}",
+        "id": sid, "name": name, "scope": path, "cwd": path,
         "model": "claude-sonnet-5-5[1m]", "system_prompt": BIG_PROMPT, "status": "idle",
         "session_id": None, "cost_usd": 0.0, "worktree_path": "", "branch": "",
         "base_branch": "main", "is_orchestrator": True, "color": "", "role": "orchestrator",
@@ -69,11 +70,11 @@ def test_db_path_has_no_prompt(env, client):
 
 
 @pytest.mark.asyncio
-async def test_active_session_path_has_no_prompt(env, client):
+async def test_active_session_path_has_no_prompt(env, client, tmp_path):
     """Активная сессия: путь `to_dict()`. Половина записей — самая частая форма фикса."""
     from app.main import manager
 
-    sid = _orch(env, "live-orch")
+    sid = _orch(env, "live-orch", scope=str(tmp_path))
     session = await manager.ensure_loaded_any("live-orch")
     assert session is not None and session.id == sid
     assert session.system_prompt, "предпосылка: у живой сессии промпт есть"

@@ -696,9 +696,12 @@ class SessionManager:
             self.drain.rearm_durable_queues()
 
     def get_session_lock(self, session_id: str) -> asyncio.Lock:
-        if session_id not in self._session_locks:
-            self._session_locks[session_id] = asyncio.Lock()
-        return self._session_locks[session_id]
+        locks = getattr(self, "_session_locks", None)
+        if locks is None:
+            locks = self._session_locks = {}
+        if session_id not in locks:
+            locks[session_id] = asyncio.Lock()
+        return locks[session_id]
 
     def start_background_tasks(self) -> None:
         # log retention REMOVED by owner decision: agent history is research data. The old
