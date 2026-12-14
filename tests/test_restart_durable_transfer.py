@@ -7,8 +7,13 @@ def inbox(tmp_path, monkeypatch):
     from app import db, restart_inbox
     monkeypatch.setattr(db, 'DB_PATH', tmp_path / 'db.sqlite')
     db.init_db()
+    repo = tmp_path / 'repo'
+    repo.mkdir()
     with db._conn() as c:
-        c.execute("INSERT INTO sessions(id,name,scope,cwd,model,created_at) VALUES ('s','worker','/repo','/repo','gpt-5.6-sol','2026-09-08')")
+        c.execute(
+            "INSERT INTO sessions(id,name,scope,cwd,model,created_at) VALUES ('s','worker',?,?,'gpt-5.6-sol','2026-09-08')",
+            (str(repo), str(repo)),
+        )
     monkeypatch.setattr('app.message_deliveries.ensure_target_runner', MagicMock())
     return db, restart_inbox
 

@@ -104,6 +104,7 @@ jobs:
       # `/usr/bin/time -v` ниже печатает это число в каждый прогон, чтобы запас
       # проверялся, а не помнился.
       - name: pytest shard ${{ matrix.shard }} of 6
+        timeout-minutes: 10
         run: |
           mapfile -t files < <(git ls-files 'tests/test_*.py' | sort \
             | awk -v s='${{ matrix.shard }}' -v n=6 '(NR - 1) % n == s')
@@ -116,18 +117,22 @@ jobs:
           # тесты гоняются отдельной джобой ниже: одно их зависание не должно съедать
           # потолок шарда и прятать состав СОСЕДЕЙ по нему (07.09 так и вышло —
           # `test_orchestra_layout_430` не успел отработать за `test_frontend.py`).
-          # Redirect pytest output to a temp file so no detached setsid/daemon
-          # child can inherit the Actions runner stdout/stderr pipe and hold the
-          # step open past `timeout` until the 25m job cancel (which drops logs).
-          LOG="$(mktemp)"
+          LOG="/tmp/pytest-shard-${{ matrix.shard }}.log"
           set +e
-          PYTHONUNBUFFERED=1 timeout --kill-after=15s 15m /usr/bin/time -v uv run pytest --rootdir=. -n 2 --dist=loadscope -v -rf --timeout=30 --timeout-method=thread \
+          PYTHONUNBUFFERED=1 timeout --kill-after=15s 9m /usr/bin/time -v uv run pytest --rootdir=. -n 2 --dist=loadscope -v -rf --timeout=30 --timeout-method=thread \
             -m "not live_probe and not browser" "${files[@]}" >"$LOG" 2>&1
           rc=$?
           set -e
-          cat "$LOG"
-          rm -f "$LOG"
+          tail -n 150 "$LOG"
           exit "$rc"
+      - name: Diagnose shard ${{ matrix.shard }} failure or timeout
+        if: ${{ !success() }}
+        run: |
+          LOG="/tmp/pytest-shard-${{ matrix.shard }}.log"
+          ls -lh "$LOG" || true
+          ps -ef | grep -E "pytest|python|chrome|ffmpeg|node|uvicorn|time|timeout" | grep -v grep || true
+          echo "=== LAST 250 LINES ==="
+          tail -n 250 "$LOG" || true
 
   browser:
     # Браузерные тесты сняты с БЛОКИРУЮЩЕГО набора (решение владельца 07.09: «выносим их
