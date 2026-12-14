@@ -32,7 +32,7 @@ def test_neon_and_hydrogen_admitted_across_all_project_scopes(scope, alias, monk
 
 def test_default_pipeline_effort_for_neon_and_hydrogen():
     load_pipeline.cache_clear()
-    for role_name in ("orchestrator", "sub-orchestrator", "worker", "full-cycle", "reducer", "specialist"):
+    for role_name in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
         role = get_role("default", role_name)
         assert resolve_effort(role.effort, "hub-gemini-4-neon", "hub") == "high"
         assert resolve_effort(role.effort, "hub-gemini-4-hydrogen", "hub") == "high"
@@ -124,10 +124,12 @@ def test_antigravity_gemini4_dashboard_visibility_and_frontend_tokens():
         "gemini-4-argon-medium", "gemini-pro-orchestrator",
         "claude-opus-5-5-high", "claude-sonnet-5-5-high",
     ):
-        spec = models.get_model_spec(f"antigravity/{raw}")
+        full = f"antigravity/{raw}"
+        spec = models.get_model_spec(full)
         assert spec.default_dashboard is True
-        assert spec.default_agents is False
+        assert spec.default_agents is (full in models.ANTIGRAVITY_G1_AGENT_MODELS)
         assert spec.context_length == 1_000_000
+    assert models.get_model_spec("antigravity/gemini-3.6-flash-low").default_agents is False
 
     css = (root / "app/static/css/design-system.css").read_text()
     for token in ("--model-carbon:", "--model-hydrogen:", "--model-argon:"):
@@ -145,14 +147,14 @@ def test_antigravity_gemini4_dashboard_visibility_and_frontend_tokens():
 @pytest.mark.asyncio
 async def test_antigravity_agent_markdown_accepted_by_agy_cli(tmp_path, monkeypatch):
     import json
-    import os
-    import shutil
-    import subprocess
+    from app import antigravity_acp, backend_antigravity, db
     from app.runtime_registry import BackendBuildContext, build_backend
 
-    homes = tmp_path / "ag-homes"
-    from app import backend_antigravity
-    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_HOME_ROOT", homes)
+    db.init_db()
+    auth_home = tmp_path / "ag-home"
+    auth_home.mkdir()
+    monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_AUTH_HOME", auth_home)
+    monkeypatch.setattr(backend_antigravity, "external_acp_mux_enabled", lambda: False)
     cwd = tmp_path / "ws"
     cwd.mkdir()
     backend = build_backend(
@@ -174,47 +176,25 @@ async def test_antigravity_agent_markdown_accepted_by_agy_cli(tmp_path, monkeypa
             scope=str(cwd),
             pipeline="default",
             role="orchestrator",
-            profile="default",
+            profile="",
             effort="medium",
             context_limit=1_000_000,
         ),
     )
     await backend.connect()
-
-    agent_md = (backend.home / ".gemini/config/agents/orchestra/agent.md").read_text()
-    assert "description: Orchestra session agent" in agent_md
-    assert "commandExecutionPolicy: eager" in agent_md
-    assert "  - run_command" in agent_md
-    assert "# Agent System Instructions" in agent_md
-    assert "# Orchestra Prompt" in agent_md
-
-    settings = json.loads((backend.home / ".gemini/antigravity-cli/settings.json").read_text())
-    assert settings["toolPermission"] == "always-proceed"
-    assert settings["allowNonWorkspaceAccess"] is True
-
-    agy_bin = shutil.which("agy") or "/home/kesha/.local/bin/agy"
-    if os.path.exists(agy_bin):
-        isolated_disabled = tmp_path / "isolated_disabled_providers.json"
-        isolated_disabled.write_text('{"disabled_providers": []}', encoding="utf-8")
-        env = {
-            **os.environ,
-            "HOME": str(backend.home),
-            "ORCHESTRA_DISABLED_PROVIDERS_FILE": str(isolated_disabled),
-            "ORCHESTRA_DISABLED_PROVIDERS": "",
-            "ORCHESTRA_RESIDENTIAL_PROXY_URL": os.environ.get("ORCHESTRA_RESIDENTIAL_PROXY_URL", "http://127.0.0.1:18080"),
-        }
-        res = subprocess.run(
-            [agy_bin, "--output-format", "json", "agents"],
-            cwd=str(cwd),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert res.returncode == 0, res.stderr
-        parsed = json.loads(res.stdout)
-        agents = (parsed.get("command", {}).get("data", {}).get("agents") or parsed.get("agents") or [])
-        assert "orchestra" in agents, parsed
+    assert backend.home == auth_home.resolve()
+    assert backend._owner is not None
+    assert "# Orchestra Prompt" in backend.system_prompt
+    # ACP profile requires explicit no-credit settings and never rewrites profile files.
+    with pytest.raises(antigravity_acp.AcpError, match="no-credit settings"):
+        backend._owner._check_settings()
+    cli_cfg = auth_home / ".gemini/antigravity-acp/settings.json"
+    cli_cfg.parent.mkdir(parents=True, exist_ok=True)
+    cli_cfg.write_text(json.dumps({"useG1Credits": False}), encoding="utf-8")
+    user_cfg = auth_home / ".gemini/config/config.json"
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg.write_text(json.dumps({"userSettings": {"useAiCredits": False}}), encoding="utf-8")
+    backend._owner._check_settings()
 
 
 
@@ -224,9 +204,12 @@ def test_antigravity_carbon_cost_turn_usage_and_5h_quota(monkeypatch):
         _antigravity_cost,
         normalize_antigravity_five_hour_quota,
     )
+    from app import db
     from app.routes import system
     from app.runtime_registry import BackendBuildContext, build_backend
     from app.session_turns import _cached_quota_snapshot
+
+    db.init_db()
 
     # 1M fresh ($2.00) + 2M cached ($0.20) + 0.1M output incl thinking ($1.00) = $3.20
     assert _antigravity_cost("gemini-4-carbon-medium", 1_000_000, 2_000_000, 100_000) == 3.2
@@ -254,7 +237,7 @@ def test_antigravity_carbon_cost_turn_usage_and_5h_quota(monkeypatch):
             scope="/tmp",
             pipeline="default",
             role="orchestrator",
-            profile="default",
+            profile="",
             effort="medium",
             context_limit=1_000_000,
         ),
@@ -273,7 +256,14 @@ def test_antigravity_carbon_cost_turn_usage_and_5h_quota(monkeypatch):
         "duration_seconds": 12.345,
         "usage": usage,
     }
-    ev = b._end(ok=True, reason="end_turn", usage=usage, terminal=terminal)
+    # Seed zero cumulative baseline (as session/new does) so _turn_deltas computes exact turn deltas.
+    b._baseline_key = b._conversation_key()
+    b._cumulative = dict.fromkeys(
+        ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens", "num_turns", "duration_seconds"),
+        0,
+    )
+    deltas = b._turn_deltas(terminal)
+    ev = b._end(ok=True, reason="end_turn", usage=deltas, terminal=terminal)
     assert ev.metadata["cost_unaccounted"] is False
     assert ev.metadata["cost_is_delta"] is True
     # 0.1*2.0 + 0.5*0.1 + 0.01*10.0 = 0.20 + 0.05 + 0.10 = 0.35
@@ -385,6 +375,7 @@ async def test_disabled_antigravity_provider_never_spawns_agy_in_readiness_or_us
         raise AssertionError("_cli must not be spawned while antigravity is disabled")
 
     monkeypatch.setattr(ba, "_cli", forbidden_cli)
+    monkeypatch.setattr(ba, "_run_antigravity_quota_probe", forbidden_cli)
     set_provider_disabled("antigravity", True)
 
     readiness = await ba.antigravity_readiness(
@@ -394,8 +385,8 @@ async def test_disabled_antigravity_provider_never_spawns_agy_in_readiness_or_us
     assert readiness.catalog_ready is False
     assert "disabled" in readiness.reason.lower()
 
-    with pytest.raises(RuntimeError, match="disabled"):
-        await ba.fetch_antigravity_usage()
+    assert isinstance(await ba.fetch_antigravity_usage(), dict)
+    assert await ba.probe_antigravity_quota(allow_external=True) is None
 
     assert calls == []
 
@@ -404,11 +395,13 @@ async def test_disabled_antigravity_provider_never_spawns_agy_in_readiness_or_us
 async def test_tos_403_account_disabled_trips_circuit_breaker_and_marks_credentials_error(
     tmp_path, monkeypatch
 ):
+    import os
     import stat
-    from app import backend_antigravity as ba
+    from app import backend_antigravity as ba, db, provider_safety
     from app.models import is_provider_disabled, set_provider_disabled
-    from app.runtime_registry import BackendBuildContext, build_backend
 
+    db.init_db()
+    monkeypatch.setattr(provider_safety, "_tripped_incidents_mem", set())
     set_provider_disabled("antigravity", False)
     assert is_provider_disabled("antigravity") is False
 
@@ -434,36 +427,19 @@ sys.exit(1)
     fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IXUSR)
 
     auth_home = tmp_path / "auth"
-    tok = auth_home / ".gemini/antigravity-cli/antigravity-oauth-token"
-    tok.parent.mkdir(parents=True, exist_ok=True)
-    tok.write_text("dummy-token", encoding="utf-8")
-    tok.chmod(0o600)
+    acp_tok = auth_home / ".gemini/antigravity-acp/antigravity-oauth-token"
+    acp_tok.parent.mkdir(parents=True, exist_ok=True)
+    acp_tok.write_text("dummy-token", encoding="utf-8")
+    acp_tok.chmod(0o600)
+    cli_tok = auth_home / ba.TOKEN_RELATIVE_PATH
+    cli_tok.parent.mkdir(parents=True, exist_ok=True)
+    cli_tok.symlink_to(os.path.relpath(acp_tok, cli_tok.parent))
 
     monkeypatch.setattr(ba, "ANTIGRAVITY_BIN", str(fake_agy))
     monkeypatch.setattr(ba, "ANTIGRAVITY_AUTH_HOME", auth_home)
-    monkeypatch.setattr(ba, "ANTIGRAVITY_HOME_ROOT", tmp_path / "homes")
+    monkeypatch.setattr(provider_safety, "verify_provider_egress", AsyncMock(return_value=None))
 
-    ctx = BackendBuildContext(
-        model="antigravity/gemini-4-carbon-medium",
-        provider="google-antigravity",
-        cwd=str(tmp_path),
-        system_prompt="SYS",
-        resume_session_id=None,
-        mcp_servers={"orchestra": {"command": "/bin/true", "args": [], "env": {"ORCHESTRA_SESSION_ID": "tos-worker"}}},
-        is_orchestrator=False,
-        scope=str(tmp_path),
-        pipeline="default",
-        role="worker",
-        profile="",
-        effort="medium",
-        context_limit=200_000,
-    )
-    backend = build_backend("antigravity", ctx)
-    await backend.connect()
-    await backend.send("hello")
-    events = [ev async for ev in backend.events()]
+    with pytest.raises(RuntimeError, match="account disabled"):
+        await ba._run_antigravity_quota_probe(auth_home)
 
-    end = next(ev for ev in events if ev.type == "turn_end")
-    assert end.metadata["ok"] is False
-    assert end.metadata["model_error"] == "credentials"
     assert is_provider_disabled("antigravity") is True

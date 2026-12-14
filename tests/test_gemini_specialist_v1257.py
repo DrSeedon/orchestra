@@ -87,21 +87,23 @@ def test_real_pipeline_assembles_terminal_neon_specialist():
 
     pipeline.load_pipeline.cache_clear()
     cfg = pipeline.load_pipeline("default")
-    role = pipeline.get_role("default", "specialist")
-    assert cfg.roles["specialist"].model == NEON
-    assert role.model == cfg.roles["specialist"].model
+    assert "specialist" not in cfg.roles and "reducer" not in cfg.roles
+    role = pipeline.get_role("default", "worker")
+    assert role.model == SOL
     assert role.can_spawn == []
     assert set(role.skills) == set(cfg.defaults.skills)
-    assert "hub_generate_image" in role.disabled_tools
     assert pipeline.resolve_effort(role.effort, NEON, "hub") == "high"
-    assembled = ROLE_SYSTEM_PROMPT("default", "specialist")
-    for rel in ("base.md", "roles/specialist.md", "modules/model-routing.md"):
-        assert pipeline.prompt_path("default", rel).read_text().strip() in assembled
+    assembled = ROLE_SYSTEM_PROMPT("default", "worker")
+    assert pipeline.prompt_path("default", "base.md").read_text().strip() in assembled
+    worker_text = pipeline.prompt_path("default", "roles/worker.md").read_text().strip()
+    for block in ("<role>", "<boundaries>", "<workflow>", "<identity>"):
+        assert block in worker_text and block in assembled
+    assert "## Role: Worker" in assembled
     for parent in ("orchestrator", "sub-orchestrator", "full-cycle"):
-        pipeline.validate_spawn("default", parent, "specialist")
+        pipeline.validate_spawn("default", parent, "worker")
     with pytest.raises(ValueError):
-        pipeline.validate_spawn("default", "specialist", "worker")
-    for name in ("worker", "full-cycle", "reducer"):
+        pipeline.validate_spawn("default", "worker", "worker")
+    for name in ("worker", "full-cycle"):
         assert cfg.roles[name].model == SOL
 
 
@@ -135,12 +137,24 @@ def backend_fixture(context=None, effort="high"):
     return backend, hub, state, context
 
 
-def test_specialist_role_reaches_trimmed_hub_prompt_and_resumed_turn(monkeypatch):
+def test_specialist_role_reaches_trimmed_hub_prompt_and_resumed_turn(monkeypatch, tmp_path):
     from app import backend_hub, pipeline
 
     monkeypatch.setattr(backend_hub, "_branch_task_ref", lambda *args: "#V-1257")
     backend, _, _, _ = backend_fixture()
-    source = pipeline.prompt_path("default", "roles/specialist.md").read_text().strip()
+    # Retired default pipeline has no roles/specialist.md: prompt must succeed without legacy text.
+    assert not pipeline.prompt_path("default", "roles/specialist.md").is_file()
+    assert "safe design task" in backend._prompt("safe design task", first=True)
+    # When a pipeline supplies a legacy specialist role file, it reaches specialist turns only.
+    legacy = tmp_path / "specialist.md"
+    source = "Synthetic legacy specialist instructions."
+    legacy.write_text(source + "\n")
+    orig_prompt_path = pipeline.prompt_path
+    monkeypatch.setattr(
+        pipeline,
+        "prompt_path",
+        lambda name, rel: legacy if rel == "roles/specialist.md" else orig_prompt_path(name, rel),
+    )
     assert backend._prompt("safe design task", first=True).count(source) == 1
     assert backend._prompt("continue design", first=False).count(source) == 1
     ordinary = HubBackend(SOL, ".", role="worker", pipeline="default")
@@ -318,7 +332,7 @@ async def test_spawn_resolves_task_and_publishes_dedicated_role(admission, monke
     from app import db, manager as module, tm
 
     db.init_db()
-    task = {"id": "synthetic-task", "ref_prefix": "V", "par_number": 1257}
+    task = {"id": "synthetic-task", "project_id": "synthetic-project", "ref_prefix": "V", "par_number": 1257}
     resolve = Mock(return_value=task)
     publish = Mock()
     start = AsyncMock()
@@ -330,9 +344,10 @@ async def test_spawn_resolves_task_and_publishes_dedicated_role(admission, monke
     manager = module.SessionManager()
     worker = await manager.create_session(
         "specialist", str(tmp_path), str(tmp_path), NEON, parent_name="root",
-        role="specialist", pipeline="default", task_id="V-1257", owned_dirs=["design"],
+        role="worker", pipeline="default", task_id="V-1257", owned_dirs=["design"],
     )
-    assert models.hub_worker_context(worker) == identity(str(tmp_path))
+    expected = {**identity(str(tmp_path)), "role": "worker"}
+    assert models.hub_worker_context(worker) == expected
     assert worker.model == NEON and worker.effort == "high"
     resolve.assert_called_once_with(str(tmp_path), "V-1257")
     assert publish.call_args.args[1] == task

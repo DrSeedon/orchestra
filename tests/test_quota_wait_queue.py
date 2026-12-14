@@ -572,7 +572,7 @@ async def test_recovery_exempts_orchestrators_without_sharing_verdict_with_worke
     monkeypatch.setattr(message_deliveries, "ensure_target_runner", lambda *_: None)
     now = time.time()
     decision = evaluate_worker_admission(
-        "gpt-6.1-sol", {"codex": {"windows": [{
+        "gpt-6.2-sol", {"codex": {"windows": [{
             "id": "primary", "utilization": used, "window_minutes": 10080,
             "resets_at": now + 10080 * 60 * .9,
         }]}}, {"codex": now}, now=now,
@@ -585,7 +585,7 @@ async def test_recovery_exempts_orchestrators_without_sharing_verdict_with_worke
         session_id = f"recovery-{index}"
         delivery_id = IDS[index]
         record = _record(session_id, session_id, role="orchestrator" if is_orch else "worker")
-        record["model"] = "gpt-6.1-sol"
+        record["model"] = "gpt-6.2-sol"
         env.db.save_session(record)
         expected[delivery_id] = "QUEUED" if is_orch else "WAITING_QUOTA"
         if table == "initial_deliveries":

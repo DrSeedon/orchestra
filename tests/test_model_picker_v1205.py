@@ -178,9 +178,21 @@ def test_arrow_keys_move_focus_and_enter_selects(browser):
 def test_reason_prompt_still_required_for_hub_claude(browser):
     page = _open(browser, 1280, 720, "claude-opus-5-5[1m]")
     try:
-        page.evaluate("window.prompt = () => null")
-        page.locator("button[title='hub-claude-sonnet-5-5']").click()
+        # Forbidden Hub models (e.g. hub-gpt-6-luna) are blocked via alert before any API call.
+        page.evaluate("""() => {
+            window.alerts = [];
+            window.alert = msg => window.alerts.push(msg);
+            window._MODELS.push({
+                id: 'hub-gpt-6-luna', name: 'Hub: GPT-6 Luna', label: 'Hub: GPT-6 Luna',
+                runtime: 'hub', provider: 'hub',
+            });
+            if (typeof _closeModelPicker === 'function') _closeModelPicker();
+            _showModelPicker('w', 'claude-opus-5-5[1m]', $('#anchor'));
+        }""")
+        page.wait_for_selector("button[title='hub-gpt-6-luna']")
+        page.locator("button[title='hub-gpt-6-luna']").click()
         assert page.evaluate("window.requests") == []
+        assert len(page.evaluate("window.alerts")) == 1
     finally:
         page.close()
 

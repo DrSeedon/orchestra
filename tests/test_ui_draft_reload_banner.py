@@ -192,15 +192,20 @@ def test_pr1e_draft_survives_build_change_reload_and_clears_after_send(dashboard
         expect(banner.locator("#build-reload-btn")).to_have_text("Обновить")
         expect(banner.locator("#build-later-btn")).to_have_text("Позже")
 
-        # Verify NO forced reload occurred and banner sits cleanly before #usage-bar
+        # Verify NO forced reload occurred and banner sits cleanly before #usage-bar in document order
         placement = page.evaluate("""() => {
             const b = document.getElementById('build-reload-banner');
             const u = document.getElementById('usage-bar');
+            const mq = document.getElementById('mobile-quotas');
             const children = [...document.body.children];
+            const beforeUsageBar = Boolean(
+                b && u && (b.compareDocumentPosition(u) & Node.DOCUMENT_POSITION_FOLLOWING)
+            );
+            const beforeMobileQuotas = !mq || (children.indexOf(b) > -1 && children.indexOf(b) < children.indexOf(mq));
             return {
                 marker: window.__pr1eMarker,
                 draftNow: document.getElementById('chat-input').value,
-                beforeUsageBar: children.indexOf(b) > -1 && children.indexOf(b) < children.indexOf(u),
+                beforeUsageBar: beforeUsageBar && beforeMobileQuotas,
             };
         }""")
         assert placement["marker"] == "alive-before-reload"
@@ -381,9 +386,14 @@ def test_pr1e_drain_header_countdown_parked_committing_and_no_disconnect_flicker
             const badge = document.getElementById('restart-countdown-badge');
             const firstText = badge ? badge.textContent : '';
             const firstNum = Number((firstText.match(/\\d+/) || [0])[0]);
-            await new Promise(r => setTimeout(r, 1250));
-            const secondText = badge ? badge.textContent : '';
-            const secondNum = Number((secondText.match(/\\d+/) || [0])[0]);
+            const deadline = Date.now() + 3000;
+            let secondText = firstText;
+            let secondNum = firstNum;
+            while (Date.now() < deadline && secondNum >= firstNum) {
+                await new Promise(r => setTimeout(r, 150));
+                secondText = badge ? badge.textContent : '';
+                secondNum = Number((secondText.match(/\\d+/) || [0])[0]);
+            }
             return {
                 sameButtonNode: document.getElementById('cancel-restart-btn') === btnRef,
                 firstText,

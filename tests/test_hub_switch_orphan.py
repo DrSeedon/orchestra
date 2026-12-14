@@ -132,6 +132,15 @@ class _WorkspaceCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn(state.project_id, self.mc.projects)
         self.assertIn(state.thread_id, self.mc.threads)
 
+    def assert_archived_released(self, state):
+        self.assertTrue(state.path().exists())
+        loaded = hw.WorkspaceState.load(state.ws_id)
+        self.assertTrue(loaded.archived)
+        self.assertTrue(loaded.remote_released)
+        self.assertFalse(Path(state.remote_dir).exists())
+        self.assertNotIn(state.project_id, self.mc.projects)
+        self.assertIn((state.ws_id, state.thread_id), self.ssh.scrubbed)
+
     async def new_turn(self):
         from app import hub_pool
 
@@ -166,8 +175,11 @@ class _WorkspaceCase(unittest.IsolatedAsyncioTestCase):
             self.patch(backend, "_read_reply", AsyncMock(return_value="done"))
             self.patch(backend, "_sync_back", AsyncMock(return_value="synced"))
             events = [event async for event in backend._run_turn("continue")]
-        self.assertEqual(events[-1].type, "text")
-        self.assertIn("done", events[-1].content)
+        text_events = [event for event in events if event.type == "text"]
+        self.assertTrue(text_events)
+        self.assertIn("done", text_events[-1].content)
+        self.assertEqual(events[-1].type, "status")
+        self.assertIn("synced", events[-1].content)
         self.assertFalse(self.mc.closed, "replacement must not close the backend's client")
         return backend._state
 
@@ -192,20 +204,20 @@ class HubWorkspaceLifecycleTests(_WorkspaceCase):
         foreign = self.workspace("c", foreign_tree)
         new = await self.new_turn()
         self.assertNotEqual(new.ws_id, old.ws_id)
-        for state in (old, older, new, foreign):
+        for state in (old, older):
+            self.assert_archived_released(state)
+        for state in (new, foreign):
             self.assert_kept(state)
-        self.assertTrue(hw.WorkspaceState.load(old.ws_id).archived)
-        self.assertTrue(hw.WorkspaceState.load(older.ws_id).archived)
         self.assertFalse(hw.WorkspaceState.load(foreign.ws_id).archived)
-        self.assertFalse(any(n == "t3_project_delete" for n, _ in self.mc.calls))
+        deleted = [args["projectId"] for n, args in self.mc.calls if n == "t3_project_delete"]
+        self.assertCountEqual(deleted, [old.project_id, older.project_id])
 
     async def test_reprovision_after_failed_upload_archives_previous(self):
         old = self.workspace("a")
         self.assertFalse(old.uploaded)
         new = await self.new_turn()
         self.assertNotEqual(new.ws_id, old.ws_id)
-        self.assert_kept(old)
-        self.assertTrue(hw.WorkspaceState.load(old.ws_id).archived)
+        self.assert_archived_released(old)
         self.assert_kept(new)
 
     async def test_pending_old_return_blocks_replacement_without_losing_history(self):
@@ -293,8 +305,7 @@ class HubSessionSwitchTests(_WorkspaceCase):
         session, result = await self.switch_runtime()
         self.assertTrue(result["ok"])
         self.assertEqual(session.session_id, "")
-        self.assert_kept(self.old)
-        self.assertTrue(hw.WorkspaceState.load(self.old.ws_id).archived)
+        self.assert_archived_released(self.old)
 
     async def test_failed_switch_preserves_old_workspace(self):
         self.old = self.workspace("a")
@@ -355,14 +366,13 @@ class HubSessionSwitchTests(_WorkspaceCase):
         self.assertEqual(snapshot["runtime_handoff"], "invented recent chat")
         session._persist.assert_called_once()
         self.assertEqual(json.loads(self.old.path().read_bytes()),
-                         {**json.loads(before), "archived": True})
+                         {**json.loads(before), "archived": True, "remote_released": True})
         self.assertEqual(hw.WorkspaceState.load(self.old.ws_id).input_manifest,
                          {original.name: digest})
         self.assertEqual(hw.sha256_file(original), digest)
-        self.assertEqual(hw.sha256_file(foreign), digest)
-        self.assert_kept(self.old)
+        self.assertFalse(foreign.exists())
+        self.assert_archived_released(self.old)
         self.assertTrue(any(n == "t3_thread_organize" for n, _ in self.mc.calls))
-        self.assertEqual(self.ssh.scrubbed, [])
 
 
 class HubPeriodicSweepTests(_WorkspaceCase):

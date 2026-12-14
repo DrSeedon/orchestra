@@ -61,6 +61,7 @@ async def test_clean_start_creates_new_generation_and_leaves_old_bytes(
     backend, ssh, mc, old = await _dirty_old(repo, tmp_path, monkeypatch, how)
     # Explicitly close the old generation; company data no longer causes quarantine.
     old.archived = True
+    old.remote_released = True
     old.save()
     # A requested clean generation must neither read nor write the warm base.
     base_dir = Path(await ssh.base_dir_for(str(repo)))
@@ -139,6 +140,7 @@ async def test_clean_generation_allows_company_inputs(repo, tmp_path, monkeypatc
 async def test_clean_start_requires_explicit_scope_before_any_upload(repo, tmp_path, monkeypatch):
     backend, ssh, mc, old = await _dirty_old(repo, tmp_path, monkeypatch)
     old.archived = True
+    old.remote_released = True
     old.save()
     _options(monkeypatch, persistent=True, clean_start=True)   # persistent would allow a whole upload
     backend._paths = []

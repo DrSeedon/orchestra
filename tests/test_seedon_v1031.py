@@ -372,7 +372,7 @@ async def test_failed_model_switch_preserves_owned_dirs(tmp_path, monkeypatch):
     assert json.loads(row["owned_dirs"]) == ["owned"]
 
 
-@pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "reducer"])
+@pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle"])
 def test_seedon_kb_remains_in_role_prompt_with_owner_hub_permission(tmp_path, role):
     from app.manager import ROLE_SYSTEM_PROMPT
 
@@ -387,7 +387,8 @@ def test_seedon_kb_remains_in_role_prompt_with_owner_hub_permission(tmp_path, ro
     assert "Seedon internal company offers and tenders" in prompt
     assert "](.orchestra/kb/company.md)" in prompt
     if role in {"orchestrator", "sub-orchestrator"}:
-        assert "fully authorized by the owner" in prompt
+        assert "All projects are admitted for Hub dispatch" in prompt
+        assert "internal company" in prompt
         assert all(alias in prompt for alias in ("hubneon", "hubsol", "hubastra", "hubsonnet"))
         assert "Hub receives safe source bundles only" not in prompt
         assert "do not submit that work; keep it local" not in prompt

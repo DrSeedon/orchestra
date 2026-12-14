@@ -140,8 +140,9 @@ def test_passport_lists_active_routes_and_actual_transport_limits():
     root=Path(__file__).resolve().parents[1]
     text=(root/".orchestra/pipelines/default/prompts/modules/model-routing.md").read_text()
     kb=(root/".orchestra/kb/models-and-quotas.md").read_text()
-    for name in ("gemini-4-neon-medium", "agy-hydrogen", "agy-flash", "hubneon", "hubhydrogen", "3p-weekly"):
+    for name in ("agy-neon", "agy-hydrogen", "agy-flash", "hubneon", "hubhydrogen", "3p-weekly"):
         assert name in text
+    assert models.resolve_model("agy-neon") == "antigravity/gemini-4-neon-medium"
     assert "1,000,000" in text and "1 MiB" in text and "Semaphore(3)" not in text
     assert "1–2" not in text and "hub-projects.json" in text and "Carbon" in text
     assert "Google" in text and "3p-weekly" in kb
