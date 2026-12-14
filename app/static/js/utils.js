@@ -132,6 +132,18 @@ const _PROVIDER_META = {
         historyProviders: ['isolated_codex'],
         windows: c => [['5h', c.five_hour, 300], ['7d', c.seven_day, 10080]],
     },
+    'isolated-antigravity': {
+        title: 'Antigravity Team', usageTitle: 'Antigravity Team', compactTitle: 'Antigravity Team',
+        runtime: 'Antigravity · isolated profile', provider: 'isolated-antigravity', capacityKey: null,
+        windowAccent: 'var(--provider-isolated-antigravity-soft)',
+        historyProviders: ['isolated_antigravity'],
+        windows: c => [
+            ...(c.five_hour ? [[windowLabel(c.five_hour.window_minutes || 300), c.five_hour, c.five_hour.window_minutes || 300]] : []),
+            ...(c.seven_day ? [[windowLabel(c.seven_day.window_minutes || 10080), c.seven_day, c.seven_day.window_minutes || 10080]] : []),
+            ...(c.third_party_five_hour ? [['3P 5h', c.third_party_five_hour, 300]] : []),
+            ...(c.third_party_seven_day ? [['3P 7d', c.third_party_seven_day, 10080]] : []),
+        ],
+    },
     codex: {
         title: 'Codex Pro', usageTitle: '✦ Codex Pro', compactTitle: 'Codex',
         runtime: 'Sol · workers', provider: 'openai', capacityKey: 'codex',

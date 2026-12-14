@@ -27,6 +27,7 @@ const _MODEL_FAMILY_RULES = [
 const _PROVIDER_COLORS = {
     anthropic: 'var(--provider-anthropic)', 'isolated-claude': 'var(--provider-isolated-claude)',
     'isolated-codex': 'var(--provider-isolated-codex)',
+    'isolated-antigravity': 'var(--provider-isolated-antigravity)',
     openai: 'var(--provider-openai)', 'x-ai': 'var(--provider-x-ai)',
     openrouter: 'var(--provider-openrouter)', gigachat: 'var(--provider-gigachat)', deepseek: 'var(--provider-deepseek)',
     'google-antigravity': 'var(--provider-google-antigravity)',

@@ -392,6 +392,13 @@ function _isolatedCodexLabel(data) {
     return profile?.display_name || data?.isolated_codex_label || 'Codex Team';
 }
 
+function _isolatedAntigravityLabel(data) {
+    const profile = data?.isolated_antigravity;
+    const badge = profile?.badge;
+    if (badge) return /^antigravity /i.test(badge) ? badge : `Antigravity ${badge}`;
+    return profile?.display_name || data?.isolated_antigravity_label || 'Antigravity Team';
+}
+
 function _usageProviderWindows(providerId, capacity) {
     const meta = _PROVIDER_META[providerId];
     return meta.windows(capacity || {})
@@ -430,6 +437,7 @@ function _renderUsageBarShell(bar, groups) {
         const isolatedIdx = chipGroups.map(g =>
             String(g).includes('data-usage-compact-provider="isolated-claude"')
             || String(g).includes('data-usage-compact-provider="isolated-codex"')
+            || String(g).includes('data-usage-compact-provider="isolated-antigravity"')
         ).lastIndexOf(true);
         chipGroups.splice(isolatedIdx >= 0 ? isolatedIdx + 1 : chipGroups.length, 0, gateChip);
     }
@@ -468,6 +476,7 @@ function renderUsageBar() {
     const a = _usageData.anthropic || {};
     const isolated = _usageData.isolated_claude || null;
     const isolatedCodex = _usageData.isolated_codex || null;
+    const isolatedAgy = _usageData.isolated_antigravity || null;
     const cx = _usageData.codex || {};
     const gx = _usageData.grok || null;
     const groups = [];
@@ -639,6 +648,44 @@ function renderUsageBar() {
         }
     }
 
+    // 5th: isolated Antigravity profile
+    if (isolatedAgy || _usageData.isolated_antigravity_configured) {
+        const accent = _usageProviderAccent('isolated-antigravity');
+        const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
+            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${escHtml(_isolatedAntigravityLabel(_usageData))}</span>`;
+        const isolatedAgyParts = [];
+        for (const [win, defaultMins, fixedLabel] of [
+            [isolatedAgy?.five_hour, 300, null],
+            [isolatedAgy?.seven_day, 10080, null],
+            [isolatedAgy?.third_party_five_hour, 300, '3P 5h'],
+            [isolatedAgy?.third_party_seven_day, 10080, '3P 7d'],
+        ]) {
+            if (!win || typeof win.utilization !== 'number' || !Number.isFinite(win.utilization)) continue;
+            const mins = Number(win.window_minutes) || defaultMins;
+            const rpNum = _resetPctNum(win.resets_at, mins * 60000);
+            const c = _usageColor(win.utilization, rpNum);
+            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+            const cd = _resetCountdown(win.resets_at);
+            const lbl = fixedLabel || T(windowLabel(mins));
+            isolatedAgyParts.push(`<span class="usage-win-item"><span class="usage-win-label">${lbl}</span>${_miniBar(win.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+        }
+        if (!isolatedAgyParts.length) {
+            groups.push(
+                '<span class="usage-provider-group" data-usage-compact-provider="isolated-antigravity">'
+                + titleHtml
+                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
+                + '</span>',
+            );
+        } else {
+            groups.push(
+                '<span class="usage-provider-group" data-usage-compact-provider="isolated-antigravity">'
+                + titleHtml
+                + `<span class="usage-provider-values">${isolatedAgyParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
+                + '</span>',
+            );
+        }
+    }
+
     // Secondary / optional providers (shown only when enabled)
     const claudeParts = [];
     const fh = a.five_hour;
@@ -693,6 +740,7 @@ function renderUsageBar() {
                 const _a = _usageData?.anthropic || {};
                 const _isolated = _usageData?.isolated_claude || null;
                 const _isolatedCodex = _usageData?.isolated_codex || null;
+                const _isolatedAgy = _usageData?.isolated_antigravity || null;
                 const _c = _usageData?.codex || {};
                 const _g = _usageData?.grok || null;
                 const _o = _usageData?.orchestra || {};
@@ -813,6 +861,24 @@ function renderUsageBar() {
                     isolatedCodexHtml += `<div data-usage-history="${isolatedCodexMeta.historyProviders.join(',')}"></div></section>`;
                 }
 
+                const isolatedAgyMeta = _PROVIDER_META['isolated-antigravity'];
+                let isolatedAgyHtml = '';
+                if (_isolatedAgy || _usageData?.isolated_antigravity_configured) {
+                    const isolatedAgyWindows = _usageProviderWindows('isolated-antigravity', _isolatedAgy)
+                        .filter(item => typeof item.window?.utilization === 'number' && Number.isFinite(item.window.utilization));
+                    isolatedAgyHtml = '<section data-usage-provider="isolated-antigravity" style="min-width:0">';
+                    isolatedAgyHtml += `<div style="color:${_usageProviderAccent('isolated-antigravity')};font-weight:700;margin-bottom:7px">${escHtml(_isolatedAntigravityLabel(_usageData))}</div>`;
+                    if (isolatedAgyWindows.length) {
+                        for (const item of isolatedAgyWindows) {
+                            isolatedAgyHtml += _windowBlock(item.window, T(item.label), isolatedAgyMeta.windowAccent);
+                        }
+                    } else {
+                        const errReason = _usageData?.isolated_antigravity_error;
+                        isolatedAgyHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
+                    }
+                    isolatedAgyHtml += `<div data-usage-history="${isolatedAgyMeta.historyProviders.join(',')}"></div></section>`;
+                }
+
                 const orMeta = _usageData?.openrouter || null;
                 let orHtml = '';
                 if (orMeta && !_isProviderDisabled('harness')) {
@@ -847,6 +913,7 @@ function renderUsageBar() {
                     + (_isProviderDisabled('codex') ? '' : codexHtml)
                     + isolatedHtml
                     + isolatedCodexHtml
+                    + isolatedAgyHtml
                     + orHtml
                     + claudeHtml
                     + (_isProviderDisabled('grok') ? '' : grokHtml)
@@ -1218,6 +1285,7 @@ function _renderSparklines(slot, providerFilter = null) {
         anthropic: [cssToken('--provider-anthropic', '#94a3b8'), cssToken('--provider-anthropic-soft', '#94a3b8')],
         isolated_claude: [cssToken('--provider-isolated-claude', '#c084fc'), cssToken('--provider-isolated-claude-soft', '#e9d5ff')],
         isolated_codex: [cssToken('--provider-isolated-codex', '#34d399'), cssToken('--provider-isolated-codex-soft', '#a7f3d0')],
+        isolated_antigravity: [cssToken('--provider-isolated-antigravity', '#22d3ee'), cssToken('--provider-isolated-antigravity-soft', '#a5f3fc')],
         codex: [cssToken('--provider-openai', '#94a3b8'), cssToken('--provider-openai-soft', '#94a3b8')],
         codex_spark: [cssToken('--model-spark', '#94a3b8'), cssToken('--model-spark-soft', '#94a3b8')],
         antigravity_gemini: [cssToken('--quota-antigravity-gemini'), cssToken('--quota-antigravity-gemini-5h')],

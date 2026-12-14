@@ -865,6 +865,7 @@ _USAGE_CACHE_FILE = Path(__file__).parent.parent.parent / "data" / "usage_cache.
 _usage_cache: dict = {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0}
 _isolated_claude_usage_cache: dict[tuple[str, str], dict] = {}
 _isolated_codex_usage_cache: dict[tuple[str, str], dict] = {}
+_isolated_antigravity_usage_cache: dict[tuple[str, str], dict] = {}
 _codex_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
 _grok_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
 _antigravity_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
@@ -1530,6 +1531,86 @@ async def _fetch_codex_account_usage(
         return normalized
 
 
+def _dashboard_antigravity_account():
+    """Return the first enabled, unlatched isolated Antigravity account eligible for the dashboard."""
+    from app.provider_accounts import is_provider_account_disabled, load_provider_accounts
+
+    return next((
+        account for account in load_provider_accounts().accounts.values()
+        if account.provider == "antigravity"
+        and account.allow_dashboard and not account.disabled
+        and not is_provider_account_disabled(account.account_id)
+    ), None)
+
+
+def _isolated_antigravity_cache(account) -> dict:
+    # A config change during an HTTP request must not populate another login's cache.
+    return _isolated_antigravity_usage_cache.setdefault(
+        (account.account_id, account.auth_home),
+        {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0},
+    )
+
+
+def _isolated_antigravity_label(badge: str | None, display_name: str | None) -> str:
+    if badge:
+        return badge if badge.lower().startswith("antigravity ") else f"Antigravity {badge}"
+    return display_name or "Antigravity Team"
+
+
+def _isolated_antigravity_payload(account, cache: dict) -> dict | None:
+    data = cache.get("data")
+    if not data:
+        return None
+    label = _isolated_antigravity_label(account.badge, account.display_name)
+    primary_win = (
+        data.get("five_hour")
+        or data.get("seven_day")
+        or data.get("third_party_five_hour")
+        or data.get("third_party_seven_day")
+        or {}
+    )
+    return {
+        **data,
+        "profile_id": account.account_id,
+        "display_name": account.display_name,
+        "badge": account.badge,
+        "label": label,
+        "resets_at": primary_win.get("resets_at") if isinstance(primary_win, dict) else None,
+        "fetched_at": cache["ts"],
+    }
+
+
+async def _fetch_antigravity_account_usage(account) -> dict | None:
+    from app.backend_antigravity import probe_isolated_antigravity_quota
+
+    return await probe_isolated_antigravity_quota(account)
+
+
+async def _refresh_isolated_antigravity_usage(account, cache: dict) -> tuple[bool, bool]:
+    """Return whether a probe was attempted and whether a fresh observation was obtained."""
+    try:
+        data = await _fetch_antigravity_account_usage(account)
+        if data is None:
+            cache.update(error="no OAuth credentials", failed_at=time.time())
+            _warn_once(
+                "isolated_antigravity_no_creds",
+                "Isolated Antigravity usage unavailable: no OAuth credentials",
+            )
+            return False, False
+        if not isinstance(data, dict) or not data:
+            raise RuntimeError("empty usage response")
+    except Exception as exc:
+        cache.update(
+            error=_sanitize_usage_error(exc, "", redact=(account.auth_home, account.proxy_url)),
+            failed_at=time.time(),
+        )
+        logger.warning("Isolated Antigravity usage fetch failed: %s", cache["error"])
+        return True, False
+    cache.update(data=data, ts=time.time(), error=None, failed_at=0.0)
+    _stale_logged.discard("isolated_antigravity_no_creds")
+    return True, True
+
+
 def _normalize_codex_window(window: dict | None) -> dict | None:
     if not isinstance(window, dict):
         return None
@@ -1716,6 +1797,7 @@ def _provider_usage_snapshot(
     antigravity_5h: dict | None = None,
     isolated_claude: dict | None = None,
     isolated_codex: dict | None = None,
+    isolated_antigravity: dict | None = None,
 ) -> dict:
     """Normalize provider-specific limits into one history/chart contract."""
     providers = {}
@@ -1848,6 +1930,47 @@ def _provider_usage_snapshot(
             "label": _isolated_codex_label(isolated_codex.get("badge"), isolated_codex.get("display_name")),
             "profile_id": isolated_codex.get("profile_id"),
             "windows": isolated_codex_windows,
+        }
+
+    isolated_agy_windows = []
+    for window_id, default_label, default_minutes in (
+        ("five_hour", "5h", 300),
+        ("seven_day", "7d", 10080),
+        ("third_party_five_hour", "3P 5h", 300),
+        ("third_party_seven_day", "3P 7d", 10080),
+    ):
+        window = (isolated_antigravity or {}).get(window_id)
+        if (
+            not isinstance(window, dict)
+            or isinstance(window.get("utilization"), bool)
+            or not isinstance(window.get("utilization"), (int, float))
+        ):
+            continue
+        raw_minutes = window.get("window_minutes")
+        minutes = (
+            raw_minutes
+            if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) and raw_minutes > 0
+            else default_minutes
+        )
+        label = (
+            default_label
+            if window_id.startswith("third_party_") or minutes == default_minutes
+            else _usage_window_label(minutes)
+        )
+        isolated_agy_windows.append({
+            "id": window_id,
+            "label": label,
+            "utilization": window["utilization"],
+            "window_minutes": minutes,
+            "resets_at": window.get("resets_at"),
+        })
+    if isolated_agy_windows:
+        providers["isolated_antigravity"] = {
+            "label": _isolated_antigravity_label(
+                isolated_antigravity.get("badge"), isolated_antigravity.get("display_name")
+            ),
+            "profile_id": isolated_antigravity.get("profile_id"),
+            "windows": isolated_agy_windows,
         }
 
     for provider_id, label, usage in (
@@ -2524,6 +2647,26 @@ async def _get_usage_data(
             codex_cache = _isolated_codex_cache(codex_account)
             isolated_codex_data = _isolated_codex_payload(codex_account, codex_cache)
 
+    agy_account = _dashboard_antigravity_account()
+    isolated_agy_data = None
+    agy_iso_cache: dict = {}
+    if agy_account:
+        agy_iso_cache = _isolated_antigravity_cache(agy_account)
+        if required_provider in ("", "isolated_antigravity") and (force_refresh or (
+            (not agy_iso_cache["data"] or now - agy_iso_cache["ts"] >= _USAGE_CACHE_TTL)
+            and now - agy_iso_cache["failed_at"] >= _USAGE_FAILURE_TTL
+        )):
+            _, fresh = await _refresh_isolated_antigravity_usage(agy_account, agy_iso_cache)
+            if required_provider == "isolated_antigravity" and not fresh:
+                raise RuntimeError(
+                    f"fresh isolated Antigravity usage is unavailable: {agy_iso_cache['error']}"
+                )
+            # A ban or config change while awaiting egress invalidates the selection.
+            agy_account = _dashboard_antigravity_account()
+        if agy_account:
+            agy_iso_cache = _isolated_antigravity_cache(agy_account)
+            isolated_agy_data = _isolated_antigravity_payload(agy_account, agy_iso_cache)
+
     if not claude_disabled:
         anthropic_data = _latest_claude_data(anthropic_data)
     if anthropic_data is not None:
@@ -2568,6 +2711,13 @@ async def _get_usage_data(
         "isolated_codex_error": codex_cache.get("error") if codex_account else None,
         "isolated_codex_configured": codex_account is not None,
         "isolated_codex_label": _isolated_codex_label(codex_account.badge, codex_account.display_name) if codex_account else None,
+        "isolated_antigravity": isolated_agy_data,
+        "isolated_antigravity_error": agy_iso_cache.get("error") if agy_account else None,
+        "isolated_antigravity_configured": agy_account is not None,
+        "isolated_antigravity_label": _isolated_antigravity_label(agy_account.badge, agy_account.display_name) if agy_account else None,
+        "isolated_antigravity_observed_at": (
+            agy_iso_cache.get("ts") if agy_account and agy_iso_cache.get("ts") else None
+        ),
         "codex": codex_data,
         "codex_error": None,
         "grok": grok_data,
@@ -2724,6 +2874,7 @@ async def current_provider_usage(
         usage.get("antigravity_5h"),
         isolated_claude=usage.get("isolated_claude"),
         isolated_codex=usage.get("isolated_codex"),
+        isolated_antigravity=usage.get("isolated_antigravity"),
     )
 
 
@@ -2734,6 +2885,11 @@ def _quota_observation_from_cache() -> dict:
     isolated_codex_data = (
         _isolated_codex_payload(codex_account, _isolated_codex_cache(codex_account))
         if codex_account else None
+    )
+    agy_account = _dashboard_antigravity_account()
+    isolated_agy_data = (
+        _isolated_antigravity_payload(agy_account, _isolated_antigravity_cache(agy_account))
+        if agy_account else None
     )
     observed_at_by_provider = {
         "anthropic": _usage_cache.get("ts"),
@@ -2748,6 +2904,8 @@ def _quota_observation_from_cache() -> dict:
         observed_at_by_provider["isolated_claude"] = isolated_data["fetched_at"]
     if isolated_codex_data and isolated_codex_data["fetched_at"] > 0:
         observed_at_by_provider["isolated_codex"] = isolated_codex_data["fetched_at"]
+    if isolated_agy_data and isolated_agy_data["fetched_at"] > 0:
+        observed_at_by_provider["isolated_antigravity"] = isolated_agy_data["fetched_at"]
     grok_ts = _grok_usage_cache.get("ts")
     if (
         _grok_usage_cache.get("data") is not None
@@ -2767,6 +2925,7 @@ def _quota_observation_from_cache() -> dict:
             None if is_provider_disabled("antigravity") else _antigravity_usage_cache.get("five_hour"),
             isolated_claude=isolated_data,
             isolated_codex=isolated_codex_data,
+            isolated_antigravity=isolated_agy_data,
         ),
         "observed_at_by_provider": observed_at_by_provider,
         "activity_by_provider": {
@@ -3054,6 +3213,28 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
             isolated_codex_data = _isolated_codex_payload(codex_account, codex_cache)
             _stale_logged.discard("isolated_codex_token_snapshot")
 
+    agy_account = _dashboard_antigravity_account()
+    isolated_agy_data = None
+    isolated_agy_error = ""
+    isolated_agy_asked = False
+    isolated_agy_label = ""
+    agy_iso_cache: dict = {}
+    if agy_account:
+        isolated_agy_label = _isolated_antigravity_label(agy_account.badge, agy_account.display_name)
+        agy_iso_cache = _isolated_antigravity_cache(agy_account)
+        agy_fresh = (
+            respect_idle
+            and agy_iso_cache["data"]
+            and agy_iso_cache["ts"] > agy_iso_cache.get("persisted_ts", 0.0)
+        )
+        if not agy_fresh and (not respect_idle or (
+            now - agy_iso_cache["ts"] >= _USAGE_CACHE_TTL and now - agy_iso_cache["failed_at"] >= _USAGE_FAILURE_TTL
+        )):
+            isolated_agy_asked, agy_fresh = await _refresh_isolated_antigravity_usage(agy_account, agy_iso_cache)
+            isolated_agy_error = agy_iso_cache["error"] or ""
+        if agy_fresh and agy_account == _dashboard_antigravity_account():
+            isolated_agy_data = _isolated_antigravity_payload(agy_account, agy_iso_cache)
+
     # В историю идут ТОЛЬКО свежие ответы. Подстановка кеша (как было раньше)
     # штампует последнее известное значение новым временем — рисует ровную
     # линию там, где провайдер на самом деле молчал.
@@ -3065,6 +3246,7 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
         anthropic_data, codex_data, grok_data,
         isolated_claude=isolated_data,
         isolated_codex=isolated_codex_data,
+        isolated_antigravity=isolated_agy_data,
     )
     # Спросили, но не ответил → явная метка. Без неё «молчит» неотличимо от
     # «не настроен»: в обоих случаях ключа провайдера просто нет.
@@ -3072,6 +3254,7 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
         ("anthropic", "Claude", claude_asked, anthropic_data, anthropic_error),
         ("isolated_claude", isolated_label, isolated_asked, isolated_data, isolated_error),
         ("isolated_codex", isolated_codex_label, isolated_codex_asked, isolated_codex_data, isolated_codex_error),
+        ("isolated_antigravity", isolated_agy_label, isolated_agy_asked, isolated_agy_data, isolated_agy_error),
         ("codex", "Codex", codex_asked, codex_data, codex_error),
         ("grok", "Grok", grok_asked, grok_data, grok_error),
     ):
@@ -3081,6 +3264,8 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
                 profile_extra = {"profile_id": account.account_id}
             elif provider_id == "isolated_codex" and codex_account:
                 profile_extra = {"profile_id": codex_account.account_id}
+            elif provider_id == "isolated_antigravity" and agy_account:
+                profile_extra = {"profile_id": agy_account.account_id}
             providers[provider_id] = {
                 "label": label,
                 "windows": [],
@@ -3119,6 +3304,8 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
         cache["persisted_ts"] = isolated_data["fetched_at"]
     if isolated_codex_data:
         codex_cache["persisted_ts"] = isolated_codex_data["fetched_at"]
+    if isolated_agy_data:
+        agy_iso_cache["persisted_ts"] = isolated_agy_data["fetched_at"]
 
 
 async def _usage_snapshot_loop():
@@ -3151,11 +3338,11 @@ async def usage_history(hours: int = 24, step_minutes: int = 0, until: str = "")
     return await asyncio.to_thread(usage_history_data, hours, step_minutes, until)
 
 
-def _normalize_isolated_history(providers: dict, account, codex_account=None) -> None:
+def _normalize_isolated_history(providers: dict, account, codex_account=None, agy_account=None) -> None:
     if account:
         legacy = account.account_id.replace("-", "_")
         if legacy in providers and legacy not in {
-            "isolated_claude", "isolated_codex", "anthropic", "anthropic_fable", "codex",
+            "isolated_claude", "isolated_codex", "isolated_antigravity", "anthropic", "anthropic_fable", "codex",
             "codex_spark", "grok", "antigravity_gemini", "antigravity_3p", "antigravity_argon",
         }:
             providers.setdefault("isolated_claude", providers.pop(legacy))
@@ -3172,6 +3359,13 @@ def _normalize_isolated_history(providers: dict, account, codex_account=None) ->
                 del providers["isolated_codex"]
             else:
                 codex_obs["label"] = _isolated_codex_label(codex_account.badge, codex_account.display_name)
+    if agy_account:
+        agy_obs = providers.get("isolated_antigravity")
+        if isinstance(agy_obs, dict):
+            if agy_obs.get("profile_id") not in (None, agy_account.account_id):
+                del providers["isolated_antigravity"]
+            else:
+                agy_obs["label"] = _isolated_antigravity_label(agy_account.badge, agy_account.display_name)
 
 
 def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
@@ -3207,8 +3401,9 @@ def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
         rows = [row for row in rows if cut is None or row["ts"] < cut] + fine
     account = _dashboard_claude_account()
     codex_account = _dashboard_codex_account()
+    agy_account = _dashboard_antigravity_account()
     for row in rows:
-        _normalize_isolated_history(row.get("providers") or {}, account, codex_account)
+        _normalize_isolated_history(row.get("providers") or {}, account, codex_account, agy_account)
     return {"step_minutes": step, "rows": rows, "oldest_ts": usage_history_oldest_ts()}
 
 

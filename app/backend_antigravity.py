@@ -574,6 +574,246 @@ def normalize_antigravity_five_hour_quota(raw: object) -> dict:
     return windows
 
 
+def _isolated_agy_window_entry(bucket: object, default_minutes: int) -> dict | None:
+    if not isinstance(bucket, dict):
+        return None
+    fraction = bucket.get("remaining_fraction")
+    if (
+        isinstance(fraction, bool)
+        or not isinstance(fraction, (int, float))
+        or not math.isfinite(fraction)
+        or not 0 <= fraction <= 1
+    ):
+        return None
+    reset = bucket.get("reset_time")
+    if reset is not None:
+        if not isinstance(reset, str):
+            return None
+        try:
+            if datetime.fromisoformat(reset.replace("Z", "+00:00")).tzinfo is None:
+                return None
+        except ValueError:
+            return None
+    used = max(0.0, min(100.0, (1.0 - float(fraction)) * 100.0))
+    utilization = round(used, 2)
+    return {
+        "utilization": int(utilization) if float(utilization).is_integer() else utilization,
+        "window_minutes": default_minutes,
+        "resets_at": reset,
+        "remaining_fraction": float(fraction),
+    }
+
+
+def _isolated_agy_window_minutes(window_raw: object) -> tuple[str | None, int | None]:
+    label = str(window_raw or "").strip().lower()
+    if label in {"5h", "short", "5_hour", "five_hour"}:
+        return "five_hour", 300
+    if label in {"weekly", "7d", "7_day", "seven_day"}:
+        return "seven_day", 10080
+    if label in {"daily", "24h", "1d"}:
+        return "five_hour", 1440
+    return None, None
+
+
+def normalize_isolated_antigravity_quota(raw: object) -> dict | None:
+    """Normalize an isolated Antigravity `/quota` JSON payload into dashboard windows.
+
+    Supports full Gemini/3P payloads (`gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly`)
+    as well as partial or Hydrogen-only tier responses (e.g. a single `gemini-4-hydrogen`
+    bucket or a single `5h`/`7d`/`24h` window). Returns None when no valid windows exist.
+    """
+    if not isinstance(raw, dict) or raw.get("status") != "SUCCESS":
+        return None
+    weekly = normalize_antigravity_quota(raw)
+    short = normalize_antigravity_five_hour_quota(raw)
+
+    five_hour = _isolated_agy_window_entry(short.get("gemini-5h"), 300)
+    seven_day = _isolated_agy_window_entry(weekly.get("gemini-weekly"), 10080)
+    tp_five_hour = _isolated_agy_window_entry(short.get("3p-5h"), 300)
+    tp_seven_day = _isolated_agy_window_entry(weekly.get("3p-weekly"), 10080)
+
+    # Fallback for Hydrogen-only / model-scoped / free-tier Antigravity accounts whose
+    # `/quota` groups do not expose canonical `gemini-5h` / `gemini-weekly` IDs.
+    command = raw.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if isinstance(groups, list) and (five_hour is None or seven_day is None):
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            group_hint = f"{group.get('id', '')} {group.get('label', '')}".lower()
+            buckets = group.get("buckets")
+            if not isinstance(buckets, list):
+                continue
+            for bucket in buckets:
+                if not isinstance(bucket, dict):
+                    continue
+                bid = str(bucket.get("id") or "").lower()
+                models_list = bucket.get("models")
+                model_hint = " ".join(str(m).lower() for m in models_list) if isinstance(models_list, list) else ""
+                combined_hint = f"{bid} {group_hint} {model_hint}"
+                is_third_party = ("3p" in bid or "claude" in combined_hint or "anthropic" in combined_hint)
+                is_gemini_like = (
+                    not is_third_party
+                    and any(tok in combined_hint for tok in ("gemini", "hydrogen", "neon", "flash", "pro"))
+                )
+                slot, minutes = _isolated_agy_window_minutes(bucket.get("window"))
+                if slot is None or minutes is None:
+                    if "weekly" in bid or "7d" in bid:
+                        slot, minutes = "seven_day", 10080
+                    elif "5h" in bid:
+                        slot, minutes = "five_hour", 300
+                    elif "daily" in bid or "24h" in bid:
+                        slot, minutes = "five_hour", 1440
+                    elif is_gemini_like:
+                        # Single-bucket Hydrogen/tier responses without an explicit window tag.
+                        slot, minutes = "five_hour", 300
+                    else:
+                        continue
+                entry = _isolated_agy_window_entry(bucket, minutes)
+                if entry is None:
+                    continue
+                if is_gemini_like:
+                    if slot == "five_hour" and five_hour is None:
+                        five_hour = entry
+                    elif slot == "seven_day" and seven_day is None:
+                        seven_day = entry
+                elif is_third_party:
+                    if slot == "five_hour" and tp_five_hour is None:
+                        tp_five_hour = entry
+                    elif slot == "seven_day" and tp_seven_day is None:
+                        tp_seven_day = entry
+
+    if not any((five_hour, seven_day, tp_five_hour, tp_seven_day)):
+        return None
+    out: dict[str, object] = {
+        "five_hour": five_hour,
+        "seven_day": seven_day,
+    }
+    if tp_five_hour is not None:
+        out["third_party_five_hour"] = tp_five_hour
+    if tp_seven_day is not None:
+        out["third_party_seven_day"] = tp_seven_day
+    return out
+
+
+async def _run_isolated_antigravity_quota_probe(account, probe_home: Path) -> dict:
+    from app.provider_accounts import ProviderAccountError, resolve_account_proxy_url
+    from app.provider_safety import (
+        EgressSafetyError,
+        build_isolated_antigravity_env,
+        verify_provider_egress,
+    )
+
+    account_id = account.account_id
+    try:
+        proxy = resolve_account_proxy_url(account)
+    except ProviderAccountError as exc:
+        raise EgressSafetyError(f"account:{account_id}: {exc}") from exc
+    if not proxy:
+        raise EgressSafetyError(
+            f"account:{account_id}: residential proxy is required but not configured"
+        )
+    from dataclasses import replace as dc_replace
+    probe_account = dc_replace(account, auth_home=str(probe_home))
+    env = build_isolated_antigravity_env(probe_account)
+    env.update({
+        "HOME": str(probe_home),
+        "XDG_CONFIG_HOME": str(probe_home / ".config"),
+        "XDG_CACHE_HOME": str(probe_home / ".cache"),
+        "XDG_DATA_HOME": str(probe_home / ".local/share"),
+        "GEMINI_HOME": str(probe_home / ".gemini"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "BROWSER": "/usr/bin/true",
+        "AGY_ACP_FORCE_FILE_STORAGE": "1",
+    })
+    await verify_provider_egress(
+        "antigravity",
+        account_id=account_id,
+        env=env,
+        proxy_url=proxy,
+        require_residential_proxy=True,
+    )
+    acp_token = probe_home / ".gemini/antigravity-acp/antigravity-oauth-token"
+    cli_token = probe_home / TOKEN_RELATIVE_PATH
+    if not acp_token.is_file() or cli_token.resolve() != acp_token.resolve():
+        raise RuntimeError("Isolated Antigravity quota requires the shared CLI/ACP token store")
+    agy_bin = _resolve_antigravity_bin(env)
+    proc = await asyncio.create_subprocess_exec(
+        agy_bin, "--print", "/quota", "--output-format", "json",
+        cwd=str(probe_home), env=env, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+    if len(output) > 1024 * 1024:
+        raise RuntimeError("Isolated Antigravity quota report exceeds size limit")
+    if proc.returncode and not output.strip():
+        raise RuntimeError("Isolated Antigravity quota command returned no report")
+    raw = json.loads(output)
+    if _is_account_disabled_payload(raw):
+        _trip_antigravity_circuit_breaker(
+            "Isolated Antigravity quota confirmed account-disabled/Terms-of-Service refusal",
+            account_id=account_id,
+        )
+        raise RuntimeError("Isolated Antigravity account disabled")
+    if proc.returncode:
+        raise RuntimeError("Isolated Antigravity quota command failed")
+    normalized = normalize_isolated_antigravity_quota(raw)
+    if not normalized:
+        raise ValueError("Isolated Antigravity quota report contains no recognized windows")
+    return normalized
+
+
+async def probe_isolated_antigravity_quota(account) -> dict | None:
+    """Read-only quota probe for one isolated Antigravity account via a 0700 temp copy.
+
+    Never reads personal Antigravity credentials, never mutates `account.auth_home`,
+    never touches `.orchestra-acp.lock`, and routes strictly through `account.proxy_url`.
+    """
+    from app.provider_accounts import is_provider_account_disabled
+    from app.provider_safety import ProviderDisabledError
+
+    if (
+        account is None
+        or account.provider != "antigravity"
+        or not account.allow_dashboard
+        or account.disabled
+        or is_provider_account_disabled(account.account_id)
+    ):
+        raise ProviderDisabledError(
+            f"Isolated Antigravity account is not configured or disabled"
+        )
+    home = Path(account.auth_home).expanduser().resolve()
+    if not home.is_dir() or not _has_cached_credentials(home):
+        return None
+    acp_token = home / ".gemini/antigravity-acp/antigravity-oauth-token"
+    cli_token = home / TOKEN_RELATIVE_PATH
+    if not acp_token.is_file() or not cli_token.exists():
+        return None
+    if cli_token.resolve() != acp_token.resolve():
+        raise RuntimeError("Isolated Antigravity quota requires the shared CLI/ACP token store")
+    with tempfile.TemporaryDirectory(prefix="orch-agy-iso-quota-") as tmp_name:
+        isolated_home = Path(tmp_name)
+        _prepare_isolated_quota_home(home, isolated_home)
+        return await _run_isolated_antigravity_quota_probe(account, isolated_home)
+
+
 def supported_version(value: str) -> bool:
     match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", value)
     return bool(match and tuple(map(int, match.groups())) >= (1, 1, 12))
