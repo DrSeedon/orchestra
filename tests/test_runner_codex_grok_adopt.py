@@ -24,6 +24,7 @@ import stat
 import sys
 import textwrap
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -748,6 +749,19 @@ def test_feature_flag_runner_runtime_enabled_defaults_off_and_parses_csv(
 async def test_chaos_6a_codex_abrupt_crash_reattach_steer_ack_and_recycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    await _run_codex_crash_and_adopt(tmp_path, monkeypatch, reader_first=False)
+
+
+@pytest.mark.asyncio
+async def test_codex_reader_cancelled_before_listener_preserves_adoption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _run_codex_crash_and_adopt(tmp_path, monkeypatch, reader_first=True)
+
+
+async def _run_codex_crash_and_adopt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reader_first: bool
+) -> None:
     db_path = _init_isolated_db(tmp_path, monkeypatch)
     _patch_provider_safety_offline(monkeypatch, tmp_path)
     gate_dir = _setup_fake_codex(tmp_path, monkeypatch, scenario="chaos_6a")
@@ -802,6 +816,26 @@ async def test_chaos_6a_codex_abrupt_crash_reattach_steer_ack_and_recycle(
         assert session_a._backend.survives_restart(target="web") is True
 
         # Simulate abrupt web A crash: cancel local tasks & close shared RunnerClient WITHOUT killing RunnerDaemon!
+        backend = session_a._backend
+        remote = backend._remote_proc
+        monkeypatch.setattr(backend, "disconnect", AsyncMock(wraps=backend.disconnect))
+        monkeypatch.setattr(backend, "interrupt", AsyncMock(wraps=backend.interrupt))
+        monkeypatch.setattr(remote, "kill", AsyncMock(wraps=remote.kill))
+        if reader_first:
+            # Finish local reader cleanup while events() is still consuming the queue.
+            # Cancellation must not publish EOF or a synthetic process exit.
+            await _wait_for_condition(
+                lambda: any(row["content"] == "Initial plan before crash"
+                            for row in db.get_logs(sid, limit=100)),
+                desc="Codex listener waiting for downtime events",
+            )
+            enqueue = MagicMock(wraps=backend._notifications.put_nowait)
+            monkeypatch.setattr(backend._notifications, "put_nowait", enqueue)
+            backend._reader_task.cancel()
+            await asyncio.wait_for(backend._reader_task, timeout=2)
+            enqueue.assert_not_called()
+            assert not backend._stdout_closed
+            assert not session_a._listen_task.done()
         if session_a._listen_task is not None:
             session_a._listen_task.cancel()
         if session_a._backend._reader_task is not None:
@@ -813,6 +847,16 @@ async def test_chaos_6a_codex_abrupt_crash_reattach_steer_ack_and_recycle(
             return_exceptions=True,
         )
         await close_shared_runner_client()
+        backend.disconnect.assert_not_called()
+        backend.interrupt.assert_not_called()
+        remote.kill.assert_not_called()
+        assert session_a.status == AgentStatus.RUNNING
+        assert session_a._backend is backend
+        assert daemon.procs._procs[old_proc_id].state == "running"
+        att_after = db.runtime_attachment_get(sid)
+        assert att_after is not None
+        assert att_after["turn_ref"] == att_before["turn_ref"]
+        assert att_after["payload"]["proc_id"] == old_proc_id
         # Keep DB status='running' just like a SIGKILL web crash.
         with db._conn(db_path) as c:
             c.execute("UPDATE sessions SET status='running' WHERE id=?", (sid,))

@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** web shutdown cancelling runner-hosted Codex turns before the next
+  web process could reattach to them (V-1506).
+
 - **Added** case-insensitive search with line context and optional regex in the
   archived tool-output readers (V-1492).
 

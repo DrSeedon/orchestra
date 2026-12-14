@@ -260,6 +260,62 @@ async def test_idle_codex_retires_stale_transport_and_next_input_starts_turn(ses
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream_end", ["exited", "transport_error"])
+async def test_codex_abnormal_stream_end_clears_native_turn(session, stream_end):
+    backend = session._backend
+    backend._active_turn_id = "stale"
+    del backend.disconnect  # Use the real disconnect/finalizer instead of the fixture mock.
+    backend._proc.terminate = MagicMock()
+    backend._proc.wait = AsyncMock(return_value=1)
+    if stream_end == "exited":
+        backend._proc.returncode = 1  # events() sees a dead child before iteration
+    else:
+        backend._notifications.get = AsyncMock(side_effect=ConnectionResetError("lost stream"))
+    session.status = AgentStatus.RUNNING
+
+    await session._turn_event_loop()
+
+    assert backend._proc is None
+    assert backend.active_turn_id is None
+    assert session.status == AgentStatus.IDLE and session._backend is None
+    session._turns.report_abnormal_end.assert_called_once_with("event stream ended without turn end")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_codex_listener_never_disposes_the_backend(session):
+    backend = session._backend
+    backend._active_turn_id = "live"
+    backend._notifications.get = AsyncMock(side_effect=asyncio.CancelledError)
+    session.status = AgentStatus.RUNNING
+
+    await session._turn_event_loop()
+
+    backend.disconnect.assert_not_called()
+    assert session._backend is backend and backend.active_turn_id == "live"
+    session._turns.report_abnormal_end.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_superseded_codex_listener_keeps_new_turn_on_same_backend(session):
+    backend = session._backend
+    backend._active_turn_id = "old"
+    session.status = AgentStatus.RUNNING
+
+    async def next_notification():
+        session._turns.bump_turn_gen()
+        backend._active_turn_id = "new"
+        raise ConnectionResetError("old stream ended")
+
+    backend._notifications.get = next_notification
+    await session._turn_event_loop()
+
+    backend.disconnect.assert_not_called()
+    assert session.status == AgentStatus.RUNNING and session._backend is backend
+    assert backend.active_turn_id == "new"
+    session._turns.report_abnormal_end.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_escalation_keeps_claim_through_real_manager_and_session(session, monkeypatch):
     manager = SessionManager()
     manager.sessions[session.id] = session

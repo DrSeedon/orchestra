@@ -310,6 +310,7 @@ def _handoff_blocked_result(prepared) -> dict:
 from app.restart_drain import (
     DrainingRefused,
     admit_execution,
+    backend_survives,
     is_draining as _is_draining,
     notify_drain_settled,
     park_execution,
@@ -3694,18 +3695,17 @@ class AgentSession:
             if close is not None:
                 await close()
             self._ended_listener = (asyncio.current_task(), my_gen)
-            was_detached = bool(getattr(self._backend, "_detached", False) or getattr(backend, "_detached", False))
-            if was_detached:
+            # Abrupt web shutdown can cancel the listener before detach(). A live
+            # runner turn still owns RUNNING and its attachment until adoption.
+            preserve_turn = (
+                bool(getattr(self._backend, "_detached", False) or getattr(backend, "_detached", False))
+                or (cancelled and self.backend_type == "codex" and self._backend is backend
+                    and backend_survives(self))
+            )
+            if preserve_turn:
                 self._detached_listener = asyncio.current_task()
-            if self.status == AgentStatus.RUNNING and self._turn_gen != my_gen:
-                # A mailbox/steer continuation already started the next turn while this
-                # listener was finishing the previous one; RUNNING belongs to that turn.
-                pass
-            elif was_detached:
-                # Backend detached cleanly for a web restart; leave runtime_attachments intact
-                # and avoid emitting a fake abnormal-end report or flushing pending messages.
-                pass
-            elif self.status == AgentStatus.RUNNING:
+            elif self.status == AgentStatus.RUNNING and self._turn_gen == my_gen:
+                # A mailbox/steer continuation can already own RUNNING for the next turn.
                 if continuing and not cancelled and not self._manually_interrupted:
                     self.status = AgentStatus.IDLE
                     self._persist()
@@ -3720,7 +3720,8 @@ class AgentSession:
                 else:
                     self.status = AgentStatus.IDLE
                     self._persist()
-                    if self._backend is backend and self._has_stale_codex_turn():
+                    if (not cancelled and self._turn_gen == my_gen
+                            and self._backend is backend and self._has_stale_codex_turn()):
                         await self._discard_stale_codex_backend()
                     if not cancelled and self._turn_gen == my_gen:
                         self._turns.report_abnormal_end("event stream ended without turn end")
@@ -3730,7 +3731,7 @@ class AgentSession:
                         else:
                             self._hibernate.schedule()
             reattached_ref = getattr(self, "_reattached_turn_ref", "")
-            if not cancelled and not was_detached and reattached_ref and self._turn_gen == my_gen:
+            if not cancelled and not preserve_turn and reattached_ref and self._turn_gen == my_gen:
                 self._reattached_turn_ref = ""
                 try:
                     from app.db import runtime_attachment_delete, runtime_attachment_get
@@ -3740,7 +3741,7 @@ class AgentSession:
                         runtime_attachment_delete(self.id, turn_ref=reattached_ref)
                 except Exception as exc:
                     logger.warning("[%s] reattached turn attachment cleanup failed: %s", self.name, exc)
-            if not self._compacting and not was_detached:
+            if not self._compacting and not preserve_turn:
                 self._wake_durable_message_deliveries()
 
     async def _send_turn_guard_hint(self, send_hint, message: str, backend, turn_gen: int) -> None:
@@ -6570,8 +6571,6 @@ class AgentSession:
         backend = self._backend
         if backend is None:
             return False
-        from app.restart_drain import backend_survives
-
         detach_fn = getattr(backend, "detach", None)
         already_detached = bool(getattr(backend, "_detached", False))
         if not callable(detach_fn) or (not already_detached and not backend_survives(self, target="web")):
