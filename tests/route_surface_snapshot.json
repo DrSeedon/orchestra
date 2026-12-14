@@ -883,6 +883,12 @@
   ]
  ],
  [
+  "/api/usage/hub",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/usage/hub-pool",
   [
    "GET"

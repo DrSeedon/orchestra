@@ -2227,6 +2227,15 @@ async def refresh_antigravity_quota():
     }
 
 
+@router.get("/api/usage/hub")
+async def get_usage_hub():
+    if not is_owner_mode():
+        raise HTTPException(status_code=404, detail="not found")
+    from app.hub_usage import get_hub_usage
+
+    return await get_hub_usage()
+
+
 @router.get("/api/usage/hub-pool")
 async def get_usage_hub_pool():
     """Remaining capacity of the hub hub pool (redacted; see app/hub_pool.py)."""

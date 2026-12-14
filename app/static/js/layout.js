@@ -35,11 +35,13 @@
         }
     }
 
+    let selectQuotaTab;
     function showPanel(name) {
         closeMenus();
         window.QuotaPanel?.closePopover?.();
         document.getElementById('usage-popover')?.remove();
         const previous = body.dataset.mobilePanel;
+        if (previous === 'mobile-quotas') selectQuotaTab?.('quotas');
         toggleMobileInfoPanel(Boolean(name), name);
         document.querySelector('.chat-column').inert = Boolean(name);
         document.getElementById('top-strip').inert = Boolean(name);
@@ -119,6 +121,9 @@
     }
 
     function init() {
+        const tabs = document.querySelector('#mobile-quotas .usage-view-tabs');
+        if (tabs) selectQuotaTab = _initUsageTabs(tabs, document.getElementById('usage-bar'),
+            document.getElementById('mobile-hub-usage'));
         syncLayout();
         mobile.addEventListener('change', syncLayout);
         window.visualViewport?.addEventListener('resize', fitKeyboard);

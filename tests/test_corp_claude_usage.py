@@ -561,6 +561,9 @@ def test_corp_chip_hidden_when_unconfigured_and_gate_chip_positioned_after_corp(
     try:
         _mock_usage(page)
         _goto_dashboard(page, "ru")
+        # DOMContentLoaded can precede both async usage responses. Check the
+        # order and the negative assertions below only after the bar has rendered.
+        expect(page.locator('#usage-bar [data-usage-compact-provider="codex"]')).to_be_visible()
         order = page.evaluate(
             """() => [...document.querySelectorAll('#usage-bar [data-usage-compact-provider]')]
                 .map(el => el.dataset.usageCompactProvider)"""
@@ -580,6 +583,7 @@ def test_corp_chip_hidden_when_unconfigured_and_gate_chip_positioned_after_corp(
             history_rows=[],
         )
         _goto_dashboard(page2, "ru")
+        expect(page2.locator('#usage-bar [data-usage-compact-provider="codex"]')).to_be_visible()
         expect(page2.locator('#usage-bar [data-usage-compact-provider="corp-claude"]')).to_have_count(0)
         expect(page2.locator('#usage-bar [data-usage-compact-provider="openrouter"]')).to_have_count(0)
     finally:

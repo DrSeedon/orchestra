@@ -16,6 +16,7 @@ const _analyticsPeriods = {
 
 const _analyticsViews = {
     overview: T('Pools & costs'),
+    hub: T('Hub'),
     speeds: T('Model speed'),
     agents: T('Agents'),
     efficiency: T('Efficiency'),
@@ -48,6 +49,7 @@ function openAnalyticsModal() {
     if (!modal) return;
     modal.classList.remove('hidden');
     modal.classList.add('flex');
+    _analyticsPayload = null;
     _analyticsRenderControls();
     document.addEventListener('keydown', _analyticsEscHandler);
     // старт загрузки заранее, параллельно запросу данных; отказ покажет _analyticsRenderChart
@@ -101,9 +103,13 @@ function _analyticsRenderControls() {
         ).join('');
         views.querySelectorAll('[data-analytics-view]').forEach(button => {
             button.addEventListener('click', () => {
+                if (_analyticsView === button.dataset.analyticsView) return;
+                const wasHub = _analyticsView === 'hub';
                 _analyticsView = button.dataset.analyticsView;
                 _analyticsRenderControls();
-                _analyticsRender();
+                views.querySelector('[aria-selected="true"]').focus({preventScroll: true});
+                if (_analyticsView === 'hub' || (wasHub && !_analyticsPayload)) _analyticsLoad();
+                else _analyticsRender();
             });
         });
     }
@@ -114,9 +120,11 @@ async function _analyticsLoad() {
     const body = document.getElementById('analytics-body');
     if (!body) return;
     _analyticsDestroyChart();
+    const requestVersion = ++_analyticsRequestVersion;
+    if (_analyticsView === 'hub') return _loadHubUsagePanel(body);
+    _analyticsPayload = null;
     body.innerHTML = '<div class="analytics-state"><span class="analytics-loader"></span>' + T('Collecting unified snapshot…') + '</div>';
     const days = _analyticsPeriods[_analyticsPeriod].days;
-    const requestVersion = ++_analyticsRequestVersion;
     try {
         const payload = await api(`/api/usage/analytics?days=${days}`, { timeoutMs: 15000 });
         if (requestVersion !== _analyticsRequestVersion) return;

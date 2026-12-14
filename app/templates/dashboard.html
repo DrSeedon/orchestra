@@ -36,9 +36,11 @@
     <section id="mobile-quotas" aria-labelledby="mobile-quotas-title">
         <div class="mobile-panel-head">
             <strong id="mobile-quotas-title" data-i18n>Usage &amp; Limits</strong>
+            <div class="usage-view-tabs"></div>
             <button type="button" class="mobile-close" data-close-panel aria-label="Close" data-i18n-aria-label>✕</button>
         </div>
         <div id="usage-bar"></div>
+        <div id="mobile-hub-usage" data-worker-src="{{ g.asset('js/hub-usage-worker.js') }}" hidden></div>
     </section>
     <header id="top-strip" class="top-strip">
         <button id="sidebar-toggle" class="strip-btn" type="button" aria-controls="orch-sidebar" aria-expanded="true" title="Toggle sidebar" aria-label="Toggle sidebar" data-i18n-title data-i18n-aria-label>☰</button>

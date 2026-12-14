@@ -3990,3 +3990,57 @@ a.sf-file-name-link:focus-visible {
     .chat-composer:has(#chat-input:disabled) #attach-btn { opacity: .5; pointer-events: none; }
     .chat-composer .voice-draft { flex-wrap: wrap; }
 }
+
+/* V-1504. Only the overview and the mobile sheet switch views. */
+.usage-view-tabs {
+    display: flex; width: fit-content; flex: none; padding: 3px; gap: 2px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+}
+#usage-popover .usage-view-tabs { margin-bottom: 12px; }
+.usage-view-tabs button, #mobile-quotas .usage-view-tabs button {
+    font: 600 12px/1 var(--font-sans); color: var(--ink-muted);
+    border-radius: 7px; padding: 8px 14px; cursor: pointer;
+}
+.usage-view-tabs button[aria-selected="true"], #mobile-quotas .usage-view-tabs button[aria-selected="true"] {
+    background: var(--surface-3); color: var(--ink-strong);
+}
+#mobile-quotas #usage-bar[hidden] { display: none !important; }
+#mobile-hub-usage { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px; }
+#mobile-quotas .usage-view-tabs button { height: 40px; padding: 0 10px; }
+#analytics-modal:has([data-analytics-view="hub"][aria-selected="true"]) :is(#analytics-periods, #analytics-quality) {
+    visibility: hidden;
+}
+.hub-usage {
+    display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
+    color: var(--ink-muted); font: 12px/1.45 var(--font-sans); font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.hub-kpis, .hub-grid { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.hub-card, .hub-kpi {
+    background: var(--surface); padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
+}
+.hub-usage h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink-strong); }
+.hub-kpi strong { font-size: 20px; color: var(--ink-strong); margin-right: 6px; }
+.hub-rank { margin-top: 7px; }
+.hub-rank > div:first-child { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.hub-rank span { margin-right: auto; color: var(--ink-body); }
+.hub-usage b { font-weight: 600; color: var(--ink); }
+.hub-meter { background: var(--surface-3); border-radius: 4px; height: 4px; }
+.hub-meter i { display: block; height: 100%; background: var(--accent-alt); border-radius: inherit; }
+.hub-rank .hub-meter { margin-top: 3px; }
+.hub-slot { margin-top: 6px; padding: 5px 8px; background: var(--bg); border-radius: 6px; }
+.hub-active { box-shadow: inset 3px 0 var(--provider-hub); background: color-mix(in srgb, var(--provider-hub) 8%, var(--bg)); }
+.hub-slot-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.hub-slot-title span { font-size: 11px; color: var(--provider-hub); }
+.hub-slot-title small { font-size: 11px; border-radius: 4px; padding: 1px 5px; background: var(--surface-2); }
+.hub-warning { color: var(--warn); }
+.hub-window {
+    margin-top: 3px; display: grid; align-items: center; gap: 6px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) 44px 85px;
+}
+.hub-window b, .hub-window span:last-child { text-align: right; }
+@media (max-width: 768px) {
+    .hub-grid { grid-template-columns: minmax(0, 1fr); }
+    .hub-kpi { padding: 8px; font-size: 11px; }
+    .hub-kpi strong { display: block; font-size: 18px; }
+}

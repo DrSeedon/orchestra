@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 
 import pytest
 
@@ -37,6 +38,14 @@ def _stable_worker_quota():
     # Override the global telemetry stub: these tests exercise real admission with a fake relay.
     pass
 
+
+@pytest.fixture(autouse=True)
+def _isolate_hub_env(monkeypatch):
+    # The merge gate inherits the service environment. A direct relay URL would
+    # bypass the fake SSH transport even when the test supplies a fake HubSsh.
+    for key in list(os.environ):
+        if key.startswith(("hub_", "ORCHESTRA_HUB_", "HUB_RELAY")):
+            monkeypatch.delenv(key, raising=False)
 
 
 class _FakeHub:
@@ -219,12 +228,13 @@ def test_inactive_credentials_do_not_hide_an_account_with_headroom(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_session_preflight_refuses_new_turn_on_exhausted_hub_pool(monkeypatch):
+    from app.models import HUB_SOL_MODEL
     from app.session import AgentSession
     from app.quota_gate import QuotaGateError
 
     _pool(monkeypatch, [_account()], [_account(100, 20)])
     session = AgentSession(id="worker-id", name="worker", scope="/s", cwd="/s",
-                           model="hub-gpt-6.1-sol", backend_type="hub")
+                           model=HUB_SOL_MODEL, backend_type="hub")
     with pytest.raises(QuotaGateError, match="model='hubsol'"):
         await session.preflight_delivery_admission()
     assert _FakeHub.calls == 1

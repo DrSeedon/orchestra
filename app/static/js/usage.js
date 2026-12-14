@@ -800,16 +800,18 @@ function renderUsageBar() {
                     tip.innerHTML = `<div id="usage-sparkline-slot">
                         <section data-usage-provider="${focusSection}" class="usage-provider-focused">${charts}</section>
                     </div>`;
+                } else if (!focusProvider) {
+                    tip.innerHTML = '<div class="usage-view-tabs"></div>'
+                        + `<div>${h}</div><div hidden></div>`;
+                    _initUsageTabs(...tip.children);
                 } else {
                     tip.innerHTML = h;
-                    if (focusProvider) {
-                        _focusUsagePopover(tip, focusProvider);
-                        const focused = tip.querySelector(`[data-usage-provider="${focusSection}"]`);
-                        if (focused) {
-                            focused.classList.add('usage-provider-focused');
-                            const panel = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
-                            if (panel) focused.insertAdjacentHTML('beforeend', panel);
-                        }
+                    _focusUsagePopover(tip, focusProvider);
+                    const focused = tip.querySelector(`[data-usage-provider="${focusSection}"]`);
+                    if (focused) {
+                        focused.classList.add('usage-provider-focused');
+                        const panel = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
+                        if (panel) focused.insertAdjacentHTML('beforeend', panel);
                     }
                 }
                 const rect = anchorEl.getBoundingClientRect();
@@ -823,7 +825,7 @@ function renderUsageBar() {
                 tip.addEventListener('click', (event) => event.stopPropagation());
             }, delay);
         };
-        // Programmatic overview of every provider (no UI entry: chips own their popovers).
+        // The freshness label opens the overview. Provider chips retain their focused charts.
         window.openUsageOverview = () => {
             hideTip();
             document.getElementById('usage-popover')?.remove();
@@ -831,6 +833,18 @@ function renderUsageBar() {
             focusProvider = '';
             showTip(bar, 0);
         };
+        const freshness = bar.querySelector('#usage-freshness');
+        if (freshness && !window.matchMedia('(max-width: 768px)').matches) {
+            freshness.setAttribute('role', 'button');
+            freshness.tabIndex = 0;
+            freshness.title = T('Usage & Limits');
+            freshness.addEventListener('keydown', event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    window.openUsageOverview();
+                }
+            });
+        }
         // Every provider chip opens the same rich popover, focused on that provider.
         bar.querySelectorAll('[data-usage-compact-provider]').forEach((chip) => {
             chip.setAttribute('role', 'button');
@@ -1410,6 +1424,10 @@ function initUsageBar() {
     if (bar) {
         bar.addEventListener('click', (event) => {
             if (event.target.closest('[data-usage-compact-provider]')) return;
+            if (event.target.closest('#usage-freshness') && !window.matchMedia('(max-width: 768px)').matches) {
+                window.openUsageOverview?.();
+                return;
+            }
             if (_usageFetchPromise) return;
             if (Date.now() - _usageLastFetchStartedAt < _USAGE_CLICK_DEBOUNCE_MS) return;
             fetchUsage({manual: true});
@@ -1428,5 +1446,129 @@ function initUsageBar() {
     setInterval(fetchUsage, _USAGE_REFRESH_INTERVAL_MS);
     _usageCountdownInterval = setInterval(() => {
         if (_usageData) renderUsageBar();
+        document.querySelectorAll('.hub-usage time').forEach(node => {
+            const remaining = _formatShortCountdown(node.dateTime);
+            if (remaining) node.textContent = remaining;
+            else node.parentElement.hidden = true;
+        });
     }, 60000);
+}
+
+// Both the overview and the mobile sheet keep their original quota nodes and handlers.
+function _initUsageTabs(tabs, quotas, hub) {
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', T('Usage & Limits'));
+    tabs.innerHTML = `<button role="tab" type="button" data-usage-view="quotas">${T('Quotas')}</button>
+        <button role="tab" type="button" data-usage-view="hub">${T('Hub')}</button>`;
+    const buttons = [...tabs.children];
+    const select = view => {
+        for (const button of buttons) {
+            const selected = button.dataset.usageView === view;
+            button.setAttribute('aria-selected', String(selected));
+            button.tabIndex = selected ? 0 : -1;
+        }
+        quotas.hidden = view === 'hub';
+        hub.hidden = !quotas.hidden;
+        if (!hub.hidden) _loadHubUsagePanel(hub);
+    };
+    for (const button of buttons) {
+        button.onclick = () => select(button.dataset.usageView);
+        button.onkeydown = event => {
+            if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+            event.preventDefault();
+            const next = buttons.find(other => other !== button);
+            next.focus();
+            next.click();
+        };
+    }
+    select('quotas');
+    return select;
+}
+
+function _fetchHubUsage() {
+    const src = document.getElementById('mobile-hub-usage')?.dataset.workerSrc;
+    if (!src || !window.Worker) return api('/api/usage/hub', {timeoutMs: 8000});
+    return new Promise(resolve => {
+        const worker = new Worker(src);
+        const finish = data => {
+            clearTimeout(timer);
+            worker.terminate();
+            resolve(data);
+        };
+        const timer = setTimeout(() => finish(null), 10000);
+        worker.onmessage = event => finish(event.data);
+        worker.onerror = event => {
+            event.preventDefault();
+            finish(null);
+        };
+    });
+}
+
+async function _loadHubUsagePanel(container) {
+    // A previous request may finish after a tab switch. Only update its own node.
+    const panel = document.createElement('div');
+    panel.className = 'hub-usage';
+    panel.setAttribute('aria-live', 'polite');
+    panel.textContent = T('Loading…');
+    container.replaceChildren(panel);
+    container.scrollTop = 0;
+    try {
+        const data = await _fetchHubUsage();
+        if (!data) throw new Error('Hub unavailable');
+        if (panel.isConnected) _renderHubUsagePanel(panel, data);
+    } catch {
+        panel.textContent = T('Hub data unavailable. Waiting for a server update.');
+    }
+}
+
+function _renderHubUsagePanel(container, data) {
+    const {spend, pools} = data;
+    const week = T('Last 7d');
+    const money = value => '$' + value.toLocaleString(orchLocale(), {
+        minimumFractionDigits: 2, maximumFractionDigits: 2,
+    });
+    const turns = item => T('{n} turns', {n: item.turns.toLocaleString(orchLocale())});
+    const kpi = (label, item) => `<div class="hub-kpi">
+        <span>${label} · ${T('API equivalent')}</span>
+        <div><strong>${money(item.cost_usd)}</strong> ${turns(item)}</div></div>`;
+    const bar = pct => `<div class="hub-meter" aria-hidden="true"><i style="width:${Math.min(100, Math.max(0, pct))}%"></i></div>`;
+    const ranking = (label, items, key) => `<section class="hub-card">
+        <h3>${label} · ${week}</h3>
+        ${items.map(item => `<div class="hub-rank">
+            <div><span>${escHtml(item[key])}</span><b>${money(item.cost_usd)}</b> ${turns(item)}</div>
+            ${bar(spend.last_7d.cost_usd ? 100 * item.cost_usd / spend.last_7d.cost_usd : 0)}
+        </div>`).join('') || T('no data')}</section>`;
+    const countdown = iso => Date.parse(iso) > Date.now()
+        ? `<time datetime="${new Date(iso).toISOString()}">${_formatShortCountdown(iso)}</time>` : '';
+    const windowRow = win => {
+        const pct = win.used_pct;
+        const known = Number.isFinite(pct);
+        const minutes = win.window_minutes;
+        const duration = minutes === 300 ? '5h' : minutes === 10080 ? '7d' : win.kind;
+        const reset = countdown(win.resets_at);
+        return `<div class="hub-window"><span>${escHtml(win.label || duration || '—')}</span>
+            ${known ? bar(pct) : '<span></span>'}<b>${known ? _formatPercent(pct) + '%' : '—'}</b>
+            <span title="${T('Reset in')}">${reset ? '↻ ' + reset : ''}</span></div>`;
+    };
+    const slotRow = slot => {
+        const cooldown = countdown(slot.cooldown_until);
+        const error = slot.error === 'Unavailable' ? T('Unavailable') : slot.error;
+        return `<div class="hub-slot${slot.active ? ' hub-active' : ''}">
+            <div class="hub-slot-title"><b>${escHtml(slot.id)}</b>
+                ${slot.active ? `<span>${T('Active slot')}</span>` : ''}
+                ${slot.plan ? `<small>${escHtml(slot.plan)}</small>` : ''}
+                ${slot.rejected ? `<small class="hub-warning">${T('Rejected')}</small>` : ''}
+                ${error ? `<small class="hub-warning">${escHtml(error)}</small>` : ''}
+                ${cooldown ? `<small class="hub-warning">${T('Cooldown')} · ${cooldown}</small>` : ''}
+            </div>${slot.windows.map(windowRow).join('')}</div>`;
+    };
+    const names = {antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', grok: 'Grok'};
+    const cards = pools?.available ? Object.entries(names).map(([key, name]) =>
+        `<section class="hub-card" data-hub-provider="${key}"><h3>${name}</h3>
+         ${pools.providers[key]?.slots.map(slotRow).join('') || T('no data')}</section>`
+    ).join('') : T('Hub pools temporarily unavailable');
+    container.innerHTML = `<div class="hub-kpis">${kpi(T('24h'), spend.last_24h)}${kpi(week, spend.last_7d)}</div>
+        <div class="hub-grid">${ranking(T('By model'), spend.by_model_7d, 'model')}
+        ${ranking(T('By project'), spend.by_project_7d, 'project')}</div>
+        <h3>${T('Hub pools')}</h3><div class="hub-grid">${cards}</div>`;
 }
