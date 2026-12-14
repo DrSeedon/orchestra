@@ -8,10 +8,9 @@ ROOT = Path(__file__).parents[1]
 
 
 def test_original_rules_are_preserved_byte_for_byte():
-    archive = ROOT / ".orchestra/archive/instructions/2026-09-05-CLAUDE.md"
-    # Frozen from 74692c2c before moving the file; works in shallow CI clones too.
-    assert hashlib.sha256(subprocess.check_output(["git", "show", "68d32a4b4a6ad0130d08894791f68c5e84152c2c:.orchestra/archive/instructions/2026-09-05-CLAUDE.md"], cwd=ROOT)).hexdigest() == (
-        "298e291c1866285592ca6236a833840fea332c082094d42e4a558faf5c8c1cc7"
+    # Frozen snapshot reachable from main after history sanitization; works in shallow CI clones too.
+    assert hashlib.sha256(subprocess.check_output(["git", "show", "66658713104ff865d8a051bc9bea92f1dc21b5d8:.orchestra/archive/instructions/2026-09-05-CLAUDE.md"], cwd=ROOT)).hexdigest() == (
+        "d92b8b50592784c13ec2bc08999e0d373dc2403af850fbe395ce44ee3a60b6da"
     )
 
 
@@ -22,7 +21,7 @@ def test_both_clients_get_the_same_bounded_rules_and_current_topic_index():
 
 
 def test_historical_source_snapshot_remains_reachable():
-    subprocess.run(['git', 'merge-base', '--is-ancestor', '68d32a4b4a6ad0130d08894791f68c5e84152c2c', 'HEAD'], cwd=ROOT, check=True)
-    for path in ['.orchestra/workers/frontend.md', '.orchestra/tasks/239/report.md',
+    subprocess.run(['git', 'merge-base', '--is-ancestor', '66658713104ff865d8a051bc9bea92f1dc21b5d8', 'HEAD'], cwd=ROOT, check=True)
+    for path in ['.orchestra/workers/frontend.md',
                  '.orchestra/archive/knowledge-20260909/manifest.json']:
-        assert subprocess.check_output(['git', 'show', '68d32a4b4a6ad0130d08894791f68c5e84152c2c:'+path], cwd=ROOT)
+        assert subprocess.check_output(['git', 'show', '66658713104ff865d8a051bc9bea92f1dc21b5d8:'+path], cwd=ROOT)

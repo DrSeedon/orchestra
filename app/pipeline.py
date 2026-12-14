@@ -544,7 +544,7 @@ def get_worktree_config(pipeline_name: str) -> Worktree:
 
 
 def list_pipelines() -> list[dict]:
-    """Скан ``.orchestra/pipelines/`` и overlay ``pipelines/``. Для UI-дропдауна.
+    """Скан ``.orchestra/pipelines/`` и overlay ``$ORCHESTRA_OVERLAY_DIR/pipelines/``. Для UI-дропдауна.
 
     Возвращает ``[{name, description, roles:[...], valid:bool, error:str|None}]``.
     Битый манифест НЕ роняет список — помечается ``valid=False`` с текстом ошибки.
@@ -728,7 +728,7 @@ def prompt_path(pipeline_name: str, rel: str) -> Path:
 
 
 def template_path(pipeline_name: str, template: str) -> Path:
-    """Путь к шаблону doc-папки (overlay ``pipelines/<name>/templates/`` → public)."""
+    """Путь к шаблону doc-папки (overlay ``$ORCHESTRA_OVERLAY_DIR/pipelines/<name>/templates/`` → public)."""
     from app.overlay import OverlayValidationError, overlay_pipelines_dir, safe_overlay_subpath
 
     overlay_pdir = overlay_pipelines_dir()

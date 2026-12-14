@@ -10,7 +10,7 @@
 2. **Event Inbox (`app/mailbox.py`, `app/message_deliveries.py`, `/api/inbox/events`):**
    - Поддержка `idempotency_key` (`UNIQUE(recipient, scope, idempotency_key)` для непустых ключей).
    - Структурированный батчинг пачек `<event-inbox count="N">` и single-flight пробуждение на адрес `(recipient, scope)` вместо серии конкурирующих ранов.
-   - Устранён дедлок `WAITING_NEXT_TURN` (`TODO.md:58`): новый `QUEUED`/`PREPARING` вход позади `WAITING_NEXT_TURN` на `IDLE`/`WAITING` сессии немедленно восстанавливает недостающие `mailbox`-копии, снимает `Stop`-удержание и доставляет очередь без ожидания 120 с.
+   - Устранён дедлок `WAITING_NEXT_TURN` (архив задач, п. 58): новый `QUEUED`/`PREPARING` вход позади `WAITING_NEXT_TURN` на `IDLE`/`WAITING` сессии немедленно восстанавливает недостающие `mailbox`-копии, снимает `Stop`-удержание и доставляет очередь без ожидания 120 с.
 
 3. **Формализованный Outbox (`app/outbox.py`, `/api/outbox`, MCP `outbox_enqueue` / `outbox_list`):**
    - Каналы `dashboard`, `telegram`, `webhook` (только публичный HTTPS с пиннингом DNS и `Idempotency-Key`, без редиректов и прокси окружения).

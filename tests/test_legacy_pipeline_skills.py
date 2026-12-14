@@ -153,7 +153,7 @@ async def test_oversized_agents_warning_and_instruction_are_once_per_backend_pro
 
     assert first.count("[Orchestra project-doc warning:") == 1
     assert second.count("[Orchestra project-doc warning:") == 1
-    assert "from line 2 through EOF once" in first
+    assert "Do not bulk-read the truncated tail." in first
     warnings = [content for _, content in logs if "project doc exceeds" in content]
     assert len(warnings) == 1
     assert (repo / "AGENTS.md").read_text(encoding="utf-8") == "first\nsecond is omitted\n"

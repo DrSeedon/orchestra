@@ -37,7 +37,7 @@ overlay/
 │       ├── rules.d/*.md                 # Rules strictly isolated to example-app
 │       ├── prompts.d/*.md               # Prompt snippets strictly isolated to example-app
 │       └── kb.d/                        # KB strictly isolated to example-app
-├── pipelines/                           # Optional overlay pipelines layered over default
+├── $ORCHESTRA_OVERLAY_DIR/pipelines/    # Optional overlay pipelines layered over default
 ├── ui/
 │   └── widgets.json                     # Declarative UI widgets (allowlisted types only)
 └── security/

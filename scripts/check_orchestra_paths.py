@@ -41,7 +41,8 @@ def exact_occurrences(text: str) -> int:
         offset = text.find(PIPELINE_LITERAL, start)
         if offset < 0:
             break
-        if text[max(0, offset - len(".orchestra/")):offset] != ".orchestra/":
+        prefix = text[max(0, offset - len("$ORCHESTRA_OVERLAY_DIR/")):offset]
+        if not prefix.endswith((".orchestra/", "$ORCHESTRA_OVERLAY_DIR/")):
             total += 1
         start = offset + len(PIPELINE_LITERAL)
     return total

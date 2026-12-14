@@ -51,6 +51,27 @@ _IGNORED_RUNTIME_EXAMPLES = {
     "data/orchestra.db",
     "data/secrets/forbidden-strings.txt",
 }
+_IGNORED_RUNTIME_PREFIXES = (
+    "data/",
+    ".orchestra/tasks/",
+    ".orchestra/workers/",
+    ".orchestra/private/",
+    "../tasks/",
+    "../workers/",
+    "../private/",
+)
+_IGNORED_RUNTIME_EXACT = {
+    ".orchestra/tasks",
+    ".orchestra/workers",
+    ".orchestra/private",
+}
+
+
+def _is_ignored_runtime_ref(target: str) -> bool:
+    normalized = target.rstrip("/")
+    if normalized in _IGNORED_RUNTIME_EXACT:
+        return True
+    return any(target.startswith(prefix) for prefix in _IGNORED_RUNTIME_PREFIXES)
 
 
 def check_kb_index(root: Path) -> None:
@@ -74,7 +95,7 @@ def _check_target(source: Path, target: str, root: Path, errors: set[str]) -> No
     if not _is_relative_reference(target):
         return
     path = unquote(urlsplit(target).path)
-    if not path:
+    if not path or _is_ignored_runtime_ref(path):
         return
     resolved = (source.parent / path).resolve()
     if not resolved.exists():
@@ -112,7 +133,7 @@ def check_documentation_links(root: Path) -> None:
                     if "/" not in target and "~/" in line:
                         continue
                     if target in (_BRANCH_ONLY_PATHS | _OPTIONAL_AGENT_CONFIG_PATHS
-                                  | _IGNORED_RUNTIME_EXAMPLES):
+                                  | _IGNORED_RUNTIME_EXAMPLES) or _is_ignored_runtime_ref(target):
                         continue
                     if re.match(r"^[\w.-]+\.[A-Za-z]{2,}/", target):
                         continue

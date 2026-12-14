@@ -55,8 +55,8 @@ def test_t075_pycache_under_orchestra_is_ignored_after_unignore_rules(tmp_path: 
     repository.mkdir()
     root = Path(__file__).resolve().parents[1]
     (repository / ".gitignore").write_bytes((root / ".gitignore").read_bytes())
-    (repository / ".orchestra/tasks/V-704/__pycache__").mkdir(parents=True)
-    target = repository / ".orchestra/tasks/V-704/__pycache__/probe.pyc"
+    (repository / ".orchestra/pipelines/default/__pycache__").mkdir(parents=True)
+    target = repository / ".orchestra/pipelines/default/__pycache__/probe.pyc"
     target.write_bytes(b"compiled")
     subprocess.run(["git", "init", "-q", str(repository)], check=True)
 
