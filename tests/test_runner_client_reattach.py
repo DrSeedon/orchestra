@@ -11,6 +11,7 @@ and `RunnerClient` never re-attached active `RemoteProcess` streams — leaving 
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 import json
 from pathlib import Path
 import sys
@@ -19,15 +20,18 @@ import pytest
 
 from app.runner.daemon import RunnerDaemon
 from app.runner_client import RemoteProcess, RunnerClient
+from tests.test_acp_mux_v2_daemon_v1349 import short_path
 
 
 def _interactive_echo_script() -> str:
     return (
         "import json, sys\n"
-        "print(json.dumps({'event': 'ready'}), flush=True)\n"
         "for raw in sys.stdin:\n"
         "    line = raw.strip()\n"
         "    if not line:\n"
+        "        continue\n"
+        "    if line == 'BOOT':\n"
+        "        print(json.dumps({'event': 'ready'}), flush=True)\n"
         "        continue\n"
         "    if line == 'EXIT':\n"
         "        print(json.dumps({'event': 'bye'}), flush=True)\n"
@@ -39,10 +43,11 @@ def _interactive_echo_script() -> str:
 def _timed_emitter_script() -> str:
     return (
         "import json, sys, time\n"
-        "print(json.dumps({'event': 'boot'}), flush=True)\n"
         "for raw in sys.stdin:\n"
         "    cmd = raw.strip()\n"
-        "    if cmd == 'DELAY_EMIT':\n"
+        "    if cmd == 'BOOT':\n"
+        "        print(json.dumps({'event': 'boot'}), flush=True)\n"
+        "    elif cmd == 'DELAY_EMIT':\n"
         "        time.sleep(0.15)\n"
         "        print(json.dumps({'event': 'after_drop_1'}), flush=True)\n"
         "        time.sleep(0.05)\n"
@@ -68,16 +73,25 @@ def _drop_server_connections(daemon: RunnerDaemon) -> int:
     return len(conns)
 
 
-async def _start_daemon(tmp_path: Path, name: str = "runner") -> tuple[RunnerDaemon, Path, Path]:
-    sock = tmp_path / f"{name}.sock"
-    state = tmp_path / f"{name}-state"
-    daemon = RunnerDaemon(socket_path=sock, state_dir=state, gc_interval_s=0.0)
+@pytest.fixture
+def runner_socket_dir(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+    with short_path(tmp_path) as directory:
+        yield directory
+
+
+async def _start_daemon(tmp_path: Path, socket_dir: Path) -> tuple[RunnerDaemon, Path]:
+    sock = socket_dir / "runner.sock"
+    state = tmp_path / "runner-state"
+    daemon = RunnerDaemon(
+        socket_path=sock, state_dir=state, cgroup_root=tmp_path / "no-cgroup", gc_interval_s=0.0,
+    )
     await daemon.start()
-    return daemon, sock, state
+    return daemon, sock
 
 
 @pytest.mark.asyncio
-async def test_rpc_reconnect_reattaches_both_writing_and_passive_remote_procs(tmp_path: Path):
+async def test_rpc_reconnect_reattaches_both_writing_and_passive_remote_procs(tmp_path: Path, runner_socket_dir: Path):
     """Exact reproduction of cto-yama-v162 + v76-opus-architect at 16:44:47.
 
     Two Claude-style RemoteProcesses share one RunnerClient:
@@ -87,7 +101,7 @@ async def test_rpc_reconnect_reattaches_both_writing_and_passive_remote_procs(tm
     BOTH processes must automatically re-attach from their exact last fed seq,
     receive all buffered + live stdout frames with zero duplicates, and never hang.
     """
-    daemon, sock, _ = await _start_daemon(tmp_path, "reattach-rpc")
+    daemon, sock = await _start_daemon(tmp_path, runner_socket_dir)
     client = RunnerClient(socket_path=sock, timeout_s=5.0)
     client._reconnect_backoff_s = (0.02, 0.05, 0.1)
     proc_passive: RemoteProcess | None = None
@@ -110,7 +124,9 @@ async def test_rpc_reconnect_reattaches_both_writing_and_passive_remote_procs(tm
             cgroup_leaf="workers",
         )
 
-        # Consume initial handshake lines (seq=1 on each process).
+        # Frame 1 belongs to the bootstrap turn, which is active after spawn returns.
+        await proc_passive.write(b"BOOT\n")
+        await proc_writer.write(b"BOOT\n")
         boot_passive = json.loads((await asyncio.wait_for(proc_passive.stdout.readline(), timeout=5.0)).decode())
         boot_writer = json.loads((await asyncio.wait_for(proc_writer.stdout.readline(), timeout=5.0)).decode())
         assert boot_passive == {"event": "boot"}
@@ -163,10 +179,10 @@ async def test_rpc_reconnect_reattaches_both_writing_and_passive_remote_procs(tm
 
 
 @pytest.mark.asyncio
-async def test_passive_disconnect_without_rpc_auto_reconnects_and_reattaches(tmp_path: Path):
+async def test_passive_disconnect_without_rpc_auto_reconnects_and_reattaches(tmp_path: Path, runner_socket_dir: Path):
     """If the UDS drops during a quiet turn (no RPCs in flight), RunnerClient must
     automatically reconnect in the background and re-attach active RemoteProcesses."""
-    daemon, sock, _ = await _start_daemon(tmp_path, "reattach-passive")
+    daemon, sock = await _start_daemon(tmp_path, runner_socket_dir)
     client = RunnerClient(socket_path=sock, timeout_s=5.0)
     client._reconnect_backoff_s = (0.02, 0.05, 0.1)
     remote: RemoteProcess | None = None
@@ -178,6 +194,7 @@ async def test_passive_disconnect_without_rpc_auto_reconnects_and_reattaches(tmp
             cmd=[sys.executable, "-u", "-c", _timed_emitter_script()],
             cgroup_leaf="workers",
         )
+        await remote.write(b"BOOT\n")
         first = json.loads((await asyncio.wait_for(remote.stdout.readline(), timeout=5.0)).decode())
         assert first == {"event": "boot"}
 
@@ -199,7 +216,7 @@ async def test_passive_disconnect_without_rpc_auto_reconnects_and_reattaches(tmp
 
 @pytest.mark.asyncio
 async def test_runner_claude_transport_survives_shared_client_drop_and_handles_control_request(
-    tmp_path: Path,
+    tmp_path: Path, runner_socket_dir: Path,
 ):
     """End-to-end RunnerClaudeTransport test: after a shared RunnerClient disconnect,
     Claude's `control_request` (can_use_tool) + `result` still flow cleanly."""
@@ -208,24 +225,25 @@ async def test_runner_claude_transport_survives_shared_client_drop_and_handles_c
 
     fake_cli = tmp_path / "fake_claude_reconnect.py"
     fake_cli.write_text(
-        "#!/usr/bin/env python3\n"
+        f"#!{sys.executable}\n"
         "import json, sys\n"
-        "print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': 'req_init'}}), flush=True)\n"
         "for raw in sys.stdin:\n"
         "    line = raw.strip()\n"
         "    if not line:\n"
         "        continue\n"
         "    msg = json.loads(line)\n"
-        "    if msg.get('type') == 'user':\n"
+        "    if msg.get('type') == 'control_request' and msg['request']['subtype'] == 'initialize':\n"
+        "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': msg['request_id']}}), flush=True)\n"
+        "    elif msg.get('type') == 'user':\n"
         "        print(json.dumps({'type': 'control_request', 'request_id': 'perm_1', 'request': {'subtype': 'can_use_tool', 'tool_name': 'Bash'}}), flush=True)\n"
-        "    elif msg.get('type') == 'control_response' and msg.get('request_id') == 'perm_1':\n"
+        "    elif msg.get('type') == 'control_response' and msg.get('request_id') == 'perm_1' and msg.get('allow') is True:\n"
         "        print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'ok-after-reconnect'}), flush=True)\n"
         "        break\n",
         encoding="utf-8",
     )
     fake_cli.chmod(0o755)
 
-    daemon, sock, _ = await _start_daemon(tmp_path, "claude-transport")
+    daemon, sock = await _start_daemon(tmp_path, runner_socket_dir)
     client = RunnerClient(socket_path=sock, timeout_s=5.0)
     client._reconnect_backoff_s = (0.02, 0.05, 0.1)
     transport = RunnerClaudeTransport(
@@ -236,27 +254,34 @@ async def test_runner_claude_transport_survives_shared_client_drop_and_handles_c
     )
     try:
         await transport.connect()
-        reader = transport.read_messages()
+        async with aclosing(transport.read_messages()) as reader:
+            # The SDK initializes after the runner has attached the bootstrap turn.
+            await transport.write(json.dumps({
+                "type": "control_request", "request_id": "req_init",
+                "request": {"subtype": "initialize"},
+            }) + "\n")
+            init_msg = await asyncio.wait_for(anext(reader), timeout=5.0)
+            assert init_msg == {
+                "type": "control_response", "response": {"subtype": "success", "request_id": "req_init"},
+            }
 
-        # 1. Read initial control_response before drop.
-        init_msg = await asyncio.wait_for(anext(reader), timeout=5.0)
-        assert init_msg["type"] == "control_response"
+            # 2. Drop the runner UDS connection right after init (exact 16:44:47 window).
+            assert _drop_server_connections(daemon) >= 1
+            await asyncio.sleep(0.05)
 
-        # 2. Drop the runner UDS connection right after init (exact 16:44:47 window).
-        assert _drop_server_connections(daemon) >= 1
-        await asyncio.sleep(0.05)
+            # 3. Write user prompt -> triggers RunnerClient reconnect + re-attach -> CLI emits control_request.
+            await transport.write(json.dumps({"type": "user", "message": "resume after restart"}) + "\n")
+            perm_req = await asyncio.wait_for(anext(reader), timeout=5.0)
+            assert perm_req["type"] == "control_request"
+            assert perm_req["request_id"] == "perm_1"
+            assert perm_req["request"] == {"subtype": "can_use_tool", "tool_name": "Bash"}
 
-        # 3. Write user prompt -> triggers RunnerClient reconnect + re-attach -> CLI emits control_request.
-        await transport.write(json.dumps({"type": "user", "message": "resume after restart"}) + "\n")
-        perm_req = await asyncio.wait_for(anext(reader), timeout=5.0)
-        assert perm_req["type"] == "control_request"
-        assert perm_req["request_id"] == "perm_1"
-
-        # 4. Send permission approval -> CLI emits result.
-        await transport.write(json.dumps({"type": "control_response", "request_id": "perm_1", "allow": True}) + "\n")
-        result_msg = await asyncio.wait_for(anext(reader), timeout=5.0)
-        assert result_msg["type"] == "result"
-        assert result_msg["result"] == "ok-after-reconnect"
+            # 4. Send permission approval -> CLI emits result.
+            await transport.write(json.dumps({"type": "control_response", "request_id": "perm_1", "allow": True}) + "\n")
+            result_msg = await asyncio.wait_for(anext(reader), timeout=5.0)
+            assert result_msg["type"] == "result"
+            assert result_msg["result"] == "ok-after-reconnect"
+            assert await asyncio.wait_for(transport.remote_proc.wait(), timeout=5.0) == 0
     finally:
         await transport.close()
         await client.close()
@@ -264,10 +289,10 @@ async def test_runner_claude_transport_survives_shared_client_drop_and_handles_c
 
 
 @pytest.mark.asyncio
-async def test_unrecoverable_runner_shutdown_terminates_remote_proc_streams_with_eof(tmp_path: Path):
+async def test_unrecoverable_runner_shutdown_terminates_remote_proc_streams_with_eof(tmp_path: Path, runner_socket_dir: Path):
     """If orchestra-runner genuinely dies and stays unreachable, RemoteProcess must
     emit EOF + returncode=-1 instead of hanging forever in running/listening."""
-    daemon, sock, _ = await _start_daemon(tmp_path, "runner-down")
+    daemon, sock = await _start_daemon(tmp_path, runner_socket_dir)
     client = RunnerClient(socket_path=sock, timeout_s=2.0, connect_timeout_s=0.2)
     client._reconnect_backoff_s = (0.01, 0.02)
     remote: RemoteProcess | None = None
@@ -279,6 +304,7 @@ async def test_unrecoverable_runner_shutdown_terminates_remote_proc_streams_with
             cmd=[sys.executable, "-u", "-c", _interactive_echo_script()],
             cgroup_leaf="workers",
         )
+        await remote.write(b"BOOT\n")
         boot = json.loads((await asyncio.wait_for(remote.stdout.readline(), timeout=5.0)).decode())
         assert boot == {"event": "ready"}
 
@@ -297,10 +323,10 @@ async def test_unrecoverable_runner_shutdown_terminates_remote_proc_streams_with
 
 
 @pytest.mark.asyncio
-async def test_runner_restart_new_instance_id_terminates_stale_reloaded_turn_cleanly(tmp_path: Path):
+async def test_runner_restart_new_instance_id_terminates_stale_reloaded_turn_cleanly(tmp_path: Path, runner_socket_dir: Path):
     """If orchestra-runner restarts (new instance_id) and reloads an active spool whose
     live process is gone, re-attach must emit EOF + returncode=-1 instead of hanging."""
-    daemon1, sock, state = await _start_daemon(tmp_path, "runner-restart")
+    daemon1, sock = await _start_daemon(tmp_path, runner_socket_dir)
     client = RunnerClient(socket_path=sock, timeout_s=5.0)
     client._reconnect_backoff_s = (0.02, 0.05, 0.1, 0.2)
     daemon2: RunnerDaemon | None = None
@@ -312,14 +338,14 @@ async def test_runner_restart_new_instance_id_terminates_stale_reloaded_turn_cle
             cmd=[sys.executable, "-u", "-c", _interactive_echo_script()],
             cgroup_leaf="workers",
         )
+        await remote.write(b"BOOT\n")
         boot = json.loads((await asyncio.wait_for(remote.stdout.readline(), timeout=5.0)).decode())
         assert boot == {"event": "ready"}
 
         # Stop daemon1 cleanly (sends SIGKILL=-9 and writes terminal frame to spool)
         # and bring up daemon2 on the SAME socket + state_dir (new instance_id).
         await daemon1.stop(kill_children=True)
-        daemon2 = RunnerDaemon(socket_path=sock, state_dir=state, gc_interval_s=0.0)
-        await daemon2.start()
+        daemon2, _ = await _start_daemon(tmp_path, runner_socket_dir)
 
         # Background reconnect hits daemon2 (different instance_id) -> replays terminal frame
         # and terminates local stream with the real exit code (-9) without hanging.
@@ -336,14 +362,13 @@ async def test_runner_restart_new_instance_id_terminates_stale_reloaded_turn_cle
 
 
 @pytest.mark.asyncio
-async def test_runner_crash_restart_without_terminal_frame_terminates_stale_active_turn(tmp_path: Path):
+async def test_runner_crash_restart_without_terminal_frame_terminates_stale_active_turn(tmp_path: Path, runner_socket_dir: Path):
     """If orchestra-runner crashes without writing a terminal frame and restarts with a new
     instance_id (reloading the spool as state='active'), re-attach must emit EOF + returncode=-1."""
-    daemon1, sock, state = await _start_daemon(tmp_path, "runner-crash")
+    daemon1, sock = await _start_daemon(tmp_path, runner_socket_dir)
     client = RunnerClient(socket_path=sock, timeout_s=5.0)
     client._reconnect_backoff_s = (0.02, 0.05, 0.1, 0.2)
     daemon2: RunnerDaemon | None = None
-    child_pid: int | None = None
     try:
         await client.connect()
         remote = await RemoteProcess.spawn(
@@ -352,14 +377,13 @@ async def test_runner_crash_restart_without_terminal_frame_terminates_stale_acti
             cmd=[sys.executable, "-u", "-c", _interactive_echo_script()],
             cgroup_leaf="workers",
         )
-        child_pid = remote.pid
+        await remote.write(b"BOOT\n")
         boot = json.loads((await asyncio.wait_for(remote.stdout.readline(), timeout=5.0)).decode())
         assert boot == {"event": "ready"}
 
         # Stop daemon1 WITHOUT killing children so no terminal frame is written to spool.
         await daemon1.stop(kill_children=False)
-        daemon2 = RunnerDaemon(socket_path=sock, state_dir=state, gc_interval_s=0.0)
-        await daemon2.start()
+        daemon2, _ = await _start_daemon(tmp_path, runner_socket_dir)
 
         # Reconnect detects instance_id change on a non-terminal reloaded spool -> EOF + rc=-1.
         eof = await asyncio.wait_for(remote.stdout.readline(), timeout=5.0)
@@ -370,20 +394,17 @@ async def test_runner_crash_restart_without_terminal_frame_terminates_stale_acti
         await client.close()
         if daemon1._server is not None:
             await daemon1.stop(kill_children=True)
+        else:
+            # The stopped daemon still owns the child that simulated the crash.
+            await daemon1.procs.shutdown(kill_children=True)
         if daemon2 is not None:
             await daemon2.stop(kill_children=True)
-        if child_pid:
-            import os, signal
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except OSError:
-                pass
 
 
 @pytest.mark.asyncio
-async def test_close_transport_expected_writer_does_not_clobber_newer_connection(tmp_path: Path):
+async def test_close_transport_expected_writer_does_not_clobber_newer_connection(tmp_path: Path, runner_socket_dir: Path):
     """A stale timed-out RPC on writer_1 must never tear down a freshly opened writer_2."""
-    daemon, sock, _ = await _start_daemon(tmp_path, "expected-writer")
+    daemon, sock = await _start_daemon(tmp_path, runner_socket_dir)
     client = RunnerClient(socket_path=sock, timeout_s=5.0)
     try:
         await client.connect()

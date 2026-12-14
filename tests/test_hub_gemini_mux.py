@@ -31,6 +31,7 @@ import signal
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -839,12 +840,14 @@ async def test_chaos4_kesha_survives_hub_relay_mux_sigkill(tmp_path, monkeypatch
                         sys.executable,
                         "-c",
                         HUB_MUX_SUBPROCESS_SCRIPT,
-                        str(relay_home),
+                        str(relay_sock_home),
                         str(proxy_port),
                         str(hub_state_db),
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                         env=child_env,
+                        # The socket path uses /proc/self/fd in both processes.
+                        pass_fds=(int(sp_relay.name),),
                     )
                     ready_line = await asyncio.wait_for(hub_proc.stdout.readline(), 10)
                     if not ready_line:
@@ -945,14 +948,23 @@ async def test_chaos4_kesha_survives_hub_relay_mux_sigkill(tmp_path, monkeypatch
 # ── 4. Hub Gemini Orchestrator Survives Web Restart + acp_mcp_turn_active ────
 
 
+@pytest.fixture
+def restart_relay_root():
+    # Reattach resolves the persisted HOME before connecting to its Unix socket.
+    with TemporaryDirectory(prefix="orch-acp-", dir="/tmp") as directory:
+        yield Path(directory).resolve()
+
+
 @pytest.mark.asyncio
-async def test_hub_gemini_orchestrator_survives_web_restart_and_mcp_grant(tmp_path, monkeypatch):
+async def test_hub_gemini_orchestrator_survives_web_restart_and_mcp_grant(
+    tmp_path, monkeypatch, restart_relay_root,
+):
     """Hub Gemini (ORCHESTRA_HUB_ACP_MUX=1) detaches on web restart, authorizes MCP via
     `mux_home_for_session`, reattaches via `agy-hub-mux` v2.1, and finishes with 0 dup logs."""
     db_path = _init_isolated_db(tmp_path, monkeypatch)
     oauth_home = tmp_path / "oauth-personal"
     oauth_home.mkdir(mode=0o700)
-    relay_root = tmp_path / "t3-vps"
+    relay_root = restart_relay_root
     relay_home = relay_root / "antigravity-home"
     relay_home.mkdir(parents=True, mode=0o700)
     work = tmp_path / "work"
@@ -998,8 +1010,6 @@ async def test_hub_gemini_orchestrator_survives_web_restart_and_mcp_grant(tmp_pa
 
             with short_path(relay_home.parent) as sp:
                 sock_home = sp / relay_home.name
-                # Point mux_home_for_session to short_path socket so sockaddr_un fits even in deep tmp_path.
-                monkeypatch.setattr(acp_mux_policy, "relay_home_path", lambda **_: sock_home)
                 mux = acp_mux.AcpMux(
                     sock_home,
                     peer_auth=lambda *_: "orchestra",
@@ -1010,7 +1020,7 @@ async def test_hub_gemini_orchestrator_survives_web_restart_and_mcp_grant(tmp_pa
                 try:
                     # 1. Generation 1 web starts a Hub Gemini orchestrator turn.
                     backend1 = _make_hub_backend(work, app_sid=app_sid, model=HUB_NEON)
-                    assert backend1.home == sock_home
+                    assert backend1.home == relay_home
                     await backend1.connect()
                     assert backend1._mux is not None
 
@@ -1049,6 +1059,7 @@ async def test_hub_gemini_orchestrator_survives_web_restart_and_mcp_grant(tmp_pa
                     assert len(attachments) == 1
                     att = attachments[0]
                     assert att["session_id"] == app_sid
+                    assert Path(json.loads(att["payload_json"])["mux_home"]) == relay_home
 
                     # 3. During detached window, MCP tool calls `acp_mcp_turn_active`!
                     #    MUST route via `mux_home_for_session` to `agy-hub-mux` and authorize cleanly!
@@ -1069,7 +1080,7 @@ async def test_hub_gemini_orchestrator_survives_web_restart_and_mcp_grant(tmp_pa
                     # 4. Generation 2 web boots and reattaches cleanly to `agy-hub-mux`.
                     backend2 = _make_hub_backend(work, app_sid=app_sid, model=HUB_NEON)
                     res = await backend2.reattach(att)
-                    assert res["reattached"] is True
+                    assert res["reattached"] is True, res
                     assert res["native_session_id"] == native_sid
                     assert backend2._mux_lease["capabilities"]["promptCapabilities"]["audio"] is True
 

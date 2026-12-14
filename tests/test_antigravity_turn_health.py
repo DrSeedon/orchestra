@@ -4,75 +4,101 @@ import asyncio
 import json
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 
+from app import antigravity_acp as acp
 from app import backend_antigravity as agy
-from app.antigravity_auth import AuthSnapshot
+from app import provider_safety
+from app.events import InjectedMessage, MessageProvenance
 from app.usage_contract import KnownContext, UnknownContext
 
 
+USER = MessageProvenance("user", ("owner",))
 RETRY_ERROR = "API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded"
 
 
-@pytest.fixture
-def backend_factory(tmp_path, monkeypatch):
-    monkeypatch.setattr(agy, "ANTIGRAVITY_HOME_ROOT", tmp_path / "homes")
-    monkeypatch.setattr(agy, "read_auth_snapshot", lambda _: AuthSnapshot(b"synthetic", "generation-a"))
+@pytest_asyncio.fixture
+async def offline_acp(tmp_path, monkeypatch):
+    def unexpected_spawn(*args, **kwargs):
+        pytest.fail("The scripted ACP peer must handle every subprocess request")
 
-    def build(*, resume=None, model="gemini-4-carbon-high", session="worker"):
+    monkeypatch.setattr(acp.AcpProfile, "start", AsyncMock())
+    monkeypatch.setattr(agy.asyncio, "create_subprocess_exec", unexpected_spawn)
+    monkeypatch.setattr(provider_safety, "verify_provider_egress", AsyncMock())
+    monkeypatch.setattr(provider_safety, "record_provider_activity", lambda _: None)
+    monkeypatch.setattr(provider_safety, "get_antigravity_cooldown", lambda **_: None)
+    monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "0")
+    monkeypatch.setattr(agy, "ANTIGRAVITY_AUTH_HOME", tmp_path / "profile")
+    try:
+        yield
+    finally:
+        await acp.shutdown_profiles()
+
+
+@pytest.fixture
+def backend_factory(tmp_path, offline_acp):
+    def build(*, resume=None, model="gemini-4-carbon-high"):
         return agy.AntigravityBackend(SimpleNamespace(
             model="antigravity/" + model, cwd=str(tmp_path), system_prompt="synthetic",
-            mcp_servers={"orchestra": {"env": {"ORCHESTRA_SESSION_ID": session}}},
-            context_limit=1_000_000, resume_session_id=resume,
+            mcp_servers={}, context_limit=1_000_000, resume_session_id=resume,
         ))
 
     return build
 
 
-def response_step(text="answer", state="DONE"):
-    return {"event": "step_update", "step_update": {
-        "step_type": "agent_response", "state": state, "text_delta": text,
-    }}
-
-
-def result(*, conversation="conversation-a", status="SUCCESS", response="answer",
-           error=None, tokens=(100, 50, 20, 10), turns=1, seconds=2.5):
+def text_update(text="answer", *, thinking=False):
     return {
-        "conversation_id": conversation, "status": status, "response": response,
-        "error": error, "num_turns": turns, "duration_seconds": seconds,
+        "sessionUpdate": "agent_thought_chunk" if thinking else "agent_message_chunk",
+        "content": {"type": "text", "text": text},
+    }
+
+
+def result(*, reason="end_turn", tokens=(100, 50, 20, 10), turns=1, seconds=2.5):
+    return {
+        "stopReason": reason,
+        "num_turns": turns,
+        "duration_seconds": seconds,
         "usage": dict(zip(("input_tokens", "cache_read_tokens", "output_tokens",
                            "thinking_tokens"), tokens)),
     }
 
 
-async def turn(backend, monkeypatch, terminal, *, rows=(), code=0, after_wait=None):
-    stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
-    for row in rows:
-        stdout.feed_data((json.dumps(row) + "\n").encode())
-    if terminal is not None:
-        stdout.feed_data((json.dumps({"event": "result", "result": terminal}) + "\n").encode())
-    stdout.feed_eof()
-    stderr.feed_eof()
-    process = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=None)
-    captured = {}
+async def turn(backend, monkeypatch, terminal, *, rows=(), conversation="conversation-a", after_updates=None):
+    calls = []
 
-    async def wait():
-        process.returncode = code
-        if after_wait:
-            after_wait()
-        return code
+    async def request(owner, method, params, **kwargs):
+        calls.append((method, params))
+        if method in {"session/new", "session/resume"}:
+            return {
+                "sessionId": params.get("sessionId", conversation),
+                "models": {"currentModelId": backend.model, "availableModels": [{"modelId": backend.model}]},
+            }
+        if method == "session/prompt":
+            await kwargs["before_write"]()
+            kwargs["on_written"]()
+            for row in rows:
+                owner.listeners[params["sessionId"]](row)
+            if after_updates:
+                after_updates()
+            if isinstance(terminal, Exception):
+                raise terminal
+            return terminal
+        pytest.fail(f"Unexpected ACP request {method}")
 
-    async def spawn(*args, **kwargs):
-        captured.update(args=args, kwargs=kwargs)
-        return process
-
-    process.wait = wait
-    monkeypatch.setattr(agy.asyncio, "create_subprocess_exec", spawn)
-    await backend.send("synthetic prompt")
-    events = [event async for event in backend.events()]
+    await backend.connect()
+    backend._owner.capabilities = {"sessionCapabilities": {"resume": {}}}
+    monkeypatch.setattr(acp.AcpProfile, "request", request)
+    await backend.send(InjectedMessage("synthetic prompt", USER, "synthetic-event"))
+    events = await asyncio.wait_for(_collect_events(backend), timeout=3)
     await backend._task
-    return events, captured
+    return events, calls
+
+
+async def _collect_events(backend):
+    return [event async for event in backend.events()]
 
 
 def ending(events):
@@ -82,103 +108,124 @@ def ending(events):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["terminal", "stream", "active-stream", "both"])
-@pytest.mark.parametrize("code", [0, 1])
-async def test_recovered_retry_error_never_emits_a_turn_error(backend_factory, monkeypatch, source, code):
-    backend = backend_factory()
-    rows = [] if source == "terminal" else [response_step(state="ACTIVE" if source == "active-stream" else "DONE")]
-    terminal = result(status="ERROR", response="answer" if source in {"terminal", "both"} else "",
-                      error=RETRY_ERROR)
-    events, _ = await turn(backend, monkeypatch, terminal, rows=rows, code=code)
+@pytest.mark.parametrize("rows", [
+    (), (text_update(),), (text_update("an"), text_update("swer")),
+    (text_update("retry context", thinking=True), text_update()),
+])
+@pytest.mark.parametrize("notice", [
+    "tool output", RETRY_ERROR,
+])
+async def test_successful_terminal_does_not_promote_diagnostic_text_to_turn_error(
+    backend_factory, monkeypatch, rows, notice,
+):
+    diagnostic = {
+        "sessionUpdate": "tool_call", "toolCallId": "diagnostic", "name": "read_file",
+        "status": "completed", "rawOutput": notice,
+    }
+    events, calls = await turn(backend_factory(), monkeypatch, result(), rows=[diagnostic, *rows])
     end = ending(events)
     assert end.metadata["ok"] is True
     assert end.metadata["stop_reason"] == "end_turn"
     assert "model_error" not in end.metadata
     assert not any(event.type == "error" for event in events)
+    assert [method for method, _ in calls].count("session/prompt") == 1
 
 
 @pytest.mark.asyncio
 async def test_replayed_sticky_error_does_not_poison_next_turn(backend_factory, monkeypatch):
     backend = backend_factory()
     for count in (1, 2):
-        events, captured = await turn(backend, monkeypatch, result(
-            status="ERROR", error=RETRY_ERROR, tokens=(100 * count, 50 * count, 20 * count, 10 * count),
+        diagnostic = {
+            "sessionUpdate": "tool_call", "toolCallId": "diagnostic", "name": "read_file",
+            "status": "failed", "rawOutput": RETRY_ERROR,
+        }
+        events, calls = await turn(backend, monkeypatch, result(
+            tokens=(100 * count, 50 * count, 20 * count, 10 * count),
             turns=count, seconds=2.5 * count,
-        ))
+        ), rows=[diagnostic, text_update()])
         assert ending(events).metadata["ok"] is True
         assert not any(event.type == "error" for event in events)
-        assert ("--conversation" in captured["args"]) == (count == 2)
+        assert [method for method, _ in calls] == (
+            ["session/new", "session/prompt"] if count == 1 else ["session/prompt"]
+        )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error,reason", [
-    (RETRY_ERROR, "model"), ("OAuth credential expired", "credentials"),
-    ("location eligibility refused", "credentials"), ("quota exhausted", "quota"),
-    ("rate limit exceeded", "quota"),
-])
-async def test_unrecovered_failure_after_prior_success_still_fails(backend_factory, monkeypatch, error, reason):
+@pytest.mark.parametrize("reason", ["refusal", "max_tokens", "max_turn_requests", "cancelled", "error"])
+async def test_unrecovered_failure_after_prior_success_still_fails(backend_factory, monkeypatch, reason):
     backend = backend_factory()
     await turn(backend, monkeypatch, result())
-    events, _ = await turn(backend, monkeypatch, result(status="ERROR", response="", error=error))
+    events, calls = await turn(backend, monkeypatch, result(reason=reason))
     end = ending(events)
     assert end.metadata["ok"] is False
     assert end.metadata["stop_reason"] == reason
     assert end.metadata["model_error"] == reason
-    assert [event.content for event in events if event.type == "error"] == [error]
+    assert [method for method, _ in calls] == ["session/prompt"]
     # A failed terminal with unchanged totals must not charge the prior turn twice.
     assert end.metadata["input_tokens"] == 0
     assert end.metadata["cost_usd"] == 0
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error,reason", [("OAuth refused", "credentials"), ("quota exhausted", "quota")])
-@pytest.mark.parametrize("completed", [False, True])
-async def test_partial_auth_quota_failure_requires_completion(backend_factory, monkeypatch, error, reason, completed):
-    events, _ = await turn(backend_factory(), monkeypatch, result(status="ERROR", response="", error=error),
-                           rows=[response_step(state="DONE" if completed else "ACTIVE")])
+@pytest.mark.parametrize("failure,reason", [
+    (lambda: acp.AcpAccountDisabledError("ACP account disabled"), "credentials"),
+    (lambda: acp.AcpRPCRejected(-32000), "protocol"),
+    (lambda: acp.AcpQuotaCooldownError(message="ACP quota exhausted"), "antigravity_cooldown"),
+])
+@pytest.mark.parametrize("reply", ["answer", "partial"])
+async def test_partial_or_completed_output_cannot_override_rpc_failure(
+    backend_factory, monkeypatch, failure, reason, reply,
+):
+    events, calls = await turn(backend_factory(), monkeypatch, failure(), rows=[text_update(reply)])
     end = ending(events)
-    assert end.metadata["ok"] is completed
-    assert end.metadata["stop_reason"] == ("end_turn" if completed else reason)
-    assert sum(event.type == "error" for event in events) == int(not completed)
+    assert end.metadata["ok"] is False
+    assert end.metadata["model_error"] == reason
+    assert end.metadata["assistant_text"] == reply
+    assert sum(event.type == "error" for event in events) == 1
+    assert [method for method, _ in calls].count("session/prompt") == 1
 
 
 @pytest.mark.asyncio
-async def test_terminal_response_can_recover_sticky_auth_error(backend_factory, monkeypatch):
-    events, _ = await turn(backend_factory(), monkeypatch, result(status="ERROR", error="OAuth refused"))
+async def test_tool_auth_failure_can_be_followed_by_successful_assistant_reply(backend_factory, monkeypatch):
+    tool = {
+        "sessionUpdate": "tool_call", "toolCallId": "read", "name": "read_file",
+        "status": "failed", "rawOutput": "OAuth refused",
+    }
+    events, _ = await turn(backend_factory(), monkeypatch, result(), rows=[tool, text_update()])
     assert ending(events).metadata["ok"] is True
+    assert ending(events).metadata["assistant_text"] == "answer"
     assert not any(event.type == "error" for event in events)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rows", [[], [response_step("  ")], [{"event": "step_update", "step_update": {
-    "step_type": "thinking", "text_delta": "thoughts", "state": "DONE",
-}}]])
+@pytest.mark.parametrize("rows", [[], [text_update("  ")], [text_update("thoughts", thinking=True)]])
 async def test_non_assistant_output_does_not_recover_model_failure(backend_factory, monkeypatch, rows):
-    events, _ = await turn(backend_factory(), monkeypatch, result(status="ERROR", response="", error=RETRY_ERROR), rows=rows)
-    assert ending(events).metadata["stop_reason"] == "model"
+    events, _ = await turn(backend_factory(), monkeypatch, result(reason="refusal"), rows=rows)
+    assert ending(events).metadata["stop_reason"] == "refusal"
     assert ending(events).metadata["ok"] is False
 
 
 @pytest.mark.asyncio
 async def test_output_without_terminal_is_still_protocol_failure(backend_factory, monkeypatch):
-    events, _ = await turn(backend_factory(), monkeypatch, None, rows=[response_step()])
+    events, _ = await turn(
+        backend_factory(), monkeypatch, acp.AcpError("ACP transport EOF"), rows=[text_update()],
+    )
     assert ending(events).metadata["ok"] is False
     assert ending(events).metadata["model_error"] == "protocol"
     assert sum(event.type == "error" for event in events) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state,info", [
-    ("ERROR", {"error": {"message": "synthetic tool failure"}}),
-    ("DONE", {"error": "synthetic tool failure"}),
-    ("ERROR", {"output": "synthetic tool failure"}),
+@pytest.mark.parametrize("output", [
+    {"error": {"message": "synthetic tool failure"}},
+    {"error": "synthetic tool failure"},
+    "synthetic tool failure",
 ])
-async def test_tool_error_is_a_single_result_and_completed_turn_stays_ok(backend_factory, monkeypatch, state, info):
-    tool = {"event": "step_update", "step_update": {
-        "step_type": "tool", "tool_name": "run_command", "state": state,
-        "conversation_id": "conversation-a", "step_index": 1,
-        "tool_info": {"parameters": {"CommandLine": "false"}, **info},
-    }}
+async def test_tool_error_is_a_single_result_and_completed_turn_stays_ok(backend_factory, monkeypatch, output):
+    tool = {
+        "sessionUpdate": "tool_call", "toolCallId": "run", "name": "run_command", "status": "failed",
+        "rawInput": {"CommandLine": "false"}, "rawOutput": output,
+    }
     events, _ = await turn(backend_factory(), monkeypatch, result(), rows=[tool, tool])
     results = [event for event in events if event.type == "tool_result"]
     assert len(results) == 1
@@ -213,7 +260,7 @@ def metadata(used=183159, maximum=256000):
 
 
 def write_metadata(backend, rows, *, conversation="conversation-a", wal=False):
-    database = backend.home / ".gemini/antigravity-cli/conversations" / f"{conversation}.db"
+    database = backend.home / ".gemini/antigravity-acp/conversations" / f"{conversation}.db"
     database.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database)
     if wal:
@@ -224,16 +271,22 @@ def write_metadata(backend, rows, *, conversation="conversation-a", wal=False):
     return connection, database
 
 
-@pytest.mark.asyncio
-async def test_latest_generation_context_is_read_after_process_wait(backend_factory, monkeypatch):
+def test_latest_generation_context_overrides_aggregate_usage(backend_factory):
     backend = backend_factory()
+    # Deliberately insert in non-idx order; latest generation beats aggregate usage.
+    connection, _ = write_metadata(backend, [(9, metadata()), (1, metadata(42, 256000))])
+    connection.close()
+    context = agy._conversation_context(backend.home, "conversation-a", backend.context_limit)
+    assert context == KnownContext(183159, 256000, 71)
 
-    def finish():
-        # Deliberately insert in non-idx order; latest generation beats aggregate usage.
-        connection, _ = write_metadata(backend, [(9, metadata()), (1, metadata(42, 256000))])
-        connection.close()
 
-    events, _ = await turn(backend, monkeypatch, result(), after_wait=finish)
+@pytest.mark.asyncio
+async def test_latest_acp_context_is_used_at_terminal(backend_factory, monkeypatch):
+    backend = backend_factory()
+    events, _ = await turn(backend, monkeypatch, result(), rows=[
+        {"sessionUpdate": "usage_update", "used": 42, "size": 256000},
+        {"sessionUpdate": "usage_update", "used": 183159, "size": 256000},
+    ])
     end = ending(events)
     assert end.usage.current == KnownContext(183159, 256000, 71)
     assert end.usage.aggregate.input_tokens == 100
@@ -303,7 +356,7 @@ async def test_missing_or_unreadable_metadata_never_breaks_turn(backend_factory,
     assert isinstance(ending(events).usage.current, UnknownContext)
     assert not any(event.type == "error" for event in events)
     if case == "missing":
-        assert not (backend.home / ".gemini/antigravity-cli/conversations").exists()
+        assert not (backend.home / ".gemini/antigravity-acp/conversations").exists()
 
 
 @pytest.mark.parametrize("conversation", [None, "../outside", "/absolute", "bad?mode=rw"])
@@ -318,12 +371,13 @@ def test_invalid_conversation_never_opens_a_database(backend_factory, monkeypatc
 @pytest.mark.asyncio
 async def test_multiturn_usage_is_delta_and_survives_backend_recreation(backend_factory, monkeypatch):
     backend = backend_factory()
-    first, captured = await turn(backend, monkeypatch, result(tokens=(1000, 500, 100, 25), turns=3, seconds=5.25))
-    assert "--conversation" not in captured["args"]
+    first, calls = await turn(backend, monkeypatch, result(tokens=(1000, 500, 100, 25), turns=3, seconds=5.25))
+    assert [method for method, _ in calls] == ["session/new", "session/prompt"]
     assert ending(first).metadata["cost_usd"] == pytest.approx(.00305)
     backend = backend_factory(resume="conversation-a")
-    second, captured = await turn(backend, monkeypatch, result(tokens=(1400, 800, 150, 40), turns=5, seconds=8))
-    assert captured["args"][captured["args"].index("--conversation") + 1] == "conversation-a"
+    second, calls = await turn(backend, monkeypatch, result(tokens=(1400, 800, 150, 40), turns=5, seconds=8))
+    assert calls[0][0] == "session/prompt"
+    assert calls[0][1]["sessionId"] == "conversation-a"
     end = ending(second)
     assert end.usage.aggregate.input_tokens == end.metadata["input_tokens"] == 400
     assert end.metadata["cached_input_tokens"] == end.metadata["cache_read"] == 300
@@ -334,73 +388,86 @@ async def test_multiturn_usage_is_delta_and_survives_backend_recreation(backend_
     assert end.metadata["cost_usd"] == end.metadata["cost_usd_cached"] == pytest.approx(.00133)
     assert end.metadata["cost_is_delta"] is True
     assert end.metadata["cost_unaccounted"] is False
-    state = json.loads((backend.home / "orchestra-conversation.json").read_text())
-    assert state["cumulative"] == {
+    assert backend._owner.usage_totals["conversation-a"] == {
         "input_tokens": 1400, "cache_read_tokens": 800, "output_tokens": 150,
         "thinking_tokens": 40, "num_turns": 5, "duration_seconds": 8,
     }
     third, _ = await turn(backend, monkeypatch, result(tokens=(1400, 800, 150, 40), turns=5, seconds=8))
     assert ending(third).metadata["cost_usd"] == 0
     assert ending(third).metadata["num_turns"] == 1
-    assert ending(third).metadata["turn_duration_ms"] == 0
+    assert ending(third).metadata["turn_duration_ms"] >= 1
     assert ending(third).metadata["event_id"] != end.metadata["event_id"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reset", ["conversation", "generation", "model", "counters", "single-counter"])
-async def test_usage_baseline_resets_with_its_identity_or_cli_epoch(backend_factory, monkeypatch, reset):
+@pytest.mark.parametrize("reset", ["conversation", "profile", "model", "counters", "single-counter"])
+async def test_usage_baseline_resets_with_its_identity_or_counter_epoch(backend_factory, monkeypatch, reset):
     backend = backend_factory()
     await turn(backend, monkeypatch, result(tokens=(1000, 500, 100, 25), turns=3, seconds=5))
+    owner = backend._owner
     next_result = result(tokens=(400, 300, 50, 15), turns=2, seconds=3)
+    conversation = "conversation-a"
     if reset == "conversation":
-        next_result["conversation_id"] = "conversation-b"
-    elif reset == "generation":
-        monkeypatch.setattr(agy, "read_auth_snapshot", lambda _: AuthSnapshot(b"synthetic-b", "generation-b"))
+        backend = backend_factory()
+        conversation = "conversation-b"
+    elif reset == "profile":
+        monkeypatch.setattr(agy, "ANTIGRAVITY_AUTH_HOME", backend.home.with_name("second-profile"))
+        backend = backend_factory()
     elif reset == "model":
-        backend = backend_factory(resume="conversation-a", model="gemini-4-argon-high")
+        backend = backend_factory(model="gemini-4-argon-high")
+        conversation = "conversation-b"
     elif reset == "single-counter":
         next_result = result(tokens=(1400, 300, 150, 40), turns=5, seconds=8)
-    events, captured = await turn(backend, monkeypatch, next_result)
+    events, calls = await turn(backend, monkeypatch, next_result, conversation=conversation)
     end = ending(events)
     assert end.metadata["input_tokens"] == next_result["usage"]["input_tokens"]
     assert end.metadata["output_tokens"] == next_result["usage"]["output_tokens"]
     assert end.metadata["cache_read"] == next_result["usage"]["cache_read_tokens"]
     assert end.metadata["num_turns"] == next_result["num_turns"]
     assert end.metadata["turn_duration_ms"] == next_result["duration_seconds"] * 1000
-    if reset in {"generation", "model"}:
-        assert "--conversation" not in captured["args"]
+    if reset in {"conversation", "model", "profile"}:
+        assert [method for method, _ in calls] == ["session/new", "session/prompt"]
+    if reset == "profile":
+        assert backend._owner.epoch != owner.epoch
+        assert owner.usage_totals["conversation-a"]["input_tokens"] == 1000
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", [None, "invalid json", [], {"model": "gemini-4-carbon-high",
-    "generation": "generation-a", "conversation_id": "conversation-a"}])
-async def test_old_missing_or_malformed_state_migrates_without_crashing(backend_factory, monkeypatch, state):
-    backend = backend_factory(resume="conversation-a")
+@pytest.mark.parametrize("state", [None, "invalid json", "[]",
+    '{"model":"gemini-4-carbon-high","generation":"generation-a","conversation_id":"conversation-a"}'])
+async def test_retired_conversation_state_is_ignored(backend_factory, monkeypatch, state):
+    backend = backend_factory()
     backend.home.mkdir(parents=True)
+    state_path = backend.home / "orchestra-conversation.json"
     if state is not None:
-        (backend.home / "orchestra-conversation.json").write_text(state if isinstance(state, str) else json.dumps(state))
+        state_path.write_text(state)
     events, _ = await turn(backend, monkeypatch, result())
     assert ending(events).metadata["ok"] is True
     assert ending(events).metadata["input_tokens"] == 100
-    assert "cumulative" in json.loads((backend.home / "orchestra-conversation.json").read_text())
+    if state is None:
+        assert not state_path.exists()
+    else:
+        assert state_path.read_text() == state
 
 
 @pytest.mark.asyncio
-async def test_absent_telemetry_preserves_baseline_for_next_report(backend_factory, monkeypatch):
+async def test_absent_telemetry_preserves_primary_baseline_without_inventing_timing(backend_factory, monkeypatch):
     backend = backend_factory()
     await turn(backend, monkeypatch, result())
-    partial = result()
-    partial.pop("usage")
-    partial.pop("duration_seconds")
-    partial.pop("num_turns")
-    events, _ = await turn(backend, monkeypatch, partial)
-    assert ending(events).metadata["input_tokens"] == 0
-    assert ending(events).metadata["num_turns"] == 1
-    assert ending(events).metadata["turn_duration_ms"] is None
+    events, _ = await turn(backend, monkeypatch, {"stopReason": "end_turn"})
+    end = ending(events)
+    assert end.metadata["input_tokens"] == 0
+    assert end.metadata["num_turns"] == 1
+    assert end.usage.aggregate.accuracy == "unknown"
+    assert end.metadata["cost_unaccounted"] is True
+    assert backend._owner.usage_totals[backend.session_id] == {
+        "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 20, "num_turns": 1,
+    }
     events, _ = await turn(backend, monkeypatch, result(tokens=(150, 75, 30, 15), turns=2, seconds=4))
-    assert ending(events).metadata["input_tokens"] == 50
-    assert ending(events).metadata["reasoning_tokens"] == 5
-    assert ending(events).metadata["turn_duration_ms"] == 1500
+    end = ending(events)
+    assert end.metadata["input_tokens"] == 50
+    assert end.metadata["reasoning_tokens"] == 0
+    assert backend._owner.usage_totals[backend.session_id]["duration_seconds"] == 4
 
 
 @pytest.mark.asyncio
@@ -412,15 +479,16 @@ async def test_invalid_cumulative_counters_fail_soft(backend_factory, monkeypatc
     end = ending(events)
     assert end.metadata["ok"] is True
     assert end.metadata["input_tokens"] == end.metadata["output_tokens"] == end.metadata["cache_read"] == 0
-    assert end.metadata["reasoning_tokens"] is None
+    assert end.metadata["reasoning_tokens"] == 0
     assert end.metadata["num_turns"] == 1
-    assert end.metadata["turn_duration_ms"] is None
+    assert end.usage.aggregate.accuracy == "unknown"
+    assert "duration_seconds" not in backend._owner.usage_totals[backend.session_id]
 
 
 @pytest.mark.asyncio
 async def test_failed_turn_spend_advances_baseline_without_becoming_success(backend_factory, monkeypatch):
     backend = backend_factory()
-    events, _ = await turn(backend, monkeypatch, result(status="ERROR", response="", error=RETRY_ERROR))
+    events, _ = await turn(backend, monkeypatch, result(reason="refusal"))
     assert ending(events).metadata["ok"] is False
     assert ending(events).metadata["cost_usd"] > 0
     events, _ = await turn(backend, monkeypatch, result(tokens=(150, 75, 30, 15), turns=2, seconds=4))
@@ -429,18 +497,21 @@ async def test_failed_turn_spend_advances_baseline_without_becoming_success(back
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", ["OAuth refused", "quota exhausted"])
+@pytest.mark.parametrize("failure", [
+    lambda: acp.AcpAccountDisabledError("ACP account disabled"),
+    lambda: acp.AcpQuotaCooldownError(message="ACP quota exhausted"),
+])
 @pytest.mark.parametrize("last_step", ["tool", "partial-response"])
-async def test_intermediate_reply_does_not_hide_later_terminal_refusal(backend_factory, monkeypatch, error, last_step):
-    rows = [response_step("I will inspect the file")]
+async def test_intermediate_reply_does_not_hide_later_terminal_refusal(backend_factory, monkeypatch, failure, last_step):
+    rows = [text_update("I will inspect the file")]
     if last_step == "tool":
-        rows.append({"event": "step_update", "step_update": {
-            "step_type": "tool", "tool_name": "read_file", "state": "DONE", "step_index": 1,
-            "tool_info": {"output": "file contents"},
-        }})
+        rows.append({
+            "sessionUpdate": "tool_call", "toolCallId": "read", "name": "read_file",
+            "status": "completed", "rawOutput": "file contents",
+        })
     else:
-        rows.append(response_step("partial", "ACTIVE"))
-    events, _ = await turn(backend_factory(), monkeypatch, result(status="ERROR", response="", error=error), rows=rows)
+        rows.append(text_update("partial"))
+    events, _ = await turn(backend_factory(), monkeypatch, failure(), rows=rows)
     assert ending(events).metadata["ok"] is False
     assert sum(event.type == "error" for event in events) == 1
 
@@ -448,7 +519,11 @@ async def test_intermediate_reply_does_not_hide_later_terminal_refusal(backend_f
 @pytest.mark.asyncio
 async def test_interrupted_terminal_accounts_spend_and_stays_interrupted(backend_factory, monkeypatch):
     backend = backend_factory()
-    events, _ = await turn(backend, monkeypatch, result(), after_wait=lambda: setattr(backend, "_interrupted", True))
+
+    def interrupt():
+        backend._task.cancel()
+
+    events, _ = await turn(backend, monkeypatch, result(), after_updates=interrupt)
     end = ending(events)
     assert end.metadata["ok"] is False
     assert end.metadata["stop_reason"] == "interrupt"
@@ -459,11 +534,13 @@ async def test_interrupted_terminal_accounts_spend_and_stays_interrupted(backend
 
 
 @pytest.mark.asyncio
-async def test_terminal_context_uses_conversation_without_init_event(backend_factory, monkeypatch):
+async def test_terminal_context_uses_current_acp_sample_without_reading_saved_conversation(backend_factory, monkeypatch):
     backend = backend_factory(resume="conversation-old")
     connection, _ = write_metadata(backend, [(1, metadata(12, 256000))], conversation="conversation-old")
     connection.close()
-    connection, _ = write_metadata(backend, [(1, metadata())], conversation="conversation-new")
-    connection.close()
-    events, _ = await turn(backend, monkeypatch, result(conversation="conversation-new"))
+    events, calls = await turn(backend, monkeypatch, result(), rows=[
+        {"sessionUpdate": "usage_update", "used": 183159, "size": 256000},
+    ])
+    assert calls[0][0] == "session/resume"
+    assert calls[0][1]["sessionId"] == "conversation-old"
     assert ending(events).usage.current == KnownContext(183159, 256000, 71)
