@@ -1,0 +1,7 @@
+overlay_schema_version: 1
+name: overlay-demo
+description: Synthetic private overlay template for Orchestra Public Core + Private Overlay.
+
+projects:
+  example-app:
+    scope: /srv/example-app

@@ -114,6 +114,12 @@ def _warn_once(path: Path, key: str, message: str) -> None:
 # ── file storage ──
 
 def _path(scope: str) -> Path:
+    if _norm(scope) == _norm(ORCHESTRA_SCOPE):
+        from app.overlay import overlay_temp_rules_file
+
+        overlay_path = overlay_temp_rules_file()
+        if overlay_path is not None:
+            return overlay_path
     return Path(scope) / RULES_FILE
 
 
@@ -266,19 +272,22 @@ def _write_and_commit(scope: str, entries: list[dict], message: str, *, strict: 
     `strict=False` (migration only) keeps the written file when git refuses, so a rule that
     is already in force is never dropped just because a commit was impossible.
     """
-    if not (Path(scope) / ".orchestra" / "layout.json").is_file():
+    path = _path(scope)
+    is_overlay_path = path != Path(scope) / RULES_FILE
+    if not is_overlay_path and not (Path(scope) / ".orchestra" / "layout.json").is_file():
         # Creating `.orchestra/` in a project without a layout would make its prompt assembly fail.
         raise RuleError(409, f"{scope} has no .orchestra/layout.json; temporary rules need an Orchestra project")
-    blocker = _git_blocker(scope)
+    git_root = str(path.parent) if is_overlay_path else scope
+    git_rel = path.name if is_overlay_path else str(RULES_FILE)
+    blocker = _git_blocker(git_root)
     if blocker:
         if strict:
             raise RuleError(409, f"cannot record the rule in git: {blocker}")
         logger.warning("temporary rules %s written without a commit: %s", scope, blocker)
-    path = _path(scope)
     original = path.read_bytes() if path.exists() else None
     path.parent.mkdir(parents=True, exist_ok=True)
     _replace_bytes(path, _dump(entries).encode())
-    if blocker or not _is_repo(scope):
+    if blocker or not _is_repo(git_root):
         return
 
     def rollback() -> None:
@@ -286,11 +295,11 @@ def _write_and_commit(scope: str, entries: list[dict], message: str, *, strict: 
             path.unlink(missing_ok=True)
         else:
             _replace_bytes(path, original)
-        _git(scope, "reset", "-q", "--", str(RULES_FILE))
+        _git(git_root, "reset", "-q", "--", git_rel)
 
-    added = _git(scope, "add", "--", str(RULES_FILE))
+    added = _git(git_root, "add", "--", git_rel)
     if added.returncode == 0:
-        done = _git(scope, "commit", "-m", message, "--only", "--", str(RULES_FILE))
+        done = _git(git_root, "commit", "-m", message, "--only", "--", git_rel)
     if added.returncode != 0 or done.returncode != 0:
         detail = (added.stderr if added.returncode else done.stderr or done.stdout).strip()
         if not strict:

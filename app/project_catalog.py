@@ -237,7 +237,14 @@ def reset_cache() -> None:
 def catalog_path() -> Path:
     """Домашний файл этой установки — сироты без scope и точка входа в слитый вид."""
     override = os.environ.get("ORCHESTRA_PROJECT_CATALOG", "").strip()
-    return Path(override) if override else CATALOG_PATH
+    if override:
+        return Path(override)
+    from app.overlay import overlay_projects_file
+
+    overlay_path = overlay_projects_file()
+    if overlay_path is not None:
+        return overlay_path
+    return CATALOG_PATH
 
 
 def scope_root(scope: str) -> Path:

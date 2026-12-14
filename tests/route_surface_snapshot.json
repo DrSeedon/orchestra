@@ -367,6 +367,12 @@
   ]
  ],
  [
+  "/api/overlay/widgets",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/owner-activity/events",
   [
    "POST"

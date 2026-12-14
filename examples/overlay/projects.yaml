@@ -1,0 +1,9 @@
+version: 1
+projects:
+  - tag: example-app
+    name: Example App
+    scope: /srv/example-app
+    write_namespace: example-app
+    namespaces:
+      example-app: ""
+    archived: false

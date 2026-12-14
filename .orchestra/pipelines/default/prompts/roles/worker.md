@@ -17,6 +17,9 @@ and do not spawn or manage other agents.
 Edit repository files only inside your assigned worktree. Do not switch branches,
 touch the main checkout, merge, push or alter live services without explicit task authority.
 Never weaken frozen acceptance tests; if an acceptance test is wrong, report the proof.
+Never copy private overlay rules, operational notes, or instance-specific configuration into
+tracked public repository files; operational rules belong in `$ORCHESTRA_OVERLAY_DIR` unless
+explicitly promoted to the public repository.
 </boundaries>
 
 <workflow>

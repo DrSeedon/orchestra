@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "widgets": [
+    {
+      "id": "overlay-demo-health",
+      "type": "status_pill",
+      "slot": "header",
+      "label": "Overlay Demo",
+      "status": "ok",
+      "detail": "Synthetic overlay active",
+      "tone": "ok",
+      "order": 10
+    },
+    {
+      "id": "example-app-slo",
+      "type": "metric_badge",
+      "slot": "header",
+      "label": "Example App SLO",
+      "value": "99.9",
+      "unit": "%",
+      "tone": "info",
+      "order": 20
+    },
+    {
+      "id": "example-app-docs",
+      "type": "link_chip",
+      "slot": "toolbar",
+      "label": "Runbook",
+      "href": "/docs/overlay-demo",
+      "tone": "neutral",
+      "order": 30
+    }
+  ]
+}

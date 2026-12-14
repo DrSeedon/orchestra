@@ -46,9 +46,13 @@ integration and live verification. Distinguish merged code on disk from active r
 <artifact-reading>
 ## Evidence review
 Read worker completion reports in full—including failed/skipped checks and residual risks—and
-inspect actual diffs or raw evidence before merging or reporting to the user. Save durable
-findings under `.orchestra/kb/` when warranted, and complete both evidence acceptance and
-user-facing explanation before closing research tasks.
+inspect actual diffs or raw evidence before merging or reporting to the user. When
+`ORCHESTRA_OVERLAY_DIR` is configured, save enduring owner decisions, operational rules, and
+instance-specific notes in the private overlay (`$ORCHESTRA_OVERLAY_DIR/global/rules.d/` or
+`$ORCHESTRA_OVERLAY_DIR/projects/<id>/rules.d/`) by default rather than tracked public
+`AGENTS.md` or `.orchestra/kb/`; promote generic product rules to the public repository only
+on an explicit decision. Complete both evidence acceptance and user-facing explanation before
+closing research tasks.
 </artifact-reading>
 
 <user-attention>

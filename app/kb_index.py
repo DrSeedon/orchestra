@@ -55,24 +55,46 @@ def kb_topic_index(root: str | Path) -> dict[str, str]:
     return entries
 
 
-def kb_index_block(scope: str) -> str:
+def kb_index_block(
+    scope: str,
+    *,
+    role: str = "",
+    is_orchestrator: bool | None = None,
+    allow_overlay_context: bool = False,
+) -> str:
     """The KB index block injected into an agent's system prompt, or "" when there is none.
+
+    Merges repository ``<scope>/.orchestra/kb/`` with private overlay ``global/kb.d/`` and
+    strictly scoped ``projects/<project_id>/kb.d/`` (subject to public-core worker isolation).
 
     A project without a KB gets nothing at all — an empty heading reads as "this project
     has no knowledge worth reading", which is a claim we have no evidence for.
     """
-    if not scope:
-        return ""
-    try:
-        entries = kb_topic_index(scope)
-    except OSError as exc:
-        # Unreadable README is an environment fault, not a broken index: refusing here
-        # would take down every spawn in that project over a permission bit.
-        logger.warning("KB index unreadable in %s: %s", scope, exc)
-        return ""
-    if not entries:
-        return ""
-    lines = "\n".join(
-        f"- [{description}](.orchestra/kb/{path})" for path, description in entries.items()
+    from app.overlay import overlay_kb_entries
+
+    repo_entries: dict[str, str] = {}
+    if scope:
+        try:
+            repo_entries = kb_topic_index(scope)
+        except OSError as exc:
+            # Unreadable README is an environment fault, not a broken index: refusing here
+            # would take down every spawn in that project over a permission bit.
+            logger.warning("KB index unreadable in %s: %s", scope, exc)
+            repo_entries = {}
+
+    extra_entries = overlay_kb_entries(
+        scope,
+        role=role,
+        is_orchestrator=is_orchestrator,
+        allow_overlay_context=allow_overlay_context,
     )
-    return f"{_HEADER}\n\n{lines}"
+
+    if not repo_entries and not extra_entries:
+        return ""
+
+    lines: list[str] = [
+        f"- [{description}](.orchestra/kb/{path})" for path, description in repo_entries.items()
+    ]
+    for entry in extra_entries:
+        lines.append(f"- [{entry.description}]({entry.path})")
+    return f"{_HEADER}\n\n" + "\n".join(lines)

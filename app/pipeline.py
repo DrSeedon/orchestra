@@ -459,6 +459,36 @@ def _load_pipeline_cached(name: str, path: Path, stamp: tuple[int, int]) -> Pipe
     return cfg
 
 
+def _resolve_pipeline_manifest(name: str) -> Path | None:
+    """Resolve ``pipeline.yaml`` with private overlay pipelines layered over public pipelines."""
+    from app.overlay import OverlayValidationError, overlay_pipelines_dir, safe_overlay_subpath
+
+    overlay_pdir = overlay_pipelines_dir()
+    if overlay_pdir is not None:
+        try:
+            candidate = safe_overlay_subpath(overlay_pdir, name, "pipeline.yaml")
+            if candidate.is_file():
+                return candidate
+        except OverlayValidationError as exc:
+            logger.warning("Ignoring unsafe overlay pipeline '%s': %s", name, exc)
+    public_path = PIPELINES_DIR / name / "pipeline.yaml"
+    if public_path.is_file():
+        return public_path
+    return None
+
+
+def _has_overlay_pipeline(name: str) -> bool:
+    from app.overlay import OverlayValidationError, overlay_pipelines_dir, safe_overlay_subpath
+
+    overlay_pdir = overlay_pipelines_dir()
+    if overlay_pdir is None or not _is_safe_component(name):
+        return False
+    try:
+        return safe_overlay_subpath(overlay_pdir, name, "pipeline.yaml").is_file()
+    except OverlayValidationError:
+        return False
+
+
 def load_pipeline(name: str) -> PipelineConfig:
     """Прочитать ``.orchestra/pipelines/<name>/pipeline.yaml``, провалидировать, кэшировать.
 
@@ -482,9 +512,9 @@ def load_pipeline(name: str) -> PipelineConfig:
         raise FileNotFoundError("pipeline name is empty")
     if not _is_safe_component(name):
         raise ValueError(f"unsafe pipeline name '{name}'")
-    path = PIPELINES_DIR / name / "pipeline.yaml"
-    if not path.is_file():
-        raise FileNotFoundError(f"pipeline '{name}' not found at {path}")
+    path = _resolve_pipeline_manifest(name)
+    if path is None:
+        raise FileNotFoundError(f"pipeline '{name}' not found at {PIPELINES_DIR / name / 'pipeline.yaml'}")
     unstable: _ManifestUnstable | None = None
     for _ in range(3):
         st = path.stat()
@@ -514,23 +544,28 @@ def get_worktree_config(pipeline_name: str) -> Worktree:
 
 
 def list_pipelines() -> list[dict]:
-    """Скан ``.orchestra/pipelines/`` (включая gitignored). Для UI-дропдауна.
+    """Скан ``.orchestra/pipelines/`` и overlay ``pipelines/``. Для UI-дропдауна.
 
     Возвращает ``[{name, description, roles:[...], valid:bool, error:str|None}]``.
     Битый манифест НЕ роняет список — помечается ``valid=False`` с текстом ошибки.
     """
-    out: list[dict] = []
-    if not PIPELINES_DIR.is_dir():
-        return out
-    for d in sorted(PIPELINES_DIR.iterdir()):
-        if not d.is_dir() or not (d / "pipeline.yaml").is_file():
+    from app.overlay import overlay_pipelines_dir
+
+    names: set[str] = set()
+    for base in (PIPELINES_DIR, overlay_pipelines_dir()):
+        if base is None or not base.is_dir():
             continue
+        for d in base.iterdir():
+            if d.is_dir() and _is_safe_component(d.name) and (d / "pipeline.yaml").is_file():
+                names.add(d.name)
+    out: list[dict] = []
+    for name in sorted(names):
         try:
-            cfg = load_pipeline(d.name)
+            cfg = load_pipeline(name)
             out.append({"name": cfg.name, "description": cfg.description,
                         "roles": sorted(cfg.roles), "valid": True, "error": None})
         except Exception as e:  # noqa: BLE001 — намеренно глотаем, чтобы список не падал
-            out.append({"name": d.name, "description": "", "roles": [],
+            out.append({"name": name, "description": "", "roles": [],
                         "valid": False, "error": str(e)})
     return out
 
@@ -667,17 +702,51 @@ def known_roles(pipeline_name: str) -> list[str]:
 # ── Резолв путей промпта (полная изоляция: только .orchestra/pipelines/<name>/prompts/) ─
 
 def prompt_path(pipeline_name: str, rel: str) -> Path:
-    """Путь к слою промпта. ВСЕГДА внутри ``.orchestra/pipelines/<name>/prompts/``.
+    """Путь к слою промпта. При наличии overlay-пайплайна слой сначала ищется в
+    ``$ORCHESTRA_OVERLAY_DIR/pipelines/<name>/prompts/``, затем в ``.orchestra/pipelines/<name>/prompts/``.
 
     ``rel`` — элемент prompt_layers (``base.md``, ``roles/coder.md``, ``_pipeline.md``).
-    Единственный источник — ``.orchestra/pipelines/<name>/prompts/`` (app/prompts/ удалён).
     """
-    return PIPELINES_DIR / pipeline_name / "prompts" / rel
+    from app.overlay import OverlayValidationError, overlay_pipelines_dir, safe_overlay_subpath
+
+    overlay_pdir = overlay_pipelines_dir()
+    if overlay_pdir is not None and _is_safe_component(pipeline_name) and _is_safe_rel(rel):
+        try:
+            candidate = safe_overlay_subpath(overlay_pdir, pipeline_name, "prompts", rel)
+            if candidate.is_file():
+                return candidate
+        except OverlayValidationError as exc:
+            logger.warning("Ignoring unsafe overlay prompt path '%s/%s': %s", pipeline_name, rel, exc)
+    public_path = PIPELINES_DIR / pipeline_name / "prompts" / rel
+    if public_path.is_file():
+        return public_path
+    if pipeline_name != DEFAULT_PIPELINE and _has_overlay_pipeline(pipeline_name):
+        fallback = PIPELINES_DIR / DEFAULT_PIPELINE / "prompts" / rel
+        if fallback.is_file():
+            return fallback
+    return public_path
 
 
 def template_path(pipeline_name: str, template: str) -> Path:
-    """Путь к шаблону doc-папки внутри ``.orchestra/pipelines/<name>/templates/``."""
-    return PIPELINES_DIR / pipeline_name / "templates" / template
+    """Путь к шаблону doc-папки (overlay ``pipelines/<name>/templates/`` → public)."""
+    from app.overlay import OverlayValidationError, overlay_pipelines_dir, safe_overlay_subpath
+
+    overlay_pdir = overlay_pipelines_dir()
+    if overlay_pdir is not None and _is_safe_component(pipeline_name) and _is_safe_rel(template):
+        try:
+            candidate = safe_overlay_subpath(overlay_pdir, pipeline_name, "templates", template)
+            if candidate.is_file():
+                return candidate
+        except OverlayValidationError as exc:
+            logger.warning("Ignoring unsafe overlay template '%s/%s': %s", pipeline_name, template, exc)
+    public_path = PIPELINES_DIR / pipeline_name / "templates" / template
+    if public_path.is_file():
+        return public_path
+    if pipeline_name != DEFAULT_PIPELINE and _has_overlay_pipeline(pipeline_name):
+        fallback = PIPELINES_DIR / DEFAULT_PIPELINE / "templates" / template
+        if fallback.is_file():
+            return fallback
+    return public_path
 
 
 def build_prompt_modules(pipeline_name: str, modules: list[str] | tuple[str, ...]) -> str:
@@ -702,14 +771,20 @@ def provider_prompt_overlay(runtime: str) -> str:
     return prompt_path(DEFAULT_PIPELINE, "providers/antigravity.md").read_text().strip()
 
 
-def build_system_prompt(pipeline_name: str, role: str, scope: str = "") -> str:
+def build_system_prompt(
+    pipeline_name: str,
+    role: str,
+    scope: str = "",
+    *,
+    allow_overlay_context: bool = False,
+) -> str:
     """Собрать system_prompt из prompt_layers резолвнутой роли.
 
-    Каждый слой читается из ``.orchestra/pipelines/<name>/prompts/<layer>`` через
-    :func:`prompt_path` (единственный источник — app/prompts/ удалён). Отсутствующий
-    слой-файл пропускается. Конкатенация через ``\\n\\n``. Динамика (каталог ролей,
-    блоки других оркестраторов/воркеров) добавляется вызывающим в manager — здесь
-    только статика из файлов.
+    Каждый слой читается из ``.orchestra/pipelines/<name>/prompts/<layer>`` (или
+    оверлейного пайплайна) через :func:`prompt_path`. Отсутствующий слой-файл
+    пропускается. Конкатенация через ``\\n\\n``. Динамика (каталог ролей, блоки других
+    оркестраторов/воркеров) добавляется вызывающим в manager — здесь только статика из
+    файлов и провалидированные слои overlay (`global/` → `projects/<id>/`).
 
     После слоёв роли инлайнятся ``modules`` — переиспользуемые блоки промпта из
     ``prompts/modules/{m}.md`` (та же изоляция). Отсутствующий модуль пропускается с
@@ -718,6 +793,8 @@ def build_system_prompt(pipeline_name: str, role: str, scope: str = "") -> str:
     :raises FileNotFoundError: если манифест пайплайна отсутствует (на Этапе 3 manager
         ловит и делегирует в legacy-путь апстрима).
     """
+    from app.prompting import build_overlay_prompt_block
+
     rr = resolve_role(load_pipeline(pipeline_name), role)
     parts: list[str] = []
     for layer in rr.prompt_layers:
@@ -727,6 +804,14 @@ def build_system_prompt(pipeline_name: str, role: str, scope: str = "") -> str:
     module_text = build_prompt_modules(pipeline_name, rr.modules)
     if module_text:
         parts.append(module_text)
+    overlay_block = build_overlay_prompt_block(
+        scope,
+        role=rr.name,
+        is_orchestrator=rr.is_orchestrator,
+        allow_overlay_context=allow_overlay_context,
+    )
+    if overlay_block:
+        parts.append(overlay_block)
     return "\n\n".join(parts)
 
 

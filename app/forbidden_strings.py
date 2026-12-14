@@ -318,12 +318,32 @@ class _RulePath(Path):
         self.repo = Path(repo).resolve() if repo is not None else None
 
 
+def _overlay_forbidden_path() -> Path | None:
+    """Stdlib-only lookup for `$ORCHESTRA_OVERLAY_DIR/security/public-forbidden-strings.txt`."""
+    raw_dir = os.environ.get("ORCHESTRA_OVERLAY_DIR", "").strip()
+    if not raw_dir or "\x00" in raw_dir or ".." in Path(raw_dir).parts:
+        return None
+    try:
+        root = Path(raw_dir).resolve()
+        if not root.is_dir():
+            return None
+        candidate = (root / "security" / "public-forbidden-strings.txt").resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
 def list_path(repo: str | Path | None = None) -> Path:
-    """Explicit env override, else `data/secrets/` of the main checkout of `repo`
-    (worktrees have no `data/`), else of this installation."""
+    """Explicit env override, else overlay security list, else `data/secrets/` of the main
+    checkout of `repo` (worktrees have no `data/`), else of this installation."""
     override = os.environ.get(ENV_VAR)
     if override:
         return _RulePath(override, repo=repo)
+    overlay_path = _overlay_forbidden_path()
+    if overlay_path is not None:
+        return _RulePath(overlay_path, repo=repo)
     candidates = []
     if repo is not None:
         common = subprocess.run(

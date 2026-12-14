@@ -1,0 +1,6 @@
+# Local publish-guard stop-list for the public core repository.
+# One literal per line; lines starting with '#' are comments.
+# Use the 'ci:' prefix for case-insensitive matching.
+#
+# Example (uncomment and replace with real private identifiers in your private overlay):
+# ci:example-client-name

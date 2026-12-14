@@ -328,7 +328,13 @@ def _roles_catalog_from_manifest(pipeline: str, parent_role: str) -> str:
             'If no role specified, defaults to `worker`.\n\n' + "\n\n".join(entries))
 
 
-def ROLE_SYSTEM_PROMPT(pipeline: str, role: str, scope: str = "") -> str:
+def ROLE_SYSTEM_PROMPT(
+    pipeline: str,
+    role: str,
+    scope: str = "",
+    *,
+    allow_overlay_context: bool = False,
+) -> str:
     """Системный промпт роли из файлов: слои, индекс KB и статический каталог ролей.
 
     Единственный источник — ``.orchestra/pipelines/<pipeline>/prompts/`` через
@@ -346,17 +352,27 @@ def ROLE_SYSTEM_PROMPT(pipeline: str, role: str, scope: str = "") -> str:
     Legacy-fallback на ``app/prompts/`` удалён (единый источник = pipelines).
     """
     try:
-        base = build_system_prompt(pipeline, role, scope)
+        base = build_system_prompt(
+            pipeline,
+            role,
+            scope,
+            allow_overlay_context=allow_overlay_context,
+        )
     except (FileNotFoundError, KeyError) as e:
         raise ValueError(
             f"role '{role}' not resolvable in pipeline '{pipeline}': {e!r}. "
             f"Define it in .orchestra/pipelines/{pipeline}/pipeline.yaml + prompts/roles/{role}.md"
         ) from e
-    kb = kb_index_block(scope)
-    if kb:
-        base += f"\n\n{kb}"
     rr = get_role(pipeline, role)
     is_orch = rr.is_orchestrator if rr is not None else is_orchestrator_role(role)
+    kb = kb_index_block(
+        scope,
+        role=rr.name if rr is not None else role,
+        is_orchestrator=is_orch,
+        allow_overlay_context=allow_overlay_context,
+    )
+    if kb:
+        base += f"\n\n{kb}"
     if is_orch:
         catalog = _roles_catalog_from_manifest(pipeline, role)
         if catalog:
@@ -2541,6 +2557,7 @@ class SessionManager:
         owned_dirs, branch: str, stored_overlay: str | None, old_prompt: str,
         repository_path: str = "", parent_name: str | None = None,
         allow_missing_layout: bool = False,
+        allow_overlay_context: bool = False,
     ) -> tuple[str, str | None]:
         """Собрать системный промпт из файлов ролей — один владелец на двух вызывающих.
 
@@ -2552,7 +2569,12 @@ class SessionManager:
         выходе означает полную замену промпта оператором — у неё нет границы
         компонентов, и пересобирать её нельзя.
         """
-        current_base = ROLE_SYSTEM_PROMPT(pipeline, role, scope)
+        if allow_overlay_context:
+            current_base = ROLE_SYSTEM_PROMPT(
+                pipeline, role, scope, allow_overlay_context=True,
+            )
+        else:
+            current_base = ROLE_SYSTEM_PROMPT(pipeline, role, scope)
         if not is_orch:
             current_base = safe_format_prompt(
                 current_base,

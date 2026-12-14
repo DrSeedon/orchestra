@@ -858,6 +858,69 @@ def build_codex_skills_index(
 
 
 
+def build_overlay_prompt_block(
+    scope: str = "",
+    *,
+    role: str = "",
+    is_orchestrator: bool | None = None,
+    allow_overlay_context: bool = False,
+) -> str:
+    """Assemble validated overlay Markdown snippets (global -> scoped project) with bounded size.
+
+    Enforces public-core coding worker isolation via ``app.overlay.overlay_prompt_snippets``.
+    """
+    from app.overlay import MAX_OVERLAY_PROMPT_CHARS, overlay_prompt_snippets
+
+    sections = overlay_prompt_snippets(
+        scope,
+        role=role,
+        is_orchestrator=is_orchestrator,
+        allow_overlay_context=allow_overlay_context,
+    )
+    if not sections:
+        return ""
+
+    open_tag = "<overlay-context>\n"
+    close_tag = "\n</overlay-context>"
+    budget = MAX_OVERLAY_PROMPT_CHARS - len(open_tag) - len(close_tag)
+    chunks: list[str] = []
+    used = 0
+    truncated = False
+
+    for heading, snippets in sections:
+        section_header = f"## {heading}\n"
+        header_emitted = False
+        for snippet in snippets:
+            entry = f"### {snippet.name}\n{snippet.text}"
+            prefix = ("\n\n" if chunks else "") + ("" if header_emitted else section_header + "\n")
+            needed = len(prefix) + len(entry)
+            if used + needed > budget:
+                remaining = budget - used - len(prefix)
+                notice = "\n[... overlay context truncated to prompt budget ...]"
+                if remaining > len(notice) + 32:
+                    clipped = entry[: remaining - len(notice)].rstrip() + notice
+                    chunks.append(prefix + clipped)
+                elif not truncated:
+                    chunks.append(notice)
+                truncated = True
+                break
+            chunks.append(prefix + entry)
+            used += needed
+            header_emitted = True
+        if truncated:
+            logger.warning(
+                "Overlay prompt block truncated at %d chars for role=%s scope=%s",
+                MAX_OVERLAY_PROMPT_CHARS,
+                role,
+                scope,
+            )
+            break
+
+    if not chunks:
+        return ""
+    return f"{open_tag}{''.join(chunks)}{close_tag}"
+
+
 def skillcache_hints(scope: str, session_id: str, role: str, runtime: str, disabled_tools) -> str:
     """List the exact active intents granted to this role and runtime."""
     if (runtime not in {"claude", "codex", "antigravity"} or role in {"reader", "reviewer"}
