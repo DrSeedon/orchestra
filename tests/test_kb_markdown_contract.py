@@ -42,5 +42,16 @@ def test_nonexistent_kb_does_not_pass_silently(tmp_path):
     assert check(tmp_path / 'missing')
 
 
+def test_gitignored_task_evidence_links_allowed_when_tasks_dir_absent(tmp_path):
+    kb = tmp_path / '.orchestra' / 'kb'
+    kb.mkdir(parents=True)
+    (kb / 'topic.md').write_text('# Topic\n[evidence](../tasks/V-1/report.md)\n')
+    assert check(kb) == []
+    # Once local .orchestra/tasks exists, broken task links are caught.
+    (tmp_path / '.orchestra' / 'tasks').mkdir()
+    errors = check(kb)
+    assert len(errors) == 1 and '../tasks/V-1/report.md' in errors[0]
+
+
 def test_repository_kb_links_open():
     assert check(Path(__file__).resolve().parents[1] / '.orchestra/kb') == []

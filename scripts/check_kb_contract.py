@@ -14,6 +14,8 @@ def check(root: Path) -> list[str]:
     errors = []
     if not root.is_dir():
         return [f'{root}: KB directory does not exist']
+    tasks_dir = (root.parent / 'tasks').resolve()
+    has_local_tasks = tasks_dir.is_dir()
     for path in sorted(root.rglob('*.md')):
         fenced = False
         for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
@@ -31,6 +33,12 @@ def check(root: Path) -> list[str]:
                     continue
                 target = path.parent / unquote(destination.path)
                 if not target.exists():
+                    # Local .orchestra/tasks evidence is gitignored in clean public checkouts.
+                    resolved = target.resolve()
+                    if not has_local_tasks and (
+                        resolved == tasks_dir or tasks_dir in resolved.parents
+                    ):
+                        continue
                     errors.append(f'{path}:{number}: missing link target: {raw}')
     return errors
 
