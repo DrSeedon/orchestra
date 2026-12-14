@@ -1022,6 +1022,78 @@ def test_isolation_rejects_failed_orchestra_when_another_expected_server_has_too
         asyncio.run(scenario())
 
 
+@pytest.fixture
+def mixed_mcp(tmp_path):
+    backend = _backend(
+        cwd=str(tmp_path), mcp_servers={"orchestra": {"command": "managed-mcp"}},
+        scope_mcp_servers={name: {"command": "node"} for name in ("websearch", "gmail", "yougile")},
+    )
+    backend._mcp_ready = asyncio.Event()
+    backend._mcp_status_changed = asyncio.Event()
+    return backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["missing", "unready", "error"])
+async def test_optional_tools_cannot_replace_orchestra(mixed_mcp, monkeypatch, state):
+    b = mixed_mcp
+    monkeypatch.setattr("app.backend_grok.GROK_MCP_INIT_TIMEOUT_SECONDS", 0.05)
+    configs = b._mcp_server_configs()
+    if state == "missing":
+        configs = [s for s in configs if s["name"] != "orchestra"]
+    _record_mcp_roster(
+        b, *configs, ready_names=b._optional_servers, tool_count=37,
+        failed_names=["orchestra"] if state == "error" else [],
+    )
+    reason = "missing required servers" if state == "missing" else "required servers not ready"
+    with pytest.raises(GrokMcpIsolationError, match=reason + ".*orchestra"):
+        await b._verify_mcp_isolation()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ready", "error"])
+async def test_foreign_mcp_cannot_fill_optional_slot(mixed_mcp, status):
+    b = mixed_mcp
+    _record_mcp_v103_empty_identity(b, total=4)
+    b._track_mcp({
+        "method": "_x.ai/mcp/server_status", "params": {"name": "foreign", "status": status},
+    })
+    with pytest.raises(GrokMcpIsolationError, match="unexpected servers.*foreign"):
+        await b._verify_mcp_isolation()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [3, 5])
+async def test_loaded_count_includes_all_optional_servers(mixed_mcp, total):
+    _record_mcp_v103_empty_identity(mixed_mcp, total=total)
+    with pytest.raises(GrokMcpIsolationError, match=f"loaded {total} MCP servers, launch plan has 4"):
+        await mixed_mcp._verify_mcp_isolation()
+
+
+@pytest.mark.asyncio
+async def test_optional_identity_checked_even_when_server_fails(mixed_mcp):
+    b = mixed_mcp
+    _record_mcp_roster(
+        b, {"name": "websearch", "command": "foreign"},
+        ready_names=["orchestra"], failed_names=["websearch"], tool_count=37,
+    )
+    with pytest.raises(GrokMcpIsolationError, match="unexpected identity.*websearch"):
+        await b._verify_mcp_isolation()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "mismatch", "no tools"])
+async def test_unavailable_optional_servers_keep_canary_and_tool_checks(mixed_mcp, monkeypatch, failure):
+    b = mixed_mcp
+    monkeypatch.setattr("app.backend_grok.GROK_MCP_CANARY_TIMEOUT_SECONDS", 0)
+    _record_mcp_v103_empty_identity(b, total=4, tool_count=0 if failure == "no tools" else 37)
+    if failure == "mismatch":
+        _plant_canary(b).write_text("wrong-proof")
+    message = "reported no tools" if failure == "no tools" else f"canary handshake {failure}"
+    with pytest.raises(GrokMcpIsolationError, match=message):
+        await b._verify_mcp_isolation()
+
+
 def test_roster_tracked_from_servers_updated_not_only_status():
     """servers_updated lands before mcp_initialized; server_status can arrive mid-turn.
 

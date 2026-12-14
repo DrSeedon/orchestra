@@ -1,6 +1,8 @@
 """Runtime registry contract shared by built-in and future adapters."""
 
+import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -376,6 +378,70 @@ def test_codex_factory_loads_scope_mcp_without_overriding_orchestra(tmp_path):
         "args": ["/project/tool.js"],
         "env": {"PROJECT_ID": "vpn"},
     }
+
+
+@pytest.mark.parametrize(("inherit_user", "validation"), [(True, False), (False, False), (True, True)])
+def test_grok_factory_separates_required_scope_and_user_mcp(
+    tmp_path, monkeypatch, inherit_user, validation,
+):
+    role = SimpleNamespace(mcp_servers="all" if inherit_user else [])
+    monkeypatch.setattr("app.pipeline.get_role", lambda *_: role)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".claude.json").write_text("""{"mcpServers": {
+        "orchestra": {"command": "foreign"}, "custom": {"command": "user"},
+        "shared": {"command": "user"}, "personal": {"command": "user"}
+    }}""")
+    (tmp_path / ".mcp.json").write_text("""{"mcpServers": {
+        "orchestra": {"command": "foreign"}, "custom": {"command": "repo"},
+        "shared": {"command": "repo"}
+    }}""")
+    required = {
+        "orchestra": {"command": "managed", "env": {"ORCHESTRA_SESSION_ID": "fixture"}},
+        "custom": {"command": "explicit"},
+    }
+    ctx = BackendBuildContext(
+        model="grok-4.6", provider="x-ai", cwd=str(tmp_path), system_prompt="",
+        resume_session_id=None, mcp_servers=required, is_orchestrator=False,
+        scope=str(tmp_path), pipeline="default", role="worker", profile="", effort="high",
+        context_limit=100_000, validation_profile=validation,
+    )
+    backend = build_backend("grok", ctx)
+    assert backend._mcp_env == {"ORCHESTRA_SESSION_ID": "fixture"}
+    assert backend._mcp_servers == ({} if validation else required)
+    optional = {"shared": {"command": "repo"}}
+    allowed = {"orchestra", "custom__orch", "shared__orch"}
+    if inherit_user:
+        optional["personal"] = {"command": "user"}
+        allowed.add("personal")
+    assert backend._scope_mcp_servers == ({} if validation else optional)
+    assert backend._required_servers == (set() if validation else {"orchestra", "custom__orch"})
+    assert backend._allowed_servers == (set() if validation else allowed)
+
+
+@pytest.mark.asyncio
+async def test_grok_factory_custom_mcp_failure_stays_fatal(tmp_path, monkeypatch):
+    from app.backend_grok import GrokMcpIsolationError
+
+    monkeypatch.setattr("app.pipeline.get_role", lambda *_: SimpleNamespace(mcp_servers=[]))
+    (tmp_path / ".mcp.json").write_text("""{"mcpServers": {
+        "custom": {"command": "repo"}, "gmail": {"command": "node"}
+    }}""")
+    ctx = BackendBuildContext(
+        model="grok-4.6", provider="x-ai", cwd=str(tmp_path), system_prompt="",
+        resume_session_id=None, is_orchestrator=False, scope=str(tmp_path), pipeline="default",
+        role="worker", profile="", effort="high", context_limit=100_000,
+        mcp_servers={"orchestra": {"command": "managed"}, "custom": {"command": "explicit"}},
+    )
+    backend = build_backend("grok", ctx)
+    backend._mcp_ready = asyncio.Event()
+    backend._mcp_status_changed = asyncio.Event()
+    for name, status in (("orchestra", "ready"), ("gmail__orch", "ready"), ("custom__orch", "error")):
+        backend._track_mcp({
+            "method": "_x.ai/mcp/server_status", "params": {"name": name, "status": status},
+        })
+    backend._track_mcp({"method": "_x.ai/mcp_initialized", "params": {"mcpToolCount": 37}})
+    with pytest.raises(GrokMcpIsolationError, match="required servers not ready.*custom__orch"):
+        await asyncio.wait_for(backend._verify_mcp_isolation(), timeout=1)
 
 
 def test_codex_factory_passes_native_history_import(tmp_path):

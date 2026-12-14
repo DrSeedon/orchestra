@@ -346,7 +346,8 @@ class GrokBackend(JsonRpcStdioTransport):
                  mcp_servers: dict | None = None,
                  reasoning_effort: str = "high",
                  is_orchestrator: bool = False,
-                 validation_profile: bool = False):
+                 validation_profile: bool = False,
+                 *, scope_mcp_servers: dict | None = None):
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
 
         self._relay_spec = relay_cli_spec("grok") if direct_backend_type(model) == "grok" else None
@@ -359,6 +360,7 @@ class GrokBackend(JsonRpcStdioTransport):
         self._session_id: str | None = resume_session_id
         self._mcp_env: dict[str, str] = mcp_env or {}
         self._mcp_servers: dict = mcp_servers or {}
+        self._scope_mcp_servers: dict = scope_mcp_servers or {}
         self._is_orchestrator = is_orchestrator
         self._validation_profile = validation_profile
         self.reasoning_effort = (
@@ -965,7 +967,7 @@ class GrokBackend(JsonRpcStdioTransport):
             raise
 
     async def _verify_mcp_isolation(self) -> None:
-        """Fail connect unless the observed MCP roster exactly matches the launch plan.
+        """Check the entire launch plan, waiting for readiness only of required servers.
 
         The GROK_HOME sandbox suppresses Claude-compat discovery, and a repo `.mcp.json` is
         additionally gated behind folder trust. Neither guarantee is ours to enforce, so the
@@ -986,40 +988,38 @@ class GrokBackend(JsonRpcStdioTransport):
                 )
         while (
             self._mcp_status_changed is not None
-            and self._expected_servers - self._ready_servers
-            and not (self._expected_servers & self._failed_servers)
+            and self._required_servers - self._ready_servers
+            and not (self._required_servers & self._failed_servers)
         ):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
             self._mcp_status_changed.clear()
-            if not (self._expected_servers - self._ready_servers):
-                break
             try:
                 await asyncio.wait_for(
                     self._mcp_status_changed.wait(), timeout=remaining
                 )
             except asyncio.TimeoutError:
                 break
-        missing = self._expected_servers - self._started_servers
-        unexpected = self._started_servers - self._expected_servers
+        missing = self._required_servers - self._started_servers
+        unexpected = (self._started_servers | self._failed_servers) - self._allowed_servers
         # Only servers whose identity the runtime actually echoed can be compared. Grok
         # 1.0.3 sends an empty `servers_updated` (measured), so demanding an identity here
         # failed every launch with "unexpected identity" while the real roster was correct.
         mismatched = {
             name
-            for name in self._expected_servers & self._started_servers
+            for name in self._allowed_servers & self._started_servers
             if self._started_server_identities.get(name)
             and self._started_server_identities[name]
             != {self._expected_server_identities[name]}
         }
-        # With no per-server identity, the count is what keeps a foreign server out.
+        # Grok counts every loaded config, including servers that failed to start.
         overloaded = (
             self._mcp_loaded_total is not None
-            and self._mcp_loaded_total != len(self._expected_servers)
+            and self._mcp_loaded_total != len(self._allowed_servers)
         )
-        unready = self._expected_servers - self._ready_servers
-        no_tools = bool(self._expected_servers) and (
+        unready = self._required_servers - self._ready_servers
+        no_tools = bool(self._required_servers) and (
             self._mcp_tool_count is None or self._mcp_tool_count <= 0
         )
         if missing or unexpected or mismatched or overloaded or unready or no_tools:
@@ -1035,7 +1035,7 @@ class GrokBackend(JsonRpcStdioTransport):
             if overloaded:
                 failures.append(
                     f"session loaded {self._mcp_loaded_total} MCP servers, "
-                    f"launch plan has {len(self._expected_servers)}"
+                    f"launch plan has {len(self._allowed_servers)}"
                 )
             if unready:
                 failures.append(f"required servers not ready {sorted(unready)}")
@@ -1046,6 +1046,12 @@ class GrokBackend(JsonRpcStdioTransport):
                 + "; ".join(failures)
                 + self._shadowing_hint(missing | unready)
                 + ". Refusing to run a worker without the exact Orchestra launch plan."
+            )
+        unavailable = self._optional_servers - self._ready_servers
+        if unavailable:
+            logger.warning(
+                "Grok MCP optional servers unavailable at startup: %s%s",
+                sorted(unavailable), self._shadowing_hint(unavailable),
             )
         await self._verify_mcp_canary()
 
@@ -1956,7 +1962,7 @@ class GrokBackend(JsonRpcStdioTransport):
     def _mcp_status(self, params: dict) -> list[AgentEvent]:
         name = params.get("name") or "unknown"
         status = params.get("status") or "unknown"
-        if status == "ready" and name not in self._expected_servers:
+        if status == "ready" and name not in self._allowed_servers:
             # Isolation is checked at connect; a foreign server appearing later still has to
             # be visible rather than blending into the log as a normal startup line.
             return [AgentEvent(
@@ -2103,14 +2109,18 @@ class GrokBackend(JsonRpcStdioTransport):
 
     def _prepare_mcp_launch(self, saved_aliases: dict | None = None) -> list[dict]:
         """Snapshot ACP names once for the manifest, request and roster checks."""
+        servers = dict(self._mcp_servers)
+        for name, cfg in self._scope_mcp_servers.items():
+            if name != "orchestra":
+                servers.setdefault(name, cfg)
         if saved_aliases is None:
             self._issue_mcp_canary()
             # Grok 1.0.3 merges by name BEFORE discarding untrusted project entries.
             # Reserve even later launch names so they never have to be renamed.
             local = set().union(*_repo_local_mcp_declarations(self.cwd).values())
-            reserved = local.union(self._mcp_servers)
+            reserved = local.union(servers)
             aliases = {}
-            for name in self._mcp_servers:
+            for name in servers:
                 if name == "orchestra" or name not in local:
                     continue
                 alias = f"{name}__orch"
@@ -2123,19 +2133,22 @@ class GrokBackend(JsonRpcStdioTransport):
         else:
             aliases = {
                 name: alias for name, alias in saved_aliases.items()
-                if name in self._mcp_servers and name != "orchestra"
-                and isinstance(alias, str) and alias not in self._mcp_servers
+                if name in servers and name != "orchestra"
+                and isinstance(alias, str) and alias not in servers
                 and re.fullmatch(re.escape(name) + r"__orch[0-9]*", alias)
             }
         self._mcp_aliases = aliases
         self._launch_mcp_servers = {
-            aliases.get(name, name): cfg for name, cfg in self._mcp_servers.items()
+            aliases.get(name, name): cfg for name, cfg in servers.items()
         }
         configs = self._mcp_server_configs()
         self._expected_server_identities = {
             str(server["name"]): _mcp_server_identity(server) for server in configs
         }
-        self._expected_servers = set(self._expected_server_identities)
+        self._allowed_servers = set(self._expected_server_identities)
+        self._expected_servers = self._allowed_servers  # Full ACP roster, including optional tools.
+        self._required_servers = {aliases.get(name, name) for name in self._mcp_servers}
+        self._optional_servers = self._allowed_servers - self._required_servers
         return configs
 
     def _mcp_server_configs(self) -> list[dict]:

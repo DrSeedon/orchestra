@@ -9,7 +9,7 @@ import pytest
 
 from app import backend_grok as grok, runner_client
 from app.mcp_stdio import publish_mcp_identity_canary
-from app.runtime_registry import _load_scope_mcp_servers
+from app.runtime_registry import BackendBuildContext, _grok_factory, _load_scope_mcp_servers
 
 
 def _write_repo(cwd, *names):
@@ -26,6 +26,65 @@ def _ready(backend, *names):
             "method": "_x.ai/mcp/server_status", "params": {"name": name, "status": "ready"},
         })
     backend._track_mcp({"method": "_x.ai/mcp_initialized", "params": {"mcpToolCount": 37}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_orchestra", [False, True])
+async def test_failed_scope_mcp_does_not_abort_required_startup(
+    tmp_path, monkeypatch, caplog, late_orchestra,
+):
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "grok")
+    monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))
+    monkeypatch.setattr("app.pipeline.get_role", lambda *_: SimpleNamespace(mcp_servers=[]))
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "websearch": {"command": "node", "env": {"OPENROUTER_API_KEY": "fixture"}},
+        "gmail": {"command": "node"},
+        "yougile": {"command": "node"},
+    }}))
+    backend = _grok_factory(BackendBuildContext(
+        model="hub-grok-4.7", provider="x-ai", cwd=str(tmp_path), system_prompt="",
+        resume_session_id=None, mcp_servers={"orchestra": {"command": "managed-mcp"}},
+        is_orchestrator=False, scope=str(tmp_path), pipeline="default", role="worker",
+        profile="", effort="high", context_limit=100_000,
+    ))
+    configs = {s["name"]: s for s in backend._mcp_server_configs()}
+    assert set(configs) == {"orchestra", "websearch__orch", "gmail__orch", "yougile__orch"}
+    assert configs["websearch__orch"]["env"] == []
+    backend._mcp_ready = asyncio.Event()
+    backend._mcp_status_changed = asyncio.Event()
+
+    def status(name, state):
+        backend._track_mcp({
+            "method": "_x.ai/mcp/server_status", "params": {"name": name, "status": state},
+        })
+
+    backend._track_mcp({"method": "_x.ai/mcp/servers_updated", "params": {"mcpServers": []}})
+    backend._track_mcp({"method": "_x.ai/mcp/init_progress", "params": {"total": 4}})
+    status("websearch__orch", "error")
+    status("yougile__orch", "ready")
+    if late_orchestra:
+        # Deliver ready only once the verifier actually waits after mcp_initialized.
+        async def late_ready():
+            status("orchestra", "ready")
+        monkeypatch.setattr(backend._mcp_status_changed, "wait", late_ready)
+    else:
+        status("orchestra", "ready")
+    backend._track_mcp({"method": "_x.ai/mcp_initialized", "params": {"mcpToolCount": 37}})
+    proof = publish_mcp_identity_canary({p["name"]: p["value"] for p in configs["orchestra"]["env"]})
+    try:
+        await asyncio.wait_for(backend._verify_mcp_isolation(), timeout=1)
+        assert not proof.exists()
+    finally:
+        proof.unlink(missing_ok=True)
+    assert backend._required_servers == {"orchestra"}
+    assert backend._allowed_servers == backend._expected_servers == set(configs)
+    assert backend._optional_servers == {"websearch__orch", "gmail__orch", "yougile__orch"}
+    assert any(
+        record.levelname == "WARNING" and "optional" in record.message
+        and "websearch__orch" in record.message and "gmail__orch" in record.message
+        and "yougile__orch" not in record.message
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio
@@ -165,6 +224,36 @@ def test_toml_collision_reserves_later_launch_name_and_preserves_http(tmp_path):
         "headers": [{"name": "X-Account", "value": "demo"}],
     }
     assert stdio["name"] == "yandex-direct__orch"
+
+
+def test_mixed_launch_manifest_and_saved_aliases_share_one_namespace(tmp_path):
+    _write_repo(tmp_path, "custom", "gmail")
+    required = {"orchestra": {"command": "managed"}, "custom": {"command": "explicit"}}
+    optional = {
+        "orchestra": {"command": "foreign"}, "custom": {"command": "foreign"},
+        "custom__orch": {"command": "reserved"}, "gmail": {"command": "node"},
+    }
+
+    def build():
+        return grok.GrokBackend(
+            "grok-4.6", str(tmp_path), mcp_servers=required, scope_mcp_servers=optional,
+        )
+
+    original = build()
+    payload = original._build_attachment_payload()
+    assert payload["mcp_aliases"] == {"custom": "custom__orch2", "gmail": "gmail__orch"}
+    _write_repo(tmp_path, "other")
+    restored = build()
+    restored._prepare_mcp_launch(payload["mcp_aliases"])
+    for backend in (original, restored):
+        assert backend._required_servers == {"orchestra", "custom__orch2"}
+        assert backend._optional_servers == {"custom__orch", "gmail__orch"}
+        assert backend._launch_mcp_servers["orchestra"] == required["orchestra"]
+        assert backend._launch_mcp_servers["custom__orch2"] == required["custom"]
+        assert backend._mcp_status({"name": "gmail__orch", "status": "ready"}) == []
+        manifest = backend.build_handoff_manifest(SimpleNamespace(), validation_profile=False)
+        assert set(manifest.components["tool_schemas"]) == backend._allowed_servers
+        assert set(backend._expected_server_identities) == backend._allowed_servers
 
 
 @pytest.mark.asyncio

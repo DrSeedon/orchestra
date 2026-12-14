@@ -351,13 +351,17 @@ def _grok_factory(context: BackendBuildContext) -> BackendLike:
     # Grok discovers MCP servers from ~/.claude.json and .mcp.json on its own and broadcasts
     # their env (a real API key leaked this way during research). Compose the set explicitly
     # from the same loaders Claude uses so a worker never inherits foreign tools implicitly.
-    servers = {} if context.validation_profile else dict(context.mcp_servers)
+    required_servers = {} if context.validation_profile else dict(context.mcp_servers)
+    optional_servers = {}
     if not context.validation_profile:
-        for name, cfg in _load_scope_mcp_servers(context.scope).items():
-            servers.setdefault(name, cfg)
+        discovered = _load_scope_mcp_servers(context.scope)
         if role is not None and role.mcp_servers == "all":
             for name, cfg in _load_user_mcp_servers(config_dir).items():
-                servers.setdefault(name, cfg)
+                discovered.setdefault(name, cfg)
+        optional_servers = {
+            name: cfg for name, cfg in discovered.items()
+            if name != "orchestra" and name not in required_servers
+        }
     mcp_env = {
         key: str(value)
         for config in context.mcp_servers.values()
@@ -369,7 +373,8 @@ def _grok_factory(context: BackendBuildContext) -> BackendLike:
         system_prompt=context.system_prompt,
         resume_session_id=context.resume_session_id,
         mcp_env=mcp_env,
-        mcp_servers=servers,
+        mcp_servers=required_servers,
+        scope_mcp_servers=optional_servers,
         reasoning_effort=context.effort or default_codex_effort(
             context.model, role=context.role, is_orchestrator=context.is_orchestrator),
         is_orchestrator=context.is_orchestrator,
