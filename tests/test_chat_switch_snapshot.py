@@ -320,7 +320,7 @@ def test_available_history_slot_dispatches_before_sidebar_work_for_both_pickers(
                 }
                 return fetchActual(url, opts);
             };
-            window.OrchestraOwnerActivity = {setScope: () => order.push('presence')};
+            window.OrchestraOwnerActivity = {noteActivity: () => {}, setScope: () => order.push('presence')};
             updateAgentInfo = session => { order.push('info'); originalInfo(session); };
             connectSSE = () => {};
             refreshSessions = async () => {};

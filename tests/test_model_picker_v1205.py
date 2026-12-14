@@ -30,7 +30,8 @@ def _picker_source() -> str:
     start = SOURCE.index("function _isModelChoiceHidden(")
     end = SOURCE.index("function updateAgentInfo(")
     reason = SOURCE[SOURCE.index("function _modelReasonForSelection("):SOURCE.index("function _modelReasonBadge(")]
-    return reason + SOURCE[start:end]
+    close_button = SOURCE[SOURCE.index("function _mobileCloseButton("):SOURCE.index("function openImageLightbox(")]
+    return close_button + reason + SOURCE[start:end]
 
 
 @pytest.fixture(scope="module")
