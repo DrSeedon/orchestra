@@ -252,6 +252,7 @@ def test_each_chip_opens_only_its_own_provider_card_with_its_chart(dashboard_bro
 
 def test_usage_popover_is_clamped_at_a_narrow_viewport(dashboard_browser):  # noqa: F811
     page = _open(dashboard_browser, width=700, usage=True)
+    page.locator("#mobile-quotas-open").click()
     page.locator('[data-usage-compact-provider="corp-claude"]').first.click()
     expect(page.locator("#usage-popover")).to_be_visible()
     state = _popover_state(page)

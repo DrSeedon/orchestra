@@ -3,7 +3,7 @@
 <html lang="en" data-theme="winter-town">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <script>try{const t=localStorage.getItem('orchestra_theme');const n=t==='winter'?'winter-town':(t==='winter-town'||t==='winter-pines'||t==='classic'?t:'winter-town');document.documentElement.dataset.theme=n;}catch{}</script>
     <link rel="icon" href="{{ g.asset('favicon.svg') }}" type="image/svg+xml">
     <title>🎼 Orchestra</title>
@@ -33,11 +33,23 @@
     <div id="rate-limit-banner" class="hidden items-center justify-center gap-2 px-4 py-2 bg-amber-500/15 border-b border-amber-500/40 text-amber-200 text-xs"></div>
     <div id="connection-banner" class="connection-banner hidden" role="status" aria-live="polite"></div>
     <div id="restart-pending-banner" class="restart-pending-banner hidden" role="status" aria-live="polite"></div>
-    <div id="usage-bar"></div>
+    <section id="mobile-quotas" aria-labelledby="mobile-quotas-title">
+        <div class="mobile-panel-head">
+            <strong id="mobile-quotas-title" data-i18n>Usage &amp; Limits</strong>
+            <button type="button" class="mobile-close" data-close-panel aria-label="Close" data-i18n-aria-label>✕</button>
+        </div>
+        <div id="usage-bar"></div>
+    </section>
     <header id="top-strip" class="top-strip">
         <button id="sidebar-toggle" class="strip-btn" type="button" aria-controls="orch-sidebar" aria-expanded="true" title="Toggle sidebar" aria-label="Toggle sidebar" data-i18n-title data-i18n-aria-label>☰</button>
-         <span class="strip-title">🎼 Orchestra</span>
-        <button id="mobile-info-open" class="hidden px-2 py-1 bg-slate-800 border border-slate-700 rounded-lg text-[11px] text-slate-300 shrink-0" type="button" aria-controls="file-panel" aria-expanded="false" data-i18n>INFO</button>
+        <span class="strip-title">🎼 Orchestra</span>
+        <button id="mobile-info-open" class="mobile-only" type="button" aria-controls="right-panel" aria-expanded="false">
+            <span id="mobile-session-status"></span>
+            <span id="mobile-session-name" data-i18n-skip>Orchestra</span>
+        </button>
+        <button id="mobile-quotas-open" class="mobile-only strip-btn" type="button" aria-controls="mobile-quotas" aria-expanded="false" aria-label="Usage details and history" data-i18n-aria-label>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 20V12M12 20V4M20 20V9"/></svg>
+        </button>
         <select id="orch-picker" class="hidden"></select>
         <span class="flex-1"></span>
         <button id="theme-toggle" class="strip-btn theme-toggle-btn" type="button" title="Switch theme" aria-label="Switch theme" data-i18n-title data-i18n-aria-label></button>
@@ -180,6 +192,11 @@
     <div class="flex flex-1 overflow-hidden">
         <!-- ONE left sidebar (T3-style, collapsible via ☰): Projects / Info / Files / Tasks / Jobs share it -->
         <aside id="orch-sidebar" class="orch-sidebar" aria-label="Orchestrators" data-i18n-aria-label>
+            <div class="mobile-panel-head">
+                <strong>Orchestra</strong>
+                <span id="mobile-themes"></span>
+                <button type="button" class="mobile-close" data-close-panel aria-label="Close" data-i18n-aria-label>✕</button>
+            </div>
             <div id="file-panel" class="orch-side-body">
                 <div class="left-tabs flex border-b border-slate-800/50">
                     <button data-left-tab="projects" class="left-tab text-white" onclick="switchLeftTab('projects')" data-i18n>Projects</button>
@@ -188,9 +205,7 @@
                     <button data-left-tab="tasks" class="left-tab" onclick="switchLeftTab('tasks')" data-i18n>Tasks</button>
                     <button data-left-tab="jobs" class="left-tab" onclick="switchLeftTab('jobs')" data-i18n>Jobs</button>
                     <button id="open-folder-btn" title="Open in file manager" data-i18n-title style="background:none;border:none;cursor:pointer;font-size:14px;opacity:0.5;padding:2px;transition:opacity 0.15s" onmouseenter="this.style.opacity='0.9'" onmouseleave="this.style.opacity='0.5'">📂</button>
-                    <button id="mobile-info-close" class="hidden ml-auto px-2 py-1 rounded bg-slate-800 border border-slate-700 text-slate-300" type="button" aria-label="Close info panel" data-i18n-aria-label>✕</button>
                 </div>
-                <div id="mobile-agent-model"></div>
                 <div id="projects-panel" class="orch-projects">
                     <div id="orch-tabs" class="orch-list no-scrollbar"></div>
                     <div class="orch-sidebar-actions">
@@ -207,6 +222,7 @@
                 <span id="stats-line"></span>
                 <button id="settings-btn" class="settings-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="settings-menu">⚙ <span data-i18n>Settings</span> ▾</button>
                 <div id="settings-menu" class="settings-menu hidden" role="menu">
+                    <div class="mobile-panel-head"><strong data-i18n>Settings</strong><button class="mobile-close" type="button" data-close-menu aria-label="Close" data-i18n-aria-label>✕</button></div>
                     <div class="settings-row"><span class="settings-label">🌐 <span data-i18n>Language</span></span><span id="lang-switch"></span></div>
                     <div class="settings-row"><span class="settings-label">👁 <span data-i18n>View mode</span></span><span class="settings-ctl"><button id="compact-toggle-btn" class="settings-ctl-btn" title="Tool view: normal. Switch to compact view" data-i18n-title aria-pressed="false" data-i18n>📄 Normal</button></span></div>
                     <div class="settings-row settings-row-theme"><span class="settings-label">❄ <span data-i18n>Theme</span></span><div id="theme-switcher" class="theme-switcher" role="group" aria-label="Theme" data-i18n-aria-label><button type="button" class="theme-choice-btn" data-theme-choice="winter-town"></button><button type="button" class="theme-choice-btn" data-theme-choice="winter-pines"></button><button type="button" class="theme-choice-btn" data-theme-choice="classic"></button></div></div>
@@ -236,7 +252,7 @@
         </aside>
 
         <!-- Chat -->
-        <div class="flex-1 flex flex-col min-w-0">
+        <div class="chat-column flex-1 flex flex-col min-w-0">
             <div class="relative flex-1 min-h-0 overflow-hidden">
                 <div id="chat" class="h-full overflow-y-auto overflow-x-hidden p-4 space-y-2"></div>
                 <aside id="chat-timeline" class="chat-timeline" aria-label="Chat event navigation" data-i18n-aria-label>
@@ -249,14 +265,18 @@
                 </aside>
                 <button id="chat-jump-latest" type="button" class="chat-jump-latest hidden" data-i18n>↓ New messages below</button>
             </div>
-            <div class="p-3 border-t border-slate-800/50">
+            <div class="chat-composer p-3 border-t border-slate-800/50">
                 <div id="compaction-indicator" class="hidden mb-2 px-3 py-2 rounded-lg text-xs text-amber-200 bg-slate-900 border border-amber-500/40" role="status" aria-live="polite" data-i18n-skip></div>
                 <div id="input-resize-handle" style="height:6px;cursor:row-resize;margin:0 auto 4px;width:40px;border-radius:3px;background:rgba(51,65,85,0.3)"></div>
-                <div class="flex gap-2">
+                <div class="composer-row flex gap-2">
+                    <input type="file" id="chat-attachments" multiple hidden>
+                    <button id="attach-btn" class="mobile-only" type="button" aria-label="Attach files or photos" data-i18n-aria-label>
+                        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M20 11 11 20a6 6 0 0 1-8-8L13 2a4 4 0 0 1 6 6L9 18a2 2 0 0 1-3-3l9-9"/></svg>
+                    </button>
                     <textarea id="chat-input" rows="2" placeholder="Message..." data-i18n-placeholder
                         class="flex-1 px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-sm resize-none focus:border-indigo-500 focus:outline-none transition-colors"
                         style="min-height:40px;max-height:300px"></textarea>
-                    <div class="flex flex-col gap-1 self-end">
+                    <div class="composer-actions flex flex-col gap-1 self-end">
                         <button id="stop-btn" class="px-4 py-2 bg-red-900 hover:bg-red-800 rounded-lg text-sm font-medium transition-colors hidden" data-i18n>Stop</button>
                         <div class="flex gap-1">
                             <button id="send-btn" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 rounded-lg text-sm font-medium transition-colors" data-i18n>Send</button>
@@ -269,6 +289,12 @@
 
         <!-- Right Panel -->
         <div id="right-panel" class="w-[320px] border-l border-slate-800/50 flex flex-col overflow-hidden">
+            <div class="mobile-panel-head">
+                <strong data-i18n>Details</strong>
+                <button id="mobile-stop" type="button" data-i18n>Stop</button>
+                <button id="mobile-settings" type="button" aria-label="Settings" data-i18n-aria-label>⚙</button>
+                <button id="mobile-info-close" type="button" class="mobile-close" data-close-panel aria-label="Close info panel" data-i18n-aria-label>✕</button>
+            </div>
             <!-- Agent Info -->
             <div id="agent-info" class="px-4 py-3 border-b border-slate-800/50 space-y-2">
                 <div class="flex items-center justify-between gap-2">
@@ -290,6 +316,7 @@
                 <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
                     <span class="text-slate-500" data-i18n>Model</span>
                     <div id="agent-model-home">
+                        <div id="mobile-agent-model"></div>
                         <div id="agent-model" class="agent-model">
                             <span id="ai-model" class="text-slate-300 break-all"></span>
                             <span class="agent-model-controls">
@@ -312,7 +339,9 @@
         </div>
     </div>
 
-    <div id="mobile-info-backdrop" class="hidden" aria-hidden="true"></div>
+    <div id="mobile-info-backdrop" aria-hidden="true"></div>
+
+    <button id="mobile-chart-close" class="mobile-close" type="button" aria-label="Close" data-i18n-aria-label>✕</button>
 
     <!-- File Preview Modal -->
     <div id="file-preview-modal" class="fixed inset-0 z-50 items-center justify-center hidden" style="pointer-events:none">

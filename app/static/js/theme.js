@@ -285,14 +285,14 @@ function _syncThemeToggleButtons(theme = getTheme()) {
     const active = normalizeTheme(theme);
     const tr = typeof T === 'function' ? T : (s => s);
     const label = tr(_THEME_LABELS[active]);
-    const tip = tr('Switch theme');
+    const tip = tr(`Switch theme: ${_THEME_LABELS[active]}`);
 
     const topBtn = document.getElementById('theme-toggle');
     if (topBtn) {
         topBtn.dataset.themeActive = active;
         topBtn.setAttribute('aria-pressed', String(active !== 'classic'));
-        topBtn.title = `${tip}: ${label}`;
-        topBtn.setAttribute('aria-label', `${tip}: ${label}`);
+        topBtn.title = tip;
+        topBtn.setAttribute('aria-label', tip);
         topBtn.innerHTML = `${_themeIconSvg(active)}<span class="theme-toggle-label"></span>`;
         topBtn.querySelector('.theme-toggle-label').textContent = label;
     }

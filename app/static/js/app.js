@@ -1628,18 +1628,21 @@ document.addEventListener('DOMContentLoaded', () => {
     _loadAmbientThemes().catch(() => {});
     initResizableFilePanel();
     switchLeftTab('projects');
-    $('#mobile-info-open')?.addEventListener('click', () => toggleMobileInfoPanel(true));
-    $('#mobile-info-close')?.addEventListener('click', () => toggleMobileInfoPanel(false));
-    $('#mobile-info-backdrop')?.addEventListener('click', () => toggleMobileInfoPanel(false));
-    document.addEventListener('keydown', event => {
-        if (event.key === 'Escape' && $('#file-panel')?.classList.contains('mobile-open')) {
-            toggleMobileInfoPanel(false);
-        }
+    const attachments = $('#chat-attachments');
+    $('#attach-btn')?.addEventListener('click', () => {
+        if (!$('#chat-input').disabled) attachments.click();
     });
+    attachments?.addEventListener('change', () => {
+        if (attachments.files.length && !$('#chat-input').disabled) {
+            void _handleChatDrop($('#chat-input'), attachments);
+        }
+        attachments.value = '';
+    });
+    $('#mobile-stop')?.addEventListener('click', () => $('#stop-btn').click());
     window.OrchestraOwnerActivity?.init();
     $('#send-btn').addEventListener('click', sendChat);
     $('#codex-speed-toggle')?.addEventListener('click', changeCodexSpeed);
-    const mobileModel = window.matchMedia('(max-width: 540px)');
+    const mobileModel = window.matchMedia('(max-width: 768px)');
     placeAgentModel(mobileModel);
     mobileModel.addEventListener('change', placeAgentModel);
     $('#send-after-turn-btn').addEventListener('click', () => sendChat({afterTurn: true}));
@@ -2468,6 +2471,15 @@ function createMediaPreview(src, {className = '', alt = '', style = '', openOnCl
     return media;
 }
 
+function _mobileCloseButton() {
+    const button = document.createElement('button');
+    button.className = 'mobile-close';
+    button.type = 'button';
+    button.setAttribute('aria-label', T('Close'));
+    button.textContent = '✕';
+    return button;
+}
+
 function openImageLightbox(src) {
     const fullSrc = _fullQualityMediaUrl(src);
     const overlay = document.createElement('div');
@@ -2484,7 +2496,7 @@ function openImageLightbox(src) {
         media.decoding = 'async';
         media.addEventListener('click', (e) => { e.stopPropagation(); window.open(fullSrc, '_blank', 'noopener'); });
     }
-    overlay.appendChild(media);
+    overlay.append(media, _mobileCloseButton());
     document.body.appendChild(overlay);
     const close = () => {
         if (video) { media.pause(); media.removeAttribute('src'); media.load(); }
@@ -5706,7 +5718,9 @@ async function _showModelPicker(agentName, currentModel, anchor) {
     curName.textContent = meta?.label || currentModel || '-';
     curName.title = currentModel || '';
     cur.append(curDot, curName);
-    head.append(eyebrow, cur);
+    const dismiss = _mobileCloseButton();
+    dismiss.addEventListener('click', () => close(true));
+    head.append(dismiss, eyebrow, cur);
     dd.appendChild(head);
 
     const list = document.createElement('div');
@@ -5805,10 +5819,14 @@ async function _showModelPicker(agentName, currentModel, anchor) {
 }
 
 function updateAgentInfo(session) {
+    const mobileName = $('#mobile-session-name');
+    if (mobileName) mobileName.textContent = session?.name || 'Orchestra';
     if (!session) {
         $('#ai-model-change')?.setAttribute('hidden', '');
         $('#ai-name').textContent = '-';
         $('#ai-status').textContent = '';
+        $('#mobile-session-status')?.replaceChildren();
+        $('#mobile-session-status')?.removeAttribute('aria-label');
         $('#ai-model').textContent = '-';
         $('#ai-role').textContent = '-';
         $('#ai-cost').textContent = '-';
@@ -6314,6 +6332,12 @@ function _applyLiveAgentStatus(name, status) {
 
 // Статус в шапке «Инфо» — тот же словарь (иконка + перевод), что у бейджа в списке агентов.
 function _paintAiStatus(status, runtimeDetail) {
+    const mobile = $('#mobile-session-status');
+    if (mobile) {
+        mobile.textContent = '●';
+        mobile.className = `status-${status}`;
+        mobile.setAttribute('aria-label', T(status));
+    }
     const el = $('#ai-status');
     if (!el) return;
     const label = `${T(status)}${runtimeDetail ? ' · ' + runtimeDetail : ''}`;
@@ -7263,7 +7287,7 @@ function initResizableFilePanel() {
     const handle = $('#file-panel-resize');
     if (!panel || !handle || handle._resizeBound) return;
     handle._resizeBound = true;
-    const mobile = () => window.matchMedia('(max-width: 540px)').matches;
+    const mobile = () => window.matchMedia('(max-width: 768px)').matches;
     const bounds = () => mobile()
         ? [Math.min(window.innerWidth * 0.72, 300), window.innerWidth * 0.9]
         : [220, Math.min(700, window.innerWidth - 320)];
@@ -7323,16 +7347,13 @@ function initResizableFilePanel() {
     });
 }
 
-function toggleMobileInfoPanel(open) {
-    const panel = $('#file-panel');
-    const backdrop = $('#mobile-info-backdrop');
-    const button = $('#mobile-info-open');
-    if (!panel || !backdrop) return;
-    panel.classList.toggle('mobile-open', open);
-    document.body.classList.toggle('file-panel-open', open);
-    backdrop.classList.toggle('is-open', open);
-    backdrop.setAttribute('aria-hidden', String(!open));
-    button?.setAttribute('aria-expanded', String(open));
+// One transient choice, independent of the two persisted desktop preferences.
+function toggleMobileInfoPanel(open, panel = 'right-panel') {
+    if (open) document.body.dataset.mobilePanel = panel;
+    else delete document.body.dataset.mobilePanel;
+    for (const button of document.querySelectorAll('#top-strip [aria-controls]')) {
+        button.setAttribute('aria-expanded', String(open && button.getAttribute('aria-controls') === panel));
+    }
 }
 
 function _infoTime(value) {
