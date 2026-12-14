@@ -797,3 +797,41 @@ def test_canonical_council_models_reach_spawning_roles_and_workflow_skill():
     workflow_skill = P.prompt_path(PIPELINE, "skills/orchestra-workflow.md").read_text(encoding="utf-8")
     assert '["hubastra", "hubopus", "hubneon", "hubgrok"]' in workflow_skill
     assert '["hubastra", "hubopus", "hubneon"]' in workflow_skill
+
+
+def test_council_workflow_run_and_two_round_protocol_contract():
+    """V-1507: workflow_run + Mode A/Mode B (Blind -> 1x Anonymous Cross-Critique) contract."""
+    import ast
+    import re
+    import textwrap
+
+    routing = P.prompt_path(PIPELINE, "modules/model-routing.md").read_text(encoding="utf-8")
+    for anchor in ("workflow_run", "orchestra-workflow", "Mode A", "Mode B", "Anonymous Cross-Critique"):
+        assert anchor in routing, f"model-routing.md missing council contract anchor {anchor!r}"
+
+    for role in ("orchestrator", "sub-orchestrator", "full-cycle"):
+        assembled = P.build_system_prompt(PIPELINE, role)
+        for anchor in ("workflow_run", "Mode A", "Mode B", "Anonymous Cross-Critique"):
+            assert anchor in assembled, (role, anchor)
+    worker_prompt = P.build_system_prompt(PIPELINE, "worker")
+    assert "Anonymous Cross-Critique" not in worker_prompt
+
+    workflow_skill = P.prompt_path(PIPELINE, "skills/orchestra-workflow.md").read_text(encoding="utf-8")
+    for anchor in (
+        "Mode A",
+        "Mode B",
+        "Anonymous Cross-Critique",
+        "Response A",
+        "Response B",
+        "Response C",
+        "Response D",
+        "fail_fast=False",
+    ):
+        assert anchor in workflow_skill, f"orchestra-workflow.md missing {anchor!r}"
+
+    # Every Python template block in orchestra-workflow.md must be syntactically valid (with top-level await).
+    blocks = re.findall(r"```python\n(.*?)```", workflow_skill, re.S)
+    assert len(blocks) >= 3
+    for idx, block in enumerate(blocks):
+        wrapped = "async def _wf():\n" + textwrap.indent(block, "    ")
+        ast.parse(wrapped, filename=f"orchestra-workflow.md#block{idx}")

@@ -28,12 +28,15 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
 
-### Triplet & Quartet councils (owner decision, 2026-12-13)
+### Triplet & Quartet councils (owner decisions, 2026-12-13 / 2026-12-14)
 
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.5) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok` (`hub-grok-4.7`).
 - **No family duplication:** never pair `hubhydrogen` alongside `hubneon` as a second Gemini in a council; distinct model families are the point.
 - **Opus gate in councils:** an explicit owner request for a Triplet or Quartet authorizes `hubopus` as part of that council; ordinary single non-studio tasks still require a direct owner order for `hubopus`.
+- **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
+  - **Mode A (1 round, blind):** parallel independent audit or coverage of different files, modules, or areas.
+  - **Mode B (2 rounds: Blind → single Anonymous Cross-Critique):** architectural/strategic forks, Red-Team reviews, and high-stakes decisions. Do not run more than one critique round or free-form multi-round chat (sycophancy and quadrupled token burn).
 
 ### Local Codex Plus · $20/month (strictly crons & watchdogs only)
 
