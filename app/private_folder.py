@@ -158,8 +158,10 @@ def ensure_main_private(path: str | Path) -> Path | None:
     ones awaiting layout migration stay as they are. Inspection failures never block callers.
     """
     try:
+        from app.orchestra_layout import has_effective_layout
+
         main = main_checkout(path)
-        if not (main / ".orchestra" / "layout.json").is_file():
+        if not has_effective_layout(main):
             return None
         if not has_worker_memory_project_state(main):
             return None

@@ -30,6 +30,86 @@ OLD_TO_NEW = {
 }
 LAYOUT_FILE = Path(".orchestra/layout.json")
 JOURNAL_FILE = Path(".orchestra/.layout-migration.json")
+_LEGACY_LAYOUT_ROOTS = (
+    Path("docs/kb"),
+    Path("docs/tasks"),
+    Path("docs/workers"),
+    Path("docs/archive"),
+    Path("pipelines"),
+)
+_CORE_PIPELINE_MARKER = Path(".orchestra/pipelines/default/pipeline.yaml")
+
+
+def _has_legacy_layout_roots(repository: Path) -> bool:
+    return any(
+        (repository / rel).exists() or (repository / rel).is_symlink()
+        for rel in _LEGACY_LAYOUT_ROOTS
+    )
+
+
+def _is_gitignored_path(repository: Path, relpath: str) -> bool:
+    result = _run(repository, "check-ignore", "-q", "--", relpath, check=False)
+    return result.returncode == 0
+
+
+def _validate_layout_json(layout_file: Path, *, require_present_dirs: set[str] | None = None) -> list[str] | None:
+    try:
+        value = json.loads(layout_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    managed = value.get("managed_paths") if isinstance(value, dict) else None
+    if (
+        isinstance(value, dict)
+        and value.get("schema_version") == 1
+        and value.get("layout") == ".orchestra"
+        and isinstance(managed, list)
+        and all(isinstance(item, str) for item in managed)
+        and set(managed) <= set(OLD_TO_NEW)
+    ):
+        if require_present_dirs is not None and not (set(managed) <= require_present_dirs):
+            return None
+        return sorted(set(managed))
+    return None
+
+
+def resolve_layout_file(repository: Path) -> Path | None:
+    """Locate `.orchestra/layout.json` directly, via private overlay, or via base checkout when gitignored.
+
+    Unmigrated repositories or linked worktrees carrying legacy `docs/*` / `pipelines` roots
+    never fall back to an external layout file.
+    """
+    direct = repository / LAYOUT_FILE
+    if direct.is_file():
+        return direct
+    if _has_legacy_layout_roots(repository):
+        return None
+    from app.overlay import overlay_layout_file
+
+    overlay_path = overlay_layout_file(repository)
+    if overlay_path is not None and overlay_path.is_file():
+        return overlay_path
+    base = _base_checkout(repository)
+    if base != repository:
+        base_layout = base / LAYOUT_FILE
+        if base_layout.is_file() and _is_gitignored_path(repository, LAYOUT_FILE.as_posix()):
+            return base_layout
+    return None
+
+
+def is_gitignored_public_core_layout(repository: Path) -> bool:
+    """True for a clean public core checkout/worktree whose `.orchestra/layout.json` is gitignored."""
+    if _has_legacy_layout_roots(repository):
+        return False
+    if not (repository / _CORE_PIPELINE_MARKER).is_file():
+        return False
+    return _is_gitignored_path(repository, LAYOUT_FILE.as_posix())
+
+
+def has_effective_layout(repository: Path) -> bool:
+    """True when `repository` has a valid direct, overlay, base-gitignored, or public-core layout."""
+    if resolve_layout_file(repository) is not None:
+        return True
+    return is_gitignored_public_core_layout(repository)
 
 
 def _run(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -140,21 +220,18 @@ def _layout_state(
     layout_file = repository / LAYOUT_FILE
     journal = repository / JOURNAL_FILE
     if layout_file.is_file() and not old and (ignore_journal or not journal.exists()):
-        try:
-            value = json.loads(layout_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return "partial", sorted(new)
-        managed = value.get("managed_paths") if isinstance(value, dict) else None
-        if (
-            value.get("schema_version") == 1
-            and value.get("layout") == ".orchestra"
-            and isinstance(managed, list)
-            and all(isinstance(item, str) for item in managed)
-            and set(managed) <= set(OLD_TO_NEW)
-            and set(managed) <= new
-        ):
-            return "current", sorted(set(managed))
+        managed_valid = _validate_layout_json(layout_file, require_present_dirs=new)
+        if managed_valid is not None:
+            return "current", managed_valid
         return "partial", sorted(new)
+    if not old and (ignore_journal or not journal.exists()):
+        external_layout = resolve_layout_file(repository)
+        if external_layout is not None and external_layout != layout_file:
+            if _validate_layout_json(external_layout) is not None:
+                return "current", sorted(new)
+            return "partial", sorted(new)
+        if is_gitignored_public_core_layout(repository):
+            return "current", sorted(new)
     if (journal.exists() and not ignore_journal) or (old and new) or (
         new and not layout_file.is_file()
     ):

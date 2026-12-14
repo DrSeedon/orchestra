@@ -213,11 +213,12 @@ def load_worker_memory(
     repository below its parent's scope, so its repository checkout takes precedence.
     """
     base = Path(repository_path or scope)
-    layout_file = base / ".orchestra" / "layout.json"
-    if not layout_file.is_file() and repository_path:
+    from app.orchestra_layout import LayoutMigrationError, has_effective_layout, migrate_worker_worktree
+
+    has_layout = has_effective_layout(base)
+    if not has_layout and repository_path:
         # Resume, auto-switch and the first message all assemble the prompt here, so this
         # is the one place a worker branch left behind by its base's migration catches up.
-        from app.orchestra_layout import LayoutMigrationError, migrate_worker_worktree
         try:
             migrate_worker_worktree(base)
         except LayoutMigrationError as error:
@@ -227,7 +228,8 @@ def load_worker_memory(
                 "worker memory skipped for %s: project layout is unavailable (%s)",
                 base, error,
             )
-    if not layout_file.is_file():
+        has_layout = has_effective_layout(base)
+    if not has_layout:
         if not allow_missing_layout:
             if allow_absent_project:
                 from app.orchestra_layout import _base_checkout
@@ -238,7 +240,6 @@ def load_worker_memory(
                     base, _base_checkout(base),
                 )):
                     return ""
-            from app.orchestra_layout import LayoutMigrationError
             raise LayoutMigrationError(
                 "ORCHESTRA_LAYOUT_MISSING", base, ".orchestra/layout.json is missing"
             )

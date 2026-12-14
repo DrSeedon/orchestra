@@ -113,6 +113,7 @@ class OverlaySnapshot:
     widgets: tuple[dict[str, Any], ...]
     rejected_widgets: tuple[dict[str, str], ...]
     widget_error: str | None = None
+    layout_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -760,6 +761,7 @@ def _load_and_validate_snapshot(raw_dir: str) -> OverlaySnapshot:
 
     projects_file = _optional_file(root, "projects.yaml")
     temp_rules_file = _optional_file(root, "temp-rules.yaml")
+    layout_file = _optional_file(root, "layout.json")
     security_forbidden_file = _optional_file(root, "security", "public-forbidden-strings.txt")
     pipelines_dir = _optional_dir(root, "pipelines")
 
@@ -815,6 +817,7 @@ def _load_and_validate_snapshot(raw_dir: str) -> OverlaySnapshot:
         widgets=widgets,
         rejected_widgets=rejected_widgets,
         widget_error=widget_error,
+        layout_file=layout_file,
     )
 
 
@@ -943,6 +946,37 @@ def overlay_projects_file() -> Path | None:
 def overlay_temp_rules_file() -> Path | None:
     snap = _current_state().snapshot
     return snap.temp_rules_file if snap is not None else None
+
+
+def overlay_layout_file(
+    scope: str | Path | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> Path | None:
+    """Return overlay layout.json for the core repository checkout or its linked worktrees.
+
+    Never applies to unrelated third-party repositories (even if their worktrees live under
+    `<core>/worktrees/<other-slug>/...`): matches strictly by checkout root or Git common dir.
+    """
+    snap = _current_state().snapshot
+    if snap is None or snap.layout_file is None:
+        return None
+    if scope is None:
+        return snap.layout_file
+    raw = str(scope).strip()
+    if not raw or "\x00" in raw:
+        return None
+    try:
+        candidate = Path(raw).resolve()
+    except OSError:
+        return None
+    core_roots = _public_core_roots(repo_root)
+    if candidate in core_roots:
+        return snap.layout_file
+    common = _git_common_root(candidate)
+    if common is not None and common in core_roots:
+        return snap.layout_file
+    return None
 
 
 def overlay_global_rules_dir() -> Path | None:

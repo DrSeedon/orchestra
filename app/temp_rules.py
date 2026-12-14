@@ -274,9 +274,12 @@ def _write_and_commit(scope: str, entries: list[dict], message: str, *, strict: 
     """
     path = _path(scope)
     is_overlay_path = path != Path(scope) / RULES_FILE
-    if not is_overlay_path and not (Path(scope) / ".orchestra" / "layout.json").is_file():
-        # Creating `.orchestra/` in a project without a layout would make its prompt assembly fail.
-        raise RuleError(409, f"{scope} has no .orchestra/layout.json; temporary rules need an Orchestra project")
+    if not is_overlay_path:
+        from app.orchestra_layout import has_effective_layout
+
+        if not has_effective_layout(Path(scope)):
+            # Creating `.orchestra/` in a project without a layout would make its prompt assembly fail.
+            raise RuleError(409, f"{scope} has no .orchestra/layout.json; temporary rules need an Orchestra project")
     git_root = str(path.parent) if is_overlay_path else scope
     git_rel = path.name if is_overlay_path else str(RULES_FILE)
     blocker = _git_blocker(git_root)
