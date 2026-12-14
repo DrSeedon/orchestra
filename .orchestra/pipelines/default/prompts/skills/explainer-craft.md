@@ -146,7 +146,7 @@ How to get this in the current tool (the specifics are in `video-artifact`):
   `hold: 1.2–2.0` and have something happen on screen meanwhile (a symbol flies, a formula assembles,
   an object is recoloured). A silent beat is `say: ""` with a positive `hold`.
 - Reading: ElevenLabs needs no stress marks, but numbers, dates, units, abbreviations and Latin names
-  must be checked (and written out in Russian phonetics in `say` where the reading matters, e.g. `Джемини четыре Аргон`, `Кодекс Сол`, `Полюс`), since normalization is not
+  must be checked (and written out in Russian phonetics in `say` where the reading matters, e.g. `Джемини четыре Неон`, `Кодекс Сол`, `Оркестра`), since normalization is not
   guaranteed. Stress marks (`+`) exist only for the local Tera/Vosk engines. Details in
   `references/voice-checks.md`.
 

@@ -507,7 +507,7 @@ def test_path_present_only_in_the_checkout_is_not_flagged_either(db, tmp_path):
     """The mirrored false alarm: a worker branched before the directory existed."""
     from app import orchestra_layout as layout
 
-    repo = _old_layout_repo(tmp_path, "sensar")
+    repo = _old_layout_repo(tmp_path, "example-app")
     layout.migrate_project_layout(repo, repair=False)
     worktree = tmp_path / "wt-strategy"
     worktree.mkdir()

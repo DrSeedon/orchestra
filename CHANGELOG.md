@@ -1457,8 +1457,8 @@ Removed in this release (internal MCP tools and API, not part of the install or 
 
 ### Fixed
 - 🩹 **`migrate_registered_projects` изолирует ЛЮБУЮ ошибку проекта, а не только `LayoutMigrationError`** (`app/orchestra_layout.py:1104-1128`). `_run_bytes` бросает голый `RuntimeError`, поэтому сбой git внутри `_recover_preserved_dirty` → `_restore_preserved_stash` → `_diff_paths` пролетал мимо `except LayoutMigrationError` и убивал lifespan целиком. Теперь второе плечо `except Exception` пишет тот же контракт `{status: failed, code: ORCHESTRA_LAYOUT_GIT_ERROR, repository, error, repair_command}`, `app/main.py:391` логирует проект как деградировавший, а сервис поднимается. `BaseException` (`KeyboardInterrupt`, `SystemExit`) не перехватывается.
-- **Triggered case:** 15.09.2026 на ноутбуке владельца Orchestra не стартовала, systemd крутил рестарт-петлю — **892 рестарта**. Причина: в `/mnt/data/Projects/Python/TradingCryptoBot` пустой объект `.git/objects/4f/25fc30…` — это preserve-stash, который создала сама Orchestra и который обнулило аварийное выключение машины 13.09. Один чужой checkout, который Orchestra даже не редактирует, останавливал платформу для всех 20 проектов. Тест-якорь: `tests/test_orchestra_layout_fleet_430.py::test_fleet_isolates_a_raw_git_failure_from_a_broken_checkout`.
-- **Known issue:** четыре проекта стартуют деградировавшими и чинить их надо в их собственных репозиториях, не в коде Orchestra: `tradingcryptobot` (пустой объект), `parsing-hub` и `stargate-tactics` (`cannot locate the migration commit while recovering stash=…`), `VPN-Service` (`ORCHESTRA_LAYOUT_PARTIAL`). Подробности и объём потерь — в `TODO.md`.
+- **Triggered case:** 15.09.2026 на ноутбуке владельца Orchestra не стартовала, systemd крутил рестарт-петлю — **892 рестарта**. Причина: в одном из сторонних локальных репозиториев оказался пустой объект `.git/objects/4f/25fc30…` — это preserve-stash, который создала сама Orchestra и который обнулило аварийное выключение машины 13.09. Один чужой checkout, который Orchestra даже не редактирует, останавливал платформу для всех 20 проектов. Тест-якорь: `tests/test_orchestra_layout_fleet_430.py::test_fleet_isolates_a_raw_git_failure_from_a_broken_checkout`.
+- **Known issue:** четыре сторонних репозитория стартуют деградировавшими и чинить их надо в их собственных репозиториях, не в коде Orchestra (пустой git-объект, `cannot locate the migration commit while recovering stash=…`, `ORCHESTRA_LAYOUT_PARTIAL`).
 
 ## v2.45.0 — 2026-09-11 — жёсткий стоп пула стал свойством полосы: хвост недели остаётся дешёвой модели
 
@@ -2741,7 +2741,7 @@ in vertical slices T1→T7; T4–T7 are frozen until the weekly Codex quota rese
   - **The justification was false**, verified experimentally in a clean repository: `git worktree add <path> HEAD`
     builds from the commit; source unstaged changes and untracked files never enter it. The function ran only under
     `use_worktree and repo_path`, exactly the one case where it was unnecessary.
-  - **Triggered case:** the inscryption-ai orchestrator discovered that Orchestra committed someone else's `.serena/`
+  - **Triggered case:** an external project orchestrator discovered that Orchestra committed someone else's `.serena/`
     directory to `main` before spawning a worker. This happened on every spawn from a dirty repository since `1e39c47`.
   - Removed two mocks from `tests/test_manager.py`; nobody tested the function itself.
 
@@ -2749,10 +2749,10 @@ in vertical slices T1→T7; T4–T7 are frozen until the weekly Codex quota rese
 - 📁 **Worktree directory and branch are named from repository root, not session `scope`** (`app/workspace.py:285-294`).
   Before: `wt_dir = WORKTREE_ROOT / _slugify(scope)`, while the repository came from `repo_path`: two independent,
   never-reconciled sources.
-  - **Symptom:** workers `impl-deck-search`, `impl-inscryption`, and `feat-inscryption-ai` lived under
-    `worktrees/home-maxim-cursor-cog-second-brain/` even though `git-common-dir` was
-    `/mnt/data/Projects/Python/inscryption-ai/.git`. This appears when a parent in one project spawns a worker in another.
-    Branches were also named `feat/home-maxim-cursor-cog-second-brain/<name>` inside the unrelated repository.
+  - **Symptom:** workers `impl-deck-search`, `impl-feature-a`, and `feat-example-ai` lived under
+    `worktrees/home-user-workspace-notes/` even though `git-common-dir` was
+    `/srv/projects/example-ai/.git`. This appears when a parent in one project spawns a worker in another.
+    Branches were also named `feat/home-user-workspace-notes/<name>` inside the unrelated repository.
   - **Why it matters:** this produced a series of false “`repo_path` is ignored” bug reports. Orchestrators read the path
     instead of `git-common-dir` and inferred a miss. The earlier `fix-repo-path` investigation cleared `repo_path` but
     did not find the actual cause.

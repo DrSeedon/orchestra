@@ -51,6 +51,9 @@ AUTO_DERIVED_ALLOWLIST: frozenset[str] = frozenset({
     "build", "deploy", "release", "version", "legacy", "current", "active",
     "archived", "unknown", "unnamed", "other", "misc", "extra", "utils",
     "helper", "helpers", "core", "base", "data", "logs", "temp", "tmp",
+    "family", "mobile", "desktop", "laptop", "crypto", "trading", "parsing",
+    "webview", "tactics", "ноутбук", "старый", "новый", "сервер", "проект",
+    "приложение", "сайт", "данные",
 })
 
 # Per Git blob, including intermediate layers and metadata. Never extract to disk.
@@ -503,6 +506,8 @@ def _extract_projects_yaml_strings(text: str) -> list[str]:
         for item in (data.get("projects") or []) if isinstance(data, dict) else []:
             if not isinstance(item, dict):
                 continue
+            if str(item.get("tag") or "").strip().lower() == "orchestra":
+                continue
             for key in ("tag", "name", "write_namespace"):
                 val = item.get(key)
                 if isinstance(val, str) and val.strip():
@@ -517,19 +522,32 @@ def _extract_projects_yaml_strings(text: str) -> list[str]:
         return out
 
     out = []
+    item_tag = ""
+    item_values: list[str] = []
     in_namespaces = False
     ns_indent = -1
     field_re = re.compile(r"^(\s*)(?:-\s+)?(tag|name|write_namespace)\s*:\s*(.*)$")
     ns_head_re = re.compile(r"^(\s*)(?:-\s+)?namespaces\s*:\s*(.*)$")
     kv_re = re.compile(r"^(\s*)([^:#\s][^:#]*?)\s*:\s*(.*)$")
 
+    def _flush_item() -> None:
+        nonlocal item_tag, item_values
+        if item_values and item_tag.lower() != "orchestra":
+            out.extend(item_values)
+        item_tag = ""
+        item_values = []
+
     for line in text.splitlines():
         clean = _strip_yaml_comment(line)
         if not clean.strip():
             continue
         indent = len(clean) - len(clean.lstrip(" "))
+        is_new_item = clean.lstrip().startswith("- ")
+        if is_new_item:
+            _flush_item()
+            in_namespaces = False
         if in_namespaces:
-            if indent <= ns_indent or clean.lstrip().startswith("- "):
+            if indent <= ns_indent:
                 in_namespaces = False
             else:
                 m_kv = kv_re.match(clean)
@@ -537,15 +555,18 @@ def _extract_projects_yaml_strings(text: str) -> list[str]:
                     k = _unquote_yaml_scalar(m_kv.group(2))
                     v = _unquote_yaml_scalar(m_kv.group(3))
                     if k:
-                        out.append(k)
+                        item_values.append(k)
                     if v:
-                        out.append(v)
+                        item_values.append(v)
                 continue
         m_field = field_re.match(clean)
         if m_field:
+            field_name = m_field.group(2)
             val = _unquote_yaml_scalar(m_field.group(3))
+            if field_name == "tag":
+                item_tag = val
             if val:
-                out.append(val)
+                item_values.append(val)
             continue
         m_ns = ns_head_re.match(clean)
         if m_ns:
@@ -559,12 +580,13 @@ def _extract_projects_yaml_strings(text: str) -> list[str]:
                             k = _unquote_yaml_scalar(k_raw)
                             v = _unquote_yaml_scalar(v_raw)
                             if k:
-                                out.append(k)
+                                item_values.append(k)
                             if v:
-                                out.append(v)
+                                item_values.append(v)
             elif not rest:
                 in_namespaces = True
                 ns_indent = len(m_ns.group(1))
+    _flush_item()
     return out
 
 

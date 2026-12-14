@@ -26,7 +26,7 @@ to a "clone" or creating a copy, identify the environment; otherwise a message m
 similarly named but unrelated agent. Checking the recipient costs one call; an error loses a turn
 and creates confusion in both environments.
 
-For a remote instance, use the `vps-orchestra` skill; addresses and access details intentionally
+For a remote instance, use your remote-instance runbook or overlay skill; addresses and access details intentionally
 do not belong in this file.
 
 ### 1. Identify what is needed
