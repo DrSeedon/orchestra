@@ -2,7 +2,8 @@
 # Печатает ALL_IDLE, когда НИ ОДИН агент платформы не выполняет ход.
 # Смотрит всех, а не только потомков одного оркестратора: рестарт обрывает чужие
 # проекты так же, как свои. Занятым считается running или waiting.
-TOKEN=$(grep -oP '(?<=^INTERNAL_TOKEN=).*' /home/kesha/orchestra/.env)
+ORCHESTRA_ROOT="${ORCHESTRA_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+TOKEN=$(grep -oP '(?<=^INTERNAL_TOKEN=).*' "$ORCHESTRA_ROOT/.env")
 BUSY=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8888/api/sessions \
   | python3 -c "
 import sys, json

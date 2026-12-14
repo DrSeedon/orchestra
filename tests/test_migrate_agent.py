@@ -25,13 +25,13 @@ _SPEC.loader.exec_module(migrate_agent)
 
 def test_leading_dash_is_part_of_the_name():
     """Ведущий '-' — часть имени каталога CLI. Срезали его → писали мимо."""
-    assert migrate_agent.enc_cli_dir("/home/kesha") == "-home-kesha"
+    assert migrate_agent.enc_cli_dir("/home/exampleuser") == "-home-exampleuser"
 
 
 def test_nested_path_encodes_every_separator():
     assert migrate_agent.enc_cli_dir(
-        "/home/kesha/orchestra/worktrees/home-kesha-orchestra/back"
-    ) == "-home-kesha-orchestra-worktrees-home-kesha-orchestra-back"
+        "/home/exampleuser/orchestra/worktrees/home-exampleuser-orchestra/back"
+    ) == "-home-exampleuser-orchestra-worktrees-home-exampleuser-orchestra-back"
 
 
 def test_dot_in_path_encodes_as_dash():
@@ -118,12 +118,12 @@ def test_service_user_comes_from_the_unit_not_the_directory_owner(monkeypatch):
     _fake_ssh(monkeypatch, {
         "systemctl show": "LoadState=loaded\nUser=kesha\n",
         "stat -c %U": "root\n",           # каталог root'овый — и это НЕ ответ
-        "getent passwd": "/home/kesha\n",
+        "getent passwd": "/home/exampleuser\n",
     })
 
-    user, home = migrate_agent.target_service_user("root@vps", "/home/kesha/orchestra", "orchestra")
+    user, home = migrate_agent.target_service_user("root@vps", "/home/exampleuser/orchestra", "orchestra")
 
-    assert (user, home) == ("kesha", "/home/kesha")
+    assert (user, home) == ("kesha", "/home/exampleuser")
 
 
 def test_missing_unit_is_not_read_as_root(monkeypatch):
@@ -148,11 +148,11 @@ def test_unit_absent_falls_back_to_directory_owner(monkeypatch):
     _fake_ssh(monkeypatch, {
         "systemctl show": "LoadState=not-found\nUser=\n",
         "stat -c %U": "kesha\n",
-        "getent passwd": "/home/kesha\n",
+        "getent passwd": "/home/exampleuser\n",
     })
 
-    assert migrate_agent.target_service_user("root@vps", "/home/kesha/orchestra", "orchestra") == (
-        "kesha", "/home/kesha",
+    assert migrate_agent.target_service_user("root@vps", "/home/exampleuser/orchestra", "orchestra") == (
+        "kesha", "/home/exampleuser",
     )
 
 
@@ -161,7 +161,7 @@ def test_unknown_owner_stops_the_migration(monkeypatch):
     _fake_ssh(monkeypatch, {"systemctl show": "LoadState=not-found\n", "stat -c %U": "\n"})
 
     with pytest.raises(SystemExit):
-        migrate_agent.target_service_user("root@vps", "/home/kesha/orchestra", "orchestra")
+        migrate_agent.target_service_user("root@vps", "/home/exampleuser/orchestra", "orchestra")
 
 
 def test_unknown_home_stops_the_migration(monkeypatch):
@@ -170,7 +170,7 @@ def test_unknown_home_stops_the_migration(monkeypatch):
     })
 
     with pytest.raises(SystemExit):
-        migrate_agent.target_service_user("root@vps", "/home/kesha/orchestra", "orchestra")
+        migrate_agent.target_service_user("root@vps", "/home/exampleuser/orchestra", "orchestra")
 
 
 class _FakeHost:
@@ -255,12 +255,12 @@ def test_transcript_lands_in_service_user_home_not_root(monkeypatch):
 
     migrate_agent.copy_transcript(
         "root@laptop", "root@vps", "sess-1",
-        "/home/kesha/projects/x", "/home/kesha/projects/x",
-        to_user="kesha", to_home="/home/kesha", from_home="/home/kesha",
+        "/home/exampleuser/projects/x", "/home/exampleuser/projects/x",
+        to_user="exampleuser", to_home="/home/exampleuser", from_home="/home/exampleuser",
     )
 
     mkdir = next(c for c in calls if c.startswith("mkdir -p"))
-    assert "/home/kesha/.claude/projects/-home-kesha-projects-x" in mkdir
+    assert "/home/exampleuser/.claude/projects/-home-exampleuser-projects-x" in mkdir
     assert "~" not in mkdir
 
 
@@ -415,25 +415,25 @@ class TestWorkerRepoIsAskedOfGit:
 
     ROW = {
         "id": "s1", "name": "seo-cro",
-        "scope": "/home/kesha/projects/seedon",
-        "worktree_path": "/home/kesha/orchestra/worktrees/home-kesha-projects-seedon-site/seo-cro",
+        "scope": "/home/exampleuser/projects/seedon",
+        "worktree_path": "/home/exampleuser/orchestra/worktrees/home-exampleuser-projects-seedon-site/seo-cro",
     }
 
     def test_nested_repo_defines_slug_and_target(self, monkeypatch):
         def _ssh(host, cmd, *, check=True, capture=True):
             assert "rev-parse --git-common-dir" in cmd
             return subprocess.CompletedProcess(
-                [], 0, stdout="/home/kesha/projects/seedon/site\n", stderr="",
+                [], 0, stdout="/home/exampleuser/projects/seedon/site\n", stderr="",
             )
 
         monkeypatch.setattr(migrate_agent, "ssh", _ssh)
 
         src, dst, wt = migrate_agent.target_worktree(
             "root@src", self.ROW,
-            "/home/kesha/projects/seedon", "/srv/projects/seedon", "/srv/orchestra",
+            "/home/exampleuser/projects/seedon", "/srv/projects/seedon", "/srv/orchestra",
         )
 
-        assert src == "/home/kesha/projects/seedon/site"
+        assert src == "/home/exampleuser/projects/seedon/site"
         assert dst == "/srv/projects/seedon/site"
         # слаг от РЕПОЗИТОРИЯ: .../srv-projects-seedon-site/..., а не .../srv-projects-seedon/...
         assert wt == "/srv/orchestra/worktrees/srv-projects-seedon-site/seo-cro"
@@ -441,11 +441,11 @@ class TestWorkerRepoIsAskedOfGit:
     def test_scope_slug_would_have_been_wrong(self, monkeypatch):
         """Прямая проверка регрессии: расчёт от scope даёт ДРУГОЙ каталог."""
         monkeypatch.setattr(migrate_agent, "ssh", lambda *a, **k: subprocess.CompletedProcess(
-            [], 0, stdout="/home/kesha/projects/seedon/site\n", stderr="",
+            [], 0, stdout="/home/exampleuser/projects/seedon/site\n", stderr="",
         ))
         _, _, wt = migrate_agent.target_worktree(
             "root@src", self.ROW,
-            "/home/kesha/projects/seedon", "/srv/projects/seedon", "/srv/orchestra",
+            "/home/exampleuser/projects/seedon", "/srv/projects/seedon", "/srv/orchestra",
         )
         slug_dir = wt.split("/worktrees/")[1].split("/")[0]
         assert slug_dir == migrate_agent.slugify_repo("/srv/projects/seedon/site")
@@ -457,9 +457,9 @@ class TestWorkerRepoIsAskedOfGit:
             [], 128, stdout="", stderr="fatal: not a git repository",
         ))
 
-        repo = migrate_agent.worker_repo("root@src", self.ROW, "/home/kesha/projects/seedon")
+        repo = migrate_agent.worker_repo("root@src", self.ROW, "/home/exampleuser/projects/seedon")
 
-        assert repo == "/home/kesha/projects/seedon"
+        assert repo == "/home/exampleuser/projects/seedon"
         assert "cannot read the repository" in capsys.readouterr().out
 
     def test_orchestrator_without_worktree_uses_scope(self, monkeypatch):
@@ -467,8 +467,8 @@ class TestWorkerRepoIsAskedOfGit:
             "для сессии без worktree git спрашивать незачем"))
 
         assert migrate_agent.worker_repo(
-            "root@src", {"name": "orch", "worktree_path": ""}, "/home/kesha/projects/seedon",
-        ) == "/home/kesha/projects/seedon"
+            "root@src", {"name": "orch", "worktree_path": ""}, "/home/exampleuser/projects/seedon",
+        ) == "/home/exampleuser/projects/seedon"
 
 
 @pytest.fixture

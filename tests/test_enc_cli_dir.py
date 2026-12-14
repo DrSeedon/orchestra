@@ -21,21 +21,21 @@ def test_script_reexports_the_manager_owner():
 
 
 def test_leading_dash_and_dot_match_live_cli():
-    assert enc_cli_dir("/home/kesha") == "-home-kesha"
+    assert enc_cli_dir("/home/exampleuser") == "-home-exampleuser"
     assert enc_cli_dir("/tmp/tmp.2YpeKWs1py") == "-tmp-tmp-2YpeKWs1py"
 
 
 def test_migrate_cli_session_uses_shared_encoder_not_legacy(tmp_path, monkeypatch):
     monkeypatch.setattr("app.manager.Path.home", lambda: tmp_path)
     old = "/tmp/tmp.2YpeKWs1py"
-    new = "/home/kesha/orchestra"
+    new = "/home/exampleuser/orchestra"
     session_id = "sess-abc"
     # Literal names: deriving them from enc_cli_dir would stay green if that
     # function itself regressed (same helper on both sides of the assert).
     encoded_old = "-tmp-tmp-2YpeKWs1py"
-    encoded_new = "-home-kesha-orchestra"
+    encoded_new = "-home-exampleuser-orchestra"
     legacy_old_name = "tmp-tmp.2YpeKWs1py"
-    legacy_new_name = "home-kesha-orchestra"
+    legacy_new_name = "home-exampleuser-orchestra"
 
     cli_base = tmp_path / ".claude" / "projects"
     real_old = cli_base / encoded_old

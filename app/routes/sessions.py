@@ -1752,11 +1752,12 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     from app.db import kv_set as _kv_set
                     await asyncio.to_thread(_kv_set, f"kesha_notify:{_target_sid}", "1")
                 if "reply_kesha.py" not in (req.message or ""):
+                    _orchestra_root = Path(__file__).resolve().parents[2]
                     _reply_hint = (
                         "\n\n[Инструкция ответа Кеше: автопуш ходов для оркестраторов отключён. "
                         "Когда будет готов итоговый результат именно по ЭТОМУ запросу Кеши, "
                         "отправь Кеше СТРОГО ОДИН финальный ответ командой:\n"
-                        f"/home/kesha/orchestra/.venv/bin/python /home/kesha/orchestra/scripts/reply_kesha.py "
+                        f"{_orchestra_root / '.venv/bin/python'} {_orchestra_root / 'scripts/reply_kesha.py'} "
                         f"--sender {name} --message \"<итоговый ответ>\"\n"
                         "НЕ отправляй в Кешу промежуточные статусы («запустил воркера») и ответы "
                         "на личные сообщения владельца из TG-топиков.]"

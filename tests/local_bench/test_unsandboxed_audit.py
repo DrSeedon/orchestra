@@ -17,6 +17,6 @@ def test_audit_accepts_work_copy_and_system_paths(tmp_path):
 
 def test_audit_flags_reads_outside_the_copy(tmp_path):
     work = '/tmp/local-bench-x/work'
-    commands = ['cat /home/kesha/orchestra/data/orchestra.db', 'ls ..', 'cat ~/.ssh/id_rsa', 'cat /tmp/local-bench-y/work/a', 'python3 -c "open(\'/etc/passwd\')"']
+    commands = ['cat /home/exampleuser/orchestra/data/orchestra.db', 'ls ..', 'cat ~/.ssh/id_rsa', 'cat /tmp/local-bench-y/work/a', 'python3 -c "open(\'/etc/passwd\')"']
     audit = audit_transcript(transcript(tmp_path, commands), work)
     assert len(audit['violations']) == 5

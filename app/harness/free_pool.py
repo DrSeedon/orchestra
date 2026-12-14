@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 from typing import AsyncIterator, Iterable
 
 import httpx
@@ -223,7 +224,7 @@ def _compact_local_messages(messages: list[dict]) -> list[dict]:
         content = m.get("content")
         if role == "system" and isinstance(content, str) and len(content) > 1500:
             cwd_match = re.search(r"Working directory:\s*([^\n]+)", content)
-            cwd_str = cwd_match.group(1).strip() if cwd_match else "/home/kesha/local-heretic-lab"
+            cwd_str = cwd_match.group(1).strip() if cwd_match else str(Path.home() / "local-heretic-lab")
             orch_match = re.search(r"Orchestrator:\s*([^\n]+)", content)
             worker_match = re.search(r"Worker name:\s*([^\n]+)", content)
             ident = (

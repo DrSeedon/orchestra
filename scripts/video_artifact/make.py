@@ -69,7 +69,16 @@ TTS_EN_PYTHON = Path(os.environ.get("ORCHESTRA_TTS_EN_PYTHON", TTS_EN_HOME / "ve
 MANIM_HOME = Path(os.environ.get("ORCHESTRA_MANIM_HOME", Path.home() / ".local/share/orchestra-manim"))
 MANIM_BIN = MANIM_HOME / "env/bin"
 BUILD_LOCK_PATH = Path.home() / ".cache/orchestra-video-artifact/build.lock"
-FALLBACK_PLAYWRIGHT_BROWSERS_PATH = Path("/home/kesha/.cache/ms-playwright")
+def _real_user_home() -> Path:
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        return Path.home()
+
+
+FALLBACK_PLAYWRIGHT_BROWSERS_PATH = _real_user_home() / ".cache/ms-playwright"
 SR = 48000
 FRAMES = {"landscape": {"width": 1280, "height": 720}, "vertical": {"width": 720, "height": 1280}}
 SCALE = 1.5  # 1280×720 CSS-пикселей → кадр 1920×1080; 720×1280 → 1080×1920

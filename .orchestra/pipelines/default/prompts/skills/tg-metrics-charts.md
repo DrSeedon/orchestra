@@ -39,7 +39,7 @@ description: "Создаёт PNG-карточки (инфографика), ви
 1. Собери self-contained HTML + inline SVG на проверенных данных, без внешних CDN и шрифтов.
 2. Используй скрипт скилла `scripts/html_to_png.py` (относительно установленного SKILL.md; точный путь возвращает skill_get). На VPS один headless Chromium, автовысота full_page=True. Пример для локального Claude-скилла в worktree:
    ```bash
-   /home/kesha/orchestra/.venv/bin/python .claude/skills/tg-metrics-charts/scripts/html_to_png.py card1.html card1.png --width 1080 --scale 2
+   ${ORCHESTRA_ROOT:-$HOME/orchestra}/.venv/bin/python .claude/skills/tg-metrics-charts/scripts/html_to_png.py card1.html card1.png --width 1080 --scale 2
    ```
    Для Codex используй `.codex/skills/tg-metrics-charts/scripts/html_to_png.py`, для домашней установки — `~/.claude/skills/tg-metrics-charts/scripts/html_to_png.py`. Можно передать несколько пар HTML/PNG в одном вызове.
 3. Перед отправкой открой каждый PNG инструментом чтения изображений. Проверь отсутствие наездов и обрезаний, соответствие чисел и CI источнику, **долю сплошного текста ≤30% площади PNG** (если больше — переделай в график/визуал и вынеси текст в сообщение) и краткость подписи/«КОММЕНТ». Если чтение изображения недоступно, проверь width/height/size и отсутствие переполнения в HTML (scrollWidth ≤ clientWidth, границы элементов внутри карточки).
@@ -50,8 +50,8 @@ description: "Создаёт PNG-карточки (инфографика), ви
 Smoke в каталоге артефактов (используй путь установленного скрипта для своего CLI):
 ```bash
 printf '<html><body style="margin:0"><h1>Smoke</h1><p>КОММЕНТ</p></body></html>' > smoke.html
-/home/kesha/orchestra/.venv/bin/python .claude/skills/tg-metrics-charts/scripts/html_to_png.py smoke.html smoke.png --width 1080 --scale 2
-/home/kesha/orchestra/.venv/bin/python -c 'from pathlib import Path; import struct; p=Path("smoke.png"); b=p.read_bytes(); assert b[:8]==bytes.fromhex("89504e470d0a1a0a"); w,h=struct.unpack(">II",b[16:24]); assert w==2160 and h>0 and len(b)>100; print(w,h,len(b))'
+${ORCHESTRA_ROOT:-$HOME/orchestra}/.venv/bin/python .claude/skills/tg-metrics-charts/scripts/html_to_png.py smoke.html smoke.png --width 1080 --scale 2
+${ORCHESTRA_ROOT:-$HOME/orchestra}/.venv/bin/python -c 'from pathlib import Path; import struct; p=Path("smoke.png"); b=p.read_bytes(); assert b[:8]==bytes.fromhex("89504e470d0a1a0a"); w,h=struct.unpack(">II",b[16:24]); assert w==2160 and h>0 and len(b)>100; print(w,h,len(b))'
 ```
 При ошибке рендера проверь наличие Playwright/Chromium и исправь HTML или путь, повтори проверку. При невозможности рендера передай оркестратору явную ошибку и данные для текстовой сводки. Не пропускай карточку молча.
 

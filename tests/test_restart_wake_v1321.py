@@ -229,9 +229,9 @@ async def test_restart_orchestra_mcp_scoping_and_invocation(monkeypatch):
         ("full-cycle", "full-worker", m.ORCHESTRA_SCOPE, ""),
         ("sub-orchestrator", "orchestra-cto", m.ORCHESTRA_SCOPE, "Orchestra-orchestrator"),
         ("orchestrator", "Orchestra-orchestrator", m.ORCHESTRA_SCOPE, "parent"),
-        ("orchestrator", "seedon-orchestrator", "/home/kesha/projects/seedon", ""),
+        ("orchestrator", "seedon-orchestrator", "/home/exampleuser/projects/seedon", ""),
         ("orchestrator", "other-orch", m.ORCHESTRA_SCOPE, ""),
-        ("orchestrator", "Orchestra-orchestrator", "/home/kesha/projects/seedon", ""),
+        ("orchestrator", "Orchestra-orchestrator", "/home/exampleuser/projects/seedon", ""),
     ]
     for role, name, scope, parent_name in cases:
         monkeypatch.setattr(m, "ROLE", role)

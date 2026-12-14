@@ -3,11 +3,11 @@
 # convergence, and rollback script for `orchestra-runner.service` & `orchestra.service`.
 #
 # Usage:
-#   /home/kesha/orchestra/scripts/cutover_runner.sh --dry-run
-#   /home/kesha/orchestra/scripts/cutover_runner.sh --check-legacy-bg [--db <path>] [--cgroup-procs <path>] [--main-pid <pid>]
-#   sudo /home/kesha/orchestra/scripts/cutover_runner.sh --apply
-#   sudo /home/kesha/orchestra/scripts/cutover_runner.sh --converge-killmode
-#   sudo /home/kesha/orchestra/scripts/cutover_runner.sh --rollback
+#   ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_runner.sh --dry-run
+#   ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_runner.sh --check-legacy-bg [--db <path>] [--cgroup-procs <path>] [--main-pid <pid>]
+#   sudo ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_runner.sh --apply
+#   sudo ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_runner.sh --converge-killmode
+#   sudo ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_runner.sh --rollback
 #
 # Safety guarantees:
 #   - Leaves `kesha-bot-vps.service`, personal `agy-acp-mux.service` (512M/768M),
@@ -19,7 +19,7 @@
 #     ORCHESTRA_RUNNER_RUNTIMES="", restores RAM caps & KillMode, stops runner cleanly).
 set -euo pipefail
 
-REPO="${ORCHESTRA_REPO:-/home/kesha/orchestra}"
+REPO="${ORCHESTRA_REPO:-${ORCHESTRA_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}}"
 RUNNER_UNIT_NAME="orchestra-runner.service"
 RUNNER_UNIT_SRC="$REPO/deploy/$RUNNER_UNIT_NAME"
 RUNNER_UNIT_DST="/etc/systemd/system/$RUNNER_UNIT_NAME"

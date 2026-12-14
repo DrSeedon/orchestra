@@ -13,7 +13,7 @@ orch-capsule-run describe vps-health-preflight
 orch-capsule-run exec vps-health-preflight
 orch-capsule-run exec vps-health-preflight --in '{"query":{"units":["orchestra.service","kesha-bot-vps.service"],"include_sessions":true}}'
 ```
-- `list` и `describe` автоматически подхватывают `/home/kesha/orchestra/data/skillcache.json` и `data/orchestra.db`.
+- `list` и `describe` автоматически подхватывают `${ORCHESTRA_ROOT:-$HOME/orchestra}/data/skillcache.json` и `data/orchestra.db`.
 - `describe <skill>` выводит полную схему `bindings` и готовые копипаст-примеры для CLI (`exec`) и MCP (`run`/`continue`).
 - `exec <skill> [--in JSON]` запускает любую активную read-only `vps`-капсулу; крипто-чек `run`/`continue` для MCP остаётся без изменений.
 

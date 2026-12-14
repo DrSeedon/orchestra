@@ -495,8 +495,9 @@ def test_harness_enforces_external_network_and_real_executable_denial():
         socket.getaddrinfo("example.invalid", 443)
     with pytest.raises(PermissionError, match="only fake_agy"):
         subprocess.run(["/bin/true"], check=True)
+    import pwd
     with pytest.raises(PermissionError, match="production repository"):
-        Path("/home/kesha/orchestra/data/never-read").read_text()
+        (Path(pwd.getpwuid(os.getuid()).pw_dir) / "orchestra/data/never-read").read_text()
 
 
 @pytest.mark.asyncio

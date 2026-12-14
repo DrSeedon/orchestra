@@ -2,7 +2,7 @@
 
 Each test_tN_* is committed FAILING (red) before its ticket's implementation and must turn
 green when the ticket lands. Failures are behavioural (wrong output), never ImportError.
-Run: /home/kesha/orchestra/.venv/bin/python -m pytest tests/test_harness_tools.py -q
+Run: $HOME/orchestra/.venv/bin/python -m pytest tests/test_harness_tools.py -q
 """
 import asyncio
 import os

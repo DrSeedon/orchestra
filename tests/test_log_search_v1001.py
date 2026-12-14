@@ -12,7 +12,7 @@ def searchable_logs(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "search.db")
     db.init_db()
     for sid, name, scope in (
-        ("s1", "seedon-orchestrator", "/home/kesha/projects/seedon"),
+        ("s1", "seedon-orchestrator", "/home/exampleuser/projects/seedon"),
         ("s2", "other-worker", "/other/project"),
     ):
         with db._conn() as connection:
@@ -42,7 +42,7 @@ async def test_search_matches_casefold_date_scope_voice_and_limit(searchable_log
     from app.routes.sessions import search_logs_endpoint
 
     response = await search_logs_endpoint(
-        "СБЕР", scope="/home/kesha/projects/seedon",
+        "СБЕР", scope="/home/exampleuser/projects/seedon",
         date_from="2026-08-27", date_to="2026-08-27", limit=50,
     )
     assert response.status_code == 200
@@ -51,11 +51,11 @@ async def test_search_matches_casefold_date_scope_voice_and_limit(searchable_log
     assert data["results"][0]["agent"] == "seedon-orchestrator"
     assert data["results"][0]["type"] == "user message"
 
-    english = await search_logs_endpoint("sBeR", scope="/home/kesha/projects/seedon")
+    english = await search_logs_endpoint("sBeR", scope="/home/exampleuser/projects/seedon")
     assert any("Sber account" in row["snippet"] for row in json.loads(english.body)["results"])
 
     limited = await search_logs_endpoint(
-        "sber", scope="/home/kesha/projects/seedon", limit=1,
+        "sber", scope="/home/exampleuser/projects/seedon", limit=1,
     )
     assert limited.status_code == 200
     limited_data = json.loads(limited.body)
@@ -67,7 +67,7 @@ async def test_search_matches_casefold_date_scope_voice_and_limit(searchable_log
 async def test_all_projects_is_explicit_and_caller_scope_is_required(searchable_logs):
     from app.routes.sessions import search_logs_endpoint
 
-    own_scope = await search_logs_endpoint("сбер", scope="/home/kesha/projects/seedon")
+    own_scope = await search_logs_endpoint("сбер", scope="/home/exampleuser/projects/seedon")
     assert b"other-worker" not in own_scope.body
 
     all_projects = await search_logs_endpoint("сбер", all_projects=True)
@@ -83,8 +83,8 @@ async def test_context_fetch_returns_only_bounded_neighbors(searchable_logs):
     from app.db import search_logs
     from app.routes.sessions import log_context_endpoint
 
-    match = search_logs("сбер", scope="/home/kesha/projects/seedon")["results"][0]
-    context = await log_context_endpoint(match["id"], scope="/home/kesha/projects/seedon")
+    match = search_logs("сбер", scope="/home/exampleuser/projects/seedon")["results"][0]
+    context = await log_context_endpoint(match["id"], scope="/home/exampleuser/projects/seedon")
     assert context.status_code == 200
     assert "транскрипт" in context.body.decode()
     hidden = await log_context_endpoint(match["id"], scope="/other/project")
@@ -121,7 +121,7 @@ def test_date_filter_uses_log_day_index(searchable_logs):
                WHERE s.id=l.session_id AND s.scope=?
                  AND date(l.ts)>=date(?) AND date(l.ts)<=date(?)
                ORDER BY l.id DESC LIMIT ?""",
-            ("/home/kesha/projects/seedon", "2026-08-27", "2026-08-27", 10_001),
+            ("/home/exampleuser/projects/seedon", "2026-08-27", "2026-08-27", 10_001),
         ).fetchall()
     assert any("idx_logs_day" in row["detail"] for row in plan)
 

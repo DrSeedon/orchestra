@@ -7,10 +7,10 @@ only in untracked `data/*.json` and `.env`. Block publication of those names via
 `data/secrets/forbidden-strings.txt`.
 
 > **VPS-only checkout mode (09.11.2026, решение Максима):**
-> Все проекты вне выделенной студии вынесены с хаба на `orchestra-vps` (`<vps-host>`). Полный репозиторий Orchestra, код `app/`, `.venv` и задачи лежат на VPS в `/home/kesha/orchestra` (и в GitHub `https://github.com/DrSeedon/orchestra.git`). На хабе в `<hub-stub-dir>/orchestra` оставлена только лёгкая папка-заглушка (`AGENTS.md`, `CLAUDE.md`, `skills/`), чтобы треды T3 Code продолжали работать. Все правки кода, git-операции и тесты выполнять напрямую на `orchestra-vps` через `ssh orchestra-vps` в `/home/kesha/orchestra` — обратно на хаб репозиторий не клонировать.
+> Все проекты вне выделенной студии вынесены с хаба на `orchestra-vps` (`<vps-host>`). Полный репозиторий Orchestra, код `app/`, `.venv` и задачи лежат на VPS в `$HOME/orchestra` (и в GitHub `https://github.com/DrSeedon/orchestra.git`). На хабе в `<hub-stub-dir>/orchestra` оставлена только лёгкая папка-заглушка (`AGENTS.md`, `CLAUDE.md`, `skills/`), чтобы треды T3 Code продолжали работать. Все правки кода, git-операции и тесты выполнять напрямую на `orchestra-vps` через `ssh orchestra-vps` в `$HOME/orchestra` — обратно на хаб репозиторий не клонировать.
 
 > **Режим «как мыши» (04.11.2026, правило Максима):**
-> Избегать перегрузок сервера, многопоточных скачиваний (Яндекс.Диск/облака/архивы > 50 МБ запрещены без отдельного «да»), роёв тяжёлых воркеров и сжигания лимитов API. Работать тихо и дозированно (уточнение 05.11: лёгких агентов не ограничивать — этап Workflow из N частей идёт N агентами сразу; тяжёлое — по RAM и потокам нашего cgroup, а не по общему `loadavg`; headless Chrome — не больше 2 на всё наше; за собой убирать все процессы). Полный регламент — в глобальных правилах (`.orchestra/kb/rules-platform.md`).
+> Избегать перегрузок сервера, многопоточных скачиваний (Яндекс.Диск/облака/архивы > 50 МБ запрещены без отдельного «да»), роёв тяжёлых воркеров и сжигания лимитов API. Работать тихо и дозированно (уточнение 05.11: лёгких агентов не ограничивать — этап Workflow из N частей идёт N агентами сразу; тяжёлое — по RAM и потокам нашего cgroup, а не по общему `loadavg`; headless Chrome — не больше 2 на всё наше; за собой убирать все процессы). Полный регламент — в глобальных правилах (`$ORCHESTRA_OVERLAY_DIR/global/rules.d/`).
 
 Orchestra coordinates persistent AI agents through FastAPI, SSE, SQLite, provider CLIs
 and stdio MCP. Work on Orchestra itself follows this file. Agent behavior in projects
@@ -64,7 +64,7 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
 - Owner decision, 2026-12-11 (`17:41`): `orchestra-cto` and sub-orchestrator tech leads
   (in their worktree) may apply small 1–2-file prompt/config/doc/minor fixes directly with
   verification; keep `$0` Hub workers for multi-file code, parallel work and heavy runs
-  (`.orchestra/kb/rules-platform.md`).
+  (`$ORCHESTRA_OVERLAY_DIR/global/rules.d/`).
 - Root Orchestra CEO cadence (`Orchestra-orchestrator` only): keep owner turns to at most
   two quick read-only checks; delegate SSH, test suites, merges and incident investigation
   to technical lead `orchestra-cto` or an available worker instead of blocking the dialog.
@@ -72,15 +72,15 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
 ## Runtime and safety
 
 - **Независимость Кеши и Orchestra (20.11.2026):**
-  Кеша (`/opt/kesha-bot`, `kesha-bot-vps.service`) и Orchestra (`/home/kesha/orchestra`) — два независимых процесса с нулевым общим кодовым импортом (Кеша — Out-of-Band контур восстановления с `sudo`; права `sudo` не урезать, `kesha-bot-vps.service` не трогать, чат Кати на другого Linux-юзера не выносить). Связь только по внешнему HTTP/CLI контракту (`/orch`, `Bearer INTERNAL_TOKEN`, тег `last-known-good`, `:18081/inbox`).
+  Кеша (`/opt/service/companion-bot`, `kesha-bot-vps.service`) и Orchestra (`$HOME/orchestra`) — два независимых процесса с нулевым общим кодовым импортом (Кеша — Out-of-Band контур восстановления с `sudo`; права `sudo` не урезать, `kesha-bot-vps.service` не трогать, чат Кати на другого Linux-юзера не выносить). Связь только по внешнему HTTP/CLI контракту (`/orch`, `Bearer INTERNAL_TOKEN`, тег `last-known-good`, `:18081/inbox`).
 - **Автономные улучшения и авто-деплой на `orchestra-vps` (04.11, 03.12, 10.12.2026):**
-  Баги, телеметрию, стабильность и внутренние улучшения Orchestra чинить и выкатывать автономно (`hubsol` / `hubneon` / `hubastra` → тесты → `orchestra-vps:/home/kesha/orchestra/` → `sudo systemctl restart orchestra.service` с проверкой `is-active` и `cut_names`). Спрашивать Максима перед новыми расходами, удалением данных, переписыванием чужой git-истории, действиями с `telegram-bot-api.service` / `kesha-bot-vps.service` и деструктивными операциями. **Owner-quiet gate (10.12.2026):** не перезапускать при активном владельце (`<10` мин) — откладывать до `≥10` мин тишины (`deferred_owner_active`), кроме команды «перезапусти сейчас» или живого P0 (`force_while_owner_active=True`). `telegram-bot-api.service` не перезапускать.
+  Баги, телеметрию, стабильность и внутренние улучшения Orchestra чинить и выкатывать автономно (`hubsol` / `hubneon` / `hubastra` → тесты → `orchestra-vps:$HOME/orchestra/` → `sudo systemctl restart orchestra.service` с проверкой `is-active` и `cut_names`). Спрашивать Максима перед новыми расходами, удалением данных, переписыванием чужой git-истории, действиями с `telegram-bot-api.service` / `kesha-bot-vps.service` и деструктивными операциями. **Owner-quiet gate (10.12.2026):** не перезапускать при активном владельце (`<10` мин) — откладывать до `≥10` мин тишины (`deferred_owner_active`), кроме команды «перезапусти сейчас» или живого P0 (`force_while_owner_active=True`). `telegram-bot-api.service` не перезапускать.
 - **Маршрутизация моделей и кроны (25.11, 01.12, 07.12, 08.12, 12.12, 14.12.2026):**
   Сторожа, `*-cron`/`*-watch*`, сводки и алерты (вне `SkillCache`) — только на локальную `gpt-6-luna` (`luna`), без сложных/инженерных задач на `luna` и без `sol`/`astra` на кронах. Локальный `sol` отключён для воркеров (`MANUAL_ONLY_MODEL_IDS`); кодинг/аудиты — на Хаб (`hubsol`, `hubneon`, `hubhydrogen`, `hubastra` → `hub-gpt-6.3-astra`; откат `hubastra62`/`astra62`, `persistent` только opt-in; `hubopus` — для выделенной студии или по приказу владельца; `hubluna` и `hub-*terra*` запрещены), локальные задачи с контуром VPS — на `agy-sonnet` (`3p < 70%`) или на Хаб без секретов (`astra` → `gpt-6.3-astra`, у `astra` и `hubastra` нативный `localAudio` на Codex CLI `0.177.3`). `Argon` и `Carbon` выведены из маршрутизации (актуальные Gemini: Хаб `hubneon`/`hubhydrogen`, локально `antigravity/gemini-4-neon-medium`).
   Для `effort="persistent"` разрешён только `worker` на `hubastra` с `acceptance_command`, один неархивированный на весь инстанс. Нужна свежая недельная загрузка активного слота Hub Codex Pro `<70%`. Дедлайн `persistent_deadline_seconds` от 600 до 21600 с, по умолчанию 7200 с. При остановке сохраняются коммиты и рабочая копия.
 - **Прагматичный `SkillCache` (20.11.2026):**
   Применять капсулы (`orch-capsule-run` / `capsule_run`) для повторяющихся цепочек `>= 5` сетевых/MCP/API-шагов или критичных инвариантов с проверкой контрпримерами (`qualify`); не оборачивать 1-шаговые проверки и творческие/диалоговые задачи.
-- **Решения владельца в `.orchestra/kb/rules-platform.md`:**
+- **Решения владельца в приватном оверлее (`$ORCHESTRA_OVERLAY_DIR/global/rules.d/`):**
   - Картинки и дизайн — сначала Relay Hub (`hubsol` + `gpt-image-2`, 22.10.2026); платные генераторы только fallback.
   - Обновления Claude Code CLI на паузе до решения владельца; обновления Codex CLI продолжаются (31.10.2026).
 - Do not coordinate infrastructure through other projects' orchestrators. Verify service

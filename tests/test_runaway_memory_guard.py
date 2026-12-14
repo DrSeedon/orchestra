@@ -35,7 +35,7 @@ def test_t1_runaway_is_killed_and_neighbours_are_untouched(guard, monkeypatch):
     killed = []
     procs = {
         841079: (7_900_000_000, "awk NR>=3 ... ane-by-region.md"),
-        654375: (259_000_000, "/home/maxim/.local/bin/claude --output-format stream-json"),
+        654375: (259_000_000, "/home/exampleuser/.local/bin/claude --output-format stream-json"),
         257790: (247_000_000, "python3 -u -m uvicorn app.main:app --fd 3"),
     }
     _world(monkeypatch, guard, procs, killed)

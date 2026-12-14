@@ -3,9 +3,9 @@
 # (Hub Gemini orchestrators `hub-gemini-4-neon` / `hub-gemini-4-hydrogen`).
 #
 # Usage:
-#   /home/kesha/orchestra/scripts/cutover_hub_acp_mux.sh --dry-run
-#   sudo /home/kesha/orchestra/scripts/cutover_hub_acp_mux.sh --apply
-#   sudo /home/kesha/orchestra/scripts/cutover_hub_acp_mux.sh --rollback
+#   ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_hub_acp_mux.sh --dry-run
+#   sudo ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_hub_acp_mux.sh --apply
+#   sudo ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_hub_acp_mux.sh --rollback
 #
 # Safety guarantees:
 #   - Leaves `kesha-bot-vps.service`, personal `agy-acp-mux.service`, and
@@ -16,13 +16,15 @@
 #     `agy-hub-mux.service`).
 set -euo pipefail
 
-REPO="/home/kesha/orchestra"
+REPO="${ORCHESTRA_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SERVICE_USER="${ORCHESTRA_USER:-${SUDO_USER:-$(id -un)}}"
+SERVICE_HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6 2>/dev/null || echo "$HOME")"
 UNIT_NAME="agy-hub-mux.service"
 UNIT_SRC="$REPO/deploy/$UNIT_NAME"
 UNIT_DST="/etc/systemd/system/$UNIT_NAME"
 DROPIN_DIR="/etc/systemd/system/orchestra.service.d"
 DROPIN_DST="$DROPIN_DIR/25-hub-acp-mux.conf"
-RELAY_HOME="${T3_VPS_ROOT:-/home/kesha/.local/share/t3-vps}/antigravity-home"
+RELAY_HOME="${T3_VPS_ROOT:-$SERVICE_HOME/.local/share/t3-vps}/antigravity-home"
 RELAY_SOCK="$RELAY_HOME/.acp-mux.sock"
 SOURCE_DB="${ORCHESTRA_SOURCE_DB:-$REPO/data/orchestra.db}"
 TARGET_DB="$RELAY_HOME/.acp-mux-state.db"

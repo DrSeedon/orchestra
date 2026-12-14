@@ -8,7 +8,7 @@
 #     `agy-acp-mux.service` (`MemoryMax=768M`) and `kesha-bot-vps.service`.
 #   - Deliberately NOT `PartOf=orchestra.service` so web restarts never cut Hub Gemini turns.
 #   - Socket path matches `AcpMuxClient(relay_home)` (`<relay_home>/.acp-mux.sock`):
-#       /home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux.sock
+#       /home/orchestra/.local/share/t3-vps/antigravity-home/.acp-mux.sock
 #   - Private state DB & safety file inside relay home (zero writes to data/orchestra.db).
 #   - `AGY_ACP_MUX_MODE=hub-relay` enforces `allow_kesha=False` and `publish_quota=False`.
 [Unit]
@@ -21,17 +21,17 @@ StartLimitBurst=3
 [Service]
 Type=notify
 NotifyAccess=main
-User=kesha
-Group=kesha
-WorkingDirectory=/home/kesha/orchestra
-EnvironmentFile=/home/kesha/orchestra/.env
+User=orchestra
+Group=orchestra
+WorkingDirectory=/srv/orchestra
+EnvironmentFile=/srv/orchestra/.env
 # `Environment=` lines after `EnvironmentFile=` take precedence over `.env`.
 Environment=AGY_ACP_MUX_MODE=hub-relay
-Environment=AGY_ACP_MUX_HOMES=/home/kesha/.local/share/t3-vps/antigravity-home
-Environment=AGY_ACP_MUX_STATE_DB=/home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux-state.db
-Environment=ORCHESTRA_DB_PATH=/home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux-state.db
+Environment=AGY_ACP_MUX_HOMES=/home/orchestra/.local/share/t3-vps/antigravity-home
+Environment=AGY_ACP_MUX_STATE_DB=/home/orchestra/.local/share/t3-vps/antigravity-home/.acp-mux-state.db
+Environment=ORCHESTRA_DB_PATH=/home/orchestra/.local/share/t3-vps/antigravity-home/.acp-mux-state.db
 # Direct python exec (compatible with `60-runtime-isolation.conf` ExecStart= drop-ins).
-ExecStart=/home/kesha/orchestra/.venv/bin/python -m app.agy_acp_mux_daemon
+ExecStart=/srv/orchestra/.venv/bin/python -m app.agy_acp_mux_daemon
 UMask=0077
 Restart=on-failure
 RestartSec=3s

@@ -119,12 +119,12 @@ def test_t8_unit_templates_are_valid_and_complete(tmp_path):
     local_service = tmp_path / "orchestra.service"
     local_service.write_text(
         (service_text
-        .replace("User=kesha", f"User={pwd.getpwuid(os.getuid()).pw_name}")
-        .replace("Group=kesha", f"Group={grp.getgrgid(os.getgid()).gr_name}")
-        .replace("WorkingDirectory=/home/kesha/orchestra", f"WorkingDirectory={root}")
-        .replace("EnvironmentFile=/home/kesha/orchestra/.env", "EnvironmentFile=-/dev/null")
+        .replace("User=orchestra", f"User={pwd.getpwuid(os.getuid()).pw_name}")
+        .replace("Group=orchestra", f"Group={grp.getgrgid(os.getgid()).gr_name}")
+        .replace("WorkingDirectory=/srv/orchestra", f"WorkingDirectory={root}")
+        .replace("EnvironmentFile=/srv/orchestra/.env", "EnvironmentFile=-/dev/null")
         .replace(
-            "ExecStart=/home/kesha/orchestra/.venv/bin/python",
+            "ExecStart=/srv/orchestra/.venv/bin/python",
             f"ExecStart={sys.executable}",
         ))
         + "\n"

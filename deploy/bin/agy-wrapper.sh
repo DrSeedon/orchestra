@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-export PATH="/home/kesha/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="${HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 IS_OFFLINE_META=0
 case "${1:-}" in
@@ -15,7 +15,7 @@ case "${1:-}" in
     ;;
 esac
 
-DISABLED_FILE="${ORCHESTRA_DISABLED_PROVIDERS_FILE:-/home/kesha/orchestra/data/disabled_providers.json}"
+DISABLED_FILE="${ORCHESTRA_DISABLED_PROVIDERS_FILE:-${ORCHESTRA_ROOT:-$HOME/orchestra}/data/disabled_providers.json}"
 if [[ "$IS_OFFLINE_META" != "1" ]] && [[ "${AGY_ALLOW_WHEN_DISABLED:-0}" != "1" ]] && [[ -f "$DISABLED_FILE" ]]; then
   if _ORCH_DISABLED_FILE="$DISABLED_FILE" /usr/bin/python3 -c 'import json,os,sys; d=json.load(open(os.environ["_ORCH_DISABLED_FILE"])); items=d.get("disabled_providers",[]) if isinstance(d,dict) else d; sys.exit(0 if "antigravity" in items else 1)' 2>/dev/null; then
     echo "agy-wrapper: refusing execution because 'antigravity' is disabled in $DISABLED_FILE" >&2
@@ -84,8 +84,9 @@ PY
 fi
 export NO_PROXY="$SAFE_NP" no_proxy="$SAFE_NP" NO_GRPC_PROXY="$SAFE_NP" no_grpc_proxy="$SAFE_NP"
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
-export SHELL="/home/kesha/.local/bin/agy-clean-shell"
-export BASH_ENV="/home/kesha/.local/share/orchestra/agy-bash-clean-env.sh"
+export SHELL="${ANTIGRAVITY_CLEAN_SHELL:-${HOME}/.local/bin/agy-clean-shell}"
+export BASH_ENV="${ANTIGRAVITY_BASH_ENV:-${HOME}/.local/share/orchestra/agy-bash-clean-env.sh}"
+AGY_REAL="${AGY_REAL_BIN:-${HOME}/.local/bin/agy.real}"
 unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI _ORCH_CHECK_PROXY_URL _ORCH_RAW_NP
 
 if [[ "${1:-}" == "acp" ]]; then
@@ -98,8 +99,8 @@ if [[ "${1:-}" == "acp" ]]; then
   done
   if [[ "$HAS_NO_TELEM" -eq 0 ]]; then
     shift
-    exec /home/kesha/.local/bin/agy.real acp --disable-telemetry "$@"
+    exec "$AGY_REAL" acp --disable-telemetry "$@"
   fi
 fi
 
-exec /home/kesha/.local/bin/agy.real "$@"
+exec "$AGY_REAL" "$@"

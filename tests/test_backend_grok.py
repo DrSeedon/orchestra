@@ -1393,11 +1393,11 @@ def test_explicit_grok_bin_env_beats_path_autodiscovery(monkeypatch):
     import runpy
     from app import backend_grok
 
-    monkeypatch.setenv("GROK_BIN", "/opt/pinned/grok")
+    monkeypatch.setenv("GROK_BIN", "/opt/tools/grok")
     monkeypatch.setattr("shutil.which", lambda _name: "/usr/bin/grok")
     # Re-evaluate discovery without invalidating classes imported by relay tests.
     module = runpy.run_path(backend_grok.__file__)
-    assert module["GROK_BIN"] == "/opt/pinned/grok"
+    assert module["GROK_BIN"] == "/opt/tools/grok"
 
 
 # ── system prompt delivery ──

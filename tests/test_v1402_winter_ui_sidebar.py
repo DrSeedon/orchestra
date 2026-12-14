@@ -10,7 +10,7 @@ from playwright.sync_api import Browser, expect
 
 from tests.test_frontend import _goto_dashboard, _pin_english, dashboard_browser  # noqa: F401
 
-QA_DIR = Path("/home/kesha/orchestra/.orchestra/private/winter-ui-qa")
+QA_DIR = Path(__file__).resolve().parents[1] / ".orchestra/private/winter-ui-qa"
 CAPTURE = os.environ.get("V1402_CAPTURE") == "1"
 
 

@@ -57,10 +57,10 @@ ANTIGRAVITY_BIN = os.environ.get("ANTIGRAVITY_BIN", "agy")
 ANTIGRAVITY_AUTH_HOME = Path(os.environ.get("ANTIGRAVITY_AUTH_HOME", str(ROOT / "data/antigravity-auth-home")))
 ANTIGRAVITY_HOME_ROOT = ROOT / "data/antigravity-homes"
 ANTIGRAVITY_CLEAN_SHELL = os.environ.get(
-    "ANTIGRAVITY_CLEAN_SHELL", "/home/kesha/.local/bin/agy-clean-shell"
+    "ANTIGRAVITY_CLEAN_SHELL", str(Path.home() / ".local/bin/agy-clean-shell")
 )
 ANTIGRAVITY_BASH_ENV = os.environ.get(
-    "ANTIGRAVITY_BASH_ENV", "/home/kesha/.local/share/orchestra/agy-bash-clean-env.sh"
+    "ANTIGRAVITY_BASH_ENV", str(Path.home() / ".local/share/orchestra/agy-bash-clean-env.sh")
 )
 _CLEAN_SHELL_SNIPPET = (
     "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY GRPC_PROXY "
@@ -711,7 +711,7 @@ _ISOLATED_QUOTA_FILES = (
 def _resolve_antigravity_bin(env: dict[str, str]) -> str:
     return (
         shutil.which(ANTIGRAVITY_BIN, path=env.get("PATH") or os.environ.get("PATH", ""))
-        or shutil.which(ANTIGRAVITY_BIN, path="/home/kesha/.local/bin:/usr/local/bin:/usr/bin")
+        or shutil.which(ANTIGRAVITY_BIN, path=f"{Path.home() / '.local/bin'}:/usr/local/bin:/usr/bin")
         or ANTIGRAVITY_BIN
     )
 
@@ -2863,8 +2863,8 @@ class AntigravityBackend:
         for name, config in self.mcp_servers.items():
             if "command" not in config:
                 raise ValueError("Antigravity ACP currently requires stdio MCP servers")
-            # Existing IPC tool boundary restores kesha's GID and scrubs provider proxies.
-            clean = next((p for p in ("/home/kesha/.local/bin/agy-clean-exec", "/usr/local/bin/agy-clean-exec")
+            # Existing IPC tool boundary restores the service user's GID and scrubs provider proxies.
+            clean = next((p for p in (str(Path.home() / ".local/bin/agy-clean-exec"), "/usr/local/bin/agy-clean-exec")
                           if Path(p).is_file() and os.access(p, os.X_OK)), None)
             args_in = list(config.get("args", []))
             env_dict = config.get("env", {}) or {}

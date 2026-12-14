@@ -5222,22 +5222,22 @@ class TestNotifyUserMention:
 # именно у настоящей обёртки `/bin/bash -lc "..."`, которую пишет Codex.
 LIVE_BASH_SED = (
     'Bash: {"command": "/bin/bash -lc \\"sed -n \'1,260p\' '
-    '/home/kesha/orchestra/.codex/skills/vps-deploy/SKILL.md\\"", '
-    '"cwd": "/home/kesha/orchestra", "_codex_item_id": "exec-6e1a295f"}'
+    '/home/exampleuser/orchestra/.codex/skills/vps-deploy/SKILL.md\\"", '
+    '"cwd": "/home/exampleuser/orchestra", "_codex_item_id": "exec-6e1a295f"}'
 )
 LIVE_BASH_RG = (
     'Bash: {"command": "/bin/bash -lc \\"rg -n \\\\\\"def change_model\\\\\\" '
-    'app/manager.py\\"", "cwd": "/home/kesha/orchestra"}'
+    'app/manager.py\\"", "cwd": "/home/exampleuser/orchestra"}'
 )
 LIVE_FILE_CHANGE = (
-    'FileChange: {"changes": [{"path": "/home/kesha/orchestra/worktrees/'
+    'FileChange: {"changes": [{"path": "/home/exampleuser/orchestra/worktrees/'
     'home-kesha-projects-kesha-tg-bot/fix-image-json-buffer/claude_session.py", '
     '"kind": {"type": "update"}, "diff": "@@ -51,2 +51,5 @@\\n NORMAL = 1\\n'
     '+# comment\\n+CLAUDE_MAX_BUFFER_SIZE = 64\\n-old line\\n"}], '
     '"status": "inProgress"}'
 )
 LIVE_EDIT = (
-    'Edit: {"file_path": "/home/kesha/orchestra/worktrees/home-kesha-orchestra/'
+    'Edit: {"file_path": "/home/exampleuser/orchestra/worktrees/home-kesha-orchestra/'
     'back/app/auth.py", "old_string": "def a():\\n    return 1", '
     '"new_string": "def a():\\n    return 2\\n    # tail"}'
 )

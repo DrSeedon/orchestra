@@ -295,15 +295,15 @@ def test_mcp_servers_admits_all_8_via_launcher_and_sets_xdg_env(tmp_path, monkey
     configs = [
         {
             "name": "kesha",
-            "command": "/opt/kesha-bot/.venv/bin/python3",
-            "args": ["/opt/kesha-bot/kesha_mcp_proxy.py"],
+            "command": "/opt/service/bot/.venv/bin/python3",
+            "args": ["/opt/service/bot/kesha_mcp_proxy.py"],
             "env": {"KESHA_BRIDGE_AUTH_FILE": "/tmp/bridge.json"},
         },
         *[
             {
                 "name": srv,
-                "command": "/opt/kesha-bot/.venv/bin/python3",
-                "args": ["/opt/kesha-bot/kesha_mcp_launcher.py", srv],
+                "command": "/opt/service/bot/.venv/bin/python3",
+                "args": ["/opt/service/bot/kesha_mcp_launcher.py", srv],
                 "env": {},
             }
             for srv in ("yougile", "mailru", "gmail", "websearch", "ozon", "gpb", "hub-images")

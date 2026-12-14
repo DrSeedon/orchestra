@@ -89,8 +89,8 @@ def test_provider_disabled_remains_stronger_than_owner_flags(catalog,monkeypatch
 
 @pytest.mark.parametrize("mid",sorted(CLAUDE_ALLOWED))
 def test_our_local_claude_55_is_admitted_outside_studio(catalog,mid):
-    models.ensure_project_model_allowed(mid,"/home/kesha/projects/seedon")
-    models.ensure_spawn_allowed(mid,scope="/home/kesha/projects/seedon",role="worker")
+    models.ensure_project_model_allowed(mid,"/home/exampleuser/projects/seedon")
+    models.ensure_spawn_allowed(mid,scope="/home/exampleuser/projects/seedon",role="worker")
     assert models.get_model_flags(mid)["agents"]
 
 @pytest.mark.parametrize("model",["hubopus","hubsonnet","hub-claude-opus-5-5","hub-claude-sonnet-5-5",
@@ -100,10 +100,10 @@ def test_claude_project_admission(catalog, model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     if model in {"hubsonnet", models.HUB_SONNET_MODEL}:
         with pytest.raises(ValueError, match="designated studio project"):
-            models.ensure_project_model_allowed(model, "/home/kesha/projects/seedon")
+            models.ensure_project_model_allowed(model, "/home/exampleuser/projects/seedon")
     else:
-        models.ensure_project_model_allowed(model, "/home/kesha/projects/seedon")
-    models.ensure_project_model_allowed(model,"/home/kesha/projects/studio-alpha")
+        models.ensure_project_model_allowed(model, "/home/exampleuser/projects/seedon")
+    models.ensure_project_model_allowed(model,"/home/exampleuser/projects/studio-alpha")
 
 @pytest.mark.parametrize("subtype",["dreaming","scheduler","limit_wake","rate_limit_retry","server_error_retry"])
 def test_new_agent_flag_does_not_admit_automatic_retries_or_unclassified_wakes(catalog,subtype):
@@ -139,13 +139,12 @@ async def test_actual_mcp_spawn_reaches_canonical_server_admission_before_mock_d
 def test_passport_lists_active_routes_and_actual_transport_limits():
     root=Path(__file__).resolve().parents[1]
     text=(root/".orchestra/pipelines/default/prompts/modules/model-routing.md").read_text()
-    kb=(root/".orchestra/kb/models-and-quotas.md").read_text()
     for name in ("agy-neon", "agy-hydrogen", "agy-flash", "hubneon", "hubhydrogen", "3p-weekly"):
         assert name in text
     assert models.resolve_model("agy-neon") == "antigravity/gemini-4-neon-medium"
     assert "1,000,000" in text and "1 MiB" in text and "Semaphore(3)" not in text
     assert "1–2" not in text and "hub-projects.json" in text and "Carbon" in text
-    assert "Google" in text and "3p-weekly" in kb
+    assert "Google" in text
 
 
 @pytest.mark.asyncio

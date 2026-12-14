@@ -15,13 +15,13 @@ N/N-1 rollback drill, startup rollback guard (`V-1383`), and incident troublesho
 
 1. **Check whether a commit requires a web restart at all (`PR-1A`):**
    ```sh
-   /home/kesha/orchestra/.venv/bin/python /home/kesha/orchestra/scripts/check_restart_needed.py
+   /srv/orchestra/.venv/bin/python /srv/orchestra/scripts/check_restart_needed.py
    ```
    Static/template/pipeline/KB/doc-only commits require **0 restarts**.
 2. **Install the narrow polkit rule (`PR-1D`, owner gate):**
    ```sh
    sudo install -o root -g root -m 0644 \
-     /home/kesha/orchestra/deploy/polkit/60-orchestra-restart.rules \
+     /srv/orchestra/deploy/polkit/60-orchestra-restart.rules \
      /etc/polkit-1/rules.d/60-orchestra-restart.rules
    ```
    Scope is strictly `org.freedesktop.systemd1.manage-units` + `unit == "orchestra.service"` +
@@ -42,13 +42,13 @@ N/N-1 rollback drill, startup rollback guard (`V-1383`), and incident troublesho
      (clamped `[0, 300]`; kill-switch `ORCHESTRA_ACP_DETACH_GRACE_S=0`).
 2. **Deploy dedicated `agy-hub-mux.service` for Hub Gemini (`PR-2D`):**
    ```sh
-   /home/kesha/orchestra/scripts/cutover_hub_acp_mux.sh --dry-run
-   sudo /home/kesha/orchestra/scripts/cutover_hub_acp_mux.sh --apply
+   /srv/orchestra/scripts/cutover_hub_acp_mux.sh --dry-run
+   sudo /srv/orchestra/scripts/cutover_hub_acp_mux.sh --apply
    ```
    - Isolates Hub Gemini (`hub-gemini-4-neon`, `hub-gemini-4-hydrogen`) onto its own unit
      (`MemoryHigh=3G`, `MemoryMax=4G`, `OOMScoreAdjust=900`, private state DB) and writes
      `/etc/systemd/system/orchestra.service.d/25-hub-acp-mux.conf` (`ORCHESTRA_HUB_ACP_MUX=1`).
-   - Instant rollback: `sudo /home/kesha/orchestra/scripts/cutover_hub_acp_mux.sh --rollback`
+   - Instant rollback: `sudo /srv/orchestra/scripts/cutover_hub_acp_mux.sh --rollback`
      (`ORCHESTRA_HUB_ACP_MUX=0`).
 3. **Hub T3 reattach sidecar (`PR-2A`):**
    - Active Hub T3 runs persist `<state_dir>/<ws_id>.active-run.json` outside `WorkspaceState`
@@ -58,11 +58,11 @@ N/N-1 rollback drill, startup rollback guard (`V-1383`), and incident troublesho
 
 1. **Preview the full plan (non-root safe):**
    ```sh
-   /home/kesha/orchestra/scripts/cutover_runner.sh --dry-run
+   /srv/orchestra/scripts/cutover_runner.sh --dry-run
    ```
 2. **Phase 1 — Install runner & enable flags (`--apply`, preserves `KillMode=process`):**
    ```sh
-   sudo /home/kesha/orchestra/scripts/cutover_runner.sh --apply
+   sudo /srv/orchestra/scripts/cutover_runner.sh --apply
    ```
    - Backs up current `/etc/systemd/system/orchestra.service`, `orchestra.service.d/*.conf`,
      and `systemctl show` RAM/KillMode properties into `/var/backups/orchestra-step3/<timestamp>`.
@@ -78,14 +78,14 @@ N/N-1 rollback drill, startup rollback guard (`V-1383`), and incident troublesho
    Run the read-only gate after 48 h of clean operation under `ORCHESTRA_RUNNER_BG_RUN=1`
    and `ORCHESTRA_RUNNER_RUNTIMES=codex,grok`:
    ```sh
-   /home/kesha/orchestra/scripts/cutover_runner.sh --check-legacy-bg
+   /srv/orchestra/scripts/cutover_runner.sh --check-legacy-bg
    ```
    Confirm **0** active/triggering legacy non-runner `bg_jobs` (`type='run'`) rows and **0**
    legacy pre-cutover `bg_run` PIDs in `orchestra.service`'s cgroups (`orchestra-api` and
    `agents/jobs`).
 4. **Phase 3 — Systemd `KillMode=control-group` & `Delegate=no` convergence:**
    ```sh
-   sudo /home/kesha/orchestra/scripts/cutover_runner.sh --converge-killmode
+   sudo /srv/orchestra/scripts/cutover_runner.sh --converge-killmode
    ```
    - Automatically runs `--check-legacy-bg` first and **refuses** if any legacy `bg_run` row
      or PID remains.
@@ -124,9 +124,9 @@ without SQLite down-migrations or touching `kesha-bot-vps.service`, personal
 |---|---|---|---|
 | `ORCHESTRA_PLANNED_RESTART_VIA_SYSTEMCTL` | `1` | `0` (`SIGINT` fallback) | Remove env or `sudo rm /etc/polkit-1/rules.d/60-orchestra-restart.rules` |
 | `ORCHESTRA_ACP_DETACH_GRACE_S` | `120` | `0` (v2.0 behavior) | Set `ORCHESTRA_ACP_DETACH_GRACE_S=0` and restart `orchestra.service` |
-| `ORCHESTRA_HUB_ACP_MUX` | `1` | `0` (direct Hub Gemini) | `sudo /home/kesha/orchestra/scripts/cutover_hub_acp_mux.sh --rollback` |
-| `ORCHESTRA_RUNNER_BG_RUN` | `1` | `0` (in-process `bg_run`) | `sudo /home/kesha/orchestra/scripts/cutover_runner.sh --rollback` |
-| `ORCHESTRA_RUNNER_RUNTIMES` | `codex,grok` | `""` (in-process CLIs) | `sudo /home/kesha/orchestra/scripts/cutover_runner.sh --rollback` |
+| `ORCHESTRA_HUB_ACP_MUX` | `1` | `0` (direct Hub Gemini) | `sudo /srv/orchestra/scripts/cutover_hub_acp_mux.sh --rollback` |
+| `ORCHESTRA_RUNNER_BG_RUN` | `1` | `0` (in-process `bg_run`) | `sudo /srv/orchestra/scripts/cutover_runner.sh --rollback` |
+| `ORCHESTRA_RUNNER_RUNTIMES` | `codex,grok` | `""` (in-process CLIs) | `sudo /srv/orchestra/scripts/cutover_runner.sh --rollback` |
 
 ### Why N → N-1 Code Downgrade Is Safe
 - **`WorkspaceState` sidecars (`PR-2A`):** `<state_dir>/<ws_id>.active-run.json` is stored
@@ -138,7 +138,7 @@ without SQLite down-migrations or touching `kesha-bot-vps.service`, personal
   continues reading/writing `logs` and `turn_usage` cleanly.
 - **Runner kill-switches (`PR-3B` / `PR-3C1` / `PR-3C2`):** setting
   `ORCHESTRA_RUNNER_BG_RUN=0` and `ORCHESTRA_RUNNER_RUNTIMES=""` via
-  `sudo /home/kesha/orchestra/scripts/cutover_runner.sh --rollback` removes `30-runner.conf`
+  `sudo /srv/orchestra/scripts/cutover_runner.sh --rollback` removes `30-runner.conf`
   and `35-runner-convergence.conf`, restores backed-up RAM caps and `KillMode`, stops
   `orchestra-runner.service`, and restarts `orchestra.service` cleanly.
 
@@ -153,20 +153,20 @@ without SQLite down-migrations or touching `kesha-bot-vps.service`, personal
 1. **Verify direct local HTTP health and clean checkout:**
    ```sh
    curl -fsSI http://127.0.0.1:8888/static/css/style.css
-   git -C /home/kesha/orchestra status --short
+   git -C /srv/orchestra status --short
    ```
 2. **Install/refresh the external startup guard (outside the git checkout):**
    ```sh
-   sudo install -D -m 0755 /home/kesha/orchestra/scripts/startup_rollback.py \
+   sudo install -D -m 0755 /srv/orchestra/scripts/startup_rollback.py \
      /usr/local/libexec/orchestra-startup-rollback.py
-   sudo install -D -m 0644 /home/kesha/orchestra/deploy/orchestra-startup-rollback.conf \
+   sudo install -D -m 0644 /srv/orchestra/deploy/orchestra-startup-rollback.conf \
      /etc/systemd/system/orchestra.service.d/95-startup-rollback.conf
    sudo systemd-analyze verify orchestra.service
    sudo systemctl daemon-reload
    ```
 3. **Refresh `refs/tags/last-known-good` on the verified commit:**
    ```sh
-   git -C /home/kesha/orchestra tag -f last-known-good HEAD
+   git -C /srv/orchestra tag -f last-known-good HEAD
    ```
    See [startup-rollback.md](startup-rollback.md) for the full guard contract.
 
@@ -181,7 +181,7 @@ without SQLite down-migrations or touching `kesha-bot-vps.service`, personal
   non-blocking `flock(LOCK_EX | LOCK_NB)` on `data/.web-writer.lock` (single-writer SQLite
   safety fence).
 - **Action:**
-  1. Inspect lock contents (`cat /home/kesha/orchestra/data/.web-writer.lock`) to get the
+  1. Inspect lock contents (`cat /srv/orchestra/data/.web-writer.lock`) to get the
      holder `pid=` and `generation=`.
   2. Check `ps -fp <pid>` and `systemctl status orchestra.service`.
   3. **Do not** blindly `rm data/.web-writer.lock` while the holder PID is alive (unlinking

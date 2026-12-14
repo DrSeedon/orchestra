@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Atomic cutover / rollback between embedded ACP mux (flag=0) and standalone agy-acp-mux.service (flag=1).
 # Run with sudo on the VPS:
-#   sudo /home/kesha/orchestra/scripts/cutover_external_acp_mux.sh --enable
-#   sudo /home/kesha/orchestra/scripts/cutover_external_acp_mux.sh --rollback
+#   sudo ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_external_acp_mux.sh --enable
+#   sudo ${ORCHESTRA_ROOT:-$HOME/orchestra}/scripts/cutover_external_acp_mux.sh --rollback
 set -euo pipefail
 
-REPO="/home/kesha/orchestra"
+REPO="${ORCHESTRA_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 UNIT_SRC="$REPO/deploy/agy-acp-mux.service"
 UNIT_DST="/etc/systemd/system/agy-acp-mux.service"
 DROPIN_DIR="/etc/systemd/system/orchestra.service.d"

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-export PATH="/home/kesha/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="${HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 REAL_CODEX_JS="/usr/lib/node_modules/@openai/codex/bin/codex.js"
 PROXY_URL="${CODEX_PROXY_URL:-${HTTPS_PROXY:-${ORCHESTRA_RESIDENTIAL_PROXY_URL:-http://127.0.0.1:18080}}}"
 
@@ -11,7 +11,7 @@ case "${1:-}" in
     ;;
 esac
 
-DISABLED_FILE="${ORCHESTRA_DISABLED_PROVIDERS_FILE:-/home/kesha/orchestra/data/disabled_providers.json}"
+DISABLED_FILE="${ORCHESTRA_DISABLED_PROVIDERS_FILE:-${ORCHESTRA_ROOT:-$HOME/orchestra}/data/disabled_providers.json}"
 if [[ "${CODEX_ALLOW_WHEN_DISABLED:-0}" != "1" ]] && [[ -f "$DISABLED_FILE" ]]; then
   if _ORCH_DISABLED_FILE="$DISABLED_FILE" /usr/bin/python3 -c 'import json,os,sys; d=json.load(open(os.environ["_ORCH_DISABLED_FILE"])); items=d.get("disabled_providers",[]) if isinstance(d,dict) else d; sys.exit(0 if "codex" in items else 1)' 2>/dev/null; then
     echo "codex-wrapper: refusing execution because 'codex' is disabled in $DISABLED_FILE" >&2

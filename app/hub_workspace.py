@@ -540,7 +540,7 @@ def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = 
 class HubSsh:
     target: str                  # user@host or "local" for local t3-vps mode
     key: str
-    workspace_root: str          # absolute dir, e.g. /home/<u>/orchestra-ws or /home/kesha/.local/share/t3-vps/workspaces
+    workspace_root: str          # absolute dir, e.g. /home/user/orchestra-ws or $HOME/.local/share/t3-vps/workspaces
 
     @property
     def is_local(self) -> bool:

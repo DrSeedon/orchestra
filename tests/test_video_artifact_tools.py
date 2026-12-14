@@ -458,7 +458,7 @@ P.seek(0);
 
 
 def _subprocess_env_without_playwright_path(tmp_path: Path) -> dict[str, str]:
-    """Strip PLAYWRIGHT_BROWSERS_PATH and use an empty HOME so fallback to /home/kesha/.cache/ms-playwright is tested."""
+    """Strip PLAYWRIGHT_BROWSERS_PATH and use an empty HOME so fallback to FALLBACK_PLAYWRIGHT_BROWSERS_PATH is tested."""
     fake_home = tmp_path / "empty-home"
     fake_home.mkdir(exist_ok=True)
     env = {

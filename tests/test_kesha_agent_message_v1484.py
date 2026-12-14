@@ -18,7 +18,7 @@ KESHA_HINT_BLOCK = (
     "[Инструкция ответа Кеше: автопуш ходов для оркестраторов отключён. "
     "Когда будет готов итоговый результат именно по ЭТОМУ запросу Кеши, "
     "отправь Кеше СТРОГО ОДИН финальный ответ командой:\n"
-    "/home/kesha/orchestra/.venv/bin/python /home/kesha/orchestra/scripts/reply_kesha.py "
+    "/home/exampleuser/orchestra/.venv/bin/python /home/exampleuser/orchestra/scripts/reply_kesha.py "
     "--sender Orchestra-orchestrator --message \"<итоговый ответ>\"]"
 )
 
@@ -251,7 +251,7 @@ def test_v1484_kesha_incoming_never_clears_pending_dashboard_send(
             """([hint]) => {
                 const pendingItem = {
                     id: 'v1484-pending-1',
-                    scope: '/home/kesha/orchestra',
+                    scope: '/home/exampleuser/orchestra',
                     agent: 'Orchestra-orchestrator',
                     text: 'статус',
                     finalMessage: 'статус',

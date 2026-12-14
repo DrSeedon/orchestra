@@ -85,7 +85,7 @@ find /path/to/project ! -user kesha | wc -l   # должно быть 0
 ## 3. Куда класть код
 
 ```
-/home/kesha/projects/<имя-проекта>
+$HOME/projects/<имя-проекта>
 ```
 
 Там уже лежит `dnd-game-master`. Не клади в `/opt` (там системные вещи: бот Кеши, второй мозг,
@@ -93,7 +93,7 @@ find /path/to/project ! -user kesha | wc -l   # должно быть 0
 
 ```bash
 su -s /bin/bash kesha
-cd /home/kesha/projects
+cd $HOME/projects
 git clone <твой-репозиторий> <имя-проекта>
 ```
 
@@ -115,7 +115,7 @@ du -sh .git && git count-objects -vH
 Python-проекты:
 
 ```bash
-cd /home/kesha/projects/<имя>
+cd $HOME/projects/<имя>
 uv sync
 ```
 
@@ -208,8 +208,8 @@ curl -s -X POST "$ORCHESTRA_URL/api/sessions" \
   -H "Content-Type: application/json" \
   -d '{
     "name":"<проект>-orchestrator",
-    "scope":"/home/kesha/projects/<имя>",
-    "cwd":"/home/kesha/projects/<имя>",
+    "scope":"$HOME/projects/<имя>",
+    "cwd":"$HOME/projects/<имя>",
     "model":"claude-opus-5[1m]",
     "is_orchestrator":true,
     "role":"orchestrator",
@@ -244,7 +244,7 @@ curl -s -X POST "$ORCHESTRA_URL/api/sessions" \
 ```bash
 python3 -c "
 import sqlite3
-c = sqlite3.connect('/home/kesha/orchestra/data/orchestra.db')
+c = sqlite3.connect('$HOME/orchestra/data/orchestra.db')
 for r in c.execute(\"select name, model, substr(session_id,1,8), status from sessions where status!='archived'\"):
     print(r)
 "
@@ -263,7 +263,7 @@ sudo systemctl stop orchestra     # обязательно ДО правки
 
 python3 -c "
 import sqlite3
-c = sqlite3.connect('/home/kesha/orchestra/data/orchestra.db')
+c = sqlite3.connect('$HOME/orchestra/data/orchestra.db')
 c.execute(\"update sessions set session_id='' where name='ТВОЁ-ИМЯ'\")
 c.execute(\"update sessions set model='claude-opus-5[1m]' where name='ТВОЁ-ИМЯ'\")
 c.commit()
@@ -286,7 +286,7 @@ sudo systemctl start orchestra
 **После каждого рестарта — одна строка проверки на строки-призраки:**
 
 ```bash
-sqlite3 "file:/home/kesha/orchestra/data/orchestra.db?mode=ro" \
+sqlite3 "file:$HOME/orchestra/data/orchestra.db?mode=ro" \
   "SELECT COUNT(*) FROM sessions WHERE id IS NULL OR TRIM(COALESCE(id,''))='';"
 ```
 
@@ -327,7 +327,7 @@ sqlite3 "file:/home/kesha/orchestra/data/orchestra.db?mode=ro" \
 
 ```bash
 su -s /bin/bash kesha
-cd /home/kesha/orchestra
+cd $HOME/orchestra
 uv run python - <<'PYEOF'
 import uuid
 from datetime import datetime, timezone
@@ -335,7 +335,7 @@ from app.db import get_all_sessions, save_session
 from app.models import resolve_model, backend_for_model
 
 NAME  = "<проект>-orchestrator"
-SCOPE = "/home/kesha/projects/<проект>"
+SCOPE = "$HOME/projects/<проект>"
 MODEL = resolve_model("claude-opus-5[1m]")
 
 assert not any(s["name"] == NAME for s in get_all_sessions()), "already exists"
@@ -358,10 +358,10 @@ PYEOF
 **Две засады среды** (обе словлены на живом переезде kesha-tg-bot):
 
 - **`uv` не в `PATH` под `su -s /bin/bash kesha`** → `uv: command not found`. Лежит в
-  `/home/kesha/.local/bin/uv`. Либо полный путь, либо просто
-  `/home/kesha/orchestra/.venv/bin/python` — результат тот же.
+  `$HOME/.local/bin/uv`. Либо полный путь, либо просто
+  `$HOME/orchestra/.venv/bin/python` — результат тот же.
 - **Heredoc через `ssh` не доедет** → `ModuleNotFoundError: No module named 'app'`: скрипт
-  исполняется не из каталога Orchestra. Клади файл прямо в `/home/kesha/orchestra/`, запускай
+  исполняется не из каталога Orchestra. Клади файл прямо в `$HOME/orchestra/`, запускай
   оттуда и сразу удаляй. Из `/tmp` не работает — пакет `app` не находится.
 
 **`system_prompt=""` — не копируй чужой.** Полный промпт роли рантайм собирает сам из поля
@@ -485,11 +485,11 @@ docs/HANDOFF-to-vps.md      ← в репозитории проекта, ком
 Orchestra — оттуда она не видна, и это не запрет, а отсутствие канала. Штатный путь — HTTP:
 
 ```bash
-TOKEN=$(ssh root@<vps> "grep -oP '(?<=^INTERNAL_TOKEN=).*' /home/kesha/orchestra/.env")
+TOKEN=$(ssh root@<vps> "grep -oP '(?<=^INTERNAL_TOKEN=).*' $HOME/orchestra/.env")
 
 curl -X POST "https://orchestra.seedon.ru/api/sessions/<имя-сессии>/send" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"message":"...","sender":"<кто-шлёт>","scope":"/home/kesha/projects/<проект>"}'
+  -d '{"message":"...","sender":"<кто-шлёт>","scope":"$HOME/projects/<проект>"}'
 ```
 
 Тонкости, на которых спотыкаются:
@@ -586,7 +586,7 @@ find <каталог> ! -user kesha -printf '%u %g %p\n' > ~/backup-<задач�
 - Рестарт Orchestra → рвёт активные ходы всех агентов, включая чужих
 - Ручной `INSERT` сессии → `bootstrap` пройдёт мимо, живой сервер затрёт, полей не хватит
 - Скопированный чужой `system_prompt` → двойная личность (роль собирается рантаймом, это оверлей)
-- `uv` не в `PATH` под `su -s /bin/bash kesha` → `/home/kesha/orchestra/.venv/bin/python`
+- `uv` не в `PATH` под `su -s /bin/bash kesha` → `$HOME/orchestra/.venv/bin/python`
 - Heredoc через `ssh` из `/tmp` → `No module named 'app'`, запускать из каталога Orchestra
 - Попытка мигрировать себя скриптом → `assert_idle` считает тебя `running`, нужен кто-то снаружи
 - Целевой каталог — свалка от `rsync` с пустым `.git` → `migrate_git` упадёт, сперва чистый клон
@@ -611,8 +611,8 @@ find <каталог> ! -user kesha -printf '%u %g %p\n' > ~/backup-<задач�
 
 ## 13. Куда смотреть дальше
 
-- `/home/kesha/.claude/CLAUDE.md` — глобальные правила VPS (Orchestra, права, прокси)
-- `/home/kesha/orchestra/CLAUDE.md` — правила проекта Orchestra
+- `$HOME/.claude/CLAUDE.md` — глобальные правила VPS (Orchestra, права, прокси)
+- `$HOME/orchestra/CLAUDE.md` — правила проекта Orchestra
 - `.orchestra/tasks/131/` в репозитории Orchestra — research, план и отчёт реального переезда
   со всеми замерами
 

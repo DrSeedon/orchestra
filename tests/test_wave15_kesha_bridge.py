@@ -53,7 +53,7 @@ async def test_push_kesha_inbox_if_subscribed_posts_with_bearer(tmp_path, monkey
     monkeypatch.setattr(aiohttp, "ClientSession", FakeClient)
 
     await session_turns._push_kesha_inbox_if_subscribed(
-        "sid-1", "worker-1", "/home/kesha/proj", ok=True, stop_reason="end_turn", summary_text="All green!"
+        "sid-1", "worker-1", "/home/exampleuser/proj", ok=True, stop_reason="end_turn", summary_text="All green!"
     )
     assert len(posted) == 1
     url, body, headers = posted[0]
@@ -68,7 +68,7 @@ async def test_push_kesha_inbox_if_subscribed_posts_with_bearer(tmp_path, monkey
     db.kv_set("kesha_notify:sid-1", "1")
     monkeypatch.setenv("KESHA_INBOX_URL", "http://127.0.0.1:18081")
     await session_turns._push_kesha_inbox_if_subscribed(
-        "sid-1", "worker-1", "/home/kesha/proj", ok=True, stop_reason="end_turn", summary_text="Normalized!"
+        "sid-1", "worker-1", "/home/exampleuser/proj", ok=True, stop_reason="end_turn", summary_text="Normalized!"
     )
     assert len(posted) == 1
     assert posted[0][0] == "http://127.0.0.1:18081/inbox"

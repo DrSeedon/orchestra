@@ -26,7 +26,7 @@ def _claude_backend(**kw):
     from app.backend_claude import ClaudeBackend
     params = dict(
         model="claude-sonnet-5-5[1m]",
-        cwd="/home/kesha/orchestra",
+        cwd="/home/exampleuser/orchestra",
         mcp_servers={"orchestra": {"command": "python", "args": ["/x/mcp_stdio.py"],
                                    "env": {"INTERNAL_TOKEN": SECRET}}},
     )
@@ -157,7 +157,7 @@ def _codex_backend(**kw):
     from app.backend_codex import CodexBackend
     params = dict(
         model="gpt-5.6-sol",
-        cwd="/home/kesha/orchestra",
+        cwd="/home/exampleuser/orchestra",
         mcp_servers={"orchestra": {"command": "python", "args": ["/x/mcp_stdio.py"],
                                    "env": {"INTERNAL_TOKEN": SECRET,
                                            "ORCHESTRA_SESSION_ID": "550e8400-default"}}},
@@ -231,7 +231,7 @@ def test_t4_foreign_global_servers_not_copied(tmp_path, monkeypatch):
         'project_doc_max_bytes = 131072\n'
         'model_context_window = 872000\n'
         'model_auto_compact_token_limit = 784800\n'
-        '\n[projects."/home/kesha/projects/seedon"]\ntrust_level = "trusted"\n'
+        '\n[projects."/home/exampleuser/projects/seedon"]\ntrust_level = "trusted"\n'
         '\n[mcp_servers.yandex-direct]\ncommand = "node"\nargs = ["/y/index.js"]\n'
         '\n[mcp_servers.yandex-direct.env]\nYANDEX_DIRECT_TOKEN = "foreign-secret-value"\n'
         '\n[mcp_servers.openaiDeveloperDocs]\nurl = "https://developers.openai.com/mcp"\n'
@@ -248,7 +248,7 @@ def test_t4_foreign_global_servers_not_copied(tmp_path, monkeypatch):
     assert "foreign-secret-value" not in text, "чужой секрет утёк в конфиг воркера"
     data = tomllib.loads(text)
     assert data["projects"] == {
-        "/home/kesha/orchestra": {"trust_level": "trusted"},
+        "/home/exampleuser/orchestra": {"trust_level": "trusted"},
     }, "нужен trust только собственного cwd, не чужих [projects.*] из base config"
     # разрешённый скаляр обязан переехать — иначе воркер молча теряет потолок обрезки AGENTS.md
     assert "project_doc_max_bytes = 131072" in text

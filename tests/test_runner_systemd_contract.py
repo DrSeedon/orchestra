@@ -66,12 +66,12 @@ def _adapt_unit_for_local_verify(unit_text: str) -> str:
     user = pwd.getpwuid(os.getuid()).pw_name
     group = grp.getgrgid(os.getgid()).gr_name
     return (
-        unit_text.replace("User=kesha", f"User={user}")
-        .replace("Group=kesha", f"Group={group}")
-        .replace("WorkingDirectory=/home/kesha/orchestra", f"WorkingDirectory={REPO_ROOT}")
-        .replace("EnvironmentFile=/home/kesha/orchestra/.env", "EnvironmentFile=-/dev/null")
+        unit_text.replace("User=orchestra", f"User={user}")
+        .replace("Group=orchestra", f"Group={group}")
+        .replace("WorkingDirectory=/srv/orchestra", f"WorkingDirectory={REPO_ROOT}")
+        .replace("EnvironmentFile=/srv/orchestra/.env", "EnvironmentFile=-/dev/null")
         .replace(
-            "ExecStart=/home/kesha/orchestra/.venv/bin/python",
+            "ExecStart=/srv/orchestra/.venv/bin/python",
             f"ExecStart={sys.executable}",
         )
     )

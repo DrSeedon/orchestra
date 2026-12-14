@@ -22,7 +22,7 @@ from tests.test_frontend import (  # noqa: F401
 from tests.test_v1402_winter_ui_sidebar import _sample_orchestrators, _sample_sessions
 from tests.test_v1403_chat_t3_collapse import _open_t3_chat_page
 
-QA_DIR = Path("/home/kesha/orchestra/.orchestra/private/winter-ui-qa")
+QA_DIR = Path(__file__).resolve().parents[1] / ".orchestra/private/winter-ui-qa"
 CAPTURE = os.environ.get("V1413_CAPTURE") == "1"
 
 

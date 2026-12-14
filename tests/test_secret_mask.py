@@ -48,8 +48,8 @@ def session_row(db):
     row = {
         "id": "550e8400-e29b-41d4-a716-446655440000",
         "name": "worker-1",
-        "scope": "/home/kesha/orchestra",
-        "cwd": "/home/kesha/orchestra",
+        "scope": "/home/exampleuser/orchestra",
+        "cwd": "/home/exampleuser/orchestra",
         "model": "claude-sonnet-5-5[1m]",
         "system_prompt": "",
         "status": "starting",

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-SCOPE = "/home/kesha/projects/чужой"
+SCOPE = "/home/exampleuser/projects/чужой"
 
 
 @pytest.fixture
@@ -205,7 +205,7 @@ def test_cross_project_report_goes_to_the_platform_owner(env, client, monkeypatc
 
     owner_id = _save_owner(dbmod)
     theirs = _save(dbmod, "seedon-orchestrator", orch=True,
-                   scope="/home/kesha/projects/seedon")
+                   scope="/home/exampleuser/projects/seedon")
     sent = []
 
     async def capture(sid, text, *, provenance):
@@ -213,6 +213,6 @@ def test_cross_project_report_goes_to_the_platform_owner(env, client, monkeypatc
         sent.append(sid)
 
     monkeypatch.setattr(manager, "send", capture)
-    body = _post(client, reporter="seo-cro", scope="/home/kesha/projects/seedon")
+    body = _post(client, reporter="seo-cro", scope="/home/exampleuser/projects/seedon")
     assert sent == [owner_id], f"уведомление ушло не туда: {body['notified']}"
     assert theirs not in sent, "оркестратор чужого проекта платформенный баг не чинит"

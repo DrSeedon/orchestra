@@ -1057,7 +1057,7 @@ async def test_task_create_admits_exact_session_scope_when_tm_project_is_stale(m
     import app.mcp_stdio as m
     from app import tm
 
-    scope = "/home/kesha/projects/VPN-Service"
+    scope = "/home/exampleuser/projects/VPN-Service"
     _register_session_scope(scope)
     monkeypatch.setattr(m, "SCOPE", scope)
     # V-576: scope регистрирует каталог, а не строка БД. Регистр пути значим —
@@ -1090,7 +1090,7 @@ async def test_task_create_rejects_scope_absent_from_session_and_projects(monkey
     import app.mcp_stdio as m
     from app import tm
 
-    scope = "/home/kesha/projects/does-not-exist"
+    scope = "/home/exampleuser/projects/does-not-exist"
     from app.db import init_db
     init_db()
     monkeypatch.setattr(m, "SCOPE", scope)

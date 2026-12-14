@@ -15,10 +15,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=kesha
+User=orchestra
 Environment=T3_VPS_RELAY_PORT=18180
 Environment=T3_VPS_AGY_PROXY_PORT=18186
-EnvironmentFile=/home/kesha/orchestra/data/hub-tunnel.env
+EnvironmentFile=/srv/orchestra/data/hub-tunnel.env
 Restart=always
 RestartSec=5
 ExecStart=/usr/bin/ssh -N \

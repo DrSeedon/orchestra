@@ -104,7 +104,7 @@ async def test_antigravity_stream_logs_uses_turnstate_and_drops_spam(monkeypatch
     monkeypatch.setattr(tb, "config", {"group_id": -100, "topics": {"seedon": 55}})
     monkeypatch.setattr(tb, "TG_USER_MENTION", "")
     monkeypatch.setattr("app.db.get_all_sessions", lambda: [
-        {"name": "seedon", "scope": "/home/kesha/projects/seedon", "role": "orchestrator"},
+        {"name": "seedon", "scope": "/home/exampleuser/projects/seedon", "role": "orchestrator"},
     ])
     monkeypatch.setattr("app.db.get_session_by_name", lambda name, scope: {
         "id": "sid-agy", "name": "seedon", "scope": scope,
@@ -170,7 +170,7 @@ def test_tg_tool_helpers_for_acp_and_mcp_names():
     assert tb._tg_tool_icon("mcp_hub-images_gen") == "🖼"
     assert tb._tg_tool_short("mcp_orchestra_0eaef74b_send_message") == "send_message"
     assert tb._tg_tool_short("mcp_mailru_mail_folders") == "mail_folders"
-    assert tb._tool_target("read_file", '{"Path": "/home/kesha/seedon/STATE.md"}') == "/home/kesha/seedon/STATE.md"
+    assert tb._tool_target("read_file", '{"Path": "/home/exampleuser/seedon/STATE.md"}') == "/home/exampleuser/seedon/STATE.md"
     assert tb._tool_target("run_command", '{"CommandLine": "pytest -q"}') == "pytest -q"
 
 
@@ -324,7 +324,7 @@ def test_acp_mcp_servers_injects_cli_flags_and_mcp_stdio_parses_them(monkeypatch
                 "command": "python3",
                 "args": ["-m", "app.mcp_stdio"],
                 "env": {
-                    "ORCHESTRA_SCOPE": "/home/kesha/projects/seedon",
+                    "ORCHESTRA_SCOPE": "/home/exampleuser/projects/seedon",
                     "WORKER_NAME": "seedon-orchestrator",
                     "ORCHESTRA_SESSION_ID": "sid-123",
                 },
@@ -338,7 +338,7 @@ def test_acp_mcp_servers_injects_cli_flags_and_mcp_stdio_parses_them(monkeypatch
     ))
     servers = {s["name"]: s for s in backend._acp_mcp_servers()}
     orch_args = servers["orchestra"]["args"]
-    assert "--scope" in orch_args and "/home/kesha/projects/seedon" in orch_args
+    assert "--scope" in orch_args and "/home/exampleuser/projects/seedon" in orch_args
     assert "--sender" in orch_args and "seedon-orchestrator" in orch_args
     assert "--session-id" in orch_args and "sid-123" in orch_args
     assert "--scope" not in servers["mailru"]["args"]

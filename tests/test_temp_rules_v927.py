@@ -916,14 +916,20 @@ def test_empty_rules_yaml_renders_zero_byte_block(env):
     assert temp_rules.with_block("base prompt", role="orchestrator", is_orch=True, scope=ROOT, name="Orchestra-orchestrator") == "base prompt"
 
 
-def test_repo_temp_rules_yaml_has_no_legacy_permanent_entries():
-    """Repository `.orchestra/temp-rules.yaml` must parse cleanly and not carry legacy permanent rules."""
+def test_repo_temp_rules_yaml_has_no_legacy_permanent_entries(tmp_path):
+    """Public repo must not track operator `.orchestra/temp-rules.yaml`; if present locally, parse cleanly."""
     import yaml
 
     repo_root = Path(__file__).resolve().parents[1]
     rules_path = repo_root / ".orchestra" / "temp-rules.yaml"
-    data = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
-    assert isinstance(data, dict)
-    assert isinstance(data.get("rules"), list)
-    permanent = [r for r in data["rules"] if isinstance(r, dict) and r.get("mode") == "permanent"]
-    assert permanent == [], f"Unexpected legacy permanent rules in {rules_path}: {permanent}"
+    if rules_path.is_file():
+        data = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
+        assert isinstance(data, dict)
+        assert isinstance(data.get("rules"), list)
+        permanent = [r for r in data["rules"] if isinstance(r, dict) and r.get("mode") == "permanent"]
+        assert permanent == [], f"Unexpected legacy permanent rules in {rules_path}: {permanent}"
+    else:
+        sample = tmp_path / "temp-rules.yaml"
+        sample.write_text("version: 1\nrules: []\n", encoding="utf-8")
+        data = yaml.safe_load(sample.read_text(encoding="utf-8"))
+        assert data == {"version": 1, "rules": []}

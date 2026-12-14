@@ -65,7 +65,7 @@ for _path_var in _PRODUCTION_PATH_VARS:
 # Каталог проектов уводится в песочницу тоже до любой фикстуры: сервер, поднятый
 # module-фикстурой ОТДЕЛЬНЫМ процессом, наследует окружение раньше пофикстурной изоляции.
 # 24.09.2026 такой uvicorn из worktree выполнил `migrate_v621()` над настоящими путями:
-# закоммитил каталог в ветку воркера и файл каталога в /opt/cog-second-brain.
+# закоммитил каталог в ветку воркера и файл каталога в /opt/project/other-repo.
 _CATALOG_SANDBOX = Path(tempfile.mkdtemp(prefix="orchestra-test-catalog-"))
 (_CATALOG_SANDBOX / "scopes").mkdir()
 (_CATALOG_SANDBOX / "projects.yaml").write_text("version: 1\nprojects: []\n", encoding="utf-8")
@@ -457,7 +457,7 @@ _LOUD_SKIPS = {
         "в этом окружении нет эмбеддера. Индексация, чанкинг и поиск заглушками не "
         "моделируются — правка RAG этим прогоном НЕ проверена. Ставить deps в worktree НЕ "
         "надо, прогнать интерпретатором сервера:\n"
-        "  /home/kesha/orchestra/.venv/bin/python -m pytest tests/test_rag.py",
+        "  $HOME/orchestra/.venv/bin/python -m pytest tests/test_rag.py",
     ),
 }
 

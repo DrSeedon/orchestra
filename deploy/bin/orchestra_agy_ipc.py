@@ -336,8 +336,13 @@ def _handle_spawner_conn(conn: socket.socket, kesha_uid: int, agy_gid: int) -> N
         is_offline = _is_offline_agy_args(argv)
         allow_dc = str(caller_env.get("ALLOW_DATACENTER_OAUTH_EGRESS") or "") == "1"
 
+        service_home = Path.home()
         disabled_file = Path(
-            str(caller_env.get("ORCHESTRA_DISABLED_PROVIDERS_FILE") or "/home/kesha/orchestra/data/disabled_providers.json")
+            str(
+                caller_env.get("ORCHESTRA_DISABLED_PROVIDERS_FILE")
+                or os.environ.get("ORCHESTRA_DISABLED_PROVIDERS_FILE")
+                or (service_home / "orchestra/data/disabled_providers.json")
+            )
         )
         if not is_offline and str(caller_env.get("AGY_ALLOW_WHEN_DISABLED") or "") != "1" and disabled_file.is_file():
             try:
@@ -361,10 +366,10 @@ def _handle_spawner_conn(conn: socket.socket, kesha_uid: int, agy_gid: int) -> N
             _verify_proxy_chain(proxy_url)
 
         clean_env: dict[str, str] = {
-            "PATH": "/home/kesha/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH": f"{service_home / '.local/bin'}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-            "SHELL": "/home/kesha/.local/bin/agy-clean-shell",
-            "BASH_ENV": "/home/kesha/.local/share/orchestra/agy-bash-clean-env.sh",
+            "SHELL": str(service_home / ".local/bin/agy-clean-shell"),
+            "BASH_ENV": str(service_home / ".local/share/orchestra/agy-bash-clean-env.sh"),
         }
         for k, v in caller_env.items():
             ks = str(k)

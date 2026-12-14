@@ -14,7 +14,7 @@ from tests.test_frontend import (  # noqa: F401
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-CAPTURE_DIR = Path("/home/kesha/orchestra/.orchestra/private/ambient-themes-20261211")
+CAPTURE_DIR = Path(__file__).resolve().parents[1] / ".orchestra/private/ambient-themes-20261211"
 CAPTURE_ENABLED = os.environ.get("V1444_CAPTURE") == "1"
 
 
@@ -23,7 +23,7 @@ def _sample_orchestrators():
         {
             "id": "orch-1",
             "name": "Orchestra-orchestrator",
-            "scope": "/home/kesha/orchestra",
+            "scope": "/home/exampleuser/orchestra",
             "status": "idle",
             "any_running": False,
             "any_waiting": False,
@@ -37,7 +37,7 @@ def _sample_orchestrators():
         {
             "id": "orch-2",
             "name": "studio-alpha-orchestrator",
-            "scope": "/home/kesha/projects/studio-alpha",
+            "scope": "/home/exampleuser/projects/studio-alpha",
             "status": "running",
             "any_running": True,
             "any_waiting": False,
@@ -51,7 +51,7 @@ def _sample_orchestrators():
         {
             "id": "orch-3",
             "name": "seedon-orchestrator",
-            "scope": "/home/kesha/projects/seedon",
+            "scope": "/home/exampleuser/projects/seedon",
             "status": "idle",
             "any_running": False,
             "any_waiting": True,
@@ -65,7 +65,7 @@ def _sample_orchestrators():
         {
             "id": "orch-4",
             "name": "University-orchestrator",
-            "scope": "/home/kesha/projects/University",
+            "scope": "/home/exampleuser/projects/University",
             "status": "idle",
             "any_running": False,
             "any_waiting": False,
@@ -343,7 +343,7 @@ def test_capture_desktop_theme_screenshots(dashboard_browser: Browser):
                 setTxt('ai-role', 'orchestrator');
                 setTxt('ai-cost', '$0.42');
                 setTxt('ai-branch', 'main');
-                setTxt('ai-scope', '/home/kesha/orchestra');
+                setTxt('ai-scope', '/home/exampleuser/orchestra');
 
                 // Populate realistic Orchestra conversation with callout, code block, and user message
                 const chat = document.getElementById('chat');

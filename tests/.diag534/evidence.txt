@@ -9,8 +9,8 @@ reverse_actual2
 max_sampled_rss_bytes=1263828992 max_contexts_pages=(1, 1)
 pipe4096
 max_sampled_rss_bytes=1294282752 max_contexts_pages=(3, 3)
-1175249 S 156659712 pipe_write /home/kesha/orchestra/worktrees/home-kesha-orchestra/fix-browser-fixture/.venv/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 36403 --log-level warning 
-1175249 S 166883328 pipe_write /home/kesha/orchestra/worktrees/home-kesha-orchestra/fix-browser-fixture/.venv/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 36403 --log-level warning 
+1175249 S 156659712 pipe_write /home/exampleuser/orchestra/worktrees/home-exampleuser-orchestra/fix-browser-fixture/.venv/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 36403 --log-level warning
+1175249 S 166883328 pipe_write /home/exampleuser/orchestra/worktrees/home-exampleuser-orchestra/fix-browser-fixture/.venv/bin/python3 -m uvicorn app.main:app --host 127.0.0.1 --port 36403 --log-level warning
 blocked-snapshot.txt
 time=3043201.434750003 pid=1175249 pipe_bytes=3934 capacity=4096 wchan=pipe_write
 

@@ -1,6 +1,7 @@
 """Mock-only runner; invoke through run_antigravity_offline.sh (network namespace)."""
 import json
 import os
+import pwd
 from pathlib import Path
 import socket
 import sys
@@ -64,12 +65,13 @@ def audit(event, args):
                 raise PermissionError("offline harness: SQLite remote URI denied")
             raw = unquote(uri.path)
         p = Path(raw).resolve()
-        production = Path("/home/kesha/orchestra")
+        user_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        production = user_home / "orchestra"
         if p.is_relative_to(production) and not p.is_relative_to(production / ".venv"):
             raise PermissionError("offline harness: production repository/data denied")
-        if p.is_relative_to(Path("/home/kesha")) and not (
+        if p.is_relative_to(user_home) and not (
             p.is_relative_to(ROOT) or p.is_relative_to(SANDBOX) or
-            p.is_relative_to(production / ".venv") or p.is_relative_to(Path("/home/kesha/.local/share/uv/python"))
+            p.is_relative_to(production / ".venv") or p.is_relative_to(user_home / ".local/share/uv/python")
         ):
             raise PermissionError("offline harness: private home denied")
         if p.name == ".env" and not (LOCAL_CONTRACTS and p.is_relative_to(SANDBOX)):

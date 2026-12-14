@@ -84,10 +84,11 @@ def test_cli_env_preserves_disabled_file_and_clean_exec_serializes_mcp(monkeypat
     assert env['ORCHESTRA_DISABLED_PROVIDERS_FILE']==str(tmp_path/'disabled.json') and env['HOME']==str(tmp_path)
     b=object.__new__(agy.AntigravityBackend);b.mcp_servers={'orchestra':{'command':'/synthetic/python','args':['/synthetic/mcp_stdio.py'],'env':{'ORCHESTRA_URL':'http://127.0.0.1:18889'}}}
     original=Path.is_file
-    monkeypatch.setattr(Path,'is_file',lambda p:True if str(p)=='/home/kesha/.local/bin/agy-clean-exec' else original(p))
+    expected_clean=str(Path.home()/'.local/bin/agy-clean-exec')
+    monkeypatch.setattr(Path,'is_file',lambda p:True if str(p)==expected_clean else original(p))
     monkeypatch.setattr(os,'access',lambda *a:True)
     server=b._acp_mcp_servers()[0]
-    assert server['command']=='/home/kesha/.local/bin/agy-clean-exec'
+    assert server['command']==expected_clean
     assert server['args']==['/synthetic/python','/synthetic/mcp_stdio.py']
     assert server['env']==[{'name':'ORCHESTRA_URL','value':'http://127.0.0.1:18889'}]
 

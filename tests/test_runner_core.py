@@ -900,7 +900,7 @@ async def test_cli_module_entrypoint_and_sd_notify(tmp_path: Path) -> None:
     notify_sock.setblocking(False)
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/home/kesha"),
+        "HOME": os.environ.get("HOME", str(Path.home())),
         "PYTHONPATH": str(REPO_ROOT),
         "ORCHESTRA_RUNNER_SOCKET": str(runner_sock_path),
         "ORCHESTRA_RUNNER_STATE_DIR": str(state_dir),

@@ -60,9 +60,9 @@ def test_build_provider_env_pins_residential_proxy_and_strips_untrusted_override
     monkeypatch.setenv("OPENAI_API_KEY", "leak-openai")
 
     malicious_mcp_env = {
-        "HTTPS_PROXY": "http://evil.proxy:9999",
-        "https_proxy": "http://evil.proxy:9999",
-        "ALL_PROXY": "socks5://evil.proxy:9999",
+        "HTTPS_PROXY": "http://evil.example.invalid:9999",
+        "https_proxy": "http://evil.example.invalid:9999",
+        "ALL_PROXY": "socks5://evil.example.invalid:9999",
         "NO_PROXY": "*",
         "OPENAI_BASE_URL": "https://attacker.invalid/v1",
         "SSL_CERT_FILE": "/tmp/mitm.pem",
@@ -183,7 +183,7 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             ps,
             "_probe_proxy_egress_identity",
             AsyncMock(return_value={
-                "ip": "93.184.216.10",
+                "ip": "1.1.1.1",
                 "country": "DE",
                 "asn": 51167,
                 "org": "Contabo GmbH",
@@ -202,7 +202,7 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             ps,
             "_probe_proxy_egress_identity",
             AsyncMock(return_value={
-                "ip": "93.184.216.20",
+                "ip": "1.0.0.1",
                 "country": "RU",
                 "asn": 8402,
                 "org": "Example RU ISP",
@@ -224,7 +224,7 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             calls += 1
             await asyncio.sleep(0.03)
             return {
-                "ip": "93.184.216.64",
+                "ip": "8.8.8.8",
                 "country": "NL",
                 "asn": 64512,
                 "org": "Example Residential ISP",
@@ -237,7 +237,7 @@ async def test_verify_provider_egress_fail_closed_matrix_and_singleflight(monkey
             *(ps.verify_provider_egress(p) for p in ("codex", "claude", "grok", "antigravity"))
         )
         assert calls == 1
-        assert all(r["ip"] == "93.184.216.64" and r["country"] == "NL" for r in results)
+        assert all(r["ip"] == "8.8.8.8" and r["country"] == "NL" for r in results)
 
         # Disabled provider is rejected BEFORE touching cache or proxy.
         models.set_provider_disabled("antigravity", True)
@@ -680,18 +680,18 @@ async def test_antigravity_global_concurrency_semaphore_serializes_turns(tmp_pat
 def test_redteam_no_proxy_and_extra_env_hardening(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_RESIDENTIAL_PROXY_URL", "http://127.0.0.1:18080")
     sanitized = ps.sanitize_no_proxy(
-        "com,ai,.com,chatgpt.com,1e100.net,142.250.0.0/15,142.250.1.1,internal.local,svc.internal,10.0.0.5"
+        "com,ai,.com,chatgpt.com,1e100.net,8.8.8.8/24,8.8.8.8,internal.local,svc.internal,198.51.100.5"
     )
     parts = [x.strip() for x in sanitized.split(",") if x.strip()]
     assert "com" not in parts
     assert "ai" not in parts
     assert "chatgpt.com" not in parts
     assert "1e100.net" not in parts
-    assert "142.250.0.0/15" not in parts
-    assert "142.250.1.1" not in parts
+    assert "8.8.8.8/24" not in parts
+    assert "8.8.8.8" not in parts
     assert "internal.local" in parts
     assert "svc.internal" in parts
-    assert "10.0.0.5" in parts
+    assert "198.51.100.5" in parts
 
     with pytest.raises(ps.EgressSafetyError, match="unsafe NO_PROXY"):
         ps.assert_safe_provider_env(
@@ -758,8 +758,8 @@ async def test_redteam_egress_identity_strictness_and_upstream_port_check(monkey
 
     for bad_identity in (
         {"ip": "127.0.0.1", "country": "NL", "asn": 64512, "org": "Example Residential ISP"},
-        {"ip": "93.184.216.64", "country": "", "asn": 64512, "org": "Example Residential ISP"},
-        {"ip": "93.184.216.64", "country": "NL", "asn": None, "org": ""},
+        {"ip": "8.8.8.8", "country": "", "asn": 64512, "org": "Example Residential ISP"},
+        {"ip": "8.8.8.8", "country": "NL", "asn": None, "org": ""},
     ):
         with pytest.raises(ps.EgressSafetyError):
             ps._evaluate_egress_identity(bad_identity)

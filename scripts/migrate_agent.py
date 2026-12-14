@@ -13,9 +13,9 @@ target's orchestra root / scope root.
         --name ParsingMaxim \
         --from root@laptop --to root@<VPS_IP> \
         --from-orchestra /mnt/data/Projects/Python/orchestra \
-        --to-orchestra   /home/kesha/orchestra \
+        --to-orchestra   /home/operator/orchestra \
         --from-scope /mnt/data/Projects/Python/Parsing \
-        --to-scope   /home/kesha/projects/Parsing
+        --to-scope   /home/operator/projects/Parsing
 
 Two path encodings are handled (matching the app):
   - CLI transcript dir : app.manager.enc_cli_dir (leading '-' kept, '.', '_' → '-')

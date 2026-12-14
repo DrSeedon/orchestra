@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-ENV_FILE = Path("/home/kesha/orchestra/.env")
+ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 REQUIRED_ENV = ("ORCHESTRA_HUB_SSH", "ORCHESTRA_HUB_SSH_KEY", "ORCHESTRA_HUB_BASE_DIR",
                 "ORCHESTRA_HUB_MCP_BASE", "ORCHESTRA_HUB_MCP_TOKEN_FILE")
 HUB = HUB_KEY = HUB_BASE_DIR = BASE = ""

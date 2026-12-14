@@ -194,14 +194,14 @@ def test_commit_lands_only_imported_paths_on_the_branch(repo):
 
 @pytest.mark.asyncio
 async def test_remote_remove_is_confined_to_broker_workspaces(monkeypatch):
-    ssh = hw.HubSsh("u@h", "/k", "/home/u/orchestra-ws")
+    ssh = hw.HubSsh("u@h", "/k", "/home/user/orchestra-ws")
 
     async def must_not_run(self, remote, **kw):
         raise AssertionError(f"a refused removal reached the hub: {remote}")
     monkeypatch.setattr(hw.HubSsh, "run", must_not_run)
-    for bad in ("/home/u", "/home/u/orchestra-ws", "/home/u/orchestra-ws/../x/hub-0123456789abcdef",
-                "/home/u/other/hub-0123456789abcdef", "/home/u/orchestra-ws/notmine",
-                "/home/u/orchestra-ws/proj-0123456789ab"):      # the persistent warm copy of a project
+    for bad in ("/home/user", "/home/user/orchestra-ws", "/home/user/orchestra-ws/../x/hub-0123456789abcdef",
+                "/home/user/other/hub-0123456789abcdef", "/home/user/orchestra-ws/notmine",
+                "/home/user/orchestra-ws/proj-0123456789ab"):      # the persistent warm copy of a project
         with pytest.raises(hw.HubWorkspaceError):
             await ssh.remove(bad)
     with pytest.raises(hw.HubWorkspaceError):
@@ -852,7 +852,7 @@ async def test_sweep_does_not_delete_unrecorded_projects(repo, tmp_path, monkeyp
     monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://x")
     monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", "t")
     projects = [{"id": "p-orphan", "workspaceRoot": f"{ssh.base}/hub-dddddddddddddddd"},
-                {"id": "p-owner", "workspaceRoot": "/home/u/owner-project"},
+                {"id": "p-owner", "workspaceRoot": "/home/user/owner-project"},
                 {"id": "p-foreign", "workspaceRoot": "/elsewhere/hub-eeeeeeeeeeeeeeee"}]
     deleted = []
 
@@ -1198,14 +1198,14 @@ def test_project_options_wildcard_fallback(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_upload_command_creates_the_workspace_if_it_is_missing(monkeypatch):
     """A first attempt that died before the upload left a record but no directory (seedon)."""
-    ssh = hw.HubSsh("u@h", "/k", "/home/u/orchestra-ws/x")
+    ssh = hw.HubSsh("u@h", "/k", "/home/user/orchestra-ws/x")
     seen = []
 
     async def fake_run(self, remote, **kw):
         seen.append(remote)
         return b""
     monkeypatch.setattr(hw.HubSsh, "run", fake_run)
-    await ssh.put("/home/u/orchestra-ws/x/hub-0123456789abcdef", Path("/dev/null"))
+    await ssh.put("/home/user/orchestra-ws/x/hub-0123456789abcdef", Path("/dev/null"))
     assert seen and "mkdir -p" in seen[0] and "test -d" not in seen[0]
 
 
@@ -1229,7 +1229,7 @@ async def test_a_failed_first_turn_is_retried_as_a_first_upload(repo, tmp_path, 
 
 @pytest.mark.asyncio
 async def test_ssh_failures_always_say_what_failed(monkeypatch):
-    ssh = hw.HubSsh("u@h", "/k", "/home/u/orchestra-ws/x")
+    ssh = hw.HubSsh("u@h", "/k", "/home/user/orchestra-ws/x")
     monkeypatch.setattr(hw.HubSsh, "_argv", lambda self, remote: ["bash", "-c", remote])
     with pytest.raises(hw.HubWorkspaceError) as caught:
         await ssh.run("test -d /definitely/not/here")

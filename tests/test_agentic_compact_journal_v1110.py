@@ -123,7 +123,7 @@ def test_extracted_candidates_collect_bans_ids_commits_paths_urls_numbers(tmp_pa
         _row(1, "Никогда не пушь в main без тестов.\nСделай V-693 и #V-12, см. #4021\n"
                 "Бюджет 22 000 ₽, диск 85%, лимит 680 часов",
              origin="user", detail={"senders": ["user"]}),
-        _row(2, "Merged 52417d43116048e83e010fa381f91badcda4164e into /home/kesha/orchestra/app/db.py "
+        _row(2, "Merged 52417d43116048e83e010fa381f91badcda4164e into /home/exampleuser/orchestra/app/db.py "
                 "and tests/test_x.py; see https://user:pa55@github.com/DrSeedon/orchestra/actions/runs/42",
              kind="text"),
         _row(3, "Read app/session.py", kind="tool", tool="Read"),
@@ -134,7 +134,7 @@ def test_extracted_candidates_collect_bans_ids_commits_paths_urls_numbers(tmp_pa
     bans = text.split("## BANS AND INVARIANTS")[1].split("##")[0]
     assert "Никогда не пушь в main без тестов." in bans and "origin=user, from=owner" in bans
     for value in ("V-693", "#V-12", "#4021", "52417d43116048e83e010fa381f91badcda4164e",
-                  "/home/kesha/orchestra/app/db.py", "tests/test_x.py", "app/session.py",
+                  "/home/exampleuser/orchestra/app/db.py", "tests/test_x.py", "app/session.py",
                   "22 000 ₽", "85%", "680 часов"):
         assert value in text, value
     assert "https://<secret>@github.com/DrSeedon/orchestra/actions/runs/42" in text

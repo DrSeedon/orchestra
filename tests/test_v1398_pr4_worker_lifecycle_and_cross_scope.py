@@ -1199,7 +1199,7 @@ def test_cross_scope_auth_matrix_all_seven_routes_and_slug_resolution(cross_scop
 @pytest.mark.asyncio
 async def test_mcp_cross_scope_admin_tools_forward_scope(monkeypatch):
     monkeypatch.setattr(m, "ROLE", "orchestrator")
-    monkeypatch.setattr(m, "SCOPE", "/home/kesha/orchestra")
+    monkeypatch.setattr(m, "SCOPE", "/home/exampleuser/orchestra")
     monkeypatch.setattr(m, "WORKER_NAME", "Orchestra-orchestrator")
 
     calls: list[tuple[str, str, dict]] = []

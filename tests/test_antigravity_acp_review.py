@@ -209,11 +209,12 @@ async def test_tool_progress_is_not_premature_terminal_result(stand):
 
 @pytest.mark.parametrize("uri", [False, True, "pathlike"])
 def test_native_sqlite_open_is_denied_before_touching_production(uri):
-    import sqlite3
-    address = "file:/home/kesha/orchestra/data/do-not-open-review.db?mode=ro" if uri else "/home/kesha/orchestra/data/do-not-open-review.db"
+    import os, pwd, sqlite3
+    from pathlib import Path
+    prod_db = Path(pwd.getpwuid(os.getuid()).pw_dir) / "orchestra/data/do-not-open-review.db"
+    address = f"file:{prod_db}?mode=ro" if uri else str(prod_db)
     if uri == "pathlike":
-        from pathlib import Path
-        address, uri = Path("/home/kesha/orchestra/data/do-not-open-review.db"), False
+        address, uri = prod_db, False
     with pytest.raises(PermissionError, match="production repository"):
         sqlite3.connect(address, uri=uri)
 

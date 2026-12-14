@@ -8,11 +8,11 @@ StartLimitBurst=3
 [Service]
 Type=notify
 NotifyAccess=main
-User=kesha
-Group=kesha
-WorkingDirectory=/home/kesha/orchestra
-EnvironmentFile=/home/kesha/orchestra/.env
-ExecStart=/home/kesha/orchestra/.venv/bin/python -m app.agy_acp_mux_daemon
+User=orchestra
+Group=orchestra
+WorkingDirectory=/srv/orchestra
+EnvironmentFile=/srv/orchestra/.env
+ExecStart=/srv/orchestra/.venv/bin/python -m app.agy_acp_mux_daemon
 UMask=0077
 Restart=on-failure
 RestartSec=3s

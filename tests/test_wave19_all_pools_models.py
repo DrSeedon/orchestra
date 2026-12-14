@@ -154,16 +154,16 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
     for raw in ANTIGRAVITY_DISPLAY_NAMES:
         mid = f"antigravity/{raw}"
         ensure_dashboard_visible(mid)
-        ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/seedon")
-        ensure_project_model_allowed(mid, "/home/kesha/projects/seedon")
+        ensure_spawn_allowed(mid, role="worker", scope="/home/exampleuser/projects/seedon")
+        ensure_project_model_allowed(mid, "/home/exampleuser/projects/seedon")
 
     # Native Codex agent models open (local gpt-6.2-sol is banned for agents; use hubsol)
     for mid in ("gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.3-codex-spark"):
         ensure_dashboard_visible(mid)
-        ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/orchestra")
+        ensure_spawn_allowed(mid, role="worker", scope="/home/exampleuser/projects/orchestra")
     ensure_dashboard_visible("gpt-6.2-sol")
     with pytest.raises(ValueError, match="disabled for agents"):
-        ensure_spawn_allowed("gpt-6.2-sol", role="worker", scope="/home/kesha/projects/orchestra")
+        ensure_spawn_allowed("gpt-6.2-sol", role="worker", scope="/home/exampleuser/projects/orchestra")
 
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     for mid in (
@@ -172,14 +172,14 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
         "hub-gemini-4-neon", "hub-gemini-4-hydrogen",
     ):
         ensure_dashboard_visible(mid)
-        scope = "/studio-alpha" if mid == models.HUB_SONNET_MODEL else "/home/kesha/projects/seedon"
+        scope = "/studio-alpha" if mid == models.HUB_SONNET_MODEL else "/home/exampleuser/projects/seedon"
         ensure_spawn_allowed(mid, role="worker", scope=scope)
 
     for banned_hub in ("hubluna", "hub-gpt-6-luna", "hub-gpt-6.1-terra"):
         with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
             models.ensure_hub_worker_allowed(banned_hub)
         with pytest.raises(ValueError):
-            ensure_spawn_allowed(banned_hub, role="worker", scope="/home/kesha/projects/seedon")
+            ensure_spawn_allowed(banned_hub, role="worker", scope="/home/exampleuser/projects/seedon")
 
     # Native audio support strictly Gemini only
     assert supports_native_audio_input("antigravity/gemini-4-neon-medium")

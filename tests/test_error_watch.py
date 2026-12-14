@@ -277,7 +277,7 @@ def test_v1189_scan_preserves_legacy_fix_and_alert_state(
 
 
 def test_normalization_merges_volatile_values_and_logger_prefixes():
-    a = "WARNING:app.manager:task sync failed for [katya-work-orchestrator] /home/kesha/worktrees/a 123"
+    a = "WARNING:app.manager:task sync failed for [katya-work-orchestrator] /home/exampleuser/worktrees/a 123"
     b = "task sync failed for [other-work-orchestrator] /srv/orchestra/worktrees/b 998"
     assert watch.normalize_signature(a) == watch.normalize_signature(b)
     assert watch.normalize_signature("[designer] listen task exited") == "[SESSION] listen task exited"
@@ -309,7 +309,7 @@ def test_threshold_and_quota_noise_classification():
     assert watch.classify_noise(watch.normalize_signature("Merge operation x: FAILED — DIFF TOO LARGE: 2720 insertions (limit 2000).")) == "merge gate refusal"
     assert watch.classify_noise(watch.normalize_signature("Exit code 1")) == "agent command exit code"
     assert watch.classify_noise(watch.normalize_signature("This app tool requires a non-empty string link_id argument")) == "external app tool argument"
-    missing = "File does not exist. Note: your current working directory is /home/kesha/x."
+    missing = "File does not exist. Note: your current working directory is /home/exampleuser/x."
     assert watch.classify_noise(watch.normalize_signature(missing)) == "agent read of missing file"
 
 

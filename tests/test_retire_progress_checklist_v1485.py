@@ -167,12 +167,21 @@ async def test_hub_outbox_handles_legacy_retired_tools_as_soft_noops(role, is_or
     ]
 
 
-def test_self_estimation_kb_entry_is_indexed_and_complete():
-    kb_file = REPO_ROOT / ".orchestra" / "kb" / "self-estimation.md"
-    assert kb_file.is_file()
-    text = kb_file.read_text(encoding="utf-8")
-    assert "hurt / retired" in text
-    assert "cue" in text.lower()
-    assert "#V-1478" in text and "#V-1483" in text
-    index = kb_index.kb_topic_index(REPO_ROOT)
-    assert "self-estimation.md" in index
+def test_self_estimation_kb_entry_is_indexed_and_complete(tmp_path):
+    """Public KB index loads cleanly without overlay; operator self-estimation KB indexes via kb_topic_index."""
+    public_index = kb_index.kb_topic_index(REPO_ROOT)
+    assert "agent-control.md" in public_index
+
+    kb_dir = tmp_path / ".orchestra" / "kb"
+    kb_dir.mkdir(parents=True)
+    (tmp_path / ".orchestra" / "layout.json").write_text("{}\n", encoding="utf-8")
+    (kb_dir / "self-estimation.md").write_text(
+        "# Self-estimation audit (#V-1478, #V-1483)\n\nVerdict: hurt / retired.\nCue: do not re-enable.\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "README.md").write_text(
+        "- [self-estimation](self-estimation.md) — Audit (#V-1478, #V-1483, verdict: hurt / retired, cue)\n",
+        encoding="utf-8",
+    )
+    fixture_index = kb_index.kb_topic_index(tmp_path)
+    assert "self-estimation.md" in fixture_index

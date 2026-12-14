@@ -29,7 +29,7 @@ PROFILE_FILES = ('.config/antigravity/credential-user-scope','.gemini/config/con
     '.gemini/antigravity-cli/antigravity-oauth-token','.gemini/antigravity-cli/installation_id',
     '.gemini/antigravity-cli/cache/onboarding.json','.gemini/antigravity-cli/cache/default_project_id.txt',
     '.gemini/antigravity-cli/settings.json')
-PRODUCTION = Path('/home/kesha/orchestra')
+PRODUCTION = Path(os.environ.get('ORCHESTRA_PRODUCTION_ROOT', str(Path.home() / 'orchestra')))
 OUT = ROOT/'.orchestra/tasks/agy-acp-safe-20261117/split-config/live-final'
 sys.path.insert(0, str(ROOT))
 REPORT = {'authorization':'one isolated live stand cycle, explicit owner Step1',
@@ -270,7 +270,7 @@ def prepare():
          'ORCHESTRA_PROJECT_CATALOG':str(STAND/'data/projects.yaml'),
          'ORCHESTRA_DISABLED_PROVIDERS_FILE':str(disabled),
          'ORCHESTRA_URL':'http://127.0.0.1:18889',
-         'ANTIGRAVITY_AUTH_HOME':str(home), 'ANTIGRAVITY_BIN':'/home/kesha/.local/bin/agy',
+         'ANTIGRAVITY_AUTH_HOME':str(home), 'ANTIGRAVITY_BIN':str(Path.home() / '.local/bin/agy'),
          'ANTIGRAVITY_PROXY_URL':'http://127.0.0.1:18080', 'CODEX_PROXY_URL':'http://127.0.0.1:18080',
          'ORCHESTRA_RESIDENTIAL_PROXY_URL':'http://127.0.0.1:18080',
          'ORCHESTRA_ENFORCE_PROVIDER_EGRESS':'1','ORCHESTRA_EGRESS_VERIFY_TTL_SECONDS':'600',

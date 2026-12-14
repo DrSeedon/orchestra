@@ -195,7 +195,7 @@ def test_paid_harness_route_admitted_for_worker_spawn(monkeypatch):
     monkeypatch.setattr(models, "is_provider_disabled", lambda _p: False)
     monkeypatch.setattr(models, "validate_harness_model_spec", lambda _s: None)
     monkeypatch.setattr(models, "get_model_flags", lambda _m: {"visible": True, "agents": True})
-    models.ensure_spawn_allowed(model_id, scope="/home/kesha/openrouter-lab")
+    models.ensure_spawn_allowed(model_id, scope="/home/exampleuser/openrouter-lab")
 
 
 def test_invalid_sse_json_is_a_loud_protocol_failure():

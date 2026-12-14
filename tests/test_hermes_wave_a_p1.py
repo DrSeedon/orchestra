@@ -25,7 +25,7 @@ from app.tool_output_compactor import ToolResultStore, compact_text, strip_invis
 @pytest.mark.asyncio
 async def test_p1_1_third_party_stdio_mcp_strips_orchestra_env_secrets_and_proxies(monkeypatch):
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin")
-    monkeypatch.setenv("HOME", "/home/tester")
+    monkeypatch.setenv("HOME", "/home/testuser")
     monkeypatch.setenv("USER", "tester")
     monkeypatch.setenv("LOGNAME", "tester")
     monkeypatch.setenv("LANG", "C.UTF-8")
@@ -33,7 +33,7 @@ async def test_p1_1_third_party_stdio_mcp_strips_orchestra_env_secrets_and_proxi
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setenv("TZ", "UTC")
     monkeypatch.setenv("TMPDIR", "/tmp")
-    monkeypatch.setenv("XDG_CONFIG_HOME", "/home/tester/.config")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/home/testuser/.config")
     monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
     monkeypatch.setenv("SSL_CERT_DIR", "/etc/ssl/certs")
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt")
@@ -101,7 +101,7 @@ async def test_p1_1_third_party_stdio_mcp_strips_orchestra_env_secrets_and_proxi
     env = captured["env"]
     # Allowlisted base vars survive from trusted host os.environ.
     assert env["PATH"] == "/usr/local/bin:/usr/bin"
-    assert env["HOME"] == "/home/tester"
+    assert env["HOME"] == "/home/testuser"
     assert env["USER"] == "tester"
     assert env["LOGNAME"] == "tester"
     assert env["LANG"] == "C.UTF-8"
@@ -109,7 +109,7 @@ async def test_p1_1_third_party_stdio_mcp_strips_orchestra_env_secrets_and_proxi
     assert env["TERM"] == "xterm-256color"
     assert env["TZ"] == "UTC"
     assert env["TMPDIR"] == "/tmp"
-    assert env["XDG_CONFIG_HOME"] == "/home/tester/.config"
+    assert env["XDG_CONFIG_HOME"] == "/home/testuser/.config"
     assert env["SSL_CERT_FILE"] == "/etc/ssl/certs/ca-certificates.crt"
     assert env["SSL_CERT_DIR"] == "/etc/ssl/certs"
     assert env["REQUESTS_CA_BUNDLE"] == "/etc/ssl/certs/ca-certificates.crt"
@@ -142,7 +142,7 @@ async def test_p1_1_third_party_stdio_mcp_strips_orchestra_env_secrets_and_proxi
 @pytest.mark.asyncio
 async def test_p1_1_orchestra_own_server_preserves_explicit_proof_and_drops_ambient_secrets(monkeypatch):
     monkeypatch.setenv("PATH", "/usr/bin")
-    monkeypatch.setenv("HOME", "/home/kesha")
+    monkeypatch.setenv("HOME", "/home/exampleuser")
     monkeypatch.setenv("TG_BOT_TOKEN", "secret-tg-token")
     monkeypatch.setenv("OPENROUTER_API_KEY", "secret-openrouter-key")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:18080")
@@ -177,7 +177,7 @@ async def test_p1_1_orchestra_own_server_preserves_explicit_proof_and_drops_ambi
                 "ORCHESTRA_URL": "http://127.0.0.1:8888",
                 "ORCHESTRA_ROLE": "orchestrator",
                 "ORCHESTRA_SESSION_ID": "sess-1",
-                "PYTHONPATH": "/home/kesha/orchestra",
+                "PYTHONPATH": "/home/exampleuser/orchestra",
             },
         },
     )
@@ -187,12 +187,12 @@ async def test_p1_1_orchestra_own_server_preserves_explicit_proof_and_drops_ambi
 
     env = captured["env"]
     assert env["PATH"] == "/usr/bin"
-    assert env["HOME"] == "/home/kesha"
+    assert env["HOME"] == "/home/exampleuser"
     assert env["ORCHESTRA_MCP_PROOF"] == "proof-xyz-789"
     assert env["ORCHESTRA_URL"] == "http://127.0.0.1:8888"
     assert env["ORCHESTRA_ROLE"] == "orchestrator"
     assert env["ORCHESTRA_SESSION_ID"] == "sess-1"
-    assert env["PYTHONPATH"] == "/home/kesha/orchestra"
+    assert env["PYTHONPATH"] == "/home/exampleuser/orchestra"
     assert "TG_BOT_TOKEN" not in env
     assert "OPENROUTER_API_KEY" not in env
     assert "HTTP_PROXY" not in env

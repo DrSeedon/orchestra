@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ENV_PATH = Path("/home/kesha/orchestra/.env")
+ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 
 
 def _load_env_value(key: str) -> str:

@@ -546,14 +546,14 @@ class TestDashboardVoiceNativeGemini:
 class TestFrontendChatNativeVoice:
     def test_chat_js_extract_native_voice_badges(self):
         voice_tag = native_voice.format_native_voice_tag(
-            "/home/kesha/orchestra/data/uploads/dashboard-voice-1.ogg", 5, source="voice"
+            "/home/exampleuser/orchestra/data/uploads/dashboard-voice-1.ogg", 5, source="voice"
         )
         vnote_tag = native_voice.format_native_voice_tag(
-            "/home/kesha/orchestra/data/uploads/vn-1.ogg", 9,
-            source="video_note", companion_video="/home/kesha/orchestra/data/uploads/vn-1.mp4",
+            "/home/exampleuser/orchestra/data/uploads/vn-1.ogg", 9,
+            source="video_note", companion_video="/home/exampleuser/orchestra/data/uploads/vn-1.mp4",
         )
         audio_tag = native_voice.format_native_voice_tag(
-            "/home/kesha/orchestra/data/uploads/track.mp3", 12,
+            "/home/exampleuser/orchestra/data/uploads/track.mp3", 12,
             source="audio", filename="track.mp3",
         )
         payload = json.dumps({
@@ -577,7 +577,7 @@ if (!fnMatch) throw new Error("Functions not found in chat.js");
 vm.runInNewContext(fnMatch[0], sandbox);
 const input = {payload};
 const out = {{
-  src: sandbox._nativeVoiceAudioSrc("/home/kesha/orchestra/data/uploads/dashboard-voice-1.ogg"),
+  src: sandbox._nativeVoiceAudioSrc("/home/exampleuser/orchestra/data/uploads/dashboard-voice-1.ogg"),
   voice: sandbox._extractNativeVoiceBadges(input.voice),
   vnote: sandbox._extractNativeVoiceBadges(input.vnote),
   audio: sandbox._extractNativeVoiceBadges(input.audio),
@@ -588,12 +588,12 @@ console.log(JSON.stringify(out));
         data = json.loads(proc.stdout.strip())
         assert data["src"] == "/uploads/dashboard-voice-1.ogg"
         assert len(data["voice"]["items"]) == 1
-        assert data["voice"]["items"][0]["audioPath"] == "/home/kesha/orchestra/data/uploads/dashboard-voice-1.ogg"
+        assert data["voice"]["items"][0]["audioPath"] == "/home/exampleuser/orchestra/data/uploads/dashboard-voice-1.ogg"
         assert data["voice"]["cleanText"] == "проверь текст"
         assert len(data["vnote"]["items"]) == 1
-        assert data["vnote"]["items"][0]["audioPath"] == "/home/kesha/orchestra/data/uploads/vn-1.ogg"
+        assert data["vnote"]["items"][0]["audioPath"] == "/home/exampleuser/orchestra/data/uploads/vn-1.ogg"
         assert len(data["audio"]["items"]) == 1
-        assert data["audio"]["items"][0]["audioPath"] == "/home/kesha/orchestra/data/uploads/track.mp3"
+        assert data["audio"]["items"][0]["audioPath"] == "/home/exampleuser/orchestra/data/uploads/track.mp3"
 
     def test_convert_to_ogg_opus_remux_fast_path_and_libopus_fallback(self, tmp_path):
         import io

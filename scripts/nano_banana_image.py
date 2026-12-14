@@ -23,7 +23,7 @@ from PIL import Image, UnidentifiedImageError
 
 MODEL = "models/gemini-nano-banana-3"
 API_URL = f"https://generativelanguage.googleapis.com/v1beta/{MODEL}:generateContent"
-DEFAULT_ENV_FILE = Path("/home/kesha/.config/seedon/gemini.env")
+DEFAULT_ENV_FILE = Path.home() / ".config/seedon/gemini.env"
 DEFAULT_PROXY = "http://127.0.0.1:18080"
 SIZES = ("512", "1K", "2K", "4K")
 ASPECTS = ("1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3",

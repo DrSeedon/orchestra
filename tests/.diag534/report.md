@@ -66,7 +66,7 @@ These guard subprocess lifecycle and diagnostic delivery, not document wording.
 `uv run --frozen python -m pytest tests/test_dashboard_server_output.py -q`:
 `2 passed in 5.81s`. Restoring the original helper made both committed tests fail:
 `2 failed in 15.85s`. Imported app module:
-`/home/kesha/orchestra/worktrees/home-kesha-orchestra/fix-browser-fixture/app/__init__.py`.
+`/home/exampleuser/orchestra/worktrees/home-kesha-orchestra/fix-browser-fixture/app/__init__.py`.
 
 ## Browser validation
 

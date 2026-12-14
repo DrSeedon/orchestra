@@ -418,7 +418,7 @@ async def test_background_polls_do_not_update_activity_while_genuine_actions_do(
                     "event_id": f"passive-{ev_type}-1234",
                     "tab_token": "tab-token-123456",
                     "event_type": ev_type,
-                    "scope": "/home/kesha/orchestra",
+                    "scope": "/home/exampleuser/orchestra",
                 },
             )
             assert r_passive.status_code == 200
@@ -441,7 +441,7 @@ async def test_background_polls_do_not_update_activity_while_genuine_actions_do(
                 "event_id": "active-scope-1234",
                 "tab_token": "tab-token-123456",
                 "event_type": "scope",
-                "scope": "/home/kesha/orchestra",
+                "scope": "/home/exampleuser/orchestra",
             },
         )
         assert r_scope.status_code == 200

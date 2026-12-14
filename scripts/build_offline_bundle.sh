@@ -28,7 +28,7 @@ cp -a "$ROOT/wheels" "$STAGE/$NAME/wheels"
 
 # Состав поставки — явный список того, что нужно для установки и работы. Файлы разработки
 # (CI, правила агентов разработки, TODO, служебные хуки) в поставку не входят.
-git ls-files -z -- app .orchestra/pipelines .orchestra/layout.json pyproject.toml .env.example \
+git ls-files -z -- app .orchestra/pipelines pyproject.toml .env.example \
     README.md README.ru.md LICENSE deploy/install-offline.sh deploy/orchestra.service.template \
     deploy/nginx.conf.template \
     | tar --null -T - -cf - | tar -xf - -C "$STAGE/$NAME"

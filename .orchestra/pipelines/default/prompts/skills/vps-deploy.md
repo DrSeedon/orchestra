@@ -16,16 +16,16 @@ Use only the current project deployment inventory. The VPS loopback SSH target b
 Confirm the authorized change is committed and pushed to the public `origin` main branch. On the VPS, inspect the working tree and remotes; preserve any local changes and do not touch other remotes. Update only by fast-forward from `origin`:
 
 ```sh
-git -C /home/kesha/orchestra status --short --branch
-git -C /home/kesha/orchestra remote -v
-git -C /home/kesha/orchestra fetch origin
-git -C /home/kesha/orchestra merge --ff-only origin/main
+git -C "${ORCHESTRA_ROOT:-$HOME/orchestra}" status --short --branch
+git -C "${ORCHESTRA_ROOT:-$HOME/orchestra}" remote -v
+git -C "${ORCHESTRA_ROOT:-$HOME/orchestra}" fetch origin
+git -C "${ORCHESTRA_ROOT:-$HOME/orchestra}" merge --ff-only origin/main
 ```
 
-Run these commands as `kesha` through the local SSH route when operating from the VPS control environment:
+Run these commands as the Orchestra service user through the local SSH route when operating from the VPS control environment:
 
 ```sh
-ssh -o BatchMode=yes kesha@localhost 'git -C /home/kesha/orchestra fetch origin && git -C /home/kesha/orchestra merge --ff-only origin/main'
+ssh -o BatchMode=yes "${ORCHESTRA_USER:-$USER}@localhost" 'git -C "${ORCHESTRA_ROOT:-$HOME/orchestra}" fetch origin && git -C "${ORCHESTRA_ROOT:-$HOME/orchestra}" merge --ff-only origin/main'
 ```
 
 If the worktree is dirty, a remote differs from the authorized origin, or fast-forward fails, stop and report the observed state. Do not reset, stash, force, pull from another remote, or deploy untested code.
@@ -37,7 +37,7 @@ Restart only when the active owner command explicitly authorizes this Orchestra 
 Before submitting it, record the current `MainPID` for comparison.
 
 ```sh
-ssh -o BatchMode=yes kesha@localhost 'nohup sh -c "sleep 5; sudo systemctl restart orchestra" >/tmp/orchestra-restart.log 2>&1 </dev/null &'
+ssh -o BatchMode=yes "${ORCHESTRA_USER:-$USER}@localhost" 'nohup sh -c "sleep 5; sudo systemctl restart orchestra" >/tmp/orchestra-restart.log 2>&1 </dev/null &'
 ```
 
 In the same turn, substitute the task ID and recorded PID in `set_timer(delay_seconds=10, idempotency_key="restart-<task>-<old-pid>", body="Authorized Orchestra restart from PID <old-pid>. NO-OP if already verified. Check service, PID and recovery. Record results in .orchestra/tasks/<task>/restart.md")`. Confirm the receipt and end the turn. On wake, verify the following checks.

@@ -2,7 +2,7 @@
 project scope pinning.
 
 Fixtures are synthetic only (`corp-alpha`, `user@example.invalid`, loopback proxies,
-`93.184.216.34`/`AS64512` style identities). No real organization, domain, e-mail,
+`8.8.8.8`/`AS64512` style identities). No real organization, domain, e-mail,
 org id, address or credential belongs in this file.
 """
 from __future__ import annotations
@@ -191,7 +191,7 @@ def _closed_port() -> int:
 
 
 def _identity(country: str = "NL", *, asn: int = 64512, org: str = "Synthetic Broadband", hosting=False):
-    return {"ip": "93.184.216.34", "country": country, "asn": asn, "org": org,
+    return {"ip": "8.8.8.8", "country": country, "asn": asn, "org": org,
             "hosting": hosting, "source": "synthetic"}
 
 

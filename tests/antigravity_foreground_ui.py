@@ -20,7 +20,7 @@ if limits.get('pids.max','max')!='max':assert int(limits['pids.max'])-int(limits
 logs=json.loads((EVIDENCE/"ordered-transcript.json").read_text())["logs"]
 card={"id":"synthetic-card","owner_id":"synthetic-owner","binding":"synthetic-binding","kind":"question","title":"Synthetic choice <script>bad()</script>","state":"pending","details":{"command":"echo synthetic"},"options":[{"optionId":"yes","name":"Choice A"},{"optionId":"no","name":"Choice B"}]}
 with sync_playwright() as p:
-    browser=p.chromium.launch(headless=True,executable_path='/home/kesha/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome',args=['--disable-gpu'])
+    browser=p.chromium.launch(headless=True,executable_path=str(Path.home()/'.cache/ms-playwright/chromium-1248/chrome-linux64/chrome'),args=['--disable-gpu'])
     try:
         page=browser.new_page(viewport={"width":1280,"height":900})
         errors=[];requests=[];answers=[]

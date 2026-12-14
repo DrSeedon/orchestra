@@ -147,7 +147,7 @@ def legacy_main():
         return 2
 
 
-ROOT = Path("/home/kesha/orchestra")
+ROOT = Path(__file__).resolve().parents[1]
 OWNER = "Orchestra-orchestrator"
 API = "http://127.0.0.1:8888"
 

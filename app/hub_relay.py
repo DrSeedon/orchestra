@@ -57,7 +57,7 @@ def relay_effort(model_id: str, effort: str | None) -> str:
 
 
 def relay_root() -> Path:
-    return Path(os.environ.get("T3_VPS_ROOT", "/home/kesha/.local/share/t3-vps"))
+    return Path(os.environ.get("T3_VPS_ROOT", str(Path.home() / ".local/share/t3-vps")))
 
 
 def relay_codex_home() -> Path:

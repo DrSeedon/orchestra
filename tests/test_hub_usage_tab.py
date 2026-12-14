@@ -76,7 +76,7 @@ def _seed():
         conn.execute("CREATE TABLE turn_usage(ts TEXT, model TEXT, scope TEXT, cost_usd REAL)")
         conn.executemany("INSERT INTO turn_usage VALUES (datetime('now', ?), ?, ?, ?)", [
             ("-2 hours", "hub-gpt-6.3-astra", "/home/demo/orchestra/", 1.25),
-            ("-4 hours", "hub-gpt-6.3-astra", "/home/other/orchestra", 2),
+            ("-4 hours", "hub-gpt-6.3-astra", "/home/user/orchestra", 2),
             ("-25 hours", "hub-gpt-6.3-astra", "/home/demo/studio-project", 0.25),
             ("-6 days", "hub-gemini-4-neon", "/home/demo/studio-project", 4),
             ("-8 days", "hub-gemini-4-neon", "/home/demo/old", 100),

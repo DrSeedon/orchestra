@@ -1184,11 +1184,11 @@ def test_deploy_unit_and_cutover_script_contracts():
     unit_text = unit_path.read_text(encoding="utf-8")
     for required in (
         "AGY_ACP_MUX_MODE=hub-relay",
-        "AGY_ACP_MUX_HOMES=/home/kesha/.local/share/t3-vps/antigravity-home",
-        "AGY_ACP_MUX_STATE_DB=/home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux-state.db",
-        "ORCHESTRA_DB_PATH=/home/kesha/.local/share/t3-vps/antigravity-home/.acp-mux-state.db",
+        "AGY_ACP_MUX_HOMES=/home/orchestra/.local/share/t3-vps/antigravity-home",
+        "AGY_ACP_MUX_STATE_DB=/home/orchestra/.local/share/t3-vps/antigravity-home/.acp-mux-state.db",
+        "ORCHESTRA_DB_PATH=/home/orchestra/.local/share/t3-vps/antigravity-home/.acp-mux-state.db",
         "After=network-online.target orchestra-hub-tunnel.service",
-        "User=kesha",
+        "User=orchestra",
         "MemoryHigh=3G",
         "MemoryMax=4G",
         "OOMScoreAdjust=900",

@@ -17,11 +17,11 @@ from tests.test_frontend import (  # noqa: F401
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-REAL_OWNER_XLSX = Path(
-    "/home/kesha/projects/seedon/.orchestra/private/demo-bssmebel/demo-bssmebel.xlsx"
+REAL_OWNER_XLSX = (
+    Path.home() / "projects/seedon/.orchestra/private/demo-bssmebel/demo-bssmebel.xlsx"
 )
-SCREENSHOT_PATH = Path(
-    "/home/kesha/orchestra/.orchestra/private/file-preview-v1434/demo-bssmebel-xlsx.png"
+SCREENSHOT_PATH = (
+    ROOT / ".orchestra/private/file-preview-v1434/demo-bssmebel-xlsx.png"
 )
 
 # Valid 8x6 solid teal PNG generated deterministically without external deps.

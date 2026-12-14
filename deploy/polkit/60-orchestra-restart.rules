@@ -14,7 +14,7 @@
  *
  * Owner install (run once at cutover):
  *   sudo install -o root -g root -m 0644 \
- *     /home/kesha/orchestra/deploy/polkit/60-orchestra-restart.rules \
+ *     /srv/orchestra/deploy/polkit/60-orchestra-restart.rules \
  *     /etc/polkit-1/rules.d/60-orchestra-restart.rules
  *
  * Owner verify (read-only; polkitd reloads rules.d automatically):

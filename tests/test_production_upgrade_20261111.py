@@ -33,10 +33,10 @@ def test_claude_project_gate(scope, model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     if model == "hubsonnet":
         with pytest.raises(ValueError, match="designated studio project"):
-            models.ensure_project_model_allowed(model, "/home/kesha/" + scope)
+            models.ensure_project_model_allowed(model, "/home/exampleuser/" + scope)
     else:
-        models.ensure_project_model_allowed(model, "/home/kesha/" + scope)
-    models.ensure_project_model_allowed("hubsol", "/home/kesha/" + scope)
+        models.ensure_project_model_allowed(model, "/home/exampleuser/" + scope)
+    models.ensure_project_model_allowed("hubsol", "/home/exampleuser/" + scope)
 
 
 @pytest.mark.parametrize("project", ["studio-beta", "studio-alpha"])

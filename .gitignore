@@ -21,31 +21,36 @@ _screenshots/
 artifacts/
 docs/proxy-*.md
 docs/vps-*.md
-# Orchestra project state is canonical Git data.
+# Public product files under .orchestra/ use a strict allowlist (Stage 2 cleanup).
 !.orchestra/
-!.orchestra/**
+.orchestra/*
+!.orchestra/pipelines/
+!.orchestra/pipelines/**
+!.orchestra/kb/
+!.orchestra/kb/**
 .orchestra/**/__pycache__/
 
-# локальные инфра-заметки контура, не для публичного репозитория
+# Migrated personal / operator-local files (live in $ORCHESTRA_OVERLAY_DIR, never tracked here).
+STATE.md
+TODO.md
+.orchestra/projects.yaml
+.orchestra/temp-rules.yaml
+.orchestra/layout.json
+.orchestra/project-context.toml
+.orchestra/rules-model-defaults.md
+.orchestra/workers/
+.orchestra/tasks/
+.orchestra/private
+.orchestra/private/
 .orchestra/infra/
+.orchestra/archive/
 
-# Платёжные документы провайдеров — в публичный репозиторий не выкладываются
-.orchestra/archive/*.pdf
-
-# Офлайн-комплект поставки (scripts/build_offline_bundle.sh)
+# Offline delivery bundle (scripts/build_offline_bundle.sh)
 /wheels/
 /dist/
 
 # Manim writes media/ into the cwd
 media/
-
-# Secret artifacts of tasks (V-1014): a plain folder, never published; re-ignored after the `!.orchestra/**` above
-.orchestra/private
-
-# Task evidence and live host orchestrator scratchpad (owner decision 2026-12-11):
-# local-only runtime state, never tracked in the public repository; re-ignored after `!.orchestra/**`.
-.orchestra/tasks/
-.orchestra/workers/Orchestra-orchestrator.md
 
 # Candidate uses a read-only link to the existing dependency environment.
 .venv

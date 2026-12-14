@@ -37,8 +37,6 @@ def find_opencode_binary(explicit: str | None = None) -> str | None:
         shutil.which("opencode"),
         str(Path.home() / ".local" / "bin" / "opencode"),
         str(Path.home() / ".opencode" / "bin" / "opencode"),
-        "/home/kesha/.local/bin/opencode",
-        "/home/kesha/.opencode/bin/opencode",
     ]
     for candidate in candidates:
         if not candidate:
@@ -60,10 +58,9 @@ def is_free_opencode_model(model: str) -> bool:
 def _has_opencode_credentials() -> bool:
     if os.environ.get("OPENCODE_API_KEY", "").strip():
         return True
-    for home in {Path.home(), Path("/home/kesha")}:
-        auth_file = home / ".local" / "share" / "opencode" / "auth.json"
-        if auth_file.is_file() and auth_file.stat().st_size > 2:
-            return True
+    auth_file = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+    if auth_file.is_file() and auth_file.stat().st_size > 2:
+        return True
     return False
 
 
