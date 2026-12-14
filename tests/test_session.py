@@ -43,7 +43,7 @@ def mock_db(monkeypatch):
 def session(mock_db):
     from app.session import AgentSession
     return AgentSession(
-        id="test-001", name="w1", scope="/studio/test", cwd="/tmp",
+        id="test-001", name="w1", scope="/studio-alpha/test", cwd="/tmp",
         model="claude-sonnet-5-5[1m]", system_prompt="test",
         created_at=datetime.now(timezone.utc),
     )
@@ -280,7 +280,7 @@ async def test_explicit_tool_failure_is_correlated_before_persistence(
 
     add_error.assert_called_once_with(
         "w1",
-        "/studio/test",
+        "/studio-alpha/test",
         "Read",
         "file not found",
         runtime="claude",
@@ -1521,7 +1521,7 @@ class TestMakeBackendProfileWiring:
         monkeypatch.setattr("app.session.save_session", MagicMock())
         monkeypatch.setattr("app.session.add_log", MagicMock(return_value=1))
         from app.session import AgentSession
-        defaults = dict(id="i", name="w", scope="/studio/test", cwd="/tmp",
+        defaults = dict(id="i", name="w", scope="/studio-alpha/test", cwd="/tmp",
                         model="claude-opus-5[1m]", system_prompt="x", role="worker")
         defaults.update(kw)
         return AgentSession(**defaults)
@@ -3178,7 +3178,7 @@ class TestRateLimitClassification:
         add_usage.assert_called_once_with(
             event_id="result-uuid-1",
             session_id="test-001",
-            scope="/studio/test",
+            scope="/studio-alpha/test",
             runtime="claude",
             model="claude-sonnet-5-5[1m]",
             billing_mode="subscription",
@@ -3658,7 +3658,7 @@ class TestCompactReArmsPromptInjection:
         from app.events import AgentEvent
         from app.session import AgentStatus
 
-        scope = tmp_path / "studio"
+        scope = tmp_path / "studio-alpha"
         mem_dir = scope / ".orchestra" / "workers"
         mem_dir.mkdir(parents=True)
         (scope / ".orchestra" / "layout.json").write_text("{}\n")
@@ -3709,8 +3709,8 @@ class TestCompactReArmsPromptInjection:
         from app.events import AgentEvent
         from app.session import AgentStatus
 
-        parent_scope = tmp_path / "studio" / "parent"
-        worktree = tmp_path / "studio" / "subrepo-worktree"
+        parent_scope = tmp_path / "studio-alpha" / "parent"
+        worktree = tmp_path / "studio-alpha" / "subrepo-worktree"
         for root, content in (
             (parent_scope, "STALE: copied into parent scope"),
             (worktree, "FRESH: canonical worktree memory"),
@@ -3898,7 +3898,7 @@ class TestManifestEffortAtTurnBoundary:
     def _session(self, effort="medium", role="hand", model="claude-sonnet-5-5[1m]"):
         from app.session import AgentSession
         s = AgentSession(
-            id="eff-001", name="w-eff", scope="/studio/test", cwd="/tmp",
+            id="eff-001", name="w-eff", scope="/studio-alpha/test", cwd="/tmp",
             model=model, system_prompt="test", pipeline="eff", role=role,
             effort=effort, created_at=datetime.now(timezone.utc),
         )

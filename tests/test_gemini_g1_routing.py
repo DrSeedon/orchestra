@@ -65,7 +65,7 @@ def test_other_local_models_remain_blocked_even_with_stored_true(catalog,raw):
     models.set_model_flags(mid,agents=True)
     assert models.get_model_spec(mid).default_agents is False
     with pytest.raises(ValueError):
-        models.ensure_spawn_allowed(mid,scope="/private/hub",role="worker")
+        models.ensure_spawn_allowed(mid,scope="/private/studio-alpha",role="worker")
 
 @pytest.mark.parametrize("mid",sorted(WORKER_ALLOWED))
 def test_stale_false_is_respected_then_canonical_owner_update_unblocks_only_target(catalog,mid):
@@ -96,9 +96,14 @@ def test_our_local_claude_55_is_admitted_outside_studio(catalog,mid):
 @pytest.mark.parametrize("model",["hubopus","hubsonnet","hub-claude-opus-5-5","hub-claude-sonnet-5-5",
     "claude-opus-5-5[1m]","claude-sonnet-5-5[1m]","antigravity/claude-opus-4-6-thinking",
     "antigravity/claude-sonnet-4-6","antigravity/claude-opus-5-5-unreviewed"])
-def test_other_claude_routes_remain_studio_only(catalog,model):
-    models.ensure_project_model_allowed(model,"/home/kesha/projects/seedon")
-    models.ensure_project_model_allowed(model,"/home/kesha/projects/hub")
+def test_claude_project_admission(catalog, model, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    if model in {"hubsonnet", models.HUB_SONNET_MODEL}:
+        with pytest.raises(ValueError, match="designated studio project"):
+            models.ensure_project_model_allowed(model, "/home/kesha/projects/seedon")
+    else:
+        models.ensure_project_model_allowed(model, "/home/kesha/projects/seedon")
+    models.ensure_project_model_allowed(model,"/home/kesha/projects/studio-alpha")
 
 @pytest.mark.parametrize("subtype",["dreaming","scheduler","limit_wake","rate_limit_retry","server_error_retry"])
 def test_new_agent_flag_does_not_admit_automatic_retries_or_unclassified_wakes(catalog,subtype):

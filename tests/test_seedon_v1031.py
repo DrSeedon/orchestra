@@ -189,10 +189,10 @@ def test_tracked_ignore_that_already_excludes_private_is_preserved(tmp_path):
 
 
 TRANSITIONS = [
-    ("gpt-6-luna", "hub-gpt-6.1-sol"),
-    ("hub-gpt-6.1-sol", "gpt-6-luna"),
-    ("hub-gpt-6.1-sol", "hub-gpt-6.2-astra"),
-    ("hub-gpt-6.1-sol", "hub-claude-haiku-5-5"),
+    ("gpt-6-luna", "hub-gpt-6.2-sol"),
+    ("hub-gpt-6.2-sol", "gpt-6-luna"),
+    ("hub-gpt-6.2-sol", "hub-gpt-6.2-astra"),
+    ("hub-gpt-6.2-sol", "hub-claude-haiku-5-5"),
 ]
 
 
@@ -226,8 +226,8 @@ async def _assert_owned_survives(tmp_path, monkeypatch, old_model, new_model, ow
     ssh = FakeSsh(tmp_path / "hub")
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda cls: ssh))
     for key, value in {
-        "hub_MCP_BASE": "http://offline.invalid", "hub_MCP_TOKEN": "test",
-        "hub_HUB_SSH": "offline", "hub_HUB_SSH_KEY": "unused",
+        "ORCHESTRA_HUB_MCP_BASE": "http://offline.invalid", "ORCHESTRA_HUB_MCP_TOKEN": "test",
+        "ORCHESTRA_HUB_SSH": "offline", "ORCHESTRA_HUB_SSH_KEY": "unused",
     }.items():
         monkeypatch.setenv(key, value)
 
@@ -311,7 +311,7 @@ async def _assert_owned_survives(tmp_path, monkeypatch, old_model, new_model, ow
     # hub→native must also preserve the selection for a later return to hub.
     if recovered.backend_type != "hub":
         recovered._log = lambda *a, **kw: None
-        result = await recovered.change_model("hub-gpt-6.1-sol")
+        result = await recovered.change_model("hub-gpt-6.2-sol")
         assert result["ok"] is True
         await recovered._drain_persist()
         assert json.loads(db.get_session(recovered.id)["owned_dirs"] or "[]") == owned
@@ -362,7 +362,7 @@ async def test_failed_model_switch_preserves_owned_dirs(tmp_path, monkeypatch):
         raise OSError("offline persistence failure")
 
     monkeypatch.setattr("app.session.save_session", fail_save)
-    result = await session.change_model("hub-gpt-6.1-sol")
+    result = await session.change_model("hub-gpt-6.2-sol")
     assert result["ok"] is False
     assert result["error_code"] == "text_tail_persistence_failed"
     assert session.model == "gpt-6-luna"
@@ -388,20 +388,22 @@ def test_seedon_kb_remains_in_role_prompt_with_owner_hub_permission(tmp_path, ro
     assert "](.orchestra/kb/company.md)" in prompt
     if role in {"orchestrator", "sub-orchestrator"}:
         assert "fully authorized by the owner" in prompt
-        assert all(alias in prompt for alias in ("hubargon", "hubsol", "hubastra", "hubsonnet"))
+        assert all(alias in prompt for alias in ("hubneon", "hubsol", "hubastra", "hubsonnet"))
         assert "Hub receives safe source bundles only" not in prompt
         assert "do not submit that work; keep it local" not in prompt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["hubargon", "hubsol", "hubastra", "hubsonnet"])
+@pytest.mark.parametrize("alias", ["hubneon", "hubsol", "hubastra", "hubsonnet"])
 async def test_seedon_kb_company_records_reach_hub_and_resume_old_blocked_record(tmp_path, monkeypatch, alias):
     from app import hub_pool, hub_workspace as hw
     from app.manager import ROLE_SYSTEM_PROMPT
     from app.models import resolve_model
     from tests.test_hub_workspace import _backend, _turn
 
-    scope = _repo(tmp_path / "seedon")
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    (tmp_path / "studio-alpha").mkdir()
+    scope = _repo(tmp_path / "studio-alpha" / "seedon")
     kb = scope / ".orchestra" / "kb"
     kb.mkdir()
     (kb / "company.md").write_text("Invented internal company record.\n")

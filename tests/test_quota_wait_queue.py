@@ -368,7 +368,7 @@ async def test_initial_task_waits_for_the_gate_and_precedes_direct_messages(env)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["initial", "direct"])
 @pytest.mark.parametrize("new_model,admitted", [
-    ("hubsol", True), ("hubastra", True), ("hubargon", True),
+    ("hubsol", True), ("hubastra", True), ("hubneon", True),
     ("hubsonnet", False), ("hubopus", False),
 ])
 async def test_model_change_rechecks_held_delivery_with_new_route_policy(
@@ -385,6 +385,7 @@ async def test_model_change_rechecks_held_delivery_with_new_route_policy(
     from app.routes import sessions as session_routes
     from app.session import AgentSession
 
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", SCOPE.lstrip("/"))
     worker = AgentSession(
         id=TARGET_ID, name=TARGET_NAME, scope=SCOPE, cwd="/tmp",
         model=resolve_model("hubsol" if new_model == "hubastra" else "hubastra"),

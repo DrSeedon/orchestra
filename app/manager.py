@@ -460,6 +460,10 @@ def _make_mcp_config(name: str, scope: str, role: str = "worker",
         # (держатель тест-лока), обязано опираться на него, а не на имя (#82).
         "ORCHESTRA_SESSION_ID": session_id,
     }
+    # Match the server's admission checks without passing any Hub credentials.
+    for key in ("ORCHESTRA_STUDIO_PATH_TOKENS", "ORCHESTRA_HUB_PROJECTS_FILE"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
     from app.mcp_proof import PROOF_ENV, issue_mcp_proof
 
     proof = issue_mcp_proof(session_id)
@@ -1610,7 +1614,7 @@ class SessionManager:
             return False
         from app import hub_workspace as hw
         from app.backend_hub import hub_configured
-        from app.hub_client import hubClient, hubError
+        from app.hub_client import HubClient, HubError
         from app.db import SessionArchiveConflict, bg_get_jobs
 
         async with self.get_session_lock(session_id):
@@ -1661,7 +1665,7 @@ class SessionManager:
                 problem = hub_configured()
                 if problem:
                     raise hw.HubWorkspaceError(problem)
-                client = hubClient.from_env()
+                client = HubClient.from_env()
                 missing = False
                 async with client:
                     try:
@@ -1672,7 +1676,7 @@ class SessionManager:
                             "limit": 1,
                             "runLimit": 1,
                         })
-                    except hubError as exc:
+                    except HubError as exc:
                         if (exc.remote_code == "thread_not_found"
                                 and exc.remote_resource_id == state.thread_id):
                             missing = True

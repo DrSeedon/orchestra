@@ -44,7 +44,7 @@ def _isolate_hub_env(monkeypatch):
     # The merge gate inherits the service environment. A direct relay URL would
     # bypass the fake SSH transport even when the test supplies a fake HubSsh.
     for key in list(os.environ):
-        if key.startswith(("hub_", "ORCHESTRA_HUB_", "HUB_RELAY")):
+        if key.startswith(("ORCHESTRA_HUB_", "HUB_RELAY")):
             monkeypatch.delenv(key, raising=False)
 
 
@@ -122,8 +122,8 @@ def test_garbage_from_hub_is_unavailable(monkeypatch):
 def test_not_configured(monkeypatch):
     _patch_hub(monkeypatch, None)
     monkeypatch.setattr(_FakeHub, "from_env", classmethod(lambda cls: None))
-    monkeypatch.delenv("hub_HUB_SSH", raising=False)
-    monkeypatch.delenv("hub_HUB_SSH_KEY", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_SSH", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_SSH_KEY", raising=False)
     pool = asyncio.run(hub_pool.get_hub_pool())
     assert pool["available"] is False and pool["reason"] == "not_configured"
 
@@ -167,7 +167,7 @@ def test_both_windows_must_be_below_the_threshold(monkeypatch, five, weekly, usa
 
 @pytest.mark.parametrize("value,usable", [(79.99, 1), (80, 0), (80.01, 0)])
 def test_configured_threshold_boundary(monkeypatch, value, usable):
-    monkeypatch.setenv("hub_HUB_POOL_THRESHOLD_PCT", "80")
+    monkeypatch.setenv("ORCHESTRA_HUB_POOL_THRESHOLD_PCT", "80")
     _pool(monkeypatch, [_account(value, value)], [])
     summary = asyncio.run(hub_pool.get_hub_pool())["providers"]["claude"]
     assert summary["usable"] == usable and summary["threshold_pct"] == 80
@@ -266,7 +266,7 @@ async def test_codex_and_grok_weekly_only_real_relay_shape_is_usable(monkeypatch
     ([20, 80], 0, 0), ([20, 30], 1, 0), ([], 0, 1), ([None], 0, 1),
 ])
 def test_every_reported_window_counts_without_requiring_window_kinds(monkeypatch, values, usable, unknown):
-    monkeypatch.setenv("hub_HUB_POOL_THRESHOLD_PCT", "80")
+    monkeypatch.setenv("ORCHESTRA_HUB_POOL_THRESHOLD_PCT", "80")
     _pool(monkeypatch, [], [_account(windows=[{"used_pct": value} for value in values])])
     codex = asyncio.run(hub_pool.get_hub_pool())["providers"]["codex"]
     assert codex["usable"] == usable and codex["unknown"] == unknown
@@ -296,8 +296,8 @@ async def test_shared_capacity_fixture_prevents_live_relay_even_when_configured(
     def forbidden(cls):
         raise AssertionError("tests must not construct the live hub relay transport")
 
-    monkeypatch.setenv("hub_HUB_SSH", "test.invalid")
-    monkeypatch.setenv("hub_HUB_SSH_KEY", "fixture-only")
+    monkeypatch.setenv("ORCHESTRA_HUB_SSH", "test.invalid")
+    monkeypatch.setenv("ORCHESTRA_HUB_SSH_KEY", "fixture-only")
     monkeypatch.setattr(hub_pool.HubSsh, "from_env", classmethod(forbidden))
     pool = await hub_pool.get_hub_pool(force=True)
     assert pool["available"] is True

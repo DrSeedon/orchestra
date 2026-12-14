@@ -446,7 +446,7 @@ def test_hub_and_personal_denials_are_independent(acct):
     pinned = str(acct.root / "projects" / "alpha")
     acct.write({ACCOUNT: acct.cfg()}, policies={pinned: {"deny_hub": True}})
     assert models.scope_policy_refusal(PERSONAL, pinned) is None
-    assert "denies hub Hub" in models.scope_policy_refusal(HUB_NEON, pinned)
+    assert "denies Relay Hub" in models.scope_policy_refusal(HUB_NEON, pinned)
     assert models.scope_policy_refusal(ACCOUNT_MEDIUM, pinned) is None
     acct.write({ACCOUNT: acct.cfg()}, policies={pinned: {"deny_personal": True}})
     assert "denies personal" in models.scope_policy_refusal(PERSONAL, pinned)

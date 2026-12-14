@@ -110,7 +110,7 @@ def test_codex_uses_relay_routing_and_private_mcp_config(tmp_path, monkeypatch):
 def test_claude_relay_opts_use_isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path))
-    monkeypatch.setenv("hub_RELAY_BASE", "http://127.0.0.1:18180/")
+    monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://127.0.0.1:18180/")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "local"))
     backend = ClaudeBackend("hub-claude-opus-5-5", str(tmp_path), is_orchestrator=True)
     opts = backend._make_client().options
@@ -149,7 +149,7 @@ async def test_hub_admission_is_still_pool_owned(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_local_transport_never_executes_home_scrub(monkeypatch, tmp_path):
-    monkeypatch.setenv("hub_HUB_LOCAL", "1")
+    monkeypatch.setenv("ORCHESTRA_HUB_LOCAL", "1")
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))
     mock = AsyncMock(side_effect=AssertionError("local trace scrub must not run a shell"))
     monkeypatch.setattr(HubSsh, "run", mock)
@@ -234,7 +234,7 @@ def test_analytics_provider_is_hub_even_for_native_runtime():
 async def test_direct_pool_defaults_to_loopback_relay(monkeypatch):
     from app import hub_pool
 
-    monkeypatch.delenv("hub_RELAY_BASE", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_RELAY_BASE", raising=False)
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "grok")
     fetch = AsyncMock(return_value={"available": True})
     monkeypatch.setattr(hub_pool, "_fetch_relay_limits_http", fetch)
@@ -341,7 +341,7 @@ async def test_antigravity_relay_isolated_from_personal_auth_and_external_mux(tm
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "antigravity")
     monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "1")
     monkeypatch.setenv("T3_VPS_ROOT", str(root))
-    monkeypatch.setenv("hub_RELAY_BASE", "http://127.0.0.1:18180")
+    monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://127.0.0.1:18180")
     monkeypatch.setenv("T3_VPS_AGY_PROXY_PORT", "18186")
     monkeypatch.setenv("HTTPS_PROXY", "http://198.51.100.10:9999")
     monkeypatch.setenv("GOOGLE_API_KEY", "should-be-stripped")
@@ -423,7 +423,7 @@ async def test_antigravity_relay_par_server_fallback_uses_gateway_auth(tmp_path,
 
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "antigravity")
     monkeypatch.setenv("T3_VPS_ROOT", str(root))
-    monkeypatch.setenv("hub_RELAY_BASE", "http://127.0.0.1:18180")
+    monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://127.0.0.1:18180")
     monkeypatch.setattr(backend_antigravity, "ANTIGRAVITY_AUTH_HOME", tmp_path / "personal-auth")
     monkeypatch.setattr(antigravity_acp, "_owners", {})
     monkeypatch.setattr("app.antigravity_acp.os.killpg", lambda *_: None)
@@ -456,7 +456,7 @@ async def test_antigravity_relay_par_server_fallback_uses_gateway_auth(tmp_path,
 
 @pytest.mark.asyncio
 async def test_antigravity_direct_pool_and_spawn_do_not_require_t3(monkeypatch):
-    monkeypatch.delenv("hub_RELAY_BASE", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_RELAY_BASE", raising=False)
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "antigravity")
     fetch = AsyncMock(return_value={"available": True})
     monkeypatch.setattr(hub_pool, "_fetch_relay_limits_http", fetch)
@@ -501,11 +501,11 @@ async def test_orchestrator_hub_model_requires_direct_relay_enabled(
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
     with pytest.raises(ValueError, match=models.HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE):
         await mgr.create_session(
-            name="hub-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
+            name="studio-alpha-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
             model=alias, is_orchestrator=True, role="orchestrator",
         )
     orch = AgentSession(
-        id="orch-1", name="hub-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
+        id="orch-1", name="studio-alpha-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
         model="claude-sonnet-5-5[1m]", role="orchestrator", is_orchestrator=True,
         backend_type="claude",
     )
@@ -517,7 +517,7 @@ async def test_orchestrator_hub_model_requires_direct_relay_enabled(
     # Flag enabled for this provider -> orchestrator assignment succeeds with native backend & MCP.
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", provider)
     created = await mgr.create_session(
-        name="hub-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
+        name="studio-alpha-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
         model=alias, is_orchestrator=True, role="orchestrator",
     )
     assert created.model == model_id
@@ -560,11 +560,11 @@ async def test_hub_image_uses_relay_codex_home_instead_of_foreign_codex_home(tmp
     monkeypatch.setenv("CODEX_HOME", str(foreign_codex))
     monkeypatch.setattr(hi, "RECOVERY_DIR", tmp_path / "recovery")
     if mode == "local":
-        monkeypatch.setenv("hub_HUB_LOCAL", "1")
+        monkeypatch.setenv("ORCHESTRA_HUB_LOCAL", "1")
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
         ssh = hw.HubSsh("local", "", str(tmp_path))
     else:
-        monkeypatch.delenv("hub_HUB_LOCAL", raising=False)
+        monkeypatch.delenv("ORCHESTRA_HUB_LOCAL", raising=False)
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "codex")
 
         class _RecordingSsh:

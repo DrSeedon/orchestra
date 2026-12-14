@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import hub_workspace as hw
-from app.hub_client import hubClient
+from app.hub_client import HubClient
 
 
 def owners(db_path: Path) -> list[dict]:
@@ -80,7 +80,7 @@ async def run(args) -> None:
     remote_root = await ssh.root()
     states = [hw.WorkspaceState.load(p.stem) for p in hw.STATE_DIR.glob("hub-*.json")]
     states = [state for state in states if state]
-    async with hubClient.from_env() as mc:
+    async with HubClient.from_env() as mc:
         projects = await list_projects(mc)
         plan = plan_cleanup(owners(args.db), states, projects, remote_root)
         report = {"projects_before": len([p for p in projects if hw._WS_ID.fullmatch(p.get("title", ""))]),

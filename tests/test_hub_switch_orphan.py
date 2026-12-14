@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from app import backend_hub as hub, hub_workspace as hw
-from app.hub_client import hubError
+from app.hub_client import HubError
 
 
 class FakeSsh:
@@ -74,7 +74,7 @@ class FakeMc:
                     "nextCursor": None}
         elif name == "t3_thread_read":
             if args["threadId"] not in self.threads:
-                raise hubError("thread_not_found")
+                raise HubError("thread_not_found")
             return {"items": []}
         elif name == "t3_thread_wait":
             return {"status": "interrupted", "timedOut": False}
@@ -100,7 +100,7 @@ class _WorkspaceCase(unittest.IsolatedAsyncioTestCase):
         self.mc = FakeMc()
         self.patch(hw, "STATE_DIR", self.root / "records")
         self.patch(hw.HubSsh, "from_env", Mock(return_value=self.ssh))
-        self.patch(hub.hubClient, "from_env", Mock(return_value=self.mc))
+        self.patch(hub.HubClient, "from_env", Mock(return_value=self.mc))
         self.patch(hub, "hub_configured", Mock(return_value=None))
 
     def patch(self, target, name, value):
@@ -135,7 +135,7 @@ class _WorkspaceCase(unittest.IsolatedAsyncioTestCase):
     async def new_turn(self):
         from app import hub_pool
 
-        backend = hub.HubBackend("hub-gpt-6.1-sol", str(self.worktree), paths=["owned"])
+        backend = hub.HubBackend("hub-gpt-6.2-sol", str(self.worktree), paths=["owned"])
         backend._ssh, backend._mc = self.ssh, self.mc
         self.patch(hub_pool, "require_hub_capacity", AsyncMock(return_value=None))
         # The quota policy is outside this test; the trimmed hub lacks python-dotenv.
@@ -264,7 +264,7 @@ class HubWorkspaceLifecycleTests(_WorkspaceCase):
         backend = hub.HubBackend("hub-claude-opus-5-5", str(self.worktree))
         backend._state, backend._mc, backend._ssh = state, self.mc, self.ssh
         self.patch(hub_pool, "require_hub_capacity", AsyncMock(return_value=None))
-        await backend.retarget_model("hub-gpt-6.1-sol")
+        await backend.retarget_model("hub-gpt-6.2-sol")
         self.assertEqual(backend.session_id, state.ws_id)
         self.assert_kept(state)
         self.assertFalse(any(name == "t3_project_delete" for name, _ in self.mc.calls))
@@ -278,14 +278,14 @@ class HubSessionSwitchTests(_WorkspaceCase):
 
         session = module.AgentSession(id="worker", name="worker", scope=str(self.worktree),
                                       cwd=str(self.worktree), worktree_path=str(self.worktree),
-                                      model="hub-gpt-6.1-sol", backend_type="hub", session_id=self.old.ws_id)
+                                      model="hub-gpt-6.2-sol", backend_type="hub", session_id=self.old.ws_id)
         session._build_runtime_handoff = AsyncMock(return_value="recent chat")
         session._drain_persist = AsyncMock()
         session._disconnect_backend = AsyncMock()
         session._cancel_precompact_timer = Mock()
         session._log = Mock()
         self.patch(module, "save_session", Mock(side_effect=save_error))
-        result = await session._change_runtime_chat_locked("gpt-6.1-sol", session.model, "hub")
+        result = await session._change_runtime_chat_locked("gpt-6.2-sol", session.model, "hub")
         return session, result
 
     async def test_hub_to_local_archives_after_persisted_switch(self):
@@ -306,7 +306,7 @@ class HubSessionSwitchTests(_WorkspaceCase):
 
     async def test_cleanup_failure_is_logged_without_rejecting_runtime_switch(self):
         self.old = self.workspace("a")
-        self.patch(self.mc, "tool_call", AsyncMock(side_effect=hubError("archive transport failed")))
+        self.patch(self.mc, "tool_call", AsyncMock(side_effect=HubError("archive transport failed")))
         with self.assertLogs("app.session", level="WARNING") as logged:
             session, result = await self.switch_runtime()
         self.assertTrue(result["ok"])
@@ -331,7 +331,7 @@ class HubSessionSwitchTests(_WorkspaceCase):
         session = module.AgentSession(
             id="worker", name="worker", scope=str(self.worktree),
             cwd=str(self.worktree), worktree_path=str(self.worktree),
-            model="hub-gpt-6.1-sol", backend_type="hub", session_id=self.old.ws_id)
+            model="hub-gpt-6.2-sol", backend_type="hub", session_id=self.old.ws_id)
         previous_history = [{"session_id": "previous-fixture", "runtime": "codex"}]
         session.session_id_history = list(previous_history)
         session._build_runtime_handoff = AsyncMock(return_value="invented recent chat")
@@ -342,10 +342,10 @@ class HubSessionSwitchTests(_WorkspaceCase):
         session._persist = Mock()
         saved = self.patch(module, "save_session", Mock())
         self.patch(hub_pool, "require_hub_capacity", AsyncMock(return_value=None))
-        result = await session.change_model("gpt-6.1-sol")
+        result = await session.change_model("gpt-6.2-sol")
         self.assertTrue(result["ok"])
         self.assertEqual((session.model, session.backend_type, session.session_id),
-                         ("gpt-6.1-sol", "codex", ""))
+                         ("gpt-6.2-sol", "codex", ""))
         snapshot = saved.call_args.args[0]
         persisted_history = json.loads(snapshot["session_id_history"])
         self.assertEqual(persisted_history[:-1], previous_history)

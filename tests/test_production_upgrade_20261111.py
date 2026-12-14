@@ -26,18 +26,24 @@ def isolated_db(tmp_path, monkeypatch):
 @pytest.mark.parametrize("scope", ["orchestra", "seedon", "katya-work", "University",
                                    "VPN-Service", "kesha-tg-bot", "comfy-image-pipeline",
                                    "cog-second-brain", "Claude-Code-Game-Master", "dnd-game-master",
-                                   "not-studio", "studio-personal"])
+                                   "not-studio-alpha", "studio-alpha-personal"])
 @pytest.mark.parametrize("model", ["hubopus", "hubsonnet", "claude-opus-5-5", "agy-opus"])
 def test_claude_project_gate(scope, model, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
-    monkeypatch.delenv("ORCHESTRA_studio_PATH_TOKENS", raising=False)
-    models.ensure_project_model_allowed(model, "/home/kesha/" + scope)
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    if model == "hubsonnet":
+        with pytest.raises(ValueError, match="designated studio project"):
+            models.ensure_project_model_allowed(model, "/home/kesha/" + scope)
+    else:
+        models.ensure_project_model_allowed(model, "/home/kesha/" + scope)
     models.ensure_project_model_allowed("hubsol", "/home/kesha/" + scope)
 
 
-@pytest.mark.parametrize("project", ["hub", "studio"])
+@pytest.mark.parametrize("project", ["studio-beta", "studio-alpha"])
 def test_studio_allowed(project, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha, studio-beta")
+    models.ensure_project_model_allowed("hubsonnet", "/projects/" + project)
     models.ensure_project_model_allowed("hubopus", "/projects/" + project)
 
 
@@ -45,7 +51,7 @@ def test_gate_override_and_astra(monkeypatch):
     monkeypatch.setenv("ORCHESTRA_ALLOW_CLAUDE_ALL", "1")
     models.ensure_project_model_allowed("hubopus", "/projects/orchestra")
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL")
-    monkeypatch.setenv("ORCHESTRA_studio_PATH_TOKENS", "custom-company")
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "custom-company")
     models.ensure_project_model_allowed("hubsonnet", "/projects/custom-company")
     assert models.resolve_model("hubastra") == "hub-gpt-6.3-astra"
     models.ensure_hub_worker_allowed("hubastra", scope="/projects/orchestra")

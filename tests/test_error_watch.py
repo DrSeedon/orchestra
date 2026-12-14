@@ -319,7 +319,7 @@ def test_threshold_and_quota_noise_classification():
 ])
 @pytest.mark.parametrize("delay", [1, 2, 4, 8, "<N>"])
 def test_hub_watch_intermediate_retry_is_noise(call, cause, delay):
-    message = f"hub {call} failed; retrying in {delay}s: hub MCP request failed: {cause}"
+    message = f"hub {call} failed; retrying in {delay}s: Hub MCP request failed: {cause}"
     assert watch.classify_noise(message) == "hub watch read retry"
     assert watch.classify_noise(watch.normalize_signature(message)) == "hub watch read retry"
     logged = "WARNING:app.backend_hub:" + message
@@ -331,7 +331,7 @@ def test_hub_watch_intermediate_retry_is_noise(call, cause, delay):
 ])
 @pytest.mark.parametrize("prefix", ["", "Hub worker turn failed: "])
 def test_hub_watch_final_exception_stays_actionable(cause, prefix):
-    message = prefix + "hub MCP request failed: " + cause
+    message = prefix + "Hub MCP request failed: " + cause
     assert watch.classify_noise(message) is None
     assert watch.classify_noise(watch.normalize_signature(message)) is None
 
@@ -339,10 +339,10 @@ def test_hub_watch_final_exception_stays_actionable(cause, prefix):
 @pytest.mark.parametrize("message", [
     "hub watch request exceeded 60 seconds",
     "Hub worker turn failed: hub watch request exceeded 60 seconds",
-    "hub t3_thread_wait failed: hub MCP request failed: ReadTimeout",
-    "hub t3_thread_read failed: hub MCP request failed: ReadTimeout",
-    "hub t3_thread_send failed; retrying in 1s: hub MCP request failed: ReadTimeout",
-    "hub t3_thread_launch failed; retrying in 1s: hub MCP request failed: ReadTimeout",
+    "hub t3_thread_wait failed: Hub MCP request failed: ReadTimeout",
+    "hub t3_thread_read failed: Hub MCP request failed: ReadTimeout",
+    "hub t3_thread_send failed; retrying in 1s: Hub MCP request failed: ReadTimeout",
+    "hub t3_thread_launch failed; retrying in 1s: Hub MCP request failed: ReadTimeout",
 ])
 def test_hub_watch_failures_outside_read_retry_stay_actionable(message):
     assert watch.classify_noise(message) is None
@@ -350,8 +350,8 @@ def test_hub_watch_failures_outside_read_retry_stay_actionable(message):
 
 
 def test_hub_watch_retries_do_not_hide_final_failure():
-    retry = "WARNING:app.backend_hub:hub t3_thread_wait failed; retrying in 8s: hub MCP request failed: ReadTimeout"
-    final = "Hub worker turn failed: hub MCP request failed: ReadTimeout"
+    retry = "WARNING:app.backend_hub:hub t3_thread_wait failed; retrying in 8s: Hub MCP request failed: ReadTimeout"
+    final = "Hub worker turn failed: Hub MCP request failed: ReadTimeout"
     events = [_event(retry, i) for i in range(3)]
     events += [_event(final, i, source="logs") for i in range(3)]
     candidates, noise = watch.aggregate(events, datetime.now(timezone.utc), threshold=3)
@@ -1383,8 +1383,8 @@ def test_hub_turn_failure_signatures_preserve_error_class_and_http_status():
     causes = [
         ("ReadError('connection reset')", "ReadError"),
         ("httpx.RemoteProtocolError: peer disconnected", "RemoteProtocolError"),
-        ("hub MCP returned HTTP 400 for request 123", "HTTP 400"),
-        ("hub MCP returned HTTP 503 for request 456", "HTTP 503"),
+        ("Hub MCP returned HTTP 400 for request 123", "HTTP 400"),
+        ("Hub MCP returned HTTP 503 for request 456", "HTTP 503"),
         ("hub thread ended with status failed (thread 789)", "hub thread ended with status failed"),
     ]
     signatures = []
@@ -1404,8 +1404,8 @@ def test_hub_turn_failure_signatures_drop_volatile_details():
             "httpx.ReadError: request 456 /srv/work/b fedcba9876543210",
         ),
         (
-            "hub MCP returned HTTP 400: request 123 /home/worker/a",
-            "hub MCP returned HTTP 400: thread 456 /srv/work/b",
+            "Hub MCP returned HTTP 400: request 123 /home/worker/a",
+            "Hub MCP returned HTTP 400: thread 456 /srv/work/b",
         ),
         (
             "hub thread ended with status failed: id=123 /home/worker/a",

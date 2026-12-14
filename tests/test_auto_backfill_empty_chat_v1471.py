@@ -240,13 +240,13 @@ def _wait_snapshot_ready(page: Page, expected_agent: str) -> None:
 
 @pytest.mark.browser
 def test_tool_heavy_tail_auto_backfills_and_renders_visible_messages(dashboard_browser: Browser):
-    """Exact reproduction of hub-orchestrator: 250 tool/thinking rows at tail, 5 text rows before them."""
-    scope = "/proj/hub"
+    """Exact reproduction of studio-alpha-orchestrator: 250 tool/thinking rows at tail, 5 text rows before them."""
+    scope = "/proj/studio-alpha"
     # Session A: has older history before the 5 visible messages -> hasMore should be True (#load-more-btn visible).
     # ids 1..50 (older tools) + ids 51..55 (5 visible text/user messages) + ids 56..305 (250 tool/thinking rows)
     rows_with_older = (
         _make_tool_tail_rows("mc-a", 1, 50)
-        + _make_conversation_rows("mc-a", 51, 5, prefix="hubMsg")
+        + _make_conversation_rows("mc-a", 51, 5, prefix="StudioMsg")
         + _make_tool_tail_rows("mc-a", 56, 250)
     )
     # Session B: starts right at id 1 (5 visible text/user messages + 250 tool/thinking rows, no older history).
@@ -258,25 +258,25 @@ def test_tool_heavy_tail_auto_backfills_and_renders_visible_messages(dashboard_b
     page, state, _console_errors, page_errors = _open_v1471_harness(
         dashboard_browser,
         orchestrators=[
-            {"name": "hub-orchestrator", "scope": scope, "status": "running", "model": "hub-gemini-4-neon"},
+            {"name": "studio-alpha-orchestrator", "scope": scope, "status": "running", "model": "hub-gemini-4-neon"},
         ],
         sessions_by_scope={
             scope: [
-                {"name": "hub-orchestrator", "status": "running", "model": "hub-gemini-4-neon", "is_orchestrator": True},
+                {"name": "studio-alpha-orchestrator", "status": "running", "model": "hub-gemini-4-neon", "is_orchestrator": True},
                 {"name": "worker-start", "status": "running", "model": "hub-gemini-4-neon", "is_orchestrator": False},
             ],
         },
         logs_by_key={
-            (scope, "hub-orchestrator"): rows_with_older,
+            (scope, "studio-alpha-orchestrator"): rows_with_older,
             (scope, "worker-start"): rows_at_start,
         },
     )
     try:
-        _wait_snapshot_ready(page, "hub-orchestrator")
+        _wait_snapshot_ready(page, "studio-alpha-orchestrator")
 
         # Initial page (limit=100: ids 206..305) has 0 visible text -> 1 backfill page (before_id=206, limit=200: ids 6..205)
         # finds all 5 visible messages (ids 51..55) and stops immediately!
-        mc_reqs = [r for r in state["log_requests"] if r["agent"] == "hub-orchestrator"]
+        mc_reqs = [r for r in state["log_requests"] if r["agent"] == "studio-alpha-orchestrator"]
         assert len(mc_reqs) == 2, mc_reqs
         assert mc_reqs[0]["limit"] == 100
         assert mc_reqs[1]["before_id"] == 206
@@ -285,11 +285,11 @@ def test_tool_heavy_tail_auto_backfills_and_renders_visible_messages(dashboard_b
 
         # All 5 conversation messages AND both collapsed activity groups (ids 6..50 before & ids 56..305 after) are rendered!
         for msg_id in range(51, 56):
-            expect(page.locator("#chat")).to_contain_text(f"hubMsg #{msg_id}")
+            expect(page.locator("#chat")).to_contain_text(f"StudioMsg #{msg_id}")
         expect(page.locator("#chat > .t3-activity-group")).to_have_count(2)
         # Because ids 1..5 still exist before id 6 (full 200-row backfill page), #load-more-btn MUST be visible!
         expect(page.locator("#load-more-btn")).to_be_visible()
-        first_id = page.evaluate("() => chatLogs['hub-orchestrator']?.firstId")
+        first_id = page.evaluate("() => chatLogs['studio-alpha-orchestrator']?.firstId")
         assert first_id == 6
 
         # Clicking #load-more-btn fetches strictly before the auto-backfilled window (before_id=6).
@@ -298,7 +298,7 @@ def test_tool_heavy_tail_auto_backfills_and_renders_visible_messages(dashboard_b
             "() => !document.querySelector('#load-more-btn')",
             timeout=5000,
         )
-        mc_reqs_after = [r for r in state["log_requests"] if r["agent"] == "hub-orchestrator"]
+        mc_reqs_after = [r for r in state["log_requests"] if r["agent"] == "studio-alpha-orchestrator"]
         assert len(mc_reqs_after) == 3
         assert mc_reqs_after[2]["before_id"] == 6
 

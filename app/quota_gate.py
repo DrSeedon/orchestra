@@ -1290,7 +1290,7 @@ def evaluate_worker_admission(
             )
     if runtime in ("grok", "harness", "hub", "claude", "antigravity", "codex") and bucket is None:
         label = {
-            "grok": "Grok", "hub": "hub Hub", "claude": "Isolated Claude profile",
+            "grok": "Grok", "hub": "Relay Hub", "claude": "Isolated Claude profile",
             "antigravity": "Isolated Antigravity account", "codex": "Isolated Codex account",
         }.get(runtime, "OpenRouter")
         return QuotaDecision(

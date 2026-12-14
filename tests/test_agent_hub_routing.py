@@ -7,7 +7,7 @@ from app import models
 from scripts import wf_adapters
 
 NATIVE = [spec.id for spec in models.SELECTABLE_MODEL_SPECS if spec.runtime not in ('hub', 'codex', 'antigravity') or spec.id in models.MANUAL_ONLY_MODEL_IDS or (spec.runtime == 'antigravity' and spec.id not in models.ANTIGRAVITY_G1_AGENT_MODELS)]
-HUB = ['hubsol', 'hubastra', 'hubargon', 'hubsonnet']
+HUB = ['hubsol', 'hubastra', 'hubneon', 'hubsonnet']
 
 
 @pytest.fixture
@@ -23,13 +23,15 @@ def admission(monkeypatch):
 
 @pytest.mark.parametrize('model', NATIVE)
 def test_native_agent_admission_refuses_even_with_enabled_catalog_flags(admission, model):
-    with pytest.raises(ValueError, match=models.AGENT_HUB_ROUTE_RULE):
+    rule = models.HUB_SOL_ONLY_RULE if model.startswith("hub-") else models.AGENT_HUB_ROUTE_RULE
+    with pytest.raises(ValueError, match=rule):
         models.ensure_spawn_allowed(model)
 
 
 @pytest.mark.parametrize('alias', HUB)
-def test_hub_agent_routes_are_permitted(admission, alias):
-    models.ensure_spawn_allowed(models.resolve_model(alias))
+def test_hub_agent_routes_are_permitted(admission, alias, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    models.ensure_spawn_allowed(models.resolve_model(alias), scope="/studio-alpha" if alias == "hubsonnet" else "")
 
 
 @pytest.mark.parametrize('model', NATIVE)
@@ -50,7 +52,11 @@ def test_legacy_route_lookup_survives_but_new_agent_use_refuses(admission):
 @pytest.mark.parametrize('alias', ['sonnet', 'opus', 'haiku'])
 def test_opt_in_credit_admission_remains_available(admission, alias):
     model = models.resolve_model(alias)
-    models.ensure_spawn_allowed(model, billing='api_credit')
+    if alias == "haiku":
+        with pytest.raises(ValueError, match="disabled for agents"):
+            models.ensure_spawn_allowed(model, billing="api_credit")
+    else:
+        models.ensure_spawn_allowed(model, billing="api_credit")
     admission[model]['agents'] = False
     with pytest.raises(ValueError, match='disabled for agents'):
         models.ensure_spawn_allowed(model, billing='api_credit')
@@ -114,8 +120,9 @@ async def test_hub_change_dispatches_and_preserves_reason_metadata(admission, mo
     worker.change_model.return_value = {'ok': True, 'changed': False}
     monkeypatch.setattr(sessions.manager, 'ensure_loaded', AsyncMock(return_value=worker))
     reason = 'A small creative scene'
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     result = await sessions.change_model('worker', {
-        'model': alias, 'via': 'mcp', 'model_reason': reason,
+        'model': alias, 'via': 'mcp', 'model_reason': reason, 'scope': '/studio-alpha',
     })
     assert result['ok']
     worker.change_model.assert_awaited_once_with(models.resolve_model(alias), model_reason=reason)

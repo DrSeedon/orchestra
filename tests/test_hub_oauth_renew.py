@@ -85,9 +85,9 @@ def test_expiration_skip_does_not_touch_hub(tmp_path, monkeypatch, capsys):
 
 
 def set_hub_env(monkeypatch, token_path):
-    for name, value in {"hub_HUB_SSH": "u@h", "hub_HUB_SSH_KEY": "/k",
-                        "hub_HUB_BASE_DIR": "/d", "hub_MCP_BASE": "http://127.0.0.1:1234",
-                        "hub_MCP_TOKEN_FILE": str(token_path)}.items():
+    for name, value in {"ORCHESTRA_HUB_SSH": "u@h", "ORCHESTRA_HUB_SSH_KEY": "/k",
+                        "ORCHESTRA_HUB_BASE_DIR": "/d", "ORCHESTRA_HUB_MCP_BASE": "http://127.0.0.1:1234",
+                        "ORCHESTRA_HUB_MCP_TOKEN_FILE": str(token_path)}.items():
         monkeypatch.setenv(name, value)
 
 
@@ -96,8 +96,8 @@ def test_missing_hub_variable_fails_naming_it(tmp_path, monkeypatch):
     from scripts import hub_oauth_renew as renewal
 
     set_hub_env(monkeypatch, tmp_path / "token")
-    monkeypatch.delenv("hub_HUB_BASE_DIR")
-    with pytest.raises(RuntimeError, match="hub_HUB_BASE_DIR"):
+    monkeypatch.delenv("ORCHESTRA_HUB_BASE_DIR")
+    with pytest.raises(RuntimeError, match="ORCHESTRA_HUB_BASE_DIR"):
         renewal.configure(tmp_path / "absent.env")
 
 

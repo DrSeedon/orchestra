@@ -104,7 +104,9 @@ def _never_block_nets() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
 
 
 def _is_safe_to_block(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_studio or addr.is_unspecified:
+    # Group destinations are never individual OAuth hosts (RFC 5771 and RFC 4291).
+    group_range = ipaddress.ip_network("224.0.0.0/4" if addr.version == 4 else "ff00::/8")
+    if addr.is_loopback or addr.is_private or addr.is_link_local or addr in group_range or addr.is_unspecified:
         return False
     for net in _never_block_nets():
         if addr.version == net.version and addr in net:

@@ -263,7 +263,7 @@ async def test_new_worktree_clean_generation_accepts_company_record(repo, tmp_pa
 
 def test_project_option_is_read_only_from_explicit_true(tmp_path, monkeypatch):
     path = tmp_path / "projects.json"
-    monkeypatch.setenv("hub_HUB_PROJECTS_FILE", str(path))
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(path))
     scope = str(tmp_path / "scope")
     for value, expected in ((True, True), ("yes", False), (1, False)):
         path.write_text(json.dumps({scope: {"clean_start": value, "persistent": False}}))

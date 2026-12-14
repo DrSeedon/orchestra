@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from app import backend_hub as hub
-from app.hub_client import hubClient, hubError
+from app.hub_client import HubClient, HubError
 
 
 def _backend():
@@ -21,7 +21,7 @@ def _stream():
 
 
 def _ready_client(transport):
-    client = hubClient("http://mock", "test-watch-token", client=transport)
+    client = HubClient("http://mock", "test-watch-token", client=transport)
     client._initialized = True
     client._session_id = "live-session"
     return client
@@ -88,7 +88,7 @@ async def test_watch_bounds_retries_and_surfaces_last_redacted_error(monkeypatch
         return httpx.Response(503, text=f"failure-{len(calls)} test-watch-token")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        with pytest.raises(hubError) as error:
+        with pytest.raises(HubError) as error:
             _ = [event async for event in _backend()._watch(
                 _ready_client(transport), "thread", "run", _stream())]
     assert len(calls) == 5
@@ -110,7 +110,7 @@ async def test_watch_does_not_retry_non_transient_http_error(monkeypatch, status
         return httpx.Response(status, text="invalid arguments")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        with pytest.raises(hubError, match="invalid arguments"):
+        with pytest.raises(HubError, match="invalid arguments"):
             _ = [event async for event in _backend()._watch(
                 _ready_client(transport), "thread", "run", _stream())]
     assert len(calls) == 1
@@ -202,7 +202,7 @@ async def test_start_never_relaunches_after_uncertain_send(monkeypatch, failure)
     monkeypatch.setattr(backend, "_preamble", lambda: "preamble: ")
     state = SimpleNamespace(thread_id="existing-thread", ws_id="ws", project_id="project", save=Mock())
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        with pytest.raises(hubError):
+        with pytest.raises(HubError):
             await backend._start(_ready_client(transport), state, "do once")
     assert len(calls) == 1
     assert state.thread_id == "existing-thread"
@@ -246,9 +246,9 @@ async def test_explicit_thread_refusal_launches_replacement(monkeypatch, refused
 
 @pytest.mark.parametrize("status", [400, 404, 503])
 def test_session_or_transport_error_is_not_workspace_loss(status):
-    assert not hub._workspace_lost(hubError(
-        f"hub MCP returned HTTP {status}: session not found", retryable=True))
-    assert hub._workspace_lost(hubError("orchestration_error: project not found"))
+    assert not hub._workspace_lost(HubError(
+        f"Hub MCP returned HTTP {status}: session not found", retryable=True))
+    assert hub._workspace_lost(HubError("orchestration_error: project not found"))
 
 
 @pytest.mark.asyncio
@@ -268,7 +268,7 @@ async def test_watch_retry_budget_includes_request_time(monkeypatch):
         await asyncio.Future()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        with pytest.raises(hubError, match="60 seconds"):
+        with pytest.raises(HubError, match="60 seconds"):
             _ = [event async for event in _backend()._watch(
                 _ready_client(transport), "thread", "run", _stream())]
     assert budgets == [60]
@@ -286,7 +286,7 @@ async def test_watch_budget_preserves_last_safe_error(monkeypatch):
         return httpx.Response(503, text="last failure test-watch-token")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        with pytest.raises(hubError, match="503: last failure") as error:
+        with pytest.raises(HubError, match="503: last failure") as error:
             _ = [event async for event in _backend()._watch(
                 _ready_client(transport), "thread", "run", _stream())]
     assert len(calls) == 1
@@ -321,7 +321,7 @@ async def test_initial_launch_is_not_retried(failure):
 
     state = SimpleNamespace(thread_id="", ws_id="ws", project_id="project", save=Mock())
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        with pytest.raises(hubError):
+        with pytest.raises(HubError):
             await _backend()._start(_ready_client(transport), state, "do once")
     assert [body["params"]["name"] for body in calls] == ["t3_thread_launch"]
     state.save.assert_not_called()
@@ -369,7 +369,7 @@ async def test_uncertain_steer_is_not_queued_for_redelivery(failure, tmp_path):
     backend._turn_active = True
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
         backend._mc = _ready_client(transport)
-        with pytest.raises(hubError):
+        with pytest.raises(HubError):
             await backend.send("steer once")
     assert len(calls) == 1
     assert backend._early_steer == []

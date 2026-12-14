@@ -36,8 +36,8 @@ def _sample_orchestrators():
         },
         {
             "id": "orch-2",
-            "name": "hub-orchestrator",
-            "scope": "/home/kesha/projects/hub",
+            "name": "studio-alpha-orchestrator",
+            "scope": "/home/kesha/projects/studio-alpha",
             "status": "running",
             "any_running": True,
             "any_waiting": False,

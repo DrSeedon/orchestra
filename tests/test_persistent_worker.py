@@ -55,7 +55,7 @@ def relay(monkeypatch, isolated_hub_env):
 @pytest.mark.asyncio
 async def test_fresh_active_slot_only_and_base_precedence(monkeypatch, relay):
     await quota_gate.require_persistent_capacity()
-    monkeypatch.setenv("hub_RELAY_BASE", "http://primary.invalid/")
+    monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://primary.invalid/")
     relay.data = limits(70)
     with pytest.raises(PersistentModeError, match="< 70%"):
         await quota_gate.require_persistent_capacity()

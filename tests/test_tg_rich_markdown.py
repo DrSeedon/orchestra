@@ -398,18 +398,18 @@ def test_wide_table_bold_title_with_inline_code_never_leaks_asterisks():
         "| Сценарий | P50 | P95 |\n"
         "| --- | --- | --- |\n"
         "| **304 Not Modified (`20–150 KiB`)** | 277,4 мс | 507,0 мс |\n"
-        "| **Чат с хвостом тулов (`hub`)** | 677,5 мс | 1075,1 мс |\n"
+        "| **Чат с хвостом тулов (`studio-alpha`)** | 677,5 мс | 1075,1 мс |\n"
     )
     rewritten = telegram_rich_fallback(source)
     assert "🔹 **304 Not Modified (`20–150 KiB`)**" in rewritten
-    assert "🔹 **Чат с хвостом тулов (`hub`)**" in rewritten
+    assert "🔹 **Чат с хвостом тулов (`studio-alpha`)**" in rewritten
     assert r"\*\*" not in rewritten
     assert "****" not in rewritten
 
     text, entities = convert(rewritten)
     assert "**" not in text
     assert "🔹 304 Not Modified (20–150 KiB)" in text
-    assert "🔹 Чат с хвостом тулов (hub)" in text
+    assert "🔹 Чат с хвостом тулов (studio-alpha)" in text
     assert {"bold", "code", "italic"} <= {e.type for e in entities}
 
     def _u16_slice(s: str, offset: int, length: int) -> str:
@@ -419,14 +419,14 @@ def test_wide_table_bold_title_with_inline_code_never_leaks_asterisks():
     bold_slices = [_u16_slice(text, e.offset, e.length) for e in entities if e.type == "bold"]
     code_slices = [_u16_slice(text, e.offset, e.length) for e in entities if e.type == "code"]
     assert "304 Not Modified (20–150 KiB)" in bold_slices
-    assert "Чат с хвостом тулов (hub)" in bold_slices
+    assert "Чат с хвостом тулов (studio-alpha)" in bold_slices
     assert "20–150 KiB" in code_slices
-    assert "hub" in code_slices
+    assert "studio-alpha" in code_slices
 
     mdv2 = markdownify(rewritten)
     assert r"\*\*" not in mdv2
     assert "🔹 *304 Not Modified \\(`20–150 KiB`\\)*" in mdv2
-    assert "🔹 *Чат с хвостом тулов \\(`hub`\\)*" in mdv2
+    assert "🔹 *Чат с хвостом тулов \\(`studio-alpha`\\)*" in mdv2
 
 
 @pytest.mark.parametrize(

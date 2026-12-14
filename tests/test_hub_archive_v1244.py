@@ -11,7 +11,7 @@ import pytest
 
 from app import backend_hub as hub, hub_workspace as hw
 from app.events import MessageProvenance
-from app.hub_client import hubError
+from app.hub_client import HubError
 from tests.test_hub_workspace import FakeSsh, repo, _offline_hub_pool, _backend, _turn
 from tests.test_merge_operations import merge_db
 
@@ -39,8 +39,8 @@ class HistoryMc:
             if self.read_error:
                 raise self.read_error
             if self.missing_thread:
-                raise hubError(
-                    f'hub tool t3_thread_read failed: Thread {args["threadId"]} is no longer available.',
+                raise HubError(
+                    f'Hub tool t3_thread_read failed: Thread {args["threadId"]} is no longer available.',
                     remote_code='thread_not_found', remote_resource_id=args['threadId'])
             return {'thread': {'threadId': self.thread['id'], 'projectId': self.project['id'],
                                'pendingRequestCount': self.pending_request_count}, 'items': []}
@@ -88,7 +88,7 @@ def history(tmp_path, monkeypatch):
         assert Path(ws.remote_dir).is_dir()  # directory is removed after the project
     mc.before_delete = before_delete
     monkeypatch.setattr(hw.HubSsh, 'from_env', classmethod(lambda _: ssh))
-    monkeypatch.setattr(hub.hubClient, 'from_env', classmethod(lambda _: mc))
+    monkeypatch.setattr(hub.HubClient, 'from_env', classmethod(lambda _: mc))
     monkeypatch.setattr(hub, 'hub_configured', lambda: None)
     return SimpleNamespace(ws=ws, ssh=ssh, mc=mc, wt=wt,
                            project=copy.deepcopy(mc.project), thread=copy.deepcopy(mc.thread))
@@ -385,7 +385,7 @@ async def test_missing_thread_close_refuses_transient_identity_race_and_pending_
     manager = module.SessionManager()
     session = manager._hydrate_row(db.get_session('merge-session'))
 
-    h.mc.read_error = hubError('read timeout', retryable=True)
+    h.mc.read_error = HubError('read timeout', retryable=True)
     with pytest.raises(hw.HubWorkspaceError, match='status unavailable'):
         await manager.remove(session.id)
     assert db.get_session('merge-session')['status'] == 'idle'
@@ -488,7 +488,7 @@ async def test_sweep_never_interprets_old_incomplete_or_missing_records_as_dispo
     (orphan / 'history.jsonl').write_text('unrecorded retained history')
     bad = hw.STATE_DIR / 'hub-cccccccccccccccc.json'
     bad.write_text('{invalid retained record')
-    monkeypatch.setattr(hub.hubClient, 'from_env', Mock(side_effect=AssertionError('sweep must not contact remote')))
+    monkeypatch.setattr(hub.HubClient, 'from_env', Mock(side_effect=AssertionError('sweep must not contact remote')))
     before = h.ws.path().read_bytes()
     for live in (set(), {str(h.wt): 'different-generation'}):
         report = await hub.sweep_orphans(live, min_age=0)

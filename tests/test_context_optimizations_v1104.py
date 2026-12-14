@@ -284,7 +284,8 @@ def test_route_recommendation_is_advisory_and_rejects_disabled_candidates(monkey
     assert result['recommended_model'] == models.resolve_model('hubsonnet')
     assert result['selected_model'] == 'hubsol' and result['advisory_only']
     assert result['quota_check_required']
-    assert models.recommend_task_route('Count paths', 'worker', 'hubsonnet')['recommended_model'] == 'hubsonnet'
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    assert models.recommend_task_route('Count paths', 'worker', 'hubsonnet', scope='/studio-alpha')['recommended_model'] == 'hubsonnet'
     for task in ('Fix bug in Python', 'List architecture risks', 'Отладь код', 'Format SQL code'):
         assert models.recommend_task_route(task, 'worker', 'hubsol')['recommended_model'] == 'hubsol'
     def refuse(*args, **kwargs):

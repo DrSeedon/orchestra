@@ -1,16 +1,16 @@
-# Persistent SSH tunnel to the hub hub claude-relay (V-1361, replaces V-1008 /mcp forward).
+# Persistent SSH tunnel to the Relay Hub claude-relay (V-1361, replaces V-1008 /mcp forward).
 # Local t3-vps.service listens on its configured loopback port and routes provider CLIs through this tunnel:
 #   127.0.0.1:${T3_VPS_RELAY_PORT} -> hub 127.0.0.1:8080 (claude-relay HTTP/WS API + /relay/limits)
 #   127.0.0.1:${T3_VPS_AGY_PROXY_PORT} -> hub 127.0.0.1:8086 (antigravity HTTPS proxy)
-# Nothing about the hub or host ports is hardcoded here: hub_HUB_SSH (<hub-user>@<hub-host>),
-# hub_HUB_SSH_KEY, and port variables come from EnvironmentFile (plain KEY=VALUE lines, no `export`).
+# Nothing about the hub or host ports is hardcoded here: ORCHESTRA_HUB_SSH (<hub-user>@<hub-host>),
+# ORCHESTRA_HUB_SSH_KEY, and port variables come from EnvironmentFile (plain KEY=VALUE lines, no `export`).
 #
 # INSTALLATION IS AN OPERATOR ACTION (system unit, daemon-reload). Not touched by agents.
 #   sudo cp deploy/orchestra-hub-tunnel.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now orchestra-hub-tunnel
 # It is independent of orchestra.service: restarting Orchestra does not drop the tunnel.
 [Unit]
-Description=SSH tunnel to the hub hub claude-relay (Orchestra t3-vps)
+Description=SSH tunnel to the Relay Hub claude-relay (Orchestra t3-vps)
 After=network-online.target
 Wants=network-online.target
 
@@ -22,12 +22,12 @@ EnvironmentFile=/home/kesha/orchestra/data/hub-tunnel.env
 Restart=always
 RestartSec=5
 ExecStart=/usr/bin/ssh -N \
-  -i ${hub_HUB_SSH_KEY} -o IdentitiesOnly=yes -o BatchMode=yes \
+  -i ${ORCHESTRA_HUB_SSH_KEY} -o IdentitiesOnly=yes -o BatchMode=yes \
   -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
   -o ConnectTimeout=20 -o StrictHostKeyChecking=yes \
   -L 127.0.0.1:${T3_VPS_RELAY_PORT}:127.0.0.1:8080 \
   -L 127.0.0.1:${T3_VPS_AGY_PROXY_PORT}:127.0.0.1:8086 \
-  ${hub_HUB_SSH}
+  ${ORCHESTRA_HUB_SSH}
 # Same OOM class as the other helpers; a tunnel is tiny and must outlive agents.
 OOMScoreAdjust=-500
 

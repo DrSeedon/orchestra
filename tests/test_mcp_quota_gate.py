@@ -33,6 +33,9 @@ def _readiness(state="available", provider="codex"):
 
 @pytest.fixture
 def api(monkeypatch, tmp_path):
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    tmp_path = tmp_path / "studio-alpha"
+    tmp_path.mkdir()
     calls = []
     state = {
         "readiness": _readiness(),

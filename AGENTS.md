@@ -1,7 +1,13 @@
 # Orchestra — repository guide
 
+This repository is public (owner decision, 2026-12-14). Third-party client, studio,
+employer and private relay names are forbidden in code, tests, prompts, KB,
+filenames and commit messages. Keep operator-specific names, profiles and scopes
+only in untracked `data/*.json` and `.env`. Block publication of those names via
+`data/secrets/forbidden-strings.txt`.
+
 > **VPS-only checkout mode (09.11.2026, решение Максима):**
-> Все не-studio проекты вынесены с хаба на `orchestra-vps` (`<vps-host>`). Полный репозиторий Orchestra, код `app/`, `.venv` и задачи лежат на VPS в `/home/kesha/orchestra` (и в GitHub `https://github.com/DrSeedon/orchestra.git`). На хабе в `<hub-stub-dir>/orchestra` оставлена только лёгкая папка-заглушка (`AGENTS.md`, `CLAUDE.md`, `skills/`), чтобы треды T3 Code продолжали работать. Все правки кода, git-операции и тесты выполнять напрямую на `orchestra-vps` через `ssh orchestra-vps` в `/home/kesha/orchestra` — обратно на хаб репозиторий не клонировать.
+> Все проекты вне выделенной студии вынесены с хаба на `orchestra-vps` (`<vps-host>`). Полный репозиторий Orchestra, код `app/`, `.venv` и задачи лежат на VPS в `/home/kesha/orchestra` (и в GitHub `https://github.com/DrSeedon/orchestra.git`). На хабе в `<hub-stub-dir>/orchestra` оставлена только лёгкая папка-заглушка (`AGENTS.md`, `CLAUDE.md`, `skills/`), чтобы треды T3 Code продолжали работать. Все правки кода, git-операции и тесты выполнять напрямую на `orchestra-vps` через `ssh orchestra-vps` в `/home/kesha/orchestra` — обратно на хаб репозиторий не клонировать.
 
 > **Режим «как мыши» (04.11.2026, правило Максима):**
 > Избегать перегрузок сервера, многопоточных скачиваний (Яндекс.Диск/облака/архивы > 50 МБ запрещены без отдельного «да»), роёв тяжёлых воркеров и сжигания лимитов API. Работать тихо и дозированно (уточнение 05.11: лёгких агентов не ограничивать — этап Workflow из N частей идёт N агентами сразу; тяжёлое — по RAM и потокам нашего cgroup, а не по общему `loadavg`; headless Chrome — не больше 2 на всё наше; за собой убирать все процессы). Полный регламент — в глобальных правилах (`.orchestra/kb/rules-platform.md`).
@@ -70,12 +76,12 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
 - **Автономные улучшения и авто-деплой на `orchestra-vps` (04.11, 03.12, 10.12.2026):**
   Баги, телеметрию, стабильность и внутренние улучшения Orchestra чинить и выкатывать автономно (`hubsol` / `hubneon` / `hubastra` → тесты → `orchestra-vps:/home/kesha/orchestra/` → `sudo systemctl restart orchestra.service` с проверкой `is-active` и `cut_names`). Спрашивать Максима перед новыми расходами, удалением данных, переписыванием чужой git-истории, действиями с `telegram-bot-api.service` / `kesha-bot-vps.service` и деструктивными операциями. **Owner-quiet gate (10.12.2026):** не перезапускать при активном владельце (`<10` мин) — откладывать до `≥10` мин тишины (`deferred_owner_active`), кроме команды «перезапусти сейчас» или живого P0 (`force_while_owner_active=True`). `telegram-bot-api.service` не перезапускать.
 - **Маршрутизация моделей и кроны (25.11, 01.12, 07.12, 08.12, 12.12, 14.12.2026):**
-  Сторожа, `*-cron`/`*-watch*`, сводки и алерты (вне `SkillCache`) — только на локальную `gpt-6-luna` (`luna`), без сложных/инженерных задач на `luna` и без `sol`/`astra` на кронах. Локальный `sol` отключён для воркеров (`MANUAL_ONLY_MODEL_IDS`); кодинг/аудиты — на Хаб (`hubsol`, `hubneon`, `hubhydrogen`, `hubastra` → `hub-gpt-6.3-astra`; откат `hubastra62`/`astra62`, `persistent` только opt-in; `hubopus` — studio или по приказу владельца; `hubluna` и `hub-*terra*` запрещены), локальные задачи с контуром VPS — на `agy-sonnet` (`3p < 70%`) или на Хаб без секретов (`astra` → `gpt-6.3-astra`, у `astra` и `hubastra` нативный `localAudio` на Codex CLI `0.177.3`). `Argon` и `Carbon` выведены из маршрутизации (актуальные Gemini: Хаб `hubneon`/`hubhydrogen`, локально `antigravity/gemini-4-neon-medium`).
+  Сторожа, `*-cron`/`*-watch*`, сводки и алерты (вне `SkillCache`) — только на локальную `gpt-6-luna` (`luna`), без сложных/инженерных задач на `luna` и без `sol`/`astra` на кронах. Локальный `sol` отключён для воркеров (`MANUAL_ONLY_MODEL_IDS`); кодинг/аудиты — на Хаб (`hubsol`, `hubneon`, `hubhydrogen`, `hubastra` → `hub-gpt-6.3-astra`; откат `hubastra62`/`astra62`, `persistent` только opt-in; `hubopus` — для выделенной студии или по приказу владельца; `hubluna` и `hub-*terra*` запрещены), локальные задачи с контуром VPS — на `agy-sonnet` (`3p < 70%`) или на Хаб без секретов (`astra` → `gpt-6.3-astra`, у `astra` и `hubastra` нативный `localAudio` на Codex CLI `0.177.3`). `Argon` и `Carbon` выведены из маршрутизации (актуальные Gemini: Хаб `hubneon`/`hubhydrogen`, локально `antigravity/gemini-4-neon-medium`).
   Для `effort="persistent"` разрешён только `worker` на `hubastra` с `acceptance_command`, один неархивированный на весь инстанс. Нужна свежая недельная загрузка активного слота Hub Codex Pro `<70%`. Дедлайн `persistent_deadline_seconds` от 600 до 21600 с, по умолчанию 7200 с. При остановке сохраняются коммиты и рабочая копия.
 - **Прагматичный `SkillCache` (20.11.2026):**
   Применять капсулы (`orch-capsule-run` / `capsule_run`) для повторяющихся цепочек `>= 5` сетевых/MCP/API-шагов или критичных инвариантов с проверкой контрпримерами (`qualify`); не оборачивать 1-шаговые проверки и творческие/диалоговые задачи.
 - **Решения владельца в `.orchestra/kb/rules-platform.md`:**
-  - Картинки и дизайн — сначала hub Hub (`hubsol` + `gpt-image-2`, 22.10.2026); платные генераторы только fallback.
+  - Картинки и дизайн — сначала Relay Hub (`hubsol` + `gpt-image-2`, 22.10.2026); платные генераторы только fallback.
   - Обновления Claude Code CLI на паузе до решения владельца; обновления Codex CLI продолжаются (31.10.2026).
 - Do not coordinate infrastructure through other projects' orchestrators. Verify service
   state read-only; files on disk are not proof that a live Python process loaded them.
@@ -86,8 +92,8 @@ and a descriptive entry in `.orchestra/kb/README.md` to reach agents.
   MemoryMax=2G; use `/mnt/data` for large temporary files. Stop only precisely owned PIDs.
 - Owner decision, 2026-11-04: all project tasks, internal company data, documents,
   commercial offers, tenders and KB indexes, including Seedon, may be sent to
-  `hubneon`, `hubhydrogen`, `hubsol`, `hubastra`, `hubgrok`, `hubopus` (studio or explicit owner order)
-  and `hubsonnet` (studio). Their presence must not block Hub dispatch. Credential
+  `hubneon`, `hubhydrogen`, `hubsol`, `hubastra`, `hubgrok`, `hubopus` (designated studio projects or explicit owner order)
+  and `hubsonnet` (designated studio projects). Their presence must not block Hub dispatch. Credential
   exclusion still applies. Disabled providers remain disabled; provider failure does not
   authorize a paid fallback.
 - New paid API routes require permission. Harness admits exact free routes and only

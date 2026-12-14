@@ -279,7 +279,7 @@ def prepare():
          'DASHBOARD_PASSWORD':secrets.token_hex(32),'OWNER_MODE':'1',
          'ALLOWED_ROOTS':str(STAND),'TMPDIR':str(STAND/'runtime')}
     for key in list(os.environ):
-        if any(x in key for x in ('PROXY','API_KEY','TOKEN','DASHBOARD','hub','NOTIFY_SOCKET')):os.environ.pop(key,None)
+        if any(x in key for x in ('PROXY','API_KEY','TOKEN','DASHBOARD','ORCHESTRA_HUB_','ORCHESTRA_STUDIO_','NOTIFY_SOCKET')):os.environ.pop(key,None)
     os.environ.update(env)
     REPORT['profile_copy']={'file_count':len(PROFILE_FILES),'source_file_hash_count':len(SOURCE_HASHES),'source_unchanged':None,'no_credit_settings':True,'persistent_profile':str(PERSIST)}
     REPORT['quota_cache']={'observed_at':quota['observed_at'],'codex_available':isinstance(codex,dict),'probe_policy':'cache-only; no quota refresh'}

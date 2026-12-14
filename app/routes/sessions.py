@@ -677,7 +677,7 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
         if req.initial_task_title:
             from app.models import recommend_task_route
             d["route_recommendation"] = recommend_task_route(
-                req.initial_task_title, req.role, req.model, model_reason=req.model_reason,
+                req.initial_task_title, req.role, req.model, model_reason=req.model_reason, scope=scope,
             )
         if session.task_id:
             from app import tm as _tm

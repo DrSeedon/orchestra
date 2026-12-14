@@ -154,7 +154,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         id="grok-4.6", name="Grok 4.6",
         runtime="grok", provider="x-ai", context_length=500000,
     ),
-    # Models served by the hub hub pool (runtime "hub"): the worker's files go to the hub
+    # Models served by the Relay Hub pool (runtime "hub"): the worker's files go to the hub
     # and back through the platform broker; nothing is billed to our subscriptions.
     ModelSpec(
         id="hub-claude-haiku-5-5", name="Hub: Haiku 5.5",
@@ -697,7 +697,7 @@ PROVIDER_METADATA: dict[str, ProviderMetadata] = {
     ),
     "hub": ProviderMetadata(
         id="hub",
-        title="hub Hub",
+        title="Relay Hub",
         ui_provider="hub",
         cache_ttl_seconds=0,
         cache_ttl_approximate=True,
@@ -1485,9 +1485,9 @@ def hub_alternative_hint(model_id: str | None = None) -> str:
             return ""
         if runtime not in ("claude", "codex", "antigravity"):
             return ""
-    return ("The hub hub pool has its own quota: ordinary workers may use "
+    return ("The Relay Hub pool has its own quota: ordinary workers may use "
             "model='hubneon', model='hubhydrogen', model='hubsol' or model='hubastra' (high). "
-            "studio projects may also use model='hubopus' (xhigh effort) or model='hubsonnet' (high). "
+            "Designated studio projects may also use model='hubopus' (xhigh effort) or model='hubsonnet' (high). "
             "Select the route explicitly; if unavailable, report the blocker or wait; "
             "no automatic model or API fallback.")
 
@@ -1527,19 +1527,43 @@ def hub_worker_context(worker) -> dict:
     return {key: getattr(worker, key, "") for key in keys}
 
 
-studio_PATH_TOKENS = frozenset({"hub", "studio"})
+def studio_path_tokens() -> frozenset[str]:
+    """Operator-configured path components, read afresh for each admission."""
+    raw = os.environ.get("ORCHESTRA_STUDIO_PATH_TOKENS", "")
+    tokens = (part.strip().lower() for part in raw.split(","))
+    return frozenset(token for token in tokens if token not in {"", ".", "..", "*", "/"})
 
 
-def ensure_project_model_allowed(model: str, scope: str) -> None:
-    """All active models are open across projects; only retired/disabled/opt-in credit guards
-    apply, plus operator scope pins (`scope_policies` in data/provider_accounts.json), which
-    every spawn, model change and turn re-checks fail-closed."""
+def is_studio_scope(scope: str) -> bool:
+    """Require a complete path component or an explicit boolean on this project."""
+    if not scope or not str(scope).strip():
+        return False
+    try:
+        path = Path(os.path.realpath(scope))
+    except (OSError, ValueError, TypeError):
+        return False
+    tokens = studio_path_tokens()
+    if any(part.lower() in tokens for part in path.parts):
+        return True
+    from app.hub_workspace import project_entry
+
+    entry = project_entry(str(path))
+    return entry.get("studio") is True or entry.get("allow_hub_claude") is True
+
+
+def ensure_project_model_allowed(model: str, scope: str, *, repo_path: str = "") -> None:
+    """Check studio membership on the project and account policies on both paths."""
     _ensure_model_not_retired(model)
-    enforce_scope_policy(model, scope)
     normalized = model.lower().strip()
-    spec = MODEL_SPECS.get(ALIASES.get(normalized, normalized))
-    if spec and spec.provider_account and spec.runtime == "codex":
-        ensure_provider_account_admitted(spec, surface="project", scope=scope)
+    model_id = ALIASES.get(normalized, normalized)
+    spec = MODEL_SPECS.get(model_id)
+    paths = (repo_path, scope) if repo_path and repo_path != scope else (scope,)
+    for path in paths:
+        enforce_scope_policy(model, path)
+        if spec and spec.provider_account and spec.runtime == "codex":
+            ensure_provider_account_admitted(spec, surface="project", scope=path)
+    if model_id == HUB_SONNET_MODEL and not is_studio_scope(scope):
+        raise ValueError(f"{model_id} requires a designated studio project")
 
 
 def ensure_hub_orchestrator_allowed(
@@ -1583,7 +1607,7 @@ def ensure_hub_worker_allowed(
     """Canonical hub routing admission, including old rows and backend recovery.
 
     Owner decision 2026-12-01 forbids Hub Luna and any Hub Terra routes: among Codex
-    models on hub Hub, only Sol and Astra are admitted alongside Hub Gemini and
+    models on Relay Hub, only Sol and Astra are admitted alongside Hub Gemini and
     Hub Claude routes in ALLOWED_HUB_WORKER_MODELS. Other Hub routes stay closed
     regardless of catalog flags or reasons. Native routing, manual native orchestrators
     and explicitly local Luna keep their own guards.
@@ -1606,7 +1630,7 @@ def ensure_hub_worker_allowed(
     if is_hub and model_id not in ALLOWED_HUB_WORKER_MODELS:
         raise ValueError(
             f"{HUB_SOL_ONLY_RULE}: hub worker model '{model}' is forbidden in every scope; "
-            "use hubneon, hubhydrogen, hubsol, hubastra or hubgrok. studio projects may also use hubopus or hubsonnet. "
+            "use hubneon, hubhydrogen, hubsol, hubastra or hubgrok. Designated studio projects may also use hubopus or hubsonnet. "
             "model_reason and catalog flags do not grant an exception. If the selected "
             "route is at capacity or unavailable, report the blocker or wait; do not "
             "automatically fall back to another model, native workers or API credits. "
@@ -1815,13 +1839,13 @@ def enforce_scope_policy(model_id: str, scope: str | None) -> None:
 
 
 def scope_gate_kwargs(model_id: str, scope: str | None) -> dict:
-    """`{"scope": scope}` when the gate needs it (isolated account or pinned scope).
+    """`{"scope": scope}` when required for a studio, isolated account or pinned scope.
 
     Other routes keep the established one-argument gate signature.
     """
     if not scope:
         return {}
-    if provider_account_for_model(model_id):
+    if model_id == HUB_SONNET_MODEL or provider_account_for_model(model_id):
         return {"scope": scope}
     from app.provider_accounts import scope_policy_for
 
@@ -2561,7 +2585,7 @@ def resolve_model(model: str) -> str:
     raise ValueError(f"unknown model '{model}'; registered models: {registered}")
 
 
-def recommend_task_route(task_text: str, role: str, current_model: str, *,
+def recommend_task_route(task_text: str, role: str, current_model: str, *, scope: str = "",
                          model_reason: str = "") -> dict:
     """Advisory only: keep the selected model and leave quota admission to quota_gate.
 
@@ -2588,7 +2612,7 @@ def recommend_task_route(task_text: str, role: str, current_model: str, *,
     except ValueError:
         return result
     try:
-        ensure_hub_worker_allowed(current)
+        ensure_hub_worker_allowed(current, scope=scope)
     except ValueError:
         result.update(recommended_model=None, reason="route_not_admitted")
         return result
@@ -2604,7 +2628,7 @@ def recommend_task_route(task_text: str, role: str, current_model: str, *,
             spec = get_model_spec(candidate)
             if not spec.available:
                 continue
-            ensure_spawn_allowed(candidate, role=role, model_reason=model_reason)
+            ensure_spawn_allowed(candidate, role=role, model_reason=model_reason, scope=scope)
         except ValueError:
             continue
         result.update(recommended_model=current_model if candidate == current else candidate,

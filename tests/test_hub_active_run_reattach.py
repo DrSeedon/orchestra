@@ -25,14 +25,14 @@ from app import backend_hub as hub
 from app import db
 from app import hub_workspace as hw
 from app.events import AgentEvent, MessageProvenance
-from app.hub_client import hubClient
+from app.hub_client import HubClient
 from app.session import AgentSession, AgentStatus
 
 
-def _ready_client(handler) -> tuple[httpx.AsyncClient, hubClient]:
+def _ready_client(handler) -> tuple[httpx.AsyncClient, HubClient]:
     transport = httpx.MockTransport(handler)
     http_client = httpx.AsyncClient(transport=transport)
-    mc = hubClient("http://mock", "test-reattach-token", client=http_client)
+    mc = HubClient("http://mock", "test-reattach-token", client=http_client)
     mc._initialized = True
     mc._session_id = "mock-session"
     return http_client, mc

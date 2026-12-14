@@ -221,7 +221,7 @@ def test_idle_excludes_orchestrators_sub_orchestrators_and_persistent_hub_sessio
         rows = [
             ("o1", "katya-work-orchestrator", "hub-gemini-4-neon", "antigravity", "/p/k", "", "idle", stamp(8), stamp(50), 1, "orchestrator", "lifecycle=persistent | orch"),
             ("o2", "orchestra-cto", "hub-gemini-4-neon", "antigravity", "/p/o", "Orchestra-orchestrator", "idle", stamp(9), stamp(50), 1, "sub-orchestrator", "lifecycle=persistent | cto"),
-            ("o3", "producer-yama", "hub-gemini-4-neon", "antigravity", "/p/m", "hub-orchestrator", "idle", stamp(7), stamp(50), 0, "sub-orchestrator", ""),
+            ("o3", "producer-yama", "hub-gemini-4-neon", "antigravity", "/p/m", "studio-alpha-orchestrator", "idle", stamp(7), stamp(50), 0, "sub-orchestrator", ""),
             ("p1", "seedon-sales-sol", "hub-gemini-4-neon", "antigravity", "/p/s", "seedon-orchestrator", "idle", stamp(14), stamp(50), 0, "worker", "lifecycle=persistent | sales"),
             ("w1", "hubopus-hub-gap-audit", "hub-claude-opus-5-5", "claude", "/p/o", "Orchestra-orchestrator", "idle", stamp(8.5), stamp(50), 0, "worker", "lifecycle=one-shot audit"),
             ("w2", "legacy-hub-worker", "hub-gpt-6.2-sol", "codex", "/p/o", "Orchestra-orchestrator", "idle", stamp(13), stamp(50), 0, "worker", ""),

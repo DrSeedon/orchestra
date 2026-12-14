@@ -114,7 +114,7 @@ async def test_gated_worker_is_refused_above_the_line(mgr, monkeypatch, name, mo
     with pytest.raises(QuotaGateError, match="hub") as exc:
         await _spawn(mgr, f"{name}-above", model)
 
-    assert "The hub hub pool has its own quota" in str(exc.value)
+    assert "The Relay Hub pool has its own quota" in str(exc.value)
     assert "model='hubopus'" in str(exc.value) and "model='hubsol'" in str(exc.value)
     assert mgr.get_by_name(f"{name}-above", "/s") is None
 
@@ -274,7 +274,7 @@ async def test_hub_model_change_checks_target_pool_before_mutation(monkeypatch, 
         return {"available": True, "providers": {"codex": {
             "accounts": 4, "usable": usable, "threshold_pct": 100}}}
     monkeypatch.setattr(hub_pool, "get_hub_pool", pool)
-    result = await session.change_model("hub-gpt-6.1-sol")
+    result = await session.change_model("hub-gpt-6.2-sol")
     assert result["ok"] is bool(usable)
     if usable:
         change.assert_awaited_once()

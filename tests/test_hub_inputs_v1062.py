@@ -184,7 +184,7 @@ async def test_hub_turn_merge_release_and_next_upload_keep_inputs(env, tmp_path,
     assert result['ok'], result
     # Merge observation retains this Hub generation and its original inputs.
     from app.merge_operations import _clean_worktree_after_merge
-    monkeypatch.setattr('app.backend_hub.hubClient.from_env', lambda: _Entering(mc))
+    monkeypatch.setattr('app.backend_hub.HubClient.from_env', lambda: _Entering(mc))
     monkeypatch.setattr('app.merge_operations.get_session',
                         lambda sid: {'worktree_path': str(root)})
     await _clean_worktree_after_merge({'session_id': 'worker'}, {'git': {'target_branch': 'main'}})
@@ -243,7 +243,7 @@ async def test_merge_worker_continue_retains_task_and_uploads_original_again(tmp
         assert (remote / INPUT).read_text() == RAW
         (remote / 'output.txt').write_text('derived from preserved source\n')
     backend, ssh, mc = _backend(root, tmp_path, monkeypatch, edit)
-    monkeypatch.setattr('app.backend_hub.hubClient.from_env', lambda: _Entering(mc))
+    monkeypatch.setattr('app.backend_hub.HubClient.from_env', lambda: _Entering(mc))
     await _turn(backend, 'create output')
     state = backend._state
     provenance = (state.ws_id, state.remote_dir, state.project_id, state.thread_id, dict(state.input_manifest))

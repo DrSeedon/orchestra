@@ -274,7 +274,7 @@ async def test_finalizing_turn_defers_incoming_child_report():
 
 
 @pytest.mark.asyncio
-async def test_spawn_worker_rejects_orchestrator_role_and_non_studio_claude(isolated_db, tmp_path):
+async def test_spawn_worker_rejects_orchestrator_role_and_non_studio_sonnet(isolated_db, tmp_path):
     scope = str(tmp_path / "hydrogen-sandbox")
     Path(scope).mkdir(parents=True)
     orch_who = ob.Identity(
@@ -291,6 +291,7 @@ async def test_spawn_worker_rejects_orchestrator_role_and_non_studio_claude(isol
         [
             {"tool": "spawn_worker", "args": {"name": "sub", "task": "t", "role": "orchestrator"}},
             {"tool": "spawn_worker", "args": {"name": "cl", "task": "t", "model": "hub-claude-opus-5-5"}},
+            {"tool": "spawn_worker", "args": {"name": "sonnet", "task": "t", "model": "hubsonnet"}},
         ],
         orch_who,
         fake_api,
@@ -298,5 +299,6 @@ async def test_spawn_worker_rejects_orchestrator_role_and_non_studio_claude(isol
     assert len(calls) == 2
     assert calls[0][2]["model"] == "hub-claude-opus-5-5"
     assert len(report.done) == 1
-    assert len(report.rejected) == 1
+    assert len(report.rejected) == 2
+    assert "designated studio project" in report.rejected[1]
     assert "non-orchestrator worker role" in report.rejected[0]

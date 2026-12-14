@@ -1700,9 +1700,8 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         raise ApiToolError(code=HUB_SOL_ONLY_RULE, message=str(exc),
                            details={"field": "model"}) from exc
     from app.models import ensure_project_model_allowed
-    ensure_project_model_allowed(model, repo_path)
     scope = SCOPE or repo_path
-    ensure_project_model_allowed(model, scope)
+    ensure_project_model_allowed(model, scope, repo_path=repo_path)
     body = {
         "name": name, "scope": scope, "cwd": repo_path,
         "model": model, "system_prompt": system_prompt,
@@ -3032,16 +3031,16 @@ async def change_worker_model(name: str, model: str, model_reason: str = "", cle
     bounded recent dialogue (chat_history_v1). Explicitly pass clean_handoff=True for
     a fresh task-only handoff with git state and failure evidence (clean_handoff_v1).
     A refused transfer returns an error. Refused while the worker is
-    running or compacting. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a studio project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
+    running or compacting. Hub Sonnet (hubsonnet, high) requires a designated studio project. Hub Opus (hubopus, xhigh) also permits explicit owner orders. Other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
     from app.models import validate_model_reason, HUB_SOL_ONLY_RULE, resolve_model
 
+    target_scope = (scope or "").strip() or SCOPE
     try:
         resolve_model(model)
-        model_reason = validate_model_reason(model, model_reason)
+        model_reason = validate_model_reason(model, model_reason, scope=target_scope)
     except ValueError as exc:
         raise ApiToolError(code=HUB_SOL_ONLY_RULE, message=str(exc),
                            details={"field": "model"}) from exc
-    target_scope = (scope or "").strip() or SCOPE
     body = {"scope": target_scope, "model": model, "via": "mcp"}
     if clean_handoff is True:
         body["clean_handoff"] = True

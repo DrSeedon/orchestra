@@ -740,9 +740,9 @@ async def test_user_steer_flushes_held_agent_deliveries_and_mailbox_with_zero_du
     db.save_session({
         **orch_row,
         "id": "src-mc",
-        "name": "hub-orchestrator",
-        "scope": str(tmp_path / "hub"),
-        "cwd": str(tmp_path / "hub"),
+        "name": "studio-alpha-orchestrator",
+        "scope": str(tmp_path / "studio-alpha"),
+        "cwd": str(tmp_path / "studio-alpha"),
         "is_orchestrator": True,
         "parent_id": None,
         "parent_name": None,
@@ -757,7 +757,7 @@ async def test_user_steer_flushes_held_agent_deliveries_and_mailbox_with_zero_du
     })
 
     deliv_id = "11111111-1111-4111-8111-111111111111"
-    agent1_prov = MessageProvenance(origin="agent", senders=("hub-orchestrator",), subtype="direct_message", ref=deliv_id)
+    agent1_prov = MessageProvenance(origin="agent", senders=("studio-alpha-orchestrator",), subtype="direct_message", ref=deliv_id)
     agent2_prov = MessageProvenance(origin="agent", senders=("orchestra-cto",), subtype="direct_message")
     cron_prov = MessageProvenance(origin="background_task", senders=("cron",), subtype="codex_turn_end_hold", orig_subtype="cron_command")
 
@@ -771,14 +771,14 @@ async def test_user_steer_flushes_held_agent_deliveries_and_mailbox_with_zero_du
         # 1. Real durable agent message_delivery arrives during the active tool turn -> held.
         await deliveries.accept_message_delivery(
             delivery_id=deliv_id,
-            source_name="hub-orchestrator",
-            source_scope=str(tmp_path / "hub"),
+            source_name="studio-alpha-orchestrator",
+            source_scope=str(tmp_path / "studio-alpha"),
             target_session_id=session.id,
             target_name=session.name,
             target_scope=session.scope,
             target_generation="gen-1",
-            message="report from hub",
-            rendered_message="[from:hub-orchestrator] report from hub",
+            message="report from studio-alpha",
+            rendered_message="[from:studio-alpha-orchestrator] report from studio-alpha",
             provenance=agent1_prov,
         )
         await deliveries.run_target_message_deliveries(session.id, manager=_Mgr())
@@ -812,7 +812,7 @@ async def test_user_steer_flushes_held_agent_deliveries_and_mailbox_with_zero_du
             assert len(owner.prompts) == 2
             steered_text = owner.prompts[1]["prompt"][-1]["text"]
             # Both held agent messages + user steer delivered together in order; cron NOT steered.
-            idx_mc = steered_text.index("report from hub")
+            idx_mc = steered_text.index("report from studio-alpha")
             idx_cto = steered_text.index("report from cto")
             idx_owner = steered_text.index("owner urgent steer")
             assert idx_mc < idx_cto < idx_owner, steered_text
@@ -834,7 +834,7 @@ async def test_user_steer_flushes_held_agent_deliveries_and_mailbox_with_zero_du
             assert mailbox.count_steerable_turn_end_holds(session.name, session.scope) == 2
             claimed_again = mailbox.claim_turn_end_holds(session.name, session.scope)
             bodies = [r["body"] for r in claimed_again]
-            assert "report from hub" in bodies
+            assert "report from studio-alpha" in bodies
             assert "report from cto" in bodies
 
 

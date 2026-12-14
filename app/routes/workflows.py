@@ -18,9 +18,7 @@ from app.mcp_proof import (
     ACP_MCP_TOKEN_HEADER, PROOF_HEADER, WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER,
     check_mcp_proof, issue_workflow_token,
 )
-from app.models import (
-    ALIASES, HUB_OPUS_MODEL, HUB_SONNET_MODEL, studio_PATH_TOKENS, ensure_project_model_allowed,
-)
+from app.models import ALIASES, HUB_OPUS_MODEL, ensure_project_model_allowed
 from app.pipeline import get_role
 from app.routes import bg
 from app.routes.system import _safe_file_target
@@ -240,12 +238,7 @@ async def spawn(req, request, create):
             project_path(parent, req.cwd)
             repo = project_path(parent, req.repo_path)
             resolved = ALIASES.get(req.model.strip().lower(), req.model.strip())
-            ensure_project_model_allowed(resolved, str(repo))
-            ensure_project_model_allowed(resolved, run["scope"])
-            if resolved == HUB_SONNET_MODEL and not any(
-                    re.split(r"[^a-z0-9]+", part.lower())[0] in studio_PATH_TOKENS
-                    for part in Path(run["scope"]).parts):
-                raise PermissionError(f"{resolved} requires a studio project")
+            ensure_project_model_allowed(resolved, run["scope"], repo_path=str(repo))
             req.planned_initial_turn = True
             req.disabled_tools = sorted(set(req.disabled_tools) | {"workflow_run"})
             roster = runs.workers(run["run_id"])

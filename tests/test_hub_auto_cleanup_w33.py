@@ -137,7 +137,7 @@ class TrackingMc:
 @pytest.mark.asyncio
 async def test_archive_ephemeral_hub_project_deletes_project_dir_and_scrubs_logs(tmp_path, monkeypatch):
     monkeypatch.setattr(hw, "STATE_DIR", tmp_path / "records")
-    monkeypatch.delenv("hub_HUB_PROVIDER_LOG_DIR", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_PROVIDER_LOG_DIR", raising=False)
 
     home = tmp_path / "hub-home"
     ssh = RealFsHubSsh(home)
@@ -401,7 +401,7 @@ async def test_manager_remove_network_failure_after_durable_archive_does_not_blo
     ssh.fail_remove.add(str(rdir))
 
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda _cls: ssh))
-    monkeypatch.setattr(hub.hubClient, "from_env", classmethod(lambda _cls: mc))
+    monkeypatch.setattr(hub.HubClient, "from_env", classmethod(lambda _cls: mc))
     monkeypatch.setattr(hub, "hub_configured", lambda: None)
     monkeypatch.setattr(bg_manager, "cancel_by_session", AsyncMock())
     monkeypatch.setattr(mgr_mod, "remove_worktree", Mock())
@@ -468,7 +468,7 @@ async def test_delete_session_force_archives_db_even_if_hub_transport_totally_do
     mc.fail_interrupt.add(tid)
 
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda _cls: ssh))
-    monkeypatch.setattr(hub.hubClient, "from_env", classmethod(lambda _cls: mc))
+    monkeypatch.setattr(hub.HubClient, "from_env", classmethod(lambda _cls: mc))
     monkeypatch.setattr(hub, "hub_configured", lambda: None)
     monkeypatch.setattr(bg_manager, "cancel_by_session", AsyncMock())
     monkeypatch.setattr(mgr_mod, "remove_worktree", Mock())

@@ -20,9 +20,9 @@ SECRET = "sekret-value-0123456789abcdef"
 def _offline_hub_pool(monkeypatch):
     from app import hub_pool
 
-    # Isolate hub workspace tests from live service .env (direct hub relay / hub_*).
+    # Isolate hub workspace tests from live service .env (direct hub relay / ORCHESTRA_HUB_*).
     for key in list(os.environ):
-        if key.startswith(("hub_", "ORCHESTRA_HUB_", "HUB_RELAY")):
+        if key.startswith(("ORCHESTRA_HUB_", "HUB_RELAY")):
             monkeypatch.delenv(key, raising=False)
 
     async def pool(**kwargs):
@@ -307,8 +307,8 @@ class FakeMc:
             return {}
         if self.strict_projects and name in ("t3_thread_launch", "t3_thread_send"):
             if (args.get("projectId") or "proj-1") not in self.known_projects and name == "t3_thread_launch":
-                from app.hub_client import hubError
-                raise hubError('hub tool t3_thread_launch failed: {"code":"orchestration_error",'
+                from app.hub_client import HubError
+                raise HubError('Hub tool t3_thread_launch failed: {"code":"orchestration_error",'
                                      '"message":"The operation could not be completed."}')
         if name == "t3_project_list":
             if self.project_deleted or not self.project_dir:
@@ -317,8 +317,8 @@ class FakeMc:
         if name == "t3_thread_read" and args.get("view") == "activity":
             return self.activity_page(args)
         if name == "t3_thread_read" and self.project_deleted:
-            from app.hub_client import hubError
-            raise hubError('hub tool t3_thread_read failed: {"code":"thread_not_found"}')
+            from app.hub_client import HubError
+            raise HubError('Hub tool t3_thread_read failed: {"code":"thread_not_found"}')
         if name in ("t3_thread_launch", "t3_thread_send"):
             self.hub_edit(Path(self.project_dir))
             return {"threadId": "thr-1", "runId": "run-1"}
@@ -342,8 +342,8 @@ class FakeMc:
 def _backend(repo, tmp_path, monkeypatch, edit):
     ssh = FakeSsh(tmp_path / "hub")
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda cls: ssh))
-    monkeypatch.setenv("hub_MCP_BASE", "http://x")
-    monkeypatch.setenv("hub_MCP_TOKEN", FakeMc._token)
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://x")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", FakeMc._token)
     # the broker uploads only what the worker owns; the helper owns the fixture's top-level entries
     owned = sorted(p.name for p in Path(repo).iterdir() if p.name != ".git")
     backend = backend_hub.HubBackend("hub-gpt-6.2-sol", str(repo), paths=owned)
@@ -472,7 +472,7 @@ async def test_interrupt_during_retry_backoff_does_not_resend(repo, tmp_path, mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("uncertain", [False, True])
 async def test_retry_send_failure_never_launches_a_replacement(repo, tmp_path, monkeypatch, uncertain):
-    from app.hub_client import hubError
+    from app.hub_client import HubError
 
     backend, ssh, mc = _backend(repo, tmp_path, monkeypatch, lambda d: None)
     attempts, sleep = _failed_hub_runs(mc, monkeypatch)
@@ -482,7 +482,7 @@ async def test_retry_send_failure_never_launches_a_replacement(repo, tmp_path, m
     async def call(name, args):
         if name == "t3_thread_send":
             send_calls.append(args)
-            raise hubError("thread send refused or delivery uncertain", retryable=uncertain)
+            raise HubError("thread send refused or delivery uncertain", retryable=uncertain)
         return await original(name, args)
     mc.tool_call = call
     events = await _turn(backend, "go")
@@ -494,7 +494,7 @@ async def test_retry_send_failure_never_launches_a_replacement(repo, tmp_path, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("work", ["edit", "delete", "tool", "rejected", "outbox", "sync_failure", "activity_failure"])
 async def test_failed_run_with_work_or_uncertain_sync_is_not_retried(repo, tmp_path, monkeypatch, work):
-    from app.hub_client import hubError
+    from app.hub_client import HubError
 
     def edit(directory):
         if work == "edit":
@@ -519,7 +519,7 @@ async def test_failed_run_with_work_or_uncertain_sync_is_not_retried(repo, tmp_p
 
         async def call(name, args):
             if name == "t3_thread_read" and args.get("view") == "activity":
-                raise hubError("activity unavailable")
+                raise HubError("activity unavailable")
             return await original(name, args)
         mc.tool_call = call
     events = await _turn(backend, "go")
@@ -670,10 +670,10 @@ def test_hub_models_resolve_and_spawn_needs_configuration(monkeypatch):
 
     models.validate_model_registry()
     assert models.backend_for_model(models.resolve_model("hub")) == "hub"
-    for key in ("hub_MCP_BASE", "hub_MCP_TOKEN", "hub_MCP_TOKEN_FILE",
-                "hub_HUB_SSH", "hub_HUB_SSH_KEY"):
+    for key in ("ORCHESTRA_HUB_MCP_BASE", "ORCHESTRA_HUB_MCP_TOKEN", "ORCHESTRA_HUB_MCP_TOKEN_FILE",
+                "ORCHESTRA_HUB_SSH", "ORCHESTRA_HUB_SSH_KEY"):
         monkeypatch.delenv(key, raising=False)
-    with pytest.raises(ValueError, match="hub_MCP_BASE"):
+    with pytest.raises(ValueError, match="ORCHESTRA_HUB_MCP_BASE"):
         models.ensure_spawn_allowed("hub-gpt-6.2-sol")
 
 
@@ -694,8 +694,8 @@ async def test_real_agent_session_drives_a_hub_turn_like_any_runtime(repo, tmp_p
     monkeypatch.setattr(hw, "known_secret_values", lambda extra=None: [])
     ssh = FakeSsh(tmp_path / "hub")
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda cls: ssh))
-    monkeypatch.setenv("hub_MCP_BASE", "http://x")
-    monkeypatch.setenv("hub_MCP_TOKEN", FakeMc._token)
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://x")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", FakeMc._token)
 
     def edit(workdir: Path):
         (workdir / "calc.py").write_text("def add(a, b):\n    return a + b\n")
@@ -704,7 +704,7 @@ async def test_real_agent_session_drives_a_hub_turn_like_any_runtime(repo, tmp_p
     mc.timeline = [[_item(1, "command_execution", "running", "$ make"), ],
                    [_item(1, "command_execution", "completed", "$ make\nok"),
                     _item(2, "assistant_message", "completed", "fixed it")]]
-    monkeypatch.setattr(backend_hub.hubClient, "from_env", classmethod(lambda cls: _Entering(mc)))
+    monkeypatch.setattr(backend_hub.HubClient, "from_env", classmethod(lambda cls: _Entering(mc)))
     logged = []
     original_log = AgentSession._log
     monkeypatch.setattr(AgentSession, "_log", lambda self, kind, content, **k: (
@@ -834,7 +834,7 @@ async def test_sweep_preserves_dead_live_and_unrecorded_history(
     os.utime(old, (time.time() - 7200,) * 2)
     fresh = ssh.base / "hub-cccccccccccccccc"
     fresh.mkdir()
-    monkeypatch.setattr(backend_hub.hubClient, "from_env", classmethod(lambda cls: _Entering(mc)))
+    monkeypatch.setattr(backend_hub.HubClient, "from_env", classmethod(lambda cls: _Entering(mc)))
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda cls: ssh))
     report = await backend_hub.sweep_orphans({str(repo)})
     assert report["released"] == [] and report["kept"] == 2 and not report["errors"]
@@ -849,8 +849,8 @@ async def test_sweep_does_not_delete_unrecorded_projects(repo, tmp_path, monkeyp
     ssh = FakeSsh(tmp_path / "hub")
     ssh.base.mkdir()
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda cls: ssh))
-    monkeypatch.setenv("hub_MCP_BASE", "http://x")
-    monkeypatch.setenv("hub_MCP_TOKEN", "t")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://x")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", "t")
     projects = [{"id": "p-orphan", "workspaceRoot": f"{ssh.base}/hub-dddddddddddddddd"},
                 {"id": "p-owner", "workspaceRoot": "/home/u/owner-project"},
                 {"id": "p-foreign", "workspaceRoot": "/elsewhere/hub-eeeeeeeeeeeeeeee"}]
@@ -865,7 +865,7 @@ async def test_sweep_does_not_delete_unrecorded_projects(repo, tmp_path, monkeyp
             if name == "t3_project_delete":
                 deleted.append(args["projectId"])
             return {}
-    monkeypatch.setattr(backend_hub.hubClient, "from_env", classmethod(lambda cls: _Entering(Mc())))
+    monkeypatch.setattr(backend_hub.HubClient, "from_env", classmethod(lambda cls: _Entering(Mc())))
     report = await backend_hub.sweep_orphans(set())
     assert deleted == [] and report["projects"] == []
     assert not getattr(ssh, "scrubbed", [])
@@ -874,21 +874,21 @@ async def test_sweep_does_not_delete_unrecorded_projects(repo, tmp_path, monkeyp
 def test_quota_hold_names_the_hub_alternative(monkeypatch):
     from app.models import hub_alternative_hint
 
-    for key, value in {"hub_MCP_BASE": "http://x", "hub_MCP_TOKEN": "t",
-                       "hub_HUB_SSH": "u@h", "hub_HUB_SSH_KEY": "/k"}.items():
+    for key, value in {"ORCHESTRA_HUB_MCP_BASE": "http://x", "ORCHESTRA_HUB_MCP_TOKEN": "t",
+                       "ORCHESTRA_HUB_SSH": "u@h", "ORCHESTRA_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
     assert "model='hubsol'" in hub_alternative_hint("luna")
     assert "model='hubsol'" in hub_alternative_hint("opus")
     assert hub_alternative_hint("grok") == ""
-    monkeypatch.delenv("hub_HUB_SSH")
+    monkeypatch.delenv("ORCHESTRA_HUB_SSH")
     assert hub_alternative_hint("opus") == ""
 
 
 def test_quota_refusal_message_carries_the_hint(monkeypatch):
     from app.quota_gate import QuotaDecision, QuotaGateError
 
-    for key, value in {"hub_MCP_BASE": "http://x", "hub_MCP_TOKEN": "t",
-                       "hub_HUB_SSH": "u@h", "hub_HUB_SSH_KEY": "/k"}.items():
+    for key, value in {"ORCHESTRA_HUB_MCP_BASE": "http://x", "ORCHESTRA_HUB_MCP_TOKEN": "t",
+                       "ORCHESTRA_HUB_SSH": "u@h", "ORCHESTRA_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
     decision = QuotaDecision(
         state="blocked", model="gpt-6-luna", provider="codex", provider_label="Codex", lane="luna",
@@ -900,8 +900,8 @@ def test_quota_refusal_message_carries_the_hint(monkeypatch):
 def test_hub_sol_is_allowed_for_agents_while_our_own_sol_stays_refused(monkeypatch):
     from app import models
 
-    for key, value in {"hub_MCP_BASE": "http://x", "hub_MCP_TOKEN": "t",
-                       "hub_HUB_SSH": "u@h", "hub_HUB_SSH_KEY": "/k"}.items():
+    for key, value in {"ORCHESTRA_HUB_MCP_BASE": "http://x", "ORCHESTRA_HUB_MCP_TOKEN": "t",
+                       "ORCHESTRA_HUB_SSH": "u@h", "ORCHESTRA_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
     assert models.resolve_model("hubsol") == "hub-gpt-6.2-sol"
     models.ensure_spawn_allowed("hub-gpt-6.2-sol")
@@ -1168,7 +1168,7 @@ def test_project_options_come_from_the_projects_file(tmp_path, monkeypatch):
     table = tmp_path / "projects.json"
     table.write_text(json.dumps({str(tmp_path / "big-project"): {
         "max_total_mb": 1024, "max_files": 90000, "persistent": True}}))
-    monkeypatch.setenv("hub_HUB_PROJECTS_FILE", str(table))
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(table))
     big = hw.project_options(str(tmp_path / "big-project"))
     assert (big.max_total_bytes, big.max_files, big.persistent) == (1024 * 1024 * 1024, 90000, True)
     other = hw.project_options(str(tmp_path / "other"))
@@ -1186,7 +1186,7 @@ def test_project_options_wildcard_fallback(tmp_path, monkeypatch):
             "max_files": 20000, "persistent": False, "clean_start": True,
         },
     }))
-    monkeypatch.setenv("hub_HUB_PROJECTS_FILE", str(table))
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(table))
     matched = hw.project_options(str(tmp_path / "persistent-project"))
     assert (matched.persistent, matched.clean_start, matched.max_total_bytes) == (True, True, 1024 * 1024 * 1024)
     fallback = hw.project_options(str(tmp_path / "unlisted-project"))
@@ -1214,7 +1214,7 @@ async def test_a_failed_first_turn_is_retried_as_a_first_upload(repo, tmp_path, 
     _big_tree(repo)
     table = tmp_path / "projects.json"
     table.write_text(json.dumps({str(repo): {"max_total_mb": 0.0005}}))      # ~500 bytes: too small
-    monkeypatch.setenv("hub_HUB_PROJECTS_FILE", str(table))
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(table))
     backend, ssh, mc = _backend(repo, tmp_path, monkeypatch, lambda d: None)
     backend._scope = str(repo)
     monkeypatch.setattr(hw, "known_secret_values", lambda extra=None: [])
@@ -1244,7 +1244,7 @@ async def test_ssh_failures_always_say_what_failed(monkeypatch):
 def _persistent(tmp_path, monkeypatch, repo):
     table = tmp_path / "projects.json"
     table.write_text(json.dumps({str(repo): {"persistent": True}}))
-    monkeypatch.setenv("hub_HUB_PROJECTS_FILE", str(table))
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(table))
 
 
 @pytest.mark.asyncio
@@ -1276,7 +1276,7 @@ async def test_persistent_project_copy_is_reused_and_only_the_delta_is_sent(repo
     await hw.release_workspace(second._state, ssh, mc)
     base_dir = Path(await ssh.base_dir_for(str(repo)))
     assert (base_dir / "calc.py").exists() and hw.BaseState.load(str(repo)).manifest
-    monkeypatch.setattr(backend_hub.hubClient, "from_env", classmethod(lambda cls: _Entering(mc)))
+    monkeypatch.setattr(backend_hub.HubClient, "from_env", classmethod(lambda cls: _Entering(mc)))
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda cls: ssh))
     old = base_dir
     import os as _os, time as _time
@@ -1313,8 +1313,8 @@ async def test_hub_model_change_reconfigures_the_thread_or_says_it_started_a_new
 
     async def refuse(name, args):
         if name == "t3_thread_configure":
-            from app.hub_client import hubError
-            raise hubError("cannot switch provider")
+            from app.hub_client import HubError
+            raise HubError("cannot switch provider")
         return await FakeMc.tool_call(mc, name, args)
     mc.tool_call = refuse
     await backend.retarget_model("hub-gpt-6.2-sol")
@@ -1344,8 +1344,8 @@ def test_session_hands_owned_dirs_and_scope_to_the_hub_backend(monkeypatch):
 
     from app.session import AgentSession
 
-    for key, value in {"hub_MCP_BASE": "http://x", "hub_MCP_TOKEN": "t",
-                       "hub_HUB_SSH": "u@h", "hub_HUB_SSH_KEY": "/k"}.items():
+    for key, value in {"ORCHESTRA_HUB_MCP_BASE": "http://x", "ORCHESTRA_HUB_MCP_TOKEN": "t",
+                       "ORCHESTRA_HUB_SSH": "u@h", "ORCHESTRA_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
     session = AgentSession(id="i", name="w", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.2-sol",
                            system_prompt="x", role="worker", owned_dirs=["src", "docs"],
@@ -1391,8 +1391,8 @@ def test_the_session_hands_its_live_owned_dirs_to_the_hub_backend(monkeypatch):
 
     from app.session import AgentSession
 
-    for key, value in {"hub_MCP_BASE": "http://x", "hub_MCP_TOKEN": "t",
-                       "hub_HUB_SSH": "u@h", "hub_HUB_SSH_KEY": "/k"}.items():
+    for key, value in {"ORCHESTRA_HUB_MCP_BASE": "http://x", "ORCHESTRA_HUB_MCP_TOKEN": "t",
+                       "ORCHESTRA_HUB_SSH": "u@h", "ORCHESTRA_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
     session = AgentSession(id="i", name="w", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.2-sol",
                            system_prompt="x", role="worker", owned_dirs=["a"],
@@ -1764,8 +1764,8 @@ def test_the_session_gives_the_hub_backend_its_identity_and_bridge(monkeypatch):
 
     from app.session import AgentSession
 
-    for key, value in {"hub_MCP_BASE": "http://x", "hub_MCP_TOKEN": "t",
-                       "hub_HUB_SSH": "u@h", "hub_HUB_SSH_KEY": "/k"}.items():
+    for key, value in {"ORCHESTRA_HUB_MCP_BASE": "http://x", "ORCHESTRA_HUB_MCP_TOKEN": "t",
+                       "ORCHESTRA_HUB_SSH": "u@h", "ORCHESTRA_HUB_SSH_KEY": "/k"}.items():
         monkeypatch.setenv(key, value)
     session = AgentSession(id="i-1", name="w1", scope="/p/big", cwd="/p/big/wt", model="hub-gpt-6.2-sol",
                            system_prompt="x", role="worker", parent_name="orch-9",
@@ -1873,8 +1873,8 @@ async def test_a_lost_hub_project_is_recreated_and_uploaded_again_once(repo, tmp
 
     async def always_fail(name, args, real=mc.tool_call):
         if name == "t3_thread_launch":
-            from app.hub_client import hubError
-            raise hubError('{"code":"orchestration_error"}')
+            from app.hub_client import HubError
+            raise HubError('{"code":"orchestration_error"}')
         return await real(name, args)
     mc.tool_call = always_fail
     state.project_id, state.thread_id = "mcp:gone", ""
@@ -2024,7 +2024,7 @@ async def test_provider_limit_fails_turn_and_notifies_exact_parent(
     repo, tmp_path, monkeypatch, model, alternative, source,
 ):
     from app.hub_outbox import HubBridge, Identity
-    from app.hub_client import hubError
+    from app.hub_client import HubError
 
     backend, ssh, mc = _backend(repo, tmp_path, monkeypatch, lambda d: None)
     backend.model = model
@@ -2033,7 +2033,7 @@ async def test_provider_limit_fails_turn_and_notifies_exact_parent(
 
     async def call(name, args):
         if source == "exception" and name == "t3_thread_launch":
-            raise hubError("rate_limit_exceeded for private@example.invalid")
+            raise HubError("rate_limit_exceeded for private@example.invalid")
         if name == "t3_thread_wait":
             if source == "status":
                 return {"status": "failed", "error": {"code": "usage_limit_reached",

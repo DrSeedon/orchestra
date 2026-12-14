@@ -843,7 +843,7 @@ def test_gc_does_not_destroy_rules_when_git_or_file_is_unsafe(env, monkeypatch, 
 async def test_hub_initial_resume_expiry_and_replacement_use_matching_rules_only(env, tmp_path, monkeypatch):
     from app import backend_hub as hub, hub_workspace as hw
     from app.hub_outbox import HubBridge, Identity
-    from app.hub_client import hubError
+    from app.hub_client import HubError
 
     monkeypatch.setattr(hw, "STATE_DIR", tmp_path / "hub-state")
     now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
@@ -872,7 +872,7 @@ async def test_hub_initial_resume_expiry_and_replacement_use_matching_rules_only
     assert "replaces all earlier" in withdrawn and "(no active temporary rules)" in withdrawn
     assert "FOR-THIS-HUB" not in withdrawn and new["id"] not in withdrawn
     temp_rules.add_rule(env["orch"], "FOR-REPLACEMENT", "audit", ["workers"])
-    api.side_effect = [hubError("thread not found"), {"runId": "r2", "threadId": "t2"}]
+    api.side_effect = [HubError("thread not found"), {"runId": "r2", "threadId": "t2"}]
     await backend._start(mc, state, backend._prompt("replace", first=False))
     replacement = api.await_args.args[1]["message"]
     assert "FOR-REPLACEMENT" in replacement and replacement.count("<temporary-rules>") == 1

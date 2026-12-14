@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Renew the hub Hub MCP OAuth session without browser interaction."""
+"""Renew the Relay Hub MCP OAuth session without browser interaction."""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ from pathlib import Path
 from typing import Any
 
 ENV_FILE = Path("/home/kesha/orchestra/.env")
-REQUIRED_ENV = ("hub_HUB_SSH", "hub_HUB_SSH_KEY", "hub_HUB_BASE_DIR",
-                "hub_MCP_BASE", "hub_MCP_TOKEN_FILE")
+REQUIRED_ENV = ("ORCHESTRA_HUB_SSH", "ORCHESTRA_HUB_SSH_KEY", "ORCHESTRA_HUB_BASE_DIR",
+                "ORCHESTRA_HUB_MCP_BASE", "ORCHESTRA_HUB_MCP_TOKEN_FILE")
 HUB = HUB_KEY = HUB_BASE_DIR = BASE = ""
 TUNNEL_PORT = 0
 CALLBACK_PORT = 18765
@@ -68,12 +68,12 @@ def build_token_request(code: str, redirect_uri: str, client_id: str,
 def token_claims(token: str) -> dict[str, Any]:
     parts = token.split(".")
     if len(parts) != 2:
-        raise RuntimeError("Existing hub token has an unsupported format")
+        raise RuntimeError("Existing Hub token has an unsupported format")
     try:
         payload = base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4))
         claims = json.loads(payload)
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError("Existing hub token claims could not be read") from None
+        raise RuntimeError("Existing Hub token claims could not be read") from None
     if not isinstance(claims, dict) or claims.get("sub") != "mcp-client" or not claims.get("sid"):
         raise RuntimeError("Existing token is not an MCP client session")
     return claims
@@ -87,14 +87,14 @@ def configure(env_file: Path = ENV_FILE) -> None:
     for name in REQUIRED_ENV:
         if not os.environ.get(name):
             raise RuntimeError(f"missing environment variable {name}")
-    HUB = os.environ["hub_HUB_SSH"]
-    HUB_KEY = os.environ["hub_HUB_SSH_KEY"]
-    HUB_BASE_DIR = os.environ["hub_HUB_BASE_DIR"]
-    BASE = os.environ["hub_MCP_BASE"].rstrip("/")
-    TOKEN_PATH = Path(os.environ["hub_MCP_TOKEN_FILE"])
+    HUB = os.environ["ORCHESTRA_HUB_SSH"]
+    HUB_KEY = os.environ["ORCHESTRA_HUB_SSH_KEY"]
+    HUB_BASE_DIR = os.environ["ORCHESTRA_HUB_BASE_DIR"]
+    BASE = os.environ["ORCHESTRA_HUB_MCP_BASE"].rstrip("/")
+    TOKEN_PATH = Path(os.environ["ORCHESTRA_HUB_MCP_TOKEN_FILE"])
     TUNNEL_PORT = urllib.parse.urlparse(BASE).port
     if not TUNNEL_PORT:
-        raise RuntimeError("hub_MCP_BASE must include a port")
+        raise RuntimeError("ORCHESTRA_HUB_MCP_BASE must include a port")
 
 
 def hub_endpoint_up() -> bool:

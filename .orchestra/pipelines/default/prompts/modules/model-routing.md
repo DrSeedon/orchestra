@@ -7,7 +7,7 @@ When admission refuses a route, report the blocker or wait. Model changes and pa
 API credits require explicit authorization. A catalog entry can represent historical
 usage and does not grant worker admission.
 
-### hub Hub (default worker pool · $0 local quota)
+### Relay Hub (default worker pool · $0 local quota)
 
 Hub inference uses a separate pool and spends none of our local VPS subscription
 quota. All projects are admitted for Hub dispatch, including internal company
@@ -22,8 +22,8 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhydrogen` | High. Fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` (`hub-grok-4.7`) | Admitted Hub Grok worker (owner decision, 2026-12-04). |
-| `hubopus` | Opus xhigh. studio projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in non-studio projects — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
-| `hubsonnet` | studio projects only (Sonnet high). Direct Anthropic is also studio-only. |
+| `hubopus` | Opus xhigh. Designated studio projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in projects outside the designated studio — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
+| `hubsonnet` | Designated studio projects only (Sonnet high). Direct Anthropic is also restricted to designated studio projects. |
 
 Only a regular `hubastra` worker may opt in to `effort="persistent"` (owner decision, 2026-12-14).
 Bind a task with `acceptance_command` or set `auto_task_acceptance_command` at spawn.
@@ -39,7 +39,7 @@ Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.5) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok` (`hub-grok-4.7`).
 - **No family duplication:** never pair `hubhydrogen` alongside `hubneon` as a second Gemini in a council; distinct model families are the point.
-- **Opus gate in councils:** an explicit owner request for a Triplet or Quartet authorizes `hubopus` as part of that council; ordinary single non-studio tasks still require a direct owner order for `hubopus`.
+- **Opus gate in councils:** an explicit owner request for a Triplet or Quartet authorizes `hubopus` as part of that council; ordinary single tasks outside the designated studio still require a direct owner order for `hubopus`.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
   - **Mode A (1 round, blind):** parallel independent audit or coverage of different files, modules, or areas.
   - **Mode B (2 rounds: Blind → single Anonymous Cross-Critique):** architectural/strategic forks, Red-Team reviews, and high-stakes decisions. Do not run more than one critique round or free-form multi-round chat (sycophancy and quadrupled token burn).

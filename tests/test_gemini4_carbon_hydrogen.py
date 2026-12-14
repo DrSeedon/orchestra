@@ -23,7 +23,7 @@ def test_carbon_and_hydrogen_aliases_and_context_limits():
         assert decision.provider == "antigravity_gemini"
 
 
-@pytest.mark.parametrize("scope", ["/home/kesha/orchestra", "/home/kesha/seedon", "/mnt/studio/game"])
+@pytest.mark.parametrize("scope", ["/home/kesha/orchestra", "/home/kesha/seedon", "/mnt/studio-alpha/game"])
 @pytest.mark.parametrize("alias", ["hubneon", "hubhydrogen", "hub-gemini-4-neon", "hub-gemini-4-hydrogen"])
 def test_neon_and_hydrogen_admitted_across_all_project_scopes(scope, alias, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)

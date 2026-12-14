@@ -71,8 +71,14 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
     dict(role='worker', pipeline='custom', scope='relative', task_id=''),
     dict(role='specialist', pipeline='default', scope='/synthetic/design', task_id='V-1257'),
 ])
-def test_allowed_hub_models_pass_existing_config_and_catalog_gates(admission, model_request, context):
-    models.ensure_spawn_allowed(models.resolve_model(model_request), **context)
+def test_allowed_hub_models_pass_existing_config_and_catalog_gates(admission, model_request, context, monkeypatch):
+    model = models.resolve_model(model_request)
+    if model == models.HUB_SONNET_MODEL:
+        with pytest.raises(ValueError, match="designated studio project"):
+            models.ensure_spawn_allowed(model, **context)
+        monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+        context = dict(context, scope="/studio-alpha")
+    models.ensure_spawn_allowed(model, **context)
 
 
 @pytest.mark.parametrize('model', [f' {models.HUB_SOL_MODEL.upper()} ', 'HUBSOL'])

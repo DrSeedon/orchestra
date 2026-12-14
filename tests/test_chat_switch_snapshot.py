@@ -45,7 +45,7 @@ def _rows(name, role="worker"):
 
 @pytest.mark.parametrize(("name", "role"), [
     ("cog-second-brain-orchestrator", "orchestrator"), ("katya-work-orchestrator", "orchestrator"),
-    ("hub-orchestrator", "orchestrator"), ("nested-orchestrator", "sub-orchestrator"),
+    ("studio-alpha-orchestrator", "orchestrator"), ("nested-orchestrator", "sub-orchestrator"),
     ("heavy-worker", "worker"),
 ])
 def test_snapshot_revalidation_and_full_detail_across_agents(name, role):

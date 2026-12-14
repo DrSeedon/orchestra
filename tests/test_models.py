@@ -246,15 +246,17 @@ def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_loca
     with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
         models.ensure_spawn_allowed(models.resolve_model("hubluna"))
 
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     for allowed in (
         "hubsol", "hub-gpt-6.2-sol", "hubastra", "hubastra62", "hub-gpt-6.2-astra",
         "hubastra63", "hub-gpt-6.3-astra",
         "hubneon", "hubhydrogen", "hubopus", "hubsonnet",
     ):
         resolved = models.resolve_model(allowed)
-        models.ensure_hub_worker_allowed(allowed)
-        models.ensure_hub_worker_allowed(resolved)
-        models.ensure_spawn_allowed(resolved)
+        context = {"scope": "/studio-alpha"} if resolved == models.HUB_SONNET_MODEL else {}
+        models.ensure_hub_worker_allowed(allowed, **context)
+        models.ensure_hub_worker_allowed(resolved, **context)
+        models.ensure_spawn_allowed(resolved, **context)
 
     models.ensure_hub_worker_allowed("luna")
     models.ensure_spawn_allowed(models.resolve_model("luna"), model_reason="local cron watchdog")
@@ -276,7 +278,7 @@ def test_v1319_historical_models_are_not_admitted_or_recommended(alias, model, m
     if model.startswith("hub-"):
         for route in (alias, model):
             with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
-                models.ensure_hub_worker_allowed(route, scope="/mnt/studio/game", role="specialist")
+                models.ensure_hub_worker_allowed(route, scope="/mnt/studio-alpha/game", role="specialist")
         with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
             models.ensure_spawn_allowed(model)
     else:
@@ -285,3 +287,59 @@ def test_v1319_historical_models_are_not_admitted_or_recommended(alias, model, m
     advice = models.recommend_task_route("Count files", "worker", alias)
     assert advice["selected_model"] == alias
     assert advice["recommended_model"] is None
+
+
+def test_studio_scope_matches_configured_components_only(tmp_path, monkeypatch):
+    from app import models
+
+    monkeypatch.delenv("ORCHESTRA_STUDIO_PATH_TOKENS", raising=False)
+    assert models.studio_path_tokens() == frozenset()
+    assert not models.is_studio_scope("/studio-alpha/game")
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", " Studio-Alpha, , studio-beta, studio-beta ")
+    assert models.studio_path_tokens() == {"studio-alpha", "studio-beta"}
+    for scope in ("/projects/STUDIO-ALPHA/game", "/studio-beta"):
+        assert models.is_studio_scope(scope)
+    for scope in ("", " ", "/not-studio-alpha", "/studio-alpha-extra", "/studio-alpha/../other"):
+        assert not models.is_studio_scope(scope)
+    (tmp_path / "ordinary").mkdir()
+    (tmp_path / "studio-alpha").symlink_to(tmp_path / "ordinary")
+    assert not models.is_studio_scope(str(tmp_path / "studio-alpha"))
+
+
+@pytest.mark.parametrize("flag", ["studio", "allow_hub_claude"])
+def test_studio_file_requires_exact_project_and_boolean_and_reloads(flag, tmp_path, monkeypatch):
+    import json
+    from app import models, hub_workspace
+
+    config = tmp_path / "hub-projects.json"
+    monkeypatch.delenv("ORCHESTRA_HUB_PROJECTS_FILE", raising=False)
+    monkeypatch.setattr(hub_workspace, "DATA_DIR", tmp_path)
+    scope = str(tmp_path / "ordinary")
+    for contents in ("{", "[]", "null", json.dumps({"*": {flag: True}}),
+                     json.dumps({scope: {flag: 1}}), json.dumps({scope: {flag: "true"}})):
+        config.write_text(contents)
+        assert not models.is_studio_scope(scope)
+    config.write_text(json.dumps({scope + "/": {flag: True}}))
+    assert models.is_studio_scope(scope)
+    assert not models.is_studio_scope(scope + "/child")
+    models.ensure_project_model_allowed("hubsonnet", scope, repo_path=scope + "/child")
+    with pytest.raises(ValueError, match="designated studio project"):
+        models.ensure_project_model_allowed("hubsonnet", "/other", repo_path=scope)
+    config.write_text(json.dumps({scope: {flag: False}}))
+    assert not models.is_studio_scope(scope)
+
+
+@pytest.mark.parametrize("route", ["hub", "hubsonnet", "HUB-CLAUDE-SONNET-5-5"])
+def test_studio_admission_checks_aliases_and_worker_recovery(monkeypatch, route):
+    from app import models, backend_hub
+
+    scope = "/studio-alpha"
+    backend = backend_hub.HubBackend(models.HUB_SONNET_MODEL, scope, scope=scope)
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    models.ensure_hub_worker_allowed(route, scope=scope)
+    backend._ensure_model_allowed()
+    monkeypatch.delenv("ORCHESTRA_STUDIO_PATH_TOKENS")
+    with pytest.raises(ValueError, match="designated studio project"):
+        models.ensure_hub_worker_allowed(route, scope=scope)
+    with pytest.raises(ValueError, match="designated studio project"):
+        backend._ensure_model_allowed()

@@ -72,6 +72,12 @@ _CATALOG_SANDBOX = Path(tempfile.mkdtemp(prefix="orchestra-test-catalog-"))
 os.environ["ORCHESTRA_PROJECT_CATALOG"] = str(_CATALOG_SANDBOX / "projects.yaml")
 os.environ["ORCHESTRA_PROJECT_CATALOG_ROOT"] = str(_CATALOG_SANDBOX / "scopes")
 
+# Keep operator Hub credentials and project grants out of test collection and child processes.
+for _key in tuple(os.environ):
+    if _key.startswith(("ORCHESTRA_HUB_", "HUB_RELAY", "T3_VPS_RELAY_", "ORCHESTRA_STUDIO_")):
+        os.environ.pop(_key)
+os.environ["ORCHESTRA_HUB_PROJECTS_FILE"] = str(_CATALOG_SANDBOX / "hub-projects.json")
+
 # Isolated Claude profiles are untracked operator config (`data/claude_profiles.json`),
 # registered into the model registry at import time. A test run must never pick up the
 # operator's real profiles; tests opt in with their own synthetic file. Missing = 0 profiles.
@@ -275,7 +281,7 @@ def _offline_hub_pool_fetch(monkeypatch):
 def isolated_hub_env(monkeypatch, tmp_path):
     """Keep local relay tests independent of all inherited Hub routing/settings."""
     for key in list(os.environ):
-        if key.startswith(("hub_", "ORCHESTRA_HUB_", "HUB_RELAY", "T3_VPS_")):
+        if key.startswith(("ORCHESTRA_HUB_", "HUB_RELAY", "T3_VPS_")):
             monkeypatch.delenv(key)
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))
 
@@ -283,11 +289,11 @@ def isolated_hub_env(monkeypatch, tmp_path):
 @pytest.fixture
 def configured_hub(tmp_path, monkeypatch):
     """Supply synthetic settings while keeping hub configuration admission real."""
-    monkeypatch.setenv("hub_MCP_BASE", "http://hub.invalid")
-    monkeypatch.setenv("hub_MCP_TOKEN", "orchestra-test-only-token")
-    monkeypatch.delenv("hub_MCP_TOKEN_FILE", raising=False)
-    monkeypatch.setenv("hub_HUB_SSH", "test@hub.invalid")
-    monkeypatch.setenv("hub_HUB_SSH_KEY", str(tmp_path / "unused-hub-key"))
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://hub.invalid")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", "orchestra-test-only-token")
+    monkeypatch.delenv("ORCHESTRA_HUB_MCP_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("ORCHESTRA_HUB_SSH", "test@hub.invalid")
+    monkeypatch.setenv("ORCHESTRA_HUB_SSH_KEY", str(tmp_path / "unused-hub-key"))
 
 
 @pytest.fixture(autouse=True)

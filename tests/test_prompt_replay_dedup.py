@@ -4,7 +4,7 @@
    Codex, and Claude while preserving 1x fresh-session delivery and genuine
    dynamic deltas (temporary-rules, worker-memory, owned_dirs / role updates).
 2. Gate `providers/antigravity.md` (`<antigravity-runtime>`) to local VPS
-   Antigravity sessions only — never inject it into hub Hub Gemini
+   Antigravity sessions only — never inject it into Relay Hub Gemini
    relay workers (`hub-gemini-4-neon`, `hub-gemini-4-hydrogen`, etc.).
 """
 
@@ -766,7 +766,7 @@ async def test_resumed_antigravity_worker_memory_delta_delivers_only_memory(
 def test_hub_gemini_workers_do_not_receive_local_antigravity_overlay(
     tmp_path, monkeypatch, hub_model
 ):
-    """Hub Gemini workers run through AntigravityBackend via hub direct relay,
+    """Hub Gemini workers run through AntigravityBackend via Hub direct relay,
     but must NOT receive local VPS OAuth rules (`providers/antigravity.md`)."""
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))

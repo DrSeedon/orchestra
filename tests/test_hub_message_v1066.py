@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from app import backend_hub as hub, hub_workspace as hw
-from app.hub_client import hubClient, hubError
+from app.hub_client import HubClient, HubError
 from tests.test_hub_workspace import (
     FakeSsh, _backend, _failed_hub_runs, _offline_hub_pool, _turn, repo,
 )
@@ -34,7 +34,7 @@ def transport(tmp_path, monkeypatch):
     remote.mkdir()
     monkeypatch.setattr(hw, "STATE_DIR", tmp_path / "states")
     monkeypatch.setattr(hw, "known_secret_values", lambda extra=None: [v for v in extra or [] if v])
-    backend = hub.HubBackend("hub-gpt-6.1-sol", str(tmp_path))
+    backend = hub.HubBackend("hub-gpt-6.2-sol", str(tmp_path))
     backend._ssh = LocalSsh(remote)
     state = hw.WorkspaceState(ws_id, str(tmp_path), str(remote),
                               project_id="project", thread_id="old-thread")
@@ -95,7 +95,7 @@ async def test_native_attachment_survives_full_composition(transport, monkeypatc
         expected = preamble + prompt if route == "fallback" and name == "t3_thread_launch" else prompt
         assert content(state, args["message"]) == expected
         if route == "fallback" and name == "t3_thread_send":
-            raise hubError("thread is archived")
+            raise HubError("thread is archived")
         return {"threadId": "new-thread", "runId": "run"}
 
     mc.tool_call = call
@@ -133,12 +133,12 @@ async def test_fallback_checks_added_preamble_and_keeps_old_thread_on_launch_fai
         calls.append((name, args))
         if name == "t3_thread_send":
             assert args["message"] == "x" * 120_000
-            raise hubError("thread cannot accept messages")
+            raise HubError("thread cannot accept messages")
         assert content(state, args["message"]) == "P" * 5 + "x" * 120_000
-        raise hubError("launch rejected", invalid_params=True)
+        raise HubError("launch rejected", invalid_params=True)
 
     mc.tool_call = call
-    with pytest.raises(hubError, match="launch rejected"):
+    with pytest.raises(HubError, match="launch rejected"):
         await backend._start(mc, state, "x" * 120_000)
     assert len(calls) == 2
     assert state.thread_id == hw.WorkspaceState.load(state.ws_id).thread_id == "old-thread"
@@ -164,7 +164,7 @@ async def test_invalid_parameters_or_uncertain_send_never_replace_thread(
         if operation == "retarget":
             assert body["params"]["arguments"] == {
                 "threadId": "old-thread",
-                "modelSelection": {"instanceId": "codex", "model": "gpt-6.1-sol"},
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
             }
         if failure == "uncertain":
             raise httpx.ReadError("uncertain", request=request)
@@ -177,12 +177,12 @@ async def test_invalid_parameters_or_uncertain_send_never_replace_thread(
             "isError": True, "content": [{"type": "text", "text": '{"code":"invalid_params"}'}]}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        mc = hubClient("http://mock", "test-token", client=http)
+        mc = HubClient("http://mock", "test-token", client=http)
         mc._initialized = True
         monkeypatch.setattr(backend, "_client", AsyncMock(return_value=mc))
-        with pytest.raises(hubError) as error:
+        with pytest.raises(HubError) as error:
             if operation == "retarget":
-                await backend.retarget_model("hub-gpt-6.1-sol")
+                await backend.retarget_model("hub-gpt-6.2-sol")
             elif operation == "steer":
                 await backend.send("steer")
             else:
@@ -190,7 +190,7 @@ async def test_invalid_parameters_or_uncertain_send_never_replace_thread(
     assert error.value.retryable if failure == "uncertain" else error.value.invalid_params
     assert not hub._workspace_lost(error.value)
     assert state.thread_id == hw.WorkspaceState.load(state.ws_id).thread_id == "old-thread"
-    assert backend.model == "hub-gpt-6.1-sol"
+    assert backend.model == "hub-gpt-6.2-sol"
     assert backend._early_steer == []
     assert len(calls) == 1
     if operation == "retarget":
@@ -220,8 +220,8 @@ async def test_large_failure_preserves_input_and_thread_without_replay(transport
         monkeypatch.setattr(LocalSsh, "put_prompt", AsyncMock(side_effect=hw.HubWorkspaceError("upload failed")))
         expected = hw.HubWorkspaceError
     else:
-        expected = asyncio.CancelledError if failure == "cancel" else hubError
-        mc.tool_call.side_effect = expected() if failure == "cancel" else hubError("uncertain", retryable=True)
+        expected = asyncio.CancelledError if failure == "cancel" else HubError
+        mc.tool_call.side_effect = expected() if failure == "cancel" else HubError("uncertain", retryable=True)
     with pytest.raises(expected):
         await backend._start(mc, state, prompt)
     assert state.thread_id == hw.WorkspaceState.load(state.ws_id).thread_id == "old-thread"
@@ -317,7 +317,7 @@ async def test_fallback_does_not_duplicate_existing_preamble(transport, monkeypa
     async def call(name, args):
         assert content(state, args["message"]) == prompt
         if name == "t3_thread_send":
-            raise hubError("thread is archived")
+            raise HubError("thread is archived")
         return {"threadId": "new-thread", "runId": "new-run"}
 
     mc.tool_call.side_effect = call
@@ -330,7 +330,7 @@ async def test_launch_without_run_id_keeps_created_thread_for_reconciliation(tra
     backend, state, mc = transport
     state.thread_id = ""
     mc.tool_call.return_value = {"threadId": "created-thread"}
-    with pytest.raises(hubError, match="no runId"):
+    with pytest.raises(HubError, match="no runId"):
         await backend._start(mc, state, "x" * 120_001)
     assert state.thread_id == hw.WorkspaceState.load(state.ws_id).thread_id == "created-thread"
     mc.tool_call.assert_awaited_once()
@@ -385,7 +385,7 @@ async def test_early_steers_survive_start_failure_and_new_arrival(repo, tmp_path
     async def fail_start(name, args):
         if name == "t3_thread_launch":
             backend._early_steer.append("arrived during start")
-            raise hubError("invalid parameters", invalid_params=True)
+            raise HubError("invalid parameters", invalid_params=True)
         return await original(name, args)
 
     mc.tool_call = fail_start

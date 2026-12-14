@@ -1,4 +1,4 @@
-"""HubBackend — a worker whose model runs on the hub hub (BackendLike), V-1008.
+"""HubBackend — a worker whose model runs on the Relay Hub (BackendLike), V-1008.
 
 One send()/events() pair is one turn. The first turn uploads the worker's worktree (only what
 the task needs, no credentials) to a private directory on the hub, registers it as a hub
@@ -33,7 +33,7 @@ from app.models import (
     ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec,
     require_persistent_worker,
 )
-from app.hub_client import hubClient, hubError, _last_assistant_text
+from app.hub_client import HubClient, HubError, _last_assistant_text
 from app.usage_contract import AggregateUsage, TurnUsage, current_context
 
 logger = logging.getLogger(__name__)
@@ -241,23 +241,23 @@ _slots: asyncio.Semaphore | None = None
 
 
 def _turn_slots() -> asyncio.Semaphore:
-    """The hub is shared by many users: cap our concurrent hub turns (hub_HUB_MAX_THREADS)."""
+    """The hub is shared by many users: cap our concurrent hub turns (ORCHESTRA_HUB_MAX_THREADS)."""
     global _slots
     if _slots is None:
-        _slots = asyncio.Semaphore(max(1, int(os.environ.get("hub_HUB_MAX_THREADS", "3"))))
+        _slots = asyncio.Semaphore(max(1, int(os.environ.get("ORCHESTRA_HUB_MAX_THREADS", "3"))))
     return _slots
 
 
 def hub_configured() -> str | None:
     """None when hub workers can run; else the exact list of missing settings."""
     missing = []
-    if not os.environ.get("hub_MCP_BASE", "").strip():
-        missing.append("hub_MCP_BASE")
-    if not (os.environ.get("hub_MCP_TOKEN", "").strip()
-            or os.environ.get("hub_MCP_TOKEN_FILE", "").strip()):
-        missing.append("hub_MCP_TOKEN or hub_MCP_TOKEN_FILE")
+    if not os.environ.get("ORCHESTRA_HUB_MCP_BASE", "").strip():
+        missing.append("ORCHESTRA_HUB_MCP_BASE")
+    if not (os.environ.get("ORCHESTRA_HUB_MCP_TOKEN", "").strip()
+            or os.environ.get("ORCHESTRA_HUB_MCP_TOKEN_FILE", "").strip()):
+        missing.append("ORCHESTRA_HUB_MCP_TOKEN or ORCHESTRA_HUB_MCP_TOKEN_FILE")
     if hw.HubSsh.from_env() is None:
-        missing.append("hub_HUB_SSH and hub_HUB_SSH_KEY")
+        missing.append("ORCHESTRA_HUB_SSH and ORCHESTRA_HUB_SSH_KEY")
     return ("hub workers are not configured; set " + ", ".join(missing)) if missing else None
 
 
@@ -404,7 +404,7 @@ def _provider_limit(value: object, *, failed: bool = True) -> str | None:
 
 def _workspace_lost(exc: Exception) -> bool:
     """The hub says the project it was asked to start in does not exist (any more)."""
-    if isinstance(exc, hubError) and (exc.retryable or exc.invalid_params):
+    if isinstance(exc, HubError) and (exc.retryable or exc.invalid_params):
         return False
     text = str(exc).lower()
     return "orchestration_error" in text or "not_found" in text or "not found" in text
@@ -458,7 +458,7 @@ class HubBackend:
         self._bridge = bridge        # hub_outbox.HubBridge: the worker's identity and its outbox executor
         self._scope = scope
         self._state: Optional[hw.WorkspaceState] = None
-        self._mc: Optional[hubClient] = None
+        self._mc: Optional[HubClient] = None
         self._ssh: Optional[hw.HubSsh] = None
         self._pending: Optional[str] = None
         self._turn_active = False
@@ -589,14 +589,14 @@ class HubBackend:
             self._state = None
         logger.info("HubBackend connected: model=%s workspace=%s", self.model, self.session_id)
 
-    async def _client(self) -> hubClient:
+    async def _client(self) -> HubClient:
         if self._mc is None:
-            client = hubClient.from_env()
+            client = HubClient.from_env()
             await client.__aenter__()
             self._mc = client
         return self._mc
 
-    async def _model_selection(self, mc: hubClient, model: str,
+    async def _model_selection(self, mc: HubClient, model: str,
                                effort: str | None) -> dict:
         instance, hub_model = HUB_MODELS[model]
         selection = {"instanceId": instance, "model": hub_model}
@@ -648,7 +648,7 @@ class HubBackend:
                 await mc.tool_call("t3_thread_send", {
                     "threadId": state.thread_id, "message": wire, "mode": "steer"})
                 return
-            except hubError as exc:
+            except HubError as exc:
                 if exc.retryable or exc.invalid_params:
                     raise  # Delivery may have succeeded; do not queue the same steer again.
                 logger.warning("hub steer failed, queuing instead: %s", exc)
@@ -685,7 +685,7 @@ class HubBackend:
                 await mc.tool_call("t3_thread_configure", {
                     "threadId": state.thread_id,
                     "modelSelection": selection})
-            except hubError as exc:
+            except HubError as exc:
                 if exc.retryable or exc.invalid_params:
                     raise
                 logger.warning("hub thread re-configure refused (%s); next turn starts a new thread", exc)
@@ -736,7 +736,7 @@ class HubBackend:
 
     async def _correlate_may_have_sent(
         self,
-        mc: hubClient,
+        mc: HubClient,
         sidecar: dict,
         *,
         timeout_s: float = 3.0,
@@ -840,7 +840,7 @@ class HubBackend:
                     found, unlinked = _collect_from_page(activity_page, allow_unpositioned=True)
                     matched_runs.update(found)
                     saw_unlinked_match = saw_unlinked_match or unlinked
-                except hubError:
+                except HubError:
                     activity_page = None
                 if not matched_runs:
                     messages_page = await mc.tool_call("t3_thread_read", {
@@ -853,7 +853,7 @@ class HubBackend:
                     saw_unlinked_match = saw_unlinked_match or unlinked
         except TimeoutError:
             return None, f"correlation timed out after {timeout_s:.1f}s"
-        except hubError as exc:
+        except HubError as exc:
             return None, f"correlation read failed: {exc}"
 
         if len(matched_runs) == 1:
@@ -1015,7 +1015,7 @@ class HubBackend:
                 "run_id": run_id,
                 "error": f"t3_thread_wait probe timed out after {probe_timeout_s:.1f}s",
             }
-        except hubError as exc:
+        except HubError as exc:
             if phase == "finalizing" and self._state is not None and self._state.pending_sync:
                 remote_status = str(self._state.pending_sync.get("provider_status") or "completed")
                 remote_terminal = True
@@ -1093,7 +1093,7 @@ class HubBackend:
         except asyncio.CancelledError:
             self._turn_active = False
             raise
-        except (hw.HubWorkspaceError, hubError, ValueError, OSError) as exc:
+        except (hw.HubWorkspaceError, HubError, ValueError, OSError) as exc:
             limit = str(exc) if isinstance(exc, HubProviderLimit) else _provider_limit(str(exc))
             ok, stop_reason, detail = False, "hub_provider_limit" if limit else "hub_error", str(exc)
             if limit:
@@ -1183,7 +1183,7 @@ class HubBackend:
                 reply = ""
                 try:
                     reply = await self._read_reply(mc, thread_id, run_id)
-                except hubError:
+                except HubError:
                     if not (phase == "finalizing" and state.pending_sync):
                         raise
                 for event in stream.finish(reply):
@@ -1329,7 +1329,7 @@ class HubBackend:
                 try:
                     await hw.check_workspace_file_policy(ssh, state)
                     run_id = await self._start(mc, state, prompt, turn_id=turn_id)
-                except hubError as exc:
+                except HubError as exc:
                     if not _workspace_lost(exc):
                         raise
                     # The hub project (or its copy) no longer exists: build the workspace again, once.
@@ -1441,7 +1441,7 @@ class HubBackend:
                         sent = await mc.tool_call("t3_thread_send", {
                             "threadId": state.thread_id, "message": wire, "mode": "auto"})
                         if not isinstance(sent, dict) or not sent.get("runId"):
-                            raise hubError("hub retry send returned no runId")
+                            raise HubError("Hub retry send returned no runId")
                         self._finalizing_turn = False
                         run_id = sent["runId"]
                         self._write_sidecar(
@@ -1482,7 +1482,7 @@ class HubBackend:
                 found.add(old.ws_id)
         return found
 
-    async def _provision(self, mc: hubClient, ssh: hw.HubSsh, root: Path, state: hw.WorkspaceState,
+    async def _provision(self, mc: HubClient, ssh: hw.HubSsh, root: Path, state: hw.WorkspaceState,
                          plan: hw.UploadPlan, options: hw.ProjectOptions, fresh: bool, scratch: Path) -> list[str]:
         """Bring the hub copy up to date with the worktree and make sure the hub project exists."""
         notes: list[str] = []
@@ -1572,7 +1572,7 @@ class HubBackend:
         name = (getattr(who, "name", "") or "").strip()
         return f"hub-{name}" if name else None
 
-    async def _wire_message(self, mc: hubClient, state: hw.WorkspaceState, prompt: str) -> str:
+    async def _wire_message(self, mc: HubClient, state: hw.WorkspaceState, prompt: str) -> str:
         known = hw.known_secret_values([getattr(mc, "_token", "")])
         prompt = _redact_history(prompt, known)
         hw.assert_no_secret(prompt, known, "the task prompt")
@@ -1597,7 +1597,7 @@ class HubBackend:
 
     async def _start(
         self,
-        mc: hubClient,
+        mc: HubClient,
         state: hw.WorkspaceState,
         prompt: str,
         *,
@@ -1648,7 +1648,7 @@ class HubBackend:
                 sent_crossed_transport = True
                 sent = await mc.tool_call("t3_thread_send", {
                     "threadId": state.thread_id, "message": wire, "mode": "auto"})
-            except hubError as exc:
+            except HubError as exc:
                 # Delivery is uncertain on transport errors. Launching again can duplicate work.
                 if exc.retryable or exc.invalid_params:
                     if exc.invalid_params or not sent_crossed_transport:
@@ -1660,7 +1660,7 @@ class HubBackend:
                     prompt = preamble + prompt
             else:
                 if not isinstance(sent, dict) or not sent.get("runId"):
-                    raise hubError("hub send returned no runId")
+                    raise HubError("Hub send returned no runId")
                 run_id = sent["runId"]
                 self._write_sidecar(
                     state,
@@ -1703,12 +1703,12 @@ class HubBackend:
         )
         try:
             launched = await mc.tool_call("t3_thread_launch", launch_args)
-        except hubError as exc:
+        except HubError as exc:
             if exc.invalid_params:
                 self._clear_sidecar(state, turn_id=eff_turn_id)
             raise
         if not isinstance(launched, dict) or not launched.get("threadId"):
-            raise hubError("hub launch returned no threadId")
+            raise HubError("Hub launch returned no threadId")
         state.thread_id = launched["threadId"]
         state.save()
         run_id = launched.get("runId")
@@ -1722,7 +1722,7 @@ class HubBackend:
                 prompt_sha256=launch_sha,
                 pre_cursor=0,
             )
-            raise hubError("hub launch returned no runId")
+            raise HubError("Hub launch returned no runId")
         self._write_sidecar(
             state,
             turn_id=eff_turn_id,
@@ -1734,10 +1734,10 @@ class HubBackend:
         )
         return run_id
 
-    async def _watch(self, mc: hubClient, thread_id: str, run_id: str,
+    async def _watch(self, mc: HubClient, thread_id: str, run_id: str,
                      stream: HubActivityStream) -> AsyncIterator[AgentEvent]:
         """Wait for the run, translating new timeline items into events every poll slice."""
-        limit = float(os.environ.get("hub_HUB_TURN_TIMEOUT_S", "14400"))
+        limit = float(os.environ.get("ORCHESTRA_HUB_TURN_TIMEOUT_S", "14400"))
         deadline = time.monotonic() + limit
         while True:
             waited = await self._watch_call(mc, "t3_thread_wait", {
@@ -1759,9 +1759,9 @@ class HubBackend:
             if time.monotonic() > deadline:
                 with contextlib.suppress(Exception):
                     await mc.tool_call("t3_thread_interrupt", {"threadId": thread_id})
-                raise hubError("hub thread exceeded the turn time limit")
+                raise HubError("hub thread exceeded the turn time limit")
 
-    async def _watch_call(self, mc: hubClient, name: str, arguments: dict):
+    async def _watch_call(self, mc: HubClient, name: str, arguments: dict):
         """Bounded recovery for read calls only; never replay a send or launch here."""
         last_error = None
         try:
@@ -1769,7 +1769,7 @@ class HubBackend:
                 for attempt in range(5):
                     try:
                         return await mc.tool_call(name, arguments)
-                    except hubError as exc:
+                    except HubError as exc:
                         if not exc.retryable or attempt == 4 or self._abort:
                             raise
                         last_error = exc
@@ -1779,9 +1779,9 @@ class HubBackend:
         except TimeoutError:
             if last_error is not None:
                 raise last_error from None
-            raise hubError("hub watch request exceeded 60 seconds", retryable=True) from None
+            raise HubError("hub watch request exceeded 60 seconds", retryable=True) from None
 
-    async def _poll(self, mc: hubClient, thread_id: str, stream: HubActivityStream) -> list[AgentEvent]:
+    async def _poll(self, mc: HubClient, thread_id: str, stream: HubActivityStream) -> list[AgentEvent]:
         """New timeline items since the cursor. A failed poll only loses live detail, never the turn."""
         events: list[AgentEvent] = []
         try:
@@ -1803,13 +1803,13 @@ class HubBackend:
             else:
                 if self._run_evidence is not None:
                     self._run_evidence.activity_complete = False
-        except hubError as exc:
+        except HubError as exc:
             if self._run_evidence is not None:
                 self._run_evidence.activity_complete = False
             logger.warning("hub activity poll failed: %s", exc)
         return events
 
-    async def _read_reply(self, mc: hubClient, thread_id: str, run_id: str) -> str:
+    async def _read_reply(self, mc: HubClient, thread_id: str, run_id: str) -> str:
         read = await self._watch_call(mc, "t3_thread_read", {
             "threadId": thread_id, "view": "messages", "limit": 100})
         if isinstance(read, dict):
@@ -2175,7 +2175,7 @@ async def archive_for_worktree(worktree: str, *, keep_ws_id: str = "",
         problem = hub_configured()
         if problem:
             raise hw.HubWorkspaceError(problem)
-        mc = hubClient.from_env()
+        mc = HubClient.from_env()
         await mc.__aenter__()
     archived: list[str] = []
     try:
@@ -2216,7 +2216,7 @@ async def release_for_worktree(worktree: str, *, keep_ws_id: str = "",
     ssh = ssh or hw.HubSsh.from_env()
     owns_client = mc is None and hub_configured() is None
     if owns_client:
-        mc = hubClient.from_env()
+        mc = HubClient.from_env()
         await mc.__aenter__()
     try:
         for state in states:
@@ -2342,7 +2342,7 @@ async def cleanup_orphaned_hub_artifacts(
                 logger.warning("cleanup_orphaned_hub_artifacts: hub MCP unavailable (%s); continuing SSH-only where safe", problem)
                 report["errors"].append(f"mcp: {problem}")
             else:
-                mc = hubClient.from_env()
+                mc = HubClient.from_env()
                 await mc.__aenter__()
                 owns_mc = True
 

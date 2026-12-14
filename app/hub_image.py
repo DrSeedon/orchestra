@@ -22,7 +22,7 @@ from typing import Callable
 from PIL import Image
 
 from app import hub_workspace as hw
-from app.hub_client import hubClient, hubError
+from app.hub_client import HubClient, HubError
 
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 CLEANUP_SECONDS = 60
@@ -129,7 +129,7 @@ def _read_recovery(state: hw.WorkspaceState) -> dict:
 def _use_relay_codex_home(ssh: hw.HubSsh | None = None) -> bool:
     if getattr(ssh, "is_local", False):
         return True
-    if os.environ.get("hub_HUB_LOCAL", "").strip().lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("ORCHESTRA_HUB_LOCAL", "").strip().lower() in {"1", "true", "yes", "on"}:
         return True
     from app.hub_relay import is_hub_direct_enabled
     return is_hub_direct_enabled("hub-gpt-6.2-sol")
@@ -162,7 +162,7 @@ async def _session_directory(ssh: hw.HubSsh, state: hw.WorkspaceState) -> str | 
     return directory
 
 
-async def _recover_project(mc: hubClient, state: hw.WorkspaceState) -> None:
+async def _recover_project(mc: HubClient, state: hw.WorkspaceState) -> None:
     """A create response may have been lost; discover only our exact workspace."""
     cursor = None
     for _ in range(20):
@@ -181,7 +181,7 @@ async def _recover_project(mc: hubClient, state: hw.WorkspaceState) -> None:
     raise ImageError("cleanup_failed", "project recovery exceeded page limit")
 
 
-async def cleanup(mc: hubClient, ssh: hw.HubSsh, state: hw.WorkspaceState,
+async def cleanup(mc: HubClient, ssh: hw.HubSsh, state: hw.WorkspaceState,
                   progress: Callable[[str], None]) -> None:
     """Stop the producer before deleting its output. Leave state for explicit retry on failure."""
     async with asyncio.timeout(CLEANUP_SECONDS):
@@ -191,7 +191,7 @@ async def cleanup(mc: hubClient, ssh: hw.HubSsh, state: hw.WorkspaceState,
             try:
                 await mc.tool_call("t3_thread_interrupt", {"threadId": state.thread_id})
                 stopped = await mc.tool_call("t3_thread_wait", {"threadId": state.thread_id, "timeoutMs": 10_000})
-            except hubError as exc:
+            except HubError as exc:
                 if not hw._gone(exc):
                     raise
             else:
@@ -209,7 +209,7 @@ async def cleanup(mc: hubClient, ssh: hw.HubSsh, state: hw.WorkspaceState,
         progress("cleanup complete: generated files, thread and workspace removed")
 
 
-async def _produce(mc: hubClient, ssh: hw.HubSsh, state: hw.WorkspaceState,
+async def _produce(mc: HubClient, ssh: hw.HubSsh, state: hw.WorkspaceState,
                    prompt: str, size: str, timeout_seconds: int,
                    output_dir: Path, progress: Callable[[str], None]) -> str:
     from app.backend_hub import HUB_MODELS, TERMINAL, _provider_limit
@@ -309,7 +309,7 @@ def _cleanup_failure(state: hw.WorkspaceState, exc: Exception | asyncio.Cancelle
 def _schedule_cleanup(ssh: hw.HubSsh, state: hw.WorkspaceState) -> None:
     async def run() -> None:
         async with asyncio.timeout(CLEANUP_SECONDS + 5):
-            async with hubClient.from_env() as mc:
+            async with HubClient.from_env() as mc:
                 await cleanup(mc, ssh, state, _stderr_progress)
 
     def done(task: asyncio.Task[None]) -> None:
@@ -347,8 +347,8 @@ async def generate_image(prompt: str, *, count: int = 1, size: str = "",
         destination = Path(output_dir or hw.DATA_DIR / "generated-images").resolve()
         ssh = hw.HubSsh.from_env()
         if ssh is None:
-            raise ImageError("not_configured", "set hub_HUB_SSH and hub_HUB_SSH_KEY")
-        async with hubClient.from_env() as mc:
+            raise ImageError("not_configured", "set ORCHESTRA_HUB_SSH and ORCHESTRA_HUB_SSH_KEY")
+        async with HubClient.from_env() as mc:
             async def run_one() -> tuple[str | None, dict | None, str | None]:
                 state = hw.WorkspaceState(hw.WorkspaceState.new_id(), str(destination), "")
                 path: str | None = None
@@ -389,7 +389,7 @@ async def generate_image(prompt: str, *, count: int = 1, size: str = "",
                 error = error or generation_error
                 if cleanup_error:
                     cleanup_errors.append(cleanup_error)
-    except (ImageError, hubError, hw.HubWorkspaceError, OSError, ValueError) as exc:
+    except (ImageError, HubError, hw.HubWorkspaceError, OSError, ValueError) as exc:
         error = _error(exc)
     result = {"ok": len(paths) == count and error is None and not cleanup_errors, "paths": paths}
     if error:
@@ -404,7 +404,7 @@ async def generate_image(prompt: str, *, count: int = 1, size: str = "",
 def _error(exc: Exception) -> dict:
     if isinstance(exc, ImageError):
         return {"code": exc.code, "message": str(exc)}
-    if isinstance(exc, (hubError, hw.HubWorkspaceError)):
+    if isinstance(exc, (HubError, hw.HubWorkspaceError)):
         from app.backend_hub import _provider_limit
 
         limit = _provider_limit(str(exc))
@@ -413,7 +413,7 @@ def _error(exc: Exception) -> dict:
     if isinstance(exc, tarfile.TarError):
         return {"code": "invalid_output", "message": "hub returned an invalid image archive"}
     if isinstance(exc, ValueError) and str(exc) in {
-            "hub_MCP_BASE is required", "hub_MCP_TOKEN is required"}:
+            "ORCHESTRA_HUB_MCP_BASE is required", "ORCHESTRA_HUB_MCP_TOKEN is required"}:
         return {"code": "not_configured", "message": str(exc)}
     # Transport details can contain host names, home paths or account identifiers.
     return {"code": "hub_unavailable", "message": f"hub request failed ({type(exc).__name__})"}
@@ -429,9 +429,9 @@ async def retry_cleanup(ws_id: str) -> dict:
         return {"ok": False, "error": {"code": "not_configured", "message": "hub SSH is not configured"}}
     try:
         _read_recovery(state)
-        async with hubClient.from_env() as mc:
+        async with HubClient.from_env() as mc:
             await cleanup(mc, ssh, state, lambda m: print(m, file=sys.stderr, flush=True))
-    except (TimeoutError, ImageError, hubError, hw.HubWorkspaceError, OSError, ValueError) as exc:
+    except (TimeoutError, ImageError, HubError, hw.HubWorkspaceError, OSError, ValueError) as exc:
         return {"ok": False, "error": _error(exc)}
     return {"ok": True}
 

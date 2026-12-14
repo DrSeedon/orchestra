@@ -3942,7 +3942,7 @@ const ORCHESTRA_TOOL_TITLES = {
     task_create: 'Create task', task_update: 'Update task', task_list: 'List tasks', task_get: 'Read task',
     dynamic_workflow: 'Start workflow', bg_create: 'Schedule background job',
     bg_list: 'List background jobs', bg_cancel: 'Cancel background job',
-    hub_run: 'hub command', list_pending_deliveries: 'Pending deliveries',
+    hub_run: 'Hub command', list_pending_deliveries: 'Pending deliveries',
     search_logs: 'Search logs', get_log_context: 'Log context',
     bind_worker_task: 'Bind worker task', eval_grant_issue: 'Issue eval grant',
     codex_review: 'Codex review', set_timer: 'Set timer',

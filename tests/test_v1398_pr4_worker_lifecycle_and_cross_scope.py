@@ -49,12 +49,12 @@ def _configure_synthetic_hub_env(tmp_path: Path, monkeypatch) -> None:
     """Keep Hub admission checks self-contained in clean CI without host .env."""
     key_file = tmp_path / "synthetic-hub-ssh-key"
     key_file.write_text("synthetic-test-key\n", encoding="utf-8")
-    monkeypatch.setenv("hub_MCP_BASE", "http://hub.invalid")
-    monkeypatch.setenv("hub_MCP_TOKEN", "pytest-synthetic-hub-val")
-    monkeypatch.delenv("hub_MCP_TOKEN_FILE", raising=False)
-    monkeypatch.delenv("hub_HUB_LOCAL", raising=False)
-    monkeypatch.setenv("hub_HUB_SSH", "pytest@hub.invalid")
-    monkeypatch.setenv("hub_HUB_SSH_KEY", str(key_file))
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://hub.invalid")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", "pytest-synthetic-hub-val")
+    monkeypatch.delenv("ORCHESTRA_HUB_MCP_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_LOCAL", raising=False)
+    monkeypatch.setenv("ORCHESTRA_HUB_SSH", "pytest@hub.invalid")
+    monkeypatch.setenv("ORCHESTRA_HUB_SSH_KEY", str(key_file))
 
 
 def _client() -> TestClient:

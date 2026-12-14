@@ -1072,7 +1072,7 @@ class AgentSession:
         system_prompt = self.system_prompt
         from app.pipeline import provider_prompt_overlay
         # providers/antigravity.md carries local VPS OAuth orchestrator rules; do not
-        # inject it into hub Hub relay workers (hub-gemini-*) running on AntigravityBackend.
+        # inject it into Relay Hub relay workers (hub-gemini-*) running on AntigravityBackend.
         is_hub_model = spec.runtime == "hub" or model.startswith("hub-")
         overlay = (
             ""

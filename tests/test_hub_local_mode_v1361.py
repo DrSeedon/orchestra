@@ -68,7 +68,7 @@ def test_hub_pool_http_relay_base_success_and_redaction(monkeypatch):
                 },
             )
 
-    monkeypatch.setenv("hub_RELAY_BASE", "http://127.0.0.1:18180/")
+    monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://127.0.0.1:18180/")
     monkeypatch.setattr(hub_pool.httpx, "AsyncClient", _FakeAsyncClient)
     monkeypatch.setattr(
         hub_pool.HubSsh,
@@ -111,7 +111,7 @@ def test_hub_pool_http_relay_base_error_states(monkeypatch, outcome, expected_re
                 raise outcome
             return outcome
 
-    monkeypatch.setenv("hub_RELAY_BASE", "http://127.0.0.1:18180")
+    monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://127.0.0.1:18180")
     monkeypatch.setattr(hub_pool.httpx, "AsyncClient", _FakeAsyncClient)
 
     pool = asyncio.run(hub_pool._fetch_relay_limits())
@@ -120,11 +120,11 @@ def test_hub_pool_http_relay_base_error_states(monkeypatch, outcome, expected_re
 
 
 def test_hub_ssh_from_env_local_flag_and_target(monkeypatch, tmp_path):
-    monkeypatch.delenv("hub_HUB_SSH", raising=False)
-    monkeypatch.delenv("hub_HUB_SSH_KEY", raising=False)
-    monkeypatch.delenv("hub_HUB_WORKSPACE_ROOT", raising=False)
-    monkeypatch.setenv("hub_HUB_LOCAL", "1")
-    monkeypatch.setenv("hub_HUB_BASE_DIR", str(tmp_path / "workspaces"))
+    monkeypatch.delenv("ORCHESTRA_HUB_SSH", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_SSH_KEY", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_WORKSPACE_ROOT", raising=False)
+    monkeypatch.setenv("ORCHESTRA_HUB_LOCAL", "1")
+    monkeypatch.setenv("ORCHESTRA_HUB_BASE_DIR", str(tmp_path / "workspaces"))
 
     hub = hw.HubSsh.from_env()
     assert hub is not None
@@ -132,9 +132,9 @@ def test_hub_ssh_from_env_local_flag_and_target(monkeypatch, tmp_path):
     assert hub.workspace_root == str(tmp_path / "workspaces")
     assert hub._argv("echo hi") == ["/bin/sh", "-c", "echo hi"]
 
-    monkeypatch.delenv("hub_HUB_LOCAL", raising=False)
-    monkeypatch.setenv("hub_HUB_SSH", "local")
-    monkeypatch.setenv("hub_HUB_WORKSPACE_ROOT", str(tmp_path / "ws-root"))
+    monkeypatch.delenv("ORCHESTRA_HUB_LOCAL", raising=False)
+    monkeypatch.setenv("ORCHESTRA_HUB_SSH", "local")
+    monkeypatch.setenv("ORCHESTRA_HUB_WORKSPACE_ROOT", str(tmp_path / "ws-root"))
     hub2 = hw.HubSsh.from_env()
     assert hub2 is not None
     assert hub2.is_local is True

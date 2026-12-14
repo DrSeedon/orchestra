@@ -971,7 +971,7 @@ def scope_policy_violation(*, account_id: str | None, is_hub: bool, scope: str |
         return None
     if is_hub:
         if policy.deny_hub:
-            return f"scope {policy.scope!r} is pinned and denies hub Hub models"
+            return f"scope {policy.scope!r} is pinned and denies Relay Hub models"
         return None
     if policy.deny_personal:
         return f"scope {policy.scope!r} is pinned and denies personal (non-account) models"

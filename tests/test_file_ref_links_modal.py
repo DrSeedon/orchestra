@@ -16,7 +16,7 @@ from tests.test_frontend import (  # noqa: F401
 ROOT = Path(__file__).resolve().parents[1]
 
 OWNER_VERDICT_PATH = (
-    "/home/kesha/projects/hub/docs/audits/"
+    "/home/kesha/projects/relay-hub/docs/audits/"
     "gd-skills-eval-2026-12-11/MASTER_VERDICT.md"
 )
 OWNER_SCREENSHOT_MD = (
@@ -134,7 +134,7 @@ def test_owner_screenshot_callout_link_modal_raw_toggle_copy_and_nested_links(
         dashboard_browser,
         {
             OWNER_VERDICT_PATH: verdict_md,
-            "/home/kesha/projects/hub/docs/audits/gd-skills-eval-2026-12-11/details.md": details_md,
+            "/home/kesha/projects/relay-hub/docs/audits/gd-skills-eval-2026-12-11/details.md": details_md,
             "/tmp/sub.py": sub_py,
         },
         fetched,

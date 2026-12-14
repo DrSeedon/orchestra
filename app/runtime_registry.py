@@ -541,7 +541,7 @@ register_runtime(RuntimeDefinition(
 register_runtime(RuntimeDefinition(
     id="hub",
     capabilities=RuntimeCapabilities(
-        # The model runs on the hub hub; one send() feeds one events() turn. A message
+        # The model runs on the Relay Hub; one send() feeds one events() turn. A message
         # sent mid-turn is steered into the running hub thread. Sessions resume by workspace id.
         event_stream="per_turn",
         mid_turn_inject=True,

@@ -584,7 +584,7 @@ def test_stuck_zero_restart_and_degraded_stats_banners_self_heal_without_reload(
                 "mode": "graceful",
                 "remaining_s": 1,
                 "requested_by": "Orchestra-orchestrator",
-                "waiting_on": ["comfy-image-orchestrator-vps", "hub-orchestrator"],
+                "waiting_on": ["comfy-image-orchestrator-vps", "studio-alpha-orchestrator"],
                 "parked": {"deliveries": 19, "mailbox": 0, "initial": 0, "restart_inbox": 0},
                 "committing": False,
             }

@@ -138,19 +138,25 @@ class ProjectOptions:
     clean_start: bool = False  # owner request: a worker may begin a NEW copy beside quarantined private-file records
 
 
-def project_options(scope: str) -> ProjectOptions:
-    """Settings for the project at `scope`; the file is read per turn, so edits need no restart."""
-    path = Path(os.environ.get("hub_HUB_PROJECTS_FILE", "").strip() or DATA_DIR / "hub-projects.json")
+def project_entry(scope: str, *, use_defaults: bool = False) -> dict:
+    """Read an exact project match. Wildcard defaults are for transfer settings only."""
+    path = Path(os.environ.get("ORCHESTRA_HUB_PROJECTS_FILE", "").strip() or DATA_DIR / "hub-projects.json")
     try:
         table = json.loads(path.read_text())
         real_scope = os.path.realpath(scope or "")
         entry = next((v for k, v in table.items()
-                      if k != "*" and os.path.realpath(k) == real_scope), None)
-        if not isinstance(entry, dict):
+                      if k and k != "*" and os.path.realpath(k) == real_scope), None)
+        if use_defaults and not isinstance(entry, dict):
             entry = table.get("*")
-    except (OSError, ValueError, AttributeError):
-        entry = None
-    if not isinstance(entry, dict):
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return {}
+    return entry if isinstance(entry, dict) else {}
+
+
+def project_options(scope: str) -> ProjectOptions:
+    """Settings for the project at `scope`; the file is read per turn, so edits need no restart."""
+    entry = project_entry(scope, use_defaults=True)
+    if not entry:
         return ProjectOptions()
     mb = 1024 * 1024
 
@@ -542,18 +548,18 @@ class HubSsh:
 
     @classmethod
     def from_env(cls) -> "HubSsh | None":
-        local_flag = os.environ.get("hub_HUB_LOCAL", "").strip().lower() in {"1", "true", "yes", "on"}
-        target = os.environ.get("hub_HUB_SSH", "").strip()
-        key = os.environ.get("hub_HUB_SSH_KEY", "").strip()
+        local_flag = os.environ.get("ORCHESTRA_HUB_LOCAL", "").strip().lower() in {"1", "true", "yes", "on"}
+        target = os.environ.get("ORCHESTRA_HUB_SSH", "").strip()
+        key = os.environ.get("ORCHESTRA_HUB_SSH_KEY", "").strip()
         if local_flag or target.lower() == "local":
             ws_root = (
-                os.environ.get("hub_HUB_WORKSPACE_ROOT", "").strip()
-                or os.environ.get("hub_HUB_BASE_DIR", "").strip()
+                os.environ.get("ORCHESTRA_HUB_WORKSPACE_ROOT", "").strip()
+                or os.environ.get("ORCHESTRA_HUB_BASE_DIR", "").strip()
             )
             return cls("local", "", ws_root)
         if not target or not key:
             return None
-        return cls(target, key, os.environ.get("hub_HUB_WORKSPACE_ROOT", "").strip())
+        return cls(target, key, os.environ.get("ORCHESTRA_HUB_WORKSPACE_ROOT", "").strip())
 
     def _argv(self, remote: str) -> list[str]:
         if self.is_local:
@@ -766,7 +772,7 @@ class HubSsh:
         """Delete what the hub's providers wrote about this workspace outside the T3 store:
         Claude/Codex/Grok session transcripts and the per-thread provider log. Every match is
         keyed by the unique workspace id (or our thread id), so nothing else can be hit. The
-        per-thread provider log directory is deployment-specific: hub_HUB_PROVIDER_LOG_DIR."""
+        per-thread provider log directory is deployment-specific: ORCHESTRA_HUB_PROVIDER_LOG_DIR."""
         if not _WS_ID.match(ws_id) or (thread_id and not _THREAD_ID.match(thread_id)):
             raise HubWorkspaceError("invalid workspace or thread id")
         if self.is_local:
@@ -776,9 +782,9 @@ class HubSsh:
         script = Path(tempfile.mkstemp(prefix="hub-scrub-")[1])
         try:
             script.write_text(_SCRUB_SCRIPT)
-            logdir = os.environ.get("hub_HUB_PROVIDER_LOG_DIR", "").strip() or "-"
+            logdir = os.environ.get("ORCHESTRA_HUB_PROVIDER_LOG_DIR", "").strip() or "-"
             if logdir != "-" and not _SAFE_REMOTE.match(logdir):
-                raise HubWorkspaceError("hub_HUB_PROVIDER_LOG_DIR must be an absolute path")
+                raise HubWorkspaceError("ORCHESTRA_HUB_PROVIDER_LOG_DIR must be an absolute path")
             await self.run(f"bash -s -- {shlex.quote(ws_id)} {shlex.quote(thread_id or '-')} "
                            f"{shlex.quote(logdir)}", stdin=script, timeout=300)
         finally:
@@ -1817,7 +1823,7 @@ async def archive_workspace(state: WorkspaceState, ssh: HubSsh | None = None, mc
     await check_workspace_file_policy(ssh, state)
     if state.thread_id:
         if mcp is None:
-            raise HubWorkspaceError("Hub archive blocked: hub client unavailable")
+            raise HubWorkspaceError("Hub archive blocked: Hub client unavailable")
         await mcp.tool_call("t3_thread_interrupt", {"threadId": state.thread_id})
         stopped = await mcp.tool_call("t3_thread_wait", {"threadId": state.thread_id, "timeoutMs": 10_000})
         if (not isinstance(stopped, dict) or stopped.get("timedOut")
@@ -1951,7 +1957,7 @@ async def release_workspace(state: WorkspaceState, ssh: HubSsh | None = None, mc
                 if not _gone(exc):
                     errors.append(f"project: {exc}")
     else:
-        errors.append("hub client unavailable: project and threads not deleted")
+        errors.append("Hub client unavailable: project and threads not deleted")
     if ssh is not None:
         for what, action in (("directory", lambda: ssh.remove(state.remote_dir)),
                              ("traces", lambda: ssh.scrub_traces(state.ws_id, state.thread_id))):

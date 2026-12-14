@@ -93,7 +93,7 @@ async def test_continue_cleanup_keeps_workspace_and_history(continued, monkeypat
     from app.merge_operations import _clean_worktree_after_merge
     from tests.test_hub_inputs_v1062 import _Entering
     env = continued
-    monkeypatch.setattr('app.backend_hub.hubClient.from_env', lambda: _Entering(env.mc))
+    monkeypatch.setattr('app.backend_hub.HubClient.from_env', lambda: _Entering(env.mc))
     await _clean_worktree_after_merge(
         {'session_id': 'followup', 'request': {'merge_schema_version': 2, 'task_outcome': 'continue'}},
         {'git': {'target_branch': 'main'}},

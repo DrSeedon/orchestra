@@ -14,7 +14,7 @@ from PIL import Image
 
 from app import hub_image as hi
 from app import hub_workspace as hw
-from app.hub_client import hubError
+from app.hub_client import HubError
 
 SESSION = "12345678-1234-1234-1234-123456789abc"
 ROOT = "/home/test/.codex/generated_images"
@@ -136,7 +136,7 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(hw, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(hi, "RECOVERY_DIR", tmp_path / "recovery")
     monkeypatch.setattr(hw.HubSsh, "from_env", classmethod(lambda cls: ssh))
-    monkeypatch.setattr(hi.hubClient, "from_env", classmethod(lambda cls: mc))
+    monkeypatch.setattr(hi.HubClient, "from_env", classmethod(lambda cls: mc))
 
     async def released(state, transport, client):
         await client.tool_call("t3_project_delete", {"projectId": state.project_id, "force": True})
@@ -226,7 +226,7 @@ async def test_hub_down_and_lost_send_response_are_bounded(tmp_path, hub):
         nonlocal sends
         if name == "t3_thread_send":
             sends += 1
-            raise hubError("transport disconnected private-host")
+            raise HubError("transport disconnected private-host")
         return await original(name, args)
 
     mc.tool_call = call
@@ -273,7 +273,7 @@ async def test_cleanup_retry_handles_already_deleted_thread(tmp_path, hub):
 
     async def call(name, args):
         if name == "t3_thread_interrupt":
-            raise hubError("not_found")
+            raise HubError("not_found")
         return await original(name, args)
 
     mc.tool_call = call
@@ -291,7 +291,7 @@ async def test_ambiguous_project_create_is_recovered_for_cleanup(tmp_path, hub):
         nonlocal remote
         if name == "t3_project_create":
             remote = args["workspaceRoot"]
-            raise hubError("response lost")
+            raise HubError("response lost")
         if name == "t3_project_list":
             return {"projects": [{"id": "project-created", "workspaceRoot": remote}], "nextCursor": None}
         return await original(name, args)
@@ -343,7 +343,7 @@ async def test_send_provider_limit_is_classified(tmp_path, hub):
 
     async def call(name, args):
         if name == "t3_thread_send":
-            raise hubError("usage_limit: private-account")
+            raise HubError("usage_limit: private-account")
         return await original(name, args)
 
     mc.tool_call = call
@@ -440,7 +440,7 @@ async def test_stdio_tools_list_real_process(tmp_path):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    env = {key: value for key, value in os.environ.items() if not key.startswith("hub_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ORCHESTRA_HUB_")}
     async with asyncio.timeout(15):
         async with stdio_client(StdioServerParameters(
                 command=sys.executable, args=["-m", "app.hub_image_mcp"], env=env)) as (reader, writer):
@@ -453,7 +453,7 @@ async def test_stdio_tools_list_real_process(tmp_path):
 def test_cli_reports_configuration_error_as_json(tmp_path):
     import subprocess
 
-    env = {key: value for key, value in os.environ.items() if not key.startswith("hub_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ORCHESTRA_HUB_")}
     result = subprocess.run([sys.executable, "-m", "app.hub_image", "blue bird"],
                             env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 1
@@ -543,7 +543,7 @@ async def test_background_result_and_shutdown_drain(tmp_path, hub, monkeypatch):
         clients.append(client)
         return client
 
-    monkeypatch.setattr(hi.hubClient, "from_env", classmethod(new_client))
+    monkeypatch.setattr(hi.HubClient, "from_env", classmethod(new_client))
     released = release.side_effect
 
     async def blocked_release(state, transport, client):

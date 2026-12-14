@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -37,7 +38,8 @@ def relay_fixture(tmp_path, monkeypatch):
         "INTERNAL_TOKEN": "test-mcp-auth-fixture",
         "TG_BRIDGE_TOKEN": "test-telegram-fixture",
         "WHATEVER_WE_NAME_IT": "test-unrelated-fixture",
-        "hub_RELAY_TOKEN": "test-unscoped-relay-name",
+        "ORCHESTRA_HUB_RELAY_TOKEN": "test-unscoped-relay-name",
+        "ORCHESTRA_HUB_MCP_TOKEN": "test-unscoped-hub-token",
         "CLAUDE_CODE_OAUTH_TOKEN": "test-local-claude-oauth",
         "HTTPS_PROXY": "http://test-user:test-proxy-value@proxy.invalid:8080",
         "PYTHONPATH": str(tmp_path / "invalid-python-path"),
@@ -51,10 +53,16 @@ def relay_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "MCP_STDIO_CMD", [sys.executable, str(mcp)])
     monkeypatch.setattr(manager, "MCP_BASE_ENV", {"INTERNAL_TOKEN": secrets["INTERNAL_TOKEN"]})
     monkeypatch.setattr(manager, "get_role", lambda *a: None)
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     servers = manager._make_mcp_config(
         "worker", str(tmp_path), session_id="worker", pipeline="default",
         extra={"other": {"command": sys.executable}},
     )
+
+    mcp_env = servers["orchestra"]["env"]
+    assert mcp_env["ORCHESTRA_STUDIO_PATH_TOKENS"] == "studio-alpha"
+    assert mcp_env["ORCHESTRA_HUB_PROJECTS_FILE"] == os.environ["ORCHESTRA_HUB_PROJECTS_FILE"]
+    assert {"ORCHESTRA_HUB_RELAY_TOKEN", "ORCHESTRA_HUB_MCP_TOKEN"}.isdisjoint(mcp_env)
 
     # A fake provider checks its own env and the shell it launches. Claude also
     # boots the MCP process from the private config and answers SDK initialize.
@@ -151,7 +159,7 @@ async def test_manager_worktree_dotenv_policy(tmp_path, monkeypatch, model, dire
 
     init_db()
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", direct)
-    monkeypatch.setenv("hub_HUB_LOCAL", "1")
+    monkeypatch.setenv("ORCHESTRA_HUB_LOCAL", "1")
     monkeypatch.setattr("app.models.is_provider_disabled", lambda *_: False)
     monkeypatch.setattr(AgentSession, "start", AsyncMock())
     repo = tmp_path / "project"

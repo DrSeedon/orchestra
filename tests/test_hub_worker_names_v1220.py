@@ -5,7 +5,7 @@ import shutil
 import pytest
 
 from app import hub_workspace as hw
-from app.hub_client import hubError
+from app.hub_client import HubError
 from app.session import AgentSession
 from tests.test_hub_workspace import repo, _backend, _offline_hub_pool, _turn
 
@@ -138,7 +138,7 @@ async def test_replacement_thread_uses_current_session_name_and_same_project(rep
 
     async def call(name, args):
         if name == "t3_thread_send":
-            raise hubError("thread_not_found")
+            raise HubError("thread_not_found")
         return await original_call(name, args)
 
     mc.tool_call = call

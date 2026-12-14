@@ -23,9 +23,10 @@ def test_claude_reason_cannot_authorize_a_forbidden_model(model):
         validate_model_reason(model, '  ' + REASON + '  ')
 
 
-@pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubastra', 'hubargon', 'hubsonnet', 'hubgrok', 'hub-grok-4.7', 'hub-gpt-6.1-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
-def test_default_hub_and_own_models_need_no_reason(model):
-    assert validate_model_reason(model) == ''
+@pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubastra', 'hubneon', 'hubsonnet', 'hubgrok', 'hub-grok-4.7', 'hub-gpt-6.2-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
+def test_default_hub_and_own_models_need_no_reason(model, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    assert validate_model_reason(model, scope="/studio-alpha") == ''
 
 
 @pytest.mark.asyncio
@@ -48,10 +49,12 @@ async def test_tools_refuse_missing_reason_before_any_api_call(monkeypatch, tool
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('tool', ['spawn', 'change'])
-@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubastra', ''), ('hubargon', ''), ('hubsonnet', ''), ('sonnet', '')])
+@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubastra', ''), ('hubneon', ''), ('hubsonnet', ''), ('sonnet', '')])
 async def test_tools_forward_named_reason_and_allow_other_models_without_one(monkeypatch, tool, model, reason):
     from app import mcp_stdio as mcp
 
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    monkeypatch.setattr(mcp, "SCOPE", "/studio-alpha")
     api = AsyncMock(return_value={'ok': True, 'model': model, 'branch': 'task-V-1/worker',
                                  'worktree_path': '/repo/wt', 'repo_path': '/repo',
                                  'git_common_dir': '/repo/.git'})
@@ -93,10 +96,13 @@ async def test_direct_spawn_cannot_bypass_the_reason_rule(manager, tmp_path, mod
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubastra', ''), ('hubargon', ''), ('hubsonnet', ''), ('sonnet', '')])
+@pytest.mark.parametrize('model,reason', [('luna', REASON), ('hubsol', ''), ('hubastra', ''), ('hubneon', ''), ('hubsonnet', ''), ('sonnet', '')])
 async def test_spawn_reason_survives_database_reload_and_both_dashboard_lists(
-    manager, tmp_path, model, reason,
+    manager, tmp_path, model, reason, monkeypatch,
 ):
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    tmp_path = tmp_path / "studio-alpha"
+    tmp_path.mkdir()
     from app import db
     from app.manager import SessionManager
 
@@ -120,13 +126,13 @@ async def test_direct_model_change_refuses_missing_reason_and_preserves_previous
     from app.session import AgentSession
 
     worker = AgentSession(id='worker', name='worker', cwd='/repo', scope='/repo',
-                          model='hub-gpt-6.1-sol', backend_type='hub')
+                          model='hub-gpt-6.2-sol', backend_type='hub')
     change = AsyncMock()
     monkeypatch.setattr(worker, '_change_model_locked', change)
     result = await worker.change_model('hub-claude-haiku-5-5')
     assert result['error_code'] == HUB_SOL_ONLY_RULE
     change.assert_not_awaited()
-    assert worker.model == 'hub-gpt-6.1-sol' and worker.model_reason == ''
+    assert worker.model == 'hub-gpt-6.2-sol' and worker.model_reason == ''
 
 
 @pytest.mark.asyncio
@@ -135,7 +141,7 @@ async def test_model_change_persists_reason_atomically_and_clears_it_on_sol(mana
     from app.session import AgentSession
 
     worker = AgentSession(id='worker', name='worker', cwd='/repo', scope='/repo',
-                          model='hub-gpt-6.1-sol', backend_type='hub')
+                          model='hub-gpt-6.2-sol', backend_type='hub')
     db.save_session(worker._to_db_dict())
 
     async def change(model):
@@ -149,7 +155,7 @@ async def test_model_change_persists_reason_atomically_and_clears_it_on_sol(mana
     await worker._drain_persist()
     assert db.get_session(worker.id)['model_reason'] == REASON
     assert worker.to_dict()['model_reason'] == REASON
-    assert (await worker.change_model('hub-gpt-6.1-sol'))['ok']
+    assert (await worker.change_model('hub-gpt-6.2-sol'))['ok']
     await worker._drain_persist()
     assert db.get_session(worker.id)['model_reason'] == ''
 
@@ -164,14 +170,17 @@ async def test_sonnet_uses_claude_pool_admission_even_with_named_reason(manager,
         return {'available': True, 'providers': {'claude': {
             'usable': 0, 'accounts': 10, 'threshold_pct': 100}}}
     monkeypatch.setattr(hub_pool, 'get_hub_pool', pool)
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    tmp_path = tmp_path / "studio-alpha"
+    tmp_path.mkdir()
     if operation == 'spawn':
         from app.quota_gate import QuotaGateError
         with pytest.raises(QuotaGateError):
             await manager.create_session('worker', str(tmp_path), str(tmp_path), 'hubsonnet', model_reason=REASON)
         assert not manager.sessions
     else:
-        worker = AgentSession(id='worker', name='worker', cwd='/repo', scope='/repo',
-                              model='hub-gpt-6.1-sol', backend_type='hub')
+        worker = AgentSession(id='worker', name='worker', cwd=str(tmp_path), scope=str(tmp_path),
+                              model='hub-gpt-6.2-sol', backend_type='hub')
         result = await worker.change_model('hub-claude-sonnet-5-5', REASON)
         assert result['ok'] is False and result['error_code'] == 'hub_pool_exhausted'
         assert worker.model_reason == ''
@@ -211,15 +220,16 @@ async def test_change_model_api_admits_sonnet_with_or_without_reason(manager, mo
     from app.routes import sessions as routes
     from app.session import AgentSession
 
-    worker = AgentSession(id='worker', name='worker', scope='/repo', cwd='/repo',
-                          model='hub-gpt-6.1-sol', backend_type='hub')
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    worker = AgentSession(id='worker', name='worker', scope='/studio-alpha', cwd='/studio-alpha',
+                          model='hub-gpt-6.2-sol', backend_type='hub')
     monkeypatch.setattr(routes.manager, 'ensure_loaded', AsyncMock(return_value=worker))
     async def change(model):
         worker.model = model
         return {'ok': True, 'changed': True}
     change_mock = AsyncMock(side_effect=change)
     monkeypatch.setattr(worker, '_change_model_locked', change_mock)
-    response = await routes.change_model('worker', {'model': 'hubsonnet', 'model_reason': reason})
+    response = await routes.change_model('worker', {'scope': worker.scope, 'model': 'hubsonnet', 'model_reason': reason})
     assert response['ok'] is True
     change_mock.assert_awaited_once_with('hub-claude-sonnet-5-5')
     assert worker.model == 'hub-claude-sonnet-5-5' and worker.model_reason == ''

@@ -1,4 +1,4 @@
-"""Small client for the hub Hub's official streamable HTTP MCP endpoint."""
+"""Small client for the Relay Hub's official streamable HTTP MCP endpoint."""
 
 from __future__ import annotations
 
@@ -22,8 +22,8 @@ def _invalid_params(detail: str) -> bool:
         "validation", "expected value", "-32602"))
 
 
-class hubError(RuntimeError):
-    """A safe-to-display hub transport or protocol error."""
+class HubError(RuntimeError):
+    """A safe-to-display Hub transport or protocol error."""
 
     def __init__(self, message: str, *, retryable: bool = False,
                  invalid_params: bool = False, remote_code: str = "",
@@ -57,13 +57,13 @@ def _missing_thread_id(detail: str, requested_id: object) -> str:
     return resource_id if resource_id == requested_id else ""
 
 
-class hubClient:
+class HubClient:
     def __init__(self, base_url: str, token: str, *, timeout: float = 30.0,
                  client: httpx.AsyncClient | None = None):
         if not base_url.strip():
-            raise ValueError("hub_MCP_BASE is required")
+            raise ValueError("ORCHESTRA_HUB_MCP_BASE is required")
         if not token.strip():
-            raise ValueError("hub_MCP_TOKEN is required")
+            raise ValueError("ORCHESTRA_HUB_MCP_TOKEN is required")
         self.base_url = base_url.rstrip("/") + "/mcp"
         self._token = token
         self._timeout = timeout
@@ -75,19 +75,19 @@ class hubClient:
         self._initialize_lock = asyncio.Lock()
 
     @classmethod
-    def from_env(cls) -> "hubClient":
-        # hub_MCP_TOKEN_FILE is re-read on every construction, so a token renewed on
+    def from_env(cls) -> "HubClient":
+        # ORCHESTRA_HUB_MCP_TOKEN_FILE is re-read on every construction, so a token renewed on
         # disk (30-day OAuth) reaches the next hub turn without a restart.
-        token = os.environ.get("hub_MCP_TOKEN", "")
-        token_file = os.environ.get("hub_MCP_TOKEN_FILE", "").strip()
+        token = os.environ.get("ORCHESTRA_HUB_MCP_TOKEN", "")
+        token_file = os.environ.get("ORCHESTRA_HUB_MCP_TOKEN_FILE", "").strip()
         if not token and token_file:
             try:
                 token = Path(token_file).read_text().strip()
             except OSError:
                 token = ""
-        return cls(os.environ.get("hub_MCP_BASE", ""), token)
+        return cls(os.environ.get("ORCHESTRA_HUB_MCP_BASE", ""), token)
 
-    async def __aenter__(self) -> "hubClient":
+    async def __aenter__(self) -> "HubClient":
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=self._timeout)
         return self
@@ -100,7 +100,7 @@ class hubClient:
     async def _post(self, message: dict[str, Any], *,
                     _retry_session: bool = True) -> tuple[dict[str, Any] | None, httpx.Headers]:
         if self._client is None:
-            raise hubError("hub client must be used as an async context manager")
+            raise HubError("Hub client must be used as an async context manager")
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -112,8 +112,8 @@ class hubClient:
         try:
             response = await self._client.post(self.base_url, headers=headers, json=message)
         except httpx.HTTPError as exc:
-            raise hubError(
-                f"hub MCP request failed: {type(exc).__name__}",
+            raise HubError(
+                f"Hub MCP request failed: {type(exc).__name__}",
                 retryable=isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError,
                                            httpx.ConnectError, httpx.TimeoutException)),
             ) from None
@@ -132,8 +132,8 @@ class hubClient:
                     return await self._post(message, _retry_session=False)
             # Redact before truncating: slicing a token first could expose its prefix.
             detail = self._redact(body)[:300]
-            raise hubError(
-                f"hub MCP returned HTTP {response.status_code}: {detail}",
+            raise HubError(
+                f"Hub MCP returned HTTP {response.status_code}: {detail}",
                 retryable=session_expired or 500 <= response.status_code < 600,
                 invalid_params=response.status_code in (400, 422) and _invalid_params(body),
             )
@@ -154,12 +154,12 @@ class hubClient:
         try:
             result = json.loads(raw)
         except json.JSONDecodeError:
-            raise hubError("hub MCP returned invalid JSON") from None
+            raise HubError("Hub MCP returned invalid JSON") from None
         if not isinstance(result, dict):
-            raise hubError("hub MCP returned an invalid JSON-RPC response")
+            raise HubError("Hub MCP returned an invalid JSON-RPC response")
         if result.get("error"):
             error = result["error"]
-            raise hubError(f"hub MCP error {error.get('code', 'unknown')}: "
+            raise HubError(f"Hub MCP error {error.get('code', 'unknown')}: "
                                  f"{self._redact(str(error.get('message', 'request failed')))}",
                                  invalid_params=error.get("code") == -32602)
         return result, response.headers
@@ -179,7 +179,7 @@ class hubClient:
                            "clientInfo": CLIENT_INFO},
             }, _retry_session=False)
             if not result or result.get("id") != request_id or not isinstance(result.get("result"), dict):
-                raise hubError("hub MCP initialize handshake failed")
+                raise HubError("Hub MCP initialize handshake failed")
             await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"},
                              _retry_session=False)
             self._initialized = True
@@ -193,16 +193,16 @@ class hubClient:
             "params": {"name": name, "arguments": arguments},
         })
         if not response or response.get("id") != request_id:
-            raise hubError(f"hub MCP {name} returned no result")
+            raise HubError(f"Hub MCP {name} returned no result")
         result = response.get("result")
         if not isinstance(result, dict):
-            raise hubError(f"hub MCP {name} returned an invalid result")
+            raise HubError(f"Hub MCP {name} returned an invalid result")
         if result.get("isError"):
             detail = " ".join(item.get("text", "") for item in result.get("content", [])
                                if isinstance(item, dict))
             missing_thread = (_missing_thread_id(detail, arguments.get("threadId"))
                               if name == "t3_thread_read" else "")
-            raise hubError(f"hub tool {name} failed: "
+            raise HubError(f"Hub tool {name} failed: "
                                  f"{self._redact(detail) if detail else 'tool error'}",
                                  invalid_params=_invalid_params(detail),
                                  remote_code="thread_not_found" if missing_thread else "",
@@ -240,8 +240,8 @@ class hubClient:
         if timeout_ms <= 0 or wait_slice_ms <= 0:
             raise ValueError("timeouts must be positive")
         selection: dict[str, Any] = {
-            "instanceId": instance or os.environ.get("hub_MCP_INSTANCE") or DEFAULT_INSTANCE,
-            "model": model or os.environ.get("hub_MCP_MODEL") or DEFAULT_MODEL,
+            "instanceId": instance or os.environ.get("ORCHESTRA_HUB_MCP_INSTANCE") or DEFAULT_INSTANCE,
+            "model": model or os.environ.get("ORCHESTRA_HUB_MCP_MODEL") or DEFAULT_MODEL,
         }
         if effort:
             option_key = "effort" if selection["instanceId"] == "claudeAgent" else "reasoningEffort"
@@ -252,7 +252,7 @@ class hubClient:
         })
         thread_id = launched.get("threadId") if isinstance(launched, dict) else None
         if not isinstance(thread_id, str) or not thread_id:
-            raise hubError("hub launch returned no threadId")
+            raise HubError("Hub launch returned no threadId")
         remaining = timeout_ms
         while remaining > 0:
             current_wait = min(wait_slice_ms, remaining)
@@ -263,13 +263,13 @@ class hubClient:
                 break
             remaining -= current_wait
         else:
-            raise hubError(f"hub thread {thread_id} timed out")
+            raise HubError(f"Hub thread {thread_id} timed out")
         read_result = await self.tool_call("t3_thread_read", {
             "threadId": thread_id, "view": "messages", "limit": 100,
         })
         reply = _last_assistant_text(read_result)
         if reply is None:
-            raise hubError("hub thread has no assistant reply")
+            raise HubError("Hub thread has no assistant reply")
         await self.tool_call("t3_thread_organize", {"threadId": thread_id, "action": "archive"})
         return self._redact(reply)
 

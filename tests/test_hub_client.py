@@ -4,13 +4,14 @@ import json
 import httpx
 import pytest
 
-from app.hub_client import hubClient, hubError, PROTOCOL_VERSION
+from app.hub_client import HubClient, HubError, PROTOCOL_VERSION
 
 
-def test_hub_run_is_registered_in_orchestra_mcp():
+def test_hub_run_is_client_only():
     import app.mcp_stdio as mcp_stdio
 
-    assert any(tool.name == "hub_run" for tool in mcp_stdio.mcp._tool_manager.list_tools())
+    assert asyncio.iscoroutinefunction(HubClient.run)
+    assert mcp_stdio.mcp._tool_manager.get_tool("hub_run") is None
 
 
 def _rpc_response(request_id, result):
@@ -22,9 +23,9 @@ def _rpc_response(request_id, result):
 @pytest.mark.asyncio
 async def test_handshake_run_wait_retry_reads_last_assistant_and_archives(monkeypatch):
     token = "test-bearer-never-display"
-    monkeypatch.setenv("hub_MCP_BASE", "http://hub.local")
-    monkeypatch.setenv("hub_MCP_TOKEN", token)
-    client = hubClient.from_env()
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://hub.local")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", token)
+    client = HubClient.from_env()
     calls = []
     waits = 0
 
@@ -91,8 +92,8 @@ async def test_wait_timeout_is_reported_and_does_not_read_or_archive():
         return _rpc_response(body["id"], {"structuredContent": {"timedOut": True}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", "secret", client=transport)
-        with pytest.raises(hubError, match="timed out"):
+        client = HubClient("http://mock", "secret", client=transport)
+        with pytest.raises(HubError, match="timed out"):
             await client.run("prompt", timeout_ms=50, wait_slice_ms=50)
     assert [call.get("params", {}).get("name") for call in calls if call["method"] == "tools/call"] == [
         "t3_thread_launch", "t3_thread_wait",
@@ -113,8 +114,8 @@ async def test_json_rpc_error_does_not_emit_token():
                                          "error": {"code": -32000, "message": token}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", token, client=transport)
-        with pytest.raises(hubError) as error:
+        client = HubClient("http://mock", token, client=transport)
+        with pytest.raises(HubError) as error:
             await client.tool_call("t3_thread_launch", {"title": "x", "message": "y", "scratch": True})
     assert token not in str(error.value)
 
@@ -142,16 +143,16 @@ async def test_thread_not_found_is_typed_only_for_exact_read_identity():
         })
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", "token", client=transport)
-        with pytest.raises(hubError) as missing:
+        client = HubClient("http://mock", "token", client=transport)
+        with pytest.raises(HubError) as missing:
             await client.tool_call("t3_thread_read", {"threadId": thread_id})
         assert missing.value.remote_code == "thread_not_found"
         assert missing.value.remote_resource_id == thread_id
-        with pytest.raises(hubError) as mismatch:
+        with pytest.raises(HubError) as mismatch:
             await client.tool_call("t3_thread_read", {"threadId": "different-thread"})
         assert mismatch.value.remote_code == ""
         assert mismatch.value.remote_resource_id == ""
-        with pytest.raises(hubError) as wrong_tool:
+        with pytest.raises(HubError) as wrong_tool:
             await client.tool_call("t3_thread_interrupt", {"threadId": thread_id})
         assert wrong_tool.value.remote_code == ""
         assert wrong_tool.value.remote_resource_id == ""
@@ -159,8 +160,8 @@ async def test_thread_not_found_is_typed_only_for_exact_read_identity():
 
 
 async def _launch_args(monkeypatch, **kwargs):
-    monkeypatch.setenv("hub_MCP_BASE", "http://hub.local")
-    monkeypatch.setenv("hub_MCP_TOKEN", "secret-token-xyz")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_BASE", "http://hub.local")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_TOKEN", "secret-token-xyz")
     seen = {}
 
     async def handler(request):
@@ -183,7 +184,7 @@ async def _launch_args(monkeypatch, **kwargs):
         return _rpc_response(body["id"], {"structuredContent": {}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient.from_env()
+        client = HubClient.from_env()
         client._client = transport
         client._owns_client = False
         await client.run("ping", **kwargs)
@@ -192,16 +193,16 @@ async def _launch_args(monkeypatch, **kwargs):
 
 @pytest.mark.asyncio
 async def test_launch_model_selection_defaults(monkeypatch):
-    monkeypatch.delenv("hub_MCP_INSTANCE", raising=False)
-    monkeypatch.delenv("hub_MCP_MODEL", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_MCP_INSTANCE", raising=False)
+    monkeypatch.delenv("ORCHESTRA_HUB_MCP_MODEL", raising=False)
     args = await _launch_args(monkeypatch)
     assert args["modelSelection"] == {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}
 
 
 @pytest.mark.asyncio
 async def test_launch_model_selection_env_and_args(monkeypatch):
-    monkeypatch.setenv("hub_MCP_INSTANCE", "grok")
-    monkeypatch.setenv("hub_MCP_MODEL", "grok-4.7")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_INSTANCE", "grok")
+    monkeypatch.setenv("ORCHESTRA_HUB_MCP_MODEL", "grok-4.7")
     assert (await _launch_args(monkeypatch))["modelSelection"] == {
         "instanceId": "grok", "model": "grok-4.7"}
     args = await _launch_args(monkeypatch, instance="codex", model="gpt-6.1-sol", effort="high")
@@ -257,7 +258,7 @@ async def test_long_lived_client_recovers_expired_session_once(status, detail):
             "structuredContent": {"ok": True}}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", "test-token", client=transport)
+        client = HubClient("http://mock", "test-token", client=transport)
         assert await client.tool_call("t3_thread_read", {"threadId": "first"}) == {"ok": True}
         assert await client.tool_call("t3_thread_read", {"threadId": "next"}) == {"ok": True}
         assert client._session_id == "session-2"
@@ -282,13 +283,13 @@ async def test_plain_http_400_has_redacted_bounded_body_without_retry(has_sessio
         return httpx.Response(400, text=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", token, client=transport)
+        client = HubClient("http://mock", token, client=transport)
         client._initialized = True
         client._session_id = "old" if has_session else None
-        with pytest.raises(hubError) as error:
+        with pytest.raises(HubError) as error:
             await client.tool_call("t3_thread_send", {"message": "once"})
     assert len(calls) == 1
-    assert str(error.value) == "hub MCP returned HTTP 400: " + body.replace(token, "[redacted]")[:300]
+    assert str(error.value) == "Hub MCP returned HTTP 400: " + body.replace(token, "[redacted]")[:300]
     assert token not in str(error.value)
     assert "bearer-value" not in str(error.value)
     assert not error.value.retryable
@@ -316,10 +317,10 @@ async def test_second_session_failure_surfaces_without_another_initialize(second
         return httpx.Response(second_status, text=second_body + " " + token)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", token, client=transport)
+        client = HubClient("http://mock", token, client=transport)
         client._initialized = True
         client._session_id = "stale"
-        with pytest.raises(hubError) as error:
+        with pytest.raises(HubError) as error:
             await client.tool_call("t3_thread_wait", {"threadId": "running"})
         if second_status == 404 or "session" in second_body:
             assert client._session_id is None
@@ -342,8 +343,8 @@ async def test_session_400_without_session_header_is_not_retried():
         return httpx.Response(400, text="session not initialized")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", "test-token", client=transport)
-        with pytest.raises(hubError, match="session not initialized") as error:
+        client = HubClient("http://mock", "test-token", client=transport)
+        with pytest.raises(HubError, match="session not initialized") as error:
             await client.tool_call("t3_thread_read", {})
     assert len(calls) == 1
     assert not error.value.retryable
@@ -359,10 +360,10 @@ async def test_failed_reinitialize_does_not_recurse():
         return httpx.Response(400, text="session not initialized")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", "test-token", client=transport)
+        client = HubClient("http://mock", "test-token", client=transport)
         client._initialized = True
         client._session_id = "stale"
-        with pytest.raises(hubError, match="session not initialized"):
+        with pytest.raises(HubError, match="session not initialized"):
             await client.tool_call("t3_thread_read", {})
     assert [body["method"] for body in calls] == ["tools/call", "initialize"]
 
@@ -407,7 +408,7 @@ async def test_concurrent_calls_share_handshake_and_session_recovery(late_status
                               headers={"Mcp-Session-Id": session})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
-        client = hubClient("http://mock", "test-token", client=transport)
+        client = HubClient("http://mock", "test-token", client=transport)
         async with asyncio.timeout(2):
             ids = ["first", "second", "late"]
             assert await asyncio.gather(*(client.tool_call("t3_thread_read", {"threadId": key})

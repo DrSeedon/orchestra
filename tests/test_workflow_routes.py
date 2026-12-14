@@ -28,6 +28,7 @@ from app.session import AgentSession, AgentStatus
 @pytest_asyncio.fixture
 async def site(monkeypatch, tmp_path, request):
     db.init_db()
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     project = tmp_path / getattr(request, "param", "")
     project.mkdir(exist_ok=True)
     scope = str(project)
@@ -247,7 +248,7 @@ async def test_hard_allowlist_and_token_binding(site):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("site", ["ordinary", "studio"], indirect=True)
+@pytest.mark.parametrize("site", ["ordinary", "studio-alpha"], indirect=True)
 @pytest.mark.parametrize("model", ["hubopus", "hub-claude-opus-5-5"])
 async def test_hubopus_admitted_across_hub_projects_in_workflow_run(site, model, monkeypatch):
     await site.launch()
@@ -260,7 +261,7 @@ async def test_hubopus_admitted_across_hub_projects_in_workflow_run(site, model,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("site,expected", [("ordinary", 403), ("studio", 201)], indirect=["site"])
+@pytest.mark.parametrize("site,expected", [("ordinary", 403), ("studio-alpha", 201)], indirect=["site"])
 @pytest.mark.parametrize("model", ["hubsonnet", "hub-claude-sonnet-5-5"])
 async def test_hubsonnet_still_requires_studio_scope(site, expected, model, monkeypatch):
     await site.launch()
@@ -268,7 +269,7 @@ async def test_hubsonnet_still_requires_studio_scope(site, expected, model, monk
     response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
     assert response.status_code == expected, response.text
     if expected == 403:
-        assert "studio" in response.text and not site.created
+        assert "designated studio project" in response.text and not site.created
     else:
         assert site.created[0]["model"] == "hub-claude-sonnet-5-5"
         assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-sonnet-5-5"
@@ -285,7 +286,7 @@ async def test_pinned_scope_and_manual_model_refusals(site, tmp_path, monkeypatc
     monkeypatch.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(accounts))
     for model in ["hubastra", "hubopus", "hub-claude-opus-5-5"]:
         response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
-        assert response.status_code == 403 and "denies hub Hub" in response.text, (model, response.text)
+        assert response.status_code == 403 and "denies Relay Hub" in response.text, (model, response.text)
 
 
 @pytest.mark.asyncio
@@ -382,3 +383,18 @@ def test_skill_strict_triggers():
     assert not skill["errors"] and not skill["warnings"] and skill["size_bytes"] < 6144
     metadata, _ = audit["parse_frontmatter"](Path(skill["path"]).read_text())
     assert len(metadata["description"]) <= 240
+
+
+@pytest.mark.asyncio
+async def test_studio_grant_applies_to_project_with_nested_repo(site, tmp_path, monkeypatch):
+    config = tmp_path / "hub-projects.json"
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(config))
+    config.write_text(json.dumps({site.scope: {"allow_hub_claude": True}}))
+    repo = Path(site.scope) / "child"
+    repo.mkdir()
+    await site.launch()
+    monkeypatch.setattr(manager, "create_session", site.fake_create)
+    response = await site.client.post("/api/sessions", headers=site.grant,
+                                      json=child(site, model="hubsonnet", repo_path=str(repo)))
+    assert response.status_code == 201, response.text
+    assert site.created[0]["model"] == "hub-claude-sonnet-5-5"

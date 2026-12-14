@@ -60,12 +60,13 @@ def test_catalog_flag_still_gates_luna_and_hub_outage_never_opens_it(admission, 
         models.ensure_spawn_allowed(LUNA)
 
 
-def test_reason_metadata_is_kept_for_luna_and_optional_for_manual_selection(admission):
+def test_reason_metadata_is_kept_for_luna_and_optional_for_manual_selection(admission, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     assert models.validate_model_reason('luna', f' {REASON} ') == REASON
     assert models.validate_model_reason('luna') == ''
     assert models.validate_model_reason('sol', REASON) == ''
-    for alias in ('hubsol', 'hubastra', 'hubargon', 'hubsonnet'):
-        assert models.validate_model_reason(alias) == ''
+    for alias in ('hubsol', 'hubastra', 'hubneon', 'hubsonnet'):
+        assert models.validate_model_reason(alias, scope='/studio-alpha') == ''
 
 
 class _Sentinel(Exception):

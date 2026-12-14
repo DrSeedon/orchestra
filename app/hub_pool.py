@@ -1,4 +1,4 @@
-"""Hub pool capacity for the dashboard: remaining limits of the hub hub accounts.
+"""Hub pool capacity for the dashboard: remaining limits of the Relay Hub accounts.
 
 The hub relay lists every pooled account with its e-mail and id; the dashboard needs only the
 active account's windows and the pool's usable capacity. `summarize_relay_limits` builds the answer from a
@@ -46,12 +46,12 @@ def _text(value: object) -> str | None:
 def usage_threshold() -> float:
     """Strict ceiling for every reported window; default permits spending up to the provider limit."""
     try:
-        value = float(os.environ.get("hub_HUB_POOL_THRESHOLD_PCT", "100"))
+        value = float(os.environ.get("ORCHESTRA_HUB_POOL_THRESHOLD_PCT", "100"))
         if 0 < value <= 100:
             return value
     except ValueError:
         pass
-    logger.warning("Invalid hub_HUB_POOL_THRESHOLD_PCT; using 100")
+    logger.warning("Invalid ORCHESTRA_HUB_POOL_THRESHOLD_PCT; using 100")
     return 100.0
 
 
@@ -224,7 +224,7 @@ async def _fetch_relay_limits_http(relay_base: str) -> dict:
 
 
 async def _fetch_relay_limits() -> dict:
-    relay_base = os.environ.get("hub_RELAY_BASE", "").strip().rstrip("/")
+    relay_base = os.environ.get("ORCHESTRA_HUB_RELAY_BASE", "").strip().rstrip("/")
     if not relay_base:
         from app.hub_relay import enabled_providers, relay_base_url
         if enabled_providers():

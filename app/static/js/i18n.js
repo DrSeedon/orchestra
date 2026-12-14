@@ -337,7 +337,7 @@
     'Agents': 'Агенты',
     'Orchestrators': 'Оркестраторы',
     'Checklist': 'Чеклист',
-    'hub command': 'Команда hub',
+    'Hub command': 'Команда Hub',
     'Pending deliveries': 'Ожидающие доставки',
     'Search logs': 'Поиск по логам',
     'Log context': 'Контекст лога',

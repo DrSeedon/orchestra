@@ -165,14 +165,15 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
     with pytest.raises(ValueError, match="disabled for agents"):
         ensure_spawn_allowed("gpt-6.2-sol", role="worker", scope="/home/kesha/projects/orchestra")
 
-    # Hub models open across non-studio projects (hub-gpt-6-luna & hub-*terra* banned by V-1318)
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     for mid in (
         "hub-claude-sonnet-5-5", "hub-claude-opus-5-5",
         "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
         "hub-gemini-4-neon", "hub-gemini-4-hydrogen",
     ):
         ensure_dashboard_visible(mid)
-        ensure_spawn_allowed(mid, role="worker", scope="/home/kesha/projects/seedon")
+        scope = "/studio-alpha" if mid == models.HUB_SONNET_MODEL else "/home/kesha/projects/seedon"
+        ensure_spawn_allowed(mid, role="worker", scope=scope)
 
     for banned_hub in ("hubluna", "hub-gpt-6-luna", "hub-gpt-6.1-terra"):
         with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
