@@ -4,7 +4,42 @@ Lives outside session.py so session_cost/session_turns/session_hibernate can
 import status/timeouts without importing the session module (no cycles).
 """
 
+import json
 from enum import Enum
+from pathlib import Path
+
+
+RESTART_INPUTS = frozenset({"restart", "restart_wake", "tg_restart_inbox"})
+
+
+class TargetUnavailable(RuntimeError):
+    """The addressed session cannot accept another provider turn."""
+
+    @staticmethod
+    def is_terminal(row):
+        return json.loads(row["error_json"] or "{}").get("code") in {
+            "TARGET_ARCHIVED", "SESSION_REMOVED", "WORKTREE_MISSING",
+        }
+
+    def envelope(self):
+        return {
+            "code": "TARGET_ARCHIVED" if str(self) == "session_archived" else str(self).upper(),
+            "message": str(self), "retryable": False, "outcome_unknown": False,
+        }
+
+
+def require_target(target, *, check_paths: bool = True) -> None:
+    """Check the durable row or the live owner, including both possible CLI paths."""
+    if target is None:
+        raise TargetUnavailable("session_removed")
+    get = target.get if isinstance(target, dict) else lambda key: getattr(target, key, None)
+    if get("status") == "archived":
+        raise TargetUnavailable("session_archived")
+    if not check_paths:
+        return
+    for path in (get("worktree_path"), get("cwd") or get("scope")):
+        if path and not Path(path).is_dir():
+            raise TargetUnavailable("worktree_missing")
 
 
 class DeliveryDeferred(RuntimeError):

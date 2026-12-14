@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from app.mcp_proof import WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER
+from app.session_state import RESTART_INPUTS
 
 
 @dataclass
@@ -245,7 +246,6 @@ class WorkflowAgent:
     async def _wait(self, delivery_id):
         path = f"/api/message-deliveries/{delivery_id}"
         baseline = self.cursor
-        running = False
         ended_at = None
         text = ""
         attempt = 0
@@ -286,22 +286,30 @@ class WorkflowAgent:
                         content = event.get("content", "")
                         if kind == "__delivery":
                             submitted = submission(event)
+                        # A restart notice begins a new output window. Never reuse
+                        # pre-cut progress as the resumed worker's final answer.
+                        if kind == "user_message" and row_id:
+                            detail = event.get("origin_detail") or {}
+                            if detail.get("subtype") in RESTART_INPUTS:
+                                baseline, text, ended_at = row_id, "", None
                         if kind == "text":
                             text = content
                         status = event.get("agent_status")
-                        if status == "running" and submitted:
-                            running = True
-                        terminal = kind == "status" and content.startswith("turn ended")
-                        if terminal or (running and kind in {"__delivery", "status"}
-                                        and status in {"idle", "stopped", "error"}):
+                        if status == "interrupted":
+                            raise WorkflowError("interrupted_by_restart")
+                        if status in {"error", "stopped"}:
+                            raise WorkflowError(content or "worker failed")
+                        # A submitted receipt plus idle is also visible during
+                        # auto-resume. Only a persisted turn end proves completion.
+                        terminal = kind == "status" and row_id and re.match(r"turn ended \(([^,)]+)[,)]", content)
+                        if terminal:
                             if not submitted:
                                 submitted = submission(await _api("GET", path))
-                            if row_id and row_id <= baseline:
+                            if row_id <= baseline:
                                 continue
-                            if submitted and (status == "error" or re.match(
-                                    r"turn ended \((?:[\w-]*error|interrupted|cancelled|hub_provider_limit)[,)]", content)):
-                                raise WorkflowError(content or "worker failed")
-                            ended_at = row_id or self.cursor + 1
+                            if terminal[1] not in {"end_turn", "ok", "success", "completed", "stop"}:
+                                raise WorkflowError(content)
+                            ended_at = row_id
                         if submitted and ended_at is not None and ended_at > baseline:
                             break
                     else:
@@ -311,6 +319,11 @@ class WorkflowAgent:
                 disconnected = disconnected or time.monotonic()
                 await _backoff(disconnected, attempt, error)
                 attempt += 1
+        final = await _api("GET", path)
+        if final.get("restart_pending"):
+            raise WorkflowError("interrupted_by_restart")
+        if not submission(final) or ended_at <= baseline:
+            raise WorkflowError("worker completion no longer matches delivery")
         if not text:
             logs = await _api("GET", self.path + "/logs", params=dict(scope=SCOPE, after_id=baseline))
             text = next((row["content"] for row in reversed(logs) if row["type"] == "text"), "")
@@ -336,6 +349,9 @@ class WorkflowAgent:
             return
         try:
             wip = await self._inspect()
+            if wip.get("restart_pending") or wip.get("status") == "interrupted":
+                _workflow.record("cleanup_pending", worker=self.name, error="interrupted_by_restart")
+                return
             if wip.get("status") == "running":
                 await _api("POST", self.path + "/stop", json={"scope": SCOPE})
                 wip = await self._inspect()

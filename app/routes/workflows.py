@@ -159,7 +159,8 @@ def receipt(run, delivery_id, target_id=None):
         raise PermissionError("unrelated delivery")
     resource = (message_deliveries._resource(row, acceptance="ALREADY_ACCEPTED") if row
                 else initial_deliveries._resource(initial))
-    return dict(resource, user_log_id=(row or initial)["user_log_id"])
+    return dict(resource, user_log_id=(row or initial)["user_log_id"],
+                restart_pending=runs.restart_pending(session_id))
 
 
 async def authorize(request):

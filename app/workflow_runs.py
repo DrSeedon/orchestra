@@ -117,6 +117,25 @@ def runner_command(run_id, job_id):
     return [PYTHON, "-I", "-S", "-c", bootstrap, PYTHON, "-m", "app.workflow_runner", folder], env
 
 
+def restart_pending(session_id):
+    """Startup publishes idle before the staggered wake, then retires the cut at submit."""
+    live = manager.get(session_id)
+    if live and (live.status == "interrupted" or live._restart_cut_pending
+                 or (live.status == "running" and live._restart_recovery_turn)):
+        return True
+    with db._conn() as connection:
+        return bool(connection.execute(
+            """SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND status='interrupted')
+                OR EXISTS(SELECT 1 FROM restart_cut_turns WHERE session_id=?)
+                OR EXISTS(SELECT 1 FROM restart_inbox WHERE session_id=?
+                          AND delivered_at IS NULL AND failed_at IS NULL)
+                OR EXISTS(SELECT 1 FROM message_deliveries WHERE target_session_id=?
+                          AND state IN ('QUEUED','PREPARING','DISPATCHING','WAITING_QUOTA','WAITING_NEXT_TURN')
+                          AND json_extract(origin_detail,'$.subtype') IN ('restart','restart_wake','tg_restart_inbox'))""",
+            (session_id,) * 4,
+        ).fetchone()[0])
+
+
 def cancel_pending(run, worker):
     from app import initial_deliveries, message_deliveries
 
@@ -142,6 +161,9 @@ async def cleanup_worker(run, worker):
     from app.workflow_sdk import clean_wip
 
     name, scope = worker["name"], run["scope"]
+    if restart_pending(worker["session_id"]):
+        logger.info("workflow keeping recovering worker: %s", name)
+        return
     cancel_pending(run, worker)
     found = manager.get_by_name(name, scope)
     if not found or found.id != worker["session_id"]:

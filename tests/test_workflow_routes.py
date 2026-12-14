@@ -398,3 +398,48 @@ async def test_studio_grant_applies_to_project_with_nested_repo(site, tmp_path, 
                                       json=child(site, model="hubsonnet", repo_path=str(repo)))
     assert response.status_code == 201, response.text
     assert site.created[0]["model"] == "hub-claude-sonnet-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["cut", "inbox", "resuming", "interrupted"])
+async def test_workflow_cleanup_preserves_restart_recovery(site, monkeypatch, stage):
+    from app import restart_inbox
+
+    await site.launch()
+    monkeypatch.setattr(manager, "create_session", site.fake_create)
+    data = child(site)
+    response = await site.client.post("/api/sessions", headers=site.grant, json=data)
+    assert response.status_code == 201
+    worker = runs.workers(site.run_id)["probe"]
+    session = manager.get_by_name("probe", site.scope)
+    session.loaded = True
+    manager.sessions[session.id] = session
+    monkeypatch.setattr(initial_deliveries, "ensure_delivery_runner", lambda _: None)
+    delivery_id = data["initial_delivery_id"]
+    path = "/api/sessions/probe"
+    response = await site.client.post(path + "/initial-deliveries", headers=site.grant,
+        json=dict(delivery_id=delivery_id, scope=site.scope, sender="boss", message="test"))
+    assert response.status_code == 202, response.text
+    if stage == "cut":
+        with db._conn() as connection:
+            connection.execute("INSERT INTO restart_cut_turns VALUES (?)", (session.id,))
+    elif stage == "inbox":
+        restart_inbox.enqueue(session.id, "pending")
+    elif stage == "resuming":
+        session.status = AgentStatus.RUNNING
+        session._restart_recovery_turn = True
+    else:
+        session.status = AgentStatus.INTERRUPTED
+    receipt = await site.client.get(f"/api/message-deliveries/{delivery_id}", headers=site.grant)
+    assert receipt.json()["restart_pending"] is True
+    monkeypatch.setattr(sessions, "session_wip", AsyncMock(return_value={"dirty": False, "unmerged_commits": []}))
+    stop, remove = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(manager, "stop_worker", stop)
+    monkeypatch.setattr(manager, "remove", remove)
+    params = {"scope": site.scope}
+    assert (await site.client.post(path + "/stop", headers=site.grant, json=params)).status_code == 409
+    assert (await site.client.delete(path, headers=site.grant, params=params)).status_code in {400, 409}
+    await runs.cleanup_worker(runs.read(site.run_id), worker)
+    stop.assert_not_called()
+    remove.assert_not_called()
+    assert initial_deliveries.get_initial_delivery(delivery_id, site.scope)["delivery_state"] == "QUEUED"

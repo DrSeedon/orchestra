@@ -20,7 +20,9 @@ from typing import Any, Awaitable, Callable, Optional
 from app.task_refs import task_ref as public_task_ref
 from app.session import AgentSession, AgentStatus, PERSISTENT_PROMPT
 from app.tool_scoping import parse_disabled_tools
-from app.session_state import ACTIVE_SESSION_STATUSES, platform_interruption_notice
+from app.session_state import (
+    ACTIVE_SESSION_STATUSES, TargetUnavailable, platform_interruption_notice, require_target,
+)
 from app.events import InjectedMessage, MessageProvenance
 from app.kb_index import kb_index_block
 from app import private_folder, temp_rules
@@ -1428,7 +1430,9 @@ class SessionManager:
 
             async with self.get_session_lock(session_id):
                 if self.sessions.get(session_id) is not session:
-                    raise KeyError(f"session changed before delivery: {session_id}")
+                    raise TargetUnavailable("session_removed")
+                if provenance.subtype in {"restart", "restart_wake"}:
+                    self._check_restart_target(session)
                 ensure_hub_worker_allowed(session.model, **hub_worker_context(session))
                 try:
                     await self._auto_switch_before_delivery(session)
@@ -1460,14 +1464,16 @@ class SessionManager:
         if session is None:
             session = await self.ensure_loaded_by_id(session_id)
         if session is None:
-            raise KeyError(f"session not found: {session_id}")
+            raise TargetUnavailable("session_removed")
 
         async def deliver() -> None:
             from app.restart_drain import admit_execution
 
             async with self.get_session_lock(session_id):
                 if self.sessions.get(session_id) is not session:
-                    raise KeyError(f"session changed before delivery: {session_id}")
+                    raise TargetUnavailable("session_removed")
+                require_target(get_session(session_id), check_paths=False)
+                require_target(session)
                 admit_execution(session, kind="new", manager=self)
                 ensure_hub_worker_allowed(session.model, **hub_worker_context(session))
                 await self._auto_switch_before_delivery(session)
@@ -1488,6 +1494,8 @@ class SessionManager:
         if session is None:
             session = await self.ensure_loaded_by_id(session_id)
         if not session:
+            # A failed load of an otherwise valid target fails only this attempt.
+            require_target(get_session(session_id))
             raise KeyError(f"session not found: {session_id}")
 
         def check_generation() -> None:
@@ -1508,8 +1516,20 @@ class SessionManager:
 
             async with self.get_session_lock(session_id):
                 if self.sessions.get(session_id) is not session:
-                    raise KeyError(f"session changed before delivery: {session_id}")
+                    raise TargetUnavailable("session_removed")
                 check_generation()
+                # A live steer uses the connected backend's directory. A cold send
+                # must validate the persisted paths before any worktree operations.
+                backend = getattr(session, "_backend", None)
+                steering = backend is not None and (
+                    session.status == AgentStatus.RUNNING or getattr(session, "_compacting", False)
+                )
+                require_target(get_session(session_id), check_paths=not steering)
+                if steering:
+                    require_target(dict(status=session.status, cwd=getattr(backend, "cwd", None),
+                                        worktree_path=getattr(session, "worktree_path", None)))
+                else:
+                    require_target(session)
                 admit_execution(
                     session,
                     kind="substep" if getattr(session, "status", None) == AgentStatus.RUNNING else "new",
@@ -1794,6 +1814,12 @@ class SessionManager:
             session = self._hydrate_row(row)
         if not force and await self._archive_missing_hub_thread_locally(session, session_id):
             return
+        # Use the same lock as cold loading and submission through worktree removal.
+        async with self.get_session_lock(session_id):
+            session = self.sessions.get(session_id, session)
+            await self._remove_locked(session, session_id, force=force)
+
+    async def _remove_locked(self, session, session_id: str, *, force: bool) -> None:
         # For Hub workers, retained evidence or pre-archive refusal blocks close
         # (unless force=True); post-archive remote cleanup failures are logged
         # non-blockingly so DB archival still succeeds and the janitor retries later.
@@ -2548,7 +2574,11 @@ class SessionManager:
             # committed. Hydrating the captured row would publish a live session that
             # silently disagrees with SQLite — for ownership that means a worker running
             # under a boundary the database says it no longer has.
-            session = await self._load_from_db(get_session(session_id) or db_row)
+            current = get_session(session_id) or get_session_by_name(db_row["name"], db_row["scope"])
+            if not current or current["id"] != session_id or current.get("status") == "archived":
+                raise TargetUnavailable("session_removed")
+            session = await self._load_from_db(current)
+            self.sessions[session.id] = session
             self._arm_persistent_deadline(session)
             return session
 
@@ -2656,8 +2686,8 @@ class SessionManager:
             is_orch = bool(db_row.get("is_orchestrator")) or is_orchestrator_role(role)
         old_prompt = db_row.get("system_prompt", "")
         cwd = db_row.get("cwd") or db_row["scope"]
-        if not Path(cwd).is_dir():
-            cwd = db_row["scope"]
+        # A deleted worktree must never silently become a turn in its parent.
+        require_target(db_row)
         stored_model = db_row["model"]
         model = (
             stored_model if stored_model in COMPAT_MODEL_SPECS
@@ -2811,7 +2841,6 @@ class SessionManager:
                 list_runtime_handoff_attempts(recovery_handoff["handoff_id"]),
             )
         await session.start()
-        self.sessions[session.id] = session
         return session
 
     def _find_orchestrator_name(self, scope: str) -> str | None:
@@ -3099,10 +3128,12 @@ class SessionManager:
 
         async def _probe_one(sid: str, session: AgentSession, attachment: dict) -> tuple[str, dict]:
             try:
-                res = await asyncio.wait_for(
-                    session.reattach_turn(attachment, probe_timeout_s=per_session),
-                    timeout=per_session,
-                )
+                async with self.get_session_lock(sid):
+                    self._check_restart_target(session)
+                    res = await asyncio.wait_for(
+                        session.reattach_turn(attachment, probe_timeout_s=per_session),
+                        timeout=per_session,
+                    )
                 return sid, res if isinstance(res, dict) else {"reattached": False, "status": "failed"}
             except TimeoutError:
                 logger.warning("Reattach timed out after %.2fs for %s", per_session, session.name)
@@ -3167,6 +3198,11 @@ class SessionManager:
             active_attachments = {}
 
         with _conn() as c:
+            # Retire legacy inbox rows even when the target is excluded from resume.
+            c.execute("""UPDATE restart_inbox SET failed_at=?
+                         WHERE delivered_at IS NULL AND failed_at IS NULL
+                           AND session_id IN (SELECT id FROM sessions WHERE status='archived')""",
+                      (time.time(),))
             # 'interrupted' — graceful shutdown успел пометить оборванный ход;
             # 'running' — не успел (SIGKILL/OOM). Оба означают одно: ход прерван
             # рестартом. Читать только 'running' значило будить лишь тех, кого
@@ -3228,6 +3264,7 @@ class SessionManager:
         }
 
         not_continued = []
+        unavailable = set()
         wake_handled = False
         loaded_rows: list[tuple[dict, AgentSession]] = []
         for kind, rows in (("orchestrator", orchs), ("worker", workers)):
@@ -3236,20 +3273,26 @@ class SessionManager:
                     if row["id"] == wake_session_id:
                         wake_handled = True
                     continue
-                if not Path(row.get("cwd") or row["scope"]).is_dir():
-                    if row["id"] == wake_session_id and wake_id:
-                        clear_restart_orchestra_wake(expected_wake_id=wake_id)
-                        wake_handled = True
-                    if row["id"] in was_running:
-                        not_continued.append(row)
-                    continue
                 try:
-                    session = await self._load_from_db(
-                        row, recovery_handoff=pending_handoffs.get(row["id"]),
-                    )
+                    async with self.get_session_lock(row["id"]):
+                        if row["id"] in self.sessions:
+                            continue
+                        current = get_session(row["id"])
+                        require_target(current)
+                        session = await self._load_from_db(
+                            current, recovery_handoff=pending_handoffs.get(row["id"]),
+                        )
+                        self.sessions[session.id] = session
                     logger.info("Resumed %s: %s", kind, row["name"])
                     loaded_rows.append((row, session))
                 except Exception as e:
+                    if isinstance(e, TargetUnavailable):
+                        from app.message_deliveries import fail_pending_target
+
+                        with _conn() as c:
+                            fail_pending_target(c, row["id"], str(e))
+                        unavailable.add(row["id"])
+                        active_attachments.pop(row["id"], None)
                     logger.error("Failed to resume %s %s: %s", kind, row["name"], e)
                     if row["id"] == wake_session_id and wake_id:
                         clear_restart_orchestra_wake(expected_wake_id=wake_id)
@@ -3278,7 +3321,7 @@ class SessionManager:
         # Skip sessions that silently reattached to their still-live turn.
         from app.message_deliveries import requeue_cut_turn_steers
         for row in was_running_rows:
-            if row["id"] in reattached_ids:
+            if row["id"] in reattached_ids or row["id"] in unavailable:
                 continue
             try:
                 await asyncio.to_thread(requeue_cut_turn_steers, row["id"])
@@ -3362,6 +3405,20 @@ class SessionManager:
                          type(error).__name__, error)
             return False
 
+    def _check_restart_target(self, session) -> None:
+        from app.db import _conn
+        from app.message_deliveries import fail_pending_target
+
+        try:
+            require_target(get_session(session.id))
+            if self.sessions.get(session.id) is not session:
+                raise TargetUnavailable("session_removed")
+            require_target(session)
+        except TargetUnavailable as error:
+            with _conn() as connection:
+                fail_pending_target(connection, session.id, str(error))
+            raise
+
     async def _inject_restart_orchestra_wake(
         self,
         session: AgentSession,
@@ -3383,6 +3440,7 @@ class SessionManager:
                 session._restart_cut_pending = False
             return
         try:
+            self._check_restart_target(session)
             merged_cuts = list(dict.fromkeys([
                 *(str(name) for name in (wake_payload.get("cut_names") or []) if name),
                 *(str(r.get("name")) for r in cut_rows if r.get("name")),
@@ -3443,6 +3501,7 @@ class SessionManager:
             session._restart_cut_pending = False
             return
         try:
+            self._check_restart_target(session)
             provenance = MessageProvenance(
                 origin="system", senders=("system",), subtype="restart",
             )

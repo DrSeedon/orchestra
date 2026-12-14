@@ -64,7 +64,7 @@ from app.session_hibernate import HibernateManager
 from app.stall_signals import describe_event, watch_turn_start
 from app.session_state import (  # noqa: F401 — re-exported: importers use app.session.AgentStatus
     AgentStatus, DeliveryDeferred, IDLE_TIMEOUT_ORCHESTRATOR, IDLE_TIMEOUT_WORKER,
-    empty_context, platform_interruption_notice,
+    RESTART_INPUTS, empty_context, platform_interruption_notice, require_target,
 )
 from app.session_turns import (
     CRITICAL_AUTO_COMPACT_PCT,
@@ -81,10 +81,12 @@ if TYPE_CHECKING:
 from app.db import (
     add_log, allocate_runtime_handoff_attempt, confirm_runtime_handoff,
     enqueue_fact, get_history_logs, get_logs, get_runtime_handoff,
-    prepare_runtime_handoff_snapshot, retire_runtime_handoff, save_session,
+    prepare_runtime_handoff_snapshot, retire_runtime_handoff,
     tool_error_add, update_runtime_handoff_attempt, update_runtime_handoff_status,
 )
 from app.errtext import err_text
+
+save_session = partial(db.save_session, preserve_archive=True)
 
 
 PERSISTENT_PROMPT = """
@@ -679,6 +681,7 @@ class AgentSession:
     # Wall-clock start of the running Orchestra compaction, shown by the dashboard.
     _compaction_started_at: float = field(default=0.0, repr=False)
     _restart_cut_pending: bool = field(default=False, repr=False)
+    _restart_recovery_turn: bool = field(default=False, repr=False)
     _precompact_timer_task: asyncio.Task | None = field(default=None, repr=False)
     _precompact_timer: dict | None = field(default=None, repr=False)
     # Одна строка в журнал на сессию: решение принимается каждый ход, а причина не меняется.
@@ -1369,6 +1372,7 @@ class AgentSession:
                     self._turn_start = asyncio.get_running_loop().time()
                     self._last_msg_time = self._turn_start
                     self._restart_cut_pending = False
+                    self._restart_recovery_turn = True
                     self._reattached_turn_ref = turn_ref
                     self.status = AgentStatus.RUNNING
                     self._persist()
@@ -1774,6 +1778,7 @@ class AgentSession:
         self._did_report = False
         self._report_calls.clear()
         self._owner_initiated_turn = owner_initiated
+        self._restart_recovery_turn = getattr(input_provenance, "subtype", "") in RESTART_INPUTS
         # Only a turn that really starts ends the idle precompact wait; a send that was
         # queued, deferred or held for a turn end leaves the timer armed.
         if not compact_ack:
@@ -2132,6 +2137,8 @@ class AgentSession:
             if self.status == AgentStatus.RUNNING:
                 # Class S: same-turn steers PASS in SOFT_DRAIN, park in COMMITTING.
                 admit_execution(self, kind="substep")
+                if provenance.subtype in RESTART_INPUTS:
+                    self._restart_recovery_turn = True
                 if delivery is not None:
                     if (
                         not capabilities.mid_turn_inject
@@ -3222,6 +3229,7 @@ class AgentSession:
                     raise RuntimeError(f"runtime connection failed; reconnect this CLI before sending: {self._runtime_error}")
                 return self._backend
             await self._disconnect_backend()
+        require_target(self)
         project_path = self.worktree_path or self.cwd
         if self.backend_type == "codex" and project_path:
             # Codex reads AGENTS.md, not CLAUDE.md. Refresh the mirror before the CLI starts,
@@ -3254,6 +3262,10 @@ class AgentSession:
                 self.model,
                 exclude_history_users,
             )
+        # Refreshes above await filesystem work. Recheck immediately before spawn.
+        if self._restart_recovery_turn:
+            require_target(db.get_session(self.id))
+        require_target(self)
         if history_import is None:
             self._backend = self._make_backend(
                 force_fresh=force_fresh,
@@ -4455,6 +4467,8 @@ class AgentSession:
                         acp_inputs[0],
                     )
                 self._start_turn_state(owner_initiated=owner_initiated, input_provenance=turn_provenance)
+                if any(getattr(item, "subtype", "") in RESTART_INPUTS for item in acp_inputs):
+                    self._restart_recovery_turn = True
                 if len(msgs) != 1:
                     self._exclude_skillcache_turn("combined_input")
                 self._hibernated = False

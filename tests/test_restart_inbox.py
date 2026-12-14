@@ -48,7 +48,7 @@ def inbox(tmp_path, monkeypatch):
     with db._conn() as c:
         for sid in ('sid-1', 'sid-2', 'sid-hangs'):
             c.execute("INSERT INTO sessions(id,name,scope,cwd,model,created_at) VALUES (?,?,?,?,?,?)",
-                      (sid, sid, '/repo', '/repo', 'gpt-5.6-sol', '2026-09-08'))
+                      (sid, sid, str(tmp_path), str(tmp_path), 'gpt-5.6-sol', '2026-09-08'))
     monkeypatch.setattr('app.message_deliveries.ensure_target_runner', lambda *_: None)
     from app import restart_inbox
 

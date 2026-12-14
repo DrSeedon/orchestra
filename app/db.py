@@ -793,6 +793,7 @@ def _task_binding_refusal(c, task_identity: dict) -> str:
 def save_session(
     s: dict,
     *,
+    preserve_archive: bool = False,
     _connection: sqlite3.Connection | None = None,
 ) -> None:
     # Пустой id — не «почти валидная» строка, а невидимка: все UPDATE … WHERE id=?
@@ -842,7 +843,9 @@ def save_session(
         nullcontext(_connection) if _connection is not None else _conn()
     )
     with connection_scope as c:
-        c.execute("""
+        # A queued background snapshot can outlive archival. Explicit administrative
+        # writes retain the ability to restore a session.
+        cursor = c.execute("""
             INSERT INTO sessions (id, name, scope, cwd, model, system_prompt, prompt_overlay,
                 status, session_id, provider_cost_baseline_usd, cost_usd, worktree_path, branch, base_branch,
                 needs_switch, is_orchestrator,
@@ -912,7 +915,10 @@ def save_session(
                 runtime_handoff=excluded.runtime_handoff,
                 history_import_source=excluded.history_import_source,
                 last_summary=excluded.last_summary
-        """, s)
+            WHERE NOT :preserve_archive OR sessions.status != 'archived'
+        """, dict(s, preserve_archive=preserve_archive))
+        if not cursor.rowcount:
+            return
         c.execute("""INSERT INTO session_model_reasons(session_id, model, reason)
             VALUES (:id, :model, :model_reason)
             ON CONFLICT(session_id) DO UPDATE SET model=excluded.model, reason=excluded.reason""", s)
@@ -1230,9 +1236,8 @@ class SessionArchiveConflict(RuntimeError):
 
 def archive_session(session_id: str, *, expected: dict | None = None,
                     preserve_pending_deliveries: bool = False) -> None:
-    from app import tm
+    from app import message_deliveries, tm
 
-    from app import tm
     allowed = {
         "name", "scope", "backend_type", "worktree_path", "branch", "task_id",
         "status", "needs_switch",
@@ -1276,18 +1281,17 @@ def archive_session(session_id: str, *, expected: dict | None = None,
             # Одна транзакция с архивацией: между «воркера больше нет» и «его задача
             # пересчитана» не должно существовать окна, в котором задача числится за мёртвым.
             tm.release_session_task_binding(c, session_id)
+            # Archive and retirement of unsent work must survive the same crash.
+            c.execute("DELETE FROM restart_cut_turns WHERE session_id=?", (session_id,))
+            c.execute(
+                "DELETE FROM kv WHERE key=? AND json_valid(value) AND json_extract(value,'$.session_id')=?",
+                (RESTART_ORCHESTRA_WAKE_KEY, session_id),
+            )
+            message_deliveries.fail_pending_target(c, session_id, "session_archived")
             if cur.rowcount == 0:
                 logger.warning(
                     "UPDATE sessions changed 0 rows: session id=%r not archived", session_id,
                 )
-    if preserve_pending_deliveries:
-        return
-    try:
-        from app import message_deliveries
-
-        message_deliveries.fail_deliveries_to_archived_targets(session_id)
-    except Exception as error:
-        logger.warning("pending deliveries of archived %r not failed: %s", session_id, error)
 
 
 def add_log(

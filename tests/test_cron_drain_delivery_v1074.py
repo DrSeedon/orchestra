@@ -517,3 +517,17 @@ async def test_nonmatching_or_empty_source_is_not_fabricated(cron, stdout, stder
     delivery_id = await fire(cron)
     assert receipt(delivery_id) is None
     assert "fire_count" not in json.loads(db.bg_get_job("fixture-cron")["config"])
+
+
+@pytest.mark.asyncio
+async def test_archive_after_prepare_keeps_cron_receipt_out_of_history(cron):
+    delivery_id = await fire(cron)
+    prepared = deliveries.prepare_message_delivery(delivery_id)
+    assert prepared["user_log_id"]
+    db.archive_session(cron.session.id)
+    row = receipt(delivery_id)
+    assert row["state"] == "FAILED_BEFORE_SUBMIT" and row["user_log_id"] is None
+    assert json.loads(row["error_json"])["code"] == "TARGET_ARCHIVED"
+    cron.session.send.assert_not_awaited()
+    with db._conn() as connection:
+        assert not connection.execute("SELECT id FROM logs WHERE id=?", (prepared["user_log_id"],)).fetchone()

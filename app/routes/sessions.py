@@ -2448,6 +2448,10 @@ async def stop_session(name: str, req: ScopeRequest, request: Request = None):
         return JSONResponse({"error": "workflow target changed"}, status_code=403)
     if not found or not found.loaded:
         return JSONResponse({"error": "agent not running"}, status_code=404)
+    if _workflow(request):
+        from app.workflow_runs import restart_pending
+        if restart_pending(found.id):
+            return JSONResponse({"error": "restart recovery in progress"}, status_code=409)
     await manager.stop_worker(found.id)
     return {"ok": True}
 
@@ -2877,6 +2881,10 @@ async def archive_session_checked(name: str, scope: str, force: bool, expected_i
                     )
     finally:
         logger.info("archive %s preflight_seconds=%.3f", name, time.monotonic() - started)
+    if expected_id:
+        from app.workflow_runs import restart_pending
+        if restart_pending(sid):
+            return JSONResponse({"error": "restart recovery in progress"}, status_code=409)
     removal_started = time.monotonic()
     try:
         await manager.remove(sid, force=force)
@@ -4514,6 +4522,9 @@ async def session_wip(name: str, scope: str = "", base_ref: str = "", request: R
     try:
         result = await asyncio.wait_for(asyncio.to_thread(inspect), timeout=25)
         result.update(context_pct=d.get("context_pct", 0), context_known=d.get("context_known", True), status=status)
+        if _workflow(request):
+            from app.workflow_runs import restart_pending
+            result["restart_pending"] = restart_pending(found.id)
         if lifecycle:
             result["lifecycle_status"] = lifecycle
         return result

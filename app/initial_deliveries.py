@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from app import db
 from app.errtext import err_text
 from app.events import MessageProvenance
+from app.session_state import TargetUnavailable
 from app.quota_queue import quota_wait_action, released_error, wait_error
 
 
@@ -42,6 +43,9 @@ def _next_action(row: sqlite3.Row | dict) -> dict | None:
     if state == "WAITING_QUOTA":
         return quota_wait_action(row)
     if state == "FAILED_BEFORE_SUBMIT":
+        failure = json.loads(row["error_json"] or "{}")
+        if failure.get("retryable") is False:
+            return dict(failure, tool=None, arguments={})
         return {
             "code": "RETRY_SAME_DELIVERY",
             "tool": "retry_initial_delivery",
@@ -263,7 +267,7 @@ async def accept_initial_delivery(
                         "message": "delivery id is already bound to another payload",
                     },
                 }, 409
-            if row["state"] == "FAILED_BEFORE_SUBMIT":
+            if row["state"] == "FAILED_BEFORE_SUBMIT" and not TargetUnavailable.is_terminal(row):
                 cursor = connection.execute(
                     """UPDATE initial_deliveries
                        SET state='PREPARING', error_json=NULL, updated_at=?
@@ -792,6 +796,12 @@ async def run_initial_delivery(delivery_id: str, *, manager=None) -> None:
 
         if context.dispatched:
             mark_initial_delivery_unknown(delivery_id, error)
+        elif isinstance(error, TargetUnavailable):
+            from app.message_deliveries import fail_pending_target
+
+            with db._conn() as connection:
+                fail_pending_target(connection, payload["session_id"], str(error))
+            return
         elif isinstance(error, DrainingRefused):
             mark_initial_delivery_requeued(delivery_id)
             return

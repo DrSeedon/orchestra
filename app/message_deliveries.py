@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from app import db
 from app.errtext import err_text
 from app.events import MessageProvenance
+from app.session_state import TargetUnavailable, require_target
 from app.quota_queue import quota_wait_action, wait_error
 
 logger = logging.getLogger("orchestra.message_deliveries")
@@ -466,7 +467,7 @@ async def accept_message_delivery(
             if existing["payload_hash"] != payload_hash:
                 connection.rollback()
                 return _conflict(delivery_id)
-            if existing["state"] == "FAILED_BEFORE_SUBMIT":
+            if existing["state"] == "FAILED_BEFORE_SUBMIT" and not TargetUnavailable.is_terminal(existing):
                 connection.execute(
                     """UPDATE message_deliveries
                        SET state=?, error_json=?, updated_at=?
@@ -630,6 +631,19 @@ def prepare_message_delivery(delivery_id: str) -> dict:
         }
 
 
+def _clear_prepared_input(connection, row):
+    if row["user_log_id"] is None:
+        return
+    connection.execute(
+        "UPDATE message_deliveries SET user_log_id=NULL WHERE delivery_id=?",
+        (row["delivery_id"],),
+    )
+    connection.execute(
+        "DELETE FROM logs WHERE id=? AND session_id=? AND type='user_message'",
+        (row["user_log_id"], row["target_session_id"]),
+    )
+
+
 def _update_state(delivery_id: str, state: str, *, provider_ref: str | None = None,
                   error: dict | None = None, clear_user_log: bool = False) -> dict:
     with db._conn() as connection:
@@ -653,15 +667,8 @@ def _update_state(delivery_id: str, state: str, *, provider_ref: str | None = No
             "UPDATE message_deliveries SET state=?, provider_ref=?, error_json=?, updated_at=? WHERE delivery_id=?",
             (state, *values),
         )
-        if clear_user_log and row["user_log_id"] is not None:
-            connection.execute(
-                "DELETE FROM logs WHERE id=? AND session_id=? AND type='user_message'",
-                (row["user_log_id"], row["target_session_id"]),
-            )
-            connection.execute(
-                "UPDATE message_deliveries SET user_log_id=NULL WHERE delivery_id=?",
-                (delivery_id,),
-            )
+        if clear_user_log:
+            _clear_prepared_input(connection, row)
         row = connection.execute(
             "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,)
         ).fetchone()
@@ -1267,12 +1274,26 @@ def _next_target_delivery(
         return current.execute(sql, params).fetchone()
 
 
+def _retire_unavailable_target(session_id: str, *, check_paths: bool) -> bool:
+    try:
+        require_target(db.get_session(session_id), check_paths=check_paths)
+    except TargetUnavailable as error:
+        with db._conn() as connection:
+            fail_pending_target(connection, session_id, str(error))
+        return True
+    return False
+
+
 async def run_message_delivery(delivery_id: str, manager=None) -> None:
     row = _row(_validate_id(delivery_id))
     if row is None:
         raise KeyError(f"message delivery not found: {delivery_id}")
     from app import fan_barrier
 
+    # Reject retired sessions before fan interception or recording input.
+    # The manager rechecks paths under the lock against the actual live owner.
+    if _retire_unavailable_target(row["target_session_id"], check_paths=False):
+        return
     intercepted = fan_barrier.intercept_delivery_report(
         row["source_name"],
         row["target_name"],
@@ -1344,6 +1365,12 @@ async def run_message_delivery(delivery_id: str, manager=None) -> None:
             outcome = mark_message_delivery_unknown(delivery_id, error)
             if outcome["delivery_state"] != "FAILED_BEFORE_SUBMIT":
                 raise
+        elif isinstance(error, TargetUnavailable):
+            with db._conn() as connection:
+                fail_pending_target(connection, row["target_session_id"], str(error))
+            if intercepted and intercepted["released"]:
+                fan_barrier.rearm_wake(intercepted["fan_id"])
+            return
         elif isinstance(error, DrainingRefused):
             # PR-1B: ALL delivery kinds park durably as QUEUED during drain (never
             # FAILED_BEFORE_SUBMIT), and resume cleanly on drain reopen or boot.
@@ -1566,6 +1593,8 @@ def ensure_waiting_next_turn_mailbox_copies(target_session_id: str) -> int:
 async def _unblock_waiting_head(target_session_id, manager=None):
     from app import mailbox
     from app.session_state import AgentStatus
+    if _retire_unavailable_target(target_session_id, check_paths=True):
+        return True
     if not _has_queued_behind_waiting_head(target_session_id):
         return False
     if manager is None:
@@ -1751,33 +1780,28 @@ def _age_seconds(stamp: str) -> float:
         return 0.0
 
 
-def fail_deliveries_to_archived_targets(target_session_id: str | None = None) -> int:
-    """Принятое, но недоставленное сообщение архивной цели → видимый отказ отправителю."""
-    placeholders = ",".join("?" * len(_DEAD_TARGET_STATES))
-    scope_sql = " AND d.target_session_id=?" if target_session_id else ""
-    with db._conn() as connection:
-        rows = connection.execute(
-            f"""SELECT d.delivery_id, d.target_name, d.state FROM message_deliveries d
-                LEFT JOIN sessions s ON s.id=d.target_session_id
-                WHERE d.state IN ({placeholders})
-                  AND (s.id IS NULL OR s.status='archived'){scope_sql}""",
-            (*_DEAD_TARGET_STATES, *((target_session_id,) if target_session_id else ())),
-        ).fetchall()
-    error = {
-        "code": "TARGET_ARCHIVED",
-        "message": (
-            "The target session is archived; the message can never be delivered. "
-            "Send it to a live agent instead."
-        ),
-        "retryable": False,
-        "outcome_unknown": False,
-    }
+def fail_pending_target(connection, session_id: str, reason: str) -> int:
+    """Retire only pre-submit work. Never resolve an ambiguous provider outcome."""
+    inbox = connection.execute(
+        "UPDATE restart_inbox SET failed_at=? WHERE session_id=? "
+        "AND delivered_at IS NULL AND failed_at IS NULL", (time.time(), session_id),
+    )
+    if inbox.rowcount:
+        logger.warning("restart inbox: %s: %s (%d messages)", session_id, reason, inbox.rowcount)
+    error = json.dumps(TargetUnavailable(reason).envelope())
     failed = 0
-    for row in rows:
-        try:
-            _update_state(row["delivery_id"], "FAILED_BEFORE_SUBMIT", error=error)
-            with db._conn() as connection:
-                # Копия в ящике иначе осталась бы невыданной и уехала бы вместе с чужим ходом.
+    for table, key in (("message_deliveries", "target_session_id"), ("initial_deliveries", "session_id")):
+        rows = connection.execute(
+            f"""UPDATE {table} SET state='FAILED_BEFORE_SUBMIT', error_json=?, updated_at=?
+                WHERE {key}=? AND state IN ('QUEUED','PREPARING','WAITING_QUOTA','WAITING_NEXT_TURN')
+                RETURNING *""", (error, _now(), session_id),
+        ).fetchall()
+        for row in rows:
+            initial = table == "initial_deliveries"
+            if not initial and _is_cron_delivery(row):
+                _clear_prepared_input(connection, row)
+            record_delivery_failure(connection, row, initial=initial)
+            if not initial:
                 connection.execute(
                     """UPDATE mailbox SET delivered_at=?
                        WHERE delivered_at IS NULL
@@ -1786,9 +1810,22 @@ def fail_deliveries_to_archived_targets(target_session_id: str | None = None) ->
                     (time.time(), row["delivery_id"]),
                 )
             failed += 1
-        except Exception as exc:
-            logger.warning("archived-target failure %s not recorded: %s", row["delivery_id"], err_text(exc))
     return failed
+
+
+def fail_deliveries_to_archived_targets(target_session_id: str | None = None) -> int:
+    """Reconcile legacy or late queue entries targeting an archived session."""
+    placeholders = ",".join("?" * len(_DEAD_TARGET_STATES))
+    scope_sql = " AND d.target_session_id=?" if target_session_id else ""
+    with db._conn() as connection:
+        rows = connection.execute(
+            f"""SELECT DISTINCT d.target_session_id FROM message_deliveries d
+                LEFT JOIN sessions s ON s.id=d.target_session_id
+                WHERE d.state IN ({placeholders})
+                  AND (s.id IS NULL OR s.status='archived'){scope_sql}""",
+            (*_DEAD_TARGET_STATES, *((target_session_id,) if target_session_id else ())),
+        ).fetchall()
+        return sum(fail_pending_target(connection, row[0], "session_archived") for row in rows)
 
 
 async def _wake_idle_waiting_targets(manager) -> int:
@@ -1808,6 +1845,8 @@ async def _wake_idle_waiting_targets(manager) -> int:
     for row in rows:
         if (_age_seconds(row["since"]) < STUCK_WAKE_AFTER_SECONDS
                 and not _has_queued_behind_waiting_head(row["target_session_id"])):
+            continue
+        if _retire_unavailable_target(row["target_session_id"], check_paths=True):
             continue
         session = manager.sessions.get(row["target_session_id"])
         if session is None:

@@ -21,6 +21,7 @@ import uuid
 
 from app import db
 from app.events import MessageProvenance
+from app.session_state import TargetUnavailable, require_target
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,11 @@ async def _tell_user_undeliverable(row: dict, detail: str) -> None:
 async def _transfer_to_message_queue(row: dict) -> None:
     from app.message_deliveries import accept_message_delivery, ensure_target_runner
 
+    target = db.get_session(row['session_id'])
+    if not target:
+        # A never-resolved address retains the existing bounded startup retry.
+        raise ValueError('restart inbox target no longer exists')
+    require_target(target)
     delivery_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
                                 f"orchestra:restart-inbox:{row['session_id']}:{row['id']}"))
     with db._conn() as connection:
@@ -118,9 +124,6 @@ async def _transfer_to_message_queue(row: dict) -> None:
             raise ValueError('restart inbox delivery ID is bound to different content')
         ensure_target_runner(row['session_id'])
         return
-    target = db.get_session(row['session_id'])
-    if not target or target.get('status') == 'archived':
-        raise ValueError('restart inbox target no longer exists')
     generation = (
         f"session={target['id']}|task={target.get('task_id') or ''}|"
         f"branch={target.get('branch') or ''}|needs_switch={int(bool(target.get('needs_switch')))}"
@@ -154,6 +157,9 @@ async def deliver_pending(manager) -> int:
     delivered = 0
     for row in rows:
         try:
+            live = getattr(manager, "sessions", {}).get(row["session_id"])
+            if live is not None:
+                require_target(live)
             await asyncio.wait_for(
                 _transfer_to_message_queue(row),
                 timeout=DELIVERY_TIMEOUT_S,
@@ -162,7 +168,7 @@ async def deliver_pending(manager) -> int:
             detail = f"{type(error).__name__}: {error}"
             logger.warning("restart inbox: %s still undelivered: %s", row["session_id"], detail)
             try:
-                if mark_attempt(row["id"]) >= MAX_ATTEMPTS:
+                if isinstance(error, TargetUnavailable) or mark_attempt(row["id"]) >= MAX_ATTEMPTS:
                     mark_given_up(row["id"])
                     await _tell_user_undeliverable(row, detail)
             except Exception:

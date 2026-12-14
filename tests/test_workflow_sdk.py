@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -258,3 +259,68 @@ def test_real_python_runner(tmp_path, body, expected):
     assert output["ok"] == (not expected) and output["error"] == expected
     assert output["phases"] == ["discover"] and "ready" in output["logs"][0]
     assert json.loads((tmp_path / "manifest.json").read_text())["finished"]
+
+
+@pytest.mark.asyncio
+async def test_restart_idle_progress_waits_for_resumed_turn(api, monkeypatch):
+    monkeypatch.setattr(sdk, "_backoff", AsyncMock())
+    api.streams = [
+        [dict(type="text", id=2, content="in progress", agent_status="running")],
+        [dict(type="__delivery", delivery_state="SUBMITTED", agent_status="idle", restart_pending=True),
+         dict(type="status", id=3, content="reconnecting", agent_status="idle"),
+         dict(type="user_message", id=4, origin_detail={"subtype": "restart"}),
+         dict(type="text", id=5, content="finished", agent_status="running"),
+         dict(type="status", id=6, content="turn ended (end_turn, 1 turns)", agent_status="idle")],
+    ]
+    result = await sdk.agent("work", model="worker")
+    assert result.ok and result.text == "finished" and not result.kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["idle", "running", "interrupted"])
+async def test_restart_failure_keeps_worker_and_records_failed_step(api, status):
+    api.wip.update(status=status, restart_pending=True)
+    api.streams = [[dict(type="text", id=1, content="working", agent_status="running"),
+                    dict(type="__delivery", delivery_state="SUBMITTED", agent_status=status,
+                         restart_pending=True),
+                    dict(type="status", id=2, content="turn ended (interrupted_by_restart)")]]
+    result, = await sdk.parallel(["work"], lambda prompt: sdk.agent(prompt, model="worker"))
+    assert not result.ok and result.kept and "interrupted_by_restart" in result.error
+    assert ("POST", "stop") not in api.calls and all(method != "DELETE" for method, _ in api.calls)
+    workflow_runner.persist(api.workflow, None, 1)
+    output = json.loads(Path(sdk.RESULTS_PATH).read_text())
+    assert not output["workers"][0]["ok"] and not output["results"][0]["ok"]
+
+
+@pytest.mark.asyncio
+async def test_idle_without_turn_end_times_out_and_keeps_recovering_worker(api, monkeypatch):
+    api.wip.update(status="running", restart_pending=True)
+    api.streams = [[dict(type="text", id=1, content="working", agent_status="running"),
+                    dict(type="__delivery", delivery_state="SUBMITTED", agent_status="idle")]]
+    async def blocked(*args):
+        await asyncio.Future()
+    monkeypatch.setattr(sdk, "_backoff", blocked)
+    with pytest.raises(sdk.WorkflowError, match="TimeoutError") as error:
+        await sdk.agent("work", model="worker", timeout=0.2)
+    assert not error.value.result.ok and error.value.result.kept
+    assert ("POST", "stop") not in api.calls and all(method != "DELETE" for method, _ in api.calls)
+
+
+@pytest.mark.asyncio
+async def test_old_success_marker_cannot_win_against_pending_recovery(api, monkeypatch):
+    api.wip["restart_pending"] = True
+    api.streams = [[dict(type="text", id=2, content="working"),
+                    dict(type="status", id=3, content="turn ended (ok)", agent_status="idle")]]
+    request = sdk._api
+
+    async def with_recovery(method, path, **kwargs):
+        response = await request(method, path, **kwargs)
+        if path.startswith("/api/message-deliveries/"):
+            response["restart_pending"] = True
+        return response
+
+    monkeypatch.setattr(sdk, "_api", with_recovery)
+    with pytest.raises(sdk.WorkflowError, match="interrupted_by_restart") as error:
+        await sdk.agent("work", model="worker")
+    assert not error.value.result.ok and error.value.result.kept
+    assert all(method != "DELETE" for method, _ in api.calls)
