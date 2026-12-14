@@ -68,6 +68,42 @@ def test_task_store_push_scans_new_history_before_advancing_remote(
     assert _git(remote, "rev-parse", "refs/heads/main") == safe_sha
 
 
+def test_task_store_push_uses_secrets_only_allowing_layer2_project_names_but_blocking_layer1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from app import forbidden_strings
+
+    l1 = tmp_path / "l1.txt"
+    l1.write_text("ci:private-credential-val\n", encoding="utf-8")
+    l2 = tmp_path / "l2.txt"
+    l2.write_text("ci:studio-demo\n", encoding="utf-8")
+    monkeypatch.setenv(forbidden_strings.ENV_VAR, str(l1))
+    monkeypatch.setenv(forbidden_strings.PUBLIC_ENV_VAR, str(l2))
+    monkeypatch.delenv(forbidden_strings.OVERLAY_ENV_VAR, raising=False)
+
+    repo, remote = _task_repo(tmp_path, "tasks")
+    monkeypatch.setattr(backup, "TASK_REMOTE_URL", str(remote))
+    monkeypatch.setattr(backup, "TASK_REMOTE_HTTPS_URL", str(remote))
+
+    # Layer 2 project name in directory and payload MUST be allowed for private task_repo backup.
+    proj_dir = repo / "studio-demo"
+    proj_dir.mkdir()
+    (proj_dir / "V-10.json").write_text('{"project":"studio-demo"}\n', encoding="utf-8")
+    _git(repo, "add", "studio-demo/V-10.json")
+    _git(repo, "commit", "-qm", "studio-demo task update")
+    backup._scan_and_push_tasks(repo)
+    safe_sha = _git(remote, "rev-parse", "refs/heads/main")
+    assert safe_sha == _git(repo, "rev-parse", "refs/heads/main")
+
+    # Layer 1 real secret MUST still be blocked!
+    (proj_dir / "V-11.json").write_text('{"note":"PRIVATE-CREDENTIAL-VAL"}\n', encoding="utf-8")
+    _git(repo, "add", "studio-demo/V-11.json")
+    _git(repo, "commit", "-qm", "layer1 leak")
+    with pytest.raises(RuntimeError, match="secret scan rejected push"):
+        backup._scan_and_push_tasks(repo)
+    assert _git(remote, "rev-parse", "refs/heads/main") == safe_sha
+
+
 def test_task_store_push_does_not_overwrite_a_diverged_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):

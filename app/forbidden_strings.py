@@ -1,13 +1,22 @@
-"""Publish guard (V-1014): strings that must never reach a public repository.
+"""Publish guard (V-1014 / Stage 1B): 2-layer forbidden dictionary for public repos.
 
-The list lives OUTSIDE git (`data/secrets/forbidden-strings.txt`, one string per line, `#`
-comments, optional `ci:` prefix for case-insensitive literals). Matches are reported
-by rule number only — the value itself is never printed.
-Stdlib only: `scripts/secret_scan.py` imports this module in the pre-push hook.
+Layer 1 (`data/secrets/forbidden-strings.txt`, override `ORCHESTRA_FORBIDDEN_STRINGS`):
+real secrets, PII and credentials checked on both public repos and private backups.
+
+Layer 2 (`data/secrets/public-forbidden-strings.txt`, override
+`ORCHESTRA_PUBLIC_FORBIDDEN_STRINGS`, plus `$ORCHESTRA_OVERLAY_DIR/security/public-forbidden-strings.txt`
+and word-bounded auto-derived identifiers from `$ORCHESTRA_OVERLAY_DIR/projects.yaml`
+and `data/provider_accounts.json`): private brand/project names enforced on public
+publications and skipped only with explicit `include_public=False` / `--secrets-only`.
+
+Matches are reported by rule label/line number only — values are never printed.
+Stdlib only: `scripts/secret_scan.py` imports this module in git hooks.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -15,6 +24,34 @@ from app import publication_secrets
 
 ENV_VAR = "ORCHESTRA_FORBIDDEN_STRINGS"
 REL_PATH = Path("data/secrets/forbidden-strings.txt")
+PUBLIC_ENV_VAR = "ORCHESTRA_PUBLIC_FORBIDDEN_STRINGS"
+PUBLIC_REL_PATH = Path("data/secrets/public-forbidden-strings.txt")
+OVERLAY_ENV_VAR = "ORCHESTRA_OVERLAY_DIR"
+OVERLAY_PUBLIC_REL_PATH = Path("security/public-forbidden-strings.txt")
+AUTO_DERIVED_MIN_LEN = 5
+
+AUTO_DERIVED_ALLOWLIST: frozenset[str] = frozenset({
+    "orchestra", "default", "claude", "codex", "gemini", "grok",
+    "local", "media", "studio", "projects", "project", "server",
+    "client", "worker", "workers", "admin", "backup", "backups",
+    "global", "public", "private", "overlay", "scripts", "tests",
+    "shared", "alpha", "example", "staging", "production", "development",
+    "testing", "config", "system", "service", "services", "platform",
+    "primary", "secondary", "personal", "account", "accounts", "profile",
+    "profiles", "model", "models", "relay", "proxy", "oauth", "tasks",
+    "archive", "notes", "docs", "tools", "home", "root", "main", "master",
+    "branch", "workspace", "sandbox", "template", "sample", "antigravity",
+    "anthropic", "openai", "google", "github", "telegram", "linux",
+    "python", "ubuntu", "docker", "sqlite", "postgres", "redis", "nginx",
+    "systemd", "generic", "internal", "external", "common", "general",
+    "custom", "operator", "owner", "agent", "agents", "assistant",
+    "manager", "runner", "daemon", "monitor", "watch", "alerts", "reports",
+    "metrics", "status", "state", "queue", "inbox", "outbox", "memory",
+    "cache", "store", "index", "search", "files", "assets", "static",
+    "build", "deploy", "release", "version", "legacy", "current", "active",
+    "archived", "unknown", "unnamed", "other", "misc", "extra", "utils",
+    "helper", "helpers", "core", "base", "data", "logs", "temp", "tmp",
+})
 
 # Per Git blob, including intermediate layers and metadata. Never extract to disk.
 ARCHIVE_MAX_BYTES = 16 * 1024 * 1024
@@ -313,9 +350,30 @@ class _RulePath(Path):
     An explicit list override can live anywhere, so its parent cannot identify the
     project. Per-value context avoids global state and cross-project races.
     """
-    def __init__(self, *args, repo: str | Path | None = None):
+    def __init__(
+        self,
+        *args,
+        repo: str | Path | None = None,
+        explicit: bool = False,
+        is_overlay_public: bool = False,
+    ):
         super().__init__(*args)
         self.repo = Path(repo).resolve() if repo is not None else None
+        self.explicit = explicit
+        self.is_overlay_public = is_overlay_public
+        self.from_list_path = True
+
+
+def _repo_common_parent(repo: str | Path | None) -> Path | None:
+    if repo is None:
+        return None
+    common = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True,
+    )
+    if common.returncode == 0 and common.stdout.strip():
+        return Path(common.stdout.strip()).parent
+    return None
 
 
 def _overlay_forbidden_path() -> Path | None:
@@ -336,38 +394,59 @@ def _overlay_forbidden_path() -> Path | None:
 
 
 def list_path(repo: str | Path | None = None) -> Path:
-    """Explicit env override, else overlay security list, else `data/secrets/` of the main
-    checkout of `repo` (worktrees have no `data/`), else of this installation."""
+    """Explicit env override, else `data/secrets/` of the main checkout of `repo`
+    (worktrees have no `data/`) or this installation, else overlay security list fallback."""
     override = os.environ.get(ENV_VAR)
     if override:
-        return _RulePath(override, repo=repo)
+        path = _RulePath(override, repo=repo)
+        path.explicit = True
+        return path
+    candidates = []
+    parent = _repo_common_parent(repo)
+    if parent is not None:
+        candidates.append(parent / REL_PATH)
+    candidates.append(publication_secrets.PLATFORM_ROOT / REL_PATH)
+    existing = next((c for c in candidates if c.is_file()), None)
+    if existing is not None:
+        return _RulePath(existing, repo=repo)
     overlay_path = _overlay_forbidden_path()
     if overlay_path is not None:
-        return _RulePath(overlay_path, repo=repo)
+        return _RulePath(overlay_path, repo=repo, is_overlay_public=True)
+    return _RulePath(candidates[-1], repo=repo)
+
+
+def public_list_path(repo: str | Path | None = None) -> Path:
+    """Explicit public stop-list override, else `data/secrets/public-forbidden-strings.txt`."""
+    override = os.environ.get(PUBLIC_ENV_VAR)
+    if override:
+        return _RulePath(override, repo=repo, explicit=True)
     candidates = []
-    if repo is not None:
-        common = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True,
-        )
-        if common.returncode == 0 and common.stdout.strip():
-            candidates.append(Path(common.stdout.strip()).parent / REL_PATH)
-    candidates.append(Path(__file__).resolve().parents[1] / REL_PATH)
+    parent = _repo_common_parent(repo)
+    if parent is not None:
+        candidates.append(parent / PUBLIC_REL_PATH)
+    candidates.append(publication_secrets.PLATFORM_ROOT / PUBLIC_REL_PATH)
     return _RulePath(next((c for c in candidates if c.is_file()), candidates[-1]), repo=repo)
 
 
-def load_rules(path: Path) -> list[tuple[str, str]]:
-    """List entries plus local credentials when path came from list_path(repo).
-
-    secret_scan's existing pre-push call uses exactly this API. A missing stop-list
-    must not skip credentials; a plain explicit Path keeps its list-only semantics.
-    """
+def _parse_rule_file(
+    path: Path,
+    *,
+    label_prefix: str = "forbidden-string",
+    required: bool = False,
+) -> list[tuple[str, str]]:
+    """Parse a dictionary file. Fail closed when explicitly configured and missing/empty."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    rules = []
-    for n, raw in enumerate(lines, 1):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        if required:
+            raise RuntimeError(f"publish guard: configured dictionary file not found: {path}") from exc
+        return []
+    except (OSError, UnicodeError) as exc:
+        if required:
+            raise RuntimeError(f"publish guard: cannot read configured dictionary file {path}: {exc}") from exc
+        raise
+    rules: list[tuple[str, str]] = []
+    for n, raw in enumerate(text.splitlines(), 1):
         value = raw.strip()
         if not value or value.startswith("#"):
             continue
@@ -376,10 +455,287 @@ def load_rules(path: Path) -> list[tuple[str, str]]:
             if not value:
                 continue
             value = publication_secrets.CaseInsensitiveLiteral(value)
-        rules.append((f"forbidden-string line {n} of {path.name}", value))
+        rules.append((f"{label_prefix} line {n} of {path.name}", value))
+    if required and not rules:
+        raise RuntimeError(f"publish guard: configured dictionary file has 0 active rules: {path}")
+    return rules
+
+
+def _strip_yaml_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1].isspace():
+                return raw[:idx].rstrip()
+    return raw.rstrip()
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    value = _strip_yaml_comment(raw).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        inner = value[1:-1]
+        if value[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            inner = inner.replace("''", "'")
+        return inner.strip()
+    return value
+
+
+def _extract_projects_yaml_strings(text: str) -> list[str]:
+    """Stdlib-only extractor for project names/slugs/namespaces in projects.yaml."""
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        data = json.loads(stripped)
+        out: list[str] = []
+        for item in (data.get("projects") or []) if isinstance(data, dict) else []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("tag", "name", "write_namespace"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    out.append(val.strip())
+            ns = item.get("namespaces")
+            if isinstance(ns, dict):
+                for k, v in ns.items():
+                    if isinstance(k, str) and k.strip():
+                        out.append(k.strip())
+                    if isinstance(v, str) and v.strip():
+                        out.append(v.strip())
+        return out
+
+    out = []
+    in_namespaces = False
+    ns_indent = -1
+    field_re = re.compile(r"^(\s*)(?:-\s+)?(tag|name|write_namespace)\s*:\s*(.*)$")
+    ns_head_re = re.compile(r"^(\s*)(?:-\s+)?namespaces\s*:\s*(.*)$")
+    kv_re = re.compile(r"^(\s*)([^:#\s][^:#]*?)\s*:\s*(.*)$")
+
+    for line in text.splitlines():
+        clean = _strip_yaml_comment(line)
+        if not clean.strip():
+            continue
+        indent = len(clean) - len(clean.lstrip(" "))
+        if in_namespaces:
+            if indent <= ns_indent or clean.lstrip().startswith("- "):
+                in_namespaces = False
+            else:
+                m_kv = kv_re.match(clean)
+                if m_kv:
+                    k = _unquote_yaml_scalar(m_kv.group(2))
+                    v = _unquote_yaml_scalar(m_kv.group(3))
+                    if k:
+                        out.append(k)
+                    if v:
+                        out.append(v)
+                continue
+        m_field = field_re.match(clean)
+        if m_field:
+            val = _unquote_yaml_scalar(m_field.group(3))
+            if val:
+                out.append(val)
+            continue
+        m_ns = ns_head_re.match(clean)
+        if m_ns:
+            rest = m_ns.group(2).strip()
+            if rest.startswith("{") and rest.endswith("}"):
+                inner = rest[1:-1].strip()
+                if inner:
+                    for part in inner.split(","):
+                        if ":" in part:
+                            k_raw, v_raw = part.split(":", 1)
+                            k = _unquote_yaml_scalar(k_raw)
+                            v = _unquote_yaml_scalar(v_raw)
+                            if k:
+                                out.append(k)
+                            if v:
+                                out.append(v)
+            elif not rest:
+                in_namespaces = True
+                ns_indent = len(m_ns.group(1))
+    return out
+
+
+def _extract_provider_accounts_strings(text: str) -> list[str]:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        return []
+    out: list[str] = []
+    for section in ("accounts", "profiles"):
+        mapping = data.get(section)
+        if not isinstance(mapping, dict):
+            continue
+        for account_id, entry in mapping.items():
+            if isinstance(account_id, str) and account_id.strip():
+                out.append(account_id.strip())
+            if isinstance(entry, dict):
+                for key in ("display_name", "badge"):
+                    val = entry.get(key)
+                    if isinstance(val, str) and val.strip():
+                        out.append(val.strip())
+    return out
+
+
+_AUTO_TOKEN_RE = re.compile(r"[A-Za-z0-9\u0400-\u04FF][A-Za-z0-9\u0400-\u04FF_-]*")
+
+
+def _extract_auto_terms(raw_values: list[str]) -> list[str]:
+    """Filter auto-derived terms with length >= 5, allowlist, and compound checks."""
+    terms: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        low = candidate.lower()
+        if len(candidate) < AUTO_DERIVED_MIN_LEN:
+            return
+        if low in AUTO_DERIVED_ALLOWLIST or candidate.isdigit() or low in seen_lower:
+            return
+        seen_lower.add(low)
+        terms.append(candidate)
+
+    for raw in raw_values:
+        for word in _AUTO_TOKEN_RE.findall(raw):
+            parts = [p for p in re.split(r"[_-]+", word) if p]
+            if any(p.lower() not in AUTO_DERIVED_ALLOWLIST and not p.isdigit() for p in parts):
+                _add(word)
+            if len(parts) > 1:
+                for part in parts:
+                    _add(part)
+    return terms
+
+
+def _auto_derived_overlay_rules(
+    overlay_dir: Path,
+    repo: str | Path | None = None,
+) -> list[tuple[str, str]]:
+    """Derive word-bounded Layer 2 terms from overlay projects.yaml & provider_accounts.json."""
+    rules: list[tuple[str, str]] = []
+    seen_lower: set[str] = set()
+
+    def _append_terms(source_name: str, raw_values: list[str]) -> None:
+        idx = 0
+        for term in _extract_auto_terms(raw_values):
+            low = term.lower()
+            if low in seen_lower:
+                continue
+            seen_lower.add(low)
+            idx += 1
+            rules.append((
+                f"overlay-derived term ({source_name} #{idx})",
+                publication_secrets.WordBoundaryLiteral(term),
+            ))
+
+    projects_yaml = overlay_dir / "projects.yaml"
+    if projects_yaml.exists():
+        try:
+            text = projects_yaml.read_text(encoding="utf-8")
+            raw_values = _extract_projects_yaml_strings(text)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise RuntimeError(
+                f"publish guard: cannot parse overlay projects catalog {projects_yaml}: {exc}"
+            ) from exc
+        _append_terms(projects_yaml.name, raw_values)
+
+    account_candidates: list[Path] = []
+    env_accounts = os.environ.get("ORCHESTRA_PROVIDER_ACCOUNTS_FILE")
+    if env_accounts:
+        account_candidates.append(Path(env_accounts))
+    account_candidates.extend([
+        overlay_dir / "provider_accounts.json",
+        overlay_dir / "data" / "provider_accounts.json",
+    ])
+    parent = _repo_common_parent(repo)
+    if parent is not None:
+        account_candidates.append(parent / "data" / "provider_accounts.json")
+    account_candidates.append(publication_secrets.PLATFORM_ROOT / "data" / "provider_accounts.json")
+
+    seen_paths: set[Path] = set()
+    for candidate in account_candidates:
+        if not candidate.exists():
+            continue
+        resolved = candidate.resolve()
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+        try:
+            text = candidate.read_text(encoding="utf-8")
+            raw_values = _extract_provider_accounts_strings(text)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise RuntimeError(
+                f"publish guard: cannot parse provider accounts {candidate}: {exc}"
+            ) from exc
+        _append_terms(candidate.name, raw_values)
+
+    return rules
+
+
+def load_public_rules(repo: str | Path | None = None) -> list[tuple[str, str]]:
+    """Load Layer 2 public-boundary rules (explicit public list + overlay security list + auto-derived)."""
+    pub_path = public_list_path(repo)
+    rules = _parse_rule_file(
+        pub_path,
+        label_prefix="public-forbidden-string",
+        required=bool(getattr(pub_path, "explicit", False)),
+    )
+    overlay_raw = os.environ.get(OVERLAY_ENV_VAR)
+    if overlay_raw:
+        if "\x00" in overlay_raw or ".." in Path(overlay_raw).parts:
+            raise RuntimeError(
+                f"publish guard: unsafe {OVERLAY_ENV_VAR} path rejected: {overlay_raw!r}"
+            )
+        overlay_dir = Path(overlay_raw).resolve()
+        if not overlay_dir.is_dir():
+            raise RuntimeError(
+                f"publish guard: configured {OVERLAY_ENV_VAR} directory not found: {overlay_dir}"
+            )
+        overlay_pub = (overlay_dir / OVERLAY_PUBLIC_REL_PATH).resolve()
+        if not overlay_pub.is_relative_to(overlay_dir):
+            raise RuntimeError(
+                f"publish guard: overlay dictionary escapes {OVERLAY_ENV_VAR}: {overlay_pub}"
+            )
+        rules += _parse_rule_file(
+            overlay_pub,
+            label_prefix="public-forbidden-string",
+            required=True,
+        )
+        rules += _auto_derived_overlay_rules(overlay_dir, repo=repo)
+    return list(dict.fromkeys(rules))
+
+
+def load_rules(path: Path, *, include_public: bool = True) -> list[tuple[str, str]]:
+    """List entries plus local credentials (and Layer 2 public rules) when path came from list_path(repo).
+
+    secret_scan's existing pre-push call uses this API. A missing default stop-list
+    must not skip credentials; an explicitly configured env dictionary fails closed;
+    a plain explicit Path keeps its list-only semantics.
+    """
+    if getattr(path, "is_overlay_public", False):
+        # Fallback overlay security list is Layer 2, not Layer 1: skipped when
+        # include_public=False (--secrets-only) and loaded via load_public_rules otherwise.
+        rules: list[tuple[str, str]] = []
+    else:
+        rules = _parse_rule_file(
+            path,
+            label_prefix="forbidden-string",
+            required=bool(getattr(path, "explicit", False)),
+        )
     repo = getattr(path, "repo", None)
     if repo is not None:
         rules += publication_secrets.literal_rules(repo)
+    if include_public and getattr(path, "from_list_path", False):
+        rules += load_public_rules(repo)
     return list(dict.fromkeys(rules))
 
 
@@ -436,10 +792,20 @@ def scan_patch(patch: str, rules: list[tuple[str, str]]) -> list[str]:
     return found
 
 
-def scan_range(repo: str | Path, base: str, head: str, rules: list[tuple[str, str]]) -> list[str]:
+def scan_range(
+    repo: str | Path,
+    base: str,
+    head: str,
+    rules: list[tuple[str, str]],
+    *,
+    include_public: bool = True,
+) -> list[str]:
     """Findings in what `base..head` would publish: commit messages, paths and ADDED lines.
     Removed lines are ignored — deleting a leak must not be blocked."""
-    rules = list(dict.fromkeys(rules + publication_secrets.literal_rules(repo)))
+    extra = publication_secrets.literal_rules(repo)
+    if include_public:
+        extra += load_public_rules(repo)
+    rules = list(dict.fromkeys(rules + extra))
 
     def git(*args: str) -> str:
         done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
@@ -481,13 +847,23 @@ def scan_range(repo: str | Path, base: str, head: str, rules: list[tuple[str, st
     return list(dict.fromkeys(found))
 
 
-def scan_tree(repo: str | Path, base: str, head: str, rules: list[tuple[str, str]],
-              message: str = "") -> list[str]:
+def scan_tree(
+    repo: str | Path,
+    base: str,
+    head: str,
+    rules: list[tuple[str, str]],
+    message: str = "",
+    *,
+    include_public: bool = True,
+) -> list[str]:
     """Findings in what a SQUASH of `base..head` publishes: the final base->head tree diff
     (new paths, added lines, archive contents) and the squash `message`. Intermediate
     commits never land, so a leak added and removed within the range does not block.
     Per-commit publication (pre-push) must keep using `scan_range`."""
-    rules = list(dict.fromkeys(rules + publication_secrets.literal_rules(repo)))
+    extra = publication_secrets.literal_rules(repo)
+    if include_public:
+        extra += load_public_rules(repo)
+    rules = list(dict.fromkeys(rules + extra))
 
     def git(*args: str) -> str:
         done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)

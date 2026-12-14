@@ -37,7 +37,6 @@ class GateTests(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
-            guard.ENV_VAR: str(self.directory / "absent-list"),
         }, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
@@ -104,12 +103,15 @@ class GateTests(unittest.TestCase):
         self.assert_private_diagnostic(found, "DEEPGRAM_API_KEY")
 
     def test_default_list_path_also_carries_target_context(self):
-        os.environ.pop(guard.ENV_VAR)
+        os.environ.pop(guard.ENV_VAR, None)
         (self.repo / ".env").write_text(f"DEEPGRAM_API_KEY={self.literal}\n")
         self.assert_private_diagnostic(guard.scan_text(self.literal, "note.txt:2", self.rules()),
                                        "DEEPGRAM_API_KEY")
 
     def test_rule_paths_keep_project_context_when_interleaved(self):
+        shared = self.directory / "shared-list"
+        shared.write_text("synthetic-shared-entry\n")
+        os.environ[guard.ENV_VAR] = str(shared)
         other = self.repository("other")
         alternate = "other-value-" + "cd89" * 7
         (self.repo / ".env").write_text(f"DEEPGRAM_API_KEY={self.literal}\n")
@@ -120,7 +122,11 @@ class GateTests(unittest.TestCase):
         self.assertFalse(any(value == alternate for _, value in guard.load_rules(first)))
         self.assertTrue(any(value == alternate for _, value in guard.load_rules(second)))
         self.assertFalse(any(value == self.literal for _, value in guard.load_rules(second)))
-        self.assertEqual(guard.load_rules(Path(first)), [])  # Plain Path remains list-only.
+        # Plain Path remains list-only (no repo .env credentials).
+        self.assertEqual(
+            guard.load_rules(Path(first)),
+            [("forbidden-string line 1 of shared-list", "synthetic-shared-entry")],
+        )
 
     def test_missing_stop_list_does_not_skip_platform_env_and_secret_files(self):
         (self.platform / ".env").write_text(f"PLATFORM_TOKEN={self.literal}\n")

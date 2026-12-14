@@ -224,8 +224,8 @@ def _file_rules(env_files: list[Path], directory: Path) -> list[tuple[str, str]]
         for path in sorted(directory.iterdir()):
             if not path.is_file():
                 continue
-            if path.name == "forbidden-strings.txt":
-                continue  # This is a rule list, parsed line by line by forbidden_strings.
+            if path.name in ("forbidden-strings.txt", "public-forbidden-strings.txt"):
+                continue  # Rule lists parsed line by line by forbidden_strings.
             # These files are local credentials, not source artifacts. Never truncate
             # silently: a truncated inventory would allow the full value to escape.
             text = path.read_text(encoding="utf-8").strip()
@@ -245,6 +245,16 @@ class CaseInsensitiveLiteral(str):
 
     def __init__(self, value: str):
         self.pattern = re.compile(re.escape(value), re.IGNORECASE)
+
+
+class WordBoundaryLiteral(CaseInsensitiveLiteral):
+    """Case-insensitive match bounded by non-alphanumeric chars (auto-derived overlay terms)."""
+
+    def __init__(self, value: str):
+        self.pattern = re.compile(
+            r"(?<![A-Za-z0-9])" + re.escape(value) + r"(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
 
 
 def _split_rules(rules: list[tuple[str, str]]):

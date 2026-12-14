@@ -28,12 +28,17 @@ class PrivateSymlinkDirtyTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="private-status-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        sentinel = self.root / "forbidden-strings.txt"
+        sentinel.write_text("__v1049_layer1_sentinel__\n")
+        pub_sentinel = self.root / "public-forbidden-strings.txt"
+        pub_sentinel.write_text("__v1049_layer2_sentinel__\n")
         env = patch.dict(os.environ, {
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_AUTHOR_NAME": "Test", "GIT_COMMITTER_NAME": "Test",
             "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_EMAIL": "test@example.invalid",
-            "ORCHESTRA_FORBIDDEN_STRINGS": str(self.root / "no-forbidden-strings"),
+            "ORCHESTRA_FORBIDDEN_STRINGS": str(sentinel),
+            "ORCHESTRA_PUBLIC_FORBIDDEN_STRINGS": str(pub_sentinel),
         })
         env.start()
         self.addCleanup(env.stop)
@@ -228,7 +233,7 @@ class PrivateSymlinkDirtyTests(unittest.TestCase):
         original = workspace._git_cmd
 
         def fail_status(args, **kwargs):
-            return failed if args[:2] == ["git", "status"] else original(args, **kwargs)
+            return failed if "status" in args else original(args, **kwargs)
 
         with patch.object(workspace, "_git_cmd", side_effect=fail_status):
             self.assertIn("cannot inspect", workspace._clean_worktree_error(self.wt, "worker"))
@@ -261,7 +266,7 @@ class PrivateSymlinkDirtyTests(unittest.TestCase):
         with patch.object(sessions, "manager", manager), patch.object(
                 sessions, "_session_base_branch", return_value="main"):
             self.assertEqual(asyncio.run(sessions.delete_session("worker", str(self.repo))), {"ok": True})
-            manager.remove.assert_awaited_once_with("worker-id")
+            manager.remove.assert_awaited_once_with("worker-id", force=False)
             manager.remove.reset_mock()
             (self.wt / ".orchestra/user.txt").write_text("keep\n")
             refused = asyncio.run(sessions.delete_session("worker", str(self.repo)))

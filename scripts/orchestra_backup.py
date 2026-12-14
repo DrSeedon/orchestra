@@ -215,8 +215,10 @@ def _scan_and_push_tasks(repo: Path) -> None:
 
     scanner = Path(__file__).resolve().with_name("secret_scan.py")
     feed = f"refs/heads/main {local_sha} refs/heads/main {remote_sha}\n"
+    # Private task_repo backup: enforce all regexes + Layer 1 secrets/PII,
+    # skipping only Layer 2 public-boundary project/brand names (V-772 / Stage 1B).
     result = subprocess.run(
-        [sys.executable, str(scanner), "--pre-push"],
+        [sys.executable, str(scanner), "--pre-push", "--secrets-only"],
         cwd=repo,
         input=feed,
         text=True,

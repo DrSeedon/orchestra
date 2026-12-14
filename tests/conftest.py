@@ -169,14 +169,22 @@ def _isolate_production_db(tmp_path):
 
 @pytest.fixture(autouse=True)
 def _isolate_forbidden_strings(tmp_path, monkeypatch):
-    """Publish guards must never load the operator's live forbidden-string list.
+    """Publish guards must never load the operator's live forbidden-string lists.
 
-    Tests of the guard opt in by setting ENV_VAR to their own synthetic list.
-    The missing sandbox file means an empty ruleset, including in child processes.
+    Tests of the guard opt in by setting ENV_VAR / PUBLIC_ENV_VAR / OVERLAY_ENV_VAR
+    to their own synthetic fixtures. Explicit overrides fail closed when missing or
+    empty, so each sandbox file holds one synthetic sentinel token, including in
+    child processes.
     """
     from app import forbidden_strings
 
-    monkeypatch.setenv(forbidden_strings.ENV_VAR, str(tmp_path / "forbidden-strings.txt"))
+    layer1 = tmp_path / "forbidden-strings.txt"
+    layer1.write_text("# pytest sandbox layer 1\n__orchestra_pytest_layer1_sentinel__\n", encoding="utf-8")
+    layer2 = tmp_path / "public-forbidden-strings.txt"
+    layer2.write_text("# pytest sandbox layer 2\n__orchestra_pytest_layer2_sentinel__\n", encoding="utf-8")
+    monkeypatch.setenv(forbidden_strings.ENV_VAR, str(layer1))
+    monkeypatch.setenv(forbidden_strings.PUBLIC_ENV_VAR, str(layer2))
+    monkeypatch.delenv(forbidden_strings.OVERLAY_ENV_VAR, raising=False)
 
 
 @pytest.fixture(autouse=True)

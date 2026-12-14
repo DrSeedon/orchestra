@@ -150,14 +150,14 @@ def _raw_entries(*diff_args: str) -> list[tuple[str, str]]:
     return entries
 
 
-def _staged() -> list[str]:
-    rules = _forbidden_rules()
+def _staged(*, include_public: bool = True) -> list[str]:
+    rules = _forbidden_rules(include_public=include_public)
     return [f for sha, path in _raw_entries("--cached") for f in _scan_blob(sha, path, rules)]
 
 
-def _all_files() -> list[str]:
+def _all_files(*, include_public: bool = True) -> list[str]:
     """Check all index entries, plus unstaged changes. Never dereference a tracked symlink."""
-    rules = _forbidden_rules()
+    rules = _forbidden_rules(include_public=include_public)
     findings = []
     root = _git_bytes("rev-parse", "--show-toplevel").removesuffix(b"\n")
     modified = set(_git_bytes("diff-files", "--name-only", "-z", "--", ":/").split(b"\0"))
@@ -182,11 +182,14 @@ def _all_files() -> list[str]:
     return findings
 
 
-def _forbidden_rules() -> list[tuple[str, str]]:
-    return forbidden_strings.load_rules(forbidden_strings.list_path(os.getcwd()))
+def _forbidden_rules(*, include_public: bool = True) -> list[tuple[str, str]]:
+    return forbidden_strings.load_rules(
+        forbidden_strings.list_path(os.getcwd()),
+        include_public=include_public,
+    )
 
 
-def _pre_push() -> list[str]:
+def _pre_push(*, include_public: bool = True) -> list[str]:
     """stdin: `<local ref> <local sha> <remote ref> <remote sha>` — контракт git.
 
     Идём по КАЖДОМУ публикуемому коммиту, а не по итоговому диффу диапазона: суммарный дифф
@@ -194,7 +197,7 @@ def _pre_push() -> list[str]:
     сообщений коммитов — а они публикуются наравне с содержимым (ревью Luna, #453).
     """
     findings = []
-    rules = _forbidden_rules()
+    rules = _forbidden_rules(include_public=include_public)
     for raw in sys.stdin.read().splitlines():
         parts = raw.split()
         if len(parts) != 4:
@@ -224,19 +227,25 @@ def main() -> int:
     ap.add_argument("--staged", action="store_true", help="проиндексированные файлы (pre-commit)")
     ap.add_argument("--pre-push", action="store_true", help="публикуемые коммиты (pre-push)")
     ap.add_argument("--commit-msg", help="файл с сообщением коммита (commit-msg)")
+    ap.add_argument(
+        "--secrets-only",
+        action="store_true",
+        help="только секреты/PII (Layer 1 + regexes), без Layer 2 public-boundary имён (для приватного task_repo)",
+    )
     ap.add_argument("paths", nargs="*", help="файлы на диске")
     args = ap.parse_args()
+    include_public = not args.secrets_only
 
     findings: list[str] = []
     if args.all_files:
-        findings += _all_files()
+        findings += _all_files(include_public=include_public)
     if args.staged:
-        findings += _staged()
+        findings += _staged(include_public=include_public)
     if args.pre_push:
-        findings += _pre_push()
+        findings += _pre_push(include_public=include_public)
     if args.commit_msg:
         with open(args.commit_msg, "rb") as fh:
-            rules = _forbidden_rules()
+            rules = _forbidden_rules(include_public=include_public)
             message = fh.read().decode("utf-8", "replace")
             findings += [_safe_diagnostic(item, rules)
                          for item in _scan_text(message, "commit message", rules)]
@@ -260,7 +269,11 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (subprocess.CalledProcessError, OSError, UnicodeError, RuntimeError):
+    except RuntimeError as exc:
+        # Fail-closed: не смогли прочитать правила или репозиторий — не пропускаем.
+        print(f"secret_scan: cannot read repository, rules or input: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except (subprocess.CalledProcessError, OSError, UnicodeError):
         # Fail-closed: не смогли прочитать — не пропускаем.
         print("secret_scan: cannot read repository, rules or input", file=sys.stderr)
         sys.exit(2)
