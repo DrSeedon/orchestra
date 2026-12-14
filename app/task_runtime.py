@@ -198,5 +198,7 @@ def production_runtime() -> TaskRuntime:
                 raise TaskConflict('migrate task storage and set ORCHESTRA_TASK_REPOSITORY before starting')
         root.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['git', 'init', '--initial-branch=main', str(root)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(root), 'config', 'user.name', 'Orchestra'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(root), 'config', 'user.email', 'orchestra@example.invalid'], check=True, capture_output=True)
         TaskStore(root, origin=new_task_prefix()).initialize()
     return TaskRuntime(TaskStore(root, origin=new_task_prefix()), db.DB_PATH)

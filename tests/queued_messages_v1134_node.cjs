@@ -16,6 +16,7 @@ class Element {
     set textContent(text) { this.replaceChildren(); this._text = String(text); }
     get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
     get firstChild() { return this.children[0] || null; }
+    append(...children) { children.forEach(child => this.appendChild(child)); }
     appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; }
     replaceChildren(...children) {
         this.children.forEach(child => { child.parentNode = null; }); this.children = []; this._text = '';

@@ -16,6 +16,8 @@ class FakeSession:
     def __init__(self, name, worktree, **kw):
         self.id = f"sid-{name}"
         self.name = name
+        self.model = kw.get("model", "gpt-6-luna")
+        self.is_orchestrator = False
         self.loaded = True
         self.task_id = ""
         self.status = "idle"

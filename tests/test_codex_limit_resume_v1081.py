@@ -20,7 +20,7 @@ from app.session_state import AgentStatus
 
 @pytest.mark.parametrize("terminal_only", [False, True])
 def test_native_refusal_survives_session_logs(terminal_only):
-    backend = CodexBackend(model="gpt-6.1-sol", cwd="/scope")
+    backend = CodexBackend(model="gpt-6.3-astra", cwd="/scope")
     error = {"codexErrorInfo": "usageLimitExceeded", "message": "synthetic quota refusal"}
     notification = (
         {"method": "turn/completed", "params": {"turn": {
@@ -29,7 +29,7 @@ def test_native_refusal_survives_session_logs(terminal_only):
         if terminal_only else {"method": "error", "params": {"error": error}}
     )
     session = AgentSession(id="native", name="native", scope="/scope", cwd="/scope",
-                           backend_type="codex", model="gpt-6.1-sol")
+                           backend_type="codex", model="gpt-6.3-astra")
     rows = [{"id": 1, "type": "user_message", "content": "work", "origin": "user"}]
     session._log = lambda kind, content, **kw: rows.append({
         "id": len(rows) + 1, "type": kind, "content": content,
@@ -78,7 +78,7 @@ def native_env(tmp_path, monkeypatch):
 
     db.init_db()
     session = AgentSession(id="native", name="native", scope=str(tmp_path), cwd=str(tmp_path),
-                           backend_type="codex", model="gpt-6.1-sol", session_id="native-thread")
+                           backend_type="codex", model="gpt-6.3-astra", session_id="native-thread")
     session._turn_gen = 1
     session._log = lambda kind, content, **kw: db.add_log(
         session.id, datetime.now(timezone.utc), kind, content, **kw,
@@ -190,7 +190,7 @@ async def _release_and_run(env):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("orchestrator", [False, True])
-@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6-luna", "gpt-5.3-codex-spark"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6-luna", "gpt-5.3-codex-spark"])
 async def test_backend_through_scheduler_queue_and_real_session_send_once(native_env, orchestrator, model):
     env = native_env
     _set_orchestrator_kind(env, orchestrator)
@@ -409,7 +409,7 @@ async def test_accepted_new_user_instruction_supersedes_wake_and_sends_normally(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-5.3-codex-spark"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-5.3-codex-spark"])
 async def test_unknown_raw_window_cannot_vanish_in_display_projection(native_env, model):
     from app.routes import system
 

@@ -178,7 +178,7 @@ def target(db):
     manager.ensure_loaded_any = AsyncMock(return_value=sess)
     sent = []
 
-    async def deliver(_sid, message, *, provenance):
+    async def deliver(_sid, message, *, provenance, **_kw):
         sent.append(message)
 
     manager.send = AsyncMock(side_effect=deliver)

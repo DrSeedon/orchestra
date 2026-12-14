@@ -473,7 +473,7 @@ async def test_p1_4_incoming_album_coalesces_3_photos_into_1_turn_and_single_has
     session = SimpleNamespace(id="sess-album", name="orch", scope="s")
     delivered_turns = []
 
-    async def fake_manager_send(sid, combined, *, provenance):
+    async def fake_manager_send(sid, combined, *, provenance, **_kw):
         delivered_turns.append((sid, combined, provenance))
 
     monkeypatch.setattr(tb, "_manager", SimpleNamespace(send=fake_manager_send, get=lambda sid: session))

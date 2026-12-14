@@ -118,8 +118,12 @@ async def test_unreported_clean_end_wakes_parent_once_even_if_noticed_twice(worl
     await _settle(s)
 
     sent = world["manager"].sent
-    assert [m[0] for m in sent] == [world["parent_id"]]
-    assert "[from:w1]" in sent[0][1]
+    if role == "sub-orchestrator":
+        # Sub-orchestrators intentionally skip normal clean turn-end [auto-report] (7ae644197).
+        assert sent == []
+    else:
+        assert [m[0] for m in sent] == [world["parent_id"]]
+        assert "[from:w1]" in sent[0][1]
 
 
 @pytest.mark.asyncio

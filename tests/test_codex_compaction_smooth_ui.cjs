@@ -30,6 +30,8 @@ const intervals = new Map();
 let nextInterval = 1;
 const context = vm.createContext({
     selectedAgent: 'orch', currentScope: '/scope', _compactionState: null, _compactionClock: null,
+    _stopAgentInFlight: false,
+    _dismissStopErrorToast: () => {}, _showStopErrorToast: () => {}, _syncStopButtonFromSessions: () => {},
     Date, Number, Math,
     T: (text, params = {}) => text.replace(/\{(\w+)\}/g, (_m, key) => String(params[key])),
     $: selector => ({'#compaction-indicator': indicator, '#restart-cli-btn': restartButton})[selector],
@@ -106,6 +108,12 @@ vm.runInContext([
         _armCallNotifications: () => {}, _applyLiveAgentStatus: () => {}, liveAgentStatus: () => {},
         _wakeStatusRefreshFromStream: () => {}, _maybeNotifyCall: () => {}, _chatAtBottom: () => false,
         _refreshContextAfterCompact: () => {}, addChatEntry: () => {}, _newChatLogState: () => ({}),
+        _closeEventSource: () => {},
+        _cacheChatLiveRow: () => {}, _appendChatOfflineSnapshot: () => {}, orchData: [],
+        _chatFollow: false, _chatIsDocumentVisible: () => false, _recordScopeSeen: () => {},
+        _scheduleChatReadCapture: () => {}, _markChatHasNewBelow: () => {},
+        _syncChatJumpButton: () => {}, _scheduleChatInitialSettle: () => {},
+        _atBottomCache: null, $: () => ({scrollTop: 0, scrollHeight: 0}),
         applyCompactionState: (name, state) => applied.push([name, state]),
     });
     vm.runInContext(body('app', 'connectSSE'), sse);
@@ -129,13 +137,15 @@ vm.runInContext([
     // silent (session unloaded); a reply without the field (old server) changes nothing.
     const polled = [];
     const poll = vm.createContext({
-        refreshInProgress: false, refreshController: null, AbortController: class { abort() {} },
+        refreshInProgress: false, refreshController: null, _refreshGeneration: 0,
+        AbortController: class { abort() {} },
         currentScope: '/scope', selectedAgent: 'orch', eventSource: {}, console,
         Date, _orchFreshAt: Date.now(), _ORCH_REFRESH_MS: 3_600_000,
         api: async url => (url.startsWith('/api/sessions') ? pollSessions : {}),
         _renderSessionsAndStats: () => {}, snapshotSave: () => {}, Connection: {clear: () => {}},
         updateStopButton: () => {}, removeWaitingIndicator: () => {}, connectSSE: () => {},
         _restoreSessionsSnapshot: () => {},
+        renderRestartPendingBanner: () => {},
         applyCompactionState: (name, state) => polled.push([name, state]),
     });
     let pollSessions = [{name: 'orch', status: 'running', compaction: {kind: 'orchestra', started_at: 3}}];
@@ -156,6 +166,7 @@ vm.runInContext([
     Object.assign(context, {
         _resetChatView: () => {}, liveResetActivity: () => {}, localMessages: new Set(),
         clearTimeout: () => {}, cancelAnimationFrame: () => {}, _resetCodexActivityState: () => {},
+        _resetChatFrameState: () => {},
         uiDebounceTimer: null, _streamRafId: null,
     });
     vm.runInContext(body('chat', 'resetChatTransientState'), context);

@@ -60,7 +60,7 @@ def test_dead_writer_releases_native_lock_without_unlink(writer_path):
 @pytest.mark.asyncio
 async def test_detached_conflict_visible_and_every_send_refused(session, writer_path):
     session.backend_type = 'codex'
-    session.model = 'gpt-6.1-sol'
+    session.model = 'gpt-6.3-astra'
     session.session_id = THREAD_ID
     session._worker_admission = AsyncMock(side_effect=AssertionError('must refuse before quota'))
     path = writer_path(session.id)

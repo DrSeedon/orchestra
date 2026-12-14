@@ -200,14 +200,24 @@ async def test_mirror_carries_important_flag_to_the_send(tb, monkeypatch):
 async def test_bot_api_restart_does_not_freeze_loop_and_reports_sudo_refusal(
     tb, monkeypatch, caplog,
 ):
-    """Лечение зависшего Local Bot API не морозит процесс и не врёт об успехе."""
+    """V-1396: health check never restarts telegram-bot-api, does not freeze loop, logs outage once and recovery."""
     real_sleep = asyncio.sleep
     ticks = {"n": 0}
-    observed = {}
-    attempted = asyncio.Event()
-    refusal = b"sudo: a terminal is required to read the password"
+    probes = {"n": 0}
+    healthy = {"ok": False}
+    subprocess_calls = []
 
-    class _DeadSession:
+    class _ProbeResp:
+        def __init__(self, status):
+            self.status = status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _ProbeSession:
         async def __aenter__(self):
             return self
 
@@ -215,7 +225,10 @@ async def test_bot_api_restart_does_not_freeze_loop_and_reports_sudo_refusal(
             return False
 
         def get(self, *args, **kwargs):
-            raise OSError("connection refused")
+            probes["n"] += 1
+            if not healthy["ok"]:
+                raise OSError("connection refused")
+            return _ProbeResp(200)
 
     class _FastSleep:
         """Тот же asyncio, но без реальных пауз здоровья — тест не ждёт 120 с."""
@@ -229,16 +242,8 @@ async def test_bot_api_restart_does_not_freeze_loop_and_reports_sudo_refusal(
         async def sleep(self, delay, *args, **kwargs):
             await real_sleep(0)
 
-    def refused_run(cmd, *args, **kwargs):
-        """Так ведёт себя настоящий отбитый sudo: ненулевой код и текст в stderr."""
-        before = ticks["n"]
-        time.sleep(0.05)
-        observed["restart"] = {"cmd": list(cmd), "ticks": ticks["n"] - before}
-        attempted.set()
-        raise subprocess.CalledProcessError(1, cmd, output=b"", stderr=refusal)
-
-    monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **kw: _DeadSession())
-    monkeypatch.setattr(subprocess, "run", refused_run)
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **kw: _ProbeSession())
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess_calls.append(a))
     monkeypatch.setattr(tb, "asyncio", _FastSleep(asyncio))
 
     async def heartbeat():
@@ -248,26 +253,21 @@ async def test_bot_api_restart_does_not_freeze_loop_and_reports_sudo_refusal(
 
     beat = asyncio.create_task(heartbeat())
     loop_task = asyncio.create_task(tb._bot_api_health_loop("http://127.0.0.1:8081"))
-    with caplog.at_level(logging.WARNING, logger="tg-bridge"):
+    with caplog.at_level(logging.INFO, logger="tg-bridge"):
         try:
-            await asyncio.wait_for(attempted.wait(), timeout=5)
-            # Отказ приходит из потока уже ПОСЛЕ события — даём ходу дописать журнал.
-            await _until(lambda: refusal.decode() in caplog.text,
+            await _until(lambda: probes["n"] >= 5, timeout=2.0, sleep=real_sleep)
+            healthy["ok"] = True
+            await _until(lambda: "Local Bot API health check recovered" in caplog.text,
                          timeout=2.0, sleep=real_sleep)
         finally:
             loop_task.cancel()
             beat.cancel()
             await asyncio.gather(loop_task, beat, return_exceptions=True)
 
-    assert observed["restart"]["ticks"] > 0, (
-        "event loop заморожен на время рестарта telegram-bot-api: за всю команду "
-        f"не прокрутилось ни одного тика ({observed['restart']!r}). Юнит рестартят "
-        "потому, что он завис, — systemctl ждёт его до TimeoutStopSec"
-    )
-    assert refusal.decode() in caplog.text, (
-        "sudo отбит, а мост доложил об успешном рестарте: "
-        f"код возврата и stderr выброшены. Журнал: {caplog.text!r}"
-    )
+    assert subprocess_calls == [], "telegram-bot-api must never be restarted automatically"
+    assert ticks["n"] > 0, "event loop stalled during Bot API health polling"
+    outage_logs = [r for r in caplog.records if "Local Bot API unresponsive" in r.getMessage()]
+    assert len(outage_logs) == 1, f"expected 1 outage alert, got {outage_logs!r}"
 
 
 @pytest.mark.asyncio

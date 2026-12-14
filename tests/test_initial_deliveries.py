@@ -237,7 +237,10 @@ async def test_t1_http_failed_accept_is_explicitly_safe_to_retry_same_key(
     )
     assert route.status_code == 202
     endpoint = route.endpoint
-    fake_session = SimpleNamespace(id=SESSION_ID, name=WORKER, scope=SCOPE)
+    fake_session = SimpleNamespace(
+        id=SESSION_ID, name=WORKER, scope=SCOPE,
+        model="claude-sonnet-5-5[1m]", is_orchestrator=False,
+    )
     monkeypatch.setattr(
         session_routes.manager,
         "get_by_name",
@@ -302,7 +305,10 @@ async def test_v810_retry_releases_waiting_initial_task_when_current_preflight_o
     )
     monkeypatch.setattr(
         session_routes.manager, "get_by_name",
-        lambda name, scope: SimpleNamespace(id=SESSION_ID, name=name, scope=scope),
+        lambda name, scope: SimpleNamespace(
+            id=SESSION_ID, name=name, scope=scope,
+            model="claude-sonnet-5-5[1m]", is_orchestrator=False,
+        ),
     )
     decision = SimpleNamespace(
         state="blocked", model="claude-opus-5-5[1m]",
@@ -446,7 +452,10 @@ async def test_v797_spawn_receipt_reports_quota_gate_closed_at_acceptance(
 
     monkeypatch.setattr(
         session_routes.manager, "get_by_name",
-        lambda name, scope: SimpleNamespace(id=SESSION_ID, name=name, scope=scope),
+        lambda name, scope: SimpleNamespace(
+            id=SESSION_ID, name=name, scope=scope,
+            model="claude-sonnet-5-5[1m]", is_orchestrator=False,
+        ),
     )
     monkeypatch.setattr(session_routes.manager, "preflight_message_delivery", blocked)
 

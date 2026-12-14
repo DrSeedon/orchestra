@@ -42,6 +42,9 @@ class _FakeSession:
         self.last_task_sender = None
         self._cancel_precompact_timer = lambda *_args, **_kwargs: None
 
+    def cancel_persistent_timer(self):
+        return None
+
 
 class _SpyManager:
     """Считает пробуждения. Ровно то, за что платят $0.87 (#219) и
@@ -166,11 +169,13 @@ def test_kill_path_produces_killed_token(fanned, monkeypatch):
     """
     import app.fan_barrier as fb
     from app.manager import SessionManager
+    from types import SimpleNamespace
 
     fb.record_terminal("c1", "done")
 
     mgr = SessionManager.__new__(SessionManager)
     mgr.sessions = {"sid-c2": _FakeSession("c2", "sid-c2")}
+    mgr.drain = SimpleNamespace(notify_settled=lambda: None)
 
     class _NoJobs:
         async def cancel_by_session(self, _sid):

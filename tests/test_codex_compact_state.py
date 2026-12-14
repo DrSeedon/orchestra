@@ -141,7 +141,7 @@ class Pipe:
 
 class Harness:
     def __init__(self):
-        self.backend = CodexBackend(model="gpt-5.6-sol", cwd=str(Path(__file__).parent))
+        self.backend = CodexBackend(model="gpt-6.3-astra", cwd=str(Path(__file__).parent))
         self.backend._thread_id = THREAD
         self.outgoing = asyncio.Queue()
         self.stream = asyncio.StreamReader()
@@ -152,6 +152,7 @@ class Harness:
         self.backend._runtime_context = Mock(return_value=None)
         self.backend._runtime_totals = Mock(return_value=None)
         self.backend._reload_stale_managed_config_before_turn = AsyncMock()
+        self.backend._verify_access = AsyncMock()
         self.tasks = []
         self.barriers = {}
         original = self.stream.readline
@@ -524,12 +525,21 @@ async def test_native_interrupt_uses_compact_turn(h, pause_before_ack):
 
 
 def make_session(h):
+    import time
+    from app.quota_gate import QuotaDecision
+
     # Real AgentSession and compact permit/start/finally; persistence/timers are isolated.
     s = AgentSession(id="compact-state", name="compact-state", scope=str(Path(__file__).parent),
-                     cwd=str(Path(__file__).parent), role="worker", model="gpt-5.6-sol",
+                     cwd=str(Path(__file__).parent), role="worker", model="gpt-6.3-astra",
                      created_at=datetime.now(timezone.utc), session_id=THREAD, backend_type="codex")
     s._backend = h.backend
     s._ensure_backend = AsyncMock(return_value=h.backend)
+    s._admission_service = AsyncMock(return_value=QuotaDecision(
+        state="available", model="gpt-6.3-astra", provider="codex", provider_label="Codex",
+        lane="sol", gated=True, utilization=1, progress=0.5, tolerance_pp=5.5, limit_pct=55.5,
+        observed_at=time.time(), valid_until=time.time() + 60, reset_at=None,
+        window_starts_at=None, reason="offline test admission",
+    ))
     s._last_context = {"percentage": 70, "total_tokens": 70000, "max_tokens": 100000}
     s._log = Mock()
     s._persist = Mock()
@@ -773,6 +783,7 @@ async def test_session_actual_send_and_listener_proceed_after_compact_timeout(h,
     from app.live_broker import broker
     published = []
     monkeypatch.setattr(broker, "publish", lambda _sid, payload: published.append(payload))
+    monkeypatch.setattr("app.timers.cancel_for_owner_reply", lambda *a, **kw: 0)
     from app.events import MessageProvenance
     send = h.task(s.send("ordinary follow-up", provenance=MessageProvenance(origin="user", senders=("user",))))
     request = await h.request("turn/start")

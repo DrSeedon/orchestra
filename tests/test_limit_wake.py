@@ -1278,6 +1278,7 @@ async def test_turn_end_on_limit_wakes_only_after_status_left_running(monkeypatc
         _turn_gen = 0
         _compact_ack_gen = -1
         _pending_messages = []
+        _log = lambda self, *a, **kw: None
 
         def _spawn_bg(self, coro):
             name = getattr(coro, "cr_code", None)
@@ -1320,6 +1321,7 @@ async def test_normal_turn_end_does_not_schedule_a_wake(monkeypatch):
         _turn_gen = 0
         _compact_ack_gen = -1
         _pending_messages = []
+        _log = lambda self, *a, **kw: None
 
         def _spawn_bg(self, coro):
             code = getattr(coro, "cr_code", None)

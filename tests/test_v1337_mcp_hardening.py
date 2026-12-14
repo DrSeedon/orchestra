@@ -113,7 +113,7 @@ async def test_wip_no_review_uses_checkout_and_offloads_git(tmp_path, monkeypatc
     shared.mkdir(parents=True)
     (wt / ".orchestra").mkdir()
     (wt / ".orchestra/private").symlink_to(shared, target_is_directory=True)
-    found = SimpleNamespace(worktree_path=str(wt), base_branch="main",
+    found = SimpleNamespace(id="w-1", worktree_path=str(wt), base_branch="main",
                             to_dict=lambda: {"status": "waiting"})
     monkeypatch.setattr(sessions.manager, "get_by_name", lambda *_: found)
     monkeypatch.setattr(sessions.manager, "lifecycle_quarantine", lambda *_: None)
@@ -171,9 +171,9 @@ async def test_wip_no_review_uses_checkout_and_offloads_git(tmp_path, monkeypatc
 async def test_spawn_conflicts_scoped(monkeypatch, same_scope, tmp_path):
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
-    conn.executescript("""CREATE TABLE tm_tasks(id,project_id,worker_session_id);
+    conn.executescript("""CREATE TABLE tm_tasks(id,project_id,worker_session_id,acceptance_command);
         CREATE TABLE sessions(id,name,status,scope);
-        INSERT INTO tm_tasks VALUES(7,2,'other-id');""")
+        INSERT INTO tm_tasks VALUES(7,2,'other-id','');""")
     conn.execute("INSERT INTO sessions VALUES('other-id','holder','running',?)",
                  ("project" if same_scope else "another",))
     monkeypatch.setattr(db, "_conn", lambda: nullcontext(conn))
@@ -234,7 +234,7 @@ async def test_owned_dirs_schema_lists_native_first(api):
 
 @pytest.mark.asyncio
 async def test_git_timeout_preserves_unknown_dirty_state(monkeypatch, tmp_path):
-    found = SimpleNamespace(worktree_path=str(tmp_path), base_branch="main",
+    found = SimpleNamespace(id="w-1", worktree_path=str(tmp_path), base_branch="main",
                             to_dict=lambda: {"status": "idle"})
     monkeypatch.setattr(sessions.manager, "get_by_name", lambda *_: found)
     monkeypatch.setattr(sessions.manager, "lifecycle_quarantine", lambda *_: None)

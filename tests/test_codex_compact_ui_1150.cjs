@@ -19,6 +19,8 @@ const translations = [];
 const context = vm.createContext({
     currentScope: '/scope', selectedAgent: 'worker', _chatLoadGeneration: 1,
     _chatLoading: false, _chatSnapshotReady: true, eventSource: null, _chatSessionId: 'session',
+    _notifyArmTimer: null, _notifyLiveArmed: false, _chatReconnectTimer: null, _sseErrorCount: 0,
+    clearTimeout: noop,
     chatLogs: {worker: {lastId: 1, firstId: 1}}, _CHAT_PAGE: 100,
     contextCache: {'/scope:worker': '70%', '/other:worker': 'newer context'},
     localMessages: new Set(), scrollAfterLoad: false,
@@ -27,10 +29,14 @@ const context = vm.createContext({
     EventSource: class { constructor(url) { this.url = url; } close() {} },
     _armCallNotifications: noop, _applyLiveAgentStatus: noop, liveAgentStatus: noop,
     _wakeStatusRefreshFromStream: noop, _maybeNotifyCall: noop, _chatAtBottom: () => false,
+    _cacheChatLiveRow: noop, _appendChatOfflineSnapshot: noop, orchData: [], _chatFollow: false,
+    _chatIsDocumentVisible: () => false, _recordScopeSeen: noop, _scheduleChatReadCapture: noop,
+    _markChatHasNewBelow: noop, _syncChatJumpButton: noop, _scheduleChatInitialSettle: noop,
+    _atBottomCache: null, _forgetChatSession: noop, $: () => ({scrollTop: 0, scrollHeight: 0}),
     fetchAgentContext: name => fetches.push(name),
     addChatEntry: (...args) => rendered.push(args),
 });
-vm.runInContext(['connectSSE', '_refreshContextAfterCompact', 'formatContext'].map(body).join('\n'), context);
+vm.runInContext(['_closeEventSource', 'connectSSE', '_refreshContextAfterCompact', 'formatContext'].map(body).join('\n'), context);
 context.connectSSE();
 const sourceStream = context.eventSource;
 function deliver(content, extra = {}) {

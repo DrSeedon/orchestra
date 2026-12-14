@@ -1695,6 +1695,7 @@ async def test_wip_uses_persisted_base(monkeypatch):
     import app.routes.sessions as sessmod
 
     session = type("Session", (), {
+        "id": "s1",
         "worktree_path": "/wt",
         "base_branch": "master",
         "to_dict": lambda self: {"context_pct": 0, "status": "idle"},

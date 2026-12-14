@@ -77,14 +77,30 @@ async function runQueueScenario(scenario) {
         switchView('synthetic-agent');
         same($('#chat-input').value, 'synthetic recoverable');
     } else if (scenario === 'upload_switch_and_double_click') {
-        let finishUpload;
-        _pendingUploads.add(new Promise(resolve => {finishUpload = resolve;}));
+        const uploadCard = {
+            updateProgress() {}, complete() {}, fail() {}, setUploading() {},
+            setWaitingNetwork() {}, setRetryHandler() {}, setCancelHandler() {},
+            detachFromComposer() {}, attachToComposer() {}, revokeObjectUrl() {}, setFilename() {},
+        };
+        const uploadItem = _createUploadQueueItem(null, 'att.png', uploadCard);
         $('#chat-input').value = 'synthetic attachment';
         const pending = sendChat({afterTurn: true});
         await sendChat({afterTurn: true});
+        same(requests.length, 0);
         switchView('other-agent');
         $('#chat-input').value = 'synthetic other draft';
-        finishUpload(); await pending;
+        uploadItem.status = 'uploaded';
+        uploadItem.path = '/uploads/att.png';
+        _onQueuedAttachmentChanged(uploadItem.claimedBySendId);
+        uploadItem._resolveSettled(uploadItem.path);
+        await pending;
+        await tick();
+        same(requests.length, 1);
+        check(requests[0].url.includes('/synthetic-agent/send'), 'wrong target');
+        same(JSON.parse(requests[0].options.body).message, 'synthetic attachment\n/uploads/att.png');
+        same(JSON.parse(requests[0].options.body).after_turn, true);
+        requests.shift().resolve({queued: true});
+        await tick();
         same(requests.length, 0);
         same($('#chat-input').value, 'synthetic other draft');
     } else throw new Error(`unknown scenario ${scenario}`);

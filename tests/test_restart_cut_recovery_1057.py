@@ -58,6 +58,10 @@ class RestartCutRecoveryTests(unittest.IsolatedAsyncioTestCase):
             _manually_interrupted=False, _restart_cut_pending=False,
             _lifecycle_lock=asyncio.Lock(), _turn_start_cancel_gen=0,
             _backend=None, _compacting=False,
+            _has_stale_codex_turn=Mock(return_value=False),
+            _detach_backend_for_shutdown=AsyncMock(return_value=False),
+            cancel_persistent_timer=Mock(),
+            backend_type="claude", is_orchestrator=False,
         )
         session._persist = lambda: self.status(session.status.value)
         return session

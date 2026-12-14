@@ -52,10 +52,20 @@ window.Connection = (() => {
         const tasks = [];
         const agent = typeof selectedAgent === 'string' && selectedAgent;
         const historyPath = agent && `/api/sessions/${encodeURIComponent(agent)}/logs`;
-        const failedHistory = historyPath && state.failures.has(historyPath);
+        const failedHistory = (historyPath && state.failures.has(historyPath))
+            || state.failures.has('recovery/chat');
         if (failedHistory && !_chatLoading) {
-            if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
-            tasks.push(_showChatFor(agent, currentScope, {preserveExisting: true}));
+            tasks.push(Promise.resolve().then(() => {
+                if (state.failures.has('recovery/chat')) {
+                    if (typeof _captureChatReadFrontier === 'function') _captureChatReadFrontier();
+                    if (typeof resetChatTransientState === 'function') resetChatTransientState();
+                }
+                if (agent && typeof currentScope === 'string' && currentScope) {
+                    if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
+                    return _showChatFor(agent, currentScope, {preserveExisting: true});
+                }
+                return null;
+            }));
         }
         if (
             state.stale.has('sessions')
@@ -638,6 +648,7 @@ window.Connection = (() => {
             });
             wasDown = false;
             if (state.failures.size || state.stale.size) {
+                lastDegradedHealAt = Date.now();
                 set('degraded', {
                     reason: 'partial_recovery',
                     path: state.failures.keys().next().value || '',

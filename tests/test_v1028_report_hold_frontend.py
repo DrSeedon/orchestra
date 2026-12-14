@@ -11,12 +11,12 @@ def test_worker_card_and_status_detail_display_quota_hold_as_text():
     app = (root / "app/static/js/app.js").read_text()
     utils = (root / "app/static/js/utils.js").read_text()
     helpers = utils[utils.index("function _runtimeStatusDetail("):utils.index("// Client task/payment")]
-    card = app[app.index("function createAgentItem("):app.index("function _applyLiveAgentStatus(")]
+    card = app[app.index("function _styleAgentItem("):app.index("function _applyLiveAgentStatus(")]
     script = r'''
 const assert = require('assert/strict');
 const code = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 class Element {
-    constructor() { this.children=[]; this.dataset={}; this.style={}; }
+    constructor() { this.children=[]; this.dataset={}; this.style={}; this.classList={toggle(){}}; }
     append(...nodes) { this.children.push(...nodes); }
     appendChild(node) { this.children.push(node); return node; }
     addEventListener() {}

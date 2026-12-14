@@ -15,6 +15,7 @@ def _stub(status):
         name="w648", status=status, _auto_continue_count=0,
         _finish_failed_running_turn=MagicMock(), _log=MagicMock(),
         _turns=SimpleNamespace(publish_turn_finished=MagicMock()),
+        _backend=None,
     )
     session._listen_task = task
     return session, task

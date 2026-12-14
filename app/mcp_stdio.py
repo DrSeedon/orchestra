@@ -119,7 +119,7 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
-    "spawn_worker": "Spawn isolated worktree worker. Follow model routing; pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id. Persistent effort requires hubastra and acceptance_command.",
+    "spawn_worker": "Spawn worktree worker. Pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id. Persistent effort needs hubastra + acceptance_command.",
     "send_message": "Trigger agent turn. Omit UUID delivery_id normally; retry ambiguous sends with same delivery_id. Quota holds durable. kind=blocked|out_of_scope|false_premise.",
     "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
     "list_agents": "List orchestrators and workers in project.",
@@ -134,6 +134,9 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "task_update": "Update task fields (tags replace list). Lifecycle status platform-owned; acceptance_command orchestrator-only.",
     "task_get": "Get task by par. Optional project overrides scope.",
     "bg_create": "Create durable run/timer/file/command/ssh/cron job; target wakes on trigger. Describe for options.",
+    "set_timer": "Durable follow_up (<=8 active). Only *-cron luna schedules.",
+    "list_timers": "List active/fired durable timers.",
+    "cancel_timer": "Cancel an active durable timer.",
 }
 
 
@@ -332,6 +335,7 @@ class OrchestraMCP(FastMCP):
                 # Omit generated labels in the 16 KB compact catalog. Keep
                 # every argument, type, default and validation constraint.
                 tool = tool.model_copy(deep=True)
+                tool.inputSchema.pop("title", None)
                 for prop in tool.inputSchema.get("properties", {}).values():
                     prop.pop("title", None)
             compact.append(tool)

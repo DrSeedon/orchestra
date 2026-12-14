@@ -34,7 +34,7 @@ def test_ambiguous_project_parent_is_not_selected_by_iteration_order():
     from types import SimpleNamespace
     from app.manager import SessionManager
     manager = SessionManager()
-    manager.sessions = {name: SimpleNamespace(name=name, is_orchestrator=True, scope='/repo')
+    manager.sessions = {name: SimpleNamespace(name=name, is_orchestrator=True, is_root_orchestrator=True, scope='/repo')
                         for name in ['A', 'B']}
     with pytest.raises(ValueError, match='specify'):
         manager._find_orchestrator_name('/repo')
