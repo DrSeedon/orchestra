@@ -19,6 +19,13 @@ def _options(monkeypatch, **kw):
     monkeypatch.setattr(hw, "project_options", lambda _: hw.ProjectOptions(**kw))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_hub_projects_file(_offline_hub_pool, tmp_path, monkeypatch):
+    # _offline_hub_pool deletes ORCHESTRA_HUB_* env vars, which otherwise lets
+    # hw.project_entry() fall back to DATA_DIR/hub-projects.json on live checkouts.
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(tmp_path / "hub-projects.json"))
+
+
 def _snapshot(state_dir: Path) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in sorted(state_dir.glob("*.json"))}
 

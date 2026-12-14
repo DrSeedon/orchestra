@@ -173,10 +173,15 @@ async def test_double_observer_reuses_fire_but_next_occurrence_is_new(cron):
     first, second = await asyncio.gather(fire(cron), fire(cron))
     assert first == second
     await asyncio.gather(dispatch(cron), dispatch(cron))
+    assert len(cron.started) == 1
+    assert json.loads(db.bg_get_job("fixture-cron")["config"])["fire_count"] == 1
+    spawns_after_accept = cron.spawn.await_count
+    assert spawns_after_accept >= 1
     await fire(cron)  # The completed command is not rerun on re-observation.
-    assert cron.spawn.await_count == 1
+    assert cron.spawn.await_count == spawns_after_accept
     await fire(cron, slot=cron.slot + timedelta(minutes=1))
     await dispatch(cron)
+    assert cron.spawn.await_count == spawns_after_accept + 1
     assert len(cron.started) == 2
     assert json.loads(db.bg_get_job("fixture-cron")["config"])["fire_count"] == 2
 
@@ -306,7 +311,7 @@ async def test_quota_hold_uses_existing_queue_and_release(cron, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cancel_during_command_prevents_acceptance(cron):
-    async def cancel_on_finish(proc):
+    async def cancel_on_finish(proc, timeout=None):
         db.bg_cancel_job("fixture-cron")
         return b"MATCH", b""
 

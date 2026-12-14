@@ -442,12 +442,13 @@ async def test_no_grant_keeps_generic_native_policy_denied(monkeypatch, tmp_path
     async def never(*args, **kwargs):
         raise AssertionError("native runtime must not be entered")
     monkeypatch.setattr(wf_adapters, "run_codex", never)
-    for model in ("gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"):
+    for model in ("gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-sol"):
         with pytest.raises(ValueError):
             models.ensure_spawn_allowed(model)
         answer = await wf_adapters.run_adapter("task", model=model, cwd=tmp_path, timeout=1)
         assert answer.stop_reason == "model_policy_refused"
-    # The existing protected local Luna exception is retained.
+    # Local Luna is admitted in NATIVE_CODEX_AGENT_MODELS both directly and with model_reason.
+    models.ensure_spawn_allowed("gpt-6-luna")
     models.ensure_spawn_allowed("gpt-6-luna", model_reason="protected local fixture")
 
 
@@ -462,9 +463,16 @@ def test_recovery_snapshot_distinguishes_unknown_from_zero(bound):
 
 
 @pytest.mark.asyncio
-async def test_model_disable_between_calls_revalidated(bound, fake_provider):
+async def test_model_disable_between_calls_revalidated(actor, manifest, fake_provider):
+    # Place active catalog models first so disabling the second model tests live revalidation
+    # rather than retired gpt-6.1-sol rejection.
+    manifest["conditions"].sort(key=lambda row: row["model"] == "gpt-6.1-sol")
+    issued = issue(actor, manifest)
+    bound = grant.bind(actor, grant_id=issued["grant_id"], task_id="V-999",
+                       manifest_hash=issued["manifest_hash"], run_id="eval-test")
     assert (await grant.dispatch(**dispatch_args(bound)))["ok"]
     second = dispatch_args(bound, 1)
+    assert second["model"] != "gpt-6.1-sol"
     models.set_model_flags(second["model"], dashboard=False)
     refused = await grant.dispatch(**second)
     assert not refused["ok"] and "hidden" in refused["error"]
@@ -492,11 +500,33 @@ async def test_offline_full_cohort_engine_adapter_http_ledger(actor, manifest, c
     app.state.agent_cgroup = "fake-test-cgroup"
     app.include_router(router)
     if stage == "coding":
+        from app.eval_fixtures import digest
+        active_coding = frozenset("gpt-6.2-sol" if m == "gpt-6.1-sol" else m for m in grant.CODING_MODELS)
+        monkeypatch.setattr(grant, "CODING_MODELS", active_coding)
         pack, inputs, csv_text = coding_pack
+        pack["runtime_supported_efforts"] = {
+            ("gpt-6.2-sol" if m == "gpt-6.1-sol" else m): efforts
+            for m, efforts in pack["runtime_supported_efforts"].items()
+        }
+        pack["grant"]["allowed_models_efforts"] = [
+            {**row, "model": "gpt-6.2-sol" if row["model"] == "gpt-6.1-sol" else row["model"]}
+            for row in pack["grant"]["allowed_models_efforts"]
+        ]
+        csv_text = csv_text.replace("gpt-6.1-sol", "gpt-6.2-sol")
+        pack["run_order_sha256"] = digest(csv_text)
+        pack["manifest_sha256"] = grant.manifest_hash(pack)
         issued = issue(actor, pack, fixture_inputs=inputs, run_order_csv=csv_text)
         expected = 48
         expected_conditions = {(model, effort) for model, efforts in pack["runtime_supported_efforts"].items() for effort in efforts}
     else:
+        active_conditions = frozenset(
+            ("gpt-6.2-sol" if m == "gpt-6.1-sol" else m, e) for m, e in grant.CONDITIONS
+        )
+        monkeypatch.setattr(grant, "CONDITIONS", active_conditions)
+        manifest["conditions"] = [
+            {"model": "gpt-6.2-sol" if row["model"] == "gpt-6.1-sol" else row["model"], "effort": row["effort"]}
+            for row in manifest["conditions"]
+        ]
         issued = issue(actor, manifest)
         expected, expected_conditions = 56, grant.CONDITIONS
     bound = grant.bind(actor, grant_id=issued["grant_id"], task_id="V-999", manifest_hash=issued["manifest_hash"], run_id="eval-test")
@@ -1000,9 +1030,11 @@ async def test_native_thread_and_turn_use_normal_backend_without_experiment_sand
     assert [method for method, _ in requests] == ["initialize", "thread/start", "turn/start"]
     if actor:
         import tomllib
+        from app.provider_safety import SHELL_TOOL_EXCLUDED_PROXY_VARS
         config = tomllib.loads((backend._codex_home / "config.toml").read_text())
         assert config.get("mcp_servers", {}) == {}
-        assert "sandbox_workspace_write" not in config and "shell_environment_policy" not in config
+        assert "sandbox_workspace_write" not in config
+        assert config.get("shell_environment_policy") == {"exclude": list(SHELL_TOOL_EXCLUDED_PROXY_VARS)}
         assert backend._managed_codex_home_path().name == actor
         assert backend._mcp_servers == {} and backend._mcp_env == {}
     assert 'web_search="live"' in backend._codex_command()
@@ -1022,9 +1054,18 @@ def test_evaluation_identity_cannot_reuse_orchestrator_mcp_or_history(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6.1-terra"])
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.1-terra"])
 @pytest.mark.parametrize("purpose_state", ["valid", "hidden", "unavailable", "invalid_grant"])
 async def test_serialized_manual_only_false_is_worker_policy_not_eval_revocation(actor, manifest, fake_provider, monkeypatch, model, purpose_state):
+    if model == "gpt-6.2-sol":
+        active_conditions = frozenset(
+            ("gpt-6.2-sol" if m == "gpt-6.1-sol" else m, e) for m, e in grant.CONDITIONS
+        )
+        monkeypatch.setattr(grant, "CONDITIONS", active_conditions)
+        manifest["conditions"] = [
+            {"model": "gpt-6.2-sol" if row["model"] == "gpt-6.1-sol" else row["model"], "effort": row["effort"]}
+            for row in manifest["conditions"]
+        ]
     # Exercise the real serialization, including the True -> False clamp. A later
     # dashboard write retains this same False; no live KV workaround is required.
     models.set_model_flags(model, agents=True, dashboard=True)
@@ -1059,6 +1100,21 @@ async def test_serialized_manual_only_false_is_worker_policy_not_eval_revocation
     with pytest.raises(ValueError):
         models.ensure_spawn_allowed(model)
     assert models._load_model_flags()[model]["agents"] is False
+
+
+@pytest.mark.asyncio
+async def test_retired_sol61_is_refused_in_eval_dispatch(actor, manifest, fake_provider):
+    with pytest.raises(ValueError, match="unknown model"):
+        models.set_model_flags("gpt-6.1-sol", agents=True, dashboard=True)
+    manifest["conditions"].sort(key=lambda row: row["model"] != "gpt-6.1-sol")
+    issued = issue(actor, manifest)
+    bound = grant.bind(actor, grant_id=issued["grant_id"], task_id="V-999",
+        manifest_hash=issued["manifest_hash"], run_id="eval-test")
+    args = dispatch_args(bound)
+    assert args["model"] == "gpt-6.1-sol"
+    answer = await grant.dispatch(**args)
+    assert not answer["ok"] and "retired" in answer["error"]
+    assert len(fake_provider) == 0
 
 
 @pytest.fixture
@@ -1183,11 +1239,20 @@ def test_coding_stage_uses_actual_effort_subset_without_inventing_extra_cells(ac
         grant.reserve(**identity(bound, 8))
 
 
-@pytest.mark.parametrize("effort", [None, "", "   ", 1, True, []])
+@pytest.mark.parametrize("effort", ["", "   ", 1, True, [], False])
 def test_eval_identity_rejects_empty_or_nonstring_effort(tmp_path, effort):
     from app.backend_codex import CodexBackend
     with pytest.raises(ValueError, match="non-empty advertised string"):
         CodexBackend("gpt-6.1-terra", str(tmp_path), evaluation_actor_id="eval-effort-test", reasoning_effort=effort)
+
+
+def test_eval_manifest_rejects_none_effort_while_backend_none_uses_default_sentinel(tmp_path):
+    from app.backend_codex import CodexBackend
+    from app.pipeline import default_codex_effort
+    with pytest.raises(ValueError, match="invalid condition"):
+        grant.validate_conditions([{"model": "gpt-6.1-terra", "effort": None}])
+    backend = CodexBackend("gpt-6.1-terra", str(tmp_path), evaluation_actor_id="eval-effort-test", reasoning_effort=None)
+    assert backend.reasoning_effort == default_codex_effort("gpt-6.1-terra", is_orchestrator=False)
 
 
 @pytest.mark.parametrize("count", [7, 8])

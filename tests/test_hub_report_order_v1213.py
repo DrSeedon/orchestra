@@ -221,7 +221,7 @@ async def test_cancellation_drains_commit_and_reports_interrupted(repo, tmp_path
 @pytest.mark.asyncio
 async def test_invalid_entry_cannot_trap_recovery_or_hide_valid_report(repo, tmp_path, monkeypatch):
     backend, ssh, mc, parent = worker(repo, tmp_path, monkeypatch, [
-        {'tool': 'update_progress', 'args': {'percent': 'invalid'}},
+        {'tool': 'unknown_tool', 'args': {'percent': 'invalid'}},
         {'tool': 'send_message', 'args': {'message': 'DONE'}},
     ])
     events = await _turn(backend, 'go')
@@ -284,7 +284,14 @@ async def test_session_reports_final_sync_once_without_ack_loop(
     await _settle(session)
     assert len(world['manager'].sent) == 1
     _, message, provenance = world['manager'].sent[0]
-    assert ('NOT COMMITTED' if failed else 'local HEAD') in message
+    expected_sync = 'NOT COMMITTED' if failed else 'local HEAD'
+    if explicit:
+        assert expected_sync in message
+    else:
+        sync_statuses = [ev.content for ev in events if ev.type == 'status']
+        assert any(expected_sync in content for content in sync_statuses), sync_statuses
+        assert ('stop_reason=hub_error' if failed else 'stop_reason=end_turn') in message
+        assert 'fixed it' in message
     assert provenance.subtype == ('direct_message' if explicit else 'auto_report')
     assert session._did_report is explicit
 

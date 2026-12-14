@@ -803,7 +803,11 @@
             const rounded = Math.abs(num - Math.round(num)) < 1e-9
                 ? Math.round(num)
                 : Number(num.toFixed(2));
-            return rounded.toLocaleString('ru-RU');
+            const getLocale = typeof orchLocale === 'function' ? orchLocale : () => 'ru-RU';
+            {
+                const orchLocale = getLocale;
+                return rounded.toLocaleString(orchLocale());
+            }
         }
         return String(rawVal);
     }

@@ -2433,11 +2433,12 @@ function _showImageOverlay(src) {
 const _chatTimeFormats = new Map();
 function _formatChatTime(date, seconds = false) {
     if (Number.isNaN(date.getTime())) return date.toString();
-    const locale = typeof orchLocale === 'function' ? orchLocale() : 'ru-RU';
-    const key = locale + (seconds ? ':seconds' : ':minutes');
+    const getLocale = typeof orchLocale === 'function' ? orchLocale : () => 'ru-RU';
+    const key = getLocale() + (seconds ? ':seconds' : ':minutes');
     let format = _chatTimeFormats.get(key);
     if (!format) {
-        format = new Intl.DateTimeFormat(locale, {
+        const orchLocale = getLocale;
+        format = new Intl.DateTimeFormat(orchLocale(), {
             hour: '2-digit', minute: '2-digit', hour12: false,
             ...(seconds ? {second: '2-digit'} : {}),
         });

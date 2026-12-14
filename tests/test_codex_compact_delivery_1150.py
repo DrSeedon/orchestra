@@ -316,6 +316,7 @@ async def test_delivery_survives_old_caller_exit_and_old_usage(h, clock, monkeyp
     s._cancel_precompact_timer = Mock()
     published = []
     monkeypatch.setattr(broker, "publish", lambda _sid, payload: published.append(payload))
+    monkeypatch.setattr("app.timers.cancel_for_owner_reply", lambda *a, **kw: 0)
     task = await begin_session(h, s)
     if delivery == "queued":
         await s.send("surviving message", provenance=MessageProvenance(origin="user", senders=("user",)))

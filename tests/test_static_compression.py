@@ -70,7 +70,7 @@ def _app_like_production() -> Starlette:
 @pytest.mark.asyncio
 async def test_static_is_gzipped_and_shrinks_over_the_wire():
     transport = httpx.ASGITransport(app=_app_like_production())
-    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://t", trust_env=False) as client:
         plain = await client.get(
             "/static/js/app.js", headers={"accept-encoding": "identity"}
         )
@@ -123,7 +123,7 @@ def _live_server(app):
 def _stream_arrivals(base_url: str, path: str) -> tuple[list[float], dict]:
     """Моменты прихода непустых кусков и заголовки ответа."""
     arrivals: list[float] = []
-    with httpx.Client(base_url=base_url, timeout=30) as client:
+    with httpx.Client(base_url=base_url, timeout=30, trust_env=False) as client:
         with client.stream(
             "GET", path, headers={"accept-encoding": "gzip"}
         ) as response:
@@ -191,7 +191,7 @@ def test_control_arm_forced_compression_does_collapse_the_stream():
 async def test_markdown_stream_survives_compression_whole():
     """GET /api/report_bug сжимать можно, но тело обязано доехать целиком."""
     transport = httpx.ASGITransport(app=_app_like_production())
-    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://t", trust_env=False) as client:
         response = await client.get(
             "/api/report_bug", headers={"accept-encoding": "gzip"}
         )
