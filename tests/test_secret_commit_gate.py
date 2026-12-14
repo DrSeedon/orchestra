@@ -360,8 +360,12 @@ def test_credential_free_sqlite_database_url_exempt_while_creds_still_blocked(sc
 
     (scratch_repo / "leak_db.py").write_text(f'URL = "{pg_secret}"\n', encoding="utf-8")
     _git(scratch_repo, "add", "leak_db.py", check=True)
-    _git(scratch_repo, "commit", "-m", "leak postgres url", check=True)
-    bad_sha = _git(scratch_repo, "rev-parse", "HEAD", check=True).stdout.strip()
+    blocked = _git(scratch_repo, "commit", "-m", "leak postgres url")
+    assert blocked.returncode == 1 and "BACKUP_DATABASE_URL" in blocked.stderr
+    assert pg_secret not in blocked.stderr
+    # Build an unreachable fixture commit to exercise the independent pre-push gate.
+    tree = _git(scratch_repo, "write-tree", check=True).stdout.strip()
+    bad_sha = _git(scratch_repo, "commit-tree", tree, "-p", ok_sha, "-m", "fixture", check=True).stdout.strip()
     bad_push = subprocess.run(
         (sys.executable, str(scratch_repo / "scripts" / "secret_scan.py"), "--pre-push"),
         cwd=scratch_repo,

@@ -240,21 +240,47 @@ def _file_rules(env_files: list[Path], directory: Path) -> list[tuple[str, str]]
     return rules
 
 
+class CaseInsensitiveLiteral(str):
+    """Only explicit stop-list entries carry this marker, never credentials."""
+
+    def __init__(self, value: str):
+        self.pattern = re.compile(re.escape(value), re.IGNORECASE)
+
+
+def _split_rules(rules: list[tuple[str, str]]):
+    exact, insensitive = [], []
+    for name, value in rules:
+        if isinstance(value, CaseInsensitiveLiteral):
+            insensitive.append((name, value.pattern))
+        else:
+            exact.append((name, value))
+    return exact, insensitive
+
+
 def safe_text(text: str, rules: list[tuple[str, str]]) -> str:
     """Diagnostic labels and paths can themselves contain secrets."""
     for _, value in sorted(rules, key=lambda item: len(item[1]), reverse=True):
-        text = text.replace(value, "[redacted]")
+        if isinstance(value, CaseInsensitiveLiteral):
+            text = value.pattern.sub("[redacted]", text)
+        else:
+            text = text.replace(value, "[redacted]")
     return text
 
 
 def findings(text: str, origin: str, rules: list[tuple[str, str]]) -> list[str]:
+    all_rules = rules
+    rules, insensitive = _split_rules(all_rules)
     names = [name for name, value in rules if value in text]
-    return [safe_text(f"{origin}: {name}", rules) for name in names]
+    names.extend(name for name, pattern in insensitive if pattern.search(text))
+    return [safe_text(f"{origin}: {name}", all_rules) for name in names]
 
 
 def content_findings(text: str, path: str, rules: list[tuple[str, str]], first_line: int = 1) -> list[str]:
+    all_rules = rules
+    rules, insensitive = _split_rules(all_rules)
     matches = [(name, text.find(value)) for name, value in rules if value in text]
-    return [safe_text(f"{path}:{first_line + text.count(chr(10), 0, offset)}: {name}", rules)
+    matches.extend((name, match.start()) for name, pattern in insensitive if (match := pattern.search(text)))
+    return [safe_text(f"{path}:{first_line + text.count(chr(10), 0, offset)}: {name}", all_rules)
             for name, offset in matches]
 
 

@@ -206,8 +206,8 @@ def test_t3_usage_payload_never_fakes_zero_when_broken(monkeypatch):
 
 def test_t4_usage_bar_has_openrouter_group():
     js = open("app/static/js/usage.js", encoding="utf-8").read()
-    assert 'data-usage-compact-provider="corp-claude"' in js, (
-        "usage.js must render the Claude corp provider group in renderUsageBar()"
+    assert 'data-usage-compact-provider="isolated-claude"' in js, (
+        "usage.js must render the Claude Corp provider group in renderUsageBar()"
     )
     assert 'data-usage-compact-provider="openrouter"' not in js, (
         "OpenRouter chip must no longer occupy the top #usage-bar slot"

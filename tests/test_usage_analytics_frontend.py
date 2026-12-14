@@ -34,7 +34,7 @@ def test_frontend_provider_metadata_is_exhaustive():
 
     assert frontend_ids == set(PROVIDER_METADATA)
     assert "unknown" in frontend_ids
-    assert "opencode" not in frontend_ids
+    assert "opencode" in frontend_ids and "opencode" in color_ids
     model_providers = {
         provider
         for metadata in PROVIDER_METADATA.values()
@@ -51,7 +51,7 @@ def test_frontend_knows_the_hub_provider():
     block = UTILS_JS.read_text().split("const _PROVIDER_META = {", 1)[1].split(
         "\n};\nconst _PROVIDER_CAPACITY_KEY", 1)[0]
     hub = block.split("    hub: {", 1)[1].split("\n    },", 1)[0]
-    assert "provider: 'hub'" in hub and "title: 'hub Hub'" in hub
+    assert "provider: 'hub'" in hub and "title: 'Relay Hub'" in hub
     assert "hub: 'var(--provider-hub)'" in UTILS_JS.with_name("theme.js").read_text()
     assert "--provider-hub:" in (ROOT / "app/static/css/design-system.css").read_text()
 
@@ -907,7 +907,7 @@ def test_leaf_module_does_not_call_legacy_analytics_endpoints():
 
 
 def test_hub_pool_card_and_worker_badge_code_exist():
-    """Usage tooltip has a hub Hub card fed by the redacted endpoint; hub workers get a badge."""
+    """Usage tooltip has a Relay Hub card fed by the redacted endpoint; hub workers get a badge."""
     usage = USAGE_JS.read_text()
     assert "/api/usage/hub-pool" in usage
     assert 'data-usage-provider="hub"' in usage and "_loadHubPool(tip)" in usage

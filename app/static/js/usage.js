@@ -378,6 +378,13 @@ function _usageProviderAccent(providerId) {
     return providerColorVar(meta.provider);
 }
 
+function _isolatedClaudeLabel(data) {
+    const profile = data?.isolated_claude;
+    const badge = profile?.badge;
+    if (badge) return /^claude /i.test(badge) ? badge : `Claude ${badge}`;
+    return profile?.display_name || data?.isolated_claude_label || 'Claude Team';
+}
+
 function _usageProviderWindows(providerId, capacity) {
     const meta = _PROVIDER_META[providerId];
     return meta.windows(capacity || {})
@@ -409,12 +416,12 @@ function _renderUsageBarShell(bar, groups) {
     const warnHtml = (_usageError && !Connection.ownsErrors())
         ? `<span style="color:var(--warn)" title="${T('Using cached data')}">⚠️</span>`
         : '';
-    // Gate chip sits right after Claude corp (or at the end when Claude corp is hidden).
+    // Gate chip sits right after the isolated profile (or last if hidden).
     const gateChip = window.QuotaPanel?.gateChipHtml?.() || '';
     const chipGroups = [...groups];
     if (gateChip) {
-        const corpIdx = chipGroups.map(g => String(g).includes('data-usage-compact-provider="corp-claude"')).lastIndexOf(true);
-        chipGroups.splice(corpIdx >= 0 ? corpIdx + 1 : chipGroups.length, 0, gateChip);
+        const isolatedIdx = chipGroups.map(g => String(g).includes('data-usage-compact-provider="isolated-claude"')).lastIndexOf(true);
+        chipGroups.splice(isolatedIdx >= 0 ? isolatedIdx + 1 : chipGroups.length, 0, gateChip);
     }
     bar.innerHTML = `<div class="usage-limits">${chipGroups.join('')}</div>`
         + `<div class="usage-actions">${warnHtml}${_usageFreshnessHtml()}</div>`;
@@ -449,7 +456,7 @@ function renderUsageBar() {
     bar.title = T('Click to refresh usage data');
 
     const a = _usageData.anthropic || {};
-    const bc = _usageData.corp_claude || null;
+    const isolated = _usageData.isolated_claude || null;
     const cx = _usageData.codex || {};
     const gx = _usageData.grok || null;
     const groups = [];
@@ -539,42 +546,42 @@ function renderUsageBar() {
     ].filter(provider => !_isProviderDisabled('codex') && provider.windows.length);
     for (const provider of codexProviders) _renderCompactProvider(provider);
 
-    // 3rd: Claude corp (isolated corporate Claude profile)
-    if (bc || _usageData.corp_claude_configured) {
-        const accent = _usageProviderAccent('corp-claude');
+    // 3rd: isolated Claude profile
+    if (isolated || _usageData.isolated_claude_configured) {
+        const accent = _usageProviderAccent('isolated-claude');
         const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
-            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${T('Claude corp')}</span>`;
-        const bcParts = [];
-        const bcFh = bc?.five_hour;
-        if (bcFh && typeof bcFh.utilization === 'number' && Number.isFinite(bcFh.utilization)) {
-            const rpNum = _resetPctNum(bcFh.resets_at, 5 * 3600000);
-            const c = _usageColor(bcFh.utilization, rpNum);
+            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${escHtml(_isolatedClaudeLabel(_usageData))}</span>`;
+        const isolatedParts = [];
+        const isolatedFh = isolated?.five_hour;
+        if (isolatedFh && typeof isolatedFh.utilization === 'number' && Number.isFinite(isolatedFh.utilization)) {
+            const rpNum = _resetPctNum(isolatedFh.resets_at, 5 * 3600000);
+            const c = _usageColor(isolatedFh.utilization, rpNum);
             const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(bcFh.resets_at);
-            bcParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('5h')}</span>${_miniBar(bcFh.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+            const cd = _resetCountdown(isolatedFh.resets_at);
+            isolatedParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('5h')}</span>${_miniBar(isolatedFh.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
         }
-        const bcSd = bc?.seven_day;
-        if (bcSd && typeof bcSd.utilization === 'number' && Number.isFinite(bcSd.utilization)) {
-            const rpNum = _resetPctNum(bcSd.resets_at, 7 * 86400000);
-            const c = _usageColor(bcSd.utilization, rpNum);
+        const isolatedSd = isolated?.seven_day;
+        if (isolatedSd && typeof isolatedSd.utilization === 'number' && Number.isFinite(isolatedSd.utilization)) {
+            const rpNum = _resetPctNum(isolatedSd.resets_at, 7 * 86400000);
+            const c = _usageColor(isolatedSd.utilization, rpNum);
             const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(bcSd.resets_at);
-            bcParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('7d')}</span>${_miniBar(bcSd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+            const cd = _resetCountdown(isolatedSd.resets_at);
+            isolatedParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('7d')}</span>${_miniBar(isolatedSd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
         }
-        if (!bcParts.length) {
+        if (!isolatedParts.length) {
             // V-1495: недоступные данные — явное «нет данных», не ноль: ноль
             // читается как «квота свободна».
             groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="corp-claude">'
+                '<span class="usage-provider-group" data-usage-compact-provider="isolated-claude">'
                 + titleHtml
                 + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
                 + '</span>',
             );
         } else {
             groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="corp-claude">'
+                '<span class="usage-provider-group" data-usage-compact-provider="isolated-claude">'
                 + titleHtml
-                + `<span class="usage-provider-values">${bcParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
+                + `<span class="usage-provider-values">${isolatedParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
                 + '</span>',
             );
         }
@@ -632,7 +639,7 @@ function renderUsageBar() {
                 if (tip?.isConnected) return;
                 document.getElementById('usage-popover')?.remove();
                 const _a = _usageData?.anthropic || {};
-                const _bc = _usageData?.corp_claude || null;
+                const _isolated = _usageData?.isolated_claude || null;
                 const _c = _usageData?.codex || {};
                 const _g = _usageData?.grok || null;
                 const _o = _usageData?.orchestra || {};
@@ -717,22 +724,22 @@ function renderUsageBar() {
                     antigravityHtml += '<div data-usage-history="antigravity_gemini,antigravity_3p"></div></section>';
                 }
 
-                const corpMeta = _PROVIDER_META['corp-claude'];
-                let corpHtml = '';
-                if (_bc || _usageData?.corp_claude_configured) {
-                    const corpWindows = _usageProviderWindows('corp-claude', _bc)
+                const isolatedMeta = _PROVIDER_META['isolated-claude'];
+                let isolatedHtml = '';
+                if (_isolated || _usageData?.isolated_claude_configured) {
+                    const isolatedWindows = _usageProviderWindows('isolated-claude', _isolated)
                         .filter(item => typeof item.window?.utilization === 'number' && Number.isFinite(item.window.utilization));
-                    corpHtml = '<section data-usage-provider="corp-claude" style="min-width:0">';
-                    corpHtml += `<div style="color:${_usageProviderAccent('corp-claude')};font-weight:700;margin-bottom:7px">${T(corpMeta.usageTitle)}</div>`;
-                    if (corpWindows.length) {
-                        for (const item of corpWindows) {
-                            corpHtml += _windowBlock(item.window, T(item.label), corpMeta.windowAccent);
+                    isolatedHtml = '<section data-usage-provider="isolated-claude" style="min-width:0">';
+                    isolatedHtml += `<div style="color:${_usageProviderAccent('isolated-claude')};font-weight:700;margin-bottom:7px">${escHtml(_isolatedClaudeLabel(_usageData))}</div>`;
+                    if (isolatedWindows.length) {
+                        for (const item of isolatedWindows) {
+                            isolatedHtml += _windowBlock(item.window, T(item.label), isolatedMeta.windowAccent);
                         }
                     } else {
-                        const errReason = _usageData?.corp_claude_error;
-                        corpHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
+                        const errReason = _usageData?.isolated_claude_error;
+                        isolatedHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
                     }
-                    corpHtml += `<div data-usage-history="${corpMeta.historyProviders.join(',')}"></div></section>`;
+                    isolatedHtml += `<div data-usage-history="${isolatedMeta.historyProviders.join(',')}"></div></section>`;
                 }
 
                 const orMeta = _usageData?.openrouter || null;
@@ -767,7 +774,7 @@ function renderUsageBar() {
                     + `<div data-usage-hub-pool style="color:var(--ink-dim);font-style:italic">${T('Loading…')}</div></section>`;
                 h += antigravityHtml
                     + (_isProviderDisabled('codex') ? '' : codexHtml)
-                    + corpHtml
+                    + isolatedHtml
                     + orHtml
                     + claudeHtml
                     + (_isProviderDisabled('grok') ? '' : grokHtml)
@@ -1137,7 +1144,7 @@ function _renderSparklines(slot, providerFilter = null) {
     // Линии в SVG-атрибутах: нужен вычисленный цвет, var() туда не подставится.
     const providerColors = {
         anthropic: [cssToken('--provider-anthropic', '#94a3b8'), cssToken('--provider-anthropic-soft', '#94a3b8')],
-        corp_claude: [cssToken('--provider-corp-claude', '#c084fc'), cssToken('--provider-corp-claude-soft', '#e9d5ff')],
+        isolated_claude: [cssToken('--provider-isolated-claude', '#c084fc'), cssToken('--provider-isolated-claude-soft', '#e9d5ff')],
         codex: [cssToken('--provider-openai', '#94a3b8'), cssToken('--provider-openai-soft', '#94a3b8')],
         codex_spark: [cssToken('--model-spark', '#94a3b8'), cssToken('--model-spark-soft', '#94a3b8')],
         antigravity_gemini: [cssToken('--quota-antigravity-gemini'), cssToken('--quota-antigravity-gemini-5h')],
@@ -1267,7 +1274,7 @@ function _renderSparklines(slot, providerFilter = null) {
                 ? `${periodIdx}w ago`
                 : `${periodIdx} period${periodIdx === 1 ? '' : 's'} ago`;
         html += `<div style="border-top:1px solid rgba(51,65,85,0.45);padding-top:7px;margin-top:7px">`;
-        html += `<div style="font-size:10px;color:${palette[0]};font-weight:700;letter-spacing:.04em;margin-bottom:4px">${providerSeries[0].providerLabel} history</div>`;
+        html += `<div style="font-size:10px;color:${palette[0]};font-weight:700;letter-spacing:.04em;margin-bottom:4px">${escHtml(providerSeries[0].providerLabel)} history</div>`;
         providerSeries.forEach((series, index) => {
             const period = _seriesPointsForPeriod(series, anchorPeriod);
             if (!period?.length) return;

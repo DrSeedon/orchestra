@@ -45,7 +45,7 @@ def hub_api(monkeypatch):
     monkeypatch.setattr(hub_usage, "_snapshot", None)
     monkeypatch.setattr(hub_usage, "_lock", asyncio.Lock())
     monkeypatch.setattr(hub_usage, "_expires", 0)
-    monkeypatch.setenv("hub_RELAY_BASE", "http://relay.invalid/")
+    monkeypatch.setenv("T3_VPS_RELAY_BASE", "http://relay.invalid/")
     app = FastAPI()
     app.include_router(system.router)
     client = httpx.AsyncClient
@@ -77,8 +77,8 @@ def _seed():
         conn.executemany("INSERT INTO turn_usage VALUES (datetime('now', ?), ?, ?, ?)", [
             ("-2 hours", "hub-gpt-6.3-astra", "/home/demo/orchestra/", 1.25),
             ("-4 hours", "hub-gpt-6.3-astra", "/home/other/orchestra", 2),
-            ("-25 hours", "hub-gpt-6.3-astra", "/home/demo/seedon", 0.25),
-            ("-6 days", "hub-gemini-4-neon", "/home/demo/seedon", 4),
+            ("-25 hours", "hub-gpt-6.3-astra", "/home/demo/studio-project", 0.25),
+            ("-6 days", "hub-gemini-4-neon", "/home/demo/studio-project", 4),
             ("-8 days", "hub-gemini-4-neon", "/home/demo/old", 100),
             ("-1 hour", "gpt-6.3-astra", "/home/demo/local", 50),
         ])
@@ -107,7 +107,7 @@ async def test_hub_owner_cache_and_off_loop_aggregation(hub_api, monkeypatch):
         "last_7d": {"turns": 4, "cost_usd": 7.5},
         "by_model_7d": [{"model": "hub-gemini-4-neon", "turns": 1, "cost_usd": 4.0},
                         {"model": "hub-gpt-6.3-astra", "turns": 3, "cost_usd": 3.5}],
-        "by_project_7d": [{"project": "seedon", "turns": 2, "cost_usd": 4.25},
+        "by_project_7d": [{"project": "studio-project", "turns": 2, "cost_usd": 4.25},
                           {"project": "orchestra", "turns": 2, "cost_usd": 3.25}],
     }
     assert "/home/" not in first.text
@@ -190,7 +190,7 @@ def _payload():
         "last_24h": {"cost_usd": 5.25, "turns": 8}, "last_7d": {"cost_usd": 50, "turns": 76},
         "by_model_7d": [dict(amounts, model=model) for model in
                         ("hub-gemini-4-neon", "hub-claude-opus-5-5", "hub-gpt-6.3-astra", "hub-gpt-6.2-sol")],
-        "by_project_7d": [dict(amounts, project=name) for name in ("orchestra", "seedon", "hub", "demo")],
+        "by_project_7d": [dict(amounts, project=name) for name in ("orchestra", "studio-project", "hub-relay", "demo")],
     }, "pools": {"available": True, "providers": providers}}
 
 

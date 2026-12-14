@@ -73,16 +73,17 @@
   --quota-antigravity-3p-5h: #fdba74;
   --provider-gemini-web: #60a5fa;
   --provider-anthropic: var(--model-opus);
-  --provider-corp-claude: #c084fc;
+  --provider-isolated-claude: #c084fc;
   --provider-openai: var(--model-luna);
   --provider-x-ai: var(--model-grok);
   --provider-openrouter: #a78bfa;
   --provider-gigachat: #ef4444;
   --provider-hub: #2dd4bf;
+  --provider-opencode: #fbbf24;
   --provider-deepseek: #60a5fa;
   --provider-unknown: #94a3b8;
   /* Светлые пары — второе окно квоты (7 д рядом с 5 ч) на графиках истории */
-  --provider-anthropic-soft: #fdba74; --provider-corp-claude-soft: #e9d5ff; --provider-openai-soft: #99f6e4; --model-spark-soft: #f5d0fe;
+  --provider-anthropic-soft: #fdba74; --provider-isolated-claude-soft: #e9d5ff; --provider-openai-soft: #99f6e4; --model-spark-soft: #f5d0fe;
 
   /* Радиусы, отступы, шрифты */
   --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-pill: 9999px;

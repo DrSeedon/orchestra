@@ -25,12 +25,12 @@ const _MODEL_FAMILY_RULES = [
 ];
 // Каждый поставщик моделей обязан иметь токен --provider-<id> (tests/test_usage_analytics_frontend.py).
 const _PROVIDER_COLORS = {
-    anthropic: 'var(--provider-anthropic)', 'corp-claude': 'var(--provider-corp-claude)',
+    anthropic: 'var(--provider-anthropic)', 'isolated-claude': 'var(--provider-isolated-claude)',
     openai: 'var(--provider-openai)', 'x-ai': 'var(--provider-x-ai)',
     openrouter: 'var(--provider-openrouter)', gigachat: 'var(--provider-gigachat)', deepseek: 'var(--provider-deepseek)',
     'google-antigravity': 'var(--provider-google-antigravity)',
     'gemini-web': 'var(--provider-gemini-web)',
-    hub: 'var(--provider-hub)', unknown: 'var(--provider-unknown)',
+    hub: 'var(--provider-hub)', opencode: 'var(--provider-opencode)', unknown: 'var(--provider-unknown)',
 };
 
 function modelFamily(id) {
@@ -99,7 +99,7 @@ function modelBadge(id, {label, pill = false, className = ''} = {}) {
     return badge;
 }
 
-// Hub workers are sessions whose model id starts with `hub-` (hub hub pool).
+// Hub workers are sessions whose model id starts with `hub-` (relay hub pool).
 function isHubModel(id) {
     return typeof id === 'string' && id.startsWith('hub-');
 }
@@ -109,7 +109,7 @@ function hubBadge() {
     badge.className = 'ds-model ds-pill';
     badge.style.setProperty('--ds-c', 'var(--provider-hub)');
     badge.textContent = 'Hub';
-    badge.title = 'hub Hub';
+    badge.title = 'Relay Hub';
     badge.dataset.hubBadge = '1';
     badge.dataset.i18nSkip = '1';
     return badge;

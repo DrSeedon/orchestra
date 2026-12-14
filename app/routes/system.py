@@ -862,9 +862,8 @@ async def stats(scope: Optional[str] = None):
 # ── Usage (subscription limits) ──
 
 _USAGE_CACHE_FILE = Path(__file__).parent.parent.parent / "data" / "usage_cache.json"
-_corp_CLAUDE_PROFILE_ID = "corp-claude"
 _usage_cache: dict = {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0}
-_corp_claude_usage_cache: dict = {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0}
+_isolated_claude_usage_cache: dict[tuple[str, str], dict] = {}
 _codex_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
 _grok_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
 _antigravity_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
@@ -1043,6 +1042,68 @@ async def _fetch_anthropic_usage(token: str) -> dict:
         return resp.json()
 
 
+def _dashboard_claude_account():
+    """Both legacy profiles and provider accounts are validated in this view."""
+    from app.claude_profiles import is_claude_profile_disabled
+    from app.provider_accounts import load_provider_accounts
+
+    return next((
+        account for account in load_provider_accounts().accounts.values()
+        if account.provider == "claude" and account.claude_profile is not None
+        and account.allow_dashboard and not account.disabled
+        and not is_claude_profile_disabled(account.account_id)
+    ), None)
+
+
+def _isolated_cache(account) -> dict:
+    # A config change during an HTTP request must not populate another login's cache.
+    return _isolated_claude_usage_cache.setdefault(
+        (account.account_id, account.auth_home),
+        {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0},
+    )
+
+
+def _isolated_label(badge: str | None, display_name: str | None) -> str:
+    if badge:
+        return badge if badge.lower().startswith("claude ") else f"Claude {badge}"
+    return display_name or "Claude Team"
+
+
+def _isolated_payload(account, cache: dict) -> dict | None:
+    if not cache.get("data"):
+        return None
+    return {
+        **cache["data"], "profile_id": account.account_id, "display_name": account.display_name,
+        "badge": account.badge, "fetched_at": cache["ts"],
+    }
+
+
+async def _refresh_isolated_usage(account, cache: dict) -> tuple[bool, bool]:
+    """Return whether a request was made and whether a fresh observation was obtained."""
+    profile = account.claude_profile
+    token, _tier = _read_claude_profile_oauth_credentials(profile)
+    if not token:
+        cache.update(error="no OAuth credentials", failed_at=time.time())
+        _warn_once("isolated_claude_no_creds", "Isolated Claude usage unavailable: no OAuth credentials")
+        return False, False
+    try:
+        data = await _fetch_claude_profile_usage(profile.profile_id, token)
+        if not isinstance(data, dict) or not data:
+            raise RuntimeError("empty usage response")
+    except PermissionError:
+        cache.update(error=ANTHROPIC_TOKEN_STALE_REASON, failed_at=time.time())
+        _warn_once("isolated_claude_token", f"Isolated Claude: {ANTHROPIC_TOKEN_STALE_REASON}")
+    except Exception as exc:
+        cache.update(error=_sanitize_usage_error(exc, token), failed_at=time.time())
+        logger.warning("Isolated Claude usage fetch failed: %s", cache["error"])
+    else:
+        cache.update(data=data, ts=time.time(), error=None, failed_at=0.0)
+        _stale_logged.discard("isolated_claude_token")
+        _stale_logged.discard("isolated_claude_no_creds")
+        return True, True
+    return True, False
+
+
 async def _fetch_claude_profile_usage(profile_id: str, token: str) -> dict:
     """Call Anthropic OAuth usage API for an isolated Claude profile (fail-closed egress).
 
@@ -1066,7 +1127,7 @@ async def _fetch_claude_profile_usage(profile_id: str, token: str) -> dict:
     )
 
     profile = get_claude_profile(profile_id)
-    if profile is None or is_claude_profile_disabled(profile_id):
+    if profile is None or not profile.allow_dashboard or is_claude_profile_disabled(profile_id):
         raise ProviderDisabledError(
             f"Isolated Claude profile 'claude-profile:{profile_id}' is not configured or disabled"
         )
@@ -1287,7 +1348,7 @@ def _provider_usage_snapshot(
     grok: dict | None = None,
     antigravity: dict | None = None,
     antigravity_5h: dict | None = None,
-    corp_claude: dict | None = None,
+    isolated_claude: dict | None = None,
 ) -> dict:
     """Normalize provider-specific limits into one history/chart contract."""
     providers = {}
@@ -1364,29 +1425,30 @@ def _provider_usage_snapshot(
             }],
         }
 
-    corp_windows = []
+    isolated_windows = []
     for window_id, label, minutes in (
         ("five_hour", "5h", 300),
         ("seven_day", "7d", 10080),
     ):
-        window = (corp_claude or {}).get(window_id)
+        window = (isolated_claude or {}).get(window_id)
         if (
             not isinstance(window, dict)
             or isinstance(window.get("utilization"), bool)
             or not isinstance(window.get("utilization"), (int, float))
         ):
             continue
-        corp_windows.append({
+        isolated_windows.append({
             "id": window_id,
             "label": label,
             "utilization": window["utilization"],
             "window_minutes": minutes,
             "resets_at": window.get("resets_at"),
         })
-    if corp_windows:
-        providers["corp_claude"] = {
-            "label": "Claude corp",
-            "windows": corp_windows,
+    if isolated_windows:
+        providers["isolated_claude"] = {
+            "label": _isolated_label(isolated_claude.get("badge"), isolated_claude.get("display_name")),
+            "profile_id": isolated_claude.get("profile_id"),
+            "windows": isolated_windows,
         }
 
     for provider_id, label, usage in (
@@ -2028,70 +2090,22 @@ async def _get_usage_data(
     if not grok_disabled and required_provider == "grok" and not grok_fetched:
         raise RuntimeError("fresh Grok usage is unavailable")
 
-    from app.claude_profiles import get_claude_profile, is_claude_profile_disabled
-
-    corp_profile = get_claude_profile(_corp_CLAUDE_PROFILE_ID)
-    corp_configured = bool(
-        corp_profile is not None and not is_claude_profile_disabled(_corp_CLAUDE_PROFILE_ID)
-    )
-    corp_data = None
-    corp_fetched = False
-    skip_corp_refresh = bool(required_provider) and required_provider != "corp_claude"
-    if not corp_configured:
-        corp_data = None
-    elif skip_corp_refresh:
-        corp_data = _corp_claude_usage_cache["data"]
-    elif (
-        not force_refresh
-        and _corp_claude_usage_cache["data"]
-        and (now - _corp_claude_usage_cache["ts"]) < _USAGE_CACHE_TTL
-    ):
-        corp_data = _corp_claude_usage_cache["data"]
-    elif (
-        not force_refresh
-        and (now - _corp_claude_usage_cache.get("failed_at", 0.0)) < _USAGE_FAILURE_TTL
-    ):
-        corp_data = _corp_claude_usage_cache["data"]
-    else:
-        token, _tier = _read_claude_profile_oauth_credentials(corp_profile)
-        if token:
-            try:
-                corp_data = await _fetch_claude_profile_usage(_corp_CLAUDE_PROFILE_ID, token)
-                corp_fetched = corp_data is not None
-                if corp_fetched:
-                    _corp_claude_usage_cache["error"] = None
-                    _corp_claude_usage_cache["failed_at"] = 0.0
-                    _stale_logged.discard("corp_claude_token")
-                    _stale_logged.discard("corp_claude_no_creds")
-                else:
-                    _corp_claude_usage_cache["failed_at"] = now
-            except PermissionError:
-                _corp_claude_usage_cache["error"] = ANTHROPIC_TOKEN_STALE_REASON
-                _corp_claude_usage_cache["failed_at"] = now
-                _warn_once("corp_claude_token", f"Claude corp: {ANTHROPIC_TOKEN_STALE_REASON}")
-            except Exception as error:
-                safe_err = _sanitize_usage_error(error, token)
-                _corp_claude_usage_cache["error"] = safe_err
-                _corp_claude_usage_cache["failed_at"] = now
-                logger.warning("Claude corp usage fetch failed: %s", safe_err)
-        else:
-            _corp_claude_usage_cache["error"] = "no OAuth credentials"
-            _corp_claude_usage_cache["failed_at"] = now
-            _warn_once("corp_claude_no_creds", "Claude corp usage unavailable: no OAuth credentials")
-
-        if corp_data is None:
-            corp_data = _corp_claude_usage_cache["data"]
-        if required_provider == "corp_claude" and not corp_fetched:
-            raise RuntimeError(
-                "fresh Claude corp usage is unavailable"
-                + (f": {_corp_claude_usage_cache['error']}" if _corp_claude_usage_cache.get("error") else "")
-            )
-        if corp_fetched:
-            _corp_claude_usage_cache["data"] = corp_data
-            _corp_claude_usage_cache["ts"] = now
-    if corp_configured and is_claude_profile_disabled(_corp_CLAUDE_PROFILE_ID):
-        corp_configured = False
-        corp_data = None
+    account = _dashboard_claude_account()
+    isolated_data = None
+    if account:
+        cache = _isolated_cache(account)
+        if required_provider in ("", "isolated_claude") and (force_refresh or (
+            (not cache["data"] or now - cache["ts"] >= _USAGE_CACHE_TTL)
+            and now - cache["failed_at"] >= _USAGE_FAILURE_TTL
+        )):
+            _, fresh = await _refresh_isolated_usage(account, cache)
+            if required_provider == "isolated_claude" and not fresh:
+                raise RuntimeError(f"fresh isolated Claude usage is unavailable: {cache['error']}")
+            # A ban or config change while awaiting egress invalidates the selection.
+            account = _dashboard_claude_account()
+        if account:
+            cache = _isolated_cache(account)
+            isolated_data = _isolated_payload(account, cache)
 
     if not claude_disabled:
         anthropic_data = _latest_claude_data(anthropic_data)
@@ -2129,9 +2143,10 @@ async def _get_usage_data(
         "antigravity_cooldown": None if agy_disabled else get_antigravity_cooldown(),
         "anthropic": anthropic_data,
         "anthropic_error": None if claude_disabled else _usage_cache.get("error"),
-        "corp_claude": corp_data,
-        "corp_claude_error": None if not corp_configured else _corp_claude_usage_cache.get("error"),
-        "corp_claude_configured": corp_configured,
+        "isolated_claude": isolated_data,
+        "isolated_claude_error": cache.get("error") if account else None,
+        "isolated_claude_configured": account is not None,
+        "isolated_claude_label": _isolated_label(account.badge, account.display_name) if account else None,
         "codex": codex_data,
         "codex_error": None,
         "grok": grok_data,
@@ -2244,7 +2259,7 @@ async def get_usage_hub():
 
 @router.get("/api/usage/hub-pool")
 async def get_usage_hub_pool():
-    """Remaining capacity of the hub hub pool (redacted; see app/hub_pool.py)."""
+    """Remaining capacity of the relay hub pool (redacted; see app/hub_pool.py)."""
     if not is_owner_mode():
         raise HTTPException(status_code=404, detail="not found")
     from app.hub_pool import get_hub_pool
@@ -2286,14 +2301,13 @@ async def current_provider_usage(
         usage.get("grok"),
         usage.get("antigravity"),
         usage.get("antigravity_5h"),
-        corp_claude=usage.get("corp_claude"),
+        isolated_claude=usage.get("isolated_claude"),
     )
 
 
 def _quota_observation_from_cache() -> dict:
-    from app.claude_profiles import is_claude_profile_disabled
-
-    corp_disabled = is_claude_profile_disabled(_corp_CLAUDE_PROFILE_ID)
+    account = _dashboard_claude_account()
+    isolated_data = _isolated_payload(account, _isolated_cache(account)) if account else None
     observed_at_by_provider = {
         "anthropic": _usage_cache.get("ts"),
         "anthropic_fable": _usage_cache.get("ts"),
@@ -2303,14 +2317,8 @@ def _quota_observation_from_cache() -> dict:
         "antigravity_3p": _antigravity_usage_cache.get("ts"),
         "antigravity_argon": _antigravity_usage_cache.get("ts"),
     }
-    corp_ts = _corp_claude_usage_cache.get("ts")
-    if (
-        not corp_disabled
-        and _corp_claude_usage_cache.get("data") is not None
-        and isinstance(corp_ts, (int, float))
-        and corp_ts > 0
-    ):
-        observed_at_by_provider["corp_claude"] = corp_ts
+    if isolated_data and isolated_data["fetched_at"] > 0:
+        observed_at_by_provider["isolated_claude"] = isolated_data["fetched_at"]
     grok_ts = _grok_usage_cache.get("ts")
     if (
         _grok_usage_cache.get("data") is not None
@@ -2328,7 +2336,7 @@ def _quota_observation_from_cache() -> dict:
             _grok_usage_cache.get("data"),
             None if is_provider_disabled("antigravity") else _antigravity_usage_cache.get("data"),
             None if is_provider_disabled("antigravity") else _antigravity_usage_cache.get("five_hour"),
-            corp_claude=None if corp_disabled else _corp_claude_usage_cache.get("data"),
+            isolated_claude=isolated_data,
         ),
         "observed_at_by_provider": observed_at_by_provider,
         "activity_by_provider": {
@@ -2579,77 +2587,23 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
                 _grok_usage_cache["failed_at"] = 0.0
                 _last_snapshot_persisted_ts["grok"] = ts_now
 
-    from app.claude_profiles import get_claude_profile, is_claude_profile_disabled
-
-    corp_profile = get_claude_profile(_corp_CLAUDE_PROFILE_ID)
-    corp_enabled = bool(
-        corp_profile is not None and not is_claude_profile_disabled(_corp_CLAUDE_PROFILE_ID)
-    )
-    corp_data = None
-    corp_error = ""
-    corp_asked = False
-    if corp_enabled:
-        if respect_idle:
-            cache_ts = float(_corp_claude_usage_cache.get("ts") or 0.0)
-            if (
-                _corp_claude_usage_cache.get("data")
-                and cache_ts > _last_snapshot_persisted_ts.get("corp_claude", 0.0)
-            ):
-                corp_data = _corp_claude_usage_cache.get("data")
-                _last_snapshot_persisted_ts["corp_claude"] = cache_ts
-            elif (
-                (now - cache_ts) >= _USAGE_CACHE_TTL
-                and (now - float(_corp_claude_usage_cache.get("failed_at") or 0.0)) >= _USAGE_FAILURE_TTL
-            ):
-                corp_token, _tier = _read_claude_profile_oauth_credentials(corp_profile)
-                if corp_token:
-                    corp_asked = True
-                    try:
-                        corp_data = await _fetch_claude_profile_usage(_corp_CLAUDE_PROFILE_ID, corp_token)
-                        _corp_claude_usage_cache["error"] = None
-                        _corp_claude_usage_cache["failed_at"] = 0.0
-                        _stale_logged.discard("corp_claude_token")
-                    except PermissionError as e:
-                        _corp_claude_usage_cache["failed_at"] = now
-                        corp_error = f"{type(e).__name__}: {ANTHROPIC_TOKEN_STALE_REASON}"
-                        _corp_claude_usage_cache["error"] = ANTHROPIC_TOKEN_STALE_REASON
-                    except Exception as e:
-                        _corp_claude_usage_cache["failed_at"] = now
-                        corp_data = None
-                        safe_err = _sanitize_usage_error(e, corp_token)
-                        corp_error = f"{type(e).__name__}: {safe_err}"
-                        _corp_claude_usage_cache["error"] = safe_err
-                if corp_data:
-                    ts_now = time.time()
-                    _corp_claude_usage_cache["data"] = corp_data
-                    _corp_claude_usage_cache["ts"] = ts_now
-                    _last_snapshot_persisted_ts["corp_claude"] = ts_now
-                    _stale_logged.discard("corp_claude_token_snapshot")
-        else:
-            corp_token, _tier = _read_claude_profile_oauth_credentials(corp_profile)
-            if corp_token:
-                corp_asked = True
-                try:
-                    corp_data = await _fetch_claude_profile_usage(_corp_CLAUDE_PROFILE_ID, corp_token)
-                    _corp_claude_usage_cache["error"] = None
-                    _corp_claude_usage_cache["failed_at"] = 0.0
-                    _stale_logged.discard("corp_claude_token")
-                except PermissionError as e:
-                    _corp_claude_usage_cache["failed_at"] = now
-                    corp_error = f"{type(e).__name__}: {ANTHROPIC_TOKEN_STALE_REASON}"
-                    _corp_claude_usage_cache["error"] = ANTHROPIC_TOKEN_STALE_REASON
-                except Exception as e:
-                    _corp_claude_usage_cache["failed_at"] = now
-                    corp_data = None
-                    safe_err = _sanitize_usage_error(e, corp_token)
-                    corp_error = f"{type(e).__name__}: {safe_err}"
-                    _corp_claude_usage_cache["error"] = safe_err
-            if corp_data:
-                ts_now = time.time()
-                _corp_claude_usage_cache["data"] = corp_data
-                _corp_claude_usage_cache["ts"] = ts_now
-                _last_snapshot_persisted_ts["corp_claude"] = ts_now
-                _stale_logged.discard("corp_claude_token_snapshot")
+    account = _dashboard_claude_account()
+    isolated_data = None
+    isolated_error = ""
+    isolated_asked = False
+    isolated_label = ""
+    if account:
+        isolated_label = _isolated_label(account.badge, account.display_name)
+        cache = _isolated_cache(account)
+        fresh = respect_idle and cache["data"] and cache["ts"] > cache.get("persisted_ts", 0.0)
+        if not fresh and (not respect_idle or (
+            now - cache["ts"] >= _USAGE_CACHE_TTL and now - cache["failed_at"] >= _USAGE_FAILURE_TTL
+        )):
+            isolated_asked, fresh = await _refresh_isolated_usage(account, cache)
+            isolated_error = cache["error"] or ""
+        if fresh and account == _dashboard_claude_account():
+            isolated_data = _isolated_payload(account, cache)
+            _stale_logged.discard("isolated_claude_token_snapshot")
 
     # В историю идут ТОЛЬКО свежие ответы. Подстановка кеша (как было раньше)
     # штампует последнее известное значение новым временем — рисует ровную
@@ -2659,13 +2613,13 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
     # cached mux observation here (refresh=False, zero OAuth/CLI probes).
     await _sync_external_mux_antigravity_quota()
     providers = _provider_usage_snapshot(
-        anthropic_data, codex_data, grok_data, corp_claude=corp_data,
+        anthropic_data, codex_data, grok_data, isolated_claude=isolated_data,
     )
     # Спросили, но не ответил → явная метка. Без неё «молчит» неотличимо от
     # «не настроен»: в обоих случаях ключа провайдера просто нет.
     for provider_id, label, asked, answered, error in (
         ("anthropic", "Claude", claude_asked, anthropic_data, anthropic_error),
-        ("corp_claude", "Claude corp", corp_asked, corp_data, corp_error),
+        ("isolated_claude", isolated_label, isolated_asked, isolated_data, isolated_error),
         ("codex", "Codex", codex_asked, codex_data, codex_error),
         ("grok", "Grok", grok_asked, grok_data, grok_error),
     ):
@@ -2675,6 +2629,7 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
                 "windows": [],
                 "status": "unavailable",
                 "error": error or "no data",
+                **({"profile_id": account.account_id} if provider_id == "isolated_claude" else {}),
             }
             message = (
                 f"usage snapshot: {provider_id} asked and did not answer — "
@@ -2700,6 +2655,8 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
         fh.get("resets_at", ""), sd.get("resets_at", ""),
         round(cost, 4), active, providers=providers,
     )
+    if isolated_data:
+        cache["persisted_ts"] = isolated_data["fetched_at"]
 
 
 async def _usage_snapshot_loop():
@@ -2730,6 +2687,23 @@ HISTORY_FINE_HOURS = 48
 async def usage_history(hours: int = 24, step_minutes: int = 0, until: str = ""):
     """History snapshots with grid resolution, rows and the oldest stored timestamp."""
     return await asyncio.to_thread(usage_history_data, hours, step_minutes, until)
+
+
+def _normalize_isolated_history(providers: dict, account) -> None:
+    if not account:
+        return
+    legacy = account.account_id.replace("-", "_")
+    if legacy in providers and legacy not in {
+        "isolated_claude", "anthropic", "anthropic_fable", "codex", "codex_spark", "grok",
+        "antigravity_gemini", "antigravity_3p", "antigravity_argon",
+    }:
+        providers.setdefault("isolated_claude", providers.pop(legacy))
+    observation = providers.get("isolated_claude")
+    if isinstance(observation, dict):
+        if observation.get("profile_id") not in (None, account.account_id):
+            del providers["isolated_claude"]
+        else:
+            observation["label"] = _isolated_label(account.badge, account.display_name)
 
 
 def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
@@ -2763,6 +2737,9 @@ def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
         fine = usage_get_history(HISTORY_FINE_HOURS, HISTORY_FINE_STEP)
         cut = fine[0]["ts"] if fine else None
         rows = [row for row in rows if cut is None or row["ts"] < cut] + fine
+    account = _dashboard_claude_account()
+    for row in rows:
+        _normalize_isolated_history(row.get("providers") or {}, account)
     return {"step_minutes": step, "rows": rows, "oldest_ts": usage_history_oldest_ts()}
 
 
@@ -3121,6 +3098,8 @@ def _build_quota_map_sync() -> dict:
             "progress": progress,
         }
 
+    dashboard_account = _dashboard_claude_account()
+
     def _extract_provider_usage(row: dict) -> dict:
         raw = row.get("provider_usage")
         providers = {}
@@ -3134,6 +3113,7 @@ def _build_quota_map_sync() -> dict:
         if not isinstance(providers, dict):
             providers = {}
         if providers:
+            _normalize_isolated_history(providers, dashboard_account)
             return providers
         # Fallback для строк до внедрения provider_usage: для Claude-окна есть
         # отдельные legacy-столбцы (5h и 7d), Codex/Spark в них не восстанавливаются.

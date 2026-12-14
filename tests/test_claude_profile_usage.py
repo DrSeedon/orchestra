@@ -39,8 +39,7 @@ SAMPLE_USAGE = {
 
 
 def _reset_caches() -> None:
-    system._corp_claude_usage_cache.clear()
-    system._corp_claude_usage_cache.update({"data": None, "ts": 0.0, "error": None, "failed_at": 0.0})
+    system._isolated_claude_usage_cache.clear()
     system._usage_cache.clear()
     system._usage_cache.update({"data": None, "ts": 0.0, "error": None, "failed_at": 0.0})
     system._codex_usage_cache.clear()
@@ -66,6 +65,7 @@ def corp_env(tmp_path, monkeypatch):
 
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "vps"))
+    monkeypatch.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(state / "provider_accounts.json"))
     monkeypatch.setenv("ORCHESTRA_CLAUDE_PROFILES_FILE", str(state / "claude_profiles.json"))
     monkeypatch.setenv("ORCHESTRA_DISABLED_PROVIDERS_FILE", str(state / "disabled_providers.json"))
     monkeypatch.delenv("ORCHESTRA_DISABLED_PROVIDERS", raising=False)
@@ -123,7 +123,7 @@ def corp_env(tmp_path, monkeypatch):
 
 def _default_profile_cfg(profile_dir: Path, **overrides) -> dict:
     cfg = {
-        "display_name": "Claude corp",
+        "display_name": "Claude Corp",
         "config_dir": str(profile_dir),
         "proxy_url": SYNTHETIC_PROXY_URL,
         "expected_country": "NL",
@@ -280,7 +280,7 @@ async def test_ban_on_corp_trips_only_profile_latch_not_personal_claude(corp_env
 async def test_corp_usage_independent_of_personal_claude_latch(corp_env, monkeypatch):
     corp_env["write_profiles"]({PROFILE_ID: _default_profile_cfg(corp_env["profile_dir"])})
     corp_env["write_creds"]()
-    # Disable personal claude, codex, grok, antigravity — corp-claude MUST still fetch!
+    # Disable personal claude, codex, grok, antigravity — isolated-claude MUST still fetch!
     corp_env["write_disabled"](providers=["claude", "codex", "grok", "antigravity"])
 
     fetch_mock = AsyncMock(return_value=SAMPLE_USAGE)
@@ -292,20 +292,59 @@ async def test_corp_usage_independent_of_personal_claude_latch(corp_env, monkeyp
     data = await system._get_usage_data()
 
     assert data["anthropic"] is None
-    assert data["corp_claude_configured"] is True
-    assert data["corp_claude"] == SAMPLE_USAGE
-    assert data["corp_claude_error"] is None
+    assert data["isolated_claude_configured"] is True
+    assert data["isolated_claude_label"] == "Claude Corp"
+    assert data["isolated_claude"]["fetched_at"] > 0
+    assert data["isolated_claude"] == {
+        **SAMPLE_USAGE, "profile_id": PROFILE_ID, "display_name": "Claude Corp",
+        "badge": "", "fetched_at": data["isolated_claude"]["fetched_at"],
+    }
+    assert data["isolated_claude_error"] is None
     assert data["openrouter"] is not None
     fetch_mock.assert_awaited_once_with(PROFILE_ID, SYNTHETIC_ACCESS_TOKEN)
 
-    # Now disable corp-claude profile latch -> stops fetching and marks unconfigured
+    # Now disable isolated-claude profile latch -> stops fetching and marks unconfigured
     cp.set_claude_profile_disabled(PROFILE_ID, True)
     fetch_mock.reset_mock()
     data_disabled = await system._get_usage_data(force_refresh=True)
-    assert data_disabled["corp_claude_configured"] is False
-    assert data_disabled["corp_claude"] is None
-    assert data_disabled["corp_claude_error"] is None
+    assert data_disabled["isolated_claude_configured"] is False
+    assert data_disabled["isolated_claude"] is None
+    assert data_disabled["isolated_claude_error"] is None
     fetch_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_selects_first_eligible_account_and_does_not_reuse_another_login(corp_env, monkeypatch):
+    cfg = corp_env["state"] / "provider_accounts.json"
+    accounts = {
+        name: _default_profile_cfg(
+            corp_env["profile_dir"].parent / name, provider="claude", badge="Corp",
+            display_name="Subscription", allow_dashboard=name != "hidden", disabled=name == "off",
+        )
+        for name in ("hidden", "off", "latched", PROFILE_ID, "backup")
+    }
+    cfg.write_text(json.dumps({"accounts": accounts}))
+    cp.reset_claude_profiles_cache_for_tests()
+    corp_env["write_creds"]()
+    corp_env["write_disabled"](providers=["claude", "codex", "grok", "antigravity"])
+    cp.set_claude_profile_disabled("latched", True)
+    fetch = AsyncMock(return_value=SAMPLE_USAGE)
+    monkeypatch.setattr(system, "_fetch_claude_profile_usage", fetch)
+    monkeypatch.setattr(system, "_maybe_refresh_openrouter_reconciliation", AsyncMock())
+    data = await system._get_usage_data()
+    fetch.assert_awaited_once_with(PROFILE_ID, SYNTHETIC_ACCESS_TOKEN)
+    assert data["isolated_claude_label"] == "Claude Corp"
+    assert data["isolated_claude"]["badge"] == "Corp"
+    assert data["isolated_claude"]["display_name"] == "Subscription"
+    assert "isolated_claude" in system._quota_observation_from_cache()["providers"]
+
+    cp.set_claude_profile_disabled(PROFILE_ID, True)
+    assert system._dashboard_claude_account().account_id == "backup"
+    assert "isolated_claude" not in system._quota_observation_from_cache()["providers"]
+    data = await system._get_usage_data()
+    assert data["isolated_claude"] is None
+    assert data["isolated_claude_error"] == "no OAuth credentials"
+    fetch.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -315,10 +354,16 @@ async def test_snapshot_and_history_persist_corp_without_clobbering_personal_col
     corp_env["write_disabled"](providers=["claude", "codex", "grok", "antigravity"])
 
     # 1. Normalized provider snapshot shape matches anthropic window contract
-    normalized = system._provider_usage_snapshot(None, None, None, corp_claude=SAMPLE_USAGE)
+    account = system._dashboard_claude_account()
+    cache = system._isolated_cache(account)
+    cache.update(data=SAMPLE_USAGE, ts=time.time())
+    normalized = system._provider_usage_snapshot(
+        None, None, None, isolated_claude=system._isolated_payload(account, cache),
+    )
     assert "anthropic" not in normalized
-    assert normalized["corp_claude"] == {
-        "label": "Claude corp",
+    assert normalized["isolated_claude"] == {
+        "profile_id": PROFILE_ID,
+        "label": "Claude Corp",
         "windows": [
             {"id": "five_hour", "label": "5h", "utilization": 34.5, "window_minutes": 300, "resets_at": "2026-12-13T15:00:00Z"},
             {"id": "seven_day", "label": "7d", "utilization": 22.0, "window_minutes": 10080, "resets_at": "2026-12-18T09:00:00Z"},
@@ -326,10 +371,18 @@ async def test_snapshot_and_history_persist_corp_without_clobbering_personal_col
     }
 
     # 2. _collect_usage_snapshot(respect_idle=True) persists newer cached observation
-    system._corp_claude_usage_cache.update({"data": SAMPLE_USAGE, "ts": time.time(), "error": None, "failed_at": 0.0})
     monkeypatch.setattr(system, "_sync_external_mux_antigravity_quota", AsyncMock())
     monkeypatch.setattr(system, "_fetch_claude_profile_usage", AsyncMock(side_effect=AssertionError("should use newer cache")))
 
+    with monkeypatch.context() as transient:
+        def fail_save(*args, **kwargs):
+            raise OSError("storage unavailable")
+
+        transient.setattr(db, "usage_save_snapshot", fail_save)
+        with pytest.raises(OSError, match="storage unavailable"):
+            await system._collect_usage_snapshot(respect_idle=True)
+    # Retry the same observation once, then avoid duplicate samples.
+    await system._collect_usage_snapshot(respect_idle=True)
     await system._collect_usage_snapshot(respect_idle=True)
 
     # 3. _collect_usage_snapshot(respect_idle=True) polls on TTL expiry and persists fresh row
@@ -337,7 +390,7 @@ async def test_snapshot_and_history_persist_corp_without_clobbering_personal_col
         "five_hour": {"utilization": 41.0, "resets_at": "2026-12-13T15:00:00Z"},
         "seven_day": {"utilization": 24.0, "resets_at": "2026-12-18T09:00:00Z"},
     }
-    system._corp_claude_usage_cache["ts"] = time.time() - system._USAGE_CACHE_TTL - 10
+    cache["ts"] = time.time() - system._USAGE_CACHE_TTL - 10
     ttl_fetch = AsyncMock(return_value=updated_usage)
     monkeypatch.setattr(system, "_fetch_claude_profile_usage", ttl_fetch)
 
@@ -350,19 +403,30 @@ async def test_snapshot_and_history_persist_corp_without_clobbering_personal_col
         ).fetchall()
     assert len(rows) == 2
     for row in rows:
-        # Personal anthropic columns MUST stay NULL — never overwritten by corp_claude!
+        # Personal anthropic columns MUST stay NULL — never overwritten by isolated_claude!
         assert row["five_hour_pct"] is None
         assert row["seven_day_pct"] is None
         providers = json.loads(row["provider_usage"])
         assert "anthropic" not in providers
-        assert providers["corp_claude"]["label"] == "Claude corp"
-        assert [w["id"] for w in providers["corp_claude"]["windows"]] == ["five_hour", "seven_day"]
-    assert json.loads(rows[0]["provider_usage"])["corp_claude"]["windows"][0]["utilization"] == 34.5
-    assert json.loads(rows[1]["provider_usage"])["corp_claude"]["windows"][0]["utilization"] == 41.0
+        assert providers["isolated_claude"]["label"] == "Claude Corp"
+        assert [w["id"] for w in providers["isolated_claude"]["windows"]] == ["five_hour", "seven_day"]
+    assert json.loads(rows[0]["provider_usage"])["isolated_claude"]["windows"][0]["utilization"] == 34.5
+    assert json.loads(rows[1]["provider_usage"])["isolated_claude"]["windows"][0]["utilization"] == 41.0
 
-    # History endpoint helper returns providers["corp_claude"] verbatim
+    # Old profile-specific keys are mapped on read without rewriting the database.
     history = system.usage_history_data(hours=24, step_minutes=5)
-    assert any("corp_claude" in row.get("providers", {}) for row in history["rows"])
+    assert any("isolated_claude" in row.get("providers", {}) for row in history["rows"])
+    legacy = PROFILE_ID.replace("-", "_")
+    with db._conn() as conn:
+        conn.execute("UPDATE usage_snapshots SET provider_usage = ?", (
+            json.dumps({legacy: {"label": "Old label", "windows": normalized["isolated_claude"]["windows"]}}),
+        ))
+    migrated = system.usage_history_data(hours=24, step_minutes=5)["rows"]
+    assert migrated and all(legacy not in row["providers"] for row in migrated)
+    assert migrated[0]["providers"]["isolated_claude"]["label"] == "Claude Corp"
+    assert migrated[0]["providers"]["isolated_claude"]["windows"] == normalized["isolated_claude"]["windows"]
+    with db._conn() as conn:
+        assert legacy in json.loads(conn.execute("SELECT provider_usage FROM usage_snapshots").fetchone()[0])
 
 
 @pytest.mark.asyncio
@@ -382,9 +446,9 @@ async def test_api_usage_and_error_logs_never_leak_token_or_proxy_secret(corp_en
     with caplog.at_level(logging.WARNING, logger="orchestra.system"):
         payload = await system.get_usage()
 
-    assert payload["corp_claude_configured"] is True
-    assert payload["corp_claude"] is None
-    assert payload["corp_claude_error"] is not None
+    assert payload["isolated_claude_configured"] is True
+    assert payload["isolated_claude"] is None
+    assert payload["isolated_claude_error"] is not None
     assert payload["openrouter"] is not None
 
     serialized = json.dumps(payload, ensure_ascii=False)
@@ -397,7 +461,7 @@ async def test_api_usage_and_error_logs_never_leak_token_or_proxy_secret(corp_en
 # ── Browser / Playwright tests ──────────────────────────────────────────────
 
 
-def _mock_corp_page(page, *, usage_override: dict | None = None, history_rows: list | None = None):
+def _mock_corp_page(page, *, badge="Corp", usage_override: dict | None = None, history_rows: list | None = None):
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     five_h_reset = (now + timedelta(hours=2, minutes=15)).isoformat()
     seven_d_reset = (now + timedelta(days=3, hours=4)).isoformat()
@@ -410,12 +474,15 @@ def _mock_corp_page(page, *, usage_override: dict | None = None, history_rows: l
             "primary": {"utilization": 18, "window_minutes": 10080, "resets_at": seven_d_reset},
         },
         "grok": None,
-        "corp_claude_configured": True,
-        "corp_claude": {
+        "isolated_claude_configured": True,
+        "isolated_claude_label": "Claude Corp" if badge else "Unused",
+        "isolated_claude": {
+            "profile_id": PROFILE_ID, "badge": badge,
+            "display_name": "Other display name" if badge else "Claude Corp",
             "five_hour": {"utilization": 34, "resets_at": five_h_reset},
             "seven_day": {"utilization": 22, "resets_at": seven_d_reset},
         },
-        "corp_claude_error": None,
+        "isolated_claude_error": None,
         "openrouter": {
             "available": True,
             "daily": {"count": 5, "limit": 1000},
@@ -434,8 +501,8 @@ def _mock_corp_page(page, *, usage_override: dict | None = None, history_rows: l
             history_rows.append({
                 "ts": ts,
                 "providers": {
-                    "corp_claude": {
-                        "label": "Claude corp",
+                    "isolated_claude": {
+                        "label": "Claude Corp",
                         "windows": [
                             {"id": "five_hour", "label": "5h", "utilization": 10 + idx * 4,
                              "window_minutes": 300, "resets_at": five_h_reset},
@@ -468,34 +535,34 @@ def test_corp_chip_replaces_openrouter_and_popover_shows_history(dashboard_brows
     try:
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
-        _mock_corp_page(page)
+        _mock_corp_page(page, badge="Corp" if width == 1280 else "")
         _goto_dashboard(page, "ru")
 
-        # Top bar renders Claude corp and does NOT render OpenRouter
-        chip = page.locator('#usage-bar [data-usage-compact-provider="corp-claude"]')
+        # Top bar renders Claude Corp and does NOT render OpenRouter
+        chip = page.locator('#usage-bar [data-usage-compact-provider="isolated-claude"]')
         expect(chip).to_have_count(1)
         expect(chip).to_be_visible()
         expect(page.locator('#usage-bar [data-usage-compact-provider="openrouter"]')).to_have_count(0)
 
         chip_text = chip.inner_text()
-        assert "Claude corp" in chip_text
+        assert "Claude Corp" in chip_text
         assert "34%" in chip_text
         assert "22%" in chip_text
         assert "2h" in chip_text or "3d" in chip_text
 
         # Click opens focused popover with 5h/7d breakdown + SVG history sparklines
         chip.click()
-        popover = page.locator('#usage-popover[data-focus="corp-claude"]')
+        popover = page.locator('#usage-popover[data-focus="isolated-claude"]')
         expect(popover).to_be_visible()
-        expect(popover.locator('[data-usage-provider="corp-claude"]')).to_have_count(1)
+        expect(popover.locator('[data-usage-provider="isolated-claude"]')).to_have_count(1)
         expect(popover.locator('[data-usage-provider="openrouter"]')).to_have_count(0)
-        expect(popover.locator('[data-usage-history="corp_claude"]')).to_have_count(1)
-        expect(popover.locator('[data-usage-history="corp_claude"] svg')).to_have_count(2)
-        expect(popover.locator('[data-usage-series="corp_claude:five_hour"]')).to_have_count(1)
-        expect(popover.locator('[data-usage-series="corp_claude:seven_day"]')).to_have_count(1)
+        expect(popover.locator('[data-usage-history="isolated_claude"]')).to_have_count(1)
+        expect(popover.locator('[data-usage-history="isolated_claude"] svg')).to_have_count(2)
+        expect(popover.locator('[data-usage-series="isolated_claude:five_hour"]')).to_have_count(1)
+        expect(popover.locator('[data-usage-series="isolated_claude:seven_day"]')).to_have_count(1)
 
         pop_text = popover.inner_text()
-        assert "Claude corp" in pop_text
+        assert "Claude Corp" in pop_text
         assert "34%" in pop_text
         assert "22%" in pop_text
         assert "Сброс (Крск)" in pop_text
@@ -517,8 +584,8 @@ def test_corp_chip_unavailable_shows_no_data_not_zero_and_handles_sparse_history
         single_row = [{
             "ts": now.isoformat(),
             "providers": {
-                "corp_claude": {
-                    "label": "Claude corp",
+                "isolated_claude": {
+                    "label": "Claude Corp",
                     "windows": [
                         {"id": "five_hour", "label": "5h", "utilization": 15,
                          "window_minutes": 300, "resets_at": (now + timedelta(hours=3)).isoformat()},
@@ -531,24 +598,25 @@ def test_corp_chip_unavailable_shows_no_data_not_zero_and_handles_sparse_history
         _mock_corp_page(
             page,
             usage_override={
-                "corp_claude": None,
-                "corp_claude_configured": True,
-                "corp_claude_error": "temporary timeout",
+                "isolated_claude": None,
+                "isolated_claude_configured": True,
+                "isolated_claude_error": "temporary timeout",
             },
             history_rows=single_row,
         )
         _goto_dashboard(page, "ru")
 
-        chip = page.locator('#usage-bar [data-usage-compact-provider="corp-claude"]')
+        chip = page.locator('#usage-bar [data-usage-compact-provider="isolated-claude"]')
         expect(chip).to_have_count(1)
+        expect(chip).to_contain_text("Claude Corp")
         expect(chip.locator(".usage-no-data")).to_have_text("нет данных")
         assert "0%" not in chip.inner_text()
 
         chip.click()
-        popover = page.locator('#usage-popover[data-focus="corp-claude"]')
+        popover = page.locator('#usage-popover[data-focus="isolated-claude"]')
         expect(popover).to_be_visible()
         expect(popover).to_contain_text("temporary timeout")
-        expect(popover.locator('[data-usage-history="corp_claude"]')).to_contain_text("Мало точек")
+        expect(popover.locator('[data-usage-history="isolated_claude"]')).to_contain_text("Мало точек")
         _assert_fits(popover, 1280, 800)
         assert not errors, errors
     finally:
@@ -569,9 +637,9 @@ def test_corp_chip_hidden_when_unconfigured_and_gate_chip_positioned_after_corp(
                 .map(el => el.dataset.usageCompactProvider)"""
         )
         assert "openrouter" not in order
-        assert "corp-claude" in order
+        assert "isolated-claude" in order
         if "gate" in order:
-            assert order.index("gate") == order.index("corp-claude") + 1
+            assert order.index("gate") == order.index("isolated-claude") + 1
     finally:
         page.close()
 
@@ -579,12 +647,12 @@ def test_corp_chip_hidden_when_unconfigured_and_gate_chip_positioned_after_corp(
     try:
         _mock_corp_page(
             page2,
-            usage_override={"corp_claude": None, "corp_claude_configured": False},
+            usage_override={"isolated_claude": None, "isolated_claude_configured": False},
             history_rows=[],
         )
         _goto_dashboard(page2, "ru")
         expect(page2.locator('#usage-bar [data-usage-compact-provider="codex"]')).to_be_visible()
-        expect(page2.locator('#usage-bar [data-usage-compact-provider="corp-claude"]')).to_have_count(0)
+        expect(page2.locator('#usage-bar [data-usage-compact-provider="isolated-claude"]')).to_have_count(0)
         expect(page2.locator('#usage-bar [data-usage-compact-provider="openrouter"]')).to_have_count(0)
     finally:
         page2.close()

@@ -162,7 +162,7 @@ def test_mobile_chat_and_panels(open_dashboard, width, height):
     expect(usage).to_contain_text("Antigravity")
     assert usage.evaluate("el => el.scrollWidth <= el.clientWidth")
     for key, label in (("gemini", "Gemini"), ("3p", "Claude/3P"), ("codex", "Codex"),
-                       ("corp-claude", "Claude corp")):
+                       ("isolated-claude", "Claude Corp")):
         attr = "data-usage-focus" if key in ("gemini", "3p") else "data-usage-compact-provider"
         selector = f'#usage-bar [{attr}="{key}"]'
         _inside(page, selector)
@@ -173,7 +173,7 @@ def test_mobile_chat_and_panels(open_dashboard, width, height):
         chip.tap()
         chart = f'#usage-popover[data-focus="{key}"]'
         _inside(page, chart)
-        expect(page.locator(chart + " svg")).to_have_count(2 if key == "corp-claude" else 3)
+        expect(page.locator(chart + " svg")).to_have_count(2 if key == "isolated-claude" else 3)
         assert page.locator(chart).evaluate("el => el.scrollWidth <= el.clientWidth")
         _inside(page, "#mobile-chart-close", tap=True)
         _fits(page)

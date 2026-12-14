@@ -1,7 +1,8 @@
 """Publish guard (V-1014): strings that must never reach a public repository.
 
 The list lives OUTSIDE git (`data/secrets/forbidden-strings.txt`, one string per line, `#`
-comments). Matches are reported by rule number only — the value itself is never printed.
+comments, optional `ci:` prefix for case-insensitive literals). Matches are reported
+by rule number only — the value itself is never printed.
 Stdlib only: `scripts/secret_scan.py` imports this module in the pre-push hook.
 """
 from __future__ import annotations
@@ -184,7 +185,8 @@ def _check_zip_directory(data: bytes, budget: _ArchiveBudget) -> None:
         raise _ArchiveError("corrupt zip directory")
 
 
-def scan_archive(data: bytes, path: str, rules: list[tuple[str, str]]) -> list[str]:
+def scan_archive(data: bytes, path: str, rules: list[tuple[str, str]], *,
+                 scan_extra=None) -> list[str]:
     """Scan content-detected archives, recursively, with one budget per Git blob."""
     import io
     import tarfile
@@ -194,7 +196,10 @@ def scan_archive(data: bytes, path: str, rules: list[tuple[str, str]]) -> list[s
     found: list[str] = []
 
     def text(data: bytes, origin: str) -> None:
-        found.extend(publication_secrets.archive_findings(data.decode("utf-8", "replace"), origin, rules))
+        decoded = data.decode("utf-8", "replace")
+        found.extend(publication_secrets.archive_findings(decoded, origin, rules))
+        if scan_extra is not None:
+            found.extend(scan_extra(decoded, origin))
 
     def visit(payload: bytes, origin: str, depth: int) -> None:
         kind = _archive_kind(payload)
@@ -341,11 +346,17 @@ def load_rules(path: Path) -> list[tuple[str, str]]:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         lines = []
-    rules = [
-        (f"forbidden-string line {n} of {path.name}", s)
-        for n, raw in enumerate(lines, 1)
-        if (s := raw.strip()) and not s.startswith("#")
-    ]
+    rules = []
+    for n, raw in enumerate(lines, 1):
+        value = raw.strip()
+        if not value or value.startswith("#"):
+            continue
+        if value.startswith("ci:"):
+            value = value[3:].strip()
+            if not value:
+                continue
+            value = publication_secrets.CaseInsensitiveLiteral(value)
+        rules.append((f"forbidden-string line {n} of {path.name}", value))
     repo = getattr(path, "repo", None)
     if repo is not None:
         rules += publication_secrets.literal_rules(repo)

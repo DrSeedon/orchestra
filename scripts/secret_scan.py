@@ -103,20 +103,39 @@ def _git_bytes(*args: str) -> bytes:
     return subprocess.run(("git", *args), check=True, capture_output=True).stdout
 
 
-def _scan_blob(sha: str, origin: str) -> list[str]:
-    """Читаем блоб по SHA, а не по пути: путь бывает не-UTF8, а SHA всегда однозначен."""
-    return scan_text(_git_bytes("cat-file", "blob", sha).decode("utf-8", "replace"), origin)
+def _safe_diagnostic(text: str, rules: list[tuple[str, str]]) -> str:
+    # A path or archive member can match a different rule than its payload.
+    for _, pattern, _, _ in RULES:
+        text = pattern.sub("[redacted]", text)
+    return forbidden_strings.publication_secrets.archive_safe_text(text, rules)
+
+
+def _scan_text(text: str, origin: str, rules: list[tuple[str, str]]) -> list[str]:
+    return scan_text(text, origin) + forbidden_strings.scan_text(text, origin, rules)
+
+
+def _scan_file(path: str, data: bytes | None, rules: list[tuple[str, str]], suffix: str = "") -> list[str]:
+    found = _scan_text(path, path + " (path)", rules)
+    if data is not None:
+        found += _scan_text(data.decode("utf-8", "replace"), path, rules)
+        found += forbidden_strings.scan_archive(data, path, rules, scan_extra=scan_text)
+    return [_safe_diagnostic(item + suffix, rules) for item in found]
+
+
+def _scan_blob(sha: str, path: str, rules: list[tuple[str, str]], suffix: str = "") -> list[str]:
+    data = _git_bytes("cat-file", "blob", sha) if sha else None
+    return _scan_file(path, data, rules, suffix)
 
 
 def _raw_entries(*diff_args: str) -> list[tuple[str, str]]:
-    """`(blob_sha, путь)` из `--raw`: только добавленное/изменённое, без gitlink'ов.
+    """`(blob_sha, путь)` из `--raw`: только добавленное/изменённое, для gitlink только путь.
 
     `--diff-filter=d` (строчная = «всё, кроме удалённого») вместо перечисления `ACM`:
     смена типа файла (`T`, симлинк с токеном в цели) и переименование в перечень не входили.
     `--no-renames` разворачивает `R` в пару D+A, поэтому новый путь сканируется как добавленный.
     """
     fields = _git_bytes(
-        "diff", *diff_args, "--raw", "-z", "--no-renames", "--diff-filter=d"
+        "diff", *diff_args, "--raw", "--no-abbrev", "-z", "--no-renames", "--diff-filter=d"
     ).split(b"\0")
     entries = []
     for i in range(0, len(fields) - 1, 2):
@@ -125,14 +144,42 @@ def _raw_entries(*diff_args: str) -> list[tuple[str, str]]:
             continue
         dst_mode, dst_sha = meta[1], meta[3]
         # gitlink: блоба не существует, `cat-file` упал бы и заблокировал честный коммит.
-        if dst_mode == _GITLINK or set(dst_sha) == {"0"}:
+        if set(dst_sha) == {"0"}:
             continue
-        entries.append((dst_sha, fields[i + 1].decode("utf-8", "replace")))
+        entries.append(("" if dst_mode == _GITLINK else dst_sha, fields[i + 1].decode("utf-8", "replace")))
     return entries
 
 
 def _staged() -> list[str]:
-    return [f for sha, path in _raw_entries("--cached") for f in _scan_blob(sha, path)]
+    rules = _forbidden_rules()
+    return [f for sha, path in _raw_entries("--cached") for f in _scan_blob(sha, path, rules)]
+
+
+def _all_files() -> list[str]:
+    """Check all index entries, plus unstaged changes. Never dereference a tracked symlink."""
+    rules = _forbidden_rules()
+    findings = []
+    root = _git_bytes("rev-parse", "--show-toplevel").removesuffix(b"\n")
+    modified = set(_git_bytes("diff-files", "--name-only", "-z", "--", ":/").split(b"\0"))
+    for record in _git_bytes("ls-files", "-z", "--stage", "--full-name", "--", ":/").split(b"\0"):
+        if not record:
+            continue
+        meta, raw_path = record.split(b"\t", 1)
+        mode, sha, _ = meta.decode("ascii").split()
+        path = raw_path.decode("utf-8", "replace")
+        if mode == _GITLINK:
+            findings += _scan_file(path, None, rules)
+            continue
+        findings += _scan_blob(sha, path, rules)
+        if raw_path not in modified:
+            continue
+        local = os.path.join(root, raw_path)
+        if os.path.islink(local):
+            findings += _scan_file(path, os.readlink(local), rules)
+        elif os.path.isfile(local):
+            with open(local, "rb") as fh:
+                findings += _scan_file(path, fh.read(), rules)
+    return findings
 
 
 def _forbidden_rules() -> list[tuple[str, str]]:
@@ -162,21 +209,18 @@ def _pre_push() -> list[str]:
         for commit in _git("rev-list", "--reverse", *rev_args).split():
             short = commit[:8]
             message = _git("log", "-1", "--format=%B", commit)
-            findings += scan_text(message, f"commit {short} message")
-            findings += forbidden_strings.scan_text(message, f"commit {short} message", rules)
+            findings += [_safe_diagnostic(item, rules)
+                         for item in _scan_text(message, f"commit {short} message", rules)]
             parents = _git("rev-list", "--parents", "-n", "1", commit).split()[1:]
             base = parents[0] if parents else _git("hash-object", "-t", "tree", "/dev/null").strip()
             for sha, path in _raw_entries(base, commit):
-                findings += _scan_blob(sha, f"{path} @{short}")
-                data = _git_bytes("cat-file", "blob", sha)
-                findings += forbidden_strings.scan_text(data.decode("utf-8", "replace"), f"{path} @{short}", rules)
-                # Сжатое содержимое как текст не читается (V-1050): архивы раскрывает guard.
-                findings += forbidden_strings.scan_archive(data, path, rules)
+                findings += _scan_blob(sha, path, rules, f" @{short}")
     return findings
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--all-files", action="store_true", help="все отслеживаемые файлы")
     ap.add_argument("--staged", action="store_true", help="проиндексированные файлы (pre-commit)")
     ap.add_argument("--pre-push", action="store_true", help="публикуемые коммиты (pre-push)")
     ap.add_argument("--commit-msg", help="файл с сообщением коммита (commit-msg)")
@@ -184,13 +228,18 @@ def main() -> int:
     args = ap.parse_args()
 
     findings: list[str] = []
+    if args.all_files:
+        findings += _all_files()
     if args.staged:
         findings += _staged()
     if args.pre_push:
         findings += _pre_push()
     if args.commit_msg:
         with open(args.commit_msg, "rb") as fh:
-            findings += scan_text(fh.read().decode("utf-8", "replace"), "commit message")
+            rules = _forbidden_rules()
+            message = fh.read().decode("utf-8", "replace")
+            findings += [_safe_diagnostic(item, rules)
+                         for item in _scan_text(message, "commit message", rules)]
     for path in args.paths:
         with open(path, "rb") as fh:
             findings += scan_text(fh.read().decode("utf-8", "replace"), path)
@@ -211,7 +260,7 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.CalledProcessError, OSError, UnicodeError, RuntimeError):
         # Fail-closed: не смогли прочитать — не пропускаем.
-        print(f"secret_scan: git упал: {exc.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
+        print("secret_scan: cannot read repository, rules or input", file=sys.stderr)
         sys.exit(2)

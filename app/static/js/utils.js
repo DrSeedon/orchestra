@@ -118,11 +118,11 @@ const _PROVIDER_META = {
         historyProviders: ['anthropic'],
         windows: c => [['5h', c.five_hour, 300], ['7d', c.seven_day, 10080]],
     },
-    'corp-claude': {
-        title: 'Claude corp', usageTitle: 'Claude corp', compactTitle: 'Claude corp',
-        runtime: 'Claude · corp profile', provider: 'corp-claude', capacityKey: null,
-        windowAccent: 'var(--provider-corp-claude-soft)',
-        historyProviders: ['corp_claude'],
+    'isolated-claude': {
+        title: 'Claude Team', usageTitle: 'Claude Team', compactTitle: 'Claude Team',
+        runtime: 'Claude · isolated profile', provider: 'isolated-claude', capacityKey: null,
+        windowAccent: 'var(--provider-isolated-claude-soft)',
+        historyProviders: ['isolated_claude'],
         windows: c => [['5h', c.five_hour, 300], ['7d', c.seven_day, 10080]],
     },
     codex: {
@@ -149,10 +149,17 @@ const _PROVIDER_META = {
         windows: () => [],
     },
     hub: {
-        title: 'hub Hub', usageTitle: 'hub Hub',
+        title: 'Relay Hub', usageTitle: 'Relay Hub',
         runtime: 'Hub pool · workers', provider: 'hub', capacityKey: null,
         windowAccent: 'var(--provider-hub)',
         historyProviders: ['hub'],
+        windows: () => [],
+    },
+    opencode: {
+        title: 'OpenCode', usageTitle: 'OpenCode',
+        runtime: 'OpenCode CLI', provider: 'opencode', capacityKey: null,
+        windowAccent: 'var(--provider-opencode)',
+        historyProviders: ['opencode'],
         windows: () => [],
     },
     unknown: {
