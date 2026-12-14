@@ -594,11 +594,11 @@ def test_minimap_pill_fit_and_fast_smooth_scroll(dashboard_browser: Browser):  #
 
 
 def test_fast_idle_to_idle_reply_and_child_running_unread_white_highlight(dashboard_browser: Browser):  # noqa: F811
-    """Owner bugfix (09.12):
-    1. Fast reply between polls (`idle -> idle` with `last_assistant_log_id` or `total_turns` advancing,
+    """Owner bugfix (09.12, refined 14.12 V-1520):
+    1. Fast reply between polls (`idle -> idle` with `last_assistant_log_id` advancing,
        even if `last_turn_ts` is unchanged) immediately turns the orchestrator bright white + green check.
-    2. An orchestrator that finished replying (`status='idle'`) lights up bright white + green check
-       even while a background child worker is still running (`any_running=True`).
+    2. An orchestrator that finished replying (`status='idle'`, new `last_assistant_log_id`) lights up
+       bright white + green check even while a background child worker is still running (`any_running=True`).
     3. An orchestrator that is itself `running` (`status='running'`) stays muted gray + spinner.
     4. Clicking the unread tab marks it seen (persists `lastAssistantLogId`/`totalTurns` in localStorage)
        and turns it muted gray again (including across F5 reload).
@@ -624,14 +624,15 @@ def test_fast_idle_to_idle_reply_and_child_running_unread_white_highlight(dashbo
         )
 
         # 1. Fast idle->idle turn on VPN (status stays 'idle', last_turn_ts unchanged, ONLY last_assistant_log_id advances)
-        #    AND fast idle->idle turn on katya via total_turns advancing while a child worker is running (any_running=True)!
+        #    AND fast idle->idle reply on katya while a child worker is running (any_running=True)!
         #    AND seedon stays status='running' even with newer last_assistant_log_id -> must STAY muted gray!
         next_orchs = [dict(o) for o in base_orchs]
         for o in next_orchs:
             if o["name"] == "VPN-orchestrator":
                 o["last_assistant_log_id"] = 505  # bumped, status stayed 'idle', last_turn_ts unchanged
             elif o["name"] == "katya-work-orchestrator":
-                o["total_turns"] = 4  # bumped, status stayed 'idle', child worker still running
+                o["last_assistant_log_id"] = 520  # real visible reply while child worker still running
+                o["total_turns"] = 4
                 o["any_running"] = True
             elif o["name"] == "seedon-orchestrator":
                 o["status"] = "running"

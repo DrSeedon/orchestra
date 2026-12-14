@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** sidebar orchestrator tabs falsely turning unread (bright white/bold) on
+  service/background events (`tool`, `tool_result`, `thinking`, `status`, `turn_end`)
+  or trailing server `last_log_id` without a genuinely new visible assistant reply, and
+  fixed mid-turn steer/queued user bubbles and notices jumping above the live streaming
+  response bubble instead of staying in chronological order (V-1520).
 - **Fixed** large dashboard uploads using memory proportional to file size.
   Oversized files now show the size limit without retrying. Removing a failed
   attachment, sending a message or switching chats clears its error (V-1512).

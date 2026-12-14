@@ -307,11 +307,8 @@ function _mountPendingSendBubble(item) {
     const wasAtBottom = _chatIsCurrentlyAtBottom(chat);
     const el = item.node || _buildPendingSendBubble(item);
     if (el.parentNode !== chat) {
-        if (streamBubble && streamBubble.parentNode === chat) {
-            chat.insertBefore(el, streamBubble);
-        } else {
-            chat.appendChild(el);
-        }
+        _sealLiveStreamForChronologicalEntry(chat);
+        chat.appendChild(el);
     } else {
         _updatePendingSendBubble(item);
     }
@@ -791,13 +788,10 @@ function showPendingBubble() {
     if (!chat) return;
     const wasAtBottom = _chatIsCurrentlyAtBottom(chat);
     if (!pendingBubble) {
+        _sealLiveStreamForChronologicalEntry(chat);
         pendingBubble = document.createElement('div');
         pendingBubble.className = 'chat-user ml-16 px-3 py-2 rounded-lg text-sm break-words';
-        if (streamBubble && streamBubble.parentNode === chat) {
-            chat.insertBefore(pendingBubble, streamBubble);
-        } else {
-            chat.appendChild(pendingBubble);
-        }
+        chat.appendChild(pendingBubble);
     }
     pendingBubble.textContent = pendingUserMsgs.join('\n');
     const oldRing = pendingBubble.querySelector('.debounce-ring');
@@ -2497,6 +2491,7 @@ let _streamDeferredFinal = null;
 // a second identical `text` must not paint a second bubble.
 let _lastFinalizedStreamText = '';
 let _lastFinalizedStreamHasLogId = false;
+let _sealedStreamFragments = [];
 let _renderedLogIds = new Set();
 let _streamPacer = new LivePacer();  // paces bursty upstream text (live-activity.js)
 const _RICH_BADGES = {
@@ -2842,6 +2837,37 @@ function _streamFlush() {
         streamPending = '';
     }
     _streamPacer.flush();
+}
+
+function _sealLiveStreamForChronologicalEntry(chat) {
+    const targetChat = chat || (typeof _chatRoot === 'function' ? _chatRoot() : $('#chat'));
+    if (targetChat && typeof _sealPrecedingLiveAcpSegments === 'function') {
+        _sealPrecedingLiveAcpSegments(targetChat, '');
+    }
+    if (!streamBubble) return;
+    if (targetChat && streamBubble.parentNode !== targetChat) return;
+    _streamFlush();
+    const text = streamContent || '';
+    const hasContent = Boolean(text.trim()) || Boolean(
+        streamBubble.textContent && streamBubble.textContent.replace(/▍/g, '').trim()
+    );
+    const bubble = streamBubble;
+    streamBubble = null;
+    streamContent = '';
+    streamPending = '';
+    _streamDeferredFinal = null;
+    if (!hasContent) {
+        bubble.remove();
+        return;
+    }
+    bubble.classList.remove('streaming');
+    const oldCur = bubble.querySelector('.typing-cursor');
+    if (oldCur) oldCur.remove();
+    bubble.innerHTML = renderRichMarkdown(text);
+    bubble.dataset.chatTimelineType = 'text';
+    _sealedStreamFragments.push({ node: bubble, text });
+    if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
+    if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
 }
 
 function _renderJsonGrid(obj, container, maxDepth, options) {
@@ -3482,6 +3508,7 @@ function _resetChatFrameState() {
     _streamDeferredFinal = null;
     _lastFinalizedStreamText = '';
     _lastFinalizedStreamHasLogId = false;
+    _sealedStreamFragments = [];
     if (typeof _renderedLogIds !== 'undefined') _renderedLogIds.clear();
     if (typeof _acpSegments !== 'undefined') _acpSegments.clear();
     if (typeof _pendingAcpToolInputs !== 'undefined') _pendingAcpToolInputs.clear();
@@ -4671,7 +4698,7 @@ function _bumpStatusBadgeCount(badge, ts, isPrependJoin) {
     }
 }
 
-function _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat) {
+function _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat, insertOptions) {
     const dedupeKey = `${badge.className}|${badge.textContent}`;
     const targetChat = chat || (typeof document !== 'undefined' ? document.getElementById('chat') : null);
     const adjacent = _findAdjacentStatusBadge(targetChat, anchor, dedupeKey);
@@ -4682,7 +4709,7 @@ function _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat) {
     badge.dataset.statusKey = dedupeKey;
     badge.dataset.statusCount = '1';
     addTimestamp(badge, ts);
-    insertAndFollow(badge);
+    insertAndFollow(badge, null, insertOptions);
 }
 
 function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload, chat) {
@@ -4690,18 +4717,23 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload,
     if (payload?.status_hidden === true) return true;
     if (/^(?:compact started \(context |compact done:|agentic compact )/i.test(content || '')) return true;
     // A status row may beat the authoritative `text` row through async logging.
-    // Never finalize streamBubble here or the later text becomes a duplicate answer.
+    // Never finalize streamBubble on turn-end status or the later text becomes a duplicate answer.
     if (content?.startsWith('precompact timer')) return true;
     if (/^codex hook .+: (?:running|started|completed)(?: · \d+ms)?$/i.test(content || '')) return true;
     if (/^codex mcp .+: (?:starting|ready)$/i.test(content || '')) return true;
     if (/^compact started \(native Codex,/i.test(content || '')) return true;
+    const liveStatus = !anchor && !(typeof _replayingHistory !== 'undefined' && _replayingHistory);
+    if (liveStatus && /message accepted|queued until|steered into/i.test(content || '')) {
+        _sealLiveStreamForChronologicalEntry(chat);
+    }
+    const statusInsertOpts = liveStatus ? { live: true } : null;
 
     if (/^grok mcp ready\b/i.test(content || '')) {
         const badge = document.createElement('div');
         badge.className = 'text-center text-xs py-1 text-emerald-400 italic';
         badge.dataset.i18nSkip = '1';  // строка приходит готовой с сервера
         badge.textContent = `🔌 ${content}`;
-        _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat);
+        _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat, statusInsertOpts);
         return true;
     }
 
@@ -4750,7 +4782,7 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload,
         badge.dataset.i18nSkip = '1';  // строка приходит готовой с сервера
         badge.textContent = `⚡ ${content}`;
     }
-    _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat);
+    _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat, statusInsertOpts);
     return true;
 }
 
@@ -9487,6 +9519,59 @@ function addChatEntry(type, content, ts, anchor, payload) {
         const textAnchor = (streamBubble && streamBubble.parentNode === chat) ? streamBubble : anchor;
         _removeCodexThinkingLive('reasoning', '', textAnchor);
         _t3SealPrecedingGroup(chat, textAnchor, ts);
+        const activeSealed = _sealedStreamFragments.filter(f => f?.node?.isConnected);
+        if (activeSealed.length) {
+            const textStr = String(content || '');
+            const lastSealed = activeSealed[activeSealed.length - 1];
+            const combinedPrefix = activeSealed.map(f => f.text || '').join('');
+            const finishSealedMeta = (list) => {
+                for (const frag of list) {
+                    addCopyBtn(frag.node, frag.text || '');
+                    addTimestamp(frag.node, ts);
+                    frag.node.dataset.chatTimelineType = 'text';
+                }
+            };
+            if (!streamBubble && textStr.trim() && textStr.trim() === (lastSealed.text || '').trim()) {
+                finishSealedMeta(activeSealed.slice(0, -1));
+                lastSealed.node.classList.remove('streaming');
+                lastSealed.node.innerHTML = renderRichMarkdown(textStr);
+                _stampChatLogNode(lastSealed.node, payload);
+                addCopyBtn(lastSealed.node, textStr);
+                addTimestamp(lastSealed.node, ts);
+                lastSealed.node.dataset.chatTimelineType = 'text';
+                _sealedStreamFragments = [];
+                if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
+                if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
+                _scheduleChatReadCapture();
+                if (typeof _syncChatJumpButton === 'function') _syncChatJumpButton();
+                return;
+            }
+            if (combinedPrefix && textStr.startsWith(combinedPrefix)) {
+                const remainder = textStr.slice(combinedPrefix.length);
+                finishSealedMeta(activeSealed);
+                _sealedStreamFragments = [];
+                if (!remainder.trim()) {
+                    if (streamBubble) {
+                        _streamFlush();
+                        streamBubble.remove();
+                        streamBubble = null;
+                        streamContent = '';
+                        streamPending = '';
+                        _streamDeferredFinal = null;
+                    }
+                    _stampChatLogNode(lastSealed.node, payload);
+                    if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
+                    if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
+                    _scheduleChatReadCapture();
+                    if (typeof _syncChatJumpButton === 'function') _syncChatJumpButton();
+                    return;
+                }
+                content = remainder.trimStart();
+            } else {
+                finishSealedMeta(activeSealed);
+                _sealedStreamFragments = [];
+            }
+        }
         if (streamBubble) {
             _lastFinalizedStreamHasLogId = Boolean(payload && payload.id != null);
             _stampChatLogNode(streamBubble, payload);
@@ -9590,7 +9675,12 @@ function addChatEntry(type, content, ts, anchor, payload) {
 
     const platformNotice = renderSystemChatEntry(type, content, ts);
     if (platformNotice) {
-        _insert(platformNotice);
+        if (!replayingHistory && !anchor) {
+            _sealLiveStreamForChronologicalEntry(chat);
+            _insert(platformNotice, { live: true });
+        } else {
+            _insert(platformNotice);
+        }
         return;
     }
 
@@ -9619,8 +9709,13 @@ function addChatEntry(type, content, ts, anchor, payload) {
         type === 'error' ? 'text-red-400 text-xs' :
         'chat-bot markdown-body'
     }`;
+    let _entryInsertOpts = _toolInsertOpts;
     if (type === 'user_message') {
-        _t3SealPrecedingGroup(chat, anchor, ts);
+        if (!replayingHistory && !anchor) {
+            _sealLiveStreamForChronologicalEntry(chat);
+            _entryInsertOpts = { live: true };
+        }
+        _t3SealPrecedingGroup(chat, anchor, ts, _entryInsertOpts);
         const allowedOrigins = new Set([
             'user', 'agent', 'background_task', 'platform', 'system', 'unknown',
         ]);
@@ -9847,5 +9942,5 @@ function addChatEntry(type, content, ts, anchor, payload) {
         _trimChatNodes(chat);
         if (type === 'tool' && div.dataset.lastTool) liveStartToolClock(div, div.dataset.toolRawName, content, ts);
         if (type === 'tool') _adoptOrphanResults(chat, div);
-    }, _toolInsertOpts);
+    }, _entryInsertOpts);
 }
