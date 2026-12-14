@@ -164,6 +164,10 @@ class LiveBroker:
         self._accum.pop(session_id, None)
         self._accum_ids.pop(session_id,None)
 
+    def reopen(self) -> None:
+        """Accept new SSE subscribers again (e.g. after an aborted restart)."""
+        self._closing = False
+
     def close_subscribers(self) -> None:
         """Ask all current SSE generators to finish before graceful shutdown."""
         self._closing = True

@@ -5024,6 +5024,8 @@ async def _abort_restart(reason: str) -> None:
         raise
     manager.end_drain()
     app_main.open_mutating_admission()
+    from app.live_broker import broker
+    broker.reopen()
     global _pending_restart_wake_id
     if _pending_restart_wake_id:
         from app.db import clear_restart_orchestra_wake

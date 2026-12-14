@@ -237,6 +237,16 @@ def _isolate_project_catalog(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _reset_live_broker():
+    """Tests exercising restart shutdown must not leave the global SSE broker closed."""
+    from app.live_broker import broker
+
+    broker.reopen()
+    yield
+    broker.reopen()
+
+
+@pytest.fixture(autouse=True)
 def _forbid_restart_guard_on_test_runner(monkeypatch):
     """Настоящий страж рестарта, взведённый на pid самого pytest, убивает весь прогон.
 
