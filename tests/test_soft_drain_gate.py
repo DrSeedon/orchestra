@@ -341,6 +341,7 @@ async def test_soft_drain_parks_every_ingress_with_zero_new_starts_and_resumes_a
         idle_session.name,
         str(tmp_path),
         "timer ping during drain",
+        idempotency_key="drain-ping",
         kind="follow_up",
         due_at=datetime.now(timezone.utc).timestamp() - 5,
     )

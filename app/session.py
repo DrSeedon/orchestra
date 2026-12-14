@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app import agentic_compact, db, temp_rules
+from app import agentic_compact, db, temp_rules, timers
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
@@ -2036,6 +2036,10 @@ class AgentSession:
                 and (self._compacting or self.status == AgentStatus.RUNNING)
             ):
                 raise RuntimeError("initial delivery requires an idle session")
+            # Durable receipts and queued messages cancel on first insertion.
+            if (delivery is None and retry_generation is None and chat_text != ""
+                    and timers.is_owner_reply(provenance)):
+                await db.run_write(timers.cancel_for_owner_reply, self.name, self.scope)
             # Both failure classes share the logical request: alternating upstream
             # errors must not replenish each other's retry budget.
             if provenance.subtype not in {"rate_limit_retry", "server_error_retry", "runtime_reconnect"}:

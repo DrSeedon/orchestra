@@ -106,6 +106,7 @@ def _retired_tool_message(name: str) -> str:
     return f"Tool {name!r} was retired (2026-12-12); no action needed."
 
 
+_TIMER_TOOLS = frozenset({"set_timer", "list_timers", "cancel_timer"})
 EAGER_ORCHESTRA_TOOLS = frozenset({
     "send_message", "search_logs", "bg_create", "bg_list", "bg_cancel",
     "worker_wip", "get_log_context", "list_agents",
@@ -113,7 +114,7 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
     "task_create", "task_update", "task_get",
     "spawn_worker", "merge_worker", "kill_worker",
     "skill_get",
-}) | _META_ORCHESTRA_TOOLS
+}) | _META_ORCHESTRA_TOOLS | _TIMER_TOOLS
 
 
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
@@ -308,8 +309,11 @@ class OrchestraMCP(FastMCP):
         if ROLE in NARROW_TOOL_ROLES or os.environ.get("ORCHESTRA_MCP_COMPACT", "1") != "1":
             return [tool for tool in tools if tool.name in offered]
 
-        deferred = sorted(offered - EAGER_ORCHESTRA_TOOLS - set(DISABLED_TOOLS))
-        visible = offered & EAGER_ORCHESTRA_TOOLS
+        eager = EAGER_ORCHESTRA_TOOLS
+        if ROLE not in _ORCH_ROLES:
+            eager -= _TIMER_TOOLS
+        deferred = sorted(offered - eager - set(DISABLED_TOOLS))
+        visible = offered & eager
         descriptions = {}
         if deferred:
             visible |= _META_ORCHESTRA_TOOLS
@@ -318,11 +322,20 @@ class OrchestraMCP(FastMCP):
                 "orchestra_tool_call": "Call deferred Orchestra tool (use orchestra_tool_describe for schema). "
                                        "Deferred: " + ", ".join(deferred) + ".",
             }
-        return [
-            tool.model_copy(update={"description": descriptions[tool.name]})
-            if tool.name in descriptions else tool
-            for tool in tools if tool.name in visible
-        ]
+        compact = []
+        for tool in tools:
+            if tool.name not in visible:
+                continue
+            if tool.name in descriptions:
+                tool = tool.model_copy(update={"description": descriptions[tool.name]})
+            if tool.name in _TIMER_TOOLS:
+                # Omit generated labels in the 16 KB compact catalog. Keep
+                # every argument, type, default and validation constraint.
+                tool = tool.model_copy(deep=True)
+                for prop in tool.inputSchema.get("properties", {}).values():
+                    prop.pop("title", None)
+            compact.append(tool)
+        return compact
 
     async def list_resources(self):
         resources = await super().list_resources()
@@ -4233,18 +4246,21 @@ async def bg_cancel(job_id: str) -> str:
 
 
 @mcp.tool()
-async def set_timer(body: str, kind: str = "follow_up", delay_seconds: float | None = None,
+async def set_timer(body: str, idempotency_key: str, kind: str = "follow_up", delay_seconds: float | None = None,
                     due_at: str | float | None = None, interval_seconds: float | None = None,
                     cron_expr: str = "", timezone_name: str = "UTC", max_fires: int | None = None,
                     cancel_on_sender: str = "", cancel_on_scope: str = "",
-                    idempotency_key: str = "") -> dict:
-    """Schedule a durable alarm or recurring wake. End your turn; no live process is needed."""
+                    cancel_on_owner_reply: bool = False) -> dict:
+    """Durable follow_up (max 8 active). Only *-cron on local luna can schedule."""
+    idempotency_key = idempotency_key.strip()
+    if not idempotency_key:
+        raise ApiToolError(code="invalid_argument", message="idempotency_key must be non-empty")
     return await _api("POST","/api/timers",json={
         "recipient":WORKER_NAME,"scope":SCOPE,"body":body,"kind":kind,
         "delay_seconds":delay_seconds,"due_at":due_at,"interval_seconds":interval_seconds,
         "cron_expr":cron_expr,"timezone_name":timezone_name,"max_fires":max_fires,
         "cancel_on_sender":cancel_on_sender,"cancel_on_scope":cancel_on_scope,
-        "idempotency_key":idempotency_key})
+        "cancel_on_owner_reply":cancel_on_owner_reply,"idempotency_key":idempotency_key})
 
 
 @mcp.tool()

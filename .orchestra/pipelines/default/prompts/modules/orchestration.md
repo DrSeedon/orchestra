@@ -36,6 +36,12 @@ Orchestrators report to the user; sub-orchestrators report to their parent. Use 
 - **`bg_create` & `bg_cancel`**: write self-contained wakeup `message` text explaining *why* the job fires for a future compacted session, and call `bg_cancel` as soon as a recurring job's purpose ends.
 </worker-management>
 
+## Self-Timer Contract (owner decision, 2026-12-14)
+- When you promise a timed check, deadline or cohort follow-up, call `set_timer` immediately in the same turn. Verify the receipt and end the turn.
+- Never set timers to poll workers, `WAITING_QUOTA`, `bg_jobs` or `merge_worker`. They wake you automatically.
+- Use a non-empty `idempotency_key` per commitment and reuse it on retries. Set `cancel_on_owner_reply=true` when waiting for the owner. Keep ≤8 active `follow_up` timers per session. Only `*-cron` on local `luna` may use `kind="schedule"`.
+- Make the `body` survive compaction by including context, a NO-OP exit condition, the concrete action and the artifact path. Inspect with `list_timers` and retire obsolete alarms with `cancel_timer`.
+
 <task-workflow>
 ## Branch integration & conflict recovery
 Inspect `git diff main...<branch>` (or Hub imported diffs) and test evidence before `merge_worker`. After squash merges, recover diverged branches by cherry-picking/applying only new commits onto a fresh branch from `main` rather than rebasing old squashed history.

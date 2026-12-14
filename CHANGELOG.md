@@ -14,6 +14,7 @@
   a programmatic acceptance check and verified weekly Pro usage below 70%.
   A restart-safe deadline stops the worker after 10 minutes to 6 hours
   (2 hours by default), preserves Git work and alerts the parent.
+- **Changed** durable reminders now require an idempotency key, support cancellation on owner reply and allow eight active follow-ups per session. Orchestrators get direct timer tools. Recurring timers require local Luna cron sessions, and Antigravity native scheduling is disabled (V-1511).
 
 - **Fixed** web shutdown cancelling runner-hosted Codex turns before the next
   web process could reattach to them (V-1506).

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 from app import timers
-from app.routes.always_on import address, owned, validated
+from app.routes.always_on import address, owned
 
 router = APIRouter(prefix="/api/timers",tags=["timers"])
 
@@ -19,13 +19,19 @@ class TimerCreate(BaseModel):
     max_fires: int | None = None
     cancel_on_sender: str = ""
     cancel_on_scope: str = ""
-    idempotency_key: str | None = None
+    cancel_on_owner_reply: bool = False
+    idempotency_key: str
 
 
 @router.post("")
 def create(req: TimerCreate,request: Request):
     address(request,req.recipient,req.scope)
-    return validated(lambda: timers.set_timer(**req.model_dump()))
+    try:
+        return timers.set_timer(**req.model_dump())
+    except timers.TimerPolicyError as error:
+        raise HTTPException(400, str(error)) from error
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(422, str(error)) from error
 
 
 @router.get("")

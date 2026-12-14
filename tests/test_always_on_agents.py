@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -30,6 +31,7 @@ def event(body="body",**kwargs):
 
 
 def timer(**kwargs):
+    kwargs.setdefault("idempotency_key", uuid4().hex)
     return timers.set_timer("worker","/scope","alarm",**kwargs)
 
 
@@ -179,14 +181,18 @@ async def test_timer_transaction_rolls_back_when_event_cannot_persist(store,monk
 
 @pytest.mark.asyncio
 async def test_interval_downtime_skips_missed_slots_and_max_fires(store):
-    row=timer(kind="schedule",interval_seconds=10,max_fires=2)
+    from app.session import AgentSession
+    cron = AgentSession(id="cron", name="worker-cron", scope="/scope", cwd="/scope", model="gpt-6-luna")
+    db.save_session(cron._to_db_dict())
+    row=timers.set_timer(cron.name, cron.scope, "alarm", idempotency_key="interval",
+                         kind="schedule", interval_seconds=10, max_fires=2)
     now=row["next_due_at"]+1000
     assert await timers.tick_timers(now=now) == 1
     current=timers.list_timers()[0]
     assert current["fire_count"] == 1 and now < current["next_due_at"] <= now+10
     assert await timers.tick_timers(now=current["next_due_at"]) == 1
     assert timers.list_timers()[0]["state"] == "completed"
-    assert len(mailbox.pending("worker","/scope")) == 2
+    assert len(mailbox.pending(cron.name,cron.scope)) == 2
 
 
 @pytest.mark.parametrize("sender_filter,scope_filter,sender,expected",[
@@ -408,7 +414,7 @@ def test_rest_round_trip_and_operator_approval_gate(store,monkeypatch):
     manager,_,_=fake_manager()
     monkeypatch.setattr(routes,"manager",manager)
     with client_for_routes() as client:
-        response=client.post("/api/timers",json={"recipient":"worker","scope":"/scope","body":"wake","delay_seconds":60})
+        response=client.post("/api/timers",json={"recipient":"worker","scope":"/scope","body":"wake","delay_seconds":60,"idempotency_key":"wake"})
         assert response.status_code == 200
         assert client.get("/api/timers").json()[0]["id"] == response.json()["id"]
         assert client.post(f"/api/timers/{response.json()['id']}/cancel").json()["cancelled"]
@@ -417,7 +423,7 @@ def test_rest_round_trip_and_operator_approval_gate(store,monkeypatch):
         assert client.post(f"/api/approvals/{approval_id}/resolve",json={"decision":"approved"},
                            headers={"x-orchestra-session-id":"agent"}).status_code == 403
         assert client.post(f"/api/approvals/{approval_id}/resolve",json={"decision":"approved"}).json()["state"] == "approved"
-        assert client.post("/api/timers",json={"recipient":"worker","scope":"/scope","body":"wake","delay_seconds":-1}).status_code == 422
+        assert client.post("/api/timers",json={"recipient":"worker","scope":"/scope","body":"wake","delay_seconds":-1,"idempotency_key":"invalid"}).status_code == 422
 
 
 def test_mcp_tools_and_read_only_profile():
@@ -511,7 +517,7 @@ async def test_stale_orphaned_waiting_head_is_rebuilt_without_new_input(stuck_db
 
 
 def test_direct_delivery_auto_cancels_follow_up_in_same_transaction(stuck_db):
-    row=timers.set_timer(TARGET,SCOPE,"follow up",delay_seconds=60,cancel_on_sender="sender-966")
+    row=timers.set_timer(TARGET,SCOPE,"follow up",delay_seconds=60,cancel_on_sender="sender-966",idempotency_key="sender-966")
     _insert("new-message",1,"QUEUED",age_s=0)
     current=next(r for r in timers.list_timers() if r["id"] == row["id"])
     assert current["state"] == "cancelled"
@@ -535,13 +541,13 @@ def test_rest_agent_resource_ownership_is_enforced(store,monkeypatch):
     monkeypatch.setattr(always_on.db,"get_session",lambda _:{"name":"worker","scope":"/scope"})
     monkeypatch.delenv("DASHBOARD_USER",raising=False)
     monkeypatch.delenv("DASHBOARD_PASSWORD",raising=False)
-    foreign=timers.set_timer("other","/scope","private",delay_seconds=5)
+    foreign=timers.set_timer("other","/scope","private",delay_seconds=5,idempotency_key="private")
     headers={"x-orchestra-session-id":"worker-id"}
     with client_for_routes() as client:
         assert client.get("/api/timers",headers=headers).json() == []
         assert client.post(f"/api/timers/{foreign['id']}/cancel",headers=headers).status_code == 403
         assert client.post("/api/timers",headers=headers,json={
-            "recipient":"other","scope":"/scope","body":"spoof","delay_seconds":5}).status_code == 403
+            "recipient":"other","scope":"/scope","body":"spoof","delay_seconds":5,"idempotency_key":"spoof"}).status_code == 403
 
 
 @pytest.mark.asyncio

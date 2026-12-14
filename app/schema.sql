@@ -794,10 +794,13 @@ CREATE TABLE IF NOT EXISTS timers (
  interval_seconds REAL, cron_expr TEXT NOT NULL DEFAULT '', timezone_name TEXT NOT NULL DEFAULT 'UTC',
  max_fires INTEGER, fire_count INTEGER NOT NULL DEFAULT 0,
  cancel_on_sender TEXT NOT NULL DEFAULT '', cancel_on_scope TEXT NOT NULL DEFAULT '',
+ cancel_on_owner_reply INTEGER NOT NULL DEFAULT 0,
  cancelled_reason TEXT NOT NULL DEFAULT '', idempotency_key TEXT,
  created_at REAL NOT NULL, updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_timers_due ON timers(state, next_due_at);
+CREATE INDEX IF NOT EXISTS idx_timers_active_session ON timers(recipient, scope, kind)
+ WHERE state='active';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_timers_idempotency ON timers(recipient, scope, idempotency_key)
  WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_idempotency ON mailbox(recipient, scope, idempotency_key)

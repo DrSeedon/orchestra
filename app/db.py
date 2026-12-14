@@ -420,6 +420,9 @@ def _ensure_always_on_schema(connection: sqlite3.Connection) -> None:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(mailbox)")}
     if "idempotency_key" not in columns:
         connection.execute("ALTER TABLE mailbox ADD COLUMN idempotency_key TEXT")
+    timer_columns = {row[1] for row in connection.execute("PRAGMA table_info(timers)")}
+    if timer_columns and "cancel_on_owner_reply" not in timer_columns:
+        connection.execute("ALTER TABLE timers ADD COLUMN cancel_on_owner_reply INTEGER NOT NULL DEFAULT 0")
     # The fresh schema owns the definitions. Execute complete statements separately
     # so this helper never commits the caller's transaction via executescript().
     schema = Path(__file__).with_name("schema.sql").read_text()

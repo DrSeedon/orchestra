@@ -528,6 +528,9 @@ async def accept_message_delivery(
                     now, now,
                 ),
             )
+            from app import timers
+            if not chat_logged and timers.is_owner_reply(provenance):
+                timers.cancel_for_owner_reply(target_name, target_scope, _connection=connection)
             inserted_row = connection.execute(
                 "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,)
             ).fetchone()

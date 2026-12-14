@@ -40,7 +40,7 @@ Before submitting it, record the current `MainPID` for comparison.
 ssh -o BatchMode=yes kesha@localhost 'nohup sh -c "sleep 5; sudo systemctl restart orchestra" >/tmp/orchestra-restart.log 2>&1 </dev/null &'
 ```
 
-After starting it, create a durable timer with `bg_create(type="timer", delay_seconds=10, message="Verify the authorized Orchestra restart")` and end the turn; do not sleep or poll. When the timer wakes the task, verify the service rather than treating the command submission as success:
+In the same turn, substitute the task ID and recorded PID in `set_timer(delay_seconds=10, idempotency_key="restart-<task>-<old-pid>", body="Authorized Orchestra restart from PID <old-pid>. NO-OP if already verified. Check service, PID and recovery. Record results in .orchestra/tasks/<task>/restart.md")`. Confirm the receipt and end the turn. On wake, verify the following checks.
 
 - `systemctl is-active orchestra` reports `active`; record `MainPID` and confirm it is a new process.
 - `curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/` returns `302`.

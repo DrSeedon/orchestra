@@ -134,6 +134,9 @@ async def test_mid_turn_steer_waits_open_tool_cancels_and_runs_same_session(monk
     from app import native_requests
     monkeypatch.setattr(native_requests, "profile_epoch", lambda _h: 1)
     owner = _FakeSteerOwner()
+    # Start with known counters so the cancelled step counts toward the turn.
+    # Missing counters would establish the baseline at its first snapshot (100/20).
+    owner.usage_totals["sid-1"] = {"input_tokens": 0, "output_tokens": 0}
     backend = _make_backend(owner)
 
     await backend.send(InjectedMessage("first step", USER, "ev1"))
@@ -402,12 +405,15 @@ async def test_real_timer_scheduler_wakes_acp_only_for_a_durable_one_shot():
     manager = SimpleNamespace(
         get_by_name=lambda *_: session, ensure_loaded_by_id=AsyncMock(return_value=session),
     )
-    recurring = timers.set_timer(
-        session.name, session.scope, "routine", kind="schedule", interval_seconds=60, due_at=1,
-    )
+    # Preserve the ACP recovery contract for schedules created before V-1511.
+    with db._conn() as c:
+        c.execute("""INSERT INTO timers (id,recipient,scope,body,kind,interval_seconds,
+                     next_due_at,created_at,updated_at)
+                     VALUES ('legacy',?,?,'routine','schedule',60,1,0,0)""", (session.name, session.scope))
+    recurring = timers.list_timers()[0]
     assert await timers.tick_timers(manager, now=2) == 1
     manager.ensure_loaded_by_id.assert_not_awaited()
-    timer = timers.set_timer(session.name, session.scope, "one shot", due_at=3)
+    timer = timers.set_timer(session.name, session.scope, "one shot", due_at=3, idempotency_key="one-shot")
     assert await timers.tick_timers(manager, now=4) == 1
     manager.ensure_loaded_by_id.assert_awaited_once_with(session.id)
     queued = session._turns._deliver_mailbox.await_args.args[0]

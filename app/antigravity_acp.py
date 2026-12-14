@@ -763,6 +763,15 @@ class AcpProfile:
 
     async def request(self, method, params, *, timeout=None, before_write=None, on_written=None,
                       prompt_deadline=None, steered=False):
+        if method in {"session/new", "session/load", "session/resume"}:
+            # ACP filters built-ins before tool dispatch, even with auto-approval.
+            # Reapply on resume to override pre-policy sidecar metadata.
+            meta = params.get("_meta") or {}
+            agy = meta.get("antigravity") or meta.get("agy") or {}
+            disabled = list(agy.get("disabledTools") or [])
+            if "schedule" not in disabled:
+                disabled.append("schedule")
+            params = {**params, "_meta": {**meta, "antigravity": {**agy, "disabledTools": disabled}}}
         self._next_id += 1
         request_id = self._next_id
         future = self.loop.create_future()

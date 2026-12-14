@@ -42,6 +42,9 @@ def enqueue_event(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (recipient, scope, sender, body, origin, origin_detail, time.time(), key),
         )
+        from app import timers
+        if timers.is_owner_reply(provenance):
+            timers.cancel_for_owner_reply(recipient, scope, _connection=connection)
         return {"id": int(cursor.lastrowid), "deduplicated": False}
 
 

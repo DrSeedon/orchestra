@@ -1,6 +1,7 @@
 """Durable native alarms and recurring schedules; no sleeping model process."""
 import math
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -8,6 +9,14 @@ from zoneinfo import ZoneInfo
 from app import db, mailbox
 from app.always_on import seconds, start_loop
 from app.events import MessageProvenance
+from app.models import LOCAL_LUNA_MODEL
+
+
+MAX_ACTIVE_FOLLOW_UPS = 8
+
+
+class TimerPolicyError(ValueError):
+    """The requested timer is outside the session's scheduling policy."""
 
 
 def _cron_fields(expression):
@@ -81,7 +90,11 @@ def _epoch(value):
 
 def set_timer(recipient, scope, body, *, kind="follow_up", delay_seconds=None,
               due_at=None, interval_seconds=None, cron_expr="", timezone_name="UTC",
-              max_fires=None, cancel_on_sender="", cancel_on_scope="", idempotency_key=None):
+              max_fires=None, cancel_on_sender="", cancel_on_scope="", cancel_on_owner_reply=False,
+              idempotency_key=None):
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise TimerPolicyError("idempotency_key must be a non-empty string")
+    idempotency_key = idempotency_key.strip()
     now = time.time()
     ZoneInfo(timezone_name)
     if kind not in {"follow_up", "schedule"}:
@@ -110,18 +123,33 @@ def set_timer(recipient, scope, body, *, kind="follow_up", delay_seconds=None,
         raise ValueError("follow_up requires delay_seconds or due_at")
     with db._conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        if idempotency_key:
-            row = c.execute("SELECT * FROM timers WHERE recipient=? AND scope=? AND idempotency_key=?",
-                            (recipient, scope, idempotency_key)).fetchone()
-            if row:
-                return dict(row)
+        if kind == "schedule" and not (
+            recipient.endswith("-cron") and c.execute(
+                "SELECT 1 FROM sessions WHERE name=? AND scope=? AND model=? AND status!='archived'",
+                (recipient, scope, LOCAL_LUNA_MODEL),
+            ).fetchone()
+        ):
+            raise TimerPolicyError(f"schedule requires a *-cron session on {LOCAL_LUNA_MODEL}")
+
+        # The key lookup, cap and insert share the write lock across concurrent callers.
+        row = c.execute("SELECT * FROM timers WHERE recipient=? AND scope=? AND idempotency_key=?",
+                        (recipient, scope, idempotency_key)).fetchone()
+        if row:
+            return dict(row)
+        if kind == "follow_up":
+            active = c.execute(
+                """SELECT count(*) FROM timers WHERE recipient=? AND scope=?
+                   AND kind='follow_up' AND state='active'""", (recipient, scope),
+            ).fetchone()[0]
+            if active >= MAX_ACTIVE_FOLLOW_UPS:
+                raise TimerPolicyError(f"Limit of {MAX_ACTIVE_FOLLOW_UPS} active follow_up timers per session")
         timer_id = uuid4().hex
         c.execute("""INSERT INTO timers
             (id,recipient,scope,body,kind,next_due_at,interval_seconds,cron_expr,timezone_name,
-             max_fires,cancel_on_sender,cancel_on_scope,idempotency_key,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             max_fires,cancel_on_sender,cancel_on_scope,cancel_on_owner_reply,idempotency_key,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (timer_id,recipient,scope,body,kind,due,interval_seconds,cron_expr,timezone_name,
-             max_fires,cancel_on_sender,cancel_on_scope,idempotency_key or None,now,now))
+             max_fires,cancel_on_sender,cancel_on_scope,cancel_on_owner_reply,idempotency_key,now,now))
         return dict(c.execute("SELECT * FROM timers WHERE id=?", (timer_id,)).fetchone())
 
 
@@ -136,6 +164,32 @@ def cancel_timer(timer_id, reason="cancelled_by_agent"):
     with db._conn() as c:
         return c.execute("UPDATE timers SET state='cancelled',cancelled_reason=?,updated_at=? WHERE id=? AND state='active'",
                          (reason,time.time(),timer_id)).rowcount == 1
+
+
+def is_owner_reply(provenance: MessageProvenance) -> bool:
+    # Channel labels alone do not authenticate an owner. Kesha and bridge
+    # handoffs have user origin but are not owner replies.
+    return provenance.origin == "user" and provenance.subtype in {
+        "", "dashboard", "dashboard_voice", "http_send", "direct_message",
+        "telegram", "telegram_fallback", "tg_restart_inbox", "telegram_project_owner",
+    }
+
+
+def cancel_for_owner_reply(recipient, scope, *, _connection=None):
+    """Cancel only at first acceptance, never on a mailbox or receipt replay."""
+    with (nullcontext(_connection) if _connection is not None else db._conn()) as c:
+        # A standalone session can receive messages before storage is initialized.
+        where = "recipient=? AND scope=? AND state='active' AND cancel_on_owner_reply=1"
+        if _connection is None:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timers'").fetchone():
+                return 0
+            # Avoid competing for the writer lock on ordinary owner messages.
+            if not c.execute(f"SELECT 1 FROM timers WHERE {where} LIMIT 1", (recipient, scope)).fetchone():
+                return 0
+        return c.execute(
+            f"""UPDATE timers SET state='cancelled', cancelled_reason='cancelled_by_owner_reply',
+                updated_at=? WHERE {where}""", (time.time(), recipient, scope),
+        ).rowcount
 
 
 def _fire_due(now):

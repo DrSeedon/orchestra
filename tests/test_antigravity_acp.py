@@ -460,7 +460,11 @@ async def test_recurring_timer_keeps_mailbox_durable_without_loading_consumer(st
     db.init_db()
     session = SimpleNamespace(id="offline", model="antigravity/gemini-4-carbon-medium", status=AgentStatus.IDLE)
     manager = SimpleNamespace(get_by_name=lambda *args: session, ensure_loaded_by_id=AsyncMock())
-    timers.set_timer("offline", "/scope", "alarm", kind="schedule", interval_seconds=60, due_at=1)
+    # An existing schedule from before the Luna-only creation policy.
+    with db._conn() as c:
+        c.execute("""INSERT INTO timers (id,recipient,scope,body,kind,interval_seconds,
+                     next_due_at,created_at,updated_at)
+                     VALUES ('legacy','offline','/scope','alarm','schedule',60,1,0,0)""")
     assert await timers.tick_timers(manager, now=2) == 1
     assert len(mailbox.pending("offline", "/scope")) == 1
     manager.ensure_loaded_by_id.assert_not_awaited()
@@ -1022,3 +1026,15 @@ async def test_direct_mcp_registration_survives_native_process_restart(stand, mo
     assert len(token) == 64
     # The mux and direct paths both load the native credential from its binding.
     assert acp_mux.acp_mcp_credential(restarted._owner, sid, first.app_session_id).token == token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,resume", [("worker", None), ("orchestrator", "existing-session")])
+async def test_native_schedule_excluded_before_auto_approval(stand, monkeypatch, role, resume):
+    monkeypatch.setenv("ANTIGRAVITY_AUTO_APPROVE", "1")
+    backend = stand.backend(role=role, resume=resume)
+    assert end(await turn(backend, "check tools")).metadata["ok"]
+    method = "session/resume" if resume else "session/new"
+    params = next(row["params"] for row in stand.trace() if row["method"] == method)
+    assert params["_meta"]["antigravity"]["disabledTools"] == ["schedule"]
+    assert params["mcpServers"]
