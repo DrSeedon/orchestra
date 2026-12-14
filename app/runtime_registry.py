@@ -271,6 +271,7 @@ def _claude_factory(context: BackendBuildContext) -> BackendLike:
 
 def _codex_factory(context: BackendBuildContext) -> BackendLike:
     from app.backend_codex import CodexBackend
+    from app.models import account_underlying_model, provider_account_for_model
     from app.pipeline import default_codex_effort
     from app.pipeline import get_role
     from app.prompting import build_codex_skills_index
@@ -319,15 +320,18 @@ def _codex_factory(context: BackendBuildContext) -> BackendLike:
         for config in context.mcp_servers.values()
         for key, value in config.get("env", {}).items()
     }
+    account_id = provider_account_for_model(context.model)
+    model = account_underlying_model(context.model) if account_id else context.model
     return CodexBackend(
-        model=context.model,
+        model=model,
+        account_id=account_id,
         cwd=context.cwd,
         system_prompt=system_prompt,
         resume_thread_id=context.resume_session_id,
         mcp_env=mcp_env,
         mcp_servers=servers,
         reasoning_effort=context.effort or default_codex_effort(
-            context.model, role=context.role, is_orchestrator=context.is_orchestrator),
+            model, role=context.role, is_orchestrator=context.is_orchestrator),
         is_orchestrator=context.is_orchestrator,
         history_import=context.history_import,
         validation_profile=context.validation_profile,

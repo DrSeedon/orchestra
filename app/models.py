@@ -12,7 +12,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -1317,7 +1317,7 @@ def write_account_spawner_latch(account_id: str, provider: str, disabled: bool) 
     os.chmod(path.parent, 0o700)
     if path.is_symlink():
         raise ValueError("account spawner latch must not be a symlink")
-    items = sorted({provider, "antigravity"} if disabled else set())
+    items = [provider] if disabled else []
     _atomic_write_json(path, {DISABLED_PROVIDERS_KV_KEY: items})
     return path
 
@@ -1384,6 +1384,13 @@ def get_model_flags(model_id: str, *, scope: str | None = None) -> dict[str, boo
     route turns both levels off for that scope; without it nothing changes.
     """
     flags = _model_flags(model_id)
+    spec = MODEL_SPECS.get(model_id)
+    if scope and spec and spec.provider_account and spec.runtime == "codex":
+        from app.provider_accounts import account_scope_allowed, get_provider_account
+
+        account = get_provider_account(spec.provider_account)
+        if account is None or not account_scope_allowed(account, scope):
+            return {"dashboard": False, "agents": False}
     if scope and (flags["dashboard"] or flags["agents"]) and scope_policy_refusal(model_id, scope):
         return {"dashboard": False, "agents": False}
     return flags
@@ -1528,6 +1535,10 @@ def ensure_project_model_allowed(model: str, scope: str) -> None:
     every spawn, model change and turn re-checks fail-closed."""
     _ensure_model_not_retired(model)
     enforce_scope_policy(model, scope)
+    normalized = model.lower().strip()
+    spec = MODEL_SPECS.get(ALIASES.get(normalized, normalized))
+    if spec and spec.provider_account and spec.runtime == "codex":
+        ensure_provider_account_admitted(spec, surface="project", scope=scope)
 
 
 def ensure_hub_orchestrator_allowed(
@@ -1757,7 +1768,8 @@ def ensure_provider_account_admitted(spec: ModelSpec, *, surface: str, scope: st
             f"model {spec.id!r} belongs to isolated provider account {account_id!r}, "
             "which is not configured or failed validation"
         )
-    if not account.runtime_supported or account.provider != spec.runtime:
+    if (not account.runtime_supported or account.provider != spec.runtime
+            or not account.model_for_underlying(spec.underlying_model or "")):
         raise ValueError(
             f"isolated provider account {account_id!r} ({account.provider}) cannot run model {spec.id!r}"
         )
@@ -2030,7 +2042,7 @@ reload_claude_profile_models()
 
 
 # ── Isolated provider accounts (config-driven, app/provider_accounts.py) ───────
-# Non-Claude accounts (Antigravity today) registered like Claude profiles: outside
+# Non-Claude accounts registered like Claude profiles: outside
 # SELECTABLE_MODEL_SPECS, canonical id `<account_id>/<underlying>`, aliases
 # `<account_id>` → default model and `<account_id>-<suffix>`.
 PROVIDER_ACCOUNT_MODEL_SPECS: tuple[ModelSpec, ...] = ()
@@ -2076,8 +2088,7 @@ def _register_provider_account_specs() -> None:
 def reload_provider_account_models() -> dict:
     """(Re)load non-Claude accounts from `data/provider_accounts.json`; sanitized summary.
 
-    Claude accounts register through `reload_claude_profile_models()`. Codex accounts
-    are validated but register nothing until a Codex runtime path exists. Unknown
+    Claude accounts register through `reload_claude_profile_models()`. Unknown
     models, invalid accounts and registry collisions are skipped (fail-closed).
     """
     global PROVIDER_ACCOUNT_MODEL_SPECS, _PROVIDER_ACCOUNT_ALIASES, PROVIDER_ACCOUNT_LOAD_ERRORS
@@ -2104,11 +2115,25 @@ def reload_provider_account_models() -> dict:
     aliases: dict[str, str] = {}
     for account_id in sorted(accounts):
         account = accounts[account_id]
-        if account.provider != "antigravity":
+        if account.provider == "claude" or not account.runtime_supported:
             continue
         specs: list[ModelSpec] = []
         problems: list[str] = []
         for model in account.models:
+            if account.provider == "codex":
+                base = next((s for s in SELECTABLE_MODEL_SPECS
+                             if s.runtime == "codex" and s.id == model.underlying), None)
+                if base is None:
+                    problems.append(f"unknown or retired Codex model {model.underlying!r}")
+                    continue
+                label = model.name if model.name != model.underlying else base.name
+                specs.append(replace(
+                    base, id=f"{account_id}/{model.underlying}", provider="codex",
+                    name=f"{account.display_name} · {label}", provider_account=account_id,
+                    underlying_model=model.underlying, default_dashboard=account.allow_dashboard,
+                    default_agents=account.allow_agents,
+                ))
+                continue
             base = _base_antigravity_spec(model.underlying)
             if base is None:
                 problems.append(f"unknown or retired Antigravity model {model.underlying!r}")
@@ -2118,6 +2143,8 @@ def reload_provider_account_models() -> dict:
                            for model in account.models}
         account_aliases[account_id] = f"{account_id}/{account.default_model}"
         problems.extend(_account_registry_conflicts(account_id, specs, account_aliases))
+        for alias in sorted(account_aliases.keys() & aliases.keys()):
+            problems.append(f"alias {alias!r} already in use")
         if problems:
             message = f"account {account_id}: " + "; ".join(problems)
             logger.error("Isolated provider account not registered: %s", message)
@@ -2212,6 +2239,7 @@ def validate_model_registry() -> None:
         elif (
             spec.runtime in PROVIDER_METADATA
             and spec.provider not in PROVIDER_METADATA[spec.runtime].model_providers
+            and not (spec.provider_account and spec.runtime == spec.provider == "codex")
         ):
             errors.append(
                 f"{model_id}: provider '{spec.provider}' is not registered for "
@@ -2229,7 +2257,10 @@ def validate_model_registry() -> None:
             if spec.provider_account not in (None, spec.claude_profile):
                 errors.append(f"{model_id}: provider_account must equal claude_profile")
         elif spec.provider_account is not None:
-            if spec.runtime != "antigravity" or spec.provider != "google-antigravity":
+            if spec.runtime == "codex":
+                if spec.provider != "codex":
+                    errors.append(f"{model_id}: isolated Codex account must use provider codex")
+            elif spec.runtime != "antigravity" or spec.provider not in PROVIDER_METADATA["antigravity"].model_providers:
                 errors.append(f"{model_id}: isolated Antigravity account models must use runtime antigravity")
             if not spec.underlying_model or spec.id != f"{spec.provider_account}/{spec.underlying_model}":
                 errors.append(f"{model_id}: isolated account id must be <account>/<underlying_model>")
@@ -2563,7 +2594,7 @@ def recommend_task_route(task_text: str, role: str, current_model: str, *,
     if current in MANUAL_ONLY_MODEL_IDS:
         result.update(recommended_model=None, reason="route_not_admitted")
         return result
-    if not simple or role in {"orchestrator", "sub-orchestrator"}:
+    if provider_account_for_model(current) or not simple or role in {"orchestrator", "sub-orchestrator"}:
         return result
     aliases = ("hubsonnet",) if runtime == "hub" else ("luna",) if runtime == "codex" else ()
     for alias in aliases:
@@ -2662,6 +2693,8 @@ def supports_native_audio_input(target: object) -> bool:
     except ValueError:
         resolved = ALIASES.get(m, m)
     spec = MODEL_SPECS.get(resolved)
+    if spec and spec.runtime == "codex" and spec.provider_account:
+        return spec.underlying_model in NATIVE_CODEX_AUDIO_MODELS
     if (spec is not None and spec.provider_account is not None and spec.runtime == "antigravity"
             and str(spec.underlying_model or "").startswith("gemini-")):
         return True

@@ -614,11 +614,21 @@ class CodexSubmissionRejectedError(CodexProtocolError):
         }
 
 
-def codex_writer_conflict(session_id: str, thread_id: str):
+def codex_writer_conflict(session_id: str, thread_id: str, *, model: str = ""):
     """Observe Linux's native writer lock without acquiring or unlinking it."""
     if not _SAFE_HOME_KEY.fullmatch(session_id) or not _SAFE_HOME_KEY.fullmatch(thread_id):
         return None
-    path = _CODEX_HOME_ROOT / session_id / "thread-writer-locks" / f"{thread_id}.lock"
+    from app.models import provider_account_for_model
+    from app.provider_accounts import get_provider_account
+
+    home = _CODEX_HOME_ROOT / session_id
+    account_id = provider_account_for_model(model)
+    if account_id:
+        account = get_provider_account(account_id)
+        if not account or account.provider != "codex":
+            return None
+        home = Path(account.auth_home)
+    path = home / "thread-writer-locks" / f"{thread_id}.lock"
     try:
         stat = path.stat()
         identity = (os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino)
@@ -654,10 +664,32 @@ class CodexBackend(JsonRpcStdioTransport):
                  history_import: object | None = None,
                  validation_profile: bool = False,
                  evaluation_actor_id: str = "",
-                 speed_source: Callable[[], CodexSpeed] | None = None):
+                 speed_source: Callable[[], CodexSpeed] | None = None,
+                 account_id: str | None = None,
+                 relay_spec: dict | None = None):
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
+        from app.models import account_underlying_model, provider_account_for_model
 
-        self._relay_spec = relay_cli_spec("codex") if direct_backend_type(model) == "codex" else None
+        owner = provider_account_for_model(model)
+        if owner is not None:
+            if account_id is not None and owner != account_id:
+                raise ValueError("Codex account does not own this model")
+            account_id, model = owner, account_underlying_model(model)
+        direct = direct_backend_type(model) == "codex"
+        self.account_id = account_id
+        self._account = None
+        self._account_proxy = None
+        if account_id is not None:
+            if relay_spec is not None or direct or model.startswith("hub-"):
+                raise ValueError("isolated Codex account and relay are mutually exclusive")
+            from app.provider_accounts import require_provider_account
+
+            self._account = require_provider_account(account_id, provider="codex")
+            if not self._account.model_for_underlying(model):
+                raise ValueError("model is not enabled for this Codex account")
+        self._relay_spec = relay_cli_spec("codex") if direct else None
+        if relay_spec is not None and relay_spec != self._relay_spec:
+            raise ValueError("Codex relay requires a configured direct route")
         if self._relay_spec:
             reasoning_effort = relay_effort(model, reasoning_effort)
             model = relay_underlying_model(model)
@@ -815,7 +847,8 @@ class CodexBackend(JsonRpcStdioTransport):
         if self.is_alive or fallback != CODEX_CONTEXT_LIMITS.get(self.model, 258400):
             return fallback
         try:
-            carried = _carried_base_scalars(self._base_home()) if self._relay_spec else _carried_base_scalars()
+            carried = (_carried_base_scalars(self._base_home())
+                       if self._relay_spec or self._account else _carried_base_scalars())
             configured = tomllib.loads(carried).get("model_context_window")
             if type(configured) is not int or configured <= 0:
                 return fallback
@@ -934,6 +967,18 @@ class CodexBackend(JsonRpcStdioTransport):
         except Exception:
             return False
 
+    def _account_binding(self) -> str | None:
+        """A reconfigured account must never adopt the previous process's transport."""
+        if not self._account:
+            return None
+        from app.provider_safety import resolve_isolated_account_proxy
+
+        account = self._account
+        proxy = self._account_proxy or resolve_isolated_account_proxy(account)
+        route = [account.account_id, account.auth_home, proxy, account.expected_country,
+                 account.expected_workspace_id, account.expected_plan_type]
+        return hashlib.sha256(json.dumps(route).encode()).hexdigest()
+
     def _build_attachment_payload(self, *, after_seq: int | None = None) -> dict:
         remote = self._remote_proc
         eff_seq = self._last_durable_seq if after_seq is None else max(0, int(after_seq))
@@ -947,6 +992,9 @@ class CodexBackend(JsonRpcStdioTransport):
             "thread_id": self._thread_id or "",
             "after_seq": eff_seq,
             "model": self.model,
+            "account_id": self.account_id,
+            "account_binding": self._account_binding(),
+            "relay": bool(self._relay_spec),
             "reasoning_effort": self.reasoning_effort,
             "active_turn_speed": self._active_turn_speed,
             "usage_baseline": dict(self._usage_baseline) if isinstance(self._usage_baseline, dict) else None,
@@ -1092,6 +1140,10 @@ class CodexBackend(JsonRpcStdioTransport):
             except (TypeError, ValueError):
                 payload = {}
 
+        if (payload.get("account_id") != self.account_id
+                or payload.get("account_binding") != self._account_binding()
+                or ("relay" in payload and payload["relay"] != bool(self._relay_spec))):
+            return {"reattached": False, "status": "account_mismatch"}
         turn_id = str(payload.get("turn_id") or attachment.get("turn_ref") or "").strip()
         proc_id = str(payload.get("proc_id") or "").strip()
         if not turn_id or not proc_id:
@@ -1240,6 +1292,12 @@ class CodexBackend(JsonRpcStdioTransport):
 
     def retarget_model(self, model: str) -> None:
         """Use app-server's per-turn model override without replacing the thread."""
+        from app.models import account_underlying_model, provider_account_for_model
+
+        if provider_account_for_model(model) != self.account_id:
+            raise ValueError("cannot retarget across Codex accounts")
+        if self._account:
+            model = account_underlying_model(model)
         if self._relay_spec:
             from app.hub_relay import relay_underlying_model
             model = relay_underlying_model(model)
@@ -1260,12 +1318,15 @@ class CodexBackend(JsonRpcStdioTransport):
         try:
             from app.hub_relay import relay_cli_env
 
+            env = relay_cli_env("codex", self._relay_spec) if self._relay_spec else None
+            if self._account:
+                env = self._build_env()
             returncode, stdout, stderr = await _run_process(
                 self._relay_spec["binary_path"] if self._relay_spec else CODEX_BIN,
                 "--version",
                 timeout=10,
                 orchestrator=self._is_orchestrator,
-                env=relay_cli_env("codex", self._relay_spec) if self._relay_spec else None,
+                env=env,
             )
         except (OSError, asyncio.TimeoutError) as error:
             raise NativeHistoryUnsupported(
@@ -1280,6 +1341,26 @@ class CodexBackend(JsonRpcStdioTransport):
                 f"native Codex history requires CLI {CODEX_CLI_HISTORY_VERSION}, got {actual}"
             )
 
+
+    async def _verify_access(self) -> None:
+        from app.provider_safety import (
+            record_provider_activity, resolve_isolated_account_proxy, verify_provider_egress,
+        )
+
+        if self._relay_spec:
+            return
+        if self._account is None:
+            await verify_provider_egress("codex")
+            record_provider_activity("codex")
+            return
+        from app.provider_accounts import require_provider_account, verify_codex_account_auth
+
+        proxy = self._account_proxy or resolve_isolated_account_proxy(self._account)
+        await verify_provider_egress("codex", account_id=self.account_id, proxy_url=proxy)
+        if require_provider_account(self.account_id, provider="codex") != self._account:
+            raise ValueError("Codex account configuration changed, reconnect required")
+        verify_codex_account_auth(self._account)
+        self._account_proxy = proxy
 
     async def connect(self) -> None:
         home = self._managed_codex_home_path()
@@ -1307,6 +1388,7 @@ class CodexBackend(JsonRpcStdioTransport):
 
         if self.has_owned_processes:
             await self.disconnect()
+        await self._verify_access()
         await self._verify_history_version()
         self._notifications = asyncio.Queue()
         self._disconnecting = False
@@ -1327,12 +1409,6 @@ class CodexBackend(JsonRpcStdioTransport):
         self._retired_compact_turns.clear()
         self._seen_compact_items.clear()
         self._terminal_reader_failure = False
-        from app.provider_safety import record_provider_activity, verify_provider_egress
-
-        if not self._relay_spec:
-            await verify_provider_egress("codex")
-            record_provider_activity("codex")
-
         codex_cmd = self._codex_command()
 
         env = self._build_env()
@@ -1418,6 +1494,10 @@ class CodexBackend(JsonRpcStdioTransport):
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
             }
+            if self._account:
+                # The account home is shared by its sessions. Send each thread's MCP
+                # credentials over private stdio, never via argv or a shared config.
+                params["config"] = tomllib.loads(self._trusted_project_toml() + "\n" + self._mcp_servers_toml())
             history_import = self._history_import
             developer_instructions = self.system_prompt
             if history_import:
@@ -1511,6 +1591,8 @@ class CodexBackend(JsonRpcStdioTransport):
     async def send_turn_guard_hint(self, message: str) -> None:
         turn_id = self._active_turn_id
         if turn_id and self.is_alive and self._thread_id:
+            if self._account:
+                await self._verify_access()
             await self._request("turn/steer", {
                 "threadId": self._thread_id,
                 "expectedTurnId": turn_id,
@@ -1518,13 +1600,9 @@ class CodexBackend(JsonRpcStdioTransport):
             })
 
     async def send(self, message: str) -> None:
-        from app.provider_safety import record_provider_activity, verify_provider_egress
-
         if self._evaluation_actor_id and self._evaluation_stopped:
             raise RuntimeError("evaluation backend stopped; generation is forbidden")
-        if not self._relay_spec:
-            await verify_provider_egress("codex")
-            record_provider_activity("codex")
+        await self._verify_access()
         if self._recycle_after_turn and not self._active_turn_id:
             self._recycle_after_turn = False
             await self.disconnect()
@@ -2047,12 +2125,8 @@ class CodexBackend(JsonRpcStdioTransport):
         # A session installs its publication hook before starting the coroutine.
         # Capture it per operation, including across cancellation. A later failed
         # attempt cannot replace the unresolved operation's observer.
-        from app.provider_safety import record_provider_activity, verify_provider_egress
-
         observer, self._compact_reconciler = self._compact_reconciler, None
-        if not self._relay_spec:
-            await verify_provider_egress("codex")
-            record_provider_activity("codex")
+        await self._verify_access()
         if not self.is_alive or self._reader_failure is not None or self._stdout_closed:
             raise RuntimeError("Codex app-server is not running or its transport is closed")
         if not self._thread_id:
@@ -2326,8 +2400,7 @@ class CodexBackend(JsonRpcStdioTransport):
                     if future and not future.done():
                         if "error" in message:
                             err_obj = message.get("error") or {}
-                            from app.provider_safety import classify_and_trip_if_banned
-                            classify_and_trip_if_banned("codex", payload=err_obj)
+                            self._classify_route_error(err_obj)
                             future.set_exception(
                                 CodexProtocolError("request", err_obj)
                             )
@@ -2573,11 +2646,10 @@ class CodexBackend(JsonRpcStdioTransport):
                 self._seen_compact_items.add(item_id)
         elif method == "error":
             err_payload = params.get("error") or {}
-            from app.provider_safety import classify_and_trip_if_banned
-            banned_cls = classify_and_trip_if_banned("codex", payload=err_payload)
+            banned_cls = self._classify_route_error(err_payload)
             op.error = {**err_payload, "willRetry": params.get("willRetry")}
             op.times.setdefault("error", round(time.monotonic() - op.started_at, 3))
-            if banned_cls is not None or params.get("willRetry") is not True:
+            if banned_cls == "credentials" or params.get("willRetry") is not True:
                 self._fail_compact_operation(op, "error")
         elif method == "turn/completed":
             turn = params.get("turn") or {}
@@ -2586,6 +2658,7 @@ class CodexBackend(JsonRpcStdioTransport):
             op.remote_outcome = op.terminal
             if turn.get("error") and not op.error:
                 op.error = dict(turn["error"])
+                self._classify_route_error(op.error)
             op.times.setdefault("terminal", round(time.monotonic() - op.started_at, 3))
             if op.terminal != "completed":
                 self._fail_compact_operation(op, op.terminal)
@@ -2683,7 +2756,7 @@ class CodexBackend(JsonRpcStdioTransport):
             content = error.get("message") or "Codex error"
             from app.provider_safety import is_account_ban_payload
             is_permanent_ban = is_account_ban_payload(error) is not None
-            model_error = self._classify_error(error)
+            model_error = self._classify_route_error(error)
             if is_permanent_ban and self.is_alive:
                 asyncio.create_task(self.disconnect())
             quota_exhausted = error.get("codexErrorInfo") in (
@@ -3232,7 +3305,7 @@ class CodexBackend(JsonRpcStdioTransport):
             stop_reason = "deferred_interrupt_not_honored"
         else:
             ok = status == "completed"
-            model_error = "" if ok else self._classify_error(error)
+            model_error = "" if ok else self._classify_route_error(error)
             stop_reason = {
                 "completed": "end_turn",
                 "interrupted": "interrupted",
@@ -3248,7 +3321,7 @@ class CodexBackend(JsonRpcStdioTransport):
         try:
             from app.provider_safety import record_provider_activity
 
-            if not self._relay_spec:
+            if not self._relay_spec and not self._account:
                 record_provider_activity("codex")
         except Exception:
             pass
@@ -3467,11 +3540,17 @@ class CodexBackend(JsonRpcStdioTransport):
             return value
         return None
 
-    @staticmethod
-    def _classify_error(error: dict) -> str:
-        from app.provider_safety import classify_and_trip_if_banned
+    def _classify_route_error(self, error: dict) -> str:
+        return self._classify_error(error, account_id=self.account_id, relay=bool(self._relay_spec))
 
-        if classify_and_trip_if_banned("codex", payload=error) == "credentials":
+    @staticmethod
+    def _classify_error(error: dict, *, account_id: str | None = None, relay: bool = False) -> str:
+        from app.provider_safety import classify_and_trip_if_banned, is_account_ban_payload
+
+        if relay:
+            if is_account_ban_payload(error):
+                return "credentials"
+        elif classify_and_trip_if_banned("codex", payload=error, account_id=account_id) == "credentials":
             return "credentials"
         info = error.get("codexErrorInfo")
         if isinstance(info, dict) and any(key in info for key in (
@@ -3620,7 +3699,7 @@ class CodexBackend(JsonRpcStdioTransport):
 
     def _publish_rollout_rate_limits(self) -> None:
         """Piggyback Codex subscription quota windows directly from local rollout JSONL."""
-        if self._relay_spec:
+        if self._relay_spec or self._account:
             return
         path = self._locate_rollout()
         if path is None:
@@ -3662,6 +3741,10 @@ class CodexBackend(JsonRpcStdioTransport):
         return cls._toml_str(s)
 
     def _base_home(self) -> Path:
+        if self._account:
+            from app.provider_accounts import resolve_isolated_auth_home
+
+            return resolve_isolated_auth_home(self._account.auth_home)
         if self._relay_spec:
             return Path(self._relay_spec["env_overrides"]["CODEX_HOME"])
         return _base_codex_home()
@@ -3690,8 +3773,14 @@ class CodexBackend(JsonRpcStdioTransport):
         ВСЕЙ строке, а не о той её части, которую мы помним."""
         from app.provider_safety import SHELL_TOOL_EXCLUDED_PROXY_VARS
 
-        exclude_toml = "[" + ",".join(self._toml_str(v) for v in SHELL_TOOL_EXCLUDED_PROXY_VARS) + "]"
+        excluded = SHELL_TOOL_EXCLUDED_PROXY_VARS + (("CODEX_PROXY_URL",) if self._account else ())
+        exclude_toml = "[" + ",".join(self._toml_str(v) for v in excluded) + "]"
         cmd = [self._relay_spec["binary_path"] if self._relay_spec else CODEX_BIN]
+        if self._account:
+            from app.provider_accounts import CODEX_OAUTH_ARGS
+
+            cmd.extend(CODEX_OAUTH_ARGS)
+
         cmd += ["-c", f"model_reasoning_effort={self._toml_str(self.reasoning_effort)}"]
         # Every CodexBackend here is Orchestra-managed. Delegation must use the tracked
         # Orchestra spawn_worker path, never invisible native agents in this checkout.
@@ -3785,6 +3874,8 @@ class CodexBackend(JsonRpcStdioTransport):
         )
 
     def _managed_codex_home_path(self) -> Path | None:
+        if self._account:
+            return None
         if self._evaluation_actor_id:
             return _CODEX_HOME_ROOT / self._evaluation_actor_id
         if not self._mcp_servers and not self._relay_spec:
@@ -3930,7 +4021,27 @@ class CodexBackend(JsonRpcStdioTransport):
     def _build_env(self) -> dict:
         from app.provider_safety import build_provider_env
 
-        if self._relay_spec:
+        if self._account:
+            from app.provider_accounts import _assert_private_tree, verify_codex_account_auth
+            from app.provider_safety import build_isolated_codex_env
+            from app.shell_policy import install_codex_policy_wrappers, sync_unattended_state_file
+
+            env = build_isolated_codex_env(self._account)
+            if self._account_proxy and env["CODEX_PROXY_URL"] != self._account_proxy:
+                raise ValueError("Codex proxy changed after verification")
+            verify_codex_account_auth(self._account)
+            self._codex_home = self._base_home()
+            if self._mcp_servers or self._evaluation_actor_id:
+                key = self._evaluation_actor_id or self.app_session_id
+                if not _SAFE_HOME_KEY.fullmatch(key):
+                    raise ValueError("invalid isolated Codex session identity")
+                rel = f".orchestra/{key}"
+                _assert_private_tree(self._codex_home, (".orchestra", rel, f"{rel}/policy-bin"))
+                state = self._codex_home / rel
+                install_codex_policy_wrappers(state / "policy-bin")
+                self.unattended_state_file = state / "unattended.flag"
+                sync_unattended_state_file(self.unattended_state_file, bool(self._unattended_turn))
+        elif self._relay_spec:
             from app.hub_relay import relay_cli_env
             env = relay_cli_env("codex", self._relay_spec)
         else:
@@ -3938,7 +4049,8 @@ class CodexBackend(JsonRpcStdioTransport):
         # #224: процесс обязан стартовать в ТОМ ЖЕ home, для которого собран config.toml.
         # Иначе argv чист, конфиг верен, а воркер работает на общем каталоге — тихий отказ.
         env["CODEX_HOME"] = str(self._codex_home or self._prepare_codex_home())
-        policy_bin = Path(env["CODEX_HOME"]) / "policy-bin"
+        policy_home = self.unattended_state_file.parent if self.unattended_state_file else Path(env["CODEX_HOME"])
+        policy_bin = policy_home / "policy-bin"
         env["PATH"] = f"{policy_bin}{os.pathsep}{env.get('PATH', '')}"
         from app.shell_policy import UNATTENDED_STATE_FILE_ENV
         if self.unattended_state_file is not None:

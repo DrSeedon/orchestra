@@ -285,8 +285,14 @@ def _denied_file_path(path: Path) -> bool:
         return True
     if path.suffix.lower() in _DENIED_EXTENSIONS:
         return True
-    if path.name.lower() == "auth.json" and {".codex", "codex-home"}.intersection(parts[:-1]):
-        return True
+    if path.name.lower() == "auth.json":
+        if {".codex", "codex-home"}.intersection(parts[:-1]):
+            return True
+        from app.provider_accounts import load_provider_accounts
+
+        if any(a.provider == "codex" and path.parent == Path(a.auth_home)
+               for a in load_provider_accounts().accounts.values()):
+            return True
     return any(path.is_relative_to(Path.home() / part) for part in _DENIED_HOME_PARTS)
 
 

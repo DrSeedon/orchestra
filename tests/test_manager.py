@@ -2223,8 +2223,12 @@ class TestListSessions:
         }) == "unknown"
         assert runtime_for_record({
             "model": "gpt-misleading",
-            "backend_type": "opencode",
+            "backend_type": "retired-runtime",
         }) == "unknown"
+        assert runtime_for_record({
+            "model": "gpt-misleading",
+            "backend_type": "opencode",
+        }) == "opencode"
 
     @pytest.mark.asyncio
     async def test_scope_filter(self, mgr):

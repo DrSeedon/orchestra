@@ -907,6 +907,45 @@ def resolve_isolated_account_proxy(account, env: Mapping[str, str] | None = None
     return proxy_url
 
 
+def build_isolated_codex_env(account, *, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build the same minimal OAuth environment for app-server and operator login."""
+    from app.provider_accounts import (
+        ensure_account_auth_home, is_provider_account_disabled, personal_roots,
+        sync_account_spawner_latch,
+    )
+
+    if account.provider != "codex":
+        raise EgressSafetyError("isolated Codex env requires a Codex account")
+    if is_provider_account_disabled(account.account_id):
+        raise ProviderDisabledError("isolated Codex account is disabled")
+    source = os.environ if base_env is None else base_env
+    proxy = resolve_isolated_account_proxy(account, source)
+    home = ensure_account_auth_home(account)
+    latch = sync_account_spawner_latch(account)
+    env = {key: str(source[key]) for key in ("USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "TZ")
+           if source.get(key)}
+    # CLI shims may have prepended a personal or relay bin directory.
+    roots = personal_roots()
+    paths = (Path(part) for part in source.get("PATH", os.defpath).split(os.pathsep) if part)
+    env["PATH"] = os.pathsep.join(str(part) for part in paths if part.is_absolute()
+                                  and not any(part.is_relative_to(root) for root in roots)) or os.defpath
+    env["SHELL"] = "/bin/bash"
+    env.update({
+        "HOME": str(home), "CODEX_HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "ORCHESTRA_DISABLED_PROVIDERS_FILE": str(latch),
+        "CODEX_PROXY_URL": proxy,
+    })
+    env.update(dict.fromkeys(PROXY_ENV_VARS, proxy))
+    env.update(dict.fromkeys(NO_PROXY_ENV_VARS, sanitize_no_proxy("")))
+    env.update(sanitize_profile_env_overrides(account.env_overrides))
+    assert_safe_provider_env(f"account:{account.account_id}", env, expected_proxy=proxy)
+    return env
+
+
 def build_isolated_antigravity_env(
     account,
     *,

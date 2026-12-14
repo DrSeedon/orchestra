@@ -1645,7 +1645,7 @@ class AgentSession:
             return None
         from app.backend_codex import codex_writer_conflict
 
-        return codex_writer_conflict(self.id, self.session_id)
+        return codex_writer_conflict(self.id, self.session_id, model=self.model)
 
     def _check_delivery_preflight(self) -> None:
         ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
@@ -4096,6 +4096,14 @@ class AgentSession:
                 self._session_limit_hit = True
                 self._log("error", "Hub relay subscription limit — waiting for hub pool capacity")
                 return
+            if event.metadata.get("codex_quota_exhausted") and (account_id := provider_account_for_model(self.model)):
+                self._session_limit_hit = True
+                self._log("provider_limit", json.dumps({
+                    "status": "rejected", "provider": f"account:{account_id}",
+                    "rate_limit_type": "subscription",
+                }))
+                self._log("error", event.content)
+                return
             if event.metadata.get("codex_quota_exhausted"):
                 self._session_limit_hit = True
                 self._codex_limit_wake_generation = (self._turn_gen, self._turn_start_cancel_gen)
@@ -6382,13 +6390,15 @@ class AgentSession:
     ) -> dict:
         """Retarget the next turn while preserving the runtime's native session."""
         total_tokens = int(self._last_context.get("total_tokens") or 0)
-        target_window = get_model_spec(new_model).context_length
+        target_spec = get_model_spec(new_model)
+        target_window = target_spec.context_length
+        target_cli_model = target_spec.underlying_model or new_model
         if runtime == "codex":
             from app.backend_codex import context_window_after_retarget
 
             target_window = context_window_after_retarget(
-                old_model,
-                new_model,
+                get_model_spec(old_model).underlying_model or old_model,
+                target_cli_model,
                 int(self._last_context.get("max_tokens") or 0),
             )
         if total_tokens and target_window and total_tokens > target_window:
@@ -6406,14 +6416,14 @@ class AgentSession:
                 },
             }
         target_effort = self.effort
-        if runtime == "codex" and new_model in {
+        if runtime == "codex" and target_cli_model in {
             "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra",
             "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
         }:
             from app.pipeline import get_role, resolve_effort, default_codex_effort
             rr = get_role(self.pipeline, self.role) if self.pipeline and self.role else None
             target_effort = (resolve_effort(rr.effort, new_model, runtime) if rr else None) or default_codex_effort(
-                new_model, role=self.role, is_orchestrator=self.is_orchestrator)
+                target_cli_model, role=self.role, is_orchestrator=self.is_orchestrator)
         backend = self._backend
         prior_backend_effort = getattr(backend, "reasoning_effort", None)
         if backend is not None:
@@ -6942,7 +6952,7 @@ class AgentSession:
             **codex_speed_view(self.backend_type, self.model, self.codex_speed),
             "provider": get_model_spec(self.model).provider,
             "provider_account": (getattr(self._backend, "provider_account", None)
-                                 if self.model.startswith("gemini-web/") else None),
+                                 if self.model.startswith("gemini-web/") else provider_account_for_model(self.model)),
             "hibernated": self._hibernated,
             "task_id": self.task_id,
             "description": self.description,

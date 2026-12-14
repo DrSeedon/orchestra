@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Added** isolated Codex accounts with per-account models, project permissions,
+  OAuth login, optional workspace and plan checks, residential proxy verification
+  and independent ban handling (V-1509).
+
 - **Fixed** web shutdown cancelling runner-hosted Codex turns before the next
   web process could reattach to them (V-1506).
 

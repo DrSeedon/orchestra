@@ -39,6 +39,7 @@ Only the standard library and ``app.claude_profiles`` are imported at module lev
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -77,13 +78,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ACCOUNTS_FILE_ENV = "ORCHESTRA_PROVIDER_ACCOUNTS_FILE"
 ACCOUNTS_FILE_NAME = "provider_accounts.json"
 ACCOUNT_PROVIDERS: tuple[str, ...] = ("antigravity", "claude", "codex")
-# Providers whose isolated accounts Orchestra can actually run. Codex accounts are
-# validated and listed, but register no models until a Codex runtime path exists.
-RUNTIME_SUPPORTED_PROVIDERS: frozenset[str] = frozenset({"antigravity", "claude"})
+RUNTIME_SUPPORTED_PROVIDERS: frozenset[str] = frozenset({"antigravity", "claude", "codex"})
 ACCOUNT_LATCH_PREFIX = "account:"
 ACCOUNT_LATCH_DIR_NAME = "account-latches"
 DEFAULT_ANTIGRAVITY_ACCOUNT_MODEL = "gemini-4-neon-medium"
 DEFAULT_CODEX_ACCOUNT_MODEL = "gpt-6.3-astra"
+CODEX_OAUTH_ARGS = ("-c", 'cli_auth_credentials_store="file"', "-c", 'forced_login_method="chatgpt"')
 SCOPE_LKG_KV_KEY = "provider_accounts:scope_policies_lkg"
 
 ANTIGRAVITY_UNDERLYING_RE = re.compile(r"^(?:gemini|claude|gpt-oss)-[a-z0-9][a-z0-9.-]{0,63}$")
@@ -96,7 +96,7 @@ _COMMON_KEYS: frozenset[str] = frozenset({
     "allowed_scopes", "default_model", "models", "env_overrides", "disabled",
 })
 _ANTIGRAVITY_KEYS: frozenset[str] = _COMMON_KEYS | {"use_external_mux"}
-_CODEX_KEYS: frozenset[str] = _COMMON_KEYS
+_CODEX_KEYS: frozenset[str] = _COMMON_KEYS | {"expected_workspace_id", "expected_plan_type"}
 # Claude accounts keep the #V-1448 schema; `auth_home` is accepted as `config_dir`.
 _CLAUDE_EXTRA_KEYS: frozenset[str] = frozenset({"provider", "badge", "auth_home", "config_dir"})
 _MODEL_KEYS: frozenset[str] = frozenset({"underlying", "suffix", "name"})
@@ -105,6 +105,10 @@ _POLICY_KEYS: frozenset[str] = frozenset({"allowed_accounts", "deny_personal", "
 
 class ProviderAccountError(ClaudeProfileError):
     """An account declaration or its runtime use violates the isolation contract."""
+
+
+class CodexAuthError(ProviderAccountError):
+    """Sanitized OAuth verification failure safe for an operator report."""
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,8 @@ class ProviderAccount:
     disabled: bool = False
     source: str = "provider_accounts"
     claude_profile: ClaudeProfile | None = None
+    expected_workspace_id: str = ""
+    expected_plan_type: str = ""
 
     @property
     def profile_id(self) -> str:
@@ -207,8 +213,7 @@ def account_latch_dir() -> Path:
 
 
 def account_latch_file(account_id: str) -> Path:
-    """Per-account spawner latch, passed to the Antigravity IPC launcher as
-    ``ORCHESTRA_DISABLED_PROVIDERS_FILE`` so its own ban never reads the personal list."""
+    """Per-account spawner latch for ``ORCHESTRA_DISABLED_PROVIDERS_FILE``."""
     return account_latch_dir() / f"{validate_account_id(account_id)}.json"
 
 
@@ -237,9 +242,10 @@ def personal_roots() -> tuple[Path, ...]:
     """Every personal/shared credential location an isolated account must avoid."""
     home = _real(Path.home())
     roots: list[Path] = [home / ".claude", home / ".codex", home / ".gemini", home / ".antigravity"]
+    roots.append(home / ".orchestra" / "codex-home")
     for env_name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"):
         value = os.environ.get(env_name, "").strip()
-        if value and os.path.isabs(os.path.expanduser(value)):
+        if value and (env_name == "CODEX_HOME" or os.path.isabs(os.path.expanduser(value))):
             roots.append(_real(value))
     roots.extend(personal_antigravity_auth_homes())
     try:
@@ -253,12 +259,18 @@ def personal_roots() -> tuple[Path, ...]:
 
 def resolve_isolated_auth_home(raw: object, *, label: str = "auth_home") -> Path:
     """Resolve ``auth_home`` and refuse any personal/shared location (symlinks resolved)."""
-    if not isinstance(raw, str) or not raw.strip():
-        raise ProviderAccountError(f"{label} is required")
+    if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+        raise ProviderAccountError(f"{label} must be a non-empty path")
     expanded = os.path.expanduser(raw.strip())
     if not os.path.isabs(expanded):
         raise ProviderAccountError(f"{label} must be an absolute path")
-    resolved = _real(expanded)
+    path = Path(expanded)
+    try:
+        if any(part.is_symlink() for part in (path, *path.parents)):
+            raise ProviderAccountError(f"{label} must not use a symlink")
+        resolved = _real(expanded)
+    except OSError:
+        raise ProviderAccountError(f"{label} cannot be resolved") from None
     home = _real(Path.home())
     if resolved == home or resolved in home.parents or resolved == Path(resolved.anchor):
         raise ProviderAccountError(f"{label} must not be $HOME, an ancestor of it, or /")
@@ -279,7 +291,7 @@ def _assert_private_tree(root: Path, rel_paths: tuple[str, ...]) -> None:
         try:
             st = os.lstat(path)
         except FileNotFoundError:
-            path.mkdir(mode=0o700)
+            path.mkdir(mode=0o700, exist_ok=True)
             st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise ProviderAccountError(f"auth_home/{rel} must be a real directory, not a symlink")
@@ -315,6 +327,12 @@ def ensure_account_auth_home(account: ProviderAccount) -> Path:
     # Re-resolve after creation: a symlink swapped in meanwhile must not slip through.
     if resolve_isolated_auth_home(str(path)) != path:
         raise ProviderAccountError("auth_home changed while being prepared")
+    if account.provider == "codex":
+        for name in ("config.toml", "sessions", "hooks.json", "skills", "models_cache.json",
+                     ".config", ".cache", ".local", "thread-writer-locks"):
+            if (path / name).is_symlink():
+                raise ProviderAccountError(f"auth_home/{name} must not be a symlink")
+        _check_codex_auth_file(path)
     if account.provider == "antigravity":
         _assert_private_tree(path, ANTIGRAVITY_HOME_TREE)
         token = path / ".gemini/antigravity-acp/antigravity-oauth-token"
@@ -330,6 +348,71 @@ def ensure_account_auth_home(account: ProviderAccount) -> Path:
     return path
 
 
+def _check_codex_auth_file(home: Path) -> bool:
+    try:
+        info = (home / "auth.json").lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise CodexAuthError("auth.json must be a private regular file, not a link")
+    return True
+
+
+def _codex_token_claims(token: str) -> dict:
+    """Read identity hints only. The CLI authenticates the token with the provider."""
+    if not isinstance(token, str) or token.count(".") != 2:
+        return {}
+    encoded = token.split(".")[1]
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    except (ValueError, RecursionError):
+        raise CodexAuthError("invalid Codex identity token") from None
+    if not isinstance(payload, dict):
+        raise CodexAuthError("invalid Codex identity token")
+    # The provider uses an HTTPS URI ending in /auth as its private claim namespace.
+    claims = [v for k, v in payload.items() if re.fullmatch(r"https://[^/]+/auth", k)]
+    if not claims:
+        return {}
+    if len(claims) != 1 or not isinstance(claims[0], dict):
+        raise CodexAuthError("ambiguous Codex identity claims")
+    return claims[0]
+
+
+def verify_codex_account_auth(account: ProviderAccount) -> None:
+    """Verify local OAuth identity without exposing credentials or identity values."""
+    if account.provider != "codex":
+        raise CodexAuthError("expected a Codex account")
+    home = ensure_account_auth_home(account)
+    try:
+        fd = os.open(home / "auth.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise CodexAuthError("unsafe auth.json")
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+            auth = json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        raise CodexAuthError("missing or invalid Codex auth.json") from None
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
+    if (not isinstance(tokens, dict) or not tokens
+            or any(value for key, value in auth.items() if key.endswith("_API_KEY"))
+            or auth.get("auth_mode") not in (None, "chatgpt")):
+        raise CodexAuthError("Codex OAuth credentials required")
+    if not (account.expected_workspace_id or account.expected_plan_type):
+        return
+    claims = [_codex_token_claims(tokens.get(k, "")) for k in ("id_token", "access_token")]
+    for expected, label, values in (
+        (account.expected_workspace_id, "workspace", [
+            tokens.get("account_id"), *(c.get("chatgpt_account_id") for c in claims),
+        ]),
+        (account.expected_plan_type, "plan", [c.get("chatgpt_plan_type") for c in claims]),
+    ):
+        present = [v for v in values if v is not None]
+        if expected and (not present or any(v != expected for v in present)):
+            raise CodexAuthError(f"Codex {label} mismatch or missing identity")
+
+
 def account_logged_in(account: ProviderAccount) -> bool:
     """Presence-only credential check; never reads, copies or refreshes a token."""
     try:
@@ -341,7 +424,7 @@ def account_logged_in(account: ProviderAccount) -> bool:
         "claude": ".credentials.json",
         "codex": "auth.json",
     }.get(account.provider)
-    return bool(relative) and (home / relative).is_file()
+    return bool(relative) and not (home / relative).is_symlink() and (home / relative).is_file()
 
 
 # ── validation ───────────────────────────────────────────────────────────────
@@ -464,6 +547,12 @@ def _parse_codex_account(account_id: str, raw: Mapping) -> ProviderAccount:
         raise ProviderAccountError(f"unknown keys: {sorted(unknown)}")
     common = _common_fields(raw)
     auth_home = str(resolve_isolated_auth_home(raw.get("auth_home")))
+    for key in ("expected_workspace_id", "expected_plan_type"):
+        if key in raw:
+            value = _require_str(raw, key, max_len=128)
+            if not value:
+                raise ProviderAccountError(f"{key} must not be empty")
+            common[key] = value
     if not _require_bool(raw, "require_residential_proxy", True):
         raise ProviderAccountError("require_residential_proxy must stay true for isolated Codex accounts")
     default_raw = raw.get("default_model")

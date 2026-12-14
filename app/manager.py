@@ -2813,7 +2813,7 @@ class SessionManager:
                 if runtime_for_record(row) == "codex" and row.get("session_id"):
                     from app.backend_codex import codex_writer_conflict
 
-                    error = codex_writer_conflict(row["id"], row["session_id"])
+                    error = codex_writer_conflict(row["id"], row["session_id"], model=row.get("model", ""))
                     if error is not None:
                         row.update(status="broken", runtime_connection="writer_conflict",
                                    runtime_error=error.envelope())

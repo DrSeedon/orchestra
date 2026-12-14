@@ -1001,6 +1001,8 @@ def _model_target(model: str) -> tuple[str, str | None, str]:
             return resolved, None, runtime
         return resolved, "anthropic", runtime
     if runtime == "codex":
+        if provider_account_for_model(resolved):
+            return resolved, None, runtime
         return resolved, "codex_spark" if resolved == SPARK_MODEL else "codex", runtime
     if runtime == "antigravity":
         # Isolated Antigravity accounts are separate subscriptions: the personal
@@ -1244,10 +1246,10 @@ def evaluate_worker_admission(
                 override_seconds_left=override_left, reason_key="antigravity_cooldown",
                 reason_params={"until_krs": cooldown["until_krs"]},
             )
-    if runtime in ("grok", "harness", "hub", "claude", "antigravity") and bucket is None:
+    if runtime in ("grok", "harness", "hub", "claude", "antigravity", "codex") and bucket is None:
         label = {
             "grok": "Grok", "hub": "hub Hub", "claude": "Isolated Claude profile",
-            "antigravity": "Isolated Antigravity account",
+            "antigravity": "Isolated Antigravity account", "codex": "Isolated Codex account",
         }.get(runtime, "OpenRouter")
         return QuotaDecision(
             state="not_applicable", model=resolved, provider=runtime, provider_label=label,
