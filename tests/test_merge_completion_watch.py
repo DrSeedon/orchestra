@@ -71,7 +71,7 @@ async def test_watch_delivers_terminal_state_to_pinned_session(watch_db, monkeyp
             record["result"]["error"] = {"code": "TARGET_DIRTY", "message": "caller action needed"}
             record["result"]["next_action"] = {"message": "Inspect the target workspace"}
         async with asyncio.timeout(5):
-            while not manager.send.called:
+            while not manager.send.called or db.bg_get_job(job["id"])["status"] != "triggered":
                 await asyncio.sleep(.01)
         assert manager.send.call_args.args[0] == "pinned-id"
         assert state in str(manager.send.call_args.args[1])
@@ -94,7 +94,7 @@ async def test_watch_rejects_other_scope(watch_db, monkeypatch):
 @pytest.mark.asyncio
 async def test_watch_restores_after_restart(watch_db, monkeypatch):
     from app.bg_jobs import BgJobManager
-    from app import merge_operations
+    from app import db, merge_operations
     record = {"scope": "/s", "result": {"operation_id": "op1", "operation_state": "RUNNING"}}
     monkeypatch.setattr(merge_operations, "get_operation_record", lambda _: record)
     bg = BgJobManager()
@@ -109,7 +109,7 @@ async def test_watch_restores_after_restart(watch_db, monkeypatch):
     try:
         await restored.restore_from_db()
         async with asyncio.timeout(5):
-            while not manager.send.called:
+            while not manager.send.called or db.bg_get_job(job["id"])["status"] != "triggered":
                 await asyncio.sleep(.01)
         assert job["id"] in manager.send.call_args.kwargs["provenance"].ref
     finally:
