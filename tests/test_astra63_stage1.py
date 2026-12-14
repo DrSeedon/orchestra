@@ -29,6 +29,8 @@ from app.backend_codex import (
 )
 from app.session import AgentSession
 
+pytestmark = pytest.mark.usefixtures("isolated_hub_env")
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -137,8 +139,7 @@ def test_astra63_hub_relay_and_hub_backend_mappings(monkeypatch):
 
 
 def test_astra63_effort_defaults_to_high_and_persistent_is_strictly_opt_in(tmp_path):
-    assert "persistent" not in CODEX_REASONING_EFFORTS
-    assert CODEX_REASONING_EFFORTS == {"low", "medium", "high", "xhigh", "max"}
+    assert CODEX_REASONING_EFFORTS == {"low", "medium", "high", "xhigh", "max", "persistent"}
 
     pipeline.load_pipeline.cache_clear()
     cfg = pipeline.load_pipeline("default")
@@ -150,15 +151,11 @@ def test_astra63_effort_defaults_to_high_and_persistent_is_strictly_opt_in(tmp_p
         assert pipeline.default_codex_effort("gpt-6.3-astra", role=role_name) == "high"
         assert pipeline.default_codex_effort("hub-gpt-6.3-astra", role=role_name) == "high"
 
-    # Ordinary worker backend rejects non-catalog "persistent" and falls back to "high".
-    ordinary = CodexBackend("gpt-6.3-astra", str(tmp_path), reasoning_effort="persistent")
-    assert ordinary.reasoning_effort == "high"
-
-    # Explicit evaluation actor may opt in to advertised effort strings.
-    eval_backend = CodexBackend(
-        "gpt-6.3-astra", str(tmp_path), reasoning_effort="persistent", evaluation_actor_id="eval-bench",
-    )
-    assert eval_backend.reasoning_effort == "persistent"
+    # Stage 2 forbids even explicit evaluation use on the local subscription.
+    for actor in ("", "eval-bench"):
+        with pytest.raises(ValueError, match="hub-gpt-6.3-astra"):
+            CodexBackend("gpt-6.3-astra", str(tmp_path), reasoning_effort="persistent",
+                         evaluation_actor_id=actor)
 
 
 @pytest.mark.asyncio

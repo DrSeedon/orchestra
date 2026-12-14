@@ -272,6 +272,15 @@ def _offline_hub_pool_fetch(monkeypatch):
 
 
 @pytest.fixture
+def isolated_hub_env(monkeypatch, tmp_path):
+    """Keep local relay tests independent of all inherited Hub routing/settings."""
+    for key in list(os.environ):
+        if key.startswith(("hub_", "ORCHESTRA_HUB_", "HUB_RELAY", "T3_VPS_")):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))
+
+
+@pytest.fixture
 def configured_hub(tmp_path, monkeypatch):
     """Supply synthetic settings while keeping hub configuration admission real."""
     monkeypatch.setenv("hub_MCP_BASE", "http://hub.invalid")

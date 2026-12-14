@@ -29,6 +29,7 @@ def enabled_providers() -> frozenset[str]:
 
 def relay_base_url() -> str:
     return (os.environ.get("hub_RELAY_BASE", "").strip()
+            or os.environ.get("T3_VPS_RELAY_BASE", "").strip()
             or "http://127.0.0.1:18180").rstrip("/")
 
 

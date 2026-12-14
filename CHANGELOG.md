@@ -9,6 +9,11 @@
 - **Added** isolated Codex accounts with per-account models, project permissions,
   OAuth login, optional workspace and plan checks, residential proxy verification
   and independent ban handling (V-1509).
+- **Added** native audio for Hub Astra 6.3 on Codex CLI 0.177.3 and opt-in
+  `persistent` effort for one Hub Astra worker at a time (V-1510). It requires
+  a programmatic acceptance check and verified weekly Pro usage below 70%.
+  A restart-safe deadline stops the worker after 10 minutes to 6 hours
+  (2 hours by default), preserves Git work and alerts the parent.
 
 - **Fixed** web shutdown cancelling runner-hosted Codex turns before the next
   web process could reattach to them (V-1506).

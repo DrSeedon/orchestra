@@ -29,7 +29,10 @@ from app import hub_workspace as hw
 from app.hub_activity import HubActivityStream
 from app.hub_outbox import OUTBOX_NAME, OutboxReport, is_orchestrator_identity, parse_outbox, _request_for, _worktree_head_sha
 from app.events import AgentEvent
-from app.models import ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec
+from app.models import (
+    ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec,
+    require_persistent_worker,
+)
 from app.hub_client import hubClient, hubError, _last_assistant_text
 from app.usage_contract import AggregateUsage, TurnUsage, current_context
 
@@ -437,6 +440,8 @@ class HubBackend:
                  pipeline: str = "", role: str = "", task_id: str = "", context_source=None):
         if model not in HUB_MODELS:
             raise ValueError(f"unknown hub model '{model}'")
+        if effort == "persistent":
+            require_persistent_worker(model, is_orchestrator=False, role=role)
         self.model = model
         self._effort = effort
         self._pipeline = pipeline
@@ -655,6 +660,8 @@ class HubBackend:
         next turn opens a new thread and says so, instead of failing the switch."""
         if model not in HUB_MODELS:
             raise ValueError(f"unknown hub model '{model}'")
+        if self._effort == "persistent":
+            require_persistent_worker(model, is_orchestrator=False, role=self._role)
         self._ensure_model_allowed(model)
         if self._turn_active:
             raise RuntimeError("cannot retarget a hub worker while a turn is active")
@@ -664,7 +671,7 @@ class HubBackend:
 
         await require_hub_capacity(model)
         effort = self._effort
-        if self._pipeline and self._role:
+        if effort != "persistent" and self._pipeline and self._role:
             from app.pipeline import get_role, resolve_effort
             role = get_role(self._pipeline, self._role)
             if role is not None:

@@ -118,7 +118,7 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
-    "spawn_worker": "Spawn isolated worktree worker. Follow model routing; pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id.",
+    "spawn_worker": "Spawn isolated worktree worker. Follow model routing; pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id. Persistent effort requires hubastra and acceptance_command.",
     "send_message": "Trigger agent turn. Omit UUID delivery_id normally; retry ambiguous sends with same delivery_id. Quota holds durable. kind=blocked|out_of_scope|false_premise.",
     "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
     "list_agents": "List orchestrators and workers in project.",
@@ -1650,8 +1650,17 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        model_reason: str = "",
                        auto_task_title: str = "",
                        auto_task_priority: int = 2,
-                       auto_task_acceptance_command: str = "") -> str:
-    """Spawn a worker in an isolated git worktree. model is required: follow your model-routing rules. Claude Hub routes hubopus (xhigh) and hubsonnet (high) require a studio project; other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Local agy-hydrogen and agy-flash serve one-shot VPS tasks. Use agy-sonnet or agy-opus for complex work while 3p-weekly usage is below 70%. Local Antigravity work is event-driven. Protected local luna retains its reason requirement. If the selected route is unavailable, report the blocker or wait; no native, model or API fallback. task_id must be an existing task_create reference, exclusively bound to this worker; invalid/busy ids reject the spawn. Alternatively pass auto_task_title (mutually exclusive with task_id; optional auto_task_priority 0-3 and orchestrator-only auto_task_acceptance_command) to create and bind a task atomically after admission/quota/conflict checks, idempotent on delivery_id. Empty base_branch uses pipeline parent/main strategy; ambiguity requires an explicit local branch. mcp_servers is a JSON object merged with defaults, excluding the orchestra key; survives restart. owned_dirs is a native array of strings (legacy JSON strings accepted) for advisory work areas, not an edit allowlist; overlaps are allowed. disabled_tools lists exact Orchestra names, adds to role bans and persists. tg_topic enables a dedicated Telegram topic. delivery_id is a UUID and preserves initial-delivery identity: if the outcome is ambiguous, repeat the same spawn_worker call with the same delivery_id and inputs. The existing worker and task receipt are returned without a duplicate. A closed quota gate refuses creation before worktree/session/task allocation. If the gate closes after creation, the initial task is held durably until it opens."""
+                       auto_task_acceptance_command: str = "",
+                       effort: str = "",
+                       persistent_deadline_seconds: int | None = None) -> str:
+    """Spawn an isolated git worktree worker. Follow model-routing, with no paid fallback.
+    Bind an existing task_id OR create auto_task_title (priority 0-3, orchestrator-only
+    auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
+    as exact names and mcp_servers as a JSON object. Empty base_branch uses pipeline policy.
+    Retry ambiguous calls with the same delivery_id and inputs. Quota gates precede allocation.
+    Leave effort empty or opt in to persistent for hubastra workers only, with acceptance_command,
+    active Pro weekly usage <70%, one globally, persistent_deadline_seconds 600..21600 (default 7200).
+    """
     if not model:
         raise ApiToolError(
             code="invalid_argument",
@@ -1691,6 +1700,10 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         "initial_task_title": task,
         "disabled_tools": parse_disabled_tools(disabled_tools),
     }
+    if effort:
+        body["effort"] = effort
+    if persistent_deadline_seconds is not None:
+        body["persistent_deadline_seconds"] = persistent_deadline_seconds
     if model_reason:
         body["model_reason"] = model_reason
     if mcp_servers:

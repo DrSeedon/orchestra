@@ -12,13 +12,13 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from app.task_refs import task_ref as public_task_ref
-from app.session import AgentSession, AgentStatus
+from app.session import AgentSession, AgentStatus, PERSISTENT_PROMPT
 from app.tool_scoping import parse_disabled_tools
 from app.session_state import ACTIVE_SESSION_STATUSES, platform_interruption_notice
 from app.events import InjectedMessage, MessageProvenance
@@ -44,7 +44,7 @@ from app.workspace import (
     repo_root, preflight_worktree_layout,
 )
 from app.models import (
-    COMPAT_MODEL_SPECS,
+    COMPAT_MODEL_SPECS, PersistentModeError, require_persistent_worker,
     CONTEXT_LIMITS,
     backend_for_model,
     execution_backend_for_model,
@@ -71,7 +71,7 @@ from app.pipeline import (
     validate_spawn,
 )
 from app.db import (
-    get_session, get_session_by_name, get_all_sessions, publish_ready_session,
+    get_session, get_session_by_name, get_all_sessions, has_persistent_worker, publish_ready_session,
     archive_session, get_stats, save_session, update_session_lifecycle,
     get_confirmed_runtime_handoff_attempt, get_latest_runtime_handoff_for_session,
     list_latest_runtime_handoffs,
@@ -157,7 +157,7 @@ def _check_spawn_task_owner(identity, scope):
     from app.db import _conn
     with _conn() as conn:
         row = conn.execute(
-            "SELECT t.worker_session_id, s.name, s.status FROM tm_tasks t "
+            "SELECT t.worker_session_id, t.acceptance_command, s.name, s.status FROM tm_tasks t "
             "LEFT JOIN sessions s ON s.id=t.worker_session_id AND s.scope=? "
             "WHERE t.id=? AND t.project_id=?",
             (scope, identity["id"], identity["project_id"]),
@@ -169,6 +169,7 @@ def _check_spawn_task_owner(identity, scope):
             f"task #{identity['par_number']} is already assigned{holder}. Create a separate task",
             "TASK_ALREADY_ASSIGNED", {"code": "CREATE_NEW_TASK", "tool": "task_create"}, worker,
         )
+    return row["acceptance_command"] if row else None
 
 
 class LifecycleQuarantineError(RuntimeError):
@@ -588,6 +589,7 @@ class SessionManager:
     def __init__(self):
         self.sessions: dict[str, AgentSession] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._persistent_spawn_lock = asyncio.Lock()
         self._spawn_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._scope_ownership_locks: dict[str, asyncio.Lock] = {}
         self._background_cleanup_tasks: set[asyncio.Task] = set()
@@ -761,12 +763,14 @@ class SessionManager:
                              auto_task_acceptance_command: str = "",
                              model_policy_override_reason: str = "",
                              model_reason: str = "", standalone: bool = False,
-                             effort_override: str | None = None) -> AgentSession:
+                             effort_override: str | None = None,
+                             persistent_deadline_seconds: int | None = None) -> AgentSession:
         normalized_scope = scope.rstrip("/")
         key = (normalized_scope, name)
         lock = self._spawn_locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        async with lock, AsyncExitStack() as reservations:
             return await self._create_session_locked(
+                reservations=reservations,
                 name=name,
                 scope=normalized_scope,
                 cwd=cwd,
@@ -798,9 +802,10 @@ class SessionManager:
                 model_reason=model_reason,
                 standalone=standalone,
                 effort_override=effort_override,
+                persistent_deadline_seconds=persistent_deadline_seconds,
             )
 
-    async def _create_session_locked(self, name: str, scope: str, cwd: str, model: str,
+    async def _create_session_locked(self, reservations: AsyncExitStack, name: str, scope: str, cwd: str, model: str,
                              system_prompt: str = "", use_worktree: bool = False,
                              repo_path: str | None = None, is_orchestrator: bool = False,
                              role: str = "", task_id: str = "", description: str = "",
@@ -821,15 +826,21 @@ class SessionManager:
                              model_policy_override_reason: str = "",
                              model_reason: str = "",
                              standalone: bool = False,
-                             effort_override: str | None = None) -> AgentSession:
+                             effort_override: str | None = None,
+                             persistent_deadline_seconds: int | None = None) -> AgentSession:
         scope = scope.rstrip("/")
         cwd = cwd.rstrip("/")
         if (task_id or "").strip() and (auto_task_title or "").strip():
             raise ValueError("task_id and auto_task_title are mutually exclusive")
         model = resolve_model(model)
+        if effort_override == "persistent":
+            require_persistent_worker(model, is_orchestrator=is_orchestrator or standalone,
+                                      role=role or "worker", name=name)
+        elif effort_override and persistent_deadline_seconds is not None:
+            raise PersistentModeError("persistent_deadline_seconds requires persistent effort")
         if standalone and (parent_name or parent_id):
             raise ValueError("standalone sessions cannot have a parent")
-        if effort_override is not None and (
+        if effort_override not in (None, "persistent") and (
             not standalone or backend_for_model(model) != "codex"
             or effort_override not in {"low", "medium", "high", "xhigh"}
         ):
@@ -924,6 +935,57 @@ class SessionManager:
         ensure_hub_worker_allowed(model, role=role, pipeline=pipeline, scope=scope, task_id=task_id)
         ensure_hub_orchestrator_allowed(model, is_orchestrator=is_orch, role=role)
 
+        bt = execution_backend_for_model(model)
+        rr = get_role(pipeline, role)
+        effort = effort_override or resolve_effort(getattr(rr, "effort", None), model, bt, at_spawn=True)
+        persistent = effort == "persistent"
+        if persistent:
+            require_persistent_worker(model, is_orchestrator=is_orch or is_orchestrator or standalone,
+                                      role=role, name=name)
+            if persistent_deadline_seconds is None:
+                persistent_deadline_seconds = 7200
+            if type(persistent_deadline_seconds) is not int or not 600 <= persistent_deadline_seconds <= 21600:
+                raise PersistentModeError("persistent_deadline_seconds must be in 600..21600")
+            # Hold across every await through publication, independently of name/scope.
+            if self._persistent_spawn_lock.locked():
+                raise PersistentModeError("another persistent worker is being admitted", 409)
+            await reservations.enter_async_context(self._persistent_spawn_lock)
+            if (any(getattr(s, "effort", None) == "persistent" and s.status != "archived"
+                    for s in self.sessions.values()) or await asyncio.to_thread(has_persistent_worker)):
+                raise PersistentModeError("another persistent worker is still non-archived", 409)
+        elif persistent_deadline_seconds is not None:
+            raise PersistentModeError("persistent_deadline_seconds requires persistent effort")
+
+        task_identity = None
+        command = auto_task_acceptance_command
+        if task_id:
+            from app.tm import resolve_scoped_task_identity
+            try:
+                task_identity = await asyncio.to_thread(resolve_scoped_task_identity, scope, task_id)
+            except ValueError as exc:
+                if persistent:
+                    raise PersistentModeError("persistent requires a valid bound task with acceptance_command") from exc
+                raise
+            command = await asyncio.to_thread(_check_spawn_task_owner, task_identity, scope)
+
+        auto_title = (auto_task_title or "").strip()
+        should_allocate_task = (
+            (bool(auto_title) or (planned_initial_turn and not is_orch))
+            and not task_id
+        )
+        if persistent:
+            from app.acceptance import parse_acceptance_command
+            from app.quota_gate import require_persistent_capacity
+
+            if not (task_identity or should_allocate_task) or not (command or "").strip():
+                raise PersistentModeError("persistent requires a task with a non-empty acceptance_command")
+            try:
+                parse_acceptance_command(command)
+            except ValueError as exc:
+                raise PersistentModeError("invalid persistent acceptance_command") from exc
+            await require_persistent_capacity()
+            prompt_overlay = PERSISTENT_PROMPT + prompt_overlay
+
         # Idle creation is a control action; gate only a planned initial turn.
         # Refuse before allocating a task, session or worktree (V-1036).
         # Delivery still rechecks admission if the gate closes after creation.
@@ -937,18 +999,6 @@ class SessionManager:
         from app.hub_pool import require_hub_capacity
 
         await require_hub_capacity(model)
-
-        task_identity = None
-        if task_id:
-            from app.tm import resolve_scoped_task_identity
-            task_identity = await asyncio.to_thread(resolve_scoped_task_identity, scope, task_id)
-            await asyncio.to_thread(_check_spawn_task_owner, task_identity, scope)
-
-        auto_title = (auto_task_title or "").strip()
-        should_allocate_task = (
-            (bool(auto_title) or (planned_initial_turn and not is_orch))
-            and not task_id
-        )
 
         # Резолв базовой ветки worktree по стратегии манифеста (DESIGN §10, B3).
         # Делаем ДО create_worktree, когда pipeline/role/parent_name уже определены.
@@ -998,10 +1048,6 @@ class SessionManager:
             tg_topic = True
 
         custom_mcp = _parse_custom_mcp(mcp_servers)
-        bt = execution_backend_for_model(model)
-        _rr_effort = get_role(pipeline, role)
-        raw_effort = getattr(_rr_effort, "effort", None) if _rr_effort else None
-        effort = effort_override or resolve_effort(raw_effort, model, bt)
         session_id = str(uuid.uuid4())
         session = AgentSession(
             id=session_id, name=name, scope=scope, cwd=cwd, model=model,
@@ -1015,6 +1061,7 @@ class SessionManager:
             disabled_tools=parse_disabled_tools(disabled_tools),
             mcp_servers_custom=custom_mcp,
             backend_type=bt, effort=effort, task_id=task_id, description=description,
+            persistent_deadline_at=time.time() + persistent_deadline_seconds if persistent else None,
             base_branch=base_branch,
             owned_dirs=owned_dirs,
             model_reason=model_reason,
@@ -1130,6 +1177,8 @@ class SessionManager:
             except BaseException as publish_error:
                 await compensate_after(publish_error)
                 if isinstance(publish_error, sqlite3.IntegrityError):
+                    if persistent and "sessions.effort" in str(publish_error):
+                        raise PersistentModeError("another persistent worker is still non-archived", 409) from publish_error
                     owner = get_session_by_name(name, scope)
                     if owner:
                         raise _name_conflict(name, owner) from publish_error
@@ -1139,13 +1188,52 @@ class SessionManager:
                 raise
 
             self.sessions[session.id] = session
+            self._arm_persistent_deadline(session)
             return session
 
         finalize_task = asyncio.create_task(finalize())
         await _wait_owned_task(finalize_task)
         return finalize_task.result()
 
+    def _arm_persistent_deadline(self, session: AgentSession) -> None:
+        if getattr(session, "effort", None) != "persistent":
+            return
+        session.cancel_persistent_timer()
+        session._persistent_timer = session._spawn_bg(self._watch_persistent_deadline(session))
+
+    async def _watch_persistent_deadline(self, session: AgentSession) -> None:
+        from app import turn_signals
+
+        while remaining := session.persistent_time_left():
+            # Recheck UTC after a clock correction, including across web restarts.
+            await asyncio.sleep(min(remaining, 30))
+        if self.sessions.get(session.id) is not session:
+            return
+        notice = "Persistent deadline expired. Worker stopped. Commits and worktree preserved."
+        try:
+            await asyncio.wait_for(session.interrupt(), timeout=10)
+        except Exception as exc:
+            session._log("error", f"Deadline interrupt failed ({type(exc).__name__}), disconnecting")
+            try:
+                await asyncio.wait_for(session._disconnect_backend(), timeout=10)
+            except Exception:
+                notice = "Persistent deadline expired. Stop unconfirmed, check this worker immediately."
+                logger.exception("Persistent deadline disconnect failed for %s", session.name)
+            else:
+                session._finish_failed_running_turn("persistent deadline expired")
+        session._log("status", notice)
+        # Manual interrupt suppresses the normal idle report. Use a durable, restart-stable key.
+        signal = await asyncio.to_thread(
+            turn_signals.record, key=f"persistent-deadline:{session.id}",
+            worker_session_id=session.id, worker_name=session.name, scope=session.scope,
+            turn_ok=False, stop_reason="persistent_deadline", summary=notice,
+        )
+        if signal is not None:
+            await turn_signals.deliver_due(self, [signal])
+
     async def _auto_switch_before_delivery(self, session: AgentSession) -> None:
+        if getattr(session, "effort", None) == "persistent":
+            session._check_persistent_deadline()
         if not getattr(session, "loaded", True):
             durable = await asyncio.to_thread(get_session, session.id)
             if durable:
@@ -1171,6 +1259,8 @@ class SessionManager:
                 )
         if not session.needs_switch:
             return
+        if getattr(session, "effort", None) == "persistent":
+            raise PersistentModeError("persistent worker cannot start an unbound task", 403)
         lifecycle = await asyncio.to_thread(self.lifecycle_quarantine, session)
         if lifecycle:
             raise LifecycleQuarantineError(lifecycle)
@@ -1631,6 +1721,7 @@ class SessionManager:
                     ) from exc
                 from app import fan_barrier
                 fan_barrier.on_child_killed(session.name)
+                session.cancel_persistent_timer()
                 session._cancel_precompact_timer("removed")
                 self.sessions.pop(session_id, None)
                 return True
@@ -1741,6 +1832,7 @@ class SessionManager:
             owner = cached_profile(profile_home)
             if owner is not None:
                 await owner.release_session(session.session_id)
+        session.cancel_persistent_timer()
         self.sessions.pop(session_id, None)
         self.drain.notify_settled()
         await asyncio.to_thread(self._cleanup_cli_home, session_id)
@@ -1993,6 +2085,7 @@ class SessionManager:
             owned_dirs=parse_owned_dirs(row.get("owned_dirs")),
             tg_topic=bool(row.get("tg_topic") or 0),
             effort=row.get("effort") or None,
+            persistent_deadline_at=row.get("persistent_deadline_at"),
             codex_speed="fast" if row.get("codex_speed") == "fast" else "standard",
             loaded=False,
             db_row=row,
@@ -2435,7 +2528,9 @@ class SessionManager:
             # committed. Hydrating the captured row would publish a live session that
             # silently disagrees with SQLite — for ownership that means a worker running
             # under a boundary the database says it no longer has.
-            return await self._load_from_db(get_session(session_id) or db_row)
+            session = await self._load_from_db(get_session(session_id) or db_row)
+            self._arm_persistent_deadline(session)
+            return session
 
     def assemble_prompt(
         self, *, pipeline: str, role: str, scope: str, is_orch: bool, name: str,
@@ -2602,6 +2697,7 @@ class SessionManager:
             disabled_tools=parse_disabled_tools(db_row.get("disabled_tools")),
             mcp_servers_custom=custom_mcp,
             backend_type=stored_bt, effort=db_row.get("effort") or None,
+            persistent_deadline_at=db_row.get("persistent_deadline_at"),
             codex_speed="fast" if db_row.get("codex_speed") == "fast" else "standard",
             runtime_handoff=db_row.get("runtime_handoff") or "",
             history_import_source=db_row.get("history_import_source") or None,
@@ -3081,7 +3177,7 @@ class SessionManager:
                 attachment_params = tuple(active_attachments.keys())
             if wake_session_id:
                 resumable = [dict(r) for r in c.execute(
-                    "SELECT * FROM sessions WHERE (session_id IS NOT NULL "
+                    "SELECT * FROM sessions WHERE ((session_id IS NOT NULL OR effort='persistent') "
                     "AND status IN ('running', 'interrupted', 'idle', 'waiting')) "
                     "OR id IN (SELECT session_id FROM restart_cut_turns) "
                     f"OR (id = ? AND status != 'archived'){attachment_clause}",
@@ -3089,7 +3185,7 @@ class SessionManager:
                 ).fetchall()]
             else:
                 resumable = [dict(r) for r in c.execute(
-                    "SELECT * FROM sessions WHERE (session_id IS NOT NULL "
+                    "SELECT * FROM sessions WHERE ((session_id IS NOT NULL OR effort='persistent') "
                     "AND status IN ('running', 'interrupted', 'idle', 'waiting')) "
                     f"OR id IN (SELECT session_id FROM restart_cut_turns){attachment_clause}",
                     attachment_params,
@@ -3170,6 +3266,13 @@ class SessionManager:
         agy_restart_slot = 0
         for row, session in loaded_rows:
             sid = row["id"]
+            # The runner must be adopted before interrupting an overdue turn.
+            if getattr(session, "effort", None) == "persistent":
+                if not session.persistent_time_left():
+                    await self._watch_persistent_deadline(session)
+                    acknowledge_restart_cut_turns([sid])
+                    continue
+                self._arm_persistent_deadline(session)
             if sid == wake_session_id and wake_payload:
                 wake_handled = True
                 was_cut = (

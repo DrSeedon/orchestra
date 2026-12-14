@@ -175,6 +175,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         id="hub-gpt-6.3-astra", name="Hub: GPT-6.3 Astra",
+        input_modalities=("text", "image", "audio"),
         runtime="hub", provider="hub", default_agents=True,
     ),
     ModelSpec(
@@ -2668,11 +2669,24 @@ def validate_model_reason(model: str, reason: str = "", **context) -> str:
     return ""
 
 
+class PersistentModeError(ValueError):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def require_persistent_worker(model: str, *, is_orchestrator: bool, role: str = "worker",
+                              name: str = "") -> None:
+    """Check the canonical billing identity before stripping the relay prefix."""
+    if model != HUB_ASTRA_MODEL:
+        raise PersistentModeError(f"persistent effort requires {HUB_ASTRA_MODEL}", 403)
+    if is_orchestrator or role != "worker" or re.search(r"(?:^|[._-])(?:cron|watch)", name, re.I):
+        raise PersistentModeError("persistent effort is restricted to regular workers", 403)
+
+
 HUB_NATIVE_AUDIO_MODELS = frozenset({HUB_NEON_MODEL, HUB_HYDROGEN_MODEL})
-# Verified empirically on local VPS codex-cli 0.177.3 via LocalAudioUserInput.
-# hub-gpt-6.3-astra is excluded: hub Hub (codex 0.174.0) returns HTTP 400
-# "Audio input is not supported by this model", so Hub stays on Deepgram.
-NATIVE_CODEX_AUDIO_MODELS = frozenset({"gpt-6.3-astra"})
+# Verified with codex-cli 0.177.3 both locally and over the Hub relay.
+NATIVE_CODEX_AUDIO_MODELS = frozenset({"gpt-6.3-astra", HUB_ASTRA_MODEL})
 
 
 def supports_native_audio_input(target: object) -> bool:

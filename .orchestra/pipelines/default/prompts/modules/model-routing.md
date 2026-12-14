@@ -18,12 +18,18 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | Route | Effort and use |
 |---|---|
 | `hubsol` | High. Default worker for coding, refactoring, audits and general engineering without VPS secrets. |
-| `hubastra` | High default (GPT-6.3 Astra; `persistent` opt-in only for explicit evaluation actors; `hubastra62` / `astra62` kept as explicit fallback/rollback). Hard debugging, deep audits, math, fact-checking and science. Local VPS `astra` supports native audio (`localAudio`); Hub `hubastra` (`codex-cli 0.174.0`) stays on Deepgram until Hub CLI upgrades. |
+| `hubastra` | High by default for debugging, deep audits, math and science. Hub and local `astra` support native `localAudio` on Codex CLI 0.177.3. Keep `hubastra62` and `astra62` for explicit rollback. |
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhydrogen` | High. Fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` (`hub-grok-4.7`) | Admitted Hub Grok worker (owner decision, 2026-12-04). |
 | `hubopus` | Opus xhigh. studio projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in non-studio projects — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
 | `hubsonnet` | studio projects only (Sonnet high). Direct Anthropic is also studio-only. |
+
+Only a regular `hubastra` worker may opt in to `effort="persistent"` (owner decision, 2026-12-14).
+Bind a task with `acceptance_command` or set `auto_task_acceptance_command` at spawn.
+One non-archived persistent worker is allowed globally. Active Hub Codex Pro weekly usage
+must be freshly verified below 70%. Set `persistent_deadline_seconds` to 600–21600
+(default 7200). The deadline survives restarts and stops work with Git files preserved.
 
 Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.

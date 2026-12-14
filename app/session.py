@@ -28,6 +28,7 @@ from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
     execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed,
+    PersistentModeError, require_persistent_worker,
     hub_worker_context, claude_profile_for_model, provider_account_for_model,
 )
 from app.prompting import (
@@ -84,6 +85,17 @@ from app.db import (
     tool_error_add, update_runtime_handoff_attempt, update_runtime_handoff_status,
 )
 from app.errtext import err_text
+
+
+PERSISTENT_PROMPT = """
+
+<persistent-worker>
+Run git commit on your assigned branch after every green milestone.
+Once acceptance_command exits 0 and all required checks are green, report and exit immediately.
+Do no speculative polishing. If the same error repeats 3 consecutive times without measurable
+progress, STOP immediately, write BLOCKER.md with exact reproduction and diagnostics, and report blocked.
+Never rewrite unrelated modules or weaken or delete tests to pass the oracle.
+</persistent-worker>"""
 
 
 def _prompt_sha256(text: str) -> str:
@@ -539,6 +551,8 @@ class AgentSession:
     on_error: Optional[callable] = field(default=None, repr=False)
     backend_type: str = "claude"
     effort: str | None = None
+    persistent_deadline_at: float | None = field(default=None, kw_only=True)
+    _persistent_timer: asyncio.Task | None = field(default=None, init=False, repr=False)
     runtime_handoff: str = ""
     history_import_source: str | None = None
     last_summary: str = ""
@@ -1076,6 +1090,10 @@ class AgentSession:
             hints = skillcache_hints(self.scope, self.id, self.role, runtime, self.disabled_tools)
             if hints:
                 system_prompt = f"{system_prompt}\n\n{hints}"
+        if self.effort == "persistent":
+            require_persistent_worker(model, is_orchestrator=self.is_orchestrator, role=self.role, name=self.name)
+            if PERSISTENT_PROMPT not in system_prompt:
+                system_prompt += PERSISTENT_PROMPT
         context = BackendBuildContext(
             model=model,
             provider=spec.provider,
@@ -1563,6 +1581,21 @@ class AgentSession:
         task.add_done_callback(_on_done)
         return task
 
+    def persistent_time_left(self) -> float:
+        deadline = self.persistent_deadline_at
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            return 0
+        return max(0, deadline - time.time())
+
+    def _check_persistent_deadline(self) -> None:
+        if self.effort == "persistent" and not self.persistent_time_left():
+            raise PersistentModeError("persistent deadline expired; worker cannot resume", 403)
+
+    def cancel_persistent_timer(self) -> None:
+        if self._persistent_timer is not None:
+            self._persistent_timer.cancel()
+            self._persistent_timer = None
+
     async def start(
         self,
         initial_message: str | None = None,
@@ -1648,6 +1681,7 @@ class AgentSession:
         return codex_writer_conflict(self.id, self.session_id, model=self.model)
 
     def _check_delivery_preflight(self) -> None:
+        self._check_persistent_deadline()
         ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
         writer_error = self.codex_writer_error()
         if writer_error is not None:
@@ -1730,6 +1764,7 @@ class AgentSession:
         input_provenance=None,
     ) -> None:
         """Publish the single in-memory/DB transition into a running turn."""
+        self._check_persistent_deadline()
         if self.backend_type == "antigravity" and not owner_initiated:
             from app.antigravity_acp import ensure_interactive_input
             ensure_interactive_input(self.model, input_provenance, target_session=self)
@@ -1912,6 +1947,7 @@ class AgentSession:
         while True:
             await self._lifecycle_lock.acquire()
             try:
+                self._check_persistent_deadline()
                 ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
             except BaseException:
                 self._lifecycle_lock.release()
@@ -2848,7 +2884,7 @@ class AgentSession:
         значении: сломанный манифест не должен веером пересобирать бэкенды всем живым
         агентам. Legacy-сессии без роли/пайплайна живут на значении из БД.
         """
-        if self.status == AgentStatus.RUNNING or not self.pipeline or not self.role:
+        if self.effort == "persistent" or self.status == AgentStatus.RUNNING or not self.pipeline or not self.role:
             return False
         try:
             from app.pipeline import get_role, resolve_effort
@@ -5775,6 +5811,12 @@ class AgentSession:
         )
 
         async with self._lifecycle_lock:
+            if self.effort == "persistent":
+                try:
+                    require_persistent_worker(new_model, is_orchestrator=self.is_orchestrator,
+                                              role=self.role, name=self.name)
+                except PersistentModeError as exc:
+                    return {"ok": False, "error": str(exc), "error_code": "persistent"}
             if self._compacting:
                 return {"ok": False, "error": "cannot change model while compacting"}
             try:
@@ -6613,6 +6655,7 @@ class AgentSession:
         return True
 
     async def stop(self) -> None:
+        self.cancel_persistent_timer()
         # Единственный вызывающий — shutdown_all(), то есть выключение сервера
         # (пользовательский стоп идёт через interrupt()). Поэтому агент, застигнутый
         # в RUNNING, не «закончил ход», а оборван: помечаем это в БД, иначе старт
@@ -6842,6 +6885,7 @@ class AgentSession:
             "progress_status": self.progress_status,
             "backend_type": self.backend_type,
             "effort": self.effort or "",
+            "persistent_deadline_at": self.persistent_deadline_at,
             "runtime_handoff": self.runtime_handoff,
             "history_import_source": self.history_import_source,
             "last_summary": self.last_summary,
@@ -6950,6 +6994,8 @@ class AgentSession:
             "backend_type": self.backend_type,
             "runtime": self.backend_type,
             **codex_speed_view(self.backend_type, self.model, self.codex_speed),
+            **({"effort": self.effort, "persistent_deadline_at": self.persistent_deadline_at}
+               if self.effort == "persistent" else {}),
             "provider": get_model_spec(self.model).provider,
             "provider_account": (getattr(self._backend, "provider_account", None)
                                  if self.model.startswith("gemini-web/") else provider_account_for_model(self.model)),

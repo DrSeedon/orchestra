@@ -19,7 +19,7 @@ from typing import Literal, Union
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models import ALIASES, MODELS
+from app.models import ALIASES, HUB_ASTRA_MODEL, MODELS
 from app.tool_scoping import parse_disabled_tools
 
 logger = logging.getLogger(__name__)
@@ -317,13 +317,17 @@ class RoleSpec(BaseModel):
           разобран раньше него — отказ или выброс потеряли бы валидную строку из-за
           порядка инициализации.
 
-        Скаляр не трогаем вовсе — обратная совместимость.
+        Скаляр сохраняем для обратной совместимости, кроме ограниченного по модели persistent.
         """
+        if v == "persistent":
+            raise ValueError("persistent must be scoped to the exact Hub Astra model")
         if not isinstance(v, dict):
             return v
         from app.backend_codex import CODEX_REASONING_EFFORTS  # владелец набора ступеней
         out: dict[str, str] = {}
         for key, val in v.items():
+            if val == "persistent" and _canon_model(key) != HUB_ASTRA_MODEL:
+                raise ValueError(f"persistent effort requires {HUB_ASTRA_MODEL}")
             if val not in CODEX_REASONING_EFFORTS:
                 raise ValueError(
                     f"effort['{key}']: unknown level '{val}'; "
@@ -346,6 +350,12 @@ class RoleSpec(BaseModel):
                     f"сработает только если такая модель появится в реестре")
                 out[key] = val
         return out
+
+    @model_validator(mode="after")
+    def _persistent_worker_only(self):
+        if self.kind != "worker" and isinstance(self.effort, dict) and "persistent" in self.effort.values():
+            raise ValueError("persistent effort requires a worker")
+        return self
 
     @field_validator("modules")
     @classmethod
@@ -377,6 +387,8 @@ class PipelineConfig(BaseModel):
         """can_spawn ⊆ roles (кроме '*'): ссылка на несуществующую роль → ошибка."""
         known = set(self.roles)
         for rname, r in self.roles.items():
+            if rname != "worker" and isinstance(r.effort, dict) and "persistent" in r.effort.values():
+                raise ValueError("persistent is only available to the worker role")
             for child in r.can_spawn:
                 if child != "*" and child not in known:
                     raise ValueError(
@@ -597,18 +609,27 @@ def default_codex_effort(model: str, *, role: str = "", is_orchestrator: bool = 
     return "high"
 
 
-def resolve_effort(effort: EffortSpec | None, model: str, runtime: str) -> str | None:
+def resolve_effort(effort: EffortSpec | None, model: str, runtime: str, *,
+                   at_spawn: bool = False) -> str | None:
     """Ступень эффорта под конкретную модель спавна.
 
     Скаляр — как раньше. Карта — точный id модели → рантайм → ``default`` → None.
     ``model`` ожидается уже канонизованным (``resolve_model``), но alias тоже переживёт.
     """
     if isinstance(effort, str):
+        if effort == "persistent":
+            raise ValueError("persistent requires an exact model binding")
         return effort or None
     if not isinstance(effort, dict):
         return None
     canonical = _canon_model(model)
     if effort.get(canonical):
+        if effort[canonical] == "persistent":
+            if canonical != HUB_ASTRA_MODEL:
+                raise ValueError(f"persistent effort requires {HUB_ASTRA_MODEL}")
+            # A reload or model switch cannot grant a new admission.
+            if not at_spawn:
+                return None
         return effort[canonical]
     if canonical in {
         "antigravity/gemini-pro-orchestrator-g1-pro",
@@ -624,6 +645,8 @@ def resolve_effort(effort: EffortSpec | None, model: str, runtime: str) -> str |
         return suffix.group(1)
     for key in (runtime, "default"):
         val = effort.get(key)
+        if val == "persistent":
+            raise ValueError("persistent requires an exact model binding")
         if val:
             return val
     return None

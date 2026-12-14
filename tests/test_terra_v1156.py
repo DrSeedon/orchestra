@@ -16,6 +16,7 @@ from app.routes.sessions import CreateSessionRequest
 from app.routes.system import get_models_catalog, list_models
 
 TERRA = "gpt-6.1-terra"
+SOL = "gpt-6.2-sol"
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +36,7 @@ def test_alias_reaches_native_model_and_request(alias, tmp_path):
     )
     assert models.backend_for_model(spec.id) == "codex"
     assert models.CONTEXT_LIMITS[TERRA] == CODEX_CONTEXT_LIMITS[TERRA] == 258400
-    assert models.resolve_model("sol") == models.resolve_model("codex") == "gpt-6.1-sol"
+    assert models.resolve_model("sol") == models.resolve_model("codex") == SOL
     assert models.resolve_model("luna") == "gpt-6-luna"
     models.validate_model_registry()
 
@@ -88,7 +89,7 @@ def test_old_flags_and_billing_do_not_open_terra_to_agents(monkeypatch, billing)
 def test_standard_api_equivalent_prices_charge_each_token_once(tokens, expected):
     assert _codex_cost(TERRA, *tokens) == pytest.approx(expected)
     assert _codex_cost(TERRA, *tokens) == pytest.approx(
-        _codex_cost("gpt-6.1-sol", *tokens) / 2,
+        _codex_cost(SOL, *tokens) / 2,
     )
     # Persisted old Terra is still its own model, with its historical rates.
     assert models.get_model_spec("gpt-5.6-terra").id == "gpt-5.6-terra"
@@ -114,7 +115,7 @@ async def test_recovered_terra_thread_sends_exact_model_and_existing_server_effo
         "model": TERRA, "effort": effort,
     })
     assert backend.session_id == "synthetic-thread"
-    assert CODEX_REASONING_EFFORTS == {"low", "medium", "high", "xhigh", "max"}
+    assert CODEX_REASONING_EFFORTS == {"low", "medium", "high", "xhigh", "max", "persistent"}
 
 
 def test_runtime_catalog_context_overrides_conservative_fallback(tmp_path, monkeypatch):
@@ -148,7 +149,7 @@ def test_terra_inherits_sol_quota_pool_and_policy(used, expected):
     }]}}
     decisions = [quota_gate.evaluate_worker_admission(
         model, providers, {"codex": now}, now=now,
-    ) for model in (TERRA, "gpt-6.1-sol")]
+    ) for model in (TERRA, SOL)]
     for decision in decisions:
         assert decision.provider == "codex"
         assert decision.lane == "sol"

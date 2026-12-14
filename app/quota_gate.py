@@ -26,10 +26,52 @@ from threading import Lock
 from typing import Awaitable, Callable, Mapping
 from zoneinfo import ZoneInfo
 
+import httpx
 from dotenv import dotenv_values
 
-from app.models import backend_for_model, claude_profile_for_model, provider_account_for_model, resolve_model
+from app.models import (
+    PersistentModeError, backend_for_model, claude_profile_for_model,
+    provider_account_for_model, resolve_model,
+)
 from app.runtime_registry import get_runtime
+
+
+async def require_persistent_capacity() -> None:
+    """No cache, inactive-slot fallback or unknown-quota allowance for persistent."""
+    from app.hub_relay import relay_base_url
+
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
+            response = await client.get(f"{relay_base_url()}/relay/limits")
+        if response.status_code != 200:
+            raise ValueError
+        raw = response.json()
+        if raw.get("error") or raw.get("available", True) is not True:
+            raise ValueError
+        codex = raw["providers"]["codex"]
+        active = codex["active_id"]
+        if (codex.get("error") or not isinstance(active, str) or not active.strip()
+                or not isinstance(codex["ids"], list)):
+            raise ValueError
+        slot, = (item for item in codex["ids"] if item["id"] == active)
+        if (slot.get("error") or slot.get("rejected") or slot.get("creds_loaded", True) is not True
+                or slot["plan"].strip().lower() not in {"pro", "chatgpt pro"}
+                or not isinstance(slot["windows"], list)):
+            raise ValueError
+        weekly, = (window for window in slot["windows"] if window["kind"] == "weekly")
+        used = weekly["used_pct"]
+        if "resets_at" in weekly and (parse_quota_timestamp(weekly["resets_at"]) or 0) <= time.time():
+            raise ValueError
+        if (weekly.get("window_minutes", 10080) != 10080
+                or type(used) not in (int, float) or not 0 <= used <= 100):
+            raise ValueError
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, TypeError, KeyError,
+            AttributeError, RecursionError, OverflowError) as exc:
+        raise PersistentModeError(
+            "persistent refused: /relay/limits cannot confirm active Hub Codex Pro weekly usage", 403,
+        ) from exc
+    if used >= 70:
+        raise PersistentModeError("persistent requires active Hub Codex Pro weekly usage < 70%", 403)
 
 
 def _env_float_var(name: str, default: float, *, minimum: float, maximum: float) -> float:

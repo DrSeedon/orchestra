@@ -1,4 +1,4 @@
-"""Tests for empirically verified native audio input on local VPS gpt-6.3-astra."""
+"""Tests for empirically verified native audio input on local and Hub gpt-6.3-astra."""
 from __future__ import annotations
 
 import asyncio
@@ -12,15 +12,18 @@ from app import backend_codex, models, native_voice
 from app.backend_codex import CodexBackend
 
 
+pytestmark = pytest.mark.usefixtures("isolated_hub_env")
+
+
 class TestSupportsNativeAudioInputAstra63:
     def test_local_astra63_models_and_session_objects_enabled(self):
         spec = models.get_model_spec("gpt-6.3-astra")
         assert spec.input_modalities == ("text", "image", "audio")
         assert "gpt-6.3-astra" in models.NATIVE_CODEX_AUDIO_MODELS
-        assert "hub-gpt-6.3-astra" not in models.NATIVE_CODEX_AUDIO_MODELS
+        assert "hub-gpt-6.3-astra" in models.NATIVE_CODEX_AUDIO_MODELS
 
         hub_spec = models.get_model_spec("hub-gpt-6.3-astra")
-        assert "audio" not in hub_spec.input_modalities
+        assert "audio" in hub_spec.input_modalities
 
         for target in (
             "gpt-6.3-astra",
@@ -33,12 +36,6 @@ class TestSupportsNativeAudioInputAstra63:
             {"model": "gpt-6.3-astra"},
             {"model": "astra"},
             {"model": "astra63"},
-        ):
-            assert models.supports_native_audio_input(target) is True, f"Expected True for {target!r}"
-
-    def test_hub_astra63_and_older_codex_models_disabled(self, monkeypatch):
-        monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", raising=False)
-        for target in (
             "hub-gpt-6.3-astra",
             "hubastra",
             "hubastra63",
@@ -47,6 +44,14 @@ class TestSupportsNativeAudioInputAstra63:
             SimpleNamespace(model="hubastra"),
             SimpleNamespace(model="hubastra63"),
             {"model": "hub-gpt-6.3-astra"},
+        ):
+            assert models.supports_native_audio_input(target) is True, f"Expected True for {target!r}"
+
+    def test_sol_and_older_codex_models_disabled(self, monkeypatch):
+        monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", raising=False)
+        for target in (
+            "hub-gpt-6.2-sol",
+            "hubsol",
             "gpt-6.2-astra",
             "astra62",
             "hub-gpt-6.2-astra",
@@ -183,13 +188,15 @@ class TestCodexBackendNativeAudio:
             assert other._relay_spec is None
             assert other._build_user_input_items(msg) == [{"type": "text", "text": msg}]
 
-        # Hub relay with underlying gpt-6.3-astra MUST NOT attach localAudio.
+        # Hub Astra uses the same validated localAudio inputs.
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "codex")
         monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))
         hub_relay_astra63 = CodexBackend(model="hub-gpt-6.3-astra", cwd=str(tmp_path))
         assert hub_relay_astra63._relay_spec is not None
         assert hub_relay_astra63.model == "gpt-6.3-astra"
-        assert hub_relay_astra63._build_user_input_items(msg) == [{"type": "text", "text": msg}]
+        assert hub_relay_astra63._build_user_input_items(msg) == local_astra63._build_user_input_items(msg)
+        hub_sol = CodexBackend(model="hub-gpt-6.2-sol", cwd=str(tmp_path))
+        assert hub_sol._build_user_input_items(msg) == [{"type": "text", "text": msg}]
 
     @pytest.mark.asyncio
     async def test_send_turn_start_and_steer_attach_local_audio_only_for_local_astra63(self, tmp_path, monkeypatch):
@@ -239,7 +246,7 @@ class TestCodexBackendNativeAudio:
         })
 
     @pytest.mark.asyncio
-    async def test_send_does_not_attach_local_audio_on_hub_relay_or_astra62(self, tmp_path, monkeypatch):
+    async def test_send_attaches_local_audio_on_hub_astra63_only(self, tmp_path, monkeypatch):
         uploads, ogg, _mp3, _mp4 = self._make_voice_uploads(tmp_path)
         monkeypatch.setattr(backend_codex, "UPLOADS_DIR", uploads)
         monkeypatch.setattr("app.provider_safety.verify_provider_egress", AsyncMock())
@@ -260,7 +267,7 @@ class TestCodexBackendNativeAudio:
             "effort": "high",
         })
 
-        # 2. Hub relay gpt-6.3-astra: text only (both turn/start and turn/steer)
+        # 2. Hub relay gpt-6.3-astra: native audio (both turn/start and turn/steer)
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "codex")
         monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "relay"))
         monkeypatch.setattr(backend_codex, "_CODEX_HOME_ROOT", tmp_path / "managed")
@@ -274,7 +281,7 @@ class TestCodexBackendNativeAudio:
         await bhub.send(msg)
         bhub._request.assert_awaited_once_with("turn/start", {
             "threadId": "thread-hub63",
-            "input": [{"type": "text", "text": msg}],
+            "input": [{"type": "text", "text": msg}, {"type": "localAudio", "path": str(ogg)}],
             "model": "gpt-6.3-astra",
             "effort": "high",
         })
@@ -285,7 +292,7 @@ class TestCodexBackendNativeAudio:
         bhub._request.assert_awaited_once_with("turn/steer", {
             "threadId": "thread-hub63",
             "expectedTurnId": "turn-hub1",
-            "input": [{"type": "text", "text": msg}],
+            "input": [{"type": "text", "text": msg}, {"type": "localAudio", "path": str(ogg)}],
         })
 
     def test_retarget_model_toggles_local_audio_support(self, tmp_path, monkeypatch):
@@ -307,7 +314,8 @@ class TestCodexBackendNativeAudio:
 
 
 class TestTgBridgeAstra63Routing:
-    def test_tg_voice_skips_deepgram_for_local_astra63_and_uses_deepgram_for_hub_astra63(self, tmp_path):
+    @pytest.mark.parametrize("model", ["gpt-6.3-astra", "hub-gpt-6.3-astra"])
+    def test_tg_voice_skips_deepgram_for_astra63(self, tmp_path, model):
         import app.tg_bridge as tg_bridge
 
         audio_file = tmp_path / "voice.ogg"
@@ -324,8 +332,7 @@ class TestTgBridgeAstra63Routing:
             voice=SimpleNamespace(file_id="fid-1", file_unique_id="u-1", duration=5),
         )
 
-        # Local gpt-6.3-astra skips Deepgram.
-        local_session = SimpleNamespace(name="local-astra63", scope="/scope", model="gpt-6.3-astra")
+        local_session = SimpleNamespace(name="local-astra63", scope="/scope", model=model)
         with (
             patch.object(tg_bridge, "_resolve_orch", new=AsyncMock(return_value=("local-astra63", local_session))),
             patch.object(tg_bridge, "_media_name", return_value="voice.ogg"),
@@ -337,17 +344,3 @@ class TestTgBridgeAstra63Routing:
             asyncio.run(tg_bridge.handle_voice(base_msg))
             mock_resolve.assert_awaited_once()
             assert native_voice.format_native_voice_tag(str(audio_file), 5, source="voice") in mock_resolve.call_args[0][1]
-
-        # Hub hub-gpt-6.3-astra MUST stay on Deepgram.
-        hub_session = SimpleNamespace(name="hub-astra63", scope="/scope", model="hub-gpt-6.3-astra")
-        with (
-            patch.object(tg_bridge, "_resolve_orch", new=AsyncMock(return_value=("hub-astra63", hub_session))),
-            patch.object(tg_bridge, "_media_name", return_value="voice.ogg"),
-            patch.object(tg_bridge, "_download_file", new=AsyncMock(return_value=str(audio_file))),
-            patch.object(tg_bridge, "_transcribe_audio", new=AsyncMock(return_value=("текст через deepgram", None))) as mock_tr,
-            patch.object(tg_bridge, "_register_media", new=AsyncMock(return_value="m2")),
-            patch.object(tg_bridge, "_resolve_media", new=AsyncMock()) as mock_resolve,
-        ):
-            asyncio.run(tg_bridge.handle_voice(base_msg))
-            mock_tr.assert_awaited_once()
-            assert f"[voice: {audio_file} | текст через deepgram]" in mock_resolve.call_args[0][1]

@@ -168,6 +168,16 @@ def _ensure_usage_analytics_schema(connection: sqlite3.Connection) -> None:
 
 
 
+def _ensure_persistent_worker_schema(connection: sqlite3.Connection) -> None:
+    if not any(row[1] == "persistent_deadline_at" for row in connection.execute("PRAGMA table_info(sessions)")):
+        connection.execute("ALTER TABLE sessions ADD COLUMN persistent_deadline_at REAL")
+    # Final backstop for overlapping web generations. Admission reserves before allocation.
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_persistent_worker "
+        "ON sessions(effort) WHERE effort='persistent' AND status!='archived'"
+    )
+
+
 def _ensure_codex_speed_schema(connection: sqlite3.Connection) -> None:
     if not any(row[1] == "codex_speed" for row in connection.execute("PRAGMA table_info(sessions)")):
         connection.execute("ALTER TABLE sessions ADD COLUMN codex_speed TEXT NOT NULL DEFAULT 'standard'")
@@ -529,6 +539,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_usage_analytics_schema(connection)
             _ensure_session_model_reasons_schema(connection)
             _ensure_codex_speed_schema(connection)
+            _ensure_persistent_worker_schema(connection)
             _ensure_restart_cut_turns_schema(connection)
             _ensure_antigravity_quota_wakes_schema(connection)
             _ensure_runtime_sink_schema(connection)
@@ -548,6 +559,7 @@ def init_db(path: Path | None = None) -> None:
         connection.executemany('INSERT INTO kv(key,value) VALUES(?,?)',
             [(key, now) for key in ('tool_error_collector_started_at','turn_usage_collector_started_at')])
         _ensure_usage_analytics_schema(connection)
+        _ensure_persistent_worker_schema(connection)
         _ensure_session_model_reasons_schema(connection)
         _ensure_restart_cut_turns_schema(connection)
         _ensure_antigravity_quota_wakes_schema(connection)
@@ -815,6 +827,7 @@ def save_session(
     s.setdefault("tg_topic", 0)
     s.setdefault("session_id_history", "[]")
     s.setdefault("effort", "")
+    s.setdefault("persistent_deadline_at", None)
     s.setdefault("runtime_handoff", "")
     s.setdefault("history_import_source", None)
     s.setdefault("last_summary", "")
@@ -836,7 +849,7 @@ def save_session(
                 total_turns, total_input_tokens, total_output_tokens,
                 total_cache_read_tokens, total_cache_create_tokens, total_tool_calls,
                 template_hash, role, parent_id, parent_name, mcp_servers_custom, disabled_tools, pipeline,
-                profile, owned_dirs, tg_topic, session_id_history, effort, runtime_handoff,
+                profile, owned_dirs, tg_topic, session_id_history, effort, persistent_deadline_at, runtime_handoff,
                 history_import_source, last_summary)
             VALUES (:id, :name, :scope, :cwd, :model, :system_prompt, :prompt_overlay,
                 :status, :session_id, :provider_cost_baseline_usd, :cost_usd, :worktree_path, :branch, :base_branch,
@@ -847,7 +860,7 @@ def save_session(
                 :total_turns, :total_input_tokens, :total_output_tokens,
                 :total_cache_read_tokens, :total_cache_create_tokens, :total_tool_calls,
                 :template_hash, :role, :parent_id, :parent_name, :mcp_servers_custom, :disabled_tools, :pipeline,
-                :profile, :owned_dirs, :tg_topic, :session_id_history, :effort,
+                :profile, :owned_dirs, :tg_topic, :session_id_history, :effort, :persistent_deadline_at,
                 :runtime_handoff, :history_import_source, :last_summary)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
@@ -892,6 +905,7 @@ def save_session(
                 tg_topic=excluded.tg_topic,
                 session_id_history=excluded.session_id_history,
                 effort=excluded.effort,
+                persistent_deadline_at=excluded.persistent_deadline_at,
                 runtime_handoff=excluded.runtime_handoff,
                 history_import_source=excluded.history_import_source,
                 last_summary=excluded.last_summary
@@ -899,6 +913,13 @@ def save_session(
         c.execute("""INSERT INTO session_model_reasons(session_id, model, reason)
             VALUES (:id, :model, :model_reason)
             ON CONFLICT(session_id) DO UPDATE SET model=excluded.model, reason=excluded.reason""", s)
+
+
+def has_persistent_worker() -> bool:
+    with _conn() as c:
+        return c.execute(
+            "SELECT 1 FROM sessions WHERE effort='persistent' AND status!='archived' LIMIT 1"
+        ).fetchone() is not None
 
 
 def publish_ready_session(s: dict, task_identity: dict | None = None) -> None:

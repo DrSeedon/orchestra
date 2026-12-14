@@ -46,6 +46,7 @@ from app.backend_protocol import CodexWriterConflictError
 from app.errtext import err_text
 from app.events import MessageProvenance
 from app.models import (
+    PersistentModeError, require_persistent_worker,
     ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS,
     scope_gate_kwargs,
 )
@@ -278,7 +279,8 @@ class CreateSessionRequest(BaseModel):
     base_branch: str = ""
     parent_name: str = ""
     standalone: bool = False
-    effort: Literal["low", "medium", "high", "xhigh"] | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "persistent"] | None = None
+    persistent_deadline_seconds: StrictInt | None = None
     mcp_servers: dict = {}
     pipeline: str = ""
     profile: str = ""
@@ -620,6 +622,8 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
             create_kwargs["standalone"] = True
         if req.effort is not None:
             create_kwargs["effort_override"] = req.effort
+        if req.persistent_deadline_seconds is not None:
+            create_kwargs["persistent_deadline_seconds"] = req.persistent_deadline_seconds
         if req.initial_delivery_id:
             create_kwargs["initial_delivery_id"] = req.initial_delivery_id
         if req.auto_task_title.strip():
@@ -694,6 +698,8 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
         if session._spawn_warning:
             d["spawn_warning"] = session._spawn_warning
         return d
+    except PersistentModeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
     except SpawnConflict as conflict:
         return JSONResponse({"error": str(conflict), "code": conflict.result["code"],
                              "result": conflict.result}, status_code=409)
@@ -2580,6 +2586,8 @@ async def change_model(name: str, req: dict, request: Request = None):
     )
     if error_response is not None:
         return error_response
+    if req.get("effort") == "persistent" or req.get("persistent_deadline_seconds") is not None:
+        return JSONResponse({"error": "persistent mode requires a new worker admission"}, status_code=400)
     new_model = req.get("model", "").strip()
     # #366: the level depends on WHO changes. MCP tool calls act as an agent and
     # are gated by the `agents` level; UI calls by the `dashboard` level.
@@ -2611,7 +2619,7 @@ async def change_model(name: str, req: dict, request: Request = None):
     options = {key: req[key] for key in ("model_reason", "clean_handoff") if key in req}
     result = await found.change_model(new_model, **options)
     if not result.get("ok"):
-        return JSONResponse(result, status_code=409)
+        return JSONResponse(result, status_code=403 if result.get("error_code") == "persistent" else 409)
     if "argon" in new_model.lower() and not getattr(found, "tg_topic", False):
         manager.update_session_fields(name, found.scope or scope, tg_topic=True)
         topic_updater = getattr(manager, "tg_topic_updater", None)
@@ -2710,6 +2718,12 @@ async def rename_session(name: str, req: dict):
     found = manager.get_by_name(name, scope)
     if not found:
         return JSONResponse({"error": "not found"}, status_code=404)
+    if getattr(found, "effort", None) == "persistent":
+        try:
+            require_persistent_worker(found.model, is_orchestrator=found.is_orchestrator,
+                                      role=found.role, name=new_name)
+        except PersistentModeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
     sid = found.id
     session = manager.sessions.get(sid)
     old_branch = None

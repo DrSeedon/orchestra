@@ -115,9 +115,9 @@ CODEX_TOKEN_PRICES = {
 }
 
 
-# Legacy ordinary-worker/UI values, not the CLI's advertised ReasoningEffort schema.
-# Authorized evals preserve the model-advertised non-empty string unchanged.
-CODEX_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+# Worker/UI vocabulary. Persistent is checked before stripping the Hub identity,
+# including on the evaluation path that accepts arbitrary advertised levels.
+CODEX_REASONING_EFFORTS = {"low", "medium", "high", "xhigh", "max", "persistent"}
 CODEX_SILENCE_HEARTBEAT_SECONDS = 30
 # One bounded budget, including ACK. Observed explicit compact terminals took
 # 103–227s (V-1148); ten minutes leaves headroom without an unbounded retry or
@@ -669,6 +669,13 @@ class CodexBackend(JsonRpcStdioTransport):
                  relay_spec: dict | None = None):
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
         from app.models import account_underlying_model, provider_account_for_model
+
+        if reasoning_effort == "persistent":
+            from app.models import PersistentModeError, require_persistent_worker, resolve_model
+            model = resolve_model(model)
+            require_persistent_worker(model, is_orchestrator=is_orchestrator)
+            if direct_backend_type(model) != "codex" or evaluation_actor_id:
+                raise PersistentModeError("persistent requires a Hub relay Codex worker", 403)
 
         owner = provider_account_for_model(model)
         if owner is not None:
@@ -1294,6 +1301,9 @@ class CodexBackend(JsonRpcStdioTransport):
         """Use app-server's per-turn model override without replacing the thread."""
         from app.models import account_underlying_model, provider_account_for_model
 
+        if self.reasoning_effort == "persistent":
+            from app.models import require_persistent_worker
+            require_persistent_worker(model, is_orchestrator=self._is_orchestrator)
         if provider_account_for_model(model) != self.account_id:
             raise ValueError("cannot retarget across Codex accounts")
         if self._account:
@@ -1582,7 +1592,7 @@ class CodexBackend(JsonRpcStdioTransport):
         from app.models import NATIVE_CODEX_AUDIO_MODELS
 
         items: list[dict] = [{"type": "text", "text": message}]
-        if self._relay_spec is None and self.model in NATIVE_CODEX_AUDIO_MODELS:
+        if self.model in NATIVE_CODEX_AUDIO_MODELS:
             from app.native_voice import build_codex_local_audio_inputs
 
             items.extend(build_codex_local_audio_inputs(message, UPLOADS_DIR))
