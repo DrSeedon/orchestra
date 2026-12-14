@@ -172,6 +172,36 @@ def test_deepseek_1017_is_admitted_and_strictly_pinned_without_losing_payload():
     assert body["tools"] == TOOLS
 
 
+def test_deepseek_1214_is_admitted_alongside_1017_without_inferencenet_pin(monkeypatch):
+    from types import SimpleNamespace
+    from app import models
+    from app.model_catalog import normalize_catalog_model
+
+    model = "deepseek/deepseek-v4.1-flash-1214"
+    assert models.harness_route_allowed(model)
+    assert models.harness_route_allowed("deepseek/deepseek-v4.1-flash")
+    assert models.harness_route_allowed("deepseek/deepseek-v4.1-flash-1017")
+    assert not models.harness_route_allowed("deepseek/deepseek-v4.1-flash-1214-other")
+    assert normalize_catalog_model({
+        "id": model,
+        "supported_parameters": ["tools"],
+        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+    })["harness_eligible"]
+    body = _client(model=model)._build_body([{"role": "user", "content": "hi"}], TOOLS)
+    assert body.get("provider", {}).get("only") != ["InferenceNet"]
+    assert body.get("provider", {}).get("allow_fallbacks") is not False
+
+    spec = SimpleNamespace(
+        id=model, runtime="harness", provider="openrouter",
+        provider_account=None, claude_profile=None,
+    )
+    monkeypatch.setattr(models, "get_model_spec", lambda mid: spec if mid == model else models.MODEL_SPECS[mid])
+    monkeypatch.setattr(models, "is_provider_disabled", lambda _p: False)
+    monkeypatch.setattr(models, "validate_harness_model_spec", lambda _s: None)
+    monkeypatch.setattr(models, "get_model_flags", lambda _m: {"visible": True, "agents": True})
+    models.ensure_spawn_allowed(model, scope="/home/exampleuser/openrouter-lab")
+
+
 def test_catalog_admits_only_free_or_owner_listed_paid_routes():
     from app.model_catalog import normalize_catalog_model
     from app.models import PAID_HARNESS_ROUTES
@@ -190,7 +220,10 @@ def test_paid_harness_route_admitted_for_worker_spawn(monkeypatch):
     from app import models
 
     model_id = "deepseek/deepseek-v4.1-flash-1017"
-    spec = SimpleNamespace(id=model_id, runtime="harness", provider="openrouter")
+    spec = SimpleNamespace(
+        id=model_id, runtime="harness", provider="openrouter",
+        provider_account=None, claude_profile=None,
+    )
     monkeypatch.setattr(models, "get_model_spec", lambda mid: spec if mid == model_id else models.MODEL_SPECS[mid])
     monkeypatch.setattr(models, "is_provider_disabled", lambda _p: False)
     monkeypatch.setattr(models, "validate_harness_model_spec", lambda _s: None)

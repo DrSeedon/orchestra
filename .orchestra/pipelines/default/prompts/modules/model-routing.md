@@ -82,5 +82,5 @@ closed), the orchestrator may run bounded browser/CDP checks directly.
 
 Use `free` (OpenRouter) for zero-cost extraction, parsing and checks. Low-cost
 extraction can use an exact admitted `PAID_HARNESS_ROUTES` ID, such as
-`deepseek/deepseek-v4.1-flash-1017`, with explicit spending authorization.
+`deepseek/deepseek-v4.1-flash-1214`, with explicit spending authorization.
 </model-routing>
