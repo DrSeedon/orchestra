@@ -266,7 +266,7 @@ def test_usage_percent_formatter_guards_strip_without_browser():
         re.DOTALL,
     )
     mini_bar = re.search(
-        r"function _miniBar\(pct, color, lockedPct = 0\) \{.*?\n\}",
+        r"function _miniBar\(pct, color, lockedPct = 0(?:, [^)]*)?\) \{.*?\n\}",
         usage,
         re.DOTALL,
     )

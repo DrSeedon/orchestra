@@ -160,6 +160,7 @@ def _quota_map_payload() -> dict:
     }
 
 
+@pytest.mark.browser
 def test_lane_label_prints_the_threshold_that_actually_gates_it():
     """Подпись у точки обязана называть порог ПОЛОСЫ, а не прямую бакета.
 

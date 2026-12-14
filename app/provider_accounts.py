@@ -695,7 +695,11 @@ def _cache_key(path: Path, legacy: Path) -> tuple:
     )
 
 
-def _remember_lkg_policies(policies: dict[str, ScopePolicy]) -> None:
+def _remember_lkg_policies(
+    policies: dict[str, ScopePolicy],
+    *,
+    file_present: bool = True,
+) -> None:
     payload = {
         scope: {
             "allowed_accounts": list(p.allowed_accounts), "deny_personal": p.deny_personal,
@@ -704,8 +708,11 @@ def _remember_lkg_policies(policies: dict[str, ScopePolicy]) -> None:
         for scope, p in sorted(policies.items())
     }
     with _cache_lock:
+        had_lkg = bool(_lkg_policies)
         _lkg_policies.clear()
         _lkg_policies.update(policies)
+    if not file_present and not payload and not had_lkg:
+        return
     try:
         from app import db
 
@@ -861,7 +868,7 @@ def _parse_all(path: Path, legacy_path: Path) -> ProviderAccountsSnapshot:
             errors.append((frozenset(ACCOUNT_PROVIDERS),
                            f"kept {len(policies)} last-known-good scope pin(s) while the accounts file is broken"))
     else:
-        _remember_lkg_policies(policies)
+        _remember_lkg_policies(policies, file_present=bool(data) or path.exists())
 
     for _tags, message in errors:
         logger.error("Isolated provider account config rejected: %s", message)

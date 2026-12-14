@@ -21,7 +21,7 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubastra` | High by default for debugging, deep audits, math and science. Hub and local `astra` support native `localAudio` on Codex CLI 0.177.3. Keep `hubastra62` and `astra62` for explicit rollback. |
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhydrogen` | High. Fast Hub Gemini worker for coding, scripting and review. |
-| `hubgrok` (`hub-grok-4.7`) | Admitted Hub Grok worker (owner decision, 2026-12-04). |
+| `hubgrok` | Admitted Hub Grok worker (owner decision, 2026-12-04). |
 | `hubopus` | Opus xhigh. Designated studio projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in projects outside the designated studio — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
 | `hubsonnet` | Designated studio projects only (Sonnet high). Direct Anthropic is also restricted to designated studio projects. |
 
@@ -31,13 +31,13 @@ One non-archived persistent worker is allowed globally. Active Hub Codex Pro wee
 must be freshly verified below 70%. Set `persistent_deadline_seconds` to 600–21600
 (default 7200). The deadline survives restarts and stops work with Git files preserved.
 
-Forbidden Hub routes include `hubcarbon`, `hub-claude-haiku-5-5`, `hubargon`,
+Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
 
 ### Triplet & Quartet councils (owner decisions, 2026-12-13 / 2026-12-14)
 
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.5) + `hubneon` (Gemini 4 Neon).
-- **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok` (`hub-grok-4.7`).
+- **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok`.
 - **No family duplication:** never pair `hubhydrogen` alongside `hubneon` as a second Gemini in a council; distinct model families are the point.
 - **Opus gate in councils:** an explicit owner request for a Triplet or Quartet authorizes `hubopus` as part of that council; ordinary single tasks outside the designated studio still require a direct owner order for `hubopus`.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
@@ -65,7 +65,7 @@ automatic retry loops and dreaming remain blocked. Do not use sleep or polling l
 | Gemini (`gemini-weekly` / `gemini-5h`) | `agy-neon` (`medium` effort) | Default for orchestrators and Kesha (local VPS OAuth Neon is orchestrator-only). |
 | Gemini | `agy-hydrogen-med` / `agy-hydrogen` | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhydrogen`/`hubsol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable; automatically blocked by `quota_gate` at `gemini-5h >= 60%` to reserve 40% for orchestrators and Kesha. |
 | Gemini | `agy-flash` | Bounded local classification and extraction (blocked at `gemini-5h >= 60%`). |
-| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` = `antigravity/claude-sonnet-5-5-medium`, `agy-opus` = `antigravity/claude-opus-5-5-medium` | Targeted single-worker use across VPS projects for complex writing, proposals, UI/UX and hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
+| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` / `agy-opus` | Targeted single-worker use across VPS projects for complex writing, proposals, UI/UX and hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
 
 The 3P quota is independent of Gemini. Use fresh observations for both weekly and
 5-hour windows. Local Carbon and retired legacy Gemini routes are disabled. Antigravity xhigh

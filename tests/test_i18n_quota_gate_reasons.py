@@ -56,7 +56,7 @@ def test_english_dictionary_has_every_reason_template_and_english_stays_verbatim
                 """(templates) => Object.fromEntries(templates.map(t => [t, {
                     shown: T(t, {util: '90', limit: '42', hard_stop: '99', norm: '40',
                                  tolerance: '2', lane: 'sol', seconds: '5', label: 'X',
-                                 reset_at: 'R', error: 'E'}),
+                                 reset_at: 'R', error: 'E', until_krs: '16:13'}),
                     inDict: Object.prototype.hasOwnProperty.call(window.orchDict, t),
                 }]))""",
                 list(templates.values()),

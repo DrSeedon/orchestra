@@ -4,9 +4,18 @@ from app.backend_codex import CODEX_REASONING_EFFORTS, CODEX_TOKEN_PRICES, _code
 from app.models import get_model_spec, resolve_model
 
 
-@pytest.mark.parametrize("alias", ["astra", "gpt6astra"])
-def test_gpt6_astra_aliases_resolve(alias: str) -> None:
-    assert resolve_model(alias) == "gpt-6-astra"
+@pytest.mark.parametrize("alias,expected", [
+    ("astra", "gpt-6.3-astra"),
+    ("astra63", "gpt-6.3-astra"),
+    ("astra62", "gpt-6.2-astra"),
+])
+def test_gpt6_astra_aliases_resolve(alias: str, expected: str) -> None:
+    assert resolve_model(alias) == expected
+
+
+def test_retired_gpt6_astra_alias_is_rejected() -> None:
+    with pytest.raises(ValueError, match="retired"):
+        resolve_model("gpt6astra")
 
 
 def test_gpt6_astra_spec_and_price_are_registered() -> None:

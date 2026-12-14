@@ -97,7 +97,7 @@ async def test_large_return_imports_valid_outputs_and_retains_independent_import
     state = hw.WorkspaceState(remote.name, str(repo), str(remote), manifest=manifest,
                               uploaded=True, thread_id="retained-thread", input_manifest={})
     state.save()
-    backend = backend_hub.HubBackend("hub-gpt-6.1-sol", str(repo))
+    backend = backend_hub.HubBackend("hub-gpt-6.2-sol", str(repo))
     heads = []
     for attempt in range(2):
         scratch = tmp_path / f"attempt{attempt}"
@@ -136,7 +136,7 @@ async def test_transport_only_retry_commits_current_outputs_once_and_keeps_input
     for rel, data in wanted.items():
         put(remote, rel, data)
     put(remote, "nested/node_modules/pkg/cache", b"cache")
-    backend = backend_hub.HubBackend("hub-gpt-6.1-sol", str(repo))
+    backend = backend_hub.HubBackend("hub-gpt-6.2-sol", str(repo))
     for name in ("_client", "_provision", "_start", "send", "connect"):
         monkeypatch.setattr(backend, name, AsyncMock(side_effect=AssertionError(name)))
     ssh = ShellSsh()
@@ -208,7 +208,7 @@ async def test_download_timeout_and_failed_tar_do_not_apply_partial_output(repo,
     state.save()
     before = state.path().read_bytes()
     ssh = ShellSsh()
-    backend = backend_hub.HubBackend("hub-gpt-6.1-sol", str(repo))
+    backend = backend_hub.HubBackend("hub-gpt-6.2-sol", str(repo))
     # Missing directory / tar failure is fatal, even if stdout created a partial file.
     with pytest.raises(hw.HubWorkspaceError, match="retained workspace"):
         await backend._sync_back(ssh, state, repo, tmp_path)

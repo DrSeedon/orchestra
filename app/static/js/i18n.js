@@ -808,6 +808,7 @@
     'observation is stale': 'наблюдение устарело',
     'deciding window is missing': 'решающее окно отсутствует',
     'utilization is missing or malformed': 'расход отсутствует или повреждён',
+    'Antigravity cooldown active until {until_krs} KRAT': 'кулдаун Antigravity активен до {until_krs} КРС',
     'gate LIFTED — diagonal holds no lanes, only ceiling remains: {ceiling}': 'гейт СНЯТ — диагональ не держит ни одну полосу, остаётся только потолок: {ceiling}',
     'gate MANUALLY LIFTED — returns in {min} min · ceiling: {ceiling}': 'гейт СНЯТ ВРУЧНУЮ — вернётся через {min} мин · потолок: {ceiling}',
     'gate MANUALLY LIFTED until {until} · ceiling: {ceiling}': 'гейт СНЯТ ВРУЧНУЮ до {until} · потолок: {ceiling}',

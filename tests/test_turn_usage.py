@@ -231,7 +231,7 @@ def test_cached_quota_state_selects_fresh_runtime_window(monkeypatch):
 
 @pytest.mark.parametrize("cache_data,cache_age_seconds", [
     (None, 0),
-    ({"primary": {"utilization": 88}}, 301),
+    ({"primary": {"utilization": 88}}, 1801),
 ])
 def test_cached_quota_state_returns_null_without_fresh_data(
     usage_db, monkeypatch, cache_data, cache_age_seconds,

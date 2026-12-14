@@ -59,7 +59,7 @@ def test_payload_uses_approved_model_owner_voice_and_starter_format(tmp_path, de
         assert request.url.path.endswith("/XuEV9VY3VUASYgJVNBh0")
         assert request.url.params["output_format"] == "mp3_44100_128"
         assert request.headers["xi-api-key"] == "placeholder-for-offline-test"
-        assert data == {"text": "В 2026 году Python + API.", "model_id": "eleven_flash_v2_5",
+        assert data == {"text": "В 2026 году Python + API.", "model_id": "eleven_v4_turbo",
                         "language_code": "ru", "voice_settings": tts.Config().settings}
         assert request.extensions["timeout"] == {"connect": 10.0, "read": 120.0, "write": 30.0, "pool": 10.0}
         return audio_response()
@@ -301,7 +301,7 @@ def test_video_default_dispatches_ru_en_html_manim_to_sergey_flash(tmp_path, mon
         monkeypatch.setattr(make, name, lambda *_a, **_k: None)
     make._main()
     assert len(seen) == 1 and seen[0].language == language
-    assert seen[0].voice == "XuEV9VY3VUASYgJVNBh0" and seen[0].model == "eleven_flash_v2_5"
+    assert seen[0].voice == "XuEV9VY3VUASYgJVNBh0" and seen[0].model == "eleven_v4_turbo"
     timing = json.loads((tmp_path / "scene.timing.json").read_text())
     assert timing["steps"][0]["phrase_end"] == 0.45
 

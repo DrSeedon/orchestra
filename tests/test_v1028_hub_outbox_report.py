@@ -15,7 +15,7 @@ from tests.test_turn_signals import _session, _settle, world  # noqa: F401
 def _backend(world):
     session = _session(world)
     session.backend_type = "hub"
-    session.model = "hub-gpt-6.1-sol"
+    session.model = "hub-gpt-6.2-sol"
     session._submit_db_write = Mock()
     session._spawn_bg = lambda coroutine: coroutine.close()
     session._turns.schedule_context_compaction = Mock()
@@ -129,15 +129,15 @@ async def test_late_outbox_acceptance_cannot_mark_a_new_turn_reported(world, mon
 async def test_successful_parent_report_survives_later_outbox_failure(world, monkeypatch):
     session, backend = _backend(world)
 
-    async def api(_who, _method, path, _body):
-        if path.endswith("/progress"):
-            raise OSError("progress unavailable")
+    async def api(_who, _method, _path, body):
+        if body.get("message") == "FOLLOWUP":
+            raise OSError("followup unavailable")
         return {"ok": True}
 
     monkeypatch.setattr(hub_outbox, "local_api_call", api)
     summary = await _outbox(backend, [
         {"tool": "send_message", "args": {"message": "DONE"}},
-        {"tool": "update_progress", "args": {"percent": 100}},
+        {"tool": "send_message", "args": {"message": "FOLLOWUP"}},
     ])
     assert "1 dropped" in summary
     session._turns.fire_auto_report()

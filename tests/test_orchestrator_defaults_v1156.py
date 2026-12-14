@@ -91,9 +91,9 @@ def test_worker_and_explicit_ad_hoc_request_keep_existing_defaults(manifest, tmp
 
     monkeypatch.setattr(pipeline, "get_role", no_manifest_lookup)
     worker = CreateSessionRequest(name="worker", cwd=str(tmp_path), pipeline="default", role="worker")
-    assert worker.model == "hub-gpt-6.1-sol"
+    assert worker.model == "hub-gpt-6.2-sol"
     explicit = CreateSessionRequest(name="explicit", cwd=str(tmp_path), is_orchestrator=True, model="sol")
-    assert explicit.model == "gpt-6.1-sol"
+    assert explicit.model == "gpt-6.2-sol"
     with pytest.raises(ValueError, match="repo_path required"):
         CreateSessionRequest(name="invalid-worktree", cwd=str(tmp_path), is_orchestrator=True, use_worktree=True)
 
@@ -131,9 +131,13 @@ def test_worker_routing_and_protected_luna_exception_are_unchanged(manifest, mon
     monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
     models.ensure_spawn_allowed(models.resolve_model("hubsol"))
     models.ensure_spawn_allowed(models.resolve_model("luna"), model_reason="protected work")
-    for model in (TERRA, "gpt-6.1-sol", OPUS, "gpt-6-luna"):
+    # Local Luna is in NATIVE_CODEX_AGENT_MODELS so cron/watchdog spawns work without model_reason.
+    models.ensure_spawn_allowed(models.resolve_model("luna"))
+    for model in (TERRA, "gpt-6.2-sol", OPUS, "grok-4.6"):
         with pytest.raises(ValueError, match="disabled for agents"):
             models.ensure_spawn_allowed(model)
+    with pytest.raises(ValueError, match="retired"):
+        models.ensure_spawn_allowed("gpt-6.1-sol")
     assert models.get_model_flags(TERRA)["agents"] is False
 
 

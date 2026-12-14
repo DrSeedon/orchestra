@@ -10,23 +10,29 @@ from app.backend_codex import CodexBackend
 from app.session import AgentSession
 
 @pytest.mark.parametrize("alias,expected",[
-    ("sol","gpt-6.2-sol"),("codex","gpt-6.2-sol"),("astra","gpt-6.2-astra"),
-    ("sol61","gpt-6.1-sol"),("gpt61sol","gpt-6.1-sol"),
-    ("astra6","gpt-6-astra"),("gpt6astra","gpt-6-astra")])
+    ("sol","gpt-6.2-sol"),("codex","gpt-6.2-sol"),
+    ("astra","gpt-6.3-astra"),("astra63","gpt-6.3-astra"),("astra62","gpt-6.2-astra")])
 def test_canonical_and_legacy_aliases_are_explicit(alias,expected):
     assert models.resolve_model(alias)==expected
 
 
+@pytest.mark.parametrize("retired_alias",["sol61","gpt61sol","astra6","gpt6astra"])
+def test_retired_sol61_and_astra6_aliases_are_rejected(retired_alias):
+    with pytest.raises(ValueError,match="retired"):
+        models.resolve_model(retired_alias)
+
+
 @pytest.mark.parametrize("role,expected",[
-    ("orchestrator","high"),("sub-orchestrator","high"),("reviewer","high"),
-    ("implementer","medium"),("worker","medium"),("full-cycle","medium"),("specialist","medium")])
+    ("orchestrator","high"),("sub-orchestrator","high"),
+    ("worker","medium"),("full-cycle","medium"),("specialist","medium")])
 def test_exact_role_effort_and_manifest_default(role,expected):
     rr=pipeline.get_role("default",role)
     assert pipeline.resolve_effort(rr.effort,"gpt-6.2-sol","codex")==expected
     assert pipeline.resolve_effort(rr.effort,"gpt-6.2-astra","codex")=="high"
+    assert pipeline.resolve_effort(rr.effort,"gpt-6.3-astra","codex")=="high"
     assert pipeline.default_codex_effort("gpt-6.2-sol",role=role)==expected
-    if role in {"orchestrator","sub-orchestrator","reviewer"}:
-        assert models.resolve_model(rr.model)=="gpt-6.2-sol"
+    if role in {"orchestrator","sub-orchestrator"}:
+        assert models.resolve_model(rr.model)=="antigravity/gemini-4-neon-medium"
 
 
 @pytest.mark.parametrize("explicit",["low","high"])
@@ -52,7 +58,7 @@ def test_real_factory_uses_role_default_and_never_requests_fast(tmp_path,role,mo
 
 
 def test_shared_prompt_reports_required_missing_resources_and_no_defensive_mutex():
-    for role in ("orchestrator","reviewer","implementer","worker","full-cycle","specialist"):
+    for role in ("orchestrator","sub-orchestrator","worker","full-cycle","specialist"):
         text=pipeline.build_system_prompt("default",role)
         assert "BLOCKED / MISSING RESOURCE" in text and "exact path/name" in text
         assert "threading.Lock()" in text and "single-threaded asyncio" in text

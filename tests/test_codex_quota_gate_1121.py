@@ -23,7 +23,7 @@ REAL_ADMISSION = gate.get_worker_admission
 START = datetime(2026, 10, 20, 7, tzinfo=timezone.utc).timestamp()  # 14:00 Krasnoyarsk
 WEEK = 10080 * 60
 NOW = START + 0.1 * WEEK
-MODEL = "gpt-6.1-sol"
+MODEL = "gpt-6.2-sol"
 
 
 def window(used, *, start=START, minutes=10080, name="primary"):
@@ -53,7 +53,7 @@ def creation_pipeline(tmp_path, monkeypatch):
     folder.mkdir(parents=True)
     (folder / "pipeline.yaml").write_text("""name: quota-test
 defaults:
-  model: gpt-6.1-sol
+  model: gpt-6.2-sol
   prompt_layers:
     orchestrator: []
     worker: []
@@ -68,7 +68,7 @@ roles:
 
 
 @pytest.mark.parametrize("model,bucket,lane", [
-    (MODEL, "codex", "sol"), ("gpt-6-astra", "codex", "sol"),
+    (MODEL, "codex", "sol"), ("gpt-6.3-astra", "codex", "sol"),
     ("gpt-6-luna", "codex", "luna"), ("gpt-5.3-codex-spark", "codex_spark", "spark"),
 ])
 def test_weekly_codex_uses_claude_day_night_boundary(clock, model, bucket, lane):
@@ -264,10 +264,11 @@ process.stdout.write(JSON.stringify({values, chart, panel, oldSol}));
                                policy_history=history) for s in samples]
     output = json.loads(result.stdout)
     assert output["values"] == pytest.approx(expected)
-    for lane in ["sol", "luna", "spark", "claude"]:
+    # _qlChartSvg draws one threshold line per pool bucket (its primary gated lane).
+    for lane in ["sol", "spark", "claude"]:
         assert f'data-ql-threshold="{lane}"' in output["chart"]
     assert output["oldSol"] == pytest.approx(81.2858283255199)
-    assert 'All orchestrators: <b>always run</b>' in output["panel"]
+    assert 'Orchestrators: <b>ok</b>' in output["panel"]
     assert 'Claude · orchestrator' not in output["panel"]
     assert 'Claude · Orchestrator' not in output["panel"]
 

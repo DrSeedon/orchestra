@@ -123,7 +123,7 @@ def test_return_file_and_total_import_limits_remain_independent(repo, tmp_path, 
             archive.addfile(member, io.BytesIO(b"x" * count))
     result = hw.apply_changes(archive_path, repo, {}, known=[])
     assert result.changed == ["accepted", "exact-total"]
-    assert result.rejected == [("too-big", "exceeds the size limit"), ("over-total", "exceeds the size limit")]
+    assert result.rejected == [("too-big", "exceeds per-file size limit"), ("over-total", "exceeds the size limit")]
     assert not (repo / "too-big").exists() and not (repo / "over-total").exists()
 
 

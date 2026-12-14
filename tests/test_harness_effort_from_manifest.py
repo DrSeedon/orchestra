@@ -30,8 +30,9 @@ def test_manifest_resolves_harness_by_runtime_and_model_id():
     role = get_role("default", "worker")
 
     assert resolve_effort(role.effort, "nvidia/nemotron-3.5-lightning:free", "harness") == "medium"
-    assert resolve_effort(role.effort, "claude-opus-5[1m]", "claude") == "high"
-    assert resolve_effort(role.effort, "gpt-6-astra", "codex") == "medium"
+    assert resolve_effort(role.effort, "claude-opus-5-5[1m]", "claude") == "xhigh"
+    assert resolve_effort(role.effort, "gpt-6.2-sol", "codex") == "medium"
+    assert resolve_effort(role.effort, "gpt-6.3-astra", "codex") == "high"
 
 
 def test_planning_tool_stays_gated_on_high():

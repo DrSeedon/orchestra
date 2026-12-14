@@ -99,6 +99,7 @@ const _QL_REASONS = {
     observation_stale: 'observation is stale',
     window_missing: 'deciding window is missing',
     utilization_missing: 'utilization is missing or malformed',
+    antigravity_cooldown: 'Antigravity cooldown active until {until_krs} KRAT',
 };
 
 function _qlReasonText(lane) {

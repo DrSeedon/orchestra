@@ -289,7 +289,7 @@ async def test_models_api_exposes_runtime_provider_and_capabilities():
 
     # #15 добавил маршруту параметр response — версия фронта уезжает заголовком
     response = await list_models(Response())
-    sol = next(model for model in response["models"] if model["id"] == "gpt-6.1-sol")
+    sol = next(model for model in response["models"] if model["id"] == "gpt-6.2-sol")
     assert sol["runtime"] == "codex"
     assert sol["provider"] == "openai"
     assert sol["capabilities"]["event_stream"] == "per_turn"
@@ -447,6 +447,27 @@ async def test_proxy_model_with_removed_opencode_runtime_is_rejected(
     monkeypatch.setattr("app.models.httpx.AsyncClient", _Client)
 
     before = dict(isolated_model_registry.MODEL_SPECS)
-    with pytest.raises(ValueError, match="unknown agent runtime 'opencode'"):
+    with pytest.raises(ValueError, match="provider 'x-ai' is not registered for runtime 'opencode'"):
+        await isolated_model_registry.fetch_models_from_proxy(enterprise_mode=True)
+    assert isolated_model_registry.MODEL_SPECS == before
+
+    class _RemovedRuntimeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{
+                "id": "x-ai/grok-4",
+                "runtime": "removed-runtime",
+                "provider": "x-ai",
+                "context_length": 256000,
+            }]}
+
+    class _RemovedRuntimeClient(_Client):
+        async def get(self, _url, headers):
+            return _RemovedRuntimeResponse()
+
+    monkeypatch.setattr("app.models.httpx.AsyncClient", _RemovedRuntimeClient)
+    with pytest.raises(ValueError, match="unknown agent runtime 'removed-runtime'"):
         await isolated_model_registry.fetch_models_from_proxy(enterprise_mode=True)
     assert isolated_model_registry.MODEL_SPECS == before

@@ -248,7 +248,7 @@ def _provision_case(tmp_path, monkeypatch, files=("pyproject.toml", "uv.lock")):
     monkeypatch.setattr(hw, "STATE_DIR", tmp_path / "state")
     state = hw.WorkspaceState("hub-0123456789abcdef", str(root), "/hub/copy")
     plan = hw.UploadPlan(manifest={name: hw.sha256_file(root / name) for name in files})
-    backend = backend_hub.HubBackend("hub-gpt-6.1-sol", str(root))
+    backend = backend_hub.HubBackend("hub-gpt-6.2-sol", str(root))
     mc = SimpleNamespace(tool_call=AsyncMock(return_value={"id": "project-1"}))
     order = []
 

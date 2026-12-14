@@ -24,7 +24,7 @@ def snapshot(tmp_path, monkeypatch):
     payload = b'synthetic return\n' * 20000
     downloaded.write_bytes(payload)
     out = state.path().with_suffix('.sync.tar')
-    backend = hub.HubBackend('hub-gpt-6.1-sol', str(root))
+    backend = hub.HubBackend('hub-gpt-6.2-sol', str(root))
     backend._watch_status = 'completed'
     return backend, state, downloaded, out, payload
 
