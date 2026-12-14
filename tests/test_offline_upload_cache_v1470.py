@@ -63,7 +63,7 @@ def _open_v1470_harness(
         "orchestrators": orchestrators,
         "sessions_by_scope": sessions_by_scope,
         "logs_by_key": logs_by_key,
-        "upload_mode": "ok",  # "ok" | "abort" | "503" | "413"
+        "upload_mode": "ok",  # "ok" | "abort" | "503" | "413" | "proxy413" | "hold"
         "upload_calls": 0,
         "upload_response": {"path": "/data/uploads/wifi123.png", "url": "/uploads/wifi123.png"},
         "send_mode": "ok",  # "ok" | "abort" | "503" | "400"
@@ -142,7 +142,13 @@ def _open_v1470_harness(
                 route.fulfill(status=503, headers=headers, body=json.dumps({"error": "upstream unavailable"}))
                 return
             if mode == "413":
-                route.fulfill(status=413, headers=headers, body=json.dumps({"error": "file too large"}))
+                route.fulfill(status=413, json={"error": "file too large (max 2000 MB)"})
+                return
+            if mode == "proxy413":
+                route.fulfill(status=413, content_type="text/html", body="<h1>413 Request Entity Too Large</h1>")
+                return
+            if mode == "hold":
+                state["held_upload"] = route
                 return
             route.fulfill(status=200, headers=headers, body=json.dumps(state["upload_response"]))
             return
@@ -319,6 +325,132 @@ def test_v1470_upload_queue_retries_without_red_error_and_recovers_on_online(das
         page.wait_for_timeout(150)
         assert state["upload_calls"] == calls_before_413 + 1
         assert page_errors == []
+    finally:
+        state["context"].close()
+
+
+@pytest.mark.parametrize(("lang", "mode", "message"), [
+    ("ru", "proxy413", "Файл слишком большой — лимит 500 МБ"),
+    ("en", "413", "File is too large — limit 2000 MB"),
+])
+def test_upload_413_is_local_to_card_and_chat(dashboard_browser: Browser, lang, mode, message):
+    alpha = {"id": "sa", "name": "alpha", "scope": "/alpha", "status": "idle", "role": "orchestrator"}
+    worker = {**alpha, "id": "sw", "name": "worker", "role": "worker"}
+    beta = {**alpha, "id": "sb", "name": "beta", "scope": "/beta"}
+    page, state, _, errors = _open_v1470_harness(
+        dashboard_browser, lang=lang, orchestrators=[alpha, beta],
+        sessions_by_scope={"/alpha": [alpha, worker], "/beta": [beta]},
+        logs_by_key={
+            (s["scope"], s["name"]): _make_rows(s["id"], start, 2)
+            for s, start in [(alpha, 101), (worker, 201), (beta, 301)]
+        },
+    )
+    banner = page.locator("#chat-drop-error")
+    cards = page.locator(".upload-file-card")
+
+    def attach(name):
+        page.locator("#chat-attachments").set_input_files(
+            {"name": name, "mimeType": "video/mp4", "buffer": b"mock video"}
+        )
+
+    def assert_clear():
+        assert banner.count() == 0
+        assert cards.count() == 0
+
+    try:
+        _wait_chat_ready(page, "alpha", 102)
+        state["upload_mode"] = mode
+        attach("first.mp4")
+        expect(banner).to_contain_text(message)
+        expect(cards.locator(".upload-progress-text")).to_contain_text(message)
+        expect(cards.locator(".upload-file-retry")).to_be_hidden()
+        page.evaluate("() => { window.dispatchEvent(new Event('online')); window._retryOfflineQueues(); }")
+        assert page.evaluate("() => _uploadItems.every(u => u.status === 'error' && !u.retryTimer)")
+        assert state["upload_calls"] == 1
+        cards.locator(".upload-file-remove").click()
+        assert_clear()
+        assert page.evaluate("() => window._offlineQueuesSnapshot().uploads") == []
+        page.evaluate("() => selectAgent('worker')")
+        _wait_chat_ready(page, "worker", 202)
+        assert_clear()
+
+        attach("second.mp4")
+        expect(banner).to_contain_text("second.mp4")
+        attach("third.mp4")
+        expect(banner).to_contain_text("third.mp4")
+        cards.first.locator(".upload-file-remove").click()
+        assert "second.mp4" not in banner.inner_text()
+        assert "third.mp4" in banner.inner_text()
+        page.evaluate("() => { void selectAgent('alpha'); }")
+        assert_clear()
+        _wait_chat_ready(page, "alpha", 102)
+        assert_clear()
+
+        attach("fourth.mp4")
+        expect(banner).to_contain_text(message)
+        page.evaluate("() => selectOrchestrator('beta', '/beta')")
+        assert_clear()
+        _wait_chat_ready(page, "beta", 302)
+        assert_clear()
+        attach("fifth.mp4")
+        expect(banner).to_contain_text(message)
+        page.locator("#chat-input").fill("text only")
+        page.evaluate("() => sendChat()")
+        assert_clear()
+        assert [r["body"]["message"] for r in state["send_requests"]] == ["text only"]
+        assert state["upload_calls"] == 5
+        assert errors == []
+    finally:
+        state["context"].close()
+
+
+def test_late_413_does_not_follow_chat_switch_or_retry_on_reconnect(dashboard_browser: Browser):
+    alpha = {"id": "sa", "name": "alpha", "scope": "/alpha", "status": "idle", "role": "orchestrator"}
+    beta = {**alpha, "id": "sb", "name": "beta", "scope": "/beta"}
+    page, state, _, errors = _open_v1470_harness(
+        dashboard_browser, orchestrators=[alpha, beta],
+        sessions_by_scope={"/alpha": [alpha], "/beta": [beta]},
+        logs_by_key={("/alpha", "alpha"): _make_rows("sa", 101, 2), ("/beta", "beta"): _make_rows("sb", 201, 2)},
+    )
+    try:
+        _wait_chat_ready(page, "alpha", 102)
+        state["upload_mode"] = "hold"
+        page.evaluate("""() => {
+            window.pendingUpload = _uploadToChat(new File(['video'], 'late.mp4'), 'late.mp4');
+        }""")
+        expect(page.locator(".upload-file-card")).to_be_visible()
+        page.evaluate("() => selectOrchestrator('beta', '/beta')")
+        _wait_chat_ready(page, "beta", 202)
+        page.evaluate("() => Object.defineProperty(navigator, 'onLine', {value: false, configurable: true})")
+        state["held_upload"].fulfill(status=413, body="")
+        page.evaluate("() => window.pendingUpload")
+        page.evaluate("() => { delete navigator.onLine; window._retryOfflineQueues(); }")
+        expect(page.locator("#chat-drop-error, .upload-file-card")).to_have_count(0)
+        page.evaluate("() => selectOrchestrator('alpha', '/alpha')")
+        _wait_chat_ready(page, "alpha", 102)
+        expect(page.locator("#chat-drop-error")).to_contain_text("500 МБ")
+        page.evaluate("() => clearPastePreview()")
+        expect(page.locator("#chat-drop-error, .upload-file-card")).to_have_count(0)
+        assert state["upload_calls"] == 1
+
+        # A send can claim the upload before its response arrives. The error
+        # then belongs to that pending message, never to the next composer.
+        state["upload_mode"] = "413"
+        page.evaluate("""() => {
+            _uploadToChat(new File(['video'], 'queued.mp4'), 'queued.mp4');
+            return sendChat();
+        }""")
+        pending = page.locator("#chat .chat-pending-queued")
+        expect(pending).to_contain_text("2000 МБ")
+        expect(pending.locator(".chat-pending-retry")).to_be_hidden()
+        expect(page.locator("#chat-drop-error")).to_have_count(0)
+        page.evaluate("() => window._retryOfflineQueues()")
+        pending.locator(".chat-pending-cancel").click()
+        page.locator("#chat-input").fill("unrelated message")
+        page.evaluate("() => sendChat()")
+        assert [r["body"]["message"] for r in state["send_requests"]] == ["unrelated message"]
+        assert state["upload_calls"] == 2
+        assert errors == []
     finally:
         state["context"].close()
 

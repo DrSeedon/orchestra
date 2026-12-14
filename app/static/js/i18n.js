@@ -1344,6 +1344,7 @@
         'Retry sending': 'Повторить отправку',
         'Offline snapshot · will refresh when connected': 'Офлайн-снимок · обновлю при подключении',
         'Upload failed: {message}': 'Ошибка загрузки: {message}',
+        'File is too large — limit {limit} MB': 'Файл слишком большой — лимит {limit} МБ',
         'Send failed: {message}': 'Не удалось отправить: {message}',
 };
 

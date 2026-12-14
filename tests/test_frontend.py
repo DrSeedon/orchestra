@@ -1340,7 +1340,11 @@ def test_chat_drop_handles_files_tree_paths_and_upload_errors(
     upload_helpers = "const _pendingUploads = new Set();" + chat_source.split(
         "const _pendingUploads = new Set();", 1,
     )[1].split("const _COMPRESS_MIN_BYTES", 1)[0]
-    drop_code = upload_helpers + drop_code
+    # V-1470 moved the upload queue and retry classification above the helpers.
+    queue = "const _OFFLINE_RETRY_BACKOFF_MS" + chat_source.split(
+        "const _OFFLINE_RETRY_BACKOFF_MS", 1,
+    )[1].split("function _isTransientSendError", 1)[0]
+    drop_code = queue + upload_helpers + drop_code
 
     page = dashboard_browser.new_page()
     page.set_content("""
@@ -1373,6 +1377,7 @@ def test_chat_drop_handles_files_tree_paths_and_upload_errors(
     page.route("**/api/upload", upload)
     page.add_script_tag(content=f"""
         const $ = selector => document.querySelector(selector);
+        const currentScope = '/test', selectedAgent = 'test-chat';
         let pastedImages = [];
         const previewPaths = [];
         function showImagePreview(url, path) {{ previewPaths.push({{url, path}}); }}

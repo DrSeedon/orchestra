@@ -35,12 +35,12 @@ function _isBrowserOffline() {
 }
 
 function _isTransientUploadError(error) {
-    if (_isBrowserOffline()) return true;
     if (!error) return true;
     const status = Number(error.status);
     if (Number.isFinite(status) && status > 0) {
         return status === 408 || status === 429 || (status >= 500 && status <= 599);
     }
+    if (_isBrowserOffline()) return true;
     if (error.transient === true) return true;
     const name = String(error.name || '');
     const msg = String(error.message || '').toLowerCase();
@@ -128,8 +128,7 @@ function _releasePendingSendResources(item) {
             att.xhr = null;
         }
         att.card?.revokeObjectUrl?.();
-        const idx = _uploadItems.indexOf(att);
-        if (idx !== -1) _uploadItems.splice(idx, 1);
+        _removeUploadItem(att);
     }
 }
 
@@ -170,6 +169,7 @@ function _cancelPendingSend(clientMsgId) {
 function _retryPendingSend(clientMsgId) {
     const item = _pendingSendQueue.find(q => q.id === clientMsgId);
     if (!item || item.cancelled || item.sent || item.sending) return;
+    if (item.attachments.some(att => att.tooLarge)) return;
     item.attempt = 0;
     item.errorMessage = '';
     if (item.retryTimer) {
@@ -293,7 +293,8 @@ function _updatePendingSendBubble(item) {
     const badge = el.querySelector('.chat-pending-badge');
     if (badge) badge.textContent = _pendingBadgeText(item);
     const retryBtn = el.querySelector('.chat-pending-retry');
-    if (retryBtn) retryBtn.hidden = !(item.status === 'waiting_network' || item.status === 'error');
+    if (retryBtn) retryBtn.hidden = item.attachments.some(att => att.tooLarge)
+        || !(item.status === 'waiting_network' || item.status === 'error');
     const cancelBtn = el.querySelector('.chat-pending-cancel');
     if (cancelBtn) cancelBtn.hidden = item.sent || item.sending;
 }
@@ -586,6 +587,7 @@ function _syncComposerUploadsForSession(scope, agent) {
             item.card?.detachFromComposer?.();
         }
     }
+    _syncChatDropError();
 }
 
 window._retryOfflineQueues = function _retryOfflineQueues() {
@@ -656,7 +658,7 @@ async function sendChat(options = {}) {
             attachments: activeUploads,
         });
         input.value = '';
-        clearPastePreview({preserveActiveUploads: true});
+        clearPastePreview();
         if (typeof _syncDraftAfterSend === 'function') _syncDraftAfterSend(targetScope, targetName);
         if (queuedItem.status === 'waiting_network' && !queuedItem.attachments.length && !_isBrowserOffline()) {
             _schedulePendingSendRetry(queuedItem);
@@ -1440,6 +1442,46 @@ function _trackUpload(promise) {
     return promise;
 }
 
+function _showChatDropError(message) {
+    const existing = $('#chat-drop-error');
+    if (!message) {
+        existing?.remove();
+        return;
+    }
+    const error = existing || document.createElement('div');
+    if (!existing) {
+        error.id = 'chat-drop-error';
+        error.className = 'text-xs text-red-400 px-1 pb-1';
+        error.setAttribute('role', 'alert');
+        const inputRow = $('#chat-input').parentElement;
+        inputRow.parentElement.insertBefore(error, inputRow);
+    }
+    error.textContent = message;
+}
+
+function _failedComposerUploads() {
+    return _uploadItems.filter(item => item.status === 'error' && !item.cancelled
+        && !item.claimedBySendId && item.scope === (currentScope || '') && item.agent === (selectedAgent || ''));
+}
+
+function _syncChatDropError() {
+    const details = _failedComposerUploads().map(item => `${item.filename}: ${item.errorMessage}`);
+    _showChatDropError(details.length ? T('Upload failed: {message}', {message: details.join('; ')}) : '');
+}
+
+function _removeUploadItem(item) {
+    const idx = _uploadItems.indexOf(item);
+    if (idx !== -1) _uploadItems.splice(idx, 1);
+}
+
+function _dismissFailedComposerUploads() {
+    for (const item of _failedComposerUploads()) {
+        _removeUploadItem(item);
+        if (typeof item.card === 'function') item.card();
+    }
+    _syncChatDropError();
+}
+
 // Одна дорога для paste и drop: на транзиентных сбоях (offline / network error / 502-504 / timeout)
 // файл НЕ теряется и НЕ падает красной ошибкой — ждёт сеть в очереди с экспоненциальным backoff,
 // авто-повтором на online/recover и кнопками ↻ / ×.
@@ -1485,7 +1527,7 @@ function _createUploadQueueItem(file, filename, uploadCard = null, initialStatus
     };
     _uploadItems.push(item);
     card.setRetryHandler?.(() => {
-        if (item.cancelled || item.status === 'uploaded') return;
+        if (item.cancelled || item.status !== 'waiting_network') return;
         item.attempt = 0;
         item.errorMessage = '';
         if (item.retryTimer) {
@@ -1505,9 +1547,9 @@ function _createUploadQueueItem(file, filename, uploadCard = null, initialStatus
             try { item.xhr.abort(); } catch {}
             item.xhr = null;
         }
-        const idx = _uploadItems.indexOf(item);
-        if (idx !== -1) _uploadItems.splice(idx, 1);
+        _removeUploadItem(item);
         item._resolveSettled(null);
+        _syncChatDropError();
     });
     return item;
 }
@@ -1538,17 +1580,14 @@ function _handleUploadAttemptFailure(item, error) {
     }
     // Hard client error (4xx such as 413/400/415): show clear error with cancel ×, no infinite loop.
     item.status = 'error';
+    item.tooLarge = error?.status === 413;
     item.errorMessage = error?.message || String(error || 'error');
     item.card.fail?.(error);
     if (item.claimedBySendId) {
         _onQueuedAttachmentChanged(item.claimedBySendId);
     } else {
-        const detail = `${item.filename}: ${item.errorMessage}`;
-        const shown = $('#chat-drop-error')?.textContent;
-        _showChatDropError(shown ? `${shown}; ${detail}` : T('Upload failed: {message}', {message: detail}));
+        _syncChatDropError();
     }
-    const idx = _uploadItems.indexOf(item);
-    if (idx !== -1 && !item.claimedBySendId) _uploadItems.splice(idx, 1);
     item._resolveSettled(null);
 }
 
@@ -1599,9 +1638,15 @@ function _startUploadAttempt(item) {
             return;
         }
         let data = {};
-        try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+        try { data = JSON.parse(xhr.responseText || '{}') || {}; } catch {}
         if (xhr.status < 200 || xhr.status >= 300) {
-            const err = new Error(data.error || data.detail || `HTTP ${xhr.status}`);
+            let message = data.error || data.detail || `HTTP ${xhr.status}`;
+            if (xhr.status === 413) {
+                // nginx may return HTML or no body at its 500 MB proxy limit.
+                const limit = String(message).match(/\b(\d+)\s*(?:MB|МБ)/i)?.[1] || 500;
+                message = T('File is too large — limit {limit} MB', {limit});
+            }
+            const err = new Error(message);
             err.status = xhr.status;
             _handleUploadAttemptFailure(item, err);
             return;
@@ -1628,8 +1673,7 @@ function _startUploadAttempt(item) {
             } else {
                 _appendUploadedPathToDraft(item.scope, item.agent, data.path, data.url || data.path);
             }
-            const idx = _uploadItems.indexOf(item);
-            if (idx !== -1) _uploadItems.splice(idx, 1);
+            _removeUploadItem(item);
         }
         item._resolveSettled(data);
     });
@@ -1699,7 +1743,7 @@ async function handlePaste(e) {
         e.preventDefault();
         const file = item.getAsFile();
         if (!file) continue;
-        _showChatDropError('');
+        _syncChatDropError();
         const pasteName = `paste-${Date.now()}`;
         const uploadCard = _showUploadingChip(file, `${pasteName}.png`);
         const queueItem = _createUploadQueueItem(file, `${pasteName}.png`, uploadCard, 'preparing');
@@ -2044,6 +2088,8 @@ function clearPastePreview(options = {}) {
                 item.card?.detachFromComposer?.();
             }
         }
+    } else {
+        _dismissFailedComposerUploads();
     }
     const el = $('#paste-preview');
     if (el) el.remove();

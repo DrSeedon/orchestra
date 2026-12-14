@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** large dashboard uploads using memory proportional to file size.
+  Oversized files now show the size limit without retrying. Removing a failed
+  attachment, sending a message or switching chats clears its error (V-1512).
+
 - **Added** isolated Codex accounts with per-account models, project permissions,
   OAuth login, optional workspace and plan checks, residential proxy verification
   and independent ban handling (V-1509).

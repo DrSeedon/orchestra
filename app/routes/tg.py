@@ -364,16 +364,29 @@ async def upload_file(file: UploadFile):
     ext = Path(file.filename or "image.png").suffix or ".png"
     if ext.lower() in _BLOCKED_UPLOAD_EXTS:
         return JSONResponse({"error": f"file type {ext} not allowed"}, status_code=400)
-    content = await file.read(MAX_UPLOAD_BYTES + 1)
-    if len(content) > MAX_UPLOAD_BYTES:
-        return JSONResponse({"error": f"file too large (max {MAX_UPLOAD_MB} MB)"}, status_code=400)
-    h = hashlib.md5(content).hexdigest()[:12]
-    name = f"{h}{ext}"
-    path = UPLOADS_DIR / name
-    if not path.exists():
-        path.write_bytes(content)
+    digest = hashlib.md5()
+    total = 0
+    # Hidden files are excluded from concurrent _cleanup_uploads sweeps.
+    tmp = tempfile.NamedTemporaryFile(dir=UPLOADS_DIR, prefix=".upload-", suffix=".tmp", delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        with tmp:
+            while chunk := await file.read(min(1024 * 1024, MAX_UPLOAD_BYTES - total + 1)):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    return JSONResponse(
+                        {"error": f"file too large (max {MAX_UPLOAD_MB} MB)"}, status_code=413,
+                    )
+                digest.update(chunk)
+                await asyncio.to_thread(tmp.write, chunk)
+        name = f"{digest.hexdigest()[:12]}{ext}"
+        path = UPLOADS_DIR / name
+        if not path.exists():
+            os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     from app.tg_bridge import _cleanup_uploads
-    _cleanup_uploads()
+    await asyncio.to_thread(_cleanup_uploads)
     return {"path": str(path), "url": f"/uploads/{name}"}
 
 

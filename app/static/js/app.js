@@ -3738,23 +3738,6 @@ function _showDropHint(input) {
     input.classList.add('border-indigo-400');
 }
 
-function _showChatDropError(message) {
-    const existing = $('#chat-drop-error');
-    if (!message) {
-        existing?.remove();
-        return;
-    }
-    const error = existing || document.createElement('div');
-    if (!existing) {
-        error.id = 'chat-drop-error';
-        error.className = 'text-xs text-red-400 px-1 pb-1';
-        error.setAttribute('role', 'alert');
-        const inputRow = $('#chat-input').parentElement;
-        inputRow.parentElement.insertBefore(error, inputRow);
-    }
-    error.textContent = message;
-}
-
 function _insertPathAtCaret(input, path, url, showPreview = true) {
     // Путь встаёт туда, где каретка (заменяя выделение): юзер в этот момент печатает,
     // и дописывание в конец уводило бы его текст ЗА путь
@@ -3775,7 +3758,7 @@ function _insertPathAtCaret(input, path, url, showPreview = true) {
 }
 
 async function _handleChatDrop(input, dataTransfer) {
-    _showChatDropError('');
+    _syncChatDropError();
     const files = [...(dataTransfer?.files || [])];
     if (files.length) {
         files.forEach(file => { void _trackUpload(_uploadToChat(file, file.name)); });
@@ -4988,6 +4971,7 @@ function _clearChatPreview(chat) {
 }
 
 function _switchChatPanel(scope, agent) {
+    if (scope !== currentScope || agent !== selectedAgent) _dismissFailedComposerUploads();
     const chat = $('#chat');
     _captureChatReadFrontier();
     _closeEventSource();
@@ -5319,7 +5303,6 @@ async function selectAgent(name) {
     const previousAgent = selectedAgent;
     selectedAgent = name;
     _hideRateLimitBanner();
-    _showChatDropError('');
     _prepareChatAnchorRestore(true);
     const history = _showChatFor(name, currentScope);
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');

@@ -480,9 +480,9 @@ html[data-theme^="winter"] .chat-unread-divider::after {
 .upload-file-retry:hover { background: rgba(251, 191, 36, .2); color: #fef3c7; }
 .upload-file-card.is-waiting-network .upload-file-download,
 .upload-file-card.is-error .upload-file-download { display: none; }
-.upload-file-card.is-error { border-color: rgba(248, 113, 113, .72); background: rgba(127, 29, 29, .18); }
+.upload-file-card.is-error { height: auto; border-color: rgba(248, 113, 113, .72); background: rgba(127, 29, 29, .18); }
 .upload-file-card.is-error .upload-progress { display: none; }
-.upload-file-card.is-error .upload-progress-text { display: block; overflow: hidden; color: var(--danger-ink); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.upload-file-card.is-error .upload-progress-text { display: block; color: var(--danger-ink); font-size: 10px; overflow-wrap: anywhere; }
 
 /* ── Pending queued user bubble & offline snapshot banner (#V-1470) ─────── */
 .chat-pending-queued {
