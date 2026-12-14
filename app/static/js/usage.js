@@ -385,6 +385,13 @@ function _isolatedClaudeLabel(data) {
     return profile?.display_name || data?.isolated_claude_label || 'Claude Team';
 }
 
+function _isolatedCodexLabel(data) {
+    const profile = data?.isolated_codex;
+    const badge = profile?.badge;
+    if (badge) return /^codex /i.test(badge) ? badge : `Codex ${badge}`;
+    return profile?.display_name || data?.isolated_codex_label || 'Codex Team';
+}
+
 function _usageProviderWindows(providerId, capacity) {
     const meta = _PROVIDER_META[providerId];
     return meta.windows(capacity || {})
@@ -420,7 +427,10 @@ function _renderUsageBarShell(bar, groups) {
     const gateChip = window.QuotaPanel?.gateChipHtml?.() || '';
     const chipGroups = [...groups];
     if (gateChip) {
-        const isolatedIdx = chipGroups.map(g => String(g).includes('data-usage-compact-provider="isolated-claude"')).lastIndexOf(true);
+        const isolatedIdx = chipGroups.map(g =>
+            String(g).includes('data-usage-compact-provider="isolated-claude"')
+            || String(g).includes('data-usage-compact-provider="isolated-codex"')
+        ).lastIndexOf(true);
         chipGroups.splice(isolatedIdx >= 0 ? isolatedIdx + 1 : chipGroups.length, 0, gateChip);
     }
     bar.innerHTML = `<div class="usage-limits">${chipGroups.join('')}</div>`
@@ -457,6 +467,7 @@ function renderUsageBar() {
 
     const a = _usageData.anthropic || {};
     const isolated = _usageData.isolated_claude || null;
+    const isolatedCodex = _usageData.isolated_codex || null;
     const cx = _usageData.codex || {};
     const gx = _usageData.grok || null;
     const groups = [];
@@ -587,6 +598,47 @@ function renderUsageBar() {
         }
     }
 
+    // 4th: isolated Codex profile
+    if (isolatedCodex || _usageData.isolated_codex_configured) {
+        const accent = _usageProviderAccent('isolated-codex');
+        const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
+            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${escHtml(_isolatedCodexLabel(_usageData))}</span>`;
+        const isolatedCodexParts = [];
+        const icFh = isolatedCodex?.five_hour;
+        if (icFh && typeof icFh.utilization === 'number' && Number.isFinite(icFh.utilization)) {
+            const fhMins = Number(icFh.window_minutes) || 300;
+            const rpNum = _resetPctNum(icFh.resets_at, fhMins * 60000);
+            const c = _usageColor(icFh.utilization, rpNum);
+            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+            const cd = _resetCountdown(icFh.resets_at);
+            isolatedCodexParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T(windowLabel(fhMins))}</span>${_miniBar(icFh.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+        }
+        const icSd = isolatedCodex?.seven_day;
+        if (icSd && typeof icSd.utilization === 'number' && Number.isFinite(icSd.utilization)) {
+            const sdMins = Number(icSd.window_minutes) || 10080;
+            const rpNum = _resetPctNum(icSd.resets_at, sdMins * 60000);
+            const c = _usageColor(icSd.utilization, rpNum);
+            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
+            const cd = _resetCountdown(icSd.resets_at);
+            isolatedCodexParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T(windowLabel(sdMins))}</span>${_miniBar(icSd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
+        }
+        if (!isolatedCodexParts.length) {
+            groups.push(
+                '<span class="usage-provider-group" data-usage-compact-provider="isolated-codex">'
+                + titleHtml
+                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
+                + '</span>',
+            );
+        } else {
+            groups.push(
+                '<span class="usage-provider-group" data-usage-compact-provider="isolated-codex">'
+                + titleHtml
+                + `<span class="usage-provider-values">${isolatedCodexParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
+                + '</span>',
+            );
+        }
+    }
+
     // Secondary / optional providers (shown only when enabled)
     const claudeParts = [];
     const fh = a.five_hour;
@@ -640,6 +692,7 @@ function renderUsageBar() {
                 document.getElementById('usage-popover')?.remove();
                 const _a = _usageData?.anthropic || {};
                 const _isolated = _usageData?.isolated_claude || null;
+                const _isolatedCodex = _usageData?.isolated_codex || null;
                 const _c = _usageData?.codex || {};
                 const _g = _usageData?.grok || null;
                 const _o = _usageData?.orchestra || {};
@@ -742,6 +795,24 @@ function renderUsageBar() {
                     isolatedHtml += `<div data-usage-history="${isolatedMeta.historyProviders.join(',')}"></div></section>`;
                 }
 
+                const isolatedCodexMeta = _PROVIDER_META['isolated-codex'];
+                let isolatedCodexHtml = '';
+                if (_isolatedCodex || _usageData?.isolated_codex_configured) {
+                    const isolatedCodexWindows = _usageProviderWindows('isolated-codex', _isolatedCodex)
+                        .filter(item => typeof item.window?.utilization === 'number' && Number.isFinite(item.window.utilization));
+                    isolatedCodexHtml = '<section data-usage-provider="isolated-codex" style="min-width:0">';
+                    isolatedCodexHtml += `<div style="color:${_usageProviderAccent('isolated-codex')};font-weight:700;margin-bottom:7px">${escHtml(_isolatedCodexLabel(_usageData))}</div>`;
+                    if (isolatedCodexWindows.length) {
+                        for (const item of isolatedCodexWindows) {
+                            isolatedCodexHtml += _windowBlock(item.window, T(item.label), isolatedCodexMeta.windowAccent);
+                        }
+                    } else {
+                        const errReason = _usageData?.isolated_codex_error;
+                        isolatedCodexHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
+                    }
+                    isolatedCodexHtml += `<div data-usage-history="${isolatedCodexMeta.historyProviders.join(',')}"></div></section>`;
+                }
+
                 const orMeta = _usageData?.openrouter || null;
                 let orHtml = '';
                 if (orMeta && !_isProviderDisabled('harness')) {
@@ -775,6 +846,7 @@ function renderUsageBar() {
                 h += antigravityHtml
                     + (_isProviderDisabled('codex') ? '' : codexHtml)
                     + isolatedHtml
+                    + isolatedCodexHtml
                     + orHtml
                     + claudeHtml
                     + (_isProviderDisabled('grok') ? '' : grokHtml)
@@ -1145,6 +1217,7 @@ function _renderSparklines(slot, providerFilter = null) {
     const providerColors = {
         anthropic: [cssToken('--provider-anthropic', '#94a3b8'), cssToken('--provider-anthropic-soft', '#94a3b8')],
         isolated_claude: [cssToken('--provider-isolated-claude', '#c084fc'), cssToken('--provider-isolated-claude-soft', '#e9d5ff')],
+        isolated_codex: [cssToken('--provider-isolated-codex', '#34d399'), cssToken('--provider-isolated-codex-soft', '#a7f3d0')],
         codex: [cssToken('--provider-openai', '#94a3b8'), cssToken('--provider-openai-soft', '#94a3b8')],
         codex_spark: [cssToken('--model-spark', '#94a3b8'), cssToken('--model-spark-soft', '#94a3b8')],
         antigravity_gemini: [cssToken('--quota-antigravity-gemini'), cssToken('--quota-antigravity-gemini-5h')],

@@ -26,6 +26,7 @@ const _MODEL_FAMILY_RULES = [
 // Каждый поставщик моделей обязан иметь токен --provider-<id> (tests/test_usage_analytics_frontend.py).
 const _PROVIDER_COLORS = {
     anthropic: 'var(--provider-anthropic)', 'isolated-claude': 'var(--provider-isolated-claude)',
+    'isolated-codex': 'var(--provider-isolated-codex)',
     openai: 'var(--provider-openai)', 'x-ai': 'var(--provider-x-ai)',
     openrouter: 'var(--provider-openrouter)', gigachat: 'var(--provider-gigachat)', deepseek: 'var(--provider-deepseek)',
     'google-antigravity': 'var(--provider-google-antigravity)',

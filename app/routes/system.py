@@ -864,6 +864,7 @@ async def stats(scope: Optional[str] = None):
 _USAGE_CACHE_FILE = Path(__file__).parent.parent.parent / "data" / "usage_cache.json"
 _usage_cache: dict = {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0}
 _isolated_claude_usage_cache: dict[tuple[str, str], dict] = {}
+_isolated_codex_usage_cache: dict[tuple[str, str], dict] = {}
 _codex_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
 _grok_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
 _antigravity_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
@@ -916,6 +917,11 @@ ANTHROPIC_TOKEN_STALE_REASON = (
     "Anthropic access token expired; the Claude CLI refreshes it itself (its refresh "
     "token is single-use and Orchestra never spends it), so the last cached limits are shown"
 )
+CODEX_TOKEN_STALE_REASON = (
+    "Codex access token expired; re-login or run a Codex CLI turn to refresh it, "
+    "so the last cached limits are shown"
+)
+_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 _stale_logged: set[str] = set()
 
 
@@ -942,14 +948,23 @@ def _read_oauth_credentials() -> tuple[str | None, str | None]:
         return None, None
 
 
-def _sanitize_usage_error(error: Exception, token: str | None = None) -> str:
-    """Return a short error description with bearer tokens and proxy auth stripped."""
+def _sanitize_usage_error(
+    error: Exception,
+    token: str | None = None,
+    *,
+    redact: tuple[str | None, ...] = (),
+) -> str:
+    """Return a short error description with tokens, proxy auth, emails, IPs and paths stripped."""
     from app.secret_mask import mask_secrets
 
     text = err_text(error)
-    if token:
-        text = text.replace(token, "[redacted]")
+    for secret in (token, *redact):
+        if secret:
+            text = text.replace(secret, "[redacted]")
     text = re.sub(r"://[^/@\s]+@", "://***@", text)
+    text = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[redacted-email]", text)
+    text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", "[redacted-ip]", text)
+    text = re.sub(r"(?:^|(?<=[\s'\"(=,]))/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*", "[redacted-path]", text)
     return mask_secrets(text)[:240]
 
 
@@ -1164,6 +1179,357 @@ async def _fetch_claude_profile_usage(profile_id: str, token: str) -> dict:
         return resp.json()
 
 
+def _read_codex_account_oauth_credentials(account) -> tuple[str | None, str | None]:
+    """Read access_token and optional workspace id ONLY from an isolated Codex auth_home.
+
+    Never reads refresh_token, never falls back to personal ``~/.codex/auth.json``,
+    refuses symlinked/hardlinked/foreign credential files, and enforces workspace/plan
+    pins when configured on the account.
+    """
+    import stat as _stat
+    from app.provider_accounts import (
+        CodexAuthError,
+        ProviderAccountError,
+        _codex_token_claims,
+        resolve_isolated_auth_home,
+    )
+
+    if account is None or getattr(account, "provider", "") != "codex" or not getattr(account, "auth_home", ""):
+        return None, None
+    try:
+        auth_home = resolve_isolated_auth_home(account.auth_home)
+    except ProviderAccountError:
+        return None, None
+    auth_path = auth_home / "auth.json"
+    try:
+        if auth_path.is_symlink():
+            return None, None
+        fd = os.open(auth_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (
+                not _stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+            ):
+                return None, None
+            if auth_path.resolve(strict=True).parent != auth_home:
+                return None, None
+            auth = json.load(stream)
+    except (FileNotFoundError, OSError, ValueError, RecursionError):
+        return None, None
+    if not isinstance(auth, dict):
+        return None, None
+    if any(value for key, value in auth.items() if isinstance(key, str) and key.endswith("_API_KEY")):
+        return None, None
+    if auth.get("auth_mode") not in (None, "chatgpt"):
+        return None, None
+    tokens = auth.get("tokens")
+    if not isinstance(tokens, dict):
+        return None, None
+    token = tokens.get("access_token")
+    if not isinstance(token, str) or not token.strip():
+        return None, None
+    access_token = token.strip()
+    raw_ws = tokens.get("account_id")
+    ws_from_tokens = raw_ws.strip() if isinstance(raw_ws, str) and raw_ws.strip() else None
+    try:
+        claims = [
+            _codex_token_claims(tokens.get(k, ""))
+            for k in ("id_token", "access_token")
+        ]
+    except CodexAuthError:
+        return None, None
+    expected_ws = getattr(account, "expected_workspace_id", "") or ""
+    expected_plan = getattr(account, "expected_plan_type", "") or ""
+    if expected_ws or expected_plan:
+        for expected, values in (
+            (expected_ws, [ws_from_tokens, *(c.get("chatgpt_account_id") for c in claims)]),
+            (expected_plan, [c.get("chatgpt_plan_type") for c in claims]),
+        ):
+            present = [v for v in values if v is not None]
+            if expected and (not present or any(v != expected for v in present)):
+                return None, None
+    chatgpt_account_id = ws_from_tokens or next(
+        (
+            c["chatgpt_account_id"].strip()
+            for c in claims
+            if isinstance(c.get("chatgpt_account_id"), str) and c["chatgpt_account_id"].strip()
+        ),
+        None,
+    )
+    return access_token, chatgpt_account_id
+
+
+def _dashboard_codex_account():
+    """Return the first enabled, unlatched isolated Codex account eligible for the dashboard."""
+    from app.provider_accounts import is_provider_account_disabled, load_provider_accounts
+
+    return next((
+        account for account in load_provider_accounts().accounts.values()
+        if account.provider == "codex"
+        and account.allow_dashboard and not account.disabled
+        and not is_provider_account_disabled(account.account_id)
+    ), None)
+
+
+def _isolated_codex_cache(account) -> dict:
+    # A config change during an HTTP request must not populate another login's cache.
+    return _isolated_codex_usage_cache.setdefault(
+        (account.account_id, account.auth_home),
+        {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0},
+    )
+
+
+def _isolated_codex_label(badge: str | None, display_name: str | None) -> str:
+    if badge:
+        return badge if badge.lower().startswith("codex ") else f"Codex {badge}"
+    return display_name or "Codex Team"
+
+
+def _isolated_codex_payload(account, cache: dict) -> dict | None:
+    data = cache.get("data")
+    if not data:
+        return None
+    label = _isolated_codex_label(account.badge, account.display_name)
+    primary_win = data.get("five_hour") or data.get("seven_day") or {}
+    return {
+        **data,
+        "profile_id": account.account_id,
+        "display_name": account.display_name,
+        "badge": account.badge,
+        "label": label,
+        "resets_at": primary_win.get("resets_at") if isinstance(primary_win, dict) else None,
+        "fetched_at": cache["ts"],
+    }
+
+
+def _normalize_isolated_codex_window(window: object, *, default_minutes: int | None = None) -> dict | None:
+    if not isinstance(window, dict):
+        return None
+    used = window.get("used_percent")
+    if used is None:
+        used = window.get("usedPercent")
+    if used is None:
+        used = window.get("utilization")
+    if (
+        isinstance(used, bool)
+        or not isinstance(used, (int, float))
+        or not math.isfinite(used)
+        or used < 0
+    ):
+        return None
+    duration = window.get("window_minutes")
+    if duration is None:
+        duration = window.get("windowDurationMins")
+    if duration is None:
+        secs = window.get("limit_window_seconds")
+        if (
+            not isinstance(secs, bool)
+            and isinstance(secs, (int, float))
+            and math.isfinite(secs)
+            and secs >= 60
+        ):
+            duration = int(round(secs / 60))
+    if duration is None:
+        duration = default_minutes
+    if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
+        return None
+
+    reset_iso = None
+    for key in ("resets_at", "reset_at", "resetsAt"):
+        raw_reset = window.get(key)
+        if isinstance(raw_reset, str) and raw_reset.strip():
+            reset_iso = raw_reset.strip()
+            break
+        if (
+            not isinstance(raw_reset, bool)
+            and isinstance(raw_reset, (int, float))
+            and math.isfinite(raw_reset)
+            and raw_reset > 0
+        ):
+            reset_iso = _provider_reset_iso(raw_reset)
+            if reset_iso:
+                break
+    if reset_iso is None:
+        reset_after = window.get("reset_after_seconds")
+        if (
+            not isinstance(reset_after, bool)
+            and isinstance(reset_after, (int, float))
+            and math.isfinite(reset_after)
+            and reset_after > 0
+        ):
+            reset_iso = _provider_reset_iso(time.time() + float(reset_after))
+
+    utilization = max(0, min(100, used))
+    return {
+        "utilization": int(utilization) if float(utilization).is_integer() else utilization,
+        "window_minutes": duration,
+        "resets_at": reset_iso,
+    }
+
+
+def _normalize_isolated_codex_usage(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    five_hour = _normalize_isolated_codex_window(raw.get("five_hour"), default_minutes=300)
+    seven_day = _normalize_isolated_codex_window(raw.get("seven_day"), default_minutes=10080)
+
+    if five_hour is None and seven_day is None:
+        rate_limit = raw.get("rate_limit")
+        if isinstance(rate_limit, dict):
+            candidates = (
+                _normalize_isolated_codex_window(rate_limit.get("primary_window"), default_minutes=300),
+                _normalize_isolated_codex_window(rate_limit.get("secondary_window"), default_minutes=10080),
+            )
+        else:
+            by_limit = raw.get("rateLimitsByLimitId") or raw.get("rate_limits_by_limit_id") or {}
+            limits = (
+                by_limit.get("codex")
+                if isinstance(by_limit, dict) else None
+            ) or raw.get("rateLimits") or raw.get("rate_limits") or raw
+            if not isinstance(limits, dict):
+                limits = {}
+            candidates = (
+                _normalize_isolated_codex_window(
+                    limits.get("primary_window") or limits.get("primary"), default_minutes=300,
+                ),
+                _normalize_isolated_codex_window(
+                    limits.get("secondary_window") or limits.get("secondary"), default_minutes=10080,
+                ),
+            )
+        for win in candidates:
+            if win is None:
+                continue
+            mins = win["window_minutes"]
+            if mins == 300 and five_hour is None:
+                five_hour = win
+            elif mins == 10080 and seven_day is None:
+                seven_day = win
+            elif mins < 1440 and five_hour is None:
+                five_hour = win
+            elif seven_day is None:
+                seven_day = win
+            elif five_hour is None:
+                five_hour = win
+
+    if five_hour is None and seven_day is None:
+        return None
+    out: dict = {}
+    if five_hour is not None:
+        out["five_hour"] = five_hour
+    if seven_day is not None:
+        out["seven_day"] = seven_day
+    plan_type = raw.get("plan_type") or raw.get("planType")
+    if isinstance(plan_type, str) and plan_type.strip():
+        out["plan_type"] = plan_type.strip()
+    return out
+
+
+async def _refresh_isolated_codex_usage(account, cache: dict) -> tuple[bool, bool]:
+    """Return whether a request was made and whether a fresh observation was obtained."""
+    token, chatgpt_account_id = _read_codex_account_oauth_credentials(account)
+    if not token:
+        cache.update(error="no OAuth credentials", failed_at=time.time())
+        _warn_once("isolated_codex_no_creds", "Isolated Codex usage unavailable: no OAuth credentials")
+        return False, False
+    try:
+        raw = await _fetch_codex_account_usage(account.account_id, token, chatgpt_account_id)
+        data = _normalize_isolated_codex_usage(raw)
+        if not isinstance(data, dict) or not data:
+            raise RuntimeError("empty usage response")
+    except PermissionError:
+        cache.update(error=CODEX_TOKEN_STALE_REASON, failed_at=time.time())
+        _warn_once("isolated_codex_token", f"Isolated Codex: {CODEX_TOKEN_STALE_REASON}")
+    except Exception as exc:
+        cache.update(
+            error=_sanitize_usage_error(exc, token, redact=(chatgpt_account_id, account.auth_home)),
+            failed_at=time.time(),
+        )
+        logger.warning("Isolated Codex usage fetch failed: %s", cache["error"])
+    else:
+        cache.update(data=data, ts=time.time(), error=None, failed_at=0.0)
+        _stale_logged.discard("isolated_codex_token")
+        _stale_logged.discard("isolated_codex_no_creds")
+        return True, True
+    return True, False
+
+
+async def _fetch_codex_account_usage(
+    account_id: str,
+    token: str,
+    chatgpt_account_id: str | None = None,
+) -> dict:
+    """Call ChatGPT Codex usage API for an isolated Codex account (fail-closed egress).
+
+    Enforces account existence, dashboard eligibility, account-specific disable/ban
+    latch, non-empty isolated residential proxy (``trust_env=False``), and
+    ``verify_provider_egress`` before issuing any HTTP request. Ban classification
+    trips ONLY this account's latch (``account:<account_id>``), never personal ``codex``.
+    """
+    import httpx
+    from app.provider_accounts import (
+        ProviderAccountError,
+        get_provider_account,
+        is_provider_account_disabled,
+        resolve_account_proxy_url,
+    )
+    from app.provider_safety import (
+        EgressSafetyError,
+        ProviderDisabledError,
+        classify_and_trip_if_banned,
+        verify_provider_egress,
+    )
+
+    account = get_provider_account(account_id)
+    if (
+        account is None
+        or account.provider != "codex"
+        or not account.allow_dashboard
+        or account.disabled
+        or is_provider_account_disabled(account_id)
+    ):
+        raise ProviderDisabledError(
+            f"Isolated Codex account 'account:{account_id}' is not configured or disabled"
+        )
+    try:
+        proxy = resolve_account_proxy_url(account)
+    except ProviderAccountError as exc:
+        raise EgressSafetyError(f"account:{account_id}: {exc}") from exc
+    if not proxy:
+        raise EgressSafetyError(
+            f"account:{account_id}: residential proxy is required but not configured"
+        )
+    await verify_provider_egress("codex", account_id=account_id, proxy_url=proxy)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if chatgpt_account_id:
+        headers["ChatGPT-Account-Id"] = chatgpt_account_id
+    async with httpx.AsyncClient(timeout=10, proxy=proxy, trust_env=False) as client:
+        resp = await client.get(
+            _CODEX_USAGE_URL,
+            headers=headers,
+        )
+        if resp.status_code == 401:
+            raise PermissionError("token_expired")
+        if resp.status_code == 429:
+            raise RuntimeError("rate_limited")
+        if resp.status_code >= 400:
+            classify_and_trip_if_banned(
+                "codex",
+                status_code=resp.status_code,
+                payload=resp.text,
+                account_id=account_id,
+            )
+        resp.raise_for_status()
+        normalized = _normalize_isolated_codex_usage(resp.json())
+        if not normalized:
+            raise RuntimeError("empty usage response")
+        return normalized
+
+
 def _normalize_codex_window(window: dict | None) -> dict | None:
     if not isinstance(window, dict):
         return None
@@ -1349,6 +1715,7 @@ def _provider_usage_snapshot(
     antigravity: dict | None = None,
     antigravity_5h: dict | None = None,
     isolated_claude: dict | None = None,
+    isolated_codex: dict | None = None,
 ) -> dict:
     """Normalize provider-specific limits into one history/chart contract."""
     providers = {}
@@ -1449,6 +1816,38 @@ def _provider_usage_snapshot(
             "label": _isolated_label(isolated_claude.get("badge"), isolated_claude.get("display_name")),
             "profile_id": isolated_claude.get("profile_id"),
             "windows": isolated_windows,
+        }
+
+    isolated_codex_windows = []
+    for window_id, default_label, default_minutes in (
+        ("five_hour", "5h", 300),
+        ("seven_day", "7d", 10080),
+    ):
+        window = (isolated_codex or {}).get(window_id)
+        if (
+            not isinstance(window, dict)
+            or isinstance(window.get("utilization"), bool)
+            or not isinstance(window.get("utilization"), (int, float))
+        ):
+            continue
+        raw_minutes = window.get("window_minutes")
+        minutes = (
+            raw_minutes
+            if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) and raw_minutes > 0
+            else default_minutes
+        )
+        isolated_codex_windows.append({
+            "id": window_id,
+            "label": _usage_window_label(minutes) if minutes != default_minutes else default_label,
+            "utilization": window["utilization"],
+            "window_minutes": minutes,
+            "resets_at": window.get("resets_at"),
+        })
+    if isolated_codex_windows:
+        providers["isolated_codex"] = {
+            "label": _isolated_codex_label(isolated_codex.get("badge"), isolated_codex.get("display_name")),
+            "profile_id": isolated_codex.get("profile_id"),
+            "windows": isolated_codex_windows,
         }
 
     for provider_id, label, usage in (
@@ -2107,6 +2506,24 @@ async def _get_usage_data(
             cache = _isolated_cache(account)
             isolated_data = _isolated_payload(account, cache)
 
+    codex_account = _dashboard_codex_account()
+    isolated_codex_data = None
+    codex_cache: dict = {}
+    if codex_account:
+        codex_cache = _isolated_codex_cache(codex_account)
+        if required_provider in ("", "isolated_codex") and (force_refresh or (
+            (not codex_cache["data"] or now - codex_cache["ts"] >= _USAGE_CACHE_TTL)
+            and now - codex_cache["failed_at"] >= _USAGE_FAILURE_TTL
+        )):
+            _, fresh = await _refresh_isolated_codex_usage(codex_account, codex_cache)
+            if required_provider == "isolated_codex" and not fresh:
+                raise RuntimeError(f"fresh isolated Codex usage is unavailable: {codex_cache['error']}")
+            # A ban or config change while awaiting egress invalidates the selection.
+            codex_account = _dashboard_codex_account()
+        if codex_account:
+            codex_cache = _isolated_codex_cache(codex_account)
+            isolated_codex_data = _isolated_codex_payload(codex_account, codex_cache)
+
     if not claude_disabled:
         anthropic_data = _latest_claude_data(anthropic_data)
     if anthropic_data is not None:
@@ -2147,6 +2564,10 @@ async def _get_usage_data(
         "isolated_claude_error": cache.get("error") if account else None,
         "isolated_claude_configured": account is not None,
         "isolated_claude_label": _isolated_label(account.badge, account.display_name) if account else None,
+        "isolated_codex": isolated_codex_data,
+        "isolated_codex_error": codex_cache.get("error") if codex_account else None,
+        "isolated_codex_configured": codex_account is not None,
+        "isolated_codex_label": _isolated_codex_label(codex_account.badge, codex_account.display_name) if codex_account else None,
         "codex": codex_data,
         "codex_error": None,
         "grok": grok_data,
@@ -2302,12 +2723,18 @@ async def current_provider_usage(
         usage.get("antigravity"),
         usage.get("antigravity_5h"),
         isolated_claude=usage.get("isolated_claude"),
+        isolated_codex=usage.get("isolated_codex"),
     )
 
 
 def _quota_observation_from_cache() -> dict:
     account = _dashboard_claude_account()
     isolated_data = _isolated_payload(account, _isolated_cache(account)) if account else None
+    codex_account = _dashboard_codex_account()
+    isolated_codex_data = (
+        _isolated_codex_payload(codex_account, _isolated_codex_cache(codex_account))
+        if codex_account else None
+    )
     observed_at_by_provider = {
         "anthropic": _usage_cache.get("ts"),
         "anthropic_fable": _usage_cache.get("ts"),
@@ -2319,6 +2746,8 @@ def _quota_observation_from_cache() -> dict:
     }
     if isolated_data and isolated_data["fetched_at"] > 0:
         observed_at_by_provider["isolated_claude"] = isolated_data["fetched_at"]
+    if isolated_codex_data and isolated_codex_data["fetched_at"] > 0:
+        observed_at_by_provider["isolated_codex"] = isolated_codex_data["fetched_at"]
     grok_ts = _grok_usage_cache.get("ts")
     if (
         _grok_usage_cache.get("data") is not None
@@ -2337,6 +2766,7 @@ def _quota_observation_from_cache() -> dict:
             None if is_provider_disabled("antigravity") else _antigravity_usage_cache.get("data"),
             None if is_provider_disabled("antigravity") else _antigravity_usage_cache.get("five_hour"),
             isolated_claude=isolated_data,
+            isolated_codex=isolated_codex_data,
         ),
         "observed_at_by_provider": observed_at_by_provider,
         "activity_by_provider": {
@@ -2605,6 +3035,25 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
             isolated_data = _isolated_payload(account, cache)
             _stale_logged.discard("isolated_claude_token_snapshot")
 
+    codex_account = _dashboard_codex_account()
+    isolated_codex_data = None
+    isolated_codex_error = ""
+    isolated_codex_asked = False
+    isolated_codex_label = ""
+    codex_cache: dict = {}
+    if codex_account:
+        isolated_codex_label = _isolated_codex_label(codex_account.badge, codex_account.display_name)
+        codex_cache = _isolated_codex_cache(codex_account)
+        codex_fresh = respect_idle and codex_cache["data"] and codex_cache["ts"] > codex_cache.get("persisted_ts", 0.0)
+        if not codex_fresh and (not respect_idle or (
+            now - codex_cache["ts"] >= _USAGE_CACHE_TTL and now - codex_cache["failed_at"] >= _USAGE_FAILURE_TTL
+        )):
+            isolated_codex_asked, codex_fresh = await _refresh_isolated_codex_usage(codex_account, codex_cache)
+            isolated_codex_error = codex_cache["error"] or ""
+        if codex_fresh and codex_account == _dashboard_codex_account():
+            isolated_codex_data = _isolated_codex_payload(codex_account, codex_cache)
+            _stale_logged.discard("isolated_codex_token_snapshot")
+
     # В историю идут ТОЛЬКО свежие ответы. Подстановка кеша (как было раньше)
     # штампует последнее известное значение новым временем — рисует ровную
     # линию там, где провайдер на самом деле молчал.
@@ -2613,29 +3062,40 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
     # cached mux observation here (refresh=False, zero OAuth/CLI probes).
     await _sync_external_mux_antigravity_quota()
     providers = _provider_usage_snapshot(
-        anthropic_data, codex_data, grok_data, isolated_claude=isolated_data,
+        anthropic_data, codex_data, grok_data,
+        isolated_claude=isolated_data,
+        isolated_codex=isolated_codex_data,
     )
     # Спросили, но не ответил → явная метка. Без неё «молчит» неотличимо от
     # «не настроен»: в обоих случаях ключа провайдера просто нет.
     for provider_id, label, asked, answered, error in (
         ("anthropic", "Claude", claude_asked, anthropic_data, anthropic_error),
         ("isolated_claude", isolated_label, isolated_asked, isolated_data, isolated_error),
+        ("isolated_codex", isolated_codex_label, isolated_codex_asked, isolated_codex_data, isolated_codex_error),
         ("codex", "Codex", codex_asked, codex_data, codex_error),
         ("grok", "Grok", grok_asked, grok_data, grok_error),
     ):
         if asked and not answered:
+            profile_extra = {}
+            if provider_id == "isolated_claude" and account:
+                profile_extra = {"profile_id": account.account_id}
+            elif provider_id == "isolated_codex" and codex_account:
+                profile_extra = {"profile_id": codex_account.account_id}
             providers[provider_id] = {
                 "label": label,
                 "windows": [],
                 "status": "unavailable",
                 "error": error or "no data",
-                **({"profile_id": account.account_id} if provider_id == "isolated_claude" else {}),
+                **profile_extra,
             }
             message = (
                 f"usage snapshot: {provider_id} asked and did not answer — "
                 f"{error or 'empty response'}"
             )
-            if ANTHROPIC_TOKEN_STALE_REASON in (error or ""):
+            if (
+                ANTHROPIC_TOKEN_STALE_REASON in (error or "")
+                or CODEX_TOKEN_STALE_REASON in (error or "")
+            ):
                 _warn_once(f"{provider_id}_token_snapshot", message)
             else:
                 logger.warning(message)
@@ -2657,6 +3117,8 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
     )
     if isolated_data:
         cache["persisted_ts"] = isolated_data["fetched_at"]
+    if isolated_codex_data:
+        codex_cache["persisted_ts"] = isolated_codex_data["fetched_at"]
 
 
 async def _usage_snapshot_loop():
@@ -2689,21 +3151,27 @@ async def usage_history(hours: int = 24, step_minutes: int = 0, until: str = "")
     return await asyncio.to_thread(usage_history_data, hours, step_minutes, until)
 
 
-def _normalize_isolated_history(providers: dict, account) -> None:
-    if not account:
-        return
-    legacy = account.account_id.replace("-", "_")
-    if legacy in providers and legacy not in {
-        "isolated_claude", "anthropic", "anthropic_fable", "codex", "codex_spark", "grok",
-        "antigravity_gemini", "antigravity_3p", "antigravity_argon",
-    }:
-        providers.setdefault("isolated_claude", providers.pop(legacy))
-    observation = providers.get("isolated_claude")
-    if isinstance(observation, dict):
-        if observation.get("profile_id") not in (None, account.account_id):
-            del providers["isolated_claude"]
-        else:
-            observation["label"] = _isolated_label(account.badge, account.display_name)
+def _normalize_isolated_history(providers: dict, account, codex_account=None) -> None:
+    if account:
+        legacy = account.account_id.replace("-", "_")
+        if legacy in providers and legacy not in {
+            "isolated_claude", "isolated_codex", "anthropic", "anthropic_fable", "codex",
+            "codex_spark", "grok", "antigravity_gemini", "antigravity_3p", "antigravity_argon",
+        }:
+            providers.setdefault("isolated_claude", providers.pop(legacy))
+        observation = providers.get("isolated_claude")
+        if isinstance(observation, dict):
+            if observation.get("profile_id") not in (None, account.account_id):
+                del providers["isolated_claude"]
+            else:
+                observation["label"] = _isolated_label(account.badge, account.display_name)
+    if codex_account:
+        codex_obs = providers.get("isolated_codex")
+        if isinstance(codex_obs, dict):
+            if codex_obs.get("profile_id") not in (None, codex_account.account_id):
+                del providers["isolated_codex"]
+            else:
+                codex_obs["label"] = _isolated_codex_label(codex_account.badge, codex_account.display_name)
 
 
 def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
@@ -2738,8 +3206,9 @@ def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
         cut = fine[0]["ts"] if fine else None
         rows = [row for row in rows if cut is None or row["ts"] < cut] + fine
     account = _dashboard_claude_account()
+    codex_account = _dashboard_codex_account()
     for row in rows:
-        _normalize_isolated_history(row.get("providers") or {}, account)
+        _normalize_isolated_history(row.get("providers") or {}, account, codex_account)
     return {"step_minutes": step, "rows": rows, "oldest_ts": usage_history_oldest_ts()}
 
 

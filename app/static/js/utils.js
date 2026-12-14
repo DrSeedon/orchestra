@@ -125,6 +125,13 @@ const _PROVIDER_META = {
         historyProviders: ['isolated_claude'],
         windows: c => [['5h', c.five_hour, 300], ['7d', c.seven_day, 10080]],
     },
+    'isolated-codex': {
+        title: 'Codex Team', usageTitle: 'Codex Team', compactTitle: 'Codex Team',
+        runtime: 'Codex · isolated profile', provider: 'isolated-codex', capacityKey: null,
+        windowAccent: 'var(--provider-isolated-codex-soft)',
+        historyProviders: ['isolated_codex'],
+        windows: c => [['5h', c.five_hour, 300], ['7d', c.seven_day, 10080]],
+    },
     codex: {
         title: 'Codex Pro', usageTitle: '✦ Codex Pro', compactTitle: 'Codex',
         runtime: 'Sol · workers', provider: 'openai', capacityKey: 'codex',
