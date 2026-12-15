@@ -381,3 +381,33 @@ async def test_reasoning_only_length_limit_preserves_usage_and_is_not_empty_or_r
         "https://openrouter.ai/api/v1/chat/completions")
     assert all(event.kind != "tool_call_done" for event in seen)
     await http.aclose()
+
+
+def test_snapshot_is_message_scoped_for_uploads_and_workspace_files(tmp_path, monkeypatch):
+    from app.harness import llm
+
+    image = tmp_path / "one.png"
+    image.write_bytes(_png(b"first"))
+    client = OpenRouterClient("test", "vendor/vision:free", input_modalities=("image",),
+                              attachments_root=tmp_path, workspace_root=tmp_path)
+    history = [
+        {"role": "user", "content": f"[photo: {image}]"},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "a", "function": {"name": "read_image"}}]},
+        {"role": "tool", "tool_call_id": "a", "content": "[workspace image: one.png]"},
+    ]
+    original = json.dumps(history)
+    first = json.dumps(client._prepare_messages(history))
+    assert json.dumps(history) == original
+    image.write_bytes(_png(b"second"))
+    assert json.dumps(client._prepare_messages(history)) == first
+    history.append({"role": "user", "content": f"[photo: {image}]"})
+    second = client._prepare_messages(history)
+    assert second[0]["content"][1] != second[-1]["content"][1]
+    assert json.dumps(second[:-1]) == first
+    image.unlink()
+    monkeypatch.setattr(llm, "read_image", lambda *a, **k: pytest.fail("reread historical file"))
+    assert json.dumps(client._prepare_messages(history)) == json.dumps(second)
+    monkeypatch.setattr(llm, "MAX_INLINE_IMAGE_BYTES", len(_png(b"first")))
+    with pytest.raises(ValueError, match="inline images"):
+        client._prepare_messages(history)

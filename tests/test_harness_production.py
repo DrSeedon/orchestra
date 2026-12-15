@@ -711,7 +711,8 @@ def test_openrouter_cached_prompt_tokens_split_into_cache_read_and_hit_pct():
              "prompt_tokens_details": {"cached_tokens": 55168}}
     assert _cached_prompt_tokens(usage) == 55168
     assert _cache_hit_pct(usage["prompt_tokens"], 55168) == 99.13
-    assert _cached_prompt_tokens({"prompt_tokens": 100}) == 0
+    assert _cached_prompt_tokens({"prompt_tokens": 100}) is None
+    assert _cached_prompt_tokens({"prompt_tokens_details": {"cached_tokens": 0}}) == 0
     assert _cache_hit_pct(0, 0) == 0.0
 
 

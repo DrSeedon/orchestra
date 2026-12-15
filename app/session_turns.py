@@ -644,7 +644,7 @@ class TurnManager:
         s = self.s
         meta = event.metadata
         normalized = meta.get("normalized_usage") or {}
-        cached = meta.get("cache_read")
+        cached = normalized.get("cache_read", meta.get("cache_read"))
         input_tokens = meta.get("input_tokens")
         end = time.monotonic()
         result = self._cache_bust.observe(

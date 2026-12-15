@@ -45,22 +45,24 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONTEXT = 200000
 
 
-def _cached_prompt_tokens(usage: dict) -> int:
-    """Cached prompt tokens OpenRouter reports in prompt_tokens_details.cached_tokens.
-
-    They are a SUBSET of prompt_tokens, not additional. Absent → 0 (provider/route
-    without prefix caching), which keeps cache_read at 0 rather than guessing.
-    """
-    details = usage.get("prompt_tokens_details") or {}
-    if not isinstance(details, dict):
-        return 0
+def _cached_prompt_tokens(usage: dict) -> int | None:
+    """A reported zero is a cache miss. An omitted or invalid counter is unknown."""
+    details = usage.get("prompt_tokens_details")
+    value = details.get("cached_tokens") if isinstance(details, dict) else None
+    if value is None:
+        value = usage.get("prompt_cache_hit_tokens")
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return max(0, int(details.get("cached_tokens", 0) or 0))
-    except (TypeError, ValueError):
-        return 0
+        count = int(value)
+        return count if count >= 0 and count == float(value) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
-def _cache_hit_pct(prompt_tokens: int, cached_tokens: int) -> float:
+def _cache_hit_pct(prompt_tokens: int, cached_tokens: int | None) -> float | None:
+    if cached_tokens is None:
+        return None
     if prompt_tokens <= 0:
         return 0.0
     return round(100 * min(cached_tokens, prompt_tokens) / prompt_tokens, 2)
@@ -154,6 +156,7 @@ class HarnessBackend:
         self._usage_baseline: tuple[int, int, int] = (0, 0, 0)
         self._turn_started_at: float | None = None
         self._turn_cost_unaccounted = False
+        self._turn_cache_complete = True
 
         # Gated planning (#125) — a per-session todo list; the todo_write tool is hard-gated onto
         # complex (effort=="high") turns only (_turn_tool_schemas). Simple turns never see it.
@@ -417,6 +420,7 @@ class HarnessBackend:
         self._turn_started_at = time.perf_counter()
         self._turn_cost_usd = 0.0
         self._turn_cost_unaccounted = False
+        self._turn_cache_complete = True
         self._refresh_system_prompt()
         self._usage_baseline = (self._cumulative_input, self._cumulative_output,
                                 self._cumulative_cached)
@@ -433,7 +437,7 @@ class HarnessBackend:
             allow_review=True, review_ctx=self._review_ctx(),
             drain_injected=self._drain_injected, carried_over=carried_over,
             prefix_tracker=self._prefix_tracker, wrap_up=self.turn_wrap_up,
-            take_guard_hint=self._take_turn_guard_hint,
+            take_guard_hint=self._take_turn_guard_hint, session_id=self.session_id,
         )
 
         error_out: str | None = None
@@ -494,7 +498,7 @@ class HarnessBackend:
         """Persist one loop without resurrecting history discarded by context compaction."""
         if self._store is None:
             return
-        if loop.truncated_dropped:
+        if loop.truncated_dropped or getattr(loop, "history_rewritten", False):
             await self._store.replace_messages(_consistent_prefix(self._history))
             return
         messages = _consistent_prefix(loop.new_messages) if cancelled else loop.new_messages
@@ -504,13 +508,17 @@ class HarnessBackend:
 
     def _accumulate(self, usage: dict) -> None:
         """Add session token totals and this turn's request-level cost."""
+        cached = _cached_prompt_tokens(usage)
+        if cached is None:
+            self._turn_cache_complete = False
+        else:
+            self._cumulative_cached += cached
         if not usage:
             return
         in_tok = int(usage.get("prompt_tokens", 0) or 0)
         out_tok = int(usage.get("completion_tokens", 0) or 0)
         self._cumulative_input += in_tok
         self._cumulative_output += out_tok
-        self._cumulative_cached += _cached_prompt_tokens(usage)
         cost = usage.get("cost")
         if cost is not None:
             self._turn_cost_usd += float(cost)
@@ -536,6 +544,9 @@ class HarnessBackend:
         max_tokens = self._max_context()
         prompt_turn = self._cumulative_input - self._usage_baseline[0]
         cached_turn = self._cumulative_cached - self._usage_baseline[2]
+        # Legacy event/DB counters remain integers. A partial sum cannot describe
+        # the turn's cache hit rate or its split between fresh and cached input.
+        complete = bool(usage) and self._turn_cache_complete
         # OpenRouter's prompt_tokens INCLUDES cached reads; split them so input stays the
         # fresh portion and cache_read carries the discount, like every other runtime.
         # The provider already billed cost with the cache discount applied.
@@ -544,7 +555,7 @@ class HarnessBackend:
         turn_usage = TurnUsage(
             AggregateUsage.normalized(
                 input_tokens=prompt_turn - cached_turn,
-                accuracy="reported" if usage else "unknown",
+                accuracy="reported" if complete else "unknown",
                 output_tokens=self._cumulative_output - self._usage_baseline[1],
                 cache_read_tokens=cached_turn,
             ),
@@ -578,7 +589,7 @@ class HarnessBackend:
             "cost_usd": None if cost_unaccounted else self._turn_cost_usd,
             "cost_usd_cached": None if cost_unaccounted else self._turn_cost_usd,
             "cost_is_delta": True,
-            "cache_hit": _cache_hit_pct(prompt_turn, cached_turn),
+            "cache_hit": _cache_hit_pct(prompt_turn, cached_turn if complete else None),
             "billing_mode": billing_mode,
             "cost_unaccounted": cost_unaccounted,
             "provider_source_records": source_records,
@@ -597,9 +608,11 @@ class HarnessBackend:
         # A paid error has no complete request-cost report, so the per-turn amount is unknown.
         prompt_turn = self._cumulative_input - self._usage_baseline[0]
         cached_turn = self._cumulative_cached - self._usage_baseline[2]
+        complete = bool(loop and loop.round_usages) and self._turn_cache_complete
         turn_usage = TurnUsage(
             AggregateUsage.normalized(
                 input_tokens=prompt_turn - cached_turn,
+                accuracy="reported" if complete else "unknown",
                 output_tokens=self._cumulative_output - self._usage_baseline[1],
                 cache_read_tokens=cached_turn,
             ),
@@ -627,7 +640,7 @@ class HarnessBackend:
             "cost_usd": None if (self._turn_cost_unaccounted or paid_openrouter) else self._turn_cost_usd,
             "cost_usd_cached": None if (self._turn_cost_unaccounted or paid_openrouter) else self._turn_cost_usd,
             "cost_is_delta": True,
-            "cache_hit": _cache_hit_pct(prompt_turn, cached_turn),
+            "cache_hit": _cache_hit_pct(prompt_turn, cached_turn if complete else None),
             "billing_mode": _billing_mode(self.model),
             "cost_unaccounted": self._turn_cost_unaccounted or paid_openrouter,
             "provider_source_records": source_records,

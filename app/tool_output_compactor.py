@@ -430,12 +430,13 @@ class ToolResultStore:
             old.stream.close()
 
     def present(self, text: str, *, owner: str, budget: int = DEFAULT_PREVIEW_CHARS,
-                reader_tool: str = "read_tool_result_page") -> str:
-        return self.present_stream(io.StringIO(text), owner=owner, budget=budget, reader_tool=reader_tool)
+                reader_tool: str = "read_tool_result_page", hard_limit: bool = False) -> str:
+        return self.present_stream(io.StringIO(text), owner=owner, budget=budget,
+                                   reader_tool=reader_tool, hard_limit=hard_limit)
 
     def present_stream(self, source: TextIO, *, owner: str,
                        budget: int = DEFAULT_PREVIEW_CHARS,
-                       reader_tool: str = "read_tool_result_page") -> str:
+                       reader_tool: str = "read_tool_result_page", hard_limit: bool = False) -> str:
         archive = tempfile.SpooledTemporaryFile(max_size=256_000, mode='w+t',
                                                encoding='utf-8', newline='')
         digest = hashlib.sha256(self._id_salt + owner.encode('utf-8') + b'\0')
@@ -449,6 +450,13 @@ class ToolResultStore:
 
         try:
             result = compact_lines(tee(), budget)
+            # A single error line can exhaust a model window. Callers with a hard
+            # limit still archive the entire result, including every diagnostic.
+            limit = max(32, budget)
+            if hard_limit and len(result.preview) > limit:
+                edge = (limit - 5) // 2
+                preview = result.preview[:edge] + " ... " + result.preview[-edge:]
+                result = CompactPreview(preview, result.total_chars, result.total_chars - edge * 2)
             if result.omitted_chars == 0:
                 archive.close()
                 return result.preview
@@ -470,7 +478,7 @@ class ToolResultStore:
             if budget >= 512:
                 envelope.update(read_with=f'{reader_tool}(result_id, cursor=0, limit=12000, query="")',
                                 archive_ttl_seconds=self.ttl_seconds)
-            elif reader_tool != "read_tool_result_page":
+            elif hard_limit or reader_tool != "read_tool_result_page":
                 envelope["read_with"] = reader_tool
             return json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
         except BaseException:

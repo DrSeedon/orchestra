@@ -26,6 +26,7 @@ import re
 import stat
 import tempfile
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import quote
 
@@ -132,10 +133,33 @@ def _cap(text: str) -> str:
     return text
 
 
+_result_owner = ContextVar("harness_result_owner", default=None)
+
+
+@contextlib.contextmanager
+def result_scope(owner: str):
+    """Propagate the session to async calls and to_thread without changing tool arguments."""
+    token = _result_owner.set(owner)
+    try:
+        yield
+    finally:
+        _result_owner.reset(token)
+
+
+def result_owner(cwd: str) -> str:
+    return _result_owner.get() or str(Path(cwd).resolve())
+
+
+def preview_budget() -> int:
+    try:
+        return max(32, int(os.environ.get("HARNESS_OUTPUT_CAP") or DEFAULT_PREVIEW_CHARS))
+    except ValueError:
+        return DEFAULT_PREVIEW_CHARS
+
+
 def _present(text: str, cwd: str) -> str:
     """Compact only at first delivery; _cap stays available for its legacy contract."""
-    budget = max(0, int(os.environ.get("HARNESS_OUTPUT_CAP") or DEFAULT_PREVIEW_CHARS))
-    return TOOL_RESULTS.present(text, owner=str(Path(cwd).resolve()), budget=budget)
+    return TOOL_RESULTS.present(text, owner=result_owner(cwd), budget=preview_budget())
 
 
 async def bash(command: str, cwd: str, timeout: int = BASH_DEFAULT_TIMEOUT) -> str:
@@ -180,8 +204,8 @@ async def bash(command: str, cwd: str, timeout: int = BASH_DEFAULT_TIMEOUT) -> s
     def output_text(prefix: str):
         captured.seek(0)
         return TOOL_RESULTS.present_stream(
-            itertools.chain([prefix], captured), owner=str(Path(cwd).resolve()),
-            budget=max(0, int(os.environ.get("HARNESS_OUTPUT_CAP") or DEFAULT_PREVIEW_CHARS)),
+            itertools.chain([prefix], captured), owner=result_owner(cwd),
+            budget=preview_budget(),
         ).rstrip()
 
     reader = asyncio.create_task(collect_output())
@@ -550,7 +574,7 @@ async def dispatch(name: str, args: dict, cwd: str) -> tuple[str, bool]:
     try:
         if name == "read_tool_result_page":
             page = await asyncio.to_thread(
-                TOOL_RESULTS.read, args.get("result_id", ""), owner=str(Path(cwd).resolve()),
+                TOOL_RESULTS.read, args.get("result_id", ""), owner=result_owner(cwd),
                 cursor=args.get("cursor", 0), limit=args.get("limit", DEFAULT_PREVIEW_CHARS),
                 query=args.get("query", ""), regex=args.get("regex", False),
                 context_lines=args.get("context_lines", 2),

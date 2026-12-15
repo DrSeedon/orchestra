@@ -35,9 +35,9 @@ from app.events import AgentEvent
 from app.harness_guards import LoopDetector, fingerprint
 from app.runaway_guard import WrapUpAtLimits
 from app.runtime_history import PrefixCacheTracker
-from app.tool_output_compactor import tool_result_preview
+from app.tool_output_compactor import TOOL_RESULTS, tool_result_preview
 from app.harness import tools as builtin
-from app.harness.llm import OpenRouterClient
+from app.harness.llm import OpenRouterClient, _IMAGE_TAG
 from app.harness.mcp import MCPClient
 from app.harness.prompts import transcript_edit_guidance
 from app.harness.sessions import EditableTranscript, validate_transcript
@@ -59,6 +59,55 @@ REVIEW_MAX_ROUNDS = 15        # tighter ceiling for a reviewer sub-loop (#126)
 CONTEXT_GUARD_RATIO = 0.85    # compact when estimated tokens exceed this × max_context
 CARRIED_OVER_PREFIX = "[carried over from the previous turn — not the latest instruction] "
 BYTES_PER_TOKEN = 3.5         # conservative across ASCII/Cyrillic; no tokenizer dependency
+
+
+def _wire_size(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _with_note(result: str, note: str) -> str:
+    if note and tool_result_preview(result) != result:
+        envelope = json.loads(result)
+        envelope["preview"] += note
+        return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    return result + note
+
+
+def _short_result(text: str, owner: str, budget: int) -> str | None:
+    """Shrink a result to fit its JSON byte share. Reuse an existing archive verbatim."""
+    preview = tool_result_preview(text)
+    if preview == text:
+        archived = TOOL_RESULTS.present(text, owner=owner, budget=32, hard_limit=True)
+        if tool_result_preview(archived) == archived:
+            return None
+    else:
+        archived = text
+    envelope = json.loads(archived)
+    result_id = envelope["result_id"]
+    reader = ("read_log_result_page" if str(envelope.get("read_with")).startswith("read_log_result_page")
+              else "read_tool_result_page")
+    # Preserve the status even when almost no preview fits.
+    match = re.match(r"exit_code=-?\d+|\[[^\]\n]{1,60}\]", preview)
+    status = match.group() if match else "[ok]"
+    body = preview[match.end():].lstrip() if match else preview
+
+    def render(length: int) -> str:
+        return json.dumps({"preview": (status + " " + body[:length]).rstrip(),
+                           "result_id": result_id, "complete": False,
+                           "read_with": reader},
+                          ensure_ascii=False, separators=(",", ":"))
+
+    if _wire_size(render(0)) > budget:
+        stub = f"{status} result_id={result_id} {reader}"
+        return stub if _wire_size(stub) <= budget else None
+    low, high = 0, min(len(body), budget)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _wire_size(render(mid)) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return render(low)
 
 
 def _is_context_overflow(error: Exception) -> bool:
@@ -137,7 +186,7 @@ class AgentLoop:
                  wrap_up: WrapUpAtLimits | None = None,
                  take_guard_hint: Callable[[], str] | None = None,
                  status_line: bool = True, self_edit_transcript: bool = False,
-                 session_dir: str | Path | None = None):
+                 session_dir: str | Path | None = None, session_id: str | None = None):
         if self_edit_transcript and session_dir is None:
             raise ValueError("self_edit_transcript requires session_dir")
         self.status_line = status_line
@@ -152,6 +201,9 @@ class AgentLoop:
         self.llm = llm
         self.mcp = mcp
         self.cwd = cwd
+        self.session_id = session_id or (str(Path(session_dir).resolve()) if session_dir else None)
+        self.result_owner = (f"harness:{self.session_id}" if self.session_id
+                             else str(Path(cwd).resolve()))
         self.history = history            # full OpenAI-format message list (shared, mutated)
         self.tool_schemas = tool_schemas
         self.prefix_tracker = prefix_tracker or PrefixCacheTracker()
@@ -252,6 +304,10 @@ class AgentLoop:
                 for _ in self._absorb_injected():
                     yield AgentEvent("status", "message steered into active turn")
 
+                changes = getattr(self.mcp, "capability_changes", lambda: "")()
+                if changes:
+                    self._append_harness_note(changes)
+
                 if self.transcript:
                     edited, note = self.transcript.prepare(self.history)
                     self.history_rewritten |= edited or bool(note)
@@ -261,7 +317,7 @@ class AgentLoop:
 
                 self._meter_reserve = self._estimate_messages(
                     [{"role": "user", "content": self._status_meter()}]
-                ) if self.status_line and self._completed_steps else 0
+                ) + 1 if self.status_line and self._completed_steps else 0
                 if not self._fit_context():
                     if self.transcript and self.transcript.rollback is not None:
                         self.transcript.reject(self.history)
@@ -282,9 +338,11 @@ class AgentLoop:
                            f"messages dropped to fit the window")
                     logger.warning(msg)
                     yield AgentEvent("warning", msg)
-                    entry = {"role": "user", "content": msg}
-                    self.history.append(entry)
-                    self.new_messages.append(entry)
+                    # Include the notice for the model only when it also fits.
+                    if (self._estimate_tokens() + self._meter_reserve
+                            + self._estimate_messages([{"role": "user", "content": msg}]) + 1
+                            <= int(self.max_context * CONTEXT_GUARD_RATIO)):
+                        self._append_harness_note(msg)
 
                 if self.transcript and self.transcript.rollback is None:
                     self.transcript.publish(self.history)
@@ -332,13 +390,12 @@ class AgentLoop:
                                 anchor_tokens += self._estimate_messages([self._round_hint])
                             anchor_tokens += self._meter_reserve
                             budget = max(anchor_tokens, self._estimate_tokens() // 2)
-                            before = len(self.history)
+                            before = self._estimate_tokens()
                             fitted = self._fit_context(token_budget=budget)
-                            if fitted and len(self.history) < before:
+                            if fitted and self._estimate_tokens() < before:
                                 self.truncated_history = False
                                 msg = ("[context guard] provider context overflow: history "
-                                       f"truncated by {before - len(self.history)} messages; "
-                                       "retrying once")
+                                       "compacted; retrying once")
                                 logger.warning(msg)
                                 yield AgentEvent("warning", msg)
                                 continue
@@ -413,7 +470,7 @@ class AgentLoop:
                     if observation.warn:
                         msg = observation.reminder(same_result=output is not None)
                         entry = self.new_messages[-1]
-                        entry["content"] += "\n[harness] " + msg
+                        entry["content"] = _with_note(entry["content"], "\n[harness] " + msg)
                         logger.warning("loop_detected tool=%s streak=%s", fn.get("name"), observation.streak)
                         yield AgentEvent("warning", msg, metadata={
                             "guard_event": "loop_detected", "tool_name": fn.get("name"),
@@ -496,7 +553,9 @@ class AgentLoop:
             meter = self._status_meter()
             # Request-local only: don't anchor stale telemetry in history or alter
             # tool results (image references and exact tool-result protocols).
-            if messages and messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], str):
+            if (messages and messages[-1]["role"] == "user"
+                    and isinstance(messages[-1]["content"], str)
+                    and not _IMAGE_TAG.search(messages[-1]["content"])):
                 messages[-1] = {**messages[-1], "content": messages[-1]["content"] + "\n" + meter}
             else:
                 messages.append({"role": "user", "content": meter})
@@ -531,9 +590,8 @@ class AgentLoop:
                 self._llm_completed = True
                 finish_reason = ev.finish_reason or "stop"
                 reasoning_details = ev.reasoning_details or []
-                if ev.usage:
-                    self.last_usage = ev.usage
-                    self.round_usages.append(ev.usage)
+                self.last_usage = ev.usage or {}
+                self.round_usages.append(self.last_usage)
 
         content = "".join(text_parts)
         if content:
@@ -617,7 +675,8 @@ class AgentLoop:
                 path = args.get("path")
                 if isinstance(path, str) and Path(path) == self.transcript.path and not self.transcript.path.is_symlink():
                     tool_cwd = str(self.transcript.path.parent)
-            result, is_file_change = await builtin.dispatch(name, args, tool_cwd)
+            with builtin.result_scope(self.result_owner):
+                result, is_file_change = await builtin.dispatch(name, args, tool_cwd)
             if is_file_change and not result.startswith("["):
                 path = args.get("path", "")
                 verb = "add" if name == "write" else "update"
@@ -630,8 +689,9 @@ class AgentLoop:
             once_key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
             result = self._created.get(once_key) if name in ONCE_PER_TURN_TOOLS else None
             if result is None:
-                result = await self.mcp.call(name, args)
-                if name in ONCE_PER_TURN_TOOLS and not result.startswith("[mcp error]"):
+                with builtin.result_scope(self.result_owner):
+                    result = await self.mcp.call(name, args)
+                if name in ONCE_PER_TURN_TOOLS and not tool_result_preview(result).startswith("[mcp error]"):
                     self._created[once_key] = result
             is_file_change = False
         else:
@@ -649,13 +709,12 @@ class AgentLoop:
                        "bash and write their real output instead.")
 
         # Bash owns its status header; text printed by the command follows that header.
-        status_result = tool_result_preview(result) if name in builtin.BUILTIN_NAMES else result
+        status_result = tool_result_preview(result)
         failed = status_result.startswith((f"[{name} error]", "[error]", "[mcp error]"))
         if name == "bash" and status_result.startswith("exit_code="):
             failed = status_result.splitlines()[0] != "exit_code=0"
         yield AgentEvent("tool_result", result, metadata={**metadata, "is_error": failed})
-        self._append_tool_result(
-            call_id, result + self._refusal_note(name, result))
+        self._append_tool_result(call_id, _with_note(result, self._refusal_note(name, status_result)))
 
     def _refusal_note(self, name: str, result: str) -> str:
         if not result.startswith("[mcp error]"):
@@ -683,7 +742,7 @@ class AgentLoop:
         yield AgentEvent("subagent_start", f"subagent_id={sub_id} | type=reviewer | {focus[:120]}",
                          metadata={"subagent_id": sub_id})
         sub = AgentLoop(
-            llm=ctx.llm, mcp=_NoopMCP(), cwd=ctx.cwd,
+            llm=ctx.llm, mcp=_NoopMCP(), cwd=ctx.cwd, session_id=self.session_id,
             history=[{"role": "system", "content": builtin.REVIEWER_PROMPT}],  # clean context
             tool_schemas=builtin.readonly_tool_schemas(
                 vision_enabled="image" in getattr(ctx.llm, "input_modalities", ())),
@@ -738,14 +797,39 @@ class AgentLoop:
 
     @staticmethod
     def _estimate_messages(messages: list[dict]) -> int:
-        total = sum(
-            len(json.dumps(m, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            for m in messages
-        )
+        total = sum(map(_wire_size, messages))
         return int(total / BYTES_PER_TOKEN)
 
     def _estimate_tokens(self) -> int:
         return self._estimate_messages(self.history + ([self._round_hint] if self._round_hint else []))
+
+    def _fit_batch(self, unit: list[int], anchors: list[dict], guard: int) -> bool:
+        """Water-fill in serialized bytes, preserving call order and all small results."""
+        assistant, *results = unit
+        remaining = int(guard * BYTES_PER_TOKEN) - sum(map(_wire_size, anchors))
+        remaining -= _wire_size(self.history[assistant])
+        sizes = {}
+        for i in results:
+            message = self.history[i]
+            sizes[i] = _wire_size(message["content"])
+            remaining -= _wire_size(message) - sizes[i]
+        replacements = {}
+        for count, i in enumerate(sorted(results, key=sizes.get)):
+            share = remaining // (len(results) - count)
+            if sizes[i] <= share:
+                remaining -= sizes[i]
+                continue
+            short = _short_result(self.history[i]["content"], self.result_owner, share)
+            if short is None:
+                return False
+            remaining -= _wire_size(short)
+            replacements[i] = short
+        # Commit only a complete fit. Earlier request snapshots keep their old bodies.
+        for i, short in replacements.items():
+            self.history[i] = {**self.history[i], "content": short}
+        if replacements:
+            self.history_rewritten = True
+        return True
 
     def _fit_context(self, *, token_budget: int | None = None) -> bool:
         """Compact old assistant/tool rounds while preserving instructions and protocol.
@@ -753,14 +837,14 @@ class AgentLoop:
         Every system/user message is an anchor: dropping the task to keep an old tool result
         is backwards. Assistant tool calls and all immediately following tool results are
         indivisible units, so compaction never creates an orphan result. Newest units win.
-        Returns False when the anchors alone exceed the guard.
+        Returns False if instructions and the newest tool exchange cannot fit safely.
         """
         guard = int(self.max_context * CONTEXT_GUARD_RATIO)
         if token_budget is not None:
             guard = min(guard, token_budget)
         guard -= self._meter_reserve
         if self._round_hint:
-            guard -= self._estimate_messages([self._round_hint])
+            guard -= self._estimate_messages([self._round_hint]) + 1
         if self._estimate_messages(self.history) <= guard:
             return True
 
@@ -796,6 +880,13 @@ class AgentLoop:
             i = j
 
         keep = set(anchor_indices)
+        # Reserve the newest complete tool exchange first. Never send the model
+        # back to the same instructions without the results it just requested.
+        if units and self.history[units[-1][0]].get("tool_calls"):
+            newest = units.pop()
+            keep.update(newest)
+            if not self._fit_batch(newest, anchors, guard):
+                return False
         for unit in reversed(units):
             candidate_indices = keep | set(unit)
             candidate = [m for idx, m in enumerate(self.history) if idx in candidate_indices]
@@ -805,7 +896,7 @@ class AgentLoop:
         compacted = [m for idx, m in enumerate(self.history) if idx in keep]
         dropped = len(self.history) - len(compacted)
         if dropped <= 0:
-            return False
+            return self._estimate_messages(compacted) <= guard
         self.history[:] = compacted
         self.truncated_history = True
         self.truncated_dropped += dropped

@@ -354,6 +354,13 @@ class _ReasoningAccumulator:
         return [self._by_index[i] for i in self._order]
 
 
+class _ImageText(str):
+    """JSON remains the original tag. Dropping the message releases its validated images."""
+
+    def __init__(self, text: str):
+        self.images: dict[tuple[Path, str, bool], tuple[bytes, str]] = {}
+
+
 class OpenRouterClient:
     def __init__(self, api_key: str, model: str, base_url: str = DEFAULT_BASE_URL,
                  http: httpx.AsyncClient | None = None,
@@ -410,15 +417,24 @@ class OpenRouterClient:
         }
         pending_workspace_images: list[tuple[str, bytes, str]] = []
 
-        def add_image(path: str, allowed_root: Path, *, root_label: str,
-                      direct_child: bool = False) -> tuple[str, bytes, str]:
+        def add_image(message: dict, path: str, allowed_root: Path, *, root_label: str,
+                      direct_child: bool = False) -> tuple[bytes, str]:
             nonlocal total_image_bytes
-            resolved, data, mime = read_image(
-                path, allowed_root, root_label=root_label, direct_child=direct_child)
+            text = message["content"]
+            if not isinstance(text, _ImageText):
+                text = _ImageText(text)
+            key = (allowed_root, path, direct_child)
+            if key in text.images:
+                data, mime = text.images[key]
+            else:
+                _, data, mime = read_image(
+                    path, allowed_root, root_label=root_label, direct_child=direct_child)
             total_image_bytes += len(data)
             if total_image_bytes > MAX_INLINE_IMAGE_BYTES:
                 raise ValueError(f"inline images in one request exceed {MAX_INLINE_IMAGE_BYTES} bytes")
-            return str(resolved), data, mime
+            text.images[key] = (data, mime)
+            message["content"] = text
+            return data, mime
 
         def append_workspace_images() -> None:
             if not pending_workspace_images:
@@ -439,8 +455,8 @@ class OpenRouterClient:
                     match = _WORKSPACE_IMAGE_RESULT.fullmatch(message["content"])
                     if match:
                         rel_path = unquote(match.group(1))
-                        resolved, data, mime = add_image(
-                            rel_path, self.workspace_root, root_label="workspace")
+                        data, mime = add_image(
+                            message, rel_path, self.workspace_root, root_label="workspace")
                         pending_workspace_images.append((
                             str(Path(rel_path)), data, mime))
                         prepared[-1] = {
@@ -456,8 +472,8 @@ class OpenRouterClient:
             parts: list[dict] = [{"type": "text", "text": content}]
             for match in _IMAGE_TAG.finditer(content):
                 raw_path = match.group(1).strip()
-                _, data, mime = add_image(
-                    raw_path, root, root_label="Telegram uploads directory", direct_child=True)
+                data, mime = add_image(
+                    message, raw_path, root, root_label="Telegram uploads directory", direct_child=True)
                 encoded = base64.b64encode(data).decode("ascii")
                 parts.append({"type": "image_url", "image_url": {
                     "url": f"data:{mime};base64,{encoded}"}})

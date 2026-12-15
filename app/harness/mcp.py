@@ -28,7 +28,8 @@ import re
 import signal
 import time
 
-from app.tool_output_compactor import strip_invisible_unicode
+from app.harness.tools import preview_budget, result_owner
+from app.tool_output_compactor import TOOL_RESULTS, strip_invisible_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,8 @@ class _Server:
 
 class MCPClient:
     def __init__(self) -> None:
+        self._configured: set[str] = set()
+        self._unavailable: set[str] = set()
         self._servers: dict[str, _Server] = {}    # server name → _Server
         self._tool_server: dict[str, str] = {}    # tool name → server name
         self._tool_meta: dict[str, dict] = {}     # tool name → trust/hint metadata
@@ -255,6 +258,8 @@ class MCPClient:
         """Spawn + initialize every server. A single bad server is skipped (non-fatal); a
         STRUCTURAL error (duplicate tool name) tears the whole MCP layer down and re-raises
         so the backend can fall back to built-ins with nothing leaked."""
+        # Keep names even if startup or a schema collision tears down the registry.
+        self._configured = set(servers or {})
         try:
             for name, cfg in (servers or {}).items():
                 srv = _Server(name, cfg)
@@ -423,6 +428,22 @@ class MCPClient:
             "untrusted": bool(srv and srv.is_untrusted),
         }
 
+    def capability_changes(self) -> str:
+        """One diff per client (a backend creates a new loop for every turn)."""
+        down = set()
+        for name in self._configured | self._servers.keys():
+            health = self.server_health(name)
+            if not health["alive"] or health["circuit_open"]:
+                down.add(name)
+        changes = []
+        for label, names in (("unavailable", down - self._unavailable),
+                             ("recovered", self._unavailable - down)):
+            if names:
+                labels = [" ".join(strip_invisible_unicode(name).split())[:80] for name in sorted(names)]
+                changes.append(f"MCP {label}: " + ", ".join(labels))
+        self._unavailable = down
+        return "[CAPABILITY CHANGES] " + "; ".join(changes) if changes else ""
+
     def _trip_circuit_breaker(self, server_name: str, state: _ReconnectState, reason: str) -> None:
         clean_reason = strip_invisible_unicode(reason).strip() or "authentication error"
         state.circuit_open = True
@@ -444,6 +465,14 @@ class MCPClient:
 
     async def call(self, name: str, args: dict) -> str:
         """Call an MCP tool → text content. Errors come back as strings, never raised."""
+        out = await self._call(name, args)
+        budget = preview_budget()
+        if len(out) <= budget:
+            return out
+        return await asyncio.to_thread(TOOL_RESULTS.present, out, owner=result_owner("."),
+                                       budget=budget, hard_limit=True)
+
+    async def _call(self, name: str, args: dict) -> str:
         server_name = self._tool_server.get(name)
         if server_name is None:
             return f"[mcp error] unknown tool: {name}"
