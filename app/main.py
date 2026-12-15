@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 
-from app.auth import is_auth_enabled, validate_session, requires_auth, check_internal_token
+from app.auth import BrowserBoundaryMiddleware, is_auth_enabled, validate_session, requires_auth, check_internal_token
 from app.db import init_db
 
 from app import fdstore as _fdstore
@@ -1101,6 +1101,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
 app.add_middleware(RequestCensusMiddleware)
 app.add_middleware(AuthMiddleware)
+app.add_middleware(BrowserBoundaryMiddleware)
 # Статика первой загрузки — 814 КБ против 68 КБ у всех API вместе (#197). Отдавалась
 # несжатой: `curl --compressed` возвращал те же 434 627 байт для app.js. gzip даёт 3.7×
 # (814 -> 221 КБ), а на канале с ~17% потерь вчетверо меньше байт — это ещё и вчетверо

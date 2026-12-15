@@ -5,8 +5,13 @@ import hmac
 import os
 import secrets
 import time
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
+from starlette._utils import get_route_path
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 DASHBOARD_SESSION_TTL_SECONDS = 30 * 24 * 3600
 
@@ -168,3 +173,74 @@ def requires_auth(path: str, method: str) -> bool:
         or path.startswith("//api/")
         or path in {"/openapi.json", "/docs", "/redoc"}
     )
+
+
+_DEFAULT_ORIGIN_PORTS = {"http": 80, "https": 443}
+_WEBSOCKET_ORIGIN_SCHEMES = {"ws": "http", "wss": "https"}
+
+
+def _origin_key(value: str) -> tuple[str, str, int] | None:
+    if any(char.isspace() or char in "?#\\" for char in value):
+        return None
+    try:
+        origin = urlsplit(value)
+        port = origin.port
+    except ValueError:
+        return None
+    if (origin.scheme not in _DEFAULT_ORIGIN_PORTS or not origin.hostname
+            or origin.path or origin.username is not None):
+        return None
+    return origin.scheme, origin.hostname, port if port is not None else _DEFAULT_ORIGIN_PORTS[origin.scheme]
+
+
+def _same_origin(scope: Scope, headers: Headers, origin: str) -> bool:
+    source = _origin_key(origin)
+    if source is None:
+        return False
+    # A reverse proxy must overwrite any forwarded host and protocol it supplies.
+    forwarded_scheme = headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    scheme = forwarded_scheme or scope.get("scheme", "http")
+    scheme = _WEBSOCKET_ORIGIN_SCHEMES.get(scheme, scheme)
+    hosts = (headers.get("host", ""), headers.get("x-forwarded-host", "").split(",", 1)[0].strip())
+    return any(source == _origin_key(f"{scheme}://{host}") for host in hosts)
+
+
+class BrowserBoundaryMiddleware:
+    """Apply browser provenance checks before dashboard auth and route dispatch."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        kind = scope["type"]
+        if kind in {"http", "websocket"}:
+            headers = Headers(scope=scope)
+            if ("sec-fetch-site" in headers or "origin" in headers) and self._blocked(scope, headers):
+                if kind == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await JSONResponse({"error": "cross_origin_request"}, status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def _blocked(scope: Scope, headers: Headers) -> bool:
+        navigation = False
+        if scope["type"] == "http":
+            path = get_route_path(scope)
+            method = scope["method"]
+            if not requires_auth(path, method) and not (method == "POST" and path in {"/login", "/logout"}):
+                return False
+            navigation = (
+                path == "/" and method in {"GET", "HEAD"}
+                and headers.get("sec-fetch-mode") == "navigate"
+                and headers.get("sec-fetch-dest") == "document"
+            )
+        sites = headers.getlist("sec-fetch-site")
+        allowed_sites = {"same-origin", "none"}
+        if navigation:
+            allowed_sites.update({"cross-site", "same-site"})
+        if len(sites) > 1 or (sites and sites[0].strip().lower() not in allowed_sites):
+            return True
+        origins = headers.getlist("origin")
+        return len(origins) > 1 or bool(origins and not _same_origin(scope, headers, origins[0].strip()))

@@ -19,12 +19,14 @@ import time
 import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, Resource, TextContent
 from pydantic import AnyUrl
 
@@ -362,26 +364,58 @@ class OrchestraMCP(FastMCP):
             return templates
         return [template for template in templates if template.uriTemplate != "skill://{name}"]
 
-    def _meta_target(self, name: str):
+    async def _unknown_tool_error(self, name: str, *, via_meta: bool = False) -> ApiToolError:
+        registered = {tool.name for tool in await super().list_tools()}
+        offered = self._offered_names(registered) - set(DISABLED_TOOLS)
+        if via_meta:
+            offered.difference_update(_META_ORCHESTRA_TOOLS)
+        elif offered & _META_ORCHESTRA_TOOLS:
+            visible = {tool.name for tool in await self.list_tools()}
+            offered.difference_update(_META_ORCHESTRA_TOOLS - visible)
+        suggestions = get_close_matches(name, offered, n=3)
+        message = f"Unknown Orchestra tool {name!r}"
+        if suggestions:
+            message += ". Did you mean " + ", ".join(suggestions) + "?"
+        return ApiToolError(code="unknown_tool", message=message, details={"suggestions": suggestions})
+
+    async def _resolve_tool(self, name: str, *, via_meta: bool = False):
         tool = self._tool_manager.get_tool(name)
-        if tool is None:
-            code = ("tool_not_allowed" if name in _access_filtered_tools else "unknown_tool")
-            raise ApiToolError(code=code, message=f"Orchestra tool {name!r} is unavailable")
-        if (name in _META_ORCHESTRA_TOOLS or name in DISABLED_TOOLS
-                or name not in self._offered_names({name})):
-            raise ApiToolError(code="tool_not_allowed", message=f"Orchestra tool {name!r} is not allowed")
-        return tool
+        if tool is None and name not in _access_filtered_tools:
+            if via_meta:
+                raise await self._unknown_tool_error(name, via_meta=True)
+            return None
+
+        code = "tool_not_allowed"
+        details = {"tool": name, "kind": "policy_hidden"}
+        if via_meta and name in _META_ORCHESTRA_TOOLS:
+            reason = "meta_tool"
+        elif name in DISABLED_TOOLS:
+            reason = "disabled_tools"
+            if not via_meta:
+                code = "tool_disabled"
+                details.update(worker=WORKER_NAME, role=ROLE)
+        elif name in _access_filtered_tools or not _tool_names_for_access_mode({name}, ACCESS_MODE):
+            reason = "access_mode"
+        elif name not in _META_ORCHESTRA_TOOLS and not self._offered_names({name}):
+            reason = "role_policy"
+        else:
+            return tool
+        raise ApiToolError(
+            code=code,
+            message=f"Orchestra tool {name!r} is policy_hidden ({reason})",
+            details={**details, "reason": reason},
+        )
 
     async def orchestra_tool_describe(self, tool: str) -> dict:
         """Show the description and input schema of an available Orchestra tool."""
-        target = self._meta_target(tool)
+        target = await self._resolve_tool(tool, via_meta=True)
         return {"name": target.name, "description": target.description, "inputSchema": target.parameters}
 
     async def orchestra_tool_call(self, tool: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
         """Call an Orchestra tool. Get its input schema with orchestra_tool_describe."""
         if tool in RETIRED_ORCHESTRA_TOOLS:
             return mcp_tool_result(_retired_tool_message(tool))
-        self._meta_target(tool)
+        await self._resolve_tool(tool, via_meta=True)
         return await self._dispatch_tool(tool, arguments or {}, admitted=True)
 
     _guard_turn = ""
@@ -448,17 +482,7 @@ class OrchestraMCP(FastMCP):
                 await _require_active_acp_turn()
             if name in RETIRED_ORCHESTRA_TOOLS:
                 return mcp_tool_result(_retired_tool_message(name))
-            if name in DISABLED_TOOLS:
-                raise ApiToolError(
-                    code="tool_disabled",
-                    message=f"Orchestra tool {name!r} is disabled for worker {WORKER_NAME!r} "
-                            f"(role {ROLE!r}) by role/worker disabled_tools policy. "
-                            "Ask the owner to change the policy and reconnect the worker.",
-                    details={"tool": name, "worker": WORKER_NAME, "role": ROLE},
-                )
-            if (name not in _META_ORCHESTRA_TOOLS and self._tool_manager.get_tool(name) is not None
-                    and name not in self._offered_names({name})):
-                raise ApiToolError(code="tool_not_allowed", message=f"Orchestra tool {name!r} is not allowed")
+            await self._resolve_tool(name)
             if name in {"temp_rule_set", "temp_rule_update"} and "keep" in arguments:
                 raise ApiToolError(code="invalid_argument",
                                    message="keep is no longer supported; put durable rules in project instructions")
@@ -476,11 +500,14 @@ class OrchestraMCP(FastMCP):
             error = _find_api_tool_error(exc)
             if error is None:
                 root = _root_exception(exc)
-                error = ApiToolError(
-                    code="tool_error",
-                    message=err_text(root),
-                    details={"exception_type": type(root).__name__, "tool": name},
-                )
+                if isinstance(root, ToolError) and self._tool_manager.get_tool(name) is None:
+                    error = await self._unknown_tool_error(name)
+                else:
+                    error = ApiToolError(
+                        code="tool_error",
+                        message=err_text(root),
+                        details={"exception_type": type(root).__name__, "tool": name},
+                    )
             envelope = _canonical_error(error)
             logger.warning(
                 "MCP tool %s failed: code=%s request_id=%s message=%s",
