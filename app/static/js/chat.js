@@ -6372,9 +6372,7 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                     window.open(`/api/files/raw?path=${encodeURIComponent(fp)}&download=1`, '_blank');
                 }));
                 if (typeof _isSendFilePreviewable === 'function' ? _isSendFilePreviewable(fp) : _SEND_FILE_OPENABLE.test(fp)) {
-                    btnRow.appendChild(_fileBtn(T('🔗 Open'), () => (
-                        typeof _openSendFilePreview === 'function' ? _openSendFilePreview(fp) : _openSendFile(fp)
-                    )));
+                    btnRow.appendChild(_fileBtn(T('🔗 Open'), () => _openSendFile(fp)));
                 }
                 lastTool.appendChild(btnRow);
             }

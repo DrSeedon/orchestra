@@ -336,9 +336,7 @@ function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
         details.append(name, pathEl);
         row.appendChild(details);
         if (downloads && (_SEND_FILE_OPENABLE.test(path) || _isSendFilePreviewable(path))) {
-            row.appendChild(_sendFileButton(T('🔗 Open'), () => (
-                typeof openFilePreview === 'function' ? openFilePreview(path) : _openSendFile(path)
-            )));
+            row.appendChild(_sendFileButton(T('🔗 Open'), () => _openSendFile(path)));
         }
         if (downloads) row.appendChild(_sendFileButton(T('📥 Download'), () => _downloadSendFile(path)));
         list.appendChild(row);

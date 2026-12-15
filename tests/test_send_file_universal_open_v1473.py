@@ -291,8 +291,8 @@ def test_send_files_universal_open_and_clickable_filenames(
         modal = page.locator("#file-preview-modal")
         content = page.locator("#file-preview-content")
 
-        # 1. Click Open button on .pptx -> renders ordered slides inside #file-preview-modal
-        rows.nth(2).get_by_role("button", name=re.compile("Открыть")).click()
+        # 1. Click filename link on .pptx -> renders ordered slides inside #file-preview-modal
+        rows.nth(2).locator("a.sf-file-name-link").click()
         expect(modal).to_be_visible()
         expect(content.locator(".fp-slide-card")).to_have_count(2, timeout=10000)
         expect(content.locator(".fp-slide-card").nth(0)).to_contain_text("Opening Agenda")
@@ -311,8 +311,8 @@ def test_send_files_universal_open_and_clickable_filenames(
         page.locator("#file-preview-close").click()
         expect(modal).to_be_hidden()
 
-        # 3. Click Open button on .xlsx -> renders spreadsheet table
-        rows.nth(3).get_by_role("button", name=re.compile("Открыть")).click()
+        # 3. Click filename link on .xlsx -> renders spreadsheet table
+        rows.nth(3).locator("a.sf-file-name-link").click()
         expect(modal).to_be_visible()
         expect(content.locator(".fp-data-table")).to_be_visible(timeout=10000)
         expect(content.locator(".fp-data-table tbody")).to_contain_text("Sparse Col C")
@@ -327,22 +327,46 @@ def test_send_files_universal_open_and_clickable_filenames(
         page.locator("#file-preview-close").click()
         expect(modal).to_be_hidden()
 
-        # 5. Click Open button on .pdf -> renders PDF iframe + keeps modal new-tab Open button
-        rows.nth(5).get_by_role("button", name=re.compile("Открыть")).click()
+        # 5. Click filename link on .pdf -> renders PDF iframe + keeps modal new-tab Open button
+        rows.nth(5).locator("a.sf-file-name-link").click()
         expect(modal).to_be_visible()
         expect(content.locator("iframe")).to_have_count(1, timeout=10000)
         expect(page.locator("#file-preview-open")).to_be_visible()
         page.locator("#file-preview-close").click()
         expect(modal).to_be_hidden()
 
-        # 6. Click Open button on .html -> renders sandboxed HTML preview + keeps modal new-tab Open button
-        rows.nth(0).get_by_role("button", name=re.compile("Открыть")).click()
+        # 6. Click filename link on .html -> renders sandboxed HTML preview + keeps modal new-tab Open button
+        rows.nth(0).locator("a.sf-file-name-link").click()
         expect(modal).to_be_visible()
         html_frame = content.locator("iframe.fp-html-frame")
         expect(html_frame).to_have_count(1, timeout=10000)
         expect(html_frame).to_have_attribute("sandbox", "allow-scripts")
         expect(page.locator("#file-preview-open")).to_be_visible()
         page.locator("#file-preview-close").click()
+        expect(modal).to_be_hidden()
+
+        # 6b. Click 🔗 Open button on send_files .html -> opens raw URL in new tab (_blank, noopener), never modal
+        opened_batch = page.evaluate(
+            """() => {
+                const calls = [];
+                const origOpen = window.open;
+                window.open = (url, target, features) => { calls.push({url, target, features}); return null; };
+                try {
+                    const row = document.querySelectorAll('.sf-file-item')[0];
+                    const openBtn = Array.from(row.querySelectorAll('button')).find(b => b.textContent.includes('Открыть'));
+                    openBtn.click();
+                } finally {
+                    window.open = origOpen;
+                }
+                return calls;
+            }"""
+        )
+        assert len(opened_batch) == 1
+        assert "/api/files/raw?path=" in opened_batch[0]["url"]
+        assert "report.html" in opened_batch[0]["url"]
+        assert "download=1" not in opened_batch[0]["url"]
+        assert opened_batch[0]["target"] == "_blank"
+        assert opened_batch[0]["features"] == "noopener"
         expect(modal).to_be_hidden()
 
         # 7. Click filename link on .py -> renders line-numbered syntax-highlighted code
@@ -375,10 +399,10 @@ def test_send_files_universal_open_and_clickable_filenames(
         assert downloaded[0]["download"] == "presentation.pptx"
         expect(modal).to_be_hidden()
 
-        # 9. Verify .zip also opens in modal via send_files
+        # 9. Verify .zip also opens in modal via clickable filename in send_files
         _emit_send_files(page, [str(zip_path)], "send-files-zip-v1473")
         zip_card = page.locator('[data-tool-raw-name="mcp__orchestra__send_files"]').nth(1)
-        zip_card.locator(".sf-file-item").first.get_by_role("button", name=re.compile("Открыть")).click()
+        zip_card.locator(".sf-file-item").first.locator("a.sf-file-name-link").click()
         expect(modal).to_be_visible()
         expect(content.locator(".fp-zip-table tbody tr")).to_have_count(1, timeout=10000)
         page.locator("#file-preview-close").click()
@@ -421,22 +445,39 @@ def test_single_send_file_universal_open_clickable_filename_and_fallback(
         modal = page.locator("#file-preview-modal")
         content = page.locator("#file-preview-content")
 
-        # Click Open button on single send_file .pptx
-        pptx_card.get_by_role("button", name=re.compile("Открыть")).click()
+        # Click 🔗 Open button on single send_file -> opens new tab (_blank, noopener), never modal
+        opened_single = page.evaluate(
+            """() => {
+                const calls = [];
+                const origOpen = window.open;
+                window.open = (url, target, features) => { calls.push({url, target, features}); return null; };
+                try {
+                    const card = document.querySelector('[data-tool-raw-name="mcp__orchestra__send_file"]');
+                    const openBtn = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('Открыть'));
+                    openBtn.click();
+                } finally {
+                    window.open = origOpen;
+                }
+                return calls;
+            }"""
+        )
+        assert len(opened_single) == 1
+        assert "/api/files/raw?path=" in opened_single[0]["url"]
+        assert "single-deck.pptx" in opened_single[0]["url"]
+        assert "download=1" not in opened_single[0]["url"]
+        assert opened_single[0]["target"] == "_blank"
+        assert opened_single[0]["features"] == "noopener"
+        expect(modal).to_be_hidden()
+
+        # Click filename link on single send_file .pptx -> still opens modal preview
+        pptx_card.locator("a.sf-file-name-link").click()
         expect(modal).to_be_visible()
         expect(content.locator(".fp-slide-card")).to_have_count(2, timeout=10000)
         expect(content.locator(".fp-slide-card").nth(0)).to_contain_text("Opening Agenda")
         page.locator("#file-preview-close").click()
         expect(modal).to_be_hidden()
 
-        # Click filename link on single send_file .pptx
-        pptx_card.locator("a.sf-file-name-link").click()
-        expect(modal).to_be_visible()
-        expect(content.locator(".fp-slide-card")).to_have_count(2, timeout=10000)
-        page.locator("#file-preview-close").click()
-        expect(modal).to_be_hidden()
-
-        # Graceful fallback when openFilePreview is unavailable
+        # Graceful fallback when openFilePreview is unavailable on filename link click
         opened_urls = page.evaluate(
             """() => {
                 const calls = [];
@@ -446,8 +487,7 @@ def test_single_send_file_universal_open_clickable_filename_and_fallback(
                 window.openFilePreview = undefined;
                 try {
                     const card = document.querySelector('[data-tool-raw-name="mcp__orchestra__send_file"]');
-                    const openBtn = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('Открыть'));
-                    openBtn.click();
+                    card.querySelector('a.sf-file-name-link').click();
                 } finally {
                     window.open = origOpen;
                     window.openFilePreview = origPreview;
@@ -458,6 +498,8 @@ def test_single_send_file_universal_open_clickable_filename_and_fallback(
         assert len(opened_urls) == 1
         assert "/api/files/raw?path=" in opened_urls[0]["url"]
         assert "download=1" not in opened_urls[0]["url"]
+        assert opened_urls[0]["target"] == "_blank"
+        assert opened_urls[0]["features"] == "noopener"
 
         assert console_errors == []
         assert page_errors == []
