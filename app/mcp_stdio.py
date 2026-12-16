@@ -38,7 +38,13 @@ from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
 from app.tool_scoping import NARROW_TOOL_ROLES, WORKFLOW_ROLES, parse_disabled_tools, role_tool_names
-from app.tool_output_compactor import TOOL_RESULTS, ToolResultUnavailable, validate_tool_result_search
+from app.tool_output_compactor import (
+    TOOL_RESULTS,
+    ToolResultUnavailable,
+    strip_invisible_unicode,
+    tool_result_preview,
+    validate_tool_result_search,
+)
 
 # Logs go to stderr so they don't pollute the JSON-RPC stdout stream
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
@@ -58,6 +64,7 @@ SCOPE = _cli_args.scope or os.environ.get("ORCHESTRA_SCOPE", "")
 # Full Git worktree creation measured above 100 seconds on current large projects.
 SPAWN_CREATE_TIMEOUT_S = 300.0
 MESSAGE_FILE_MAX_BYTES = 64 * 1024
+MCP_OUTPUT_MAX_CHARS = 12_000
 DISABLED_TOOLS = parse_disabled_tools(os.environ.get("ORCHESTRA_DISABLED_TOOLS", "[]"))
 ROLE = os.environ.get("ORCHESTRA_ROLE", "orchestrator")
 WORKER_NAME = _cli_args.sender or os.environ.get("WORKER_NAME", "worker")
@@ -163,6 +170,11 @@ READ_ONLY_MCP_TOOLS = frozenset({
     "skill_search",
     "skill_get",
 }) | _META_ORCHESTRA_TOOLS
+
+# Bound native lists/objects after FastMCP has rendered their final text blocks.
+_BOUNDED_STRUCTURED_TOOLS = frozenset({
+    "list_timers", "list_approvals", "list_pending_deliveries", "outbox_list", "skill_search",
+})
 
 REDUCER_MCP_TOOLS = frozenset({
     "send_message",
@@ -277,6 +289,40 @@ def _result_from_content(content: list[Any]) -> Any:
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return text
+
+
+def _present_bounded_output(text: str, *, preview_header: str = "") -> str:
+    budget = MCP_OUTPUT_MAX_CHARS
+    if len(text) <= budget:
+        return text
+    presented = TOOL_RESULTS.present(
+        text, owner=f"{SCOPE}:{SESSION_ID}", budget=budget,
+        reader_tool="read_log_result_page", hard_limit=True,
+    )
+    if len(presented) <= budget and not preview_header:
+        return presented
+    preview = tool_result_preview(presented)
+    if preview == presented:
+        return presented  # The archive's Unicode filtering brought the text within budget.
+    preview_header = strip_invisible_unicode(preview_header)
+    preview_start = preview[:budget // 3]
+    if preview_header and not all(line in preview_start for line in preview_header.splitlines()):
+        preview = preview_header + "\n...\n" + preview
+    elif len(presented) <= budget:
+        return presented
+
+    # The compactor bounds the preview before JSON escaping and receipt metadata.
+    envelope = json.loads(presented)
+    low, high = 0, min(len(preview), budget)
+    while low < high:
+        length = (low + high + 1) // 2
+        envelope["preview"] = preview[:length]
+        if len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))) <= budget:
+            low = length
+        else:
+            high = length - 1
+    envelope["preview"] = preview[:low]
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
 
 
 ORCHESTRA_ORCHESTRATOR = "Orchestra-orchestrator"
@@ -570,16 +616,27 @@ class OrchestraMCP(FastMCP):
                 result = structured["result"]
             else:
                 result = structured
-            return CallToolResult(
-                content=list(content),
-                structuredContent={"result": result, "error": None},
-                isError=False,
-            )
+        else:
+            content = list(converted)
+            result = _result_from_content(content)
 
-        content = list(converted)
+        if name in _BOUNDED_STRUCTURED_TOOLS:
+            text_size = sum(len(item.text) for item in content) + max(0, len(content) - 1)
+            over_text_budget = text_size > MCP_OUTPUT_MAX_CHARS
+            if over_text_budget and not isinstance(converted, tuple):
+                # FastMCP returns bare list annotations as one JSON block per record.
+                result = [json.loads(item.text) for item in content]
+            serialized = (
+                json.dumps(result, ensure_ascii=False, indent=2) if over_text_budget
+                else json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            )
+            if len(serialized) > MCP_OUTPUT_MAX_CHARS:
+                presented = _present_bounded_output(serialized)
+                return mcp_tool_result(result=json.loads(presented), text=presented)
+
         return CallToolResult(
-            content=content,
-            structuredContent={"result": _result_from_content(content), "error": None},
+            content=list(content),
+            structuredContent={"result": result, "error": None},
             isError=False,
         )
 
@@ -2462,7 +2519,7 @@ async def list_agents(scope: str = "") -> str:
         lines.extend(_fmt(s, show_owner=True) for s in other_workers)
     if task_lines:
         lines.extend(task_lines)
-    return "\n".join(lines)
+    return _present_bounded_output("\n".join(lines))
 
 
 @mcp.tool()
@@ -2491,7 +2548,7 @@ async def list_orchestrators() -> str:
         limit_mark = o.get("limit_wake")
         limit_str = f" | {limit_mark['label']}" if isinstance(limit_mark, dict) and limit_mark.get("label") else ""
         lines.append(f"🎯 **{o['name']}** | {o.get('status','?')} | {scope_short} | ${o.get('cost_usd',0):.4f}{ctx_str}{limit_str}{desc_str}")
-    return "\n".join(lines)
+    return _present_bounded_output("\n".join(lines))
 
 
 def _format_worker_log(log: dict, *, full: bool = False) -> str:
@@ -2556,7 +2613,7 @@ def _compact_log_payload(value: Any, *, budget: int | None = None) -> Any:
                 return sum(1 if key in {"content", "text", "output"} and isinstance(child, str)
                            else text_leaves(child) for key, child in item.items())
             return 0
-        budget = max(256, 12000 // max(1, text_leaves(value)))
+        budget = max(256, MCP_OUTPUT_MAX_CHARS // max(1, text_leaves(value)))
     if isinstance(value, list):
         return [_compact_log_payload(item, budget=budget) for item in value]
     if isinstance(value, dict):
@@ -2576,7 +2633,7 @@ async def get_worker_logs(name: str, limit: int = 20, scope: str = "") -> str:
         params={"scope": target_scope, "after_id": 0, "limit": limit},
     )
     if isinstance(logs, dict) and logs.get("error"):
-        return f"Error: {logs['error']}"
+        return _present_bounded_output(f"Error: {logs['error']}")
     if not logs:
         return f"No logs for '{name}'"
     lines = []
@@ -2584,7 +2641,9 @@ async def get_worker_logs(name: str, limit: int = 20, scope: str = "") -> str:
         formatted = _format_worker_log(l, full=True)
         if formatted:
             lines.append(formatted)
-    return TOOL_RESULTS.present("\n".join(lines), owner=f"{SCOPE}:{SESSION_ID}", reader_tool="read_log_result_page") if lines else f"No meaningful logs for '{name}'"
+    if not lines:
+        return f"No meaningful logs for '{name}'"
+    return _present_bounded_output(strip_invisible_unicode("\n".join(lines)))
 
 
 @mcp.tool()
@@ -2622,8 +2681,8 @@ async def search_logs(query: str, date_from: str = "", date_to: str = "",
         params["kinds"] = kinds
     result = await _api("GET", "/api/logs/search", params=params)
     if isinstance(result, dict) and result.get("error"):
-        return f"Error: {result['error']}"
-    return json.dumps(_compact_log_payload(result), ensure_ascii=False)
+        return _present_bounded_output(f"Error: {result['error']}")
+    return _present_bounded_output(json.dumps(_compact_log_payload(result), ensure_ascii=False))
 
 
 @mcp.tool()
@@ -2639,8 +2698,8 @@ async def get_log_context(log_id: int, project: str = "", all_projects: bool = F
         params["scope"] = project or SCOPE
     result = await _api("GET", f"/api/logs/{log_id}/context", params=params)
     if isinstance(result, dict) and result.get("error"):
-        return f"Error: {result['error']}"
-    return json.dumps(_compact_log_payload(result), ensure_ascii=False)
+        return _present_bounded_output(f"Error: {result['error']}")
+    return _present_bounded_output(json.dumps(_compact_log_payload(result), ensure_ascii=False))
 
 
 @mcp.tool()
@@ -2680,10 +2739,10 @@ async def temp_rule_list(include_inactive: bool = False, all_projects: bool = Fa
         "include_inactive": include_inactive, "all_projects": all_projects})
     if not result:
         return "No temporary rules"
-    return "\n".join(
+    return _present_bounded_output("\n".join(
         f"{r['id']} [{r['status']}{' / overdue' if r['overdue'] else ''}] project={r['project']} targets={r['targets']} "
         f"mode={r['mode']} date={r['expires_at'] or 'none'} by={r['author_name']}: {r['text']} (reason: {r['reason'] or '-'})"
-        for r in result)
+        for r in result))
 
 
 def _rule_identifier(rule_id: str | None, alias: str | None) -> str:
@@ -3778,11 +3837,13 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
     result = await _api("GET", f"/api/sessions/{name}/wip",
                         params={"scope": SCOPE, "base_ref": base_ref})
     if isinstance(result, dict) and result.get("error"):
-        return f"WIP check failed: {result['error']}" + (
-            "\nMerge readiness: " + json.dumps(result["readiness"]) if result.get("readiness") else ""
+        return _present_bounded_output(
+            f"WIP check failed: {result['error']}" + (
+                "\nMerge readiness: " + json.dumps(result["readiness"]) if result.get("readiness") else ""
+            )
         )
     if not isinstance(result, dict):
-        return f"WIP result: {result}"
+        return _present_bounded_output(f"WIP result: {result}")
     uncommitted = result.get("uncommitted", [])
     unmerged = result.get("unmerged_commits", [])
     changed_files = result.get("changed_files", [])
@@ -3802,12 +3863,19 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
     review_summary = result.get("review")
     if result.get("readiness"):
         lifecycle_line += "Merge readiness: " + json.dumps(result["readiness"]) + "\n"
+    preview_header = lifecycle_line
     if isinstance(review_summary, dict):
+        acceptance_line = (
+            f"Accept exact expected_head={result.get('worker_head') or ''} with an acceptance_note.\n"
+        )
         lifecycle_line += "Work review (advisory; not a merge permit): " + json.dumps(review_summary, ensure_ascii=False) + "\n"
-        lifecycle_line += "Accept exact expected_head=" + str(result.get("worker_head") or "") + " with an acceptance_note.\n"
+        lifecycle_line += acceptance_line
+        preview_header += acceptance_line
     if not uncommitted and not unmerged:
-        return lifecycle_line + f"'{name}'{ctx_str}: clean — no uncommitted changes, no unmerged commits (vs {effective_base})"
-    parts = [lifecycle_line + f"WIP for '{name}'{ctx_str} (vs {effective_base}):"]
+        header = f"'{name}'{ctx_str}: clean — no uncommitted changes, no unmerged commits (vs {effective_base})"
+        return _present_bounded_output(lifecycle_line + header, preview_header=preview_header + header)
+    header = f"WIP for '{name}'{ctx_str} (vs {effective_base}):"
+    parts = [lifecycle_line + header]
     if uncommitted:
         parts.append(f"  Uncommitted ({len(uncommitted)}): " + ", ".join(uncommitted[:20]))
     if unmerged:
@@ -3834,7 +3902,7 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
                 else "файлов"
             )
             parts.append(f"    ...и ещё {remaining} {noun}")
-    return "\n".join(parts)
+    return _present_bounded_output("\n".join(parts), preview_header=preview_header + header)
 
 
 @mcp.tool()
@@ -4097,8 +4165,8 @@ async def task_list(project: str = "", status: str = "",
         params["assignee"] = assignee
     result = await _api("GET", "/api/tm/tasks", params=params)
     if isinstance(result, dict) and result.get("error"):
-        return f"Error: {result['error']}"
-    return json.dumps(result, ensure_ascii=False)
+        return _present_bounded_output(f"Error: {result['error']}")
+    return _present_bounded_output(json.dumps(result, ensure_ascii=False))
 
 
 @mcp.tool()
@@ -4263,7 +4331,7 @@ async def bg_list() -> str:
         msg = " ".join((j.get("message") or "").split())
         if msg:
             lines.append(f"   {msg[:180]}")
-    return "\n".join(lines)
+    return _present_bounded_output("\n".join(lines))
 
 
 @mcp.tool()
