@@ -336,6 +336,7 @@ def _codex_factory(context: BackendBuildContext) -> BackendLike:
         history_import=context.history_import,
         validation_profile=context.validation_profile,
         speed_source=context.codex_speed_source,
+        scope=context.scope,
     )
 
 

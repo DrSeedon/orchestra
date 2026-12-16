@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Codex sessions trusting their project and worktree at startup, including
+  sessions using isolated accounts (V-1550).
 - **Fixed** parent tabs lighting up on sub-orchestrator activity and unknown cache hits
   appearing as zero. Estimated cache hits are labeled, and Antigravity auto-compaction
   appears as a localized chat badge (V-1546).

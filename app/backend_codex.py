@@ -666,7 +666,8 @@ class CodexBackend(JsonRpcStdioTransport):
                  evaluation_actor_id: str = "",
                  speed_source: Callable[[], CodexSpeed] | None = None,
                  account_id: str | None = None,
-                 relay_spec: dict | None = None):
+                 relay_spec: dict | None = None,
+                 *, scope: str = ""):
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
         from app.models import account_underlying_model, provider_account_for_model
 
@@ -705,6 +706,7 @@ class CodexBackend(JsonRpcStdioTransport):
             from app.pipeline import default_codex_effort
             reasoning_effort = default_codex_effort(model, is_orchestrator=is_orchestrator)
         self.cwd = cwd
+        self._scope = scope
         self.system_prompt = system_prompt
         self._thread_id: str | None = resume_thread_id
         self.resume_failed = False
@@ -3804,6 +3806,9 @@ class CodexBackend(JsonRpcStdioTransport):
         cmd += ["-c", "feedback.enabled=false"]
         cmd += ["-c", "check_for_update_on_startup=false"]
         cmd += ["-c", f"shell_environment_policy.exclude={exclude_toml}"]
+        # Codex resolves project trust during startup. Pass the whole table in one
+        # override so punctuation in path keys survives the CLI's config parser.
+        cmd += ["-c", self._trusted_project_toml()]
         for arg in self._mcp_config_args():
             cmd += ["-c", arg]
         # Native clock.sleep runs inside Codex before Orchestra can inspect an item.
@@ -3870,18 +3875,20 @@ class CodexBackend(JsonRpcStdioTransport):
         return "\n\n".join(blocks)
 
     def _trusted_project_toml(self) -> str:
-        """Trust only this backend's canonical cwd in its private CODEX_HOME.
-
-        Managed Codex runs are created for an Orchestra-owned project/worktree.  Without
-        this entry Codex deliberately disables that checkout's project-local `.codex`
-        config, hooks, and rules.  Copying the base config's whole `[projects]` table is
-        still forbidden: it would grant one agent trust in unrelated checkouts.
-        """
-        project = str(Path(self.cwd).expanduser().resolve())
-        return (
-            f"[projects.{self._toml_key(project)}]\n"
-            'trust_level = "trusted"'
+        """Build the trust table from this session's cwd and project scope."""
+        cwd = Path(self.cwd).expanduser().resolve()
+        projects = [cwd]
+        # A session can carry a scope label, and its worktree can live outside the project.
+        scope = Path(self._scope)
+        if scope.is_absolute():
+            with suppress(OSError, RuntimeError, ValueError):
+                scope = scope.resolve(strict=True)
+                if scope != cwd and scope != scope.parent and scope.is_dir():
+                    projects.append(scope)
+        entries = ", ".join(
+            f'{self._toml_key(str(project))}={{trust_level="trusted"}}' for project in projects
         )
+        return f"projects={{{entries}}}"
 
     def _managed_codex_home_path(self) -> Path | None:
         if self._account:
@@ -3975,9 +3982,9 @@ class CodexBackend(JsonRpcStdioTransport):
             routing, provider = self._relay_provider_config()
             parts.append(routing)
         parts.append("check_for_update_on_startup = false")
+        parts.append(self._trusted_project_toml())
         if self._relay_spec:
             parts.append(provider)
-        parts.append(self._trusted_project_toml())
         if self._evaluation_actor_id:
             # Built-in apps register MCP servers even without caller-supplied MCP.
             parts.append("[features]\napps = false")
