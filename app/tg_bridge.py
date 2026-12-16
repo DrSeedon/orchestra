@@ -414,8 +414,8 @@ async def _resolve_orch(msg: types.Message) -> tuple[str | None, object | None]:
             orch_name = name
             break
     if not orch_name:
-        for name, mirror in config.get("mirrors", {}).items():
-            if msg.chat.id == mirror.get("chat_id") and thread_id == mirror.get("topic_id"):
+        for name in config.get("mirrors", {}):
+            if _mirror_target(name) == (msg.chat.id, thread_id):
                 orch_name = name
                 break
     if not orch_name:
@@ -535,12 +535,26 @@ async def _debounce_elapsed(sid: str):
     await _flush_batch(sid, batch)
 
 
+def _telegram_source(msg) -> tuple[int | None, int | None]:
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    return chat_id, getattr(msg, "message_thread_id", None)
+
+
+def _telegram_provenance(chat_id, thread_id) -> MessageProvenance:
+    return MessageProvenance(
+        origin="user", senders=("user",), subtype="telegram",
+        ref=f"{chat_id}:{thread_id}" if chat_id and thread_id else "",
+    )
+
+
 async def _flush_batch(sid: str, batch: list):
-    if not batch:
-        return
-    valid = [(m, c) for m, c, _reservation in batch if c is not None]
-    if not valid:
-        return
+    # Debounce is per session. A single log row must have exactly one source topic.
+    valid = ((m, c) for m, c, _reservation in batch if c is not None)
+    for source, entries in itertools.groupby(valid, key=lambda entry: _telegram_source(entry[0])):
+        await _flush_topic_batch(sid, list(entries), *source)
+
+
+async def _flush_topic_batch(sid: str, valid: list, chat_id, thread_id):
     if len(valid) == 1:
         combined = valid[0][1]
     else:
@@ -561,16 +575,13 @@ async def _flush_batch(sid: str, batch: list):
     try:
         from app.restart_drain import Parked
 
-        provenance = MessageProvenance(
-            origin="user", senders=("user",), subtype="telegram",
-        )
+        provenance = _telegram_provenance(chat_id, thread_id)
         first = next((m for m, _c in valid if m is not None), None)
         msg_ids = [
             str(getattr(m, "message_id"))
             for m, _c in valid
             if m is not None and getattr(m, "message_id", None) is not None
         ]
-        chat_id = getattr(getattr(first, "chat", None), "id", None) if first is not None else None
         origin_key = f"tg:{chat_id}:{','.join(msg_ids)}" if (chat_id is not None and msg_ids) else None
         send_kwargs = {"provenance": provenance}
         if origin_key is not None:
@@ -628,20 +639,16 @@ async def _queue_until_restarted(sid: str, valid: list, combined: str) -> None:
     from app import restart_inbox
 
     first = next((m for m, _c in valid if m is not None), None)
-    chat_id = getattr(getattr(first, "chat", None), "id", 0) or 0
-    thread_id = getattr(first, "message_thread_id", None) or 0
+    chat_id, thread_id = _telegram_source(first)
     try:
-        restart_inbox.enqueue(sid, combined, chat_id, thread_id)
+        restart_inbox.enqueue(sid, combined, chat_id or 0, thread_id or 0)
     except Exception as error:
         # The queue is the only thing standing between this message and silence: if it fails,
         # deliver the old way rather than drop it, and let the existing path report failure.
         logger.warning("restart inbox unavailable for %s, delivering live: %s", sid, err_text(error))
         try:
-            provenance = MessageProvenance(
-                origin="user", senders=("user",), subtype="telegram_fallback",
-            )
             await _manager.send(
-                sid, combined, provenance=provenance,
+                sid, combined, provenance=_telegram_provenance(chat_id, thread_id),
             )
         except Exception as send_error:
             await _report_undelivered_to_user(sid, valid, send_error)
@@ -1223,6 +1230,7 @@ class _TurnState:
         self.block_seq += 1
         self.msg_id = None
         self.last_text = ""
+        self.last_edit = 0.0
 
     def reset(self) -> None:
         self.__init__()
@@ -1248,9 +1256,15 @@ async def _update_progress(
     if not force and now - state.last_edit < _PROGRESS_MIN_INTERVAL:
         return
     head, _, body = text.partition("\n")
+    target = _mirror_target(orch_name)
+    if target == (config["group_id"], thread_id):
+        target = None
+    # In paired topics, reliable replies would otherwise overtake and consume
+    # the rate slot of their own progress update in the same log batch.
     if state.msg_id is None:
         sent = await _send_expandable(
             config["group_id"], thread_id, head, body,
+            important=target is not None,
             telemetry_key=("progress", thread_id, orch_name, state.block_seq),
         )
         # message_id разрешаем БЕЗ ожидания в потоке: ждать доставки здесь — задержать
@@ -1269,11 +1283,16 @@ async def _update_progress(
         exp_text, exp_entities = _expandable_message(head, body)
         await _tg_edit_message_safe(
             config["group_id"], state.msg_id, exp_text,
-            entities=exp_entities,
+            entities=exp_entities, important=target is not None,
             telemetry_key=("progress-edit", thread_id, orch_name, state.block_seq),
         )
     state.last_edit = now
     state.last_text = text
+    if target:
+        # block_seq restarts at zero on every turn. The first log id disambiguates it.
+        _mirror_submit(orch_name, _MirrorItem(
+            *target, text=text, progress_key=(state.block_seq, state.block[0]),
+        ))
 
 
 # Expandable blockquote wraps the body so long tool outputs are collapsed by default in TG.
@@ -1385,9 +1404,11 @@ _TELEGRAM_OWNER_SUBTYPES = frozenset({
 })
 _TELEGRAM_TIME_PREFIX_RE = re.compile(r"^\[\d{2}:\d{2} TG\] ")
 _DASHBOARD_VOICE_HEADER_RE = re.compile(r"^\s*🎙\s*Расшифровка голосового:\s*\n?")
-_DASHBOARD_VOICE_TAG_RE = re.compile(
-    r"\[(?:voice|audio|video_note):[^\]\n]*?(/[^\]\n\s|]+\.(?:ogg|mp3|m4a|wav|opus))\b"
-    r"(?:\s*\((\d+s)\))?[^\]\n]*?\]",
+_OWNER_MEDIA_RE = re.compile(
+    r"\[(?:voice|audio|video_note):[^\]\n]*?(?P<voice>/[^\]\n\s|]+\.(?:ogg|mp3|m4a|wav|opus))\b"
+    r"(?:\s*\((?P<duration>\d+s)\))?[^\]\n]*?\]"
+    r"|\[photo: (?P<photo>/[^\]\n]+\.(?:png|jpg|jpeg|gif|webp))\]"
+    r"|(?P<image>/\S+\.(?:png|jpg|jpeg|gif|webp))",
     re.IGNORECASE,
 )
 
@@ -1415,27 +1436,89 @@ def _is_telegram_owner_input(log: dict) -> bool:
     return False
 
 
-def _extract_owner_voice(body: str) -> tuple[Path | None, str, str] | None:
-    """Parse a dashboard native-voice prompt tag without exposing internal paths.
+def _owner_input_targets(
+    log: dict, orch_name: str, thread_id: int,
+) -> tuple[int | None, str | None]:
+    """Return the primary chat and/or mirror owner, excluding the source topic."""
+    chat_id = config["group_id"]
+    if not _is_telegram_owner_input(log):
+        return chat_id, orch_name
+    mirror = _mirror_target(orch_name)
+    if mirror and mirror != (chat_id, thread_id):
+        # Compare canonical refs exactly. Legacy, malformed and foreign refs fail closed.
+        ref = (log.get("origin_detail") or {}).get("ref")
+        if ref == f"{chat_id}:{thread_id}":
+            return None, orch_name
+        if ref == f"{mirror[0]}:{mirror[1]}":
+            return chat_id, None
+    return None, None
 
-    Returns ``(validated_ogg_path_or_None, duration_label, extra_text)`` when a
-    native voice tag is present, or ``None`` for non-voice messages.
-    """
-    match = _DASHBOARD_VOICE_TAG_RE.search(body)
-    if not match:
-        return None
-    raw_path = Path(match.group(1))
-    duration_label = match.group(2) or ""
-    remainder = (body[:match.start()] + body[match.end():]).strip()
-    remainder = _DASHBOARD_VOICE_HEADER_RE.sub("", remainder).strip()
-    validated: Path | None = None
-    try:
-        resolved = raw_path.resolve()
-        if resolved.is_file() and resolved.is_relative_to(UPLOADS_DIR.resolve()):
-            validated = resolved
-    except OSError:
-        validated = None
-    return validated, duration_label, remainder
+
+async def _owner_input_text(
+    log: dict, primary_chat: int | None, thread_id: int, mirror_name: str | None,
+) -> str:
+    """Deliver owner attachments in order and return any remaining formatted text."""
+    body = user_message_display_content(log)
+    telegram = _is_telegram_owner_input(log)
+    media: list[tuple[str, bool]] = []
+    missing_voice = False
+
+    def collect(match):
+        nonlocal missing_voice
+        voice = match["voice"] is not None
+        path = Path(match["voice"] or match["photo"] or match["image"])
+        try:
+            # Telegram text must never select an arbitrary file on the host.
+            allowed = True
+            if voice or telegram:
+                path = path.resolve()
+                allowed = path.is_relative_to(UPLOADS_DIR.resolve())
+            if allowed and path.is_file():
+                media.append((str(path), voice))
+                return ""
+        except (OSError, RuntimeError, ValueError):
+            pass
+        if voice:
+            missing_voice = True
+            duration = f" ({match['duration']})" if match["duration"] else ""
+            return f"🎙 Голосовое{duration}"
+        return "📷" if match["photo"] else match[0]
+
+    clean = _OWNER_MEDIA_RE.sub(collect, body).strip()
+    voice_header = _DASHBOARD_VOICE_HEADER_RE.match(clean)
+    if voice_header:
+        clean = clean[voice_header.end():].strip()
+    if media:
+        for path, voice in media:
+            label = "👤 🎙" if voice else "👤"
+            caption = label + (("\n" if voice else " ") + clean if clean else "")
+            if _utf16_len(caption) > 1024:
+                caption = label  # Send the complete caption as text below.
+            try:
+                if primary_chat is not None:
+                    await _tg_send_file_safe(
+                        primary_chat, path, caption, thread_id,
+                        is_photo=not voice, is_voice=voice, important=True,
+                    )
+                if mirror_name:
+                    await _mirror_send_file(mirror_name, path, caption, not voice, is_voice=voice)
+            except _TgDeliveryOverloaded:
+                raise
+            except Exception as error:
+                logger.warning(f"TG owner media delivery failed: {error}")
+                if voice:
+                    clean = f"🎙 Голосовое\n{clean}".strip()
+                continue
+            if caption != label:
+                clean = ""
+        return f"👤\n{clean}" if clean else ""
+
+    subtype = (log.get("origin_detail") or {}).get("subtype")
+    if missing_voice:
+        return f"👤 {clean}"
+    if subtype == "dashboard_voice" or voice_header:
+        return f"👤 🎙\n{clean}" if clean else ""
+    return f"👤\n{clean}" if clean else ""
 
 
 def _is_internal_chatter(log: dict, header: str | None) -> bool:
@@ -1535,7 +1618,7 @@ async def _tg_send_md_document(
 
 
 async def _send_formatted_response(
-    chat_id: int,
+    chat_id: int | None,
     raw_text: str,
     thread_id: int | None = None,
     *,
@@ -1547,66 +1630,42 @@ async def _send_formatted_response(
 ) -> dict:
     """Send formatted chunks inline when <= TG_MAX_INLINE_CHUNKS, else teaser + .md document."""
     chunks = list(_formatted_chunks(raw_text))
-    if len(chunks) <= TG_MAX_INLINE_CHUNKS:
-        for chunk_no, (converted, aio_ents) in enumerate(chunks):
+    inline = len(chunks) <= TG_MAX_INLINE_CHUNKS
+    if inline:
+        messages = chunks
+    else:
+        md_body = raw_markdown if raw_markdown is not None else raw_text.removeprefix("💬\n")
+        filename = _safe_md_filename(filename_prefix)
+        caption = f"📄 Полный ответ ({len(chunks)} ч.)"
+        messages = [_build_md_teaser(
+            chunks[0], chunk_count=len(chunks), raw_markdown=md_body, filename=filename,
+        )]
+
+    for chunk_no, (converted, aio_ents) in enumerate(messages):
+        if chat_id is not None:
             extra = (
                 {"telemetry_key": (*telemetry_key_prefix, chunk_no)}
                 if telemetry_key_prefix is not None
                 else {}
             )
             await _tg_send_safe(
-                chat_id,
-                converted,
-                thread_id,
-                entities=aio_ents,
-                important=important,
-                **extra,
+                chat_id, converted, thread_id, entities=aio_ents, important=important, **extra,
             )
-            if orch_name:
-                await _mirror_send(
-                    orch_name,
-                    converted,
-                    entities=aio_ents,
-                    important=important,
-                )
+        if orch_name:
+            await _mirror_send(orch_name, converted, entities=aio_ents, important=important)
+    if inline:
         return {"mode": "inline", "chunks": len(chunks)}
 
-    md_body = raw_markdown if raw_markdown is not None else raw_text.removeprefix("💬\n")
-    filename = _safe_md_filename(filename_prefix)
-    teaser_text, teaser_ents = _build_md_teaser(
-        chunks[0],
-        chunk_count=len(chunks),
-        raw_markdown=md_body,
-        filename=filename,
-    )
-    extra = (
-        {"telemetry_key": (*telemetry_key_prefix, 0)}
-        if telemetry_key_prefix is not None
-        else {}
-    )
-    await _tg_send_safe(
-        chat_id,
-        teaser_text,
-        thread_id,
-        entities=teaser_ents,
-        important=important,
-        **extra,
-    )
-    if orch_name:
-        await _mirror_send(
-            orch_name,
-            teaser_text,
-            entities=teaser_ents,
-            important=important,
+    target = _mirror_target(orch_name) if orch_name else None
+    if target:
+        _mirror_submit(orch_name, _MirrorItem(
+            *target, md_body=md_body, filename=filename, caption=caption, important=important,
+        ))
+    if chat_id is not None:
+        await _tg_send_md_document(
+            chat_id, md_body, filename=filename, caption=caption,
+            thread_id=thread_id, important=important,
         )
-    await _tg_send_md_document(
-        chat_id,
-        md_body,
-        filename=filename,
-        caption=f"📄 Полный ответ ({len(chunks)} ч.)",
-        thread_id=thread_id,
-        important=important,
-    )
     return {"mode": "document", "chunks": len(chunks), "filename": filename}
 
 
@@ -2770,7 +2829,7 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
 
 
 async def _tg_edit_message_safe(chat_id: int, message, text: str, entities=None,
-                                telemetry_key=None):
+                                telemetry_key=None, *, important: bool = False):
     """telemetry_key схлопывает пачку правок ОДНОГО сообщения в одну отправку.
 
     Ключ обязан отличаться от ключа исходной отправки: очередь при совпадении ключа
@@ -2799,7 +2858,7 @@ async def _tg_edit_message_safe(chat_id: int, message, text: str, entities=None,
                 raise
             return _TG_ENTITY_REJECTED
 
-    result = await _tg_call_safe(chat_id, _edit, label="edit_message",
+    result = await _tg_call_safe(chat_id, _edit, label="edit_message", important=important,
                                  telemetry_key=telemetry_key)
     if isinstance(result, asyncio.Future):
         async def _finish_edit():
@@ -2842,7 +2901,7 @@ async def _tg_edit_message_safe(chat_id: int, message, text: str, entities=None,
                 return True
             raise
 
-    return await _tg_call_safe(chat_id, _edit_plain, label="edit_message_plain")
+    return await _tg_call_safe(chat_id, _edit_plain, label="edit_message_plain", important=important)
 
 
 async def _tg_send_isolated_photo(
@@ -3503,27 +3562,45 @@ def _find_orch_for_scope(scope: str) -> str | None:
     return top_level or any_orch
 
 
+def _mirror_target(orch_name: str) -> tuple[int, int] | None:
+    mirrors = config.get("mirrors", {})
+    mirror = mirrors.get(orch_name)
+    if not bot or not isinstance(mirror, dict):
+        return None
+    chat_id, topic_id = mirror.get("chat_id"), mirror.get("topic_id")
+    if type(chat_id) is not int or not chat_id or type(topic_id) is not int or topic_id <= 0:
+        return None
+    # Never copy into a primary topic or a mirror shared by unrelated sessions.
+    if chat_id == config.get("group_id") and topic_id in config.get("topics", {}).values():
+        return None
+    if any(
+        name != orch_name and isinstance(other, dict)
+        and (other.get("chat_id"), other.get("topic_id")) == (chat_id, topic_id)
+        for name, other in mirrors.items()
+    ):
+        return None
+    return chat_id, topic_id
+
+
 async def _mirror_send_file(
     orch_name: str, path: str, caption: str, is_photo: bool,
     is_video: bool = False, is_voice: bool = False,
+    *, isolated_preview: bool = False, important: bool = True,
 ):
-    mirror = config.get("mirrors", {}).get(orch_name)
-    if not mirror or not bot:
-        return False
-    chat_id = mirror.get("chat_id")
-    topic_id = mirror.get("topic_id")
-    if not chat_id:
+    target = _mirror_target(orch_name)
+    if not target:
         return False
     return _mirror_submit(
         orch_name,
         _MirrorItem(
-            chat_id=chat_id,
-            topic_id=topic_id,
+            *target,
             path=path,
             caption=caption,
             is_photo=is_photo,
             is_video=is_video,
             is_voice=is_voice,
+            isolated_preview=isolated_preview,
+            important=important,
         ),
     )
 
@@ -3567,6 +3644,10 @@ async def send_text_to_tg(
     )
     if msg is None:
         return {"error": "TG text delivery failed; see tg-bridge logs"}
+    if orch_name:
+        await _mirror_send(
+            orch_name, text[:4096], important=True, disable_link_preview=disable_link_preview,
+        )
     return {"ok": True, "message_id": msg.message_id, "chat_id": msg.chat.id}
 
 
@@ -3876,9 +3957,9 @@ async def _update_topic_status(orch_name: str, is_running: bool):
                 "TG topic_status %s -> %s (edit %.1fs)",
                 orch_name, display_status, time.monotonic() - started,
             )
-    mirror = config.get("mirrors", {}).get(orch_name)
-    if mirror and mirror.get("chat_id") and mirror.get("topic_id") and bot:
-        await _do_edit(mirror["chat_id"], mirror["topic_id"])
+    mirror = _mirror_target(orch_name)
+    if mirror:
+        await _do_edit(*mirror)
     if primary_updated:
         _topic_status[orch_name] = is_running
         _topic_waiting[orch_name] = is_waiting
@@ -3995,10 +4076,10 @@ def _schedule_topic_status(
     return task
 
 
-@dataclass(frozen=True)
+@dataclass
 class _MirrorItem:
     chat_id: int
-    topic_id: int | None
+    topic_id: int
     text: str | None = None
     entities: object = None
     path: str | None = None
@@ -4006,21 +4087,77 @@ class _MirrorItem:
     is_photo: bool = False
     is_video: bool = False
     is_voice: bool = False
-    important: bool = False
+    important: bool = True
+    isolated_preview: bool = False
+    disable_link_preview: bool = False
+    md_body: str | None = None
+    filename: str = ""
+    progress_key: tuple[int, int] | None = None
+
+
+class _MirrorOutbox(asyncio.Queue):
+    """Keep the initial bubble and coalesce only adjacent, still queued edits."""
+
+    def __init__(self):
+        super().__init__(maxsize=_TG_MIRROR_OUTBOX_MAX)
+        self._block = None
+        self._pending_edit = None
+
+    def put_nowait(self, item: _MirrorItem) -> None:
+        block = (item.chat_id, item.topic_id, item.progress_key)
+        edit = item.progress_key is not None and block == self._block
+        if edit and self._pending_edit is not None:
+            self._pending_edit.text = item.text
+            return
+        super().put_nowait(item)
+        self._block = block
+        self._pending_edit = item if edit else None
+
+    def get_nowait(self) -> _MirrorItem:
+        item = super().get_nowait()
+        if item is self._pending_edit:
+            self._pending_edit = None
+        return item
 
 
 async def _mirror_worker(orch_name: str, outbox: asyncio.Queue) -> None:
+    # One FIFO consumer per session. Cancellation discards all message ids.
+    block = message_id = last_text = None
     while True:
         item = await outbox.get()
         try:
-            if item.path is not None:
+            if _mirror_target(orch_name) != (item.chat_id, item.topic_id):
+                continue
+            if item.progress_key is not None:
+                key = (item.chat_id, item.topic_id, item.progress_key)
+                if key != block:
+                    block, message_id, last_text = key, None, None
+                if item.text == last_text:
+                    continue
+                head, _, body = item.text.partition("\n")
+                text, entities = _expandable_message(head, body)
+                if message_id is None:
+                    completion = await _tg_send_safe(
+                        item.chat_id, text, item.topic_id, entities=entities, important=True,
+                    )
+                else:
+                    completion = await _tg_edit_message_safe(
+                        item.chat_id, message_id, text, entities=entities, important=True,
+                    )
+            elif item.md_body is not None:
+                completion = await _tg_send_md_document(
+                    item.chat_id, item.md_body, filename=item.filename, caption=item.caption,
+                    thread_id=item.topic_id, important=item.important,
+                )
+            elif item.path is not None:
                 completion = await _tg_send_file_safe(
                     item.chat_id,
                     item.path,
                     item.caption,
                     item.topic_id,
                     is_photo=item.is_photo,
-                    important=False,
+                    important=item.important,
+                    isolated_preview=item.isolated_preview,
                     is_video=item.is_video,
                     is_voice=item.is_voice,
                 )
@@ -4032,11 +4169,19 @@ async def _mirror_worker(orch_name: str, outbox: asyncio.Queue) -> None:
                     entities=item.entities,
                     important=item.important,
                     best_effort=not item.important,
+                    disable_link_preview=item.disable_link_preview,
                 )
-            if isinstance(completion, (asyncio.Future, asyncio.Task)):
-                await completion
+            if isinstance(completion, asyncio.Future):
+                completion = await completion
+            if item.progress_key is not None and completion is not None:
+                if message_id is None:
+                    message_id = getattr(completion, "message_id", None)
+                if message_id is not None:
+                    last_text = item.text
         except asyncio.CancelledError:
-            raise
+            if asyncio.current_task().cancelling():
+                raise
+            logger.warning(f"TG mirror delivery cancelled for {orch_name}")
         except Exception as e:
             logger.warning(f"TG mirror delivery failed for {orch_name}: {e}")
         finally:
@@ -4049,7 +4194,7 @@ def _mirror_submit(orch_name: str, item: _MirrorItem) -> bool:
         return False
     outbox = _mirror_outboxes.get(orch_name)
     if outbox is None:
-        outbox = asyncio.Queue(maxsize=_TG_MIRROR_OUTBOX_MAX)
+        outbox = _MirrorOutbox()
         _mirror_outboxes[orch_name] = outbox
     try:
         outbox.put_nowait(item)
@@ -4074,23 +4219,21 @@ def _mirror_delivery_snapshot(orch_name: str) -> dict[str, int]:
     }
 
 
-async def _mirror_send(orch_name: str, text: str, entities=None, *, important: bool = False):
-    mirrors = config.get("mirrors", {})
-    mirror = mirrors.get(orch_name)
-    if not mirror or not bot:
-        return False
-    chat_id = mirror.get("chat_id")
-    topic_id = mirror.get("topic_id")
-    if not chat_id:
+async def _mirror_send(
+    orch_name: str, text: str, entities=None, *, important: bool = False,
+    disable_link_preview: bool = False,
+):
+    target = _mirror_target(orch_name)
+    if not target:
         return False
     return _mirror_submit(
         orch_name,
         _MirrorItem(
-            chat_id=chat_id,
-            topic_id=topic_id,
+            *target,
             text=text,
             entities=entities,
             important=important,
+            disable_link_preview=disable_link_preview,
         ),
     )
 
@@ -4301,84 +4444,19 @@ async def stream_logs(orch_name: str, thread_id: int):
                     ):
                         continue
                     is_anchor = False
+                    primary_chat, mirror_name = config["group_id"], orch_name
                     if t in ("text", "tool"):
                         _schedule_topic_status(orch_name, True)
                     if t == "user_message":
                         await _update_progress(turn, thread_id, orch_name, force=True)
                         turn.new_block()
                         if _is_owner_input(log):
-                            if _is_telegram_owner_input(log):
+                            primary_chat, mirror_name = _owner_input_targets(log, orch_name, thread_id)
+                            if primary_chat is None and mirror_name is None:
                                 continue
-                            c = user_message_display_content(log)
-                            voice_info = _extract_owner_voice(c)
-                            if voice_info is not None:
-                                voice_path, dur_label, extra_text = voice_info
-                                if voice_path is not None:
-                                    voice_caption = (
-                                        f"👤 🎙\n{extra_text}"[:1024]
-                                        if extra_text else "👤 🎙"
-                                    )
-                                    try:
-                                        await _tg_send_file_safe(
-                                            config["group_id"],
-                                            str(voice_path),
-                                            voice_caption,
-                                            thread_id,
-                                            is_photo=False,
-                                            is_voice=True,
-                                            important=True,
-                                        )
-                                        mirror = config.get("mirrors", {}).get(orch_name)
-                                        if mirror and mirror.get("chat_id"):
-                                            await _mirror_send_file(
-                                                orch_name,
-                                                str(voice_path),
-                                                voice_caption,
-                                                False,
-                                                is_voice=True,
-                                            )
-                                        continue
-                                    except Exception as e:
-                                        logger.warning(f"TG send dashboard voice failed: {e}")
-                                dur_part = f" ({dur_label})" if dur_label else ""
-                                text = f"👤 🎙 Голосовое{dur_part}" + (
-                                    f"\n{extra_text}" if extra_text else ""
-                                )
-                            else:
-                                img_match = re.search(
-                                    r'(/\S+\.(?:png|jpg|jpeg|gif|webp))', c, re.IGNORECASE,
-                                )
-                                if img_match and Path(img_match.group(1)).is_file():
-                                    img_path = img_match.group(1)
-                                    clean_caption = c.replace(img_path, "").strip()
-                                    caption = (
-                                        f"👤 {clean_caption}"[:1024]
-                                        if clean_caption else "👤"
-                                    )
-                                    try:
-                                        await _tg_send_file_safe(
-                                            config["group_id"], img_path, caption, thread_id,
-                                            is_photo=True, important=True,
-                                        )
-                                        mirror = config.get("mirrors", {}).get(orch_name)
-                                        if mirror and mirror.get("chat_id"):
-                                            await _mirror_send_file(
-                                                orch_name, img_path, caption, True,
-                                            )
-                                    except Exception as e:
-                                        logger.warning(f"TG send photo failed: {e}")
-                                    continue
-                                subtype = str((log.get("origin_detail") or {}).get("subtype") or "")
-                                stripped_voice = _DASHBOARD_VOICE_HEADER_RE.sub("", c).strip()
-                                if subtype == "dashboard_voice" or _DASHBOARD_VOICE_HEADER_RE.match(c):
-                                    if not stripped_voice:
-                                        continue
-                                    text = f"👤 🎙\n{stripped_voice}"
-                                else:
-                                    clean_body = c.strip()
-                                    if not clean_body:
-                                        continue
-                                    text = f"👤\n{clean_body}"
+                            text = await _owner_input_text(log, primary_chat, thread_id, mirror_name)
+                            if not text:
+                                continue
                         else:
                             if is_orch:
                                 notice = _incoming_notice_parts(log)
@@ -4399,6 +4477,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                     ):
                                         await _mirror_send(
                                             orch_name, text, entities=entities, important=True,
+                                            disable_link_preview=True,
                                         )
                                     continue
                             c = user_message_display_content(log)
@@ -4534,6 +4613,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                     message_thread_id=thread_id, entities=_nents,
                                     reply_markup=_nmarkup if _ni == 0 else None,
                                 )
+                                await _mirror_send(orch_name, _nconv, entities=_nents, important=True)
                         except Exception as _ne:
                             logger.warning(f"TG native_request send failed for {orch_name}: {_ne}")
                         continue
@@ -4553,23 +4633,29 @@ async def stream_logs(orch_name: str, thread_id: int):
                             ).strip()
                         if turn.names.get(_action_id) in ("Read", "read_file", "view_file") and (
                             "'type': 'image'" in c or '"type": "image"' in c
-                            or "'type':'image'" in c
+                            or "'type':'image'" in c or '"type":"image"' in c
                         ):
                             raw = turn.raw.get(_action_id, "")
                             try:
                                 _read_params = json.loads(raw) if raw else {}
                                 _img_path = (
                                     _read_params.get("file_path")
+                                    or _read_params.get("path")
                                     or _read_params.get("Path")
                                     or _read_params.get("TargetFile")
                                     or ""
                                 )
                                 if _img_path and Path(_img_path).is_file():
+                                    caption = f"📷 {Path(_img_path).name}"
                                     await _tg_send_file_safe(
                                         config["group_id"], _img_path,
-                                        f"📷 {Path(_img_path).name}", thread_id,
+                                        caption, thread_id,
                                         is_photo=True, important=True,
                                         isolated_preview=True,
+                                    )
+                                    await _mirror_send_file(
+                                        orch_name, _img_path, caption, True,
+                                        isolated_preview=True, important=True,
                                     )
                             except _TgDeliveryOverloaded:
                                 raise
@@ -4647,10 +4733,10 @@ async def stream_logs(orch_name: str, thread_id: int):
                     is_important = is_anchor or t in ("text", "error", "user_message")
                     if text and not is_anchor:
                         await _send_formatted_response(
-                            config["group_id"],
+                            primary_chat,
                             text,
                             thread_id,
-                            orch_name=orch_name,
+                            orch_name=mirror_name,
                             important=is_important,
                             raw_markdown=text,
                             filename_prefix=f"{orch_name}_{t}_{log['id']}",
@@ -4690,6 +4776,9 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 await _tg_send_safe(
                                     config["group_id"], converted, thread_id,
                                     entities=aio_ents, important=True,
+                                )
+                                await _mirror_send(
+                                    orch_name, converted, entities=aio_ents, important=True,
                                 )
                         # Флаги гасим только ПОСЛЕ доставки: перегрузка откатывает
                         # курсор и переигрывает строки хода, а сброшенный раньше
@@ -5183,14 +5272,37 @@ async def handle_limits(msg: types.Message):
     )
 
 
+def _is_primary_command_source(msg: types.Message) -> bool:
+    chat_id, thread_id = _telegram_source(msg)
+    if chat_id != config.get("group_id"):
+        return False
+    # A mirror may be another thread in the same forum.
+    if not thread_id or thread_id in config.get("topics", {}).values():
+        return True
+    return not any(
+        isinstance(mirror, dict) and (mirror.get("chat_id"), mirror.get("topic_id")) == (chat_id, thread_id)
+        for mirror in config.get("mirrors", {}).values()
+    )
+
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.text, lambda msg: msg.text and msg.text.strip() == "/restart")
 async def handle_restart(msg: types.Message):
-    if msg.chat.id != config.get("group_id"):
+    if not _is_primary_command_source(msg):
         return
-    member = await msg.chat.get_member(msg.from_user.id)
-    if member.status not in ("administrator", "creator"):
-        await msg.reply("⛔ Only admins can restart.")
-        return
+    thread_id = getattr(msg, "message_thread_id", None)
+    paired = thread_id and any(
+        tid == thread_id and name in config.get("mirrors", {})
+        for name, tid in config.get("topics", {}).items()
+    )
+    if paired:
+        if not await _is_primary_group_owner(msg):
+            await msg.reply("⛔ Only the primary group owner can restart from this topic.")
+            return
+    else:
+        member = await msg.chat.get_member(msg.from_user.id)
+        if member.status not in ("administrator", "creator"):
+            await msg.reply("⛔ Only admins can restart.")
+            return
     # Прямой `systemctl` отсюда убивал живые ходы мимо дренажа: мост живёт в ТОМ ЖЕ
     # процессе, поэтому зовём тот же серверный workflow, что и кнопка дашборда (#220 T4).
     # Второго пути рестарта не оставляем — именно из-за него дренаж и обходили бы.
@@ -5243,13 +5355,12 @@ async def _is_addressed_to_other_bot(mention: str | None) -> bool:
 async def _is_primary_group_owner(msg: types.Message) -> bool:
     """True only for the Telegram creator posting inside the primary Orchestra group."""
     group_id = config.get("group_id")
-    chat_id = getattr(getattr(msg, "chat", None), "id", None)
     actor = getattr(msg, "from_user", None)
     user_id = getattr(actor, "id", None)
     if (
         not bot
         or not group_id
-        or chat_id != group_id
+        or not _is_primary_command_source(msg)
         or not user_id
         or getattr(actor, "is_bot", False)
         or getattr(msg, "sender_chat", None)
