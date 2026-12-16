@@ -81,13 +81,16 @@ jobs:
             echo "npx attempt $attempt failed"
           done
           echo "npm cache warm-up failed; the test falls back to its own download"
-      # Некоторые не помеченные browser тесты всё же запускают Chromium напрямую.
-      # Здесь скачиваем только браузер; apt-зависимости остаются в отдельной browser job.
+      # Some unmarked shard tests launch Chromium. Wait for the privileged apt
+      # transaction in its own step so a download retry cannot contend with it.
+      - name: Install Chromium dependencies for shard tests
+        timeout-minutes: 6
+        run: uv run --frozen playwright install-deps chromium
       - name: Install Chromium for shard tests
         timeout-minutes: 5
         run: |
           for attempt in 1 2; do
-            if timeout --kill-after=10s 180s uv run playwright install --with-deps chromium; then
+            if timeout --kill-after=10s 120s uv run --frozen playwright install chromium; then
               exit 0
             fi
             if [ "$attempt" -eq 2 ]; then exit 1; fi

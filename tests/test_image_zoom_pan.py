@@ -93,17 +93,25 @@ def test_lightbox_zoom_pan_hud_keyboard_and_overlay_delegation(
 
     page, console_errors, page_errors = _open_send_file_page(dashboard_browser, language="en")
     try:
-        # Make #chat scrollable so we can assert mouse wheel in lightbox never scrolls underlying chat.
+        # Settle the spacer's follow frame, then scroll away with real wheel input.
         page.evaluate(
             """() => {
-                const chat = document.getElementById('chat');
-                if (chat) {
-                    const spacer = document.createElement('div');
-                    spacer.style.height = '2400px';
-                    chat.appendChild(spacer);
-                }
+                const spacer = document.createElement('div');
+                spacer.style.height = '2400px';
+                document.getElementById('chat').appendChild(spacer);
+                _scrollChatToBottom();
             }"""
         )
+        page.wait_for_function("""() => {
+            const chat = document.getElementById('chat');
+            return !_followPinRaf && chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 1;
+        }""")
+        chat = page.locator("#chat")
+        chat.hover()
+        page.mouse.wheel(0, -600)
+        page.wait_for_function("!_chatFollow && !_chatAtBottom()")
+        chat.evaluate("chat => { chat.scrollTop = 180; }")
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
 
         # 1. Open standalone lightbox: no gallery nav buttons or counter.
         page.evaluate("(u) => openImageLightbox(u)", f"{raw_url}&preview=640")
@@ -123,9 +131,7 @@ def test_lightbox_zoom_pan_hud_keyboard_and_overlay_delegation(
         assert s0["scale"] == 1.0
 
         # 2. Cursor-anchored wheel zoom up at an off-center point.
-        # Pin #chat scroll position right before wheeling so auto-follow doesn't confound the assertion.
-        page.evaluate("() => { const c = document.getElementById('chat'); if (c) c.scrollTop = 180; }")
-        scroll_before_wheel = page.evaluate("() => document.getElementById('chat')?.scrollTop || 0")
+        scroll_before_wheel = chat.evaluate("chat => chat.scrollTop")
         assert scroll_before_wheel == 180
         base_cx = s0["rect"]["left"] + s0["rect"]["width"] / 2
         base_cy = s0["rect"]["top"] + s0["rect"]["height"] / 2
@@ -134,6 +140,7 @@ def test_lightbox_zoom_pan_hud_keyboard_and_overlay_delegation(
         page.mouse.move(cursor_x, cursor_y)
         for _ in range(3):
             page.mouse.wheel(0, -120)
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
 
         s_zoomed = _zoom_state(page, ".img-lightbox img")
         assert s_zoomed["scale"] > 1.5
@@ -144,7 +151,7 @@ def test_lightbox_zoom_pan_hud_keyboard_and_overlay_delegation(
         pct_text = page.locator(".img-lightbox .img-zoom-pct").inner_text()
         assert int(pct_text.rstrip("%")) == round(s_zoomed["scale"] * 100)
         # Underlying chat must NOT have scrolled.
-        assert page.evaluate("() => document.getElementById('chat')?.scrollTop || 0") == scroll_before_wheel
+        assert chat.evaluate("chat => chat.scrollTop") == scroll_before_wheel
 
         # 3. Drag-to-pan and release over backdrop corner: must pan AND NOT close lightbox!
         tx_before_drag, ty_before_drag = s_zoomed["tx"], s_zoomed["ty"]

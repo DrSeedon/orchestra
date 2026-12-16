@@ -116,6 +116,7 @@ def test_agent_card_without_reason_preserves_layout_and_actions(browser: Browser
             unchanged: JSON.stringify(session) === original,
             identical: item.outerHTML === withoutReason.outerHTML,
             reasonCount: item.querySelectorAll('.model-reason').length,
+            warmthCount: item.querySelectorAll('.cache-pill').length,
             texts: Array.from(meta.children, node => node.textContent),
             fits: Array.from(meta.children).every(node => {
                 const box = node.getBoundingClientRect();
@@ -126,11 +127,12 @@ def test_agent_card_without_reason_preserves_layout_and_actions(browser: Browser
         };
     }""", session)
     assert result == dict(
-        unchanged=True, identical=True, reasonCount=0,
-        texts=['🔥', 'GPT'] + (['Hub'] if model.startswith('hub-') else []) + ['$0.12'],
+        unchanged=True, identical=True, reasonCount=0, warmthCount=0,
+        texts=['GPT'] + (['Hub'] if model.startswith('hub-') else []) + ['$0.12'],
         fits=True, overflow=False, context='42%',
     )
     item = page.locator('.agent-item')
+    assert '🔥' not in item.inner_text()
     assert item.get_attribute('data-session-id') == '1199'
     assert item.locator('.agent-status').inner_text() == 'running'
     assert item.locator('.agent-status svg[data-status-icon="running"]').count() == 1

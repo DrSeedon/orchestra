@@ -32,7 +32,8 @@ def open_reader(dashboard_browser):
              "is_orchestrator": True, "model": "sample", "last_log_id": 9000}
             for name, scope in (("alpha", ALPHA), ("beta", BETA))
         ]
-        rows = {ALPHA: [_row("alpha", i) for i in range(1, 13)] + [_row("alpha", 13, "turn_end")],
+        rows = {ALPHA: [_row("alpha", i) for i in range(1, 13)]
+                + [_row("alpha", 13, "turn_end", "Turn complete.")],
                 BETA: [_row("beta", 20)]}
         calls, pending, failures, csrf_calls = [], [], [], []
         hold = set()
@@ -51,9 +52,18 @@ def open_reader(dashboard_browser):
             window.emitRow = row => __sources.filter(source => source.readyState === 1)
                 .forEach(source => source.onmessage?.({data: JSON.stringify(row)}));
             window.setTestVisibility = value => {
-                if (value) Object.defineProperty(document, 'visibilityState', {configurable: true, value});
-                else delete document.visibilityState;
+                Object.defineProperties(document, {
+                    visibilityState: {configurable: true, value},
+                    hidden: {configurable: true, value: value === 'hidden'},
+                });
                 document.dispatchEvent(new Event('visibilitychange'));
+            };
+            // Headless Chromium can keep virtual tabs focused independently.
+            let focused = true;
+            Object.defineProperty(document, 'hasFocus', {value: () => focused});
+            window.setTestFocus = value => {
+                focused = value;
+                window.dispatchEvent(new FocusEvent(value ? 'focus' : 'blur'));
             };
         })();""")
 
@@ -107,13 +117,28 @@ def open_reader(dashboard_browser):
 
 def _ready(page, name):
     page.wait_for_function(
-        "name => _chatSnapshotReady && selectedAgent === name && !scrollAfterLoad",
+        "name => _chatSnapshotReady && selectedAgent === name && !scrollAfterLoad && !_pendingChatRestore",
         arg=name,
     )
+    page.evaluate("() => document.fonts.ready.then(() => undefined)")
 
 
 def _pending(page, frontier):
-    page.wait_for_function("id => _tgReadPending?.frontier === id", arg=frontier)
+    page.wait_for_function("id => _tgReadPending?.frontier === id", arg=frontier, timeout=8000)
+
+
+def _interrupt_dwell(page, *, hide):
+    # Arm the interruption in the browser so Python scheduling cannot consume
+    # the remaining dwell between observing the timer and interrupting it.
+    page.wait_for_function("""async hide => {
+        if (_tgReadPending?.frontier !== 12) return false;
+        await new Promise(resolve => setTimeout(resolve, 450));
+        if (hide) setTestVisibility('hidden');
+        else setTestFocus(false);
+        return true;
+    }""", arg=hide, timeout=8000)
+    assert page.evaluate("_tgReadPending === null")
+    page.wait_for_timeout(2050)
 
 
 def _click_scope(page, name):
@@ -131,27 +156,13 @@ def _jump(page):
 
 def test_read_ack_requires_uninterrupted_focused_visible_bottom_and_fresh_scope(open_reader):
     page, (rows, calls, hold, pending, _, _) = open_reader()
-    _pending(page, 12)
-    page.wait_for_timeout(450)
-    page.evaluate("setTestVisibility('hidden')")
-    page.wait_for_timeout(2050)
+    _interrupt_dwell(page, hide=True)
     assert not calls
 
     page.evaluate("setTestVisibility('visible')")
-    _pending(page, 12)
-    page.wait_for_timeout(450)
-    # Headless Chromium keeps both Playwright tabs focused. Control just the
-    # focus signal here so the page remains visible while its dwell is cancelled.
-    page.evaluate("""() => {
-        Object.defineProperty(document, 'hasFocus', {configurable: true, value: () => false});
-        window.dispatchEvent(new FocusEvent('blur'));
-    }""")
-    page.wait_for_timeout(2050)
+    _interrupt_dwell(page, hide=False)
     assert not calls
-    page.evaluate("""() => {
-        delete document.hasFocus;
-        window.dispatchEvent(new FocusEvent('focus'));
-    }""")
+    page.evaluate("setTestFocus(true)")
 
     _pending(page, 12)
     page.evaluate("""() => {
@@ -163,13 +174,18 @@ def test_read_ack_requires_uninterrupted_focused_visible_bottom_and_fresh_scope(
     page.wait_for_function("!_tgReadPending && _chatAtBottom()")
     page.wait_for_timeout(2050)
     assert not calls
-    _jump(page)
-    _pending(page, 12)
     # Frequent read capture/paint work may run during the dwell.
-    page.evaluate("window.captures = setInterval(_captureChatReadFrontier, 15)")
-    with page.expect_response("**/api/sessions/alpha/read-ack", timeout=3500):
-        pass
+    with page.expect_response("**/api/sessions/alpha/read-ack", timeout=10000):
+        resumed_at = page.evaluate("""() => {
+            const resumedAt = performance.now();
+            _scrollChatToBottom();
+            window.captures = setInterval(_captureChatReadFrontier, 15);
+            return resumedAt;
+        }""")
     page.evaluate("clearInterval(captures)")
+    posted_at = page.wait_for_function("""() => performance.getEntriesByName(
+        location.origin + '/api/sessions/alpha/read-ack').at(-1)?.startTime""").json_value()
+    assert posted_at - resumed_at >= 2000
     assert calls == [_expected("alpha", ALPHA, 12)]
 
     hidden_reply = _row("alpha", 14)
@@ -191,7 +207,7 @@ def test_read_ack_requires_uninterrupted_focused_visible_bottom_and_fresh_scope(
     assert len(calls) == 1 and pending
     hold.clear()
     route, scope = pending.pop()
-    with page.expect_response("**/api/sessions/beta/read-ack", timeout=6000):
+    with page.expect_response("**/api/sessions/beta/read-ack", timeout=10000):
         route.fulfill(json=rows[scope])
     assert calls[-1] == _expected("beta", BETA, 20)
     assert len(calls) == 2
@@ -201,9 +217,9 @@ def test_read_ack_requires_uninterrupted_focused_visible_bottom_and_fresh_scope(
     rows[ALPHA] += [hidden_reply, _row("alpha", 15)]
     page.reload(wait_until="domcontentloaded")
     _ready(page, "alpha")
-    with page.expect_response("**/api/sessions/alpha/read-ack", timeout=5000):
+    with page.expect_response("**/api/sessions/alpha/read-ack", timeout=10000):
         _jump(page)
-    assert calls[-1] == _expected("alpha", ALPHA, 15)
+    assert calls == [_expected("alpha", ALPHA, 12), _expected("beta", BETA, 20), _expected("alpha", ALPHA, 15)]
 
 
 def test_failed_ack_recovers_on_re_view_once_and_sse_growth_is_monotone(open_reader):
@@ -216,11 +232,11 @@ def test_failed_ack_recovers_on_re_view_once_and_sse_growth_is_monotone(open_rea
     assert len(calls) == len(csrf_calls) == 1
     page.evaluate("setTestVisibility('hidden')")
     with page.expect_response("**/api/sessions/alpha/read-ack"):
-        page.evaluate("setTestVisibility(null)")
+        page.evaluate("setTestVisibility('visible')")
     assert calls == [_expected("alpha", ALPHA, 12)] * 2
     assert len(csrf_calls) == 2
 
-    page.evaluate("row => emitRow(row)", _row("alpha", 14, "turn_end"))
+    page.evaluate("row => emitRow(row)", _row("alpha", 14, "turn_end", "Turn complete."))
     page.wait_for_timeout(2150)
     assert len(calls) == 2
     with page.expect_response("**/api/sessions/alpha/read-ack"):
