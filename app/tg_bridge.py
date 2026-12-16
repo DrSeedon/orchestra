@@ -36,7 +36,7 @@ from app.errtext import err_text
 from app.events import MessageProvenance
 from app.status_policy import is_internal_telemetry_status
 from app.tasks import spawn_supervised
-from app import tg_project_channels
+from app import tg_project_channels, tg_read_registry as reads
 from app.tg_rich_markdown import (
     split_utf16_entities,
     telegram_rich_fallback,
@@ -1175,6 +1175,8 @@ class _TurnState:
     last_edit: float = 0.0
     last_text: str = ""
     anchor_sent_for: int | None = None
+    read_dest: tuple | None = None
+    through_id: int = 0
 
     def add(self, log_id: int, line: str, tool_use_id: str = "") -> None:
         if not self.actions:
@@ -1183,6 +1185,7 @@ class _TurnState:
             self.block.append(log_id)
             self.open_ids.append(log_id)
         self.actions[log_id] = line
+        self.through_id = max(self.through_id, log_id)
         if tool_use_id:
             self.by_tool_id[tool_use_id] = log_id
 
@@ -1212,6 +1215,7 @@ class _TurnState:
             if action_id in self.open_ids:
                 self.open_ids.remove(action_id)
         self.marks[action_id] = mark
+        self.through_id = max(self.through_id, result_id)
 
     def line(self, log_id: int) -> str:
         mark = self.marks.get(log_id)
@@ -1267,6 +1271,7 @@ async def _update_progress(
             important=target is not None,
             telemetry_key=("progress", thread_id, orch_name, state.block_seq),
         )
+        reads.progress(state.read_dest, state.block[0], state.through_id, sent)
         # message_id разрешаем БЕЗ ожидания в потоке: ждать доставки здесь — задержать
         # весь журнал агента. Не разрешился (косметику выбросили) → правок не будет.
         if isinstance(sent, asyncio.Future):
@@ -1281,11 +1286,12 @@ async def _update_progress(
             state.msg_id = getattr(sent, "message_id", None)
     else:
         exp_text, exp_entities = _expandable_message(head, body)
-        await _tg_edit_message_safe(
+        edited = await _tg_edit_message_safe(
             config["group_id"], state.msg_id, exp_text,
             entities=exp_entities, important=target is not None,
             telemetry_key=("progress-edit", thread_id, orch_name, state.block_seq),
         )
+        reads.progress(state.read_dest, state.block[0], state.through_id, edited)
     state.last_edit = now
     state.last_text = text
     if target:
@@ -1455,7 +1461,7 @@ def _owner_input_targets(
 
 
 async def _owner_input_text(
-    log: dict, primary_chat: int | None, thread_id: int, mirror_name: str | None,
+    log: dict, primary_chat: int | None, thread_id: int, mirror_name: str | None, delivery=None,
 ) -> str:
     """Deliver owner attachments in order and return any remaining formatted text."""
     body = user_message_display_content(log)
@@ -1496,7 +1502,7 @@ async def _owner_input_text(
                 caption = label  # Send the complete caption as text below.
             try:
                 if primary_chat is not None:
-                    await _tg_send_file_safe(
+                    await _primary_send(delivery, "media", _tg_send_file_safe,
                         primary_chat, path, caption, thread_id,
                         is_photo=not voice, is_voice=voice, important=True,
                     )
@@ -1617,6 +1623,27 @@ async def _tg_send_md_document(
     )
 
 
+async def _primary_send(delivery, kind, send, *args, **kwargs):
+    if not delivery or not delivery.dest:
+        return await send(*args, **kwargs)
+    await delivery.begin()
+    splits = []
+    if send is _tg_send_safe:
+        # Capture actual split successes, including earlier attempts. SQLite
+        # and callbacks must stay outside the dispatcher's transport timeout.
+        kwargs["on_split"] = splits.append
+    elif send is _tg_send_file_safe and kwargs.get("isolated_preview"):
+        kwargs["preview_delivery"] = delivery
+    try:
+        sent = await send(*args, **kwargs)
+    except BaseException:
+        delivery.failed = True
+        await delivery.part(None, kind, splits)
+        raise
+    await delivery.part(sent, kind, splits)
+    return sent
+
+
 async def _send_formatted_response(
     chat_id: int | None,
     raw_text: str,
@@ -1627,6 +1654,7 @@ async def _send_formatted_response(
     raw_markdown: str | None = None,
     filename_prefix: str = "response",
     telemetry_key_prefix: tuple | None = None,
+    delivery=None,
 ) -> dict:
     """Send formatted chunks inline when <= TG_MAX_INLINE_CHUNKS, else teaser + .md document."""
     chunks = list(_formatted_chunks(raw_text))
@@ -1648,7 +1676,7 @@ async def _send_formatted_response(
                 if telemetry_key_prefix is not None
                 else {}
             )
-            await _tg_send_safe(
+            await _primary_send(delivery, "text" if inline else "teaser", _tg_send_safe,
                 chat_id, converted, thread_id, entities=aio_ents, important=important, **extra,
             )
         if orch_name:
@@ -1662,7 +1690,7 @@ async def _send_formatted_response(
             *target, md_body=md_body, filename=filename, caption=caption, important=important,
         ))
     if chat_id is not None:
-        await _tg_send_md_document(
+        await _primary_send(delivery, "document", _tg_send_md_document,
             chat_id, md_body, filename=filename, caption=caption,
             thread_id=thread_id, important=important,
         )
@@ -2683,7 +2711,8 @@ async def _tg_call_safe(
 async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
                          entities=None, important: bool = False,
                          telemetry_key=None, best_effort: bool = False,
-                         batch_bucket=None, disable_link_preview: bool = False):
+                         batch_bucket=None, disable_link_preview: bool = False,
+                         on_split=None):
     # Тулы копятся в bucket и уезжают ОДНИМ сообщением: TG даёт 20 сообщений
     # на 60 с в группу, поэтому «каждый тул = своё сообщение» физически
     # недостижимо — без батча пачка вызовов теряется на rate-лимите, а при
@@ -2734,6 +2763,10 @@ async def _tg_send_safe(chat_id: int, text: str, thread_id: int = None,
                     link_preview_options=(LinkPreviewOptions(is_disabled=True)
                                           if disable_link_preview else None),
                 )
+                if on_split and len(chunks) > 1:
+                    # Include earlier successful pieces even if this attempt
+                    # later fails and the dispatcher retries the whole payload.
+                    on_split(sent)
             return sent
         except TelegramBadRequest:
             if not send_entities:
@@ -2912,6 +2945,7 @@ async def _tg_send_isolated_photo(
     placeholder_text: str | None,
     *,
     important: bool,
+    preview_delivery=None,
 ):
     import shutil
     import tempfile
@@ -3004,6 +3038,11 @@ async def _tg_send_isolated_photo(
             f"TG send_photo marker failed: {type(e).__name__}: {e}"
         )
         return None
+
+    if preview_delivery:
+        # The marker is already a real message even if the media edit fails.
+        # The edit completion is independently required by _primary_send.
+        await preview_delivery.part(marker_result, "preview")
 
     def _queue_edit(marker) -> bool:
         message_id = getattr(marker, "message_id", None)
@@ -3099,6 +3138,7 @@ async def _tg_send_file_safe(
     chat_id: int, path: str, caption: str | None, thread_id: int | None,
     *, is_photo: bool, important: bool, placeholder_text: str | None = None,
     isolated_preview: bool = False, is_video: bool = False, is_voice: bool = False,
+    preview_delivery=None,
 ):
     if is_photo and not photo_geometry_valid(path):
         logger.info("TG image sent as document because its dimensions are invalid: %s", path)
@@ -3111,6 +3151,7 @@ async def _tg_send_file_safe(
             thread_id,
             placeholder_text,
             important=important,
+            **({"preview_delivery": preview_delivery} if preview_delivery else {}),
         )
 
     from aiogram.types import FSInputFile
@@ -3621,7 +3662,7 @@ def _resolve_topic(scope: str, sender: str) -> tuple[str | None, int | None]:
 
 
 async def send_text_to_tg(
-    text: str, *, scope: str, sender: str, disable_link_preview: bool = False,
+    text: str, *, scope: str, sender: str, disable_link_preview: bool = False, read_artifact=None,
 ) -> dict:
     """Отправить текст в TG. Успех — ТОЛЬКО `{"ok": True, ...}`, всё иное — отказ.
 
@@ -3638,10 +3679,12 @@ async def send_text_to_tg(
     orch_name, thread_id = _resolve_topic(scope, sender)
     if not thread_id:
         return {"error": f"no TG topic for scope: {scope}"}
-    msg = await _tg_send_safe(
+    delivery = reads.direct(orch_name, config["group_id"], thread_id, read_artifact)
+    msg = await _primary_send(delivery, "artifact" if read_artifact else "direct", _tg_send_safe,
         config["group_id"], text[:4096], thread_id, important=True,
         disable_link_preview=disable_link_preview,
     )
+    await delivery.finish()
     if msg is None:
         return {"error": "TG text delivery failed; see tg-bridge logs"}
     if orch_name:
@@ -3673,10 +3716,12 @@ async def send_file_to_tg(path: str, caption: str, scope: str, sender: str, as_d
         fp.name, file_size, as_document, photo_path=str(fp),
     )
     is_video = send_as_video(fp.name, as_document)
-    msg = await _tg_send_file_safe(
+    delivery = reads.direct(orch_name, config["group_id"], thread_id)
+    msg = await _primary_send(delivery, "direct", _tg_send_file_safe,
         config["group_id"], path, label, thread_id,
         is_photo=is_photo, important=True, is_video=is_video,
     )
+    await delivery.finish()
     if msg is None:
         return {"error": "TG file delivery failed; see tg-bridge logs"}
     logger.info(f"send_file: delivered msg_id={msg.message_id} chat_id={msg.chat.id} thread={getattr(msg, 'message_thread_id', None)}")
@@ -4409,6 +4454,14 @@ async def stream_logs(orch_name: str, thread_id: int):
     else:
         logs = get_logs(session_id, after_id=0, conn=_poll_conn)
         last_id = logs[-1]["id"] if logs else 0
+
+    def read_destination():
+        if reads.primary_topic(orch_name) == (config.get("group_id"), thread_id):
+            return session_id, config["group_id"], thread_id
+        return None
+
+    await reads.checkpoint(read_destination(), last_id, recover=True)
+    answer_id = attention_id = 0
     turn = _TurnState()
     # Отметка «якорь по этой строке уже ушёл» живёт ВНЕ состояния хода: состояние
     # обнуляется на границе, а откат курсора переигрывает саму строку `turn ended`.
@@ -4443,6 +4496,9 @@ async def stream_logs(orch_name: str, thread_id: int):
                         t == "error" and c.startswith("compact attempt ")
                     ):
                         continue
+                    dest = read_destination()
+                    turn.read_dest = dest
+                    delivery = reads.Delivery(dest, last_id)
                     is_anchor = False
                     primary_chat, mirror_name = config["group_id"], orch_name
                     if t in ("text", "tool"):
@@ -4454,8 +4510,9 @@ async def stream_logs(orch_name: str, thread_id: int):
                             primary_chat, mirror_name = _owner_input_targets(log, orch_name, thread_id)
                             if primary_chat is None and mirror_name is None:
                                 continue
-                            text = await _owner_input_text(log, primary_chat, thread_id, mirror_name)
+                            text = await _owner_input_text(log, primary_chat, thread_id, mirror_name, delivery)
                             if not text:
+                                await delivery.finish()
                                 continue
                         else:
                             if is_orch:
@@ -4467,10 +4524,11 @@ async def stream_logs(orch_name: str, thread_id: int):
                                     # Markdown/HTML and prevent nested quote entities.
                                     text, entities = _expandable_message(*notice, markdown=False)
                                     chat_id = config["group_id"]
-                                    await _tg_send_safe(
+                                    await _primary_send(delivery, "text", _tg_send_safe,
                                         chat_id, text, thread_id, entities=entities,
                                         important=True, disable_link_preview=True,
                                     )
+                                    await delivery.finish()
                                     mirror = config.get("mirrors", {}).get(orch_name) or {}
                                     if (mirror.get("chat_id"), mirror.get("topic_id")) != (
                                         chat_id, thread_id,
@@ -4486,10 +4544,11 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 img_path = img_match.group(1)
                                 caption = c.replace(img_path, '').strip()[:1024] or None
                                 try:
-                                    await _tg_send_file_safe(
+                                    await _primary_send(delivery, "media", _tg_send_file_safe,
                                         config["group_id"], img_path, caption, thread_id,
                                         is_photo=True, important=True,
                                     )
+                                    await delivery.finish()
                                     mirror = config.get("mirrors", {}).get(orch_name)
                                     if mirror and mirror.get("chat_id"):
                                         await _mirror_send_file(
@@ -4509,11 +4568,12 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 expanded_text, expanded_entities = _expandable_message(
                                     incoming_header, incoming_body,
                                 )
-                                await _tg_send_safe(
+                                await _primary_send(delivery, "text", _tg_send_safe,
                                     config["group_id"], expanded_text, thread_id,
                                     entities=expanded_entities, important=True,
                                     telemetry_key=("stream", thread_id, log["id"], 0),
                                 )
+                                await delivery.finish()
                                 await _mirror_send(
                                     orch_name, expanded_text,
                                     entities=expanded_entities, important=True,
@@ -4529,19 +4589,22 @@ async def stream_logs(orch_name: str, thread_id: int):
                         expanded_text, expanded_entities = _expandable_message(
                             incoming_header, incoming_body,
                         )
-                        await _tg_send_safe(
+                        await _primary_send(delivery, "text", _tg_send_safe,
                             config["group_id"], expanded_text, thread_id,
                             entities=expanded_entities, important=True,
                             telemetry_key=("stream", thread_id, log["id"], 0),
                         )
+                        await delivery.finish()
                         await _mirror_send(
                             orch_name, expanded_text,
                             entities=expanded_entities, important=True,
                         )
                         continue
                     elif t == "text":
+                        await delivery.begin()
                         await _update_progress(turn, thread_id, orch_name, force=True)
                         turn.new_block()
+                        answer_id = last_id
                         raw_text = f"💬\n{c}"
                         await _send_formatted_response(
                             config["group_id"],
@@ -4549,14 +4612,16 @@ async def stream_logs(orch_name: str, thread_id: int):
                             thread_id,
                             orch_name=orch_name,
                             important=True,
-                            raw_markdown=c,
+                            raw_markdown=c, delivery=delivery,
                             filename_prefix=f"{orch_name}_response_{log['id']}",
                         )
+                        await delivery.finish()
                         continue
                     elif t == "tool":
                         from app.acp_tg_delivery import parts
                         tool_name, tool_body = _unwrap_orchestra_tool_call(*parts(log))
                         if tool_name == TG_NOTIFY_TOOL:
+                            attention_id = last_id
                             _notify_reason = _notify_reason_from_args(tool_body)
                         turn.add(log["id"], _tool_line(tool_name, tool_body),
                                  log.get("tool_use_id") or "")
@@ -4580,6 +4645,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 _tu_name = turn.names[_tu_aid]
                             _tu_name, _tu_body = _unwrap_orchestra_tool_call(_tu_name, _tu_body)
                             if _tu_name == TG_NOTIFY_TOOL:
+                                attention_id = last_id
                                 _notify_reason = _notify_reason_from_args(_tu_body)
                             prev_name = turn.names.get(_tu_aid, "")
                             if not (
@@ -4589,6 +4655,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                             ):
                                 turn.names[_tu_aid] = _tu_name
                             turn.raw[_tu_aid] = _tu_body
+                            turn.through_id = last_id
                             turn.actions[_tu_aid] = _tool_line(turn.names.get(_tu_aid, _tu_name), _tu_body)
                             await _update_progress(turn, thread_id, orch_name)
                         continue
@@ -4608,12 +4675,13 @@ async def stream_logs(orch_name: str, thread_id: int):
                             await _update_progress(turn, thread_id, orch_name, force=True)
                             turn.new_block()
                             for _ni, (_nconv, _nents) in enumerate(_formatted_chunks(_ntext)):
-                                await _acp_send_once(
+                                await _primary_send(delivery, "native", _acp_send_once,
                                     config["group_id"], _nconv,
                                     message_thread_id=thread_id, entities=_nents,
                                     reply_markup=_nmarkup if _ni == 0 else None,
                                 )
                                 await _mirror_send(orch_name, _nconv, entities=_nents, important=True)
+                            await delivery.finish()
                         except Exception as _ne:
                             logger.warning(f"TG native_request send failed for {orch_name}: {_ne}")
                         continue
@@ -4621,6 +4689,10 @@ async def stream_logs(orch_name: str, thread_id: int):
                         # Картинка настоящего файла, который агент СМОТРЕЛ, — это содержимое,
                         # а не машинерия: она остаётся отдельным сообщением.
                         _action_id = turn.resolve(log["id"], log.get("tool_use_id") or "")
+                        tool_id = log.get("tool_use_id")
+                        resolved = (turn.names.get(_action_id, "") if tool_id and
+                                    turn.by_tool_id.get(tool_id) == _action_id else "")
+                        await reads.link_receipt(dest, log, resolved)
                         _attention_event = _notify_attention_from_tool_result(
                             c,
                             session_id,
@@ -4628,6 +4700,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                             str(turn.names.get(_action_id) or ""),
                         )
                         if _attention_event is not None:
+                            attention_id = last_id
                             _notify_reason = str(
                                 _attention_event.get("reason") or ""
                             ).strip()
@@ -4647,12 +4720,13 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 )
                                 if _img_path and Path(_img_path).is_file():
                                     caption = f"📷 {Path(_img_path).name}"
-                                    await _tg_send_file_safe(
+                                    await _primary_send(delivery, "media", _tg_send_file_safe,
                                         config["group_id"], _img_path,
                                         caption, thread_id,
                                         is_photo=True, important=True,
                                         isolated_preview=True,
                                     )
+                                    await delivery.finish()
                                     await _mirror_send_file(
                                         orch_name, _img_path, caption, True,
                                         isolated_preview=True, important=True,
@@ -4677,6 +4751,8 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 True,
                             )
                         if "turn ended" in c:
+                            delivery.ack_id = answer_id or attention_id or last_id
+                            delivery.attention_id = attention_id
                             still_running = _any_running_in_scope(scope)
                             if not still_running:
                                 _schedule_topic_status(orch_name, False)
@@ -4732,13 +4808,16 @@ async def stream_logs(orch_name: str, thread_id: int):
                     # окончен», и потерять её значит вернуть исходную жалобу.
                     is_important = is_anchor or t in ("text", "error", "user_message")
                     if text and not is_anchor:
+                        delivery.optional = not is_important
+                        if primary_chat is not None and is_important:
+                            await delivery.begin()
                         await _send_formatted_response(
                             primary_chat,
                             text,
                             thread_id,
                             orch_name=mirror_name,
                             important=is_important,
-                            raw_markdown=text,
+                            raw_markdown=text, delivery=delivery,
                             filename_prefix=f"{orch_name}_{t}_{log['id']}",
                             telemetry_key_prefix=("stream", thread_id, log["id"]),
                         )
@@ -4746,7 +4825,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                         for chunk_no, (converted, aio_ents) in enumerate(
                             _formatted_chunks(text)
                         ):
-                            await _tg_send_safe(
+                            await _primary_send(delivery, "anchor", _tg_send_safe,
                                 config["group_id"], converted, thread_id,
                                 entities=aio_ents, important=is_important,
                                 # Своя строка журнала — своё сообщение: по общему ключу
@@ -4773,7 +4852,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                             for converted, aio_ents in _formatted_chunks(
                                 _mention_markup(TG_USER_MENTION, _notify_reason or "")
                             ):
-                                await _tg_send_safe(
+                                await _primary_send(delivery, "notify", _tg_send_safe,
                                     config["group_id"], converted, thread_id,
                                     entities=aio_ents, important=True,
                                 )
@@ -4786,6 +4865,11 @@ async def stream_logs(orch_name: str, thread_id: int):
                         # строка вызова тула во второй раз уже не проиграется.
                         _pending_turn_end_mention = False
                         _notify_reason = None
+                    await delivery.finish()
+                    if t == "status" and "turn ended" in c:
+                        answer_id = attention_id = 0
+                if logs:
+                    await reads.checkpoint(read_destination(), last_id)
             except _TgDeliveryOverloaded as e:
                 last_id = current_log_previous_id
                 logger.error(

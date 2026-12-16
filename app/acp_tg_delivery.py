@@ -4,8 +4,11 @@ import hashlib
 import json
 import time
 import uuid
+from types import SimpleNamespace
+
 from aiogram.exceptions import TelegramRetryAfter
-from app import db
+
+from app import db, tg_read_registry as reads
 
 
 class Busy(Exception):pass
@@ -89,8 +92,14 @@ async def pump(session_id,chat_id,topic,dest,lease,bridge):
         c.execute("UPDATE acp_tg_cursor SET until=? WHERE destination=? AND lease=?",(now+30,dest,lease))
         cursor=row["last_id"]
     logs=db.get_logs_forward(session_id,after_id=cursor,limit=100)
+    read_dest = await reads.session_destination(session_id, chat_id, topic) if logs else None
     for log in logs:
+        if log["type"] == "tool_result":
+            await reads.link_receipt(read_dest, log)
         chunks=format_log(log,bridge)
+        delivery = reads.Delivery(read_dest, log["id"])
+        if chunks:
+            await delivery.begin()
         for i,(text,entities,markup) in enumerate(chunks):
             digest=hashlib.sha256((text+(markup.model_dump_json() if markup else "")).encode()).hexdigest()
             with db._conn() as c:
@@ -98,10 +107,12 @@ async def pump(session_id,chat_id,topic,dest,lease,bridge):
                 item=c.execute("SELECT * FROM acp_tg_outbox WHERE destination=? AND log_id=? AND chunk=?",(dest,log["id"],i)).fetchone()
                 if item:
                     if item["digest"]!=digest:raise UnknownSend("ACP Telegram payload binding changed")
-                    if item["state"]=="sent":continue
-                    if item["state"] != "pending":
+                    if item["state"] not in ("pending", "sent"):
                         raise UnknownSend("ACP Telegram send outcome unknown; operator reconciliation required")
-                    if item["next_attempt_at"] > time.time():return 0
+                    if item["state"] == "pending" and item["next_attempt_at"] > time.time():return 0
+            if item and item["state"] == "sent":
+                await delivery.part(SimpleNamespace(message_id=item["message_id"]), "acp")
+                continue
             # A rate wait is definitely pre-send. Do not turn a long flood-control
             # delay/cancellation into a fictitious ambiguous Telegram send.
             await bridge._acp_wait_for_rate(chat_id)
@@ -128,6 +139,8 @@ async def pump(session_id,chat_id,topic,dest,lease,bridge):
                 with db._conn() as c:c.execute("UPDATE acp_tg_outbox SET state='unknown' WHERE destination=? AND log_id=? AND chunk=?",(dest,log["id"],i))
                 raise
             with db._conn() as c:c.execute("UPDATE acp_tg_outbox SET state='sent',message_id=? WHERE destination=? AND log_id=? AND chunk=?",(mid,dest,log["id"],i))
+            await delivery.part(sent, "acp")
+        await delivery.finish()
         with db._conn() as c:c.execute("UPDATE acp_tg_cursor SET last_id=? WHERE destination=? AND lease=?",(log["id"],dest,lease))
     return len(logs)
 

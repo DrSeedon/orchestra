@@ -888,3 +888,53 @@ CREATE TABLE IF NOT EXISTS runtime_event_receipts (
  committed_at TEXT NOT NULL,
  PRIMARY KEY (turn_ref, seq)
 );
+
+-- Web read synchronization. Included in the online additive migration above.
+CREATE TABLE IF NOT EXISTS tg_read_state (
+ chat_id INTEGER NOT NULL, topic_id INTEGER NOT NULL,
+ last_marked_msg_id INTEGER NOT NULL DEFAULT 0,
+ retry_not_before REAL NOT NULL DEFAULT 0,
+ PRIMARY KEY(chat_id, topic_id)
+);
+
+CREATE TABLE IF NOT EXISTS tg_read_streams (
+ session_id TEXT NOT NULL, chat_id INTEGER NOT NULL, topic_id INTEGER NOT NULL,
+ through_id INTEGER NOT NULL,
+ PRIMARY KEY(session_id, chat_id, topic_id)
+);
+
+-- A log or one durable file target. Zero log_id denotes an unbound file.
+CREATE TABLE IF NOT EXISTS tg_read_deliveries (
+ id INTEGER PRIMARY KEY,
+ session_id TEXT NOT NULL, chat_id INTEGER NOT NULL, topic_id INTEGER NOT NULL,
+ source TEXT NOT NULL, log_id INTEGER NOT NULL, ack_id INTEGER NOT NULL,
+ attention_id INTEGER NOT NULL DEFAULT 0,
+ generation INTEGER NOT NULL DEFAULT 1,
+ before_msg_id INTEGER NOT NULL,
+ first_msg_id INTEGER NOT NULL DEFAULT 0, last_msg_id INTEGER NOT NULL DEFAULT 0,
+ complete INTEGER NOT NULL DEFAULT 0, covered INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(session_id, chat_id, topic_id, source)
+);
+CREATE INDEX IF NOT EXISTS idx_tg_read_range
+ ON tg_read_deliveries(chat_id, topic_id, last_msg_id);
+CREATE INDEX IF NOT EXISTS idx_tg_read_pending
+ ON tg_read_deliveries(chat_id, topic_id, before_msg_id) WHERE complete=0;
+CREATE INDEX IF NOT EXISTS idx_tg_read_open_log
+ ON tg_read_deliveries(session_id, chat_id, topic_id, ack_id) WHERE covered=0;
+CREATE INDEX IF NOT EXISTS idx_tg_read_open_message
+ ON tg_read_deliveries(chat_id, topic_id, first_msg_id) WHERE covered=0;
+CREATE INDEX IF NOT EXISTS idx_tg_read_open_end
+ ON tg_read_deliveries(chat_id, topic_id, last_msg_id) WHERE covered=0;
+
+CREATE TABLE IF NOT EXISTS tg_read_parts (
+ delivery_id INTEGER NOT NULL REFERENCES tg_read_deliveries(id),
+ message_id INTEGER NOT NULL, kind TEXT NOT NULL,
+ PRIMARY KEY(delivery_id, message_id)
+);
+
+-- Cosmetic bubbles have no independent read frontier.
+CREATE TABLE IF NOT EXISTS tg_read_progress (
+ session_id TEXT NOT NULL, chat_id INTEGER NOT NULL, topic_id INTEGER NOT NULL,
+ first_log_id INTEGER NOT NULL, through_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+ PRIMARY KEY(session_id, chat_id, topic_id, message_id)
+);

@@ -13,7 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from app import artifacts
+from app import artifacts, tg_read_registry
 from app.auth import check_internal_token, require_operator_session
 from app.db import get_session
 from app.mcp_proof import check_mcp_proof
@@ -108,9 +108,10 @@ def _allowed_roots(session: dict[str, Any]) -> tuple[str, ...]:
     return tuple(roots)
 
 
-async def send_text_to_tg(text: str, *, scope: str, sender: str, disable_link_preview: bool = False) -> dict:
+async def send_text_to_tg(text: str, *, scope: str, sender: str,
+                          disable_link_preview: bool = False, **kwargs) -> dict:
     from app.tg_bridge import send_text_to_tg as sender_fn
-    return await sender_fn(text, scope=scope, sender=sender, disable_link_preview=disable_link_preview)
+    return await sender_fn(text, scope=scope, sender=sender, disable_link_preview=disable_link_preview, **kwargs)
 
 
 async def send_file_to_tg(*args, **kwargs):
@@ -189,6 +190,7 @@ async def publish_artifact(request: Request, req: PublishRequest):
             scope=str(session.get("scope") or ""),
             sender=str(session.get("name") or "publisher"),
             disable_link_preview=True,
+            **({"read_artifact": (session["id"], locator)} if tg_read_registry.configured() else {}),
         )
         if not isinstance(delivered, dict) or delivered.get("ok") is not True:
             artifacts.discard_artifact(locator)

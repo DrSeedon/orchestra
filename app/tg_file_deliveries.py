@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from app import db
+from app import db, tg_read_registry as reads
 from app.errtext import err_text
 from app.tg_bridge import (
     _reserve_file_snapshot_slot,
@@ -660,6 +660,7 @@ def _commit_acceptance(
                     target.get("thread_id"), now,
                 ),
             )
+        reads.file_target(connection, event_id)
         connection.commit()
         resource = _resource(event_id, acceptance="ACCEPTED")
         if resource is None:
@@ -989,6 +990,7 @@ def _commit_batch_acceptance(
                         target.get("thread_id"), now,
                     ),
                 )
+            reads.file_target(connection, child_id)
         connection.commit()
         resource = _resource(batch_id, acceptance="ACCEPTED")
         if resource is None:
@@ -1403,6 +1405,8 @@ def _claim_group_submitting(
             return False
         now = _utcnow()
         for row in rows:
+            if row["target_kind"] == "primary":
+                reads.file_target(connection, row["event_id"])
             cursor = connection.execute(
                 "UPDATE tg_file_delivery_targets SET state='SUBMITTING', "
                 "attempt_count=attempt_count+1, lease_generation=?, submitted_at=?, "
@@ -1475,7 +1479,12 @@ def _finish_target(
             )
             if state in {"FAILED_BEFORE_SUBMIT", "FAILED"} and error:
                 _record_failure_notice(connection, event_id, target_kind, error)
+        observed = None
+        if cursor.rowcount == 1 and target_kind == "primary":
+            observed = reads.file_target(connection, event_id)
         connection.commit()
+        if observed and state == "SENT":
+            reads.changed(observed)
         return cursor.rowcount == 1
     except BaseException:
         connection.rollback()
