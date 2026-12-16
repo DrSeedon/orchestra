@@ -587,8 +587,13 @@ def test_provider_buckets_match_runtime_ids():
     } == set(_PROVIDERS)
     for provider in _PROVIDERS:
         policy = cache_policy_for_runtime(provider)
-        # Antigravity's `agy` CLI publishes no cache window: it shares the unknown policy.
-        if provider in {"antigravity", "harness", "hub", "opencode", "unknown"}:
+        if provider == "antigravity":
+            assert policy == {
+                "cache_ttl_seconds": 3300,
+                "cache_ttl_approximate": True,
+                "cache_persistent": False,
+            }
+        elif provider in {"harness", "hub", "opencode", "unknown"}:
             assert policy == {
                 "cache_ttl_seconds": 0,
                 "cache_ttl_approximate": True,

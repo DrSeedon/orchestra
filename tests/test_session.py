@@ -3187,6 +3187,7 @@ class TestRateLimitClassification:
             ok=True,
             stop_reason="end_turn",
             cost_usd=2.5,
+            cost_unaccounted=False,
             input_tokens=100,
             output_tokens=20,
             cache_read_tokens=75,
