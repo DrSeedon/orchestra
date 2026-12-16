@@ -6782,15 +6782,29 @@ function updateAgentInfo(session) {
         else { descEl.classList.add('hidden'); descLabel.classList.add('hidden'); }
     }
     const ctxKey = `${currentScope}:${session.name}`;
-    if (contextCache[ctxKey]) {
-        setContextDisplay(contextCache[ctxKey]);
+    const cached = contextCache[ctxKey];
+    if (cached && (typeof cached === 'string' || cached.model === session.model)) {
+        setContextDisplay(cached.text ?? cached, cached.hint);
     } else {
+        delete contextCache[ctxKey];
         setContextDisplay('...');
         fetchAgentContext(session.name);
     }
 }
 
-function setContextDisplay(text) {
+function _antigravityCompactHint(ctx, session) {
+    const antigravity = session?.backend_type === 'antigravity'
+        || /^(?:antigravity\/|hub-gemini-)/i.test(session?.model || '');
+    if (antigravity && ctx && ctx.known !== false && Number(ctx.percentage) >= 38) {
+        return {
+            label: T('~auto-compact soon'),
+            title: T('Antigravity may auto-compact around 45–50% context. You can run manual compact early to preserve key context.'),
+        };
+    }
+    return null;
+}
+
+function setContextDisplay(text, hint = null) {
     let ctxEl = $('#ai-context');
     if (!ctxEl) {
         const grid = $('#agent-info .grid');
@@ -6800,9 +6814,24 @@ function setContextDisplay(text) {
         ctxEl = document.createElement('span');
         ctxEl.id = 'ai-context';
         ctxEl.className = 'text-amber-400';
-        grid.append(label, ctxEl);
+        const value = document.createElement('span');
+        value.append(ctxEl);
+        grid.append(label, value);
     }
     ctxEl.textContent = text;
+    let badge = $('#ai-context-hint');
+    if (!hint) {
+        badge?.remove();
+        return;
+    }
+    if (!badge) {
+        badge = document.createElement('span');
+        badge.id = 'ai-context-hint';
+        badge.className = 'ai-context-compact-hint';
+        ctxEl.after(badge);
+    }
+    badge.textContent = hint.label;
+    badge.title = hint.title;
 }
 
 function formatContext(ctx) {
@@ -6828,15 +6857,17 @@ async function _fetchAgentContextNow(name, scope) {
     try {
         const ctx = await api(`/api/sessions/${name}/context?scope=${encodeURIComponent(scope)}`, {pollKey: 'context'});
         const text = formatContext(ctx);
-        contextCache[`${scope}:${name}`] = text;
-        if (scope === currentScope && name === selectedAgent) setContextDisplay(text);
+        const session = currentSessions.find(s => s.name === name && s.scope === scope);
+        const hint = _antigravityCompactHint(ctx, session);
+        contextCache[`${scope}:${name}`] = {text, hint, model: session?.model};
+        if (scope === currentScope && name === selectedAgent) setContextDisplay(text, hint);
     } catch (e) {
         console.warn(`context ${name}: ${e.name}: ${e.message}`);
         // Прошлое значение показать честнее, чем прочерк: контекст растёт медленно, и
         // цифра минутной давности осмысленна, а «-» неотличим от «агент только что создан».
         const known = contextCache[`${scope}:${name}`];
         if (known && scope === currentScope && name === selectedAgent) {
-            setContextDisplay(`${known} ${T('(not updated)')}`);
+            setContextDisplay(`${known.text ?? known} ${T('(not updated)')}`, known.hint);
         }
     }
 }

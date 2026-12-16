@@ -173,6 +173,51 @@ def _clear_persisted_prompt_state(app_session_id: str) -> None:
         pass
 
 
+def _load_post_compact_rehydrate(app_session_id: str) -> dict | None:
+    if not app_session_id:
+        return None
+    try:
+        raw = db.kv_get(f"session_post_compact_rehydrate:{app_session_id}")
+        payload = json.loads(raw) if raw else None
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        logger.warning("Could not load post-compact reminder for %s", app_session_id, exc_info=True)
+        return None
+
+
+def _save_post_compact_rehydrate(app_session_id: str, payload: dict) -> None:
+    if not app_session_id:
+        return
+    try:
+        db.kv_set(
+            f"session_post_compact_rehydrate:{app_session_id}",
+            json.dumps(payload, separators=(",", ":")),
+        )
+    except Exception:
+        logger.warning("Could not save post-compact reminder for %s", app_session_id, exc_info=True)
+
+
+def _clear_post_compact_rehydrate(app_session_id: str) -> None:
+    if not app_session_id:
+        return
+    try:
+        db.kv_delete(f"session_post_compact_rehydrate:{app_session_id}")
+    except Exception:
+        logger.warning("Could not clear post-compact reminder for %s", app_session_id, exc_info=True)
+
+
+def _post_compact_rehydrate_note(payload: dict) -> str:
+    before, after = payload.get("before_pct"), payload.get("after_pct")
+    change = ""
+    if all(type(pct) is int or (isinstance(pct, float) and math.isfinite(pct)) for pct in (before, after)):
+        change = f" ({before}% → {after}%)"
+    return (
+        f"[Orchestra platform note: Antigravity automatically compacted context{change}. "
+        "Before answering, re-read AGENTS.md, STATE.md and relevant project rules "
+        "to preserve recent owner decisions and agreements. This note comes from the server.]\n\n"
+    )
+
+
 logger = logging.getLogger(__name__)
 PERSIST_RETRIES = 3
 PERSIST_RETRY_DELAY = 0.2  # seconds; ×1, ×2 between the bounded retries
@@ -639,6 +684,7 @@ class AgentSession:
     _hibernate_task: Optional[asyncio.Task] = field(default=None, repr=False)
     _hibernated: bool = field(default=False, repr=False)
     _compacting: bool = field(default=False, repr=False)
+    _pending_post_compact_rehydrate: dict | None = field(default=None, repr=False)
     _compact_ack_event: Optional[asyncio.Event] = field(default=None, repr=False)
     _compact_ack_gen: int = field(default=-1, repr=False)
     _last_cost: float = field(default=0.0, repr=False)
@@ -812,6 +858,9 @@ class AgentSession:
         return True
 
     def _cancel_precompact_timer(self, reason: str = "activity") -> None:
+        # Clear session signals the reset here even when there is no active timer.
+        if reason == "session_clear":
+            self._discard_post_compact_rehydrate()
         if self._precompact_timer_task and not self._precompact_timer_task.done():
             self._precompact_timer_task.cancel()
         self._precompact_timer_task = None
@@ -1530,6 +1579,33 @@ class AgentSession:
         except Exception as error:
             logger.warning(f"[{self.name}] could not queue drain fact {kind}: "
                            f"{type(error).__name__}: {error}")
+
+    def _get_pending_post_compact_rehydrate(self) -> dict | None:
+        if self._pending_post_compact_rehydrate is None:
+            self._pending_post_compact_rehydrate = _load_post_compact_rehydrate(self.id)
+        return self._pending_post_compact_rehydrate
+
+    def _discard_post_compact_rehydrate(self) -> None:
+        self._pending_post_compact_rehydrate = None
+        _clear_post_compact_rehydrate(self.id)
+
+    def _attach_post_compact_rehydrate(
+        self, message: str, inputs: list[MessageProvenance | None],
+    ) -> tuple[str, dict | None]:
+        if self.backend_type == "antigravity" and not self._compacting and any(
+            item is not None and (_is_owner_direct_message(item) or item.origin == "agent")
+            and item.subtype not in {"compact", "manual_compact"}
+            for item in inputs
+        ):
+            payload = self._get_pending_post_compact_rehydrate()
+            if payload is not None:
+                return _post_compact_rehydrate_note(payload) + message, payload
+        return message, None
+
+    def _ack_post_compact_rehydrate(self, payload: dict | None) -> None:
+        # A receipt listener can observe a newer reset while we await submission.
+        if payload is not None and self._pending_post_compact_rehydrate is payload:
+            self._discard_post_compact_rehydrate()
 
     def _attach_pending_facts(self, message: str) -> tuple[str, list[str]]:
         """Приписать к сообщению ФАКТЫ о недоставке, накопленные для этой сессии (#50).
@@ -2631,6 +2707,7 @@ class AgentSession:
                 self.session_id = None
                 self._delivered_prompt_native_id = ""
                 _clear_persisted_prompt_state(self.id)
+                self._discard_post_compact_rehydrate()
                 self._last_context = empty_context()
                 backend.resume_failed = False
                 self._log("status", f"native {self.backend_type} transcript missing — restored from Orchestra logs")
@@ -2678,6 +2755,7 @@ class AgentSession:
                     f"{message}\n"
                     "</current-user-message>"
                 )
+            outbound_message, rehydrate = self._attach_post_compact_rehydrate(outbound_message, [provenance])
             dispatch_started = False
             acp_receipt = delivery is not None and self.backend_type == "antigravity"
             receipt_listener_started = False
@@ -2711,6 +2789,7 @@ class AgentSession:
                 else:
                     await provider_send(outbound_message)
                 provider_accepted = True
+                self._ack_post_compact_rehydrate(rehydrate)
                 if delivery is not None:
                     provider_ref = getattr(backend, "active_turn_id", None)
                     await delivery.mark_submitted(
@@ -4095,6 +4174,15 @@ class AgentSession:
             reset = event.metadata.get("context_reset")
             if (self.backend_type == "antigravity" and not self._compacting
                     and isinstance(reset, dict) and reset.get("detected")):
+                payload = {
+                    "before_pct": reset.get("prev_pct"),
+                    "after_pct": reset.get("new_pct"),
+                    "before_tokens": reset.get("prev_tokens"),
+                    "after_tokens": reset.get("new_tokens"),
+                    "session_id": reset.get("session_id") or self.session_id or "",
+                }
+                self._pending_post_compact_rehydrate = payload
+                _save_post_compact_rehydrate(self.id, payload)
                 self._log(
                     "status",
                     f"🗜 Antigravity compacted context: {reset.get('prev_pct')}% → {reset.get('new_pct')}%",
@@ -4501,9 +4589,11 @@ class AgentSession:
                             held, combined, message_is_owner=owner_initiated,
                         )
                     combined, fact_keys = self._attach_pending_facts(combined)
+                    combined, rehydrate = self._attach_post_compact_rehydrate(combined, acp_inputs)
                     if self.backend_type == "antigravity":
                         combined = InjectedMessage(combined, acp_provenance, "")
                     await backend.send(combined)
+                    self._ack_post_compact_rehydrate(rehydrate)
                 except BaseException:
                     await self._turns.release_mailbox_held_after_stop(held)
                     raise
@@ -5472,6 +5562,7 @@ class AgentSession:
         self._prompt_injected = False
         self._delivered_prompt_native_id = ""
         _clear_persisted_prompt_state(self.id)
+        self._discard_post_compact_rehydrate()
         if pre_compact_session_id:
             self.session_id_history.append({
                 "session_id": pre_compact_session_id,
@@ -5963,6 +6054,7 @@ class AgentSession:
         self._prompt_injected = False
         self._delivered_prompt_native_id = ""
         _clear_persisted_prompt_state(self.id)
+        self._discard_post_compact_rehydrate()
         self._hibernated = False
         self._handoff_config_dir = ""
         self._handoff_recovery_required = False
