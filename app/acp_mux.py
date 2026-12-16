@@ -32,7 +32,7 @@ if __name__ == "__main__":
 
 from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_acp_mux_enabled
 from app.acp_mux_policy import ProfilePolicy, oauth_policy, verify_relay_boundary
-from app.backend_antigravity import _cumulative_value
+from app.backend_antigravity import _QuotaTurn, _context_reset, _cumulative_value, _observe_usage_step
 from app.antigravity_acp import (
     AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
     AcpSessionError, cached_profile, get_profile, _timeout_seconds, mcp_config_hash, request_prompt, select_model,
@@ -571,6 +571,38 @@ def _ensure_steps_schema(db):
         PRIMARY KEY (epoch, app_sid, step_id)
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS unsettled ON steps (epoch, sid) WHERE terminal=0")
+    db.execute("""CREATE TABLE IF NOT EXISTS mux_session_state (
+        home TEXT NOT NULL, session_id TEXT NOT NULL, last_turn_at REAL NOT NULL,
+        last_used INTEGER, model TEXT NOT NULL, PRIMARY KEY (home, session_id)
+    )""")
+
+
+def _session_state(home, sid, *, completed=None, clear=False):
+    """Read or update optional cache history independently of step admission."""
+    if home is None or not sid:
+        return None
+    try:
+        key = (str(_home_key(home)), sid)
+        with closing(_step_ledger(home)) as db, db:
+            # Optional history must not spend the admission ledger's entire lock timeout.
+            db.execute("PRAGMA busy_timeout=100")
+            _ensure_steps_schema(db)
+            if clear:
+                db.execute("DELETE FROM mux_session_state WHERE home=? AND session_id=?", key)
+                return None
+            if completed is not None:
+                db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("""SELECT last_turn_at,last_used FROM mux_session_state
+                                  WHERE home=? AND session_id=?""", key).fetchone()
+            if completed is not None:
+                db.execute("""INSERT INTO mux_session_state(home,session_id,last_turn_at,last_used,model)
+                    VALUES (?,?,?,?,?) ON CONFLICT(home,session_id) DO UPDATE SET
+                    last_turn_at=excluded.last_turn_at, last_used=COALESCE(excluded.last_used,last_used),
+                    model=excluded.model""", (*key, *completed))
+            return prior
+    except (OSError, sqlite3.Error, OverflowError) as exc:
+        logger.warning("ACP cache history unavailable (%s)", type(exc).__name__)
+    return None
 
 
 def _record_step(home, epoch, sid, step=None, *, terminal=False, generation=_UNSET):
@@ -788,19 +820,50 @@ def _schedule_idle_release(owner, sid: str, generation: str) -> None:
     task.add_done_callback(done)
 
 
+def _begin_accounting(state, params):
+    state.turn_started_ts = time.time()
+    state.client_last_turn_at = _cumulative_value(params.get("lastTurnAt"), integer=False)
+    state.usage_steps = []
+    state.turn_context_limit = None
+    state.quota_turn = _QuotaTurn(
+        state.turn_model if state.policy.publish_quota else None, standalone=state.standalone,
+    )
+
+
+def _observe_context(state, update):
+    _observe_usage_step(state.usage_steps, update.get("used"))
+    if state.usage_steps:
+        state.turn_context_used = state.usage_steps[-1]
+    state.turn_context_limit = _cumulative_value(update.get("size")) or state.turn_context_limit
+
+
 def _compute_accounting(state, result, *, reported=None):
     """Report deltas for this native step. A resumed unknown baseline stays unknown."""
     sid, owner = state.session_id, state.owner
     from app.backend_antigravity import (
         ANTIGRAVITY_CACHE_TTL_SEC, _acp_counter_delta, _acp_reasoning_tokens, _acp_usage_snapshot,
-        _estimated_reasoning_tokens, estimate_antigravity_turn_usage,
+        _antigravity_cost, _cache_warm, _estimated_reasoning_tokens, estimate_antigravity_turn_usage,
     )
+    from app.models import ANTIGRAVITY_CONTEXT_LENGTHS
 
     now_ts = time.time()
+    started = getattr(state, "turn_started_ts", now_ts)
+    model = getattr(state, "turn_model", "") or ""
+    home = getattr(state, "home", None)
+    steps = list(getattr(state, "usage_steps", ()))
+    _observe_usage_step(steps, getattr(state, "turn_context_used", None))
+    completed = (now_ts, steps[-1] if steps else None, model)
+    previous_at, previous_used = _session_state(home, sid, completed=completed) or (None, None)
     last_turn_map = getattr(owner, "session_last_turn_at", None)
-    last_turn_at = getattr(state, "last_turn_at", None)
-    if last_turn_at is None and sid and isinstance(last_turn_map, dict):
-        last_turn_at = last_turn_map.get(sid)
+    last_turn_at = last_turn_map.get(sid) if isinstance(last_turn_map, dict) else None
+    if last_turn_at is None:
+        last_turn_at = previous_at
+    if last_turn_at is None and getattr(state, "last_session_id", sid) == sid:
+        last_turn_at = getattr(state, "last_turn_at", None)
+    if last_turn_at is None:
+        client_at = getattr(state, "client_last_turn_at", None)
+        if client_at is not None and client_at <= started:
+            last_turn_at = client_at
 
     usage = _acp_usage_snapshot(result, state.reported_usage) or {}
     values = {key: value for key in ("input_tokens", "output_tokens", "cache_read_tokens")
@@ -808,10 +871,9 @@ def _compute_accounting(state, result, *, reported=None):
     reasoning = _acp_reasoning_tokens(usage)
     if reasoning is not None:
         values["thinking_tokens"] = reasoning
-    if getattr(state, "version", 2) == 2:
-        for key in ("duration_seconds", "num_turns"):
-            if (value := _cumulative_value(result.get(key), integer=key != "duration_seconds")) is not None:
-                values[key] = value
+    for key in ("duration_seconds", "num_turns"):
+        if (value := _cumulative_value(result.get(key), integer=key != "duration_seconds")) is not None:
+            values[key] = value
     baseline = owner.usage_totals.get(sid)
     accounting, totals = _acp_counter_delta(values, baseline)
     if values or baseline is not None:
@@ -822,30 +884,42 @@ def _compute_accounting(state, result, *, reported=None):
         if previous is not None:
             accounting["cost_usd"] = round(cost - previous if cost >= previous else cost, 6)
         owner.cost_totals[sid] = cost
-    if reported is not None:
-        reported.update(accounting)
+    if reported is None:
+        reported = {}
+    reported.update(accounting)
     if "thinking_tokens" in accounting:
         accounting["reasoning_tokens"] = accounting.pop("thinking_tokens")
     thinking_chars = int(getattr(state, "turn_thinking_chars", 0) or 0)
     accounting.setdefault("reasoning_tokens", _estimated_reasoning_tokens(thinking_chars))
-    if "cost_usd" not in accounting or "input_tokens" not in accounting:
+    limit = getattr(state, "turn_context_limit", None) or ANTIGRAVITY_CONTEXT_LENGTHS.get(model, 128_000)
+    tools = int(getattr(state, "turn_tool_calls", 0) or 0)
+    quota = getattr(state, "quota_turn", None) or _QuotaTurn(None)
+    complete = "input_tokens" in reported and "output_tokens" in reported
+    accounting.update(
+        accuracy="reported" if complete else "unknown", reported=reported,
+        warm_cache=_cache_warm(last_turn_at, started),
+        api_calls=reported.get("num_turns") or max(len(steps), tools + 1),
+        context_tokens=steps[-1] if steps else None, usage_steps=steps,
+        context_reset=_context_reset(sid, previous_used, steps, limit),
+        **quota.deltas(),
+    )
+    if complete:
+        if "cost_usd" not in accounting:
+            cost = _antigravity_cost(model, reported["input_tokens"], reported.get("cache_read_tokens", 0),
+                                     reported["output_tokens"])
+            if cost is not None:
+                accounting["cost_usd"] = cost
+    else:
         est = estimate_antigravity_turn_usage(
-            str(getattr(state, "turn_model", "") or ""),
-            context_tokens=getattr(state, "turn_context_used", None),
-            tool_calls=int(getattr(state, "turn_tool_calls", 0) or 0),
-            output_chars=int(getattr(state, "turn_output_chars", 0) or 0),
-            thinking_chars=thinking_chars,
-            last_turn_at=last_turn_at,
-            now=now_ts,
+            model, context_tokens=accounting["context_tokens"], usage_steps=steps,
+            tool_calls=tools, output_chars=int(getattr(state, "turn_output_chars", 0) or 0),
+            thinking_chars=thinking_chars, last_turn_at=last_turn_at, now=started,
         )
         if est is not None:
-            accounting.setdefault("input_tokens", est["input_tokens"])
-            accounting.setdefault("cache_read_tokens", est["cache_read_tokens"])
-            accounting.setdefault("output_tokens", est["output_tokens"])
-            accounting.setdefault("cost_usd", est["cost_usd"])
+            for key in ("input_tokens", "cache_read_tokens", "output_tokens", "cost_usd"):
+                accounting.setdefault(key, est[key])
             accounting["accuracy"] = est["accuracy"]
-            accounting["context_tokens"] = est["context_tokens"]
-            accounting["warm_cache"] = est["warm"]
+    state.last_session_id = sid
     state.last_turn_at = now_ts
     if sid and owner is not None:
         if last_turn_map is None:
@@ -1007,6 +1081,9 @@ class StepRun:
         self.cancel_sent = False
         self.tool_settle_at = 0.0
         self.started_mono = time.monotonic()
+        self.usage_steps = []
+        self.turn_context_limit = None
+        self.quota_turn = None
         self.reported_usage: dict = {}
         self.reported_cost: float | None = None
         self.turn_model = model
@@ -1147,8 +1224,7 @@ class StepRun:
             if kind == "tool_call":
                 self.turn_tool_calls += 1
         if kind == "usage_update":
-            if isinstance(update.get("used"), (int, float)) and not isinstance(update.get("used"), bool):
-                self.turn_context_used = int(update["used"])
+            _observe_context(self, update)
             usage = update.get("usage")
             if isinstance(usage, dict):
                 self.reported_usage = usage
@@ -1532,6 +1608,7 @@ class StepRun:
                 self.reported_usage, self.reported_cost = {}, None
                 self.turn_model, self.turn_context_used = self.model, None
                 self.turn_output_chars = self.turn_thinking_chars = self.turn_tool_calls = 0
+                _begin_accounting(self, params)
                 baseline_known = sid in owner.usage_totals
                 if self.policy.publish_quota:
                     _record_activity(standalone=self.standalone)
@@ -1588,14 +1665,13 @@ class StepRun:
                         _record_activity(standalone=self.standalone)
                 timing = {"turn_duration_ms": max(1, round((time.monotonic() - started) * 1000)),
                           "duration_basis": "turn"}
-                reported = {}
-                accounting = _compute_accounting(self, result, reported=reported)
+                accounting = _compute_accounting(self, result)
                 if self.sink is not None:
                     self.sink.last_turn_at = self.last_turn_at
                 result_obj = {
                     "stopReason": result.get("stopReason"),
                     "usage": _acp_usage_snapshot(result, self.reported_usage) or {},
-                    "accounting": {**accounting, "baselineKnown": baseline_known, "reported": reported},
+                    "accounting": {**accounting, "baselineKnown": baseline_known},
                     "timing": timing,
                 }
                 self.terminal = {"ok": True, "result": result_obj}
@@ -1672,6 +1748,8 @@ class StepRun:
             else:
                 self._arm_post_terminal_gc()
         finally:
+            if self.quota_turn:
+                self.quota_turn.close()
             self.revoke_grant()
             self.cancel_pending_permissions()
             if owner.listeners.get(sid) == self.on_update:
@@ -1771,6 +1849,9 @@ class Connection:
         self.reported_usage = {}
         self.reported_cost = None
         self.last_turn_at = None
+        self.usage_steps = []
+        self.turn_context_limit = None
+        self.quota_turn = None
 
     def send(self, message):
         data = (json.dumps(message, ensure_ascii=False) + "\n").encode()
@@ -1798,8 +1879,7 @@ class Connection:
             if kind == "tool_call":
                 self.turn_tool_calls = int(getattr(self, "turn_tool_calls", 0) or 0) + 1
         if kind == "usage_update":
-            if isinstance(update.get("used"), (int, float)) and not isinstance(update.get("used"), bool):
-                self.turn_context_used = int(update["used"])
+            _observe_context(self, update)
             usage = update.get("usage")
             if isinstance(usage, dict):
                 self.reported_usage = usage
@@ -1929,8 +2009,9 @@ class Connection:
                                  mcp_credential=credential)
                     owner.usage_totals[sid] = dict.fromkeys(
                         ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"), 0)
-                    if self.version == 2:
-                        owner.usage_totals[sid].update(duration_seconds=0, num_turns=0)
+                    owner.usage_totals[sid].update(duration_seconds=0, num_turns=0)
+                    _session_state(self.home, sid, clear=True)
+                    self.last_turn_at = None
                     owner.cost_totals[sid] = 0.0
                     last_turn_map = getattr(owner, "session_last_turn_at", None)
                     if isinstance(last_turn_map, dict):
@@ -2079,6 +2160,7 @@ class Connection:
                 self.turn_output_chars = 0
                 self.turn_thinking_chars = 0
                 self.turn_tool_calls = 0
+                _begin_accounting(self, params)
                 _record_activity(standalone=self.standalone)
                 try:
                     result = await owner.request(
@@ -2116,6 +2198,9 @@ class Connection:
             uncertain = str(exc) == "uncertain_session" or bool(owner and sid in owner.uncertain_sessions)
             send_error("uncertain_session" if uncertain else "ACP turn refused or interrupted; no prompt replay")
         finally:
+            if self.quota_turn:
+                self.quota_turn.close()
+                self.quota_turn = None
             if owner and owner.listeners.get(sid) == self.update:
                 owner.listeners.pop(sid)
                 owner.client_request_handlers.pop(sid, None)
@@ -2216,8 +2301,21 @@ class Connection:
         return {"model": selected, "selectedModel": selected, "effort": effort}
 
     async def _close_v2(self, params):
-        self._require_lease(params)
         owner, sid = self.owner, self.session_id
+        old_sid = params.get("sessionId")
+        if old_sid != sid:
+            # A compact ACK has a new lease. Only expedite the mux's own idle
+            # cleanup for an unleased predecessor bound to this same app.
+            if not self._lease_current() or not self.app_session_id or not isinstance(old_sid, str):
+                raise AcpSessionError("ACP session is not attached to this connection")
+            async with owner._setup_lock:
+                if (not self._lease_current() or old_sid not in owner.mux_idle_tasks
+                        or old_sid in owner.mux_leases or old_sid in owner.uncertain_sessions):
+                    raise AcpSessionError("ACP session unavailable")
+                bind_session(owner, old_sid, self.app_session_id, resume=True)
+                await owner.release_session(old_sid)
+            return {}
+        self._require_lease(params)
         async with owner.session_lock(sid), owner._setup_lock:
             self._require_lease(params)
             await owner.release_session(sid)
@@ -2621,9 +2719,9 @@ class Connection:
                 and self.owner._relay_restart_after and params.get("sessionId") == self.session_id
                 and (self.owner.failure or self.prompt_generation != self.owner.transport_generation)):
             raise _MuxRpcError("Relay generation retired", code="relay_stale")
-        self._require_lease(params)
         if method == "session/close":
             return await self._close_v2(params)
+        self._require_lease(params)
         if method == "session/setModel":
             self._admit()
             model, effort = _model_request(params.get("model"), params.get("effort"))

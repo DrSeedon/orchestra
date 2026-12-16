@@ -4092,6 +4092,17 @@ class AgentSession:
         elif event.type == "turn_end":
             if self.backend_type == "antigravity" and "assistant_text" in event.metadata:
                 self._last_text_output = event.metadata["assistant_text"]
+            reset = event.metadata.get("context_reset")
+            if (self.backend_type == "antigravity" and not self._compacting
+                    and isinstance(reset, dict) and reset.get("detected")):
+                self._log(
+                    "status",
+                    f"🗜 Antigravity compacted context: {reset.get('prev_pct')}% → {reset.get('new_pct')}%",
+                    event_id=f"{event.metadata['event_id']}:context_reset" if event.metadata.get("event_id") else "",
+                    provenance=MessageProvenance(
+                        "platform", ("Antigravity",), "hidden_autocompact", ref=json.dumps(reset, separators=(",", ":")),
+                    ),
+                )
             # Сколько обращений к модели было в ходе: расход хода — их сумма, и компакт
             # делит на это число, чтобы получить размер контекста ОДНОГО обращения.
             self._last_turn_api_calls = max(1, int(event.metadata.get("num_turns") or 1))
@@ -5420,6 +5431,14 @@ class AgentSession:
                     known=bool(post_tokens and max_tokens),
                 )
             self._cancel_precompact_timer("compact_complete")
+            if (self.backend_type == "antigravity" and self._backend is not None
+                    and pre_compact_session_id and pre_compact_session_id != self.session_id):
+                # Finish cleanup before waking queued sends on the new lease.
+                release_fn = getattr(self._backend, "release_native_session", None)
+                if release_fn is None:
+                    release_fn = getattr(getattr(self._backend, "_owner", None), "release_session", None)
+                if release_fn is not None:
+                    await release_fn(pre_compact_session_id)
         except QuotaGateError as error:
             ack_deferred = True
             self.last_summary = _bounded_summary(summary)
@@ -5442,10 +5461,6 @@ class AgentSession:
                 self._spawn_bg(self._flush_pending())
             self._wake_durable_message_deliveries()
 
-        if (self.backend_type == "antigravity" and self._backend is not None
-                and pre_compact_session_id and pre_compact_session_id != self.session_id):
-            # Old native state remains until the new summary+ACK is accepted.
-            await self._backend._owner.release_session(pre_compact_session_id)
         self.last_summary = _bounded_summary(summary)
         self.history_import_source = None
         # compact() hands the session a NEW native session_id, and every later

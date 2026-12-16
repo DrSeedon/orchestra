@@ -75,12 +75,14 @@ async def test_mux_audio_shared_slot_updates_cancel_and_reconnect(home, monkeypa
         sid = "kesha-native"
         if method == "session/new":
             owner.session_last_turn_at[sid] = 1.0
+            acp_mux._session_state(home, sid, completed=(1.0, 150_000, "old"))
             return {"sessionId": sid, "models": {
                 "currentModelId": "gemini-4-neon-high",
                 "availableModels": [{"modelId": "gemini-4-neon-high"}],
             }}
         if method == "session/prompt":
             assert sid not in owner.session_last_turn_at
+            assert acp_mux._session_state(home, sid) is None
             assert owner.turn_semaphore._value == owner.max_concurrent_turns - 1
             assert params["prompt"][-1]["mimeType"] == "audio/ogg"
             kwargs["on_written"]()
@@ -363,6 +365,11 @@ async def test_mux_reasoning_reset_does_not_repeat_primary_tokens_or_cost(home):
     assert conn.account({"usage": {**usage, "thinking_tokens": 3}}) == {
         "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
         "reasoning_tokens": 3, "cost_usd": 0,
+        "accuracy": "reported", "api_calls": 1, "warm_cache": True,
+        "usage_steps": [], "context_tokens": None, "context_reset": None,
+        "quota_delta_pct": None, "quota_delta_5h_pct": None, "quota_delta_shared": None,
+        "reported": {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+                     "thinking_tokens": 3, "cost_usd": 0},
     }
 
 
@@ -427,3 +434,73 @@ async def test_mux_cache_write_prunes_expired_sessions(home, monkeypatch):
     estimation_connection(home, owner, "native").account({})
 
     assert owner.session_last_turn_at == {"recent": now_ts - 30, "native": now_ts}
+
+
+@pytest.mark.asyncio
+async def test_mux_restart_uses_persisted_context_and_turn_start(home, monkeypatch):
+    now = 10_000.0
+    monkeypatch.setattr(acp_mux, "time", SimpleNamespace(time=lambda: now))
+    first = estimation_connection(home, AcpProfile(home), "native")
+    first.turn_model = "gemini-4-neon-medium"
+    first.turn_context_used = 180_000
+    first.account({})
+    assert (home / ".acp-mux-steps.sqlite3").is_file()
+    assert acp_mux._session_state(home, "native") == (now, 180_000)
+
+    now += 50 * 60
+    resumed = estimation_connection(home, AcpProfile(home), "native")
+    resumed.turn_model = first.turn_model
+    resumed.send = lambda message: None
+    acp_mux._begin_accounting(resumed, {"lastTurnAt": 1})
+    try:
+        for used in (80_000, 80_000, 83_000):
+            resumed.update({"sessionUpdate": "usage_update", "used": used, "size": 200_000})
+        now += 7 * 60
+        result = resumed.account({})
+    finally:
+        resumed.quota_turn.close()
+    assert result["warm_cache"] and result["cache_read_tokens"] == 163_000
+    assert result["usage_steps"] == [80_000, 83_000]
+    assert result["api_calls"] == 2
+    assert result["context_reset"] == {
+        "detected": True, "kind": "hidden_autocompact", "prev_tokens": 180_000,
+        "new_tokens": 80_000, "prev_pct": 90, "new_pct": 40, "session_id": "native",
+    }
+    assert resumed.owner.session_last_turn_at["native"] == now
+    assert acp_mux._session_state(home, "native") == (now, 83_000)
+    assert acp_mux._session_state(home, "other") is None
+
+
+@pytest.mark.asyncio
+async def test_mux_predecessor_close_requires_idle_same_app_binding(home, monkeypatch):
+    owner = AcpProfile(home)
+    conn = acp_mux.Connection(home, None)
+    conn.owner, conn.session_id, conn.app_session_id = owner, "new", "app"
+    conn.version = 2
+    conn.lease_epoch, conn.prompt_generation = owner.epoch, owner.transport_generation
+    owner.mux_leases["new"] = conn
+    owner.sessions.update(("new", "old", "foreign"))
+    bind_session(owner, "old", "app")
+    bind_session(owner, "foreign", "other")
+    owner.mux_idle_tasks.update(old=object(), foreign=object())
+    owner.mux_leases["old"] = object()
+    with pytest.raises(antigravity_acp.AcpSessionError):
+        await conn.v2_request(1, "session/close", {"sessionId": "old"})
+    owner.mux_leases.pop("old")
+    with pytest.raises(ValueError, match="foreign"):
+        await conn.v2_request(2, "session/close", {"sessionId": "foreign"})
+    assert await conn.v2_request(3, "session/close", {"sessionId": "old"}) == {}
+    assert owner.sessions == {"new", "foreign"}
+    assert conn._lease_current() and not conn.closed_session
+
+
+def test_cache_history_failure_keeps_owner_timing_and_terminal(home, monkeypatch):
+    def unavailable(_):
+        raise OSError("history unavailable")
+
+    monkeypatch.setattr(acp_mux, "_step_ledger", unavailable)
+    owner = SimpleNamespace(usage_totals={}, cost_totals={})
+    first = estimation_connection(home, owner, "native").account({})
+    second = estimation_connection(home, owner, "native").account({})
+    assert first["accuracy"] == second["accuracy"] == "estimated"
+    assert not first["warm_cache"] and second["warm_cache"]

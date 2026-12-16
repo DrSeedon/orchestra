@@ -150,6 +150,32 @@ def _acp_usage_snapshot(result: dict, streamed: dict | None) -> dict | None:
     return snapshot
 
 
+def _cache_warm(last_turn_at: float | None, started: float) -> bool:
+    return last_turn_at is not None and 0 <= started - last_turn_at < ANTIGRAVITY_CACHE_TTL_SEC
+
+
+def _observe_usage_step(steps: list[int], used) -> None:
+    tokens = _cumulative_value(used)
+    if tokens and (not steps or steps[-1] != tokens):
+        steps.append(tokens)
+
+
+def _context_reset(sid, previous, steps, limit):
+    if not sid:
+        return None
+    for used in steps:
+        if (previous and previous >= 120_000 and 0 < used <= 0.65 * previous
+                and previous - used >= 50_000):
+            return {
+                "detected": True, "kind": "hidden_autocompact", "session_id": sid,
+                "prev_tokens": previous, "new_tokens": used,
+                "prev_pct": round(100 * previous / limit, 1) if limit else None,
+                "new_pct": round(100 * used / limit, 1) if limit else None,
+            }
+        previous = used
+    return None
+
+
 def estimate_antigravity_turn_usage(
     raw_model: str,
     *,
@@ -160,22 +186,31 @@ def estimate_antigravity_turn_usage(
     last_turn_at: float | None = None,
     now: float | None = None,
     quota_delta_pct: float | None = None,
+    quota_delta_5h_pct: float | None = None,
+    quota_delta_shared: bool | None = None,
+    usage_steps: list[int] | None = None,
 ) -> dict | None:
     """Estimate API-equivalent tokens and USD when ACP omits per-turn token counters."""
     try:
         ctx = int(context_tokens or 0)
     except (TypeError, ValueError):
         ctx = 0
+    steps = []
+    for used in usage_steps or ():
+        _observe_usage_step(steps, used)
+    if steps:
+        ctx = steps[-1]
     total_out_chars = max(0, int(output_chars or 0)) + max(0, int(thinking_chars or 0))
     if ctx <= 0 and total_out_chars <= 0:
         return None
     now_ts = time.time() if now is None else float(now)
-    warm = last_turn_at is not None and (now_ts - float(last_turn_at)) < ANTIGRAVITY_CACHE_TTL_SEC
+    warm = _cache_warm(last_turn_at, now_ts)
     ctx_safe = max(0, ctx)
-    api_calls = max(1, int(tool_calls or 0) + 1)
-    prompt_total = ctx_safe * api_calls
+    # Prefer observed calls. Only extrapolate the last size for missing tool steps.
+    api_calls = max(1, len(steps), int(tool_calls or 0) + 1)
+    prompt_total = sum(steps) + ctx_safe * (api_calls - len(steps))
     # Even on a cold turn, tool-loop calls after the first reuse the prefix.
-    input_tokens = 0 if warm else ctx_safe
+    input_tokens = 0 if warm else (steps[0] if steps else ctx_safe)
     cache_read_tokens = prompt_total - input_tokens
     output_tokens = max(1, total_out_chars // 4) if total_out_chars > 0 else 0
     cost_usd = _antigravity_cost(
@@ -195,6 +230,9 @@ def estimate_antigravity_turn_usage(
     ).derived()
     if quota_delta_pct is not None and math.isfinite(float(quota_delta_pct)):
         normalized["quota_delta_pct"] = round(float(quota_delta_pct), 4)
+    if quota_delta_5h_pct is not None and math.isfinite(float(quota_delta_5h_pct)):
+        normalized["quota_delta_5h_pct"] = round(float(quota_delta_5h_pct), 4)
+    normalized["quota_delta_shared"] = quota_delta_shared
     normalized["warm_cache"] = bool(warm)
     normalized["context_tokens"] = ctx
     normalized["api_calls"] = api_calls
@@ -211,30 +249,126 @@ def estimate_antigravity_turn_usage(
         "warm": bool(warm),
         "cost_usd": cost_usd,
         "quota_delta_pct": normalized.get("quota_delta_pct"),
+        "quota_delta_5h_pct": normalized.get("quota_delta_5h_pct"),
+        "quota_delta_shared": quota_delta_shared,
+        "usage_steps": steps,
         "normalized": normalized,
         "accuracy": "estimated",
     }
 
 
-def _current_seven_day_utilization(model: str) -> float | None:
-    try:
+def _quota_pool(model):
+    if model:
         from app.quota_gate import quota_bucket_for_model
-        from app.routes.system import _antigravity_usage_cache
-        bucket = quota_bucket_for_model("antigravity/" + model.removeprefix("antigravity/"))
-        data = _antigravity_usage_cache.get("data") or {}
-        if not isinstance(data, dict):
-            return None
-        key_map = {
-            "antigravity_gemini": "gemini-weekly",
-            "antigravity_argon": "gemini-argon-wtu-weekly",
-            "antigravity_3p": "3p-weekly",
-        }
-        entry = data.get(key_map.get(bucket or "", ""))
-        if isinstance(entry, dict) and isinstance(entry.get("utilization"), (int, float)):
-            return float(entry["utilization"])
-    except Exception:
-        return None
+        try:
+            return quota_bucket_for_model("antigravity/" + model.removeprefix("antigravity/"))
+        except ValueError:
+            pass
     return None
+
+
+def _current_quota_snapshot(model, *, standalone=False):
+    """Copy scalar observations so in-place updates cannot change the baseline."""
+    return _pool_snapshot(_quota_pool(model), standalone=standalone)
+
+
+def _pool_snapshot(pool, *, standalone):
+    keys = next((row[2:] for row in QUOTA_BUCKETS if row[0] == pool), None)
+    if not keys:
+        return None, None
+    if standalone:
+        cache = standalone_quota_cache
+    else:
+        from app.routes.system import _antigravity_usage_cache as cache
+
+    def window(section, key):
+        data = cache.get(section)
+        entry = data.get(key) if isinstance(data, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        fraction = _cumulative_value(entry.get("remaining_fraction"), integer=False)
+        if fraction is not None and fraction <= 1:
+            used = round(100 * (1 - fraction), 4)
+        else:
+            used = _cumulative_value(entry.get("utilization"), integer=False)
+        if used is None or used > 100:
+            return None
+        fetched = entry.get("fetched_at", cache.get("ts", cache.get("fetched_at")))
+        return used, entry.get("reset_time"), _cumulative_value(fetched, integer=False)
+
+    return window("data", keys[0]), window("five_hour", keys[1])
+
+
+def _current_seven_day_utilization(model: str) -> float | None:
+    weekly, _ = _current_quota_snapshot(model)
+    return weekly[0] if weekly else None
+
+
+def _quota_delta(before, after):
+    if not before or not after or before == after or before[1] != after[1] or after[0] < before[0]:
+        return None
+    if before[2] is not None and after[2] is not None and after[2] < before[2]:
+        return None
+    return round(after[0] - before[0], 4)
+
+
+class _QuotaTurn:
+    """Track overlap on the event loop, including peers that finish first."""
+
+    _active: dict[str, set[_QuotaTurn]] = {}
+
+    def __init__(self, model, *, standalone=False):
+        self.standalone = standalone
+        self.pool = _quota_pool(model)
+        self.before = _pool_snapshot(self.pool, standalone=standalone)
+        self.shared = False
+        if self.pool:
+            peers = self._active.setdefault(self.pool, set())
+            if peers:
+                self.shared = True
+                for peer in peers:
+                    peer.shared = True
+            peers.add(self)
+
+    def close(self):
+        if self.pool:
+            self._active[self.pool].discard(self)
+
+    def deltas(self):
+        weekly, short = _pool_snapshot(self.pool, standalone=self.standalone)
+        delta = _quota_delta(self.before[0], weekly)
+        delta_5h = _quota_delta(self.before[1], short)
+        return {
+            "quota_delta_pct": delta, "quota_delta_5h_pct": delta_5h,
+            "quota_delta_shared": self.shared if delta is not None or delta_5h is not None else None,
+        }
+
+
+def _mux_turn_accounting(steps):
+    """Fold native step deltas once, including steers and reattached terminals."""
+    if len(steps) == 1:
+        return steps[0]
+    result = {"accuracy": "reported", "context_tokens": steps[-1].get("context_tokens")}
+    result["warm_cache"] = steps[0].get("warm_cache")
+    result["context_reset"] = next((s["context_reset"] for s in steps if s.get("context_reset")), None)
+    result["usage_steps"] = []
+    for step in steps:
+        for used in step.get("usage_steps", ()):
+            _observe_usage_step(result["usage_steps"], used)
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens", "api_calls"):
+        result[key] = sum(s.get(key) or 0 for s in steps)
+    for key in ("cost_usd", "quota_delta_pct", "quota_delta_5h_pct"):
+        values = [s.get(key) for s in steps]
+        result[key] = round(sum(values), 8) if None not in values else None
+    result["quota_delta_shared"] = (
+        any(s.get("quota_delta_shared") for s in steps)
+        if result["quota_delta_pct"] is not None or result["quota_delta_5h_pct"] is not None else None
+    )
+    if any(s.get("accuracy") == "unknown" for s in steps):
+        result["accuracy"] = "unknown"
+    elif any(s.get("accuracy") == "estimated" for s in steps):
+        result["accuracy"] = "estimated"
+    return result
 
 
 def _antigravity_cost(
@@ -1314,6 +1448,8 @@ class AntigravityBackend:
         self._cumulative = {}
         self._baseline_key = None
         self._context = None
+        self._usage_steps = []
+        self._mux_steps = []
         self._cost_total = None
         self._cost_baseline = None
         self._instructions_sent = False
@@ -1508,10 +1644,12 @@ class AntigravityBackend:
             return None
         return get_antigravity_cooldown(**self._account_kwargs())
 
-    def _seven_day_utilization(self):
-        if self._relay_spec or self._isolated_account:
-            return None
-        return _current_seven_day_utilization(self.model)
+    def _mux_reported(self, result):
+        accounting = result.get("accounting")
+        if not isinstance(accounting, dict) or not accounting:
+            return {}
+        self._mux_steps.append(accounting)
+        return accounting.get("reported") or {}
 
     async def _verify_turn_egress(self, verify_provider_egress) -> None:
         if self._relay_spec:
@@ -1569,10 +1707,17 @@ class AntigravityBackend:
     def _end(self, *, ok=False, reason="error", error=None, usage=None, terminal=None,
              context=None):
         self._flush_segment()
-        aggregate = AggregateUsage.normalized(accuracy="reported" if usage and all(k in usage for k in ("input_tokens", "output_tokens")) else "unknown", **{
-            key: (usage or {}).get(key, 0) for key in
-            ("input_tokens", "output_tokens", "cache_read_tokens")
-        })
+        mux = _mux_turn_accounting(self._mux_steps) if self._mux_steps else (terminal or {}).get("accounting")
+        usage = usage or {}
+        if mux:
+            usage = {**usage, **{k: mux[k] for k in (
+                "input_tokens", "output_tokens", "cache_read_tokens", "api_calls", "accuracy",
+            ) if k in mux}}
+        accuracy = "reported" if "input_tokens" in usage and "output_tokens" in usage else "unknown"
+        aggregate = AggregateUsage.normalized(
+            accuracy=usage.get("accuracy", accuracy), model_calls=usage.get("api_calls"),
+            **{key: usage.get(key, 0) for key in ("input_tokens", "output_tokens", "cache_read_tokens")},
+        )
         typed = TurnUsage(aggregate, context or UnknownContext(
             self.context_limit, "Antigravity did not report current-context semantics"))
         cost = (
@@ -1599,6 +1744,7 @@ class AntigravityBackend:
             "cached_input_tokens": aggregate.cache_read_tokens,
             "cache_read": aggregate.cache_read_tokens,
             "cache_create": 0,
+            "normalized_usage": typed.metadata(),
         }
         duration_s = _cumulative_value((usage or {}).get("duration_seconds"), integer=False)
         started = getattr(self, "_turn_started_monotonic", None)
@@ -1650,29 +1796,59 @@ class AntigravityBackend:
                 metadata.update(cost_usd=round(self._cost_total - baseline, 8),
                                 cost_usd_cached=round(self._cost_total - baseline, 8),
                                 cost_unaccounted=False, cost_is_delta=True)
-        start_7d = getattr(self, "_turn_start_seven_day_pct", None)
-        end_7d = self._seven_day_utilization()
-        quota_delta_pct = (
-            round(end_7d - start_7d, 4)
-            if isinstance(start_7d, (int, float)) and isinstance(end_7d, (int, float))
-            else None
-        )
-        if quota_delta_pct is not None:
-            metadata["quota_delta_pct"] = quota_delta_pct
-        if metadata.get("cost_unaccounted"):
-            ctx_tokens = context.tokens if isinstance(context, KnownContext) else getattr(getattr(self, "_context", None), "tokens", 0)
+        same_session = self.session_id and self.session_id == getattr(self, "_last_usage_sid", None)
+        previous = getattr(self, "_last_used", None) if same_session else None
+        steps = list(self._usage_steps)
+        if isinstance(context, KnownContext):
+            _observe_usage_step(steps, context.tokens)
+        quota_turn = getattr(self, "_quota_turn", None)
+        quota = (quota_turn or _QuotaTurn(None)).deltas()
+        if mux:
+            quota.update({k: mux[k] for k in quota if k in mux})
+            steps = mux.get("usage_steps", steps)
+            if mux.get("cost_usd") is not None and aggregate.accuracy != "estimated":
+                metadata.update(cost_usd=mux["cost_usd"], cost_usd_cached=mux["cost_usd"],
+                                cost_unaccounted=False, cost_is_delta=True)
+            if "reasoning_tokens" in mux:
+                metadata["reasoning_tokens"] = mux["reasoning_tokens"]
+        limit = context.max_tokens if isinstance(context, KnownContext) else self.context_limit
+        reset = (mux["context_reset"] if mux and "context_reset" in mux
+                 else _context_reset(self.session_id, previous, steps, limit))
+        if getattr(self, "_explicit_compact", False):
+            reset = None
+        metadata.update(**quota, context_reset=reset, usage_steps=steps)
+        est = None
+        if mux and aggregate.accuracy == "estimated":
+            est = {**mux, **quota, "context_reset": reset, "warm": mux.get("warm_cache"), "cache_create_tokens": 0,
+                   "prompt_total": aggregate.input_tokens + aggregate.cache_read_tokens,
+                   "normalized": {**aggregate.derived(), **quota, "cost_usd": mux.get("cost_usd"),
+                                  "warm_cache": mux.get("warm_cache"), "api_calls": mux.get("api_calls"),
+                                  "context_tokens": mux.get("context_tokens")}}
+        elif not mux and metadata["cost_unaccounted"]:
             est = estimate_antigravity_turn_usage(
-                self.model,
-                context_tokens=ctx_tokens,
+                self.model, context_tokens=getattr(context or self._context, "tokens", 0),
                 tool_calls=int(getattr(self, "_turn_tool_calls", 0) or 0),
-                output_chars=sum(len(chunk) for chunk in getattr(self, "_assistant_reply", ())),
+                output_chars=sum(len(chunk) for chunk in self._assistant_reply),
                 thinking_chars=int(getattr(self, "_turn_thinking_chars", 0) or 0),
-                last_turn_at=getattr(self, "_last_turn_completed_at", None),
-                quota_delta_pct=quota_delta_pct,
+                last_turn_at=getattr(self, "_last_turn_completed_at", None) if same_session else None,
+                now=getattr(self, "_turn_started_ts", None), usage_steps=steps, **quota,
             )
+        if est is not None:
+            metadata.update(estimated_usage=est, normalized_usage=est["normalized"])
+        metadata["normalized_usage"].update(quota)
+        if mux or est:
+            source = mux or est
+            metadata.update(api_calls=source.get("api_calls"), warm_cache=source.get("warm_cache", source.get("warm")))
+            metadata["normalized_usage"].update(api_calls=metadata["api_calls"], warm_cache=metadata["warm_cache"])
+        if self._relay_spec is not None:
+            raw_cost = est.get("cost_usd") if est else metadata["cost_usd"]
+            metadata.update(billing_mode="free", api_equivalent_usd=raw_cost, cost_usd=0.0, cost_usd_cached=0.0)
+            metadata["normalized_usage"].update(api_equivalent_usd=raw_cost, cost_usd=0.0)
             if est is not None:
-                metadata["estimated_usage"] = est
+                est.update(api_equivalent_usd=raw_cost, cost_usd=0.0)
         if ok:
+            self._last_usage_sid = self.session_id
+            self._last_used = steps[-1] if steps else previous
             self._last_turn_completed_at = time.time()
         if error:
             metadata.update(model_error=error, errors=[error])
@@ -1807,6 +1983,8 @@ class AntigravityBackend:
         self._reattach_gap = False
         self._last_reattach_error = None
         self._context = None
+        self._usage_steps = []
+        self._mux_steps = []
         self._cost_total = None
         self._cost_baseline = None
         self._reported_usage = None
@@ -1821,7 +1999,9 @@ class AntigravityBackend:
         self._assistant_reply = []
         self._turn_thinking_chars = 0
         self._turn_tool_calls = 0
-        self._turn_start_seven_day_pct = self._seven_day_utilization()
+        self._turn_started_ts = time.time()
+        self._explicit_compact = (isinstance(message, InjectedMessage)
+                                  and message.provenance.subtype in {"compact", "manual_compact"})
         initial_fut = asyncio.get_running_loop().create_future()
         initial_fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
         self._before_submit = before_submit
@@ -1959,6 +2139,7 @@ class AntigravityBackend:
             if self._owner is not None and self.session_id:
                 self._owner.remember_model_state(self.session_id, update)
         elif kind=="usage_update":
+            _observe_usage_step(self._usage_steps, update.get("used"))
             # Optional vendor token totals use explicit counter names. Never infer
             # input/output from the ACP context fields used/size.
             if isinstance(update.get("usage"), dict):
@@ -2314,6 +2495,7 @@ class AntigravityBackend:
             "text": message, "before_submit": self._before_submit,
             "future": self._submission, "origin": origin,
         }]
+        self._quota_turn = _QuotaTurn(self._quota_model if not self._relay_spec and self._mux is None else None)
         try:
             for attempt in range(2):
                 batch = await self._run_attempt(
@@ -2331,6 +2513,8 @@ class AntigravityBackend:
                 self._fail_pending_steers(err)
                 self._queue.put_nowait(self._end(reason="interrupt", error="interrupted"))
         finally:
+            self._quota_turn.close()
+            self._quota_turn = None
             await self._drain_submission_acks()
             self._stream_finished = True
             self._queue.put_nowait(None)
@@ -2857,7 +3041,7 @@ class AntigravityBackend:
                         ) else None
                         measured = {}
                         if external:
-                            reported = (result.get("accounting") or {}).get("reported") or {}
+                            reported = self._mux_reported(result)
                             measured = {key: value for key, value in reported.items() if key != "cost_usd"}
                             cost = reported.get("cost_usd")
                             remote_cost = remote_cost + cost if remote_cost is not None and cost is not None else None
@@ -3188,6 +3372,20 @@ class AntigravityBackend:
         from app.models import get_model_spec
         self.context_limit = get_model_spec(model).context_length
 
+    async def release_native_session(self, session_id: str) -> None:
+        """Best-effort cleanup after a successful compact acknowledgement."""
+        try:
+            if self._mux is not None:
+                try:
+                    await self._mux.close_session(session_id)
+                finally:
+                    # close_session disconnects even when the RPC fails.
+                    self._mux_lease = None
+            elif self._owner is not None:
+                await self._owner.release_session(session_id)
+        except Exception as exc:
+            logger.warning("ACP compact cleanup failed (%s)", type(exc).__name__)
+
     async def release(self):
         """Final archive/accepted handoff only; disconnect is also used for resume."""
         await self.interrupt()
@@ -3361,6 +3559,8 @@ class AntigravityBackend:
         self._interrupted = False
         self._detached = False
         self._context = None
+        self._usage_steps = []
+        self._mux_steps = []
         self._cost_total = None
         self._cost_baseline = None
         self._reported_usage = None
@@ -3381,7 +3581,8 @@ class AntigravityBackend:
         self._reattach_gap = False
         self._last_reattach_error = None
         self._has_db_session = self._refresh_has_db_session()
-        self._turn_start_seven_day_pct = self._seven_day_utilization()
+        self._turn_started_ts = time.time()
+        self._explicit_compact = False
 
         attached_event = asyncio.Event()
         attached_params_box: list[dict] = []
@@ -3532,7 +3733,7 @@ class AntigravityBackend:
             measured_terminal = {**result, "usage": counters or {}} if (
                 counters is not None or "duration_seconds" in result or "num_turns" in result
             ) else None
-            reported = (result.get("accounting") or {}).get("reported") or {}
+            reported = self._mux_reported(result)
             measured = {k: v for k, v in reported.items() if k != "cost_usd"}
             cost = reported.get("cost_usd")
             remote_cost = remote_cost + cost if remote_cost is not None and cost is not None else None
