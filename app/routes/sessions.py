@@ -357,6 +357,7 @@ class SendRequest(BaseModel):
     # умолчанием — старые процессы `mcp_stdio.py` живут до реконнекта и его не
     # пошлют (грабля #215/#217). Неизвестное значение → буферизуем (fail-closed).
     message_kind: str | None = None
+    interrupt: bool = False
     after_turn: bool = False
 
 
@@ -1379,14 +1380,16 @@ async def _enqueue_for_busy_session(target, name, req, provenance):
 @router.post("/api/sessions/{name}/send")
 async def send_message(name: str, req: SendRequest, request: Request = None):
     try:
+        # Normalize before receipt hashing so retries via either spelling agree.
+        if req.interrupt and not req.message_kind:
+            req = req.model_copy(update={"message_kind": "urgent"})
         if req.delivery_id.strip():
             from app import fan_barrier
 
-            # A worker's escalation kind is the one class a keyed send carries (02.11):
-            # it bypasses a fan barrier and a Codex orchestrator's turn-end hold.
+            # Keyed sends carry only direct messages, escalations and urgent steers.
             if (not req.wake or req.after_turn or (
                     req.message_kind is not None
-                    and not fan_barrier.is_blocker_kind(req.message_kind))):
+                    and not fan_barrier.is_turn_end_bypass_kind(req.message_kind))):
                 return JSONResponse(
                     {
                         "ok": False,
@@ -2022,6 +2025,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 )
                 await manager.send(
                     session.id, body, provenance=provenance,
+                    **({"message_kind": req.message_kind} if req.message_kind else {}),
                 )
                 # Гасим ПОСЛЕ доставки: сбой между пометкой и отправкой уничтожил бы
                 # манифест навсегда, а повтор всего лишь пришлёт его дважды (#158).

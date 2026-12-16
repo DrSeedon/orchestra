@@ -12,6 +12,7 @@ from app.events import MessageProvenance
 
 _TERMINAL_STATES = {"done", "failed", "timeout", "killed"}
 _BYPASS_KINDS = {"out_of_scope", "false_premise", "blocked"}
+_URGENT_KINDS = {"urgent", "interrupt"}
 _deadline_tasks: dict[str, asyncio.Task] = {}
 logger = logging.getLogger("orchestra.fan_barrier")
 
@@ -33,6 +34,14 @@ def is_terminal_report(message_kind: str | None) -> bool:
 def is_blocker_kind(message_kind: str | None) -> bool:
     """A worker's escalation (blocker, wrong premise, out of scope): it needs the parent now."""
     return message_kind in _BYPASS_KINDS
+
+
+def is_urgent_kind(message_kind: str | None) -> bool:
+    return message_kind in _URGENT_KINDS
+
+
+def is_turn_end_bypass_kind(message_kind: str | None) -> bool:
+    return is_blocker_kind(message_kind) or is_urgent_kind(message_kind)
 
 
 def _persist_child_report(fan_id: str, child: str, body: str) -> str:
@@ -89,7 +98,7 @@ def open_fan(
 
 
 def should_buffer(child: str, message_kind: str | None = None) -> bool:
-    if message_kind in _BYPASS_KINDS:
+    if is_turn_end_bypass_kind(message_kind):
         return False
     try:
         with db._conn() as conn:

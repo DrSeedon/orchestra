@@ -35,6 +35,7 @@ _CHAT_SHOWN_RECOVERY_SUBTYPES = frozenset({
 # reply): an orchestrator's running turn does not take agent and background input
 # (cron included) as steers; the mailbox gives it to the turn end. Escapes keep anything
 # from starving on Codex: escalation, age, or backlog steer the held block first.
+# Parent directives and explicit urgent steers bypass ordinary report buffering.
 TURN_END_HOLD_ORIGINS = frozenset({"agent", "background_task"})
 TURN_END_HOLD_STRICT_RUNTIMES = frozenset({"antigravity", "claude"})
 ACP_PLATFORM_TURN_END_HOLD = frozenset({
@@ -57,6 +58,62 @@ UNATTENDED_PROVENANCE_SUBTYPES = frozenset({
     "webhook",
     "inbox_event",
 })
+
+
+def _is_superior_orchestrator_sender(s: "AgentSession", provenance: MessageProvenance) -> bool:
+    """Recognize top-down directives using the recipient's active scope hierarchy."""
+    if provenance.origin != "agent" or not provenance.senders:
+        return False
+    parent_name = getattr(s, "parent_name", "")
+    parent_id = getattr(s, "parent_id", "")
+    if not (parent_name or parent_id):
+        return False
+    if parent_name in provenance.senders or "Orchestra-orchestrator" in provenance.senders:
+        return True
+    scope = getattr(s, "scope", "")
+    if not scope:
+        return False
+    try:
+        from app import db
+
+        # One snapshot for the whole walk. Prefer stable parent IDs when available.
+        with db._conn() as conn:
+            rows = conn.execute(
+                """SELECT id, name, parent_id, parent_name FROM sessions
+                   WHERE scope=? AND is_orchestrator=1 AND status NOT IN ('archived', 'closed')""",
+                (scope,),
+            ).fetchall()
+        by_name = {row["name"]: row for row in rows}
+        by_id = {row["id"]: row for row in rows}
+        for sender in provenance.senders:
+            row = by_name.get(sender)
+            if row and not (row["parent_id"] or row["parent_name"]):
+                return True
+        for _ in range(5):
+            parent = by_id.get(parent_id) if parent_id else by_name.get(parent_name)
+            if not parent:
+                break
+            if parent["name"] in provenance.senders:
+                return True
+            parent_id, parent_name = parent["parent_id"], parent["parent_name"]
+    except Exception as error:
+        logger.warning("Cannot resolve orchestrator ancestry for %s: %s", scope, error)
+    return False
+
+
+def _steer_with_held_messages(s: "AgentSession", reason: str) -> tuple[str | None, str]:
+    """A missing mailbox must never prevent an immediate steer."""
+    name = getattr(s, "name", "")
+    scope = getattr(s, "scope", "")
+    if name and scope:
+        try:
+            from app import mailbox
+
+            if mailbox.count_steerable_turn_end_holds(name, scope) > 0:
+                return "flush", reason
+        except Exception as error:
+            logger.warning("[%s] turn-end hold check failed on %s: %s", name, reason, error)
+    return None, ""
 
 
 def is_unattended_provenance(
@@ -1239,8 +1296,7 @@ class TurnManager:
                       message_kind: str | None = None) -> tuple[str | None, str]:
         """Where a running turn takes this input (02.11): (None, "") steers it as before;
         ("hold", "") keeps it for the turn end; ("flush", reason) steers the held block
-        first, then this message. Owner user-steers flush waiting held agent/platform
-        messages on both Antigravity and Codex orchestrators (09.12)."""
+        first, then this message. Background work stays queued during a flush."""
         s = self.s
         from app import fan_barrier
 
@@ -1252,24 +1308,19 @@ class TurnManager:
             return "hold", ""
         if provenance.origin == "user":
             if s.is_orchestrator and s.backend_type in {"antigravity", "codex"}:
-                name = getattr(s, "name", "")
-                scope = getattr(s, "scope", "")
-                if name and scope:
-                    try:
-                        from app import mailbox
-
-                        if mailbox.count_steerable_turn_end_holds(name, scope) > 0:
-                            return "flush", "user steer"
-                    except Exception as error:
-                        logger.warning(f"[{name}] turn-end hold check failed on user steer: {error}")
+                return _steer_with_held_messages(s, "user steer")
             return None, ""
+        if provenance.origin == "agent" and fan_barrier.is_urgent_kind(message_kind):
+            return _steer_with_held_messages(s, f"urgent steer ({message_kind})")
         if not s.is_orchestrator or provenance.origin not in TURN_END_HOLD_ORIGINS:
             return None, ""
+        if s.backend_type not in TURN_END_HOLD_STRICT_RUNTIMES and s.backend_type != "codex":
+            return None, ""
+        if _is_superior_orchestrator_sender(s, provenance):
+            return _steer_with_held_messages(s, "parent steer")
         if s.backend_type in TURN_END_HOLD_STRICT_RUNTIMES:
             blocker = provenance.origin == "agent" and fan_barrier.is_blocker_kind(message_kind)
             return (None, "") if blocker else ("hold", "")
-        if s.backend_type != "codex":
-            return None, ""
         from app import mailbox
 
         if provenance.origin == "background_task":

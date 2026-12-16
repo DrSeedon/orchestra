@@ -129,7 +129,7 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
     "spawn_worker": "Spawn worktree worker. Pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id. Persistent effort needs hubastra + acceptance_command.",
-    "send_message": "Trigger agent turn. Omit UUID delivery_id normally; retry ambiguous sends with same delivery_id. Quota holds durable. kind=blocked|out_of_scope|false_premise.",
+    "send_message": "Wake agent. Reuse UUID delivery_id on retry. Quota queues. Steer via kind=blocked|out_of_scope|false_premise|urgent|interrupt.",
     "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
     "list_agents": "List orchestrators and workers in project.",
     "get_worker_logs": "Get recent logs from a worker.",
@@ -2041,8 +2041,9 @@ def _read_message_file(file_path: str) -> tuple[str, int]:
 @mcp.tool()
 async def send_message(
     to: str, message: str, delivery_id: str = "", file_path: str = "", kind: str = "",
+    interrupt: bool = False,
 ) -> str:
-    """Send a message to an agent and trigger a turn. Terminal delivery failures wake the sender automatically. Omit the optional UUID string delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. If this call's outcome is ambiguous, repeat the same send_message call with the same delivery_id. A quota-blocked message is held durably and sent in order when the gate opens; cancel_message_delivery withdraws it. kind: empty, or blocked|out_of_scope|false_premise when you cannot continue without the recipient's decision — a busy orchestrator then reads it at once instead of at its turn end."""
+    """Send a message to an agent and trigger a turn. Terminal delivery failures wake the sender automatically. Omit the optional UUID string delivery_id (e.g. 550e8400-e29b-41d4-a716-446655440000) on ordinary sends. If this call's outcome is ambiguous, repeat the same send_message call with the same delivery_id. A quota-blocked message is held durably and sent in order when the gate opens; cancel_message_delivery withdraws it. Use kind=blocked|out_of_scope|false_premise for blockers. Use kind=urgent|interrupt to steer a running turn. interrupt=True sets kind=urgent when kind is empty."""
     # A message to oneself wakes a new turn that repeats the same call: the reestr
     # stand's GigaChat orchestrator looped 32 times in 4 minutes (V-636).
     if to.strip() == (WORKER_NAME or ROLE):
@@ -2073,11 +2074,15 @@ async def send_message(
                 message="delivery_id must be a UUID",
                 details={"field": "delivery_id"},
             ) from error
+    from app import fan_barrier
+
     kind = kind.strip().casefold() if isinstance(kind, str) else ""
-    if kind and kind not in {"blocked", "out_of_scope", "false_premise"}:
+    if interrupt and not kind:
+        kind = "urgent"
+    if kind and not fan_barrier.is_turn_end_bypass_kind(kind):
         raise ApiToolError(
             code="invalid_argument",
-            message="kind must be empty or blocked|out_of_scope|false_premise",
+            message="kind must be empty or blocked|out_of_scope|false_premise|urgent|interrupt",
             details={"field": "kind"},
         )
     payload = {
