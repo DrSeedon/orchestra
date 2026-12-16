@@ -1098,6 +1098,7 @@ def test_live_probe_inventory_is_explicit():
     )
 
 
+@pytest.mark.timeout(120)
 def test_browser_inventory_is_explicit():
     """Состав снятого с гейта ВИДЕН и проверяем, а не спрятан в неявном исключении.
 
