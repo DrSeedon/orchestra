@@ -2210,6 +2210,8 @@ function renderImages(el, content) {
             thumb.setAttribute('aria-label', T('Open photo {current} of {total}', {current: index + 1, total: matches.length}));
             const img = makeImage(path, '', false);
             img.alt = T('Photo {current} of {total}', {current: index + 1, total: matches.length});
+            img.dataset.lightbox = '1';
+            img.dataset.lightboxSrc = mediaUrl(path);
             img.onerror = () => thumb.remove();
             thumb.appendChild(img);
 
@@ -2224,7 +2226,7 @@ function renderImages(el, content) {
             }
             thumb.addEventListener('click', () => {
                 if (expandsGallery) renderGallery(true);
-                else openImageLightbox(mediaUrl(path));
+                else openImageLightbox(mediaUrl(path), { sourceEl: img });
             });
             grid.appendChild(thumb);
         });
@@ -2418,7 +2420,11 @@ function updateStopButton(status) {
     }
 }
 
-function _showImageOverlay(src) {
+function _showImageOverlay(src, sourceEl = null) {
+    if (typeof openImageLightbox === 'function') {
+        openImageLightbox(src, sourceEl ? { sourceEl } : undefined);
+        return;
+    }
     const overlay = document.createElement('div');
     overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.9);display:flex;align-items:center;justify-content:center;z-index:9999;cursor:pointer';
     const bigImg = document.createElement('img');
@@ -3677,7 +3683,8 @@ function _completeImageGenerationTool(host, data) {
         img.src = `/api/files/raw?path=${encodeURIComponent(projected.saved_path)}&t=${Date.now()}`;
         img.loading = 'lazy';
         img.className = 'codex-tool-image';
-        img.addEventListener('click', () => openImageLightbox(img.src));
+        img.dataset.lightbox = '1';
+        img.addEventListener('click', () => openImageLightbox(img.src, { sourceEl: img }));
         host.appendChild(img);
     }
     if (projected.revised_prompt) {
@@ -4361,7 +4368,8 @@ function _renderSendChartResult(card, content, ts) {
         image.loading = 'lazy';
         image.decoding = 'async';
         image.style.cssText = 'display:block;margin-top:6px;max-width:100%;max-height:360px;border-radius:8px;border:1px solid rgba(99,102,241,0.2);cursor:pointer';
-        image.addEventListener('click', () => openImageLightbox(image.src));
+        image.dataset.lightbox = '1';
+        image.addEventListener('click', () => openImageLightbox(image.src, { sourceEl: image }));
         image.addEventListener('error', () => {
             image.remove();
             chartStatus.textContent = T('⚠️ Chart unavailable: file not found — {path}', {path: chartPath});
@@ -6167,7 +6175,8 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
             const img = document.createElement('img');
             img.style.cssText = 'max-width:100%;max-height:300px;border-radius:6px;margin-top:6px;cursor:pointer';
             img.style.display = 'none';
-            img.addEventListener('click', () => _showImageOverlay(img.src));
+            img.dataset.lightbox = '1';
+            img.addEventListener('click', () => _showImageOverlay(img.src, img));
             target.appendChild(img);
             // Use original file via API if Read tool has file_path — SDK compresses base64
             _loadToolResultImage(img, origPath, inlineSrc, payload).then(ok => {
@@ -9436,7 +9445,8 @@ function addChatEntry(type, content, ts, anchor, payload) {
             const img = document.createElement('img');
             img.src = 'data:image/png;base64,' + b64Match[1].replace(/\s/g, '');
             img.style.cssText = 'max-width:100%;max-height:300px;border-radius:6px;cursor:pointer';
-            img.addEventListener('click', () => _showImageOverlay(img.src));
+            img.dataset.lightbox = '1';
+            img.addEventListener('click', () => _showImageOverlay(img.src, img));
             div.appendChild(img);
         } else {
             div.textContent = T('🖼 [Image]');

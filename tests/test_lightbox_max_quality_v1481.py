@@ -111,9 +111,13 @@ def test_full_quality_media_url_and_open_image_lightbox_url_normalization(
                         height: img.style.height,
                         objectFit: img.style.objectFit,
                     } : {};
+                    const openLink = document.querySelector('.img-lightbox a.img-zoom-open');
+                    const openHref = openLink ? openLink.getAttribute('href') : '';
+                    const openTarget = openLink ? openLink.getAttribute('target') : '';
+                    const openRel = openLink ? openLink.getAttribute('rel') : '';
                     if (img) img.click();
                     document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));
-                    return {attrSrc, decoding, styles, calls};
+                    return {attrSrc, decoding, styles, calls, openHref, openTarget, openRel};
                 } finally {
                     window.open = origOpen;
                 }
@@ -129,9 +133,10 @@ def test_full_quality_media_url_and_open_image_lightbox_url_normalization(
             "height": "auto",
             "objectFit": "contain",
         }
-        assert opened["calls"] == [
-            {"url": "/api/files/raw?path=foo.png&t=777", "target": "_blank", "features": "noopener"}
-        ]
+        assert opened["calls"] == []
+        assert opened["openHref"] == "/api/files/raw?path=foo.png&t=777"
+        assert opened["openTarget"] == "_blank"
+        assert opened["openRel"] == "noopener"
         assert console_errors == []
         assert page_errors == []
     finally:

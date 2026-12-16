@@ -1616,11 +1616,20 @@
         const ratio = totalRaw > 0 ? Math.max(0, Math.round((1 - totalComp / totalRaw) * 100)) : 0;
 
         let searchQuery = '';
+        let entryCleanup = null;
+        function _cleanupEntry() {
+            if (entryCleanup) {
+                try { entryCleanup(); } catch {}
+                entryCleanup = null;
+            }
+        }
+        ctx.registerCleanup?.(_cleanupEntry);
 
         ctx.contentEl.className = 'flex-1 text-xs fp-container-rich';
         ctx.contentEl.style.cssText = 'overflow:hidden;display:flex;flex-direction:column;max-height:calc(86vh - 54px)';
 
         async function _openEntryPreview(entry, kind) {
+            _cleanupEntry();
             const shell = document.createElement('div');
             shell.className = 'fp-zip-preview-shell';
 
@@ -1631,7 +1640,10 @@
             backBtn.type = 'button';
             backBtn.className = 'fp-header-btn fp-zip-back-btn';
             backBtn.textContent = `← ${_t(ctx, 'Back to archive')}`;
-            backBtn.addEventListener('click', () => _renderListing());
+            backBtn.addEventListener('click', () => {
+                _cleanupEntry();
+                _renderListing();
+            });
 
             const entryPathEl = document.createElement('span');
             entryPathEl.className = 'fp-zip-entry-title';
@@ -1654,6 +1666,7 @@
                 if (kind === 'image') {
                     const url = await zip.extractBlobUrl(entry, ctx, MAX_ENTRY_EXTRACT_BYTES);
                     if (ctx.isStale()) return;
+                    body.className = 'fp-zip-preview-body fp-zip-preview-body-img';
                     const stage = document.createElement('div');
                     stage.className = 'fp-img-stage';
                     const img = document.createElement('img');
@@ -1662,6 +1675,14 @@
                     img.alt = entry.path;
                     stage.appendChild(img);
                     body.replaceChildren(stage);
+                    if (typeof window.attachImageZoomPan === 'function') {
+                        const ctrl = window.attachImageZoomPan(stage, img, {
+                            keyboard: true,
+                            t: (k) => _t(ctx, k),
+                        });
+                        subBar.appendChild(ctrl.createControls({ variant: 'inline' }));
+                        entryCleanup = () => ctrl.destroy();
+                    }
                 } else {
                     if (entry.uncompressedSize > MAX_INLINE_TEXT_BYTES) {
                         const warn = document.createElement('div');
@@ -1897,13 +1918,14 @@
         dimBadge.className = 'fp-stats-badge fp-img-dims';
         dimBadge.textContent = ctx.ext.toUpperCase();
 
+        const actions = document.createElement('div');
+        actions.className = 'fp-img-bar-actions';
+
         const zoomHint = document.createElement('button');
         zoomHint.type = 'button';
         zoomHint.className = 'fp-header-btn fp-zoom-toggle';
         zoomHint.textContent = _t(ctx, 'Fit');
         zoomHint.setAttribute('aria-pressed', 'false');
-
-        bar.append(dimBadge, zoomHint);
 
         const stage = document.createElement('div');
         stage.className = 'fp-img-stage';
@@ -1914,17 +1936,64 @@
         img.src = primarySrc;
         img.alt = _baseName(ctx.path);
 
-        let zoomed = false;
-        function _toggleZoom() {
-            zoomed = !zoomed;
-            stage.classList.toggle('fp-img-stage-zoomed', zoomed);
-            img.classList.toggle('fp-preview-img-zoomed', zoomed);
-            zoomHint.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
-            zoomHint.textContent = zoomed ? '1:1' : _t(ctx, 'Fit');
+        function _syncZoomClass(isZoomed) {
+            img.classList.toggle('fp-preview-img-zoomed', isZoomed);
+            zoomHint.setAttribute('aria-pressed', isZoomed ? 'true' : 'false');
+            zoomHint.textContent = isZoomed ? '1:1' : _t(ctx, 'Fit');
         }
 
-        img.addEventListener('click', _toggleZoom);
-        zoomHint.addEventListener('click', _toggleZoom);
+        if (typeof window.attachImageZoomPan === 'function') {
+            const ctrl = window.attachImageZoomPan(stage, img, {
+                keyboard: true,
+                dblClickToggle: false,
+                t: (k) => _t(ctx, k),
+                onScaleChange: (scale) => {
+                    _syncZoomClass(scale > 1.01);
+                },
+            });
+            ctx.registerCleanup?.(() => ctrl.destroy());
+
+            function _toggleZoom(anchorEvent) {
+                if (ctrl.getState().scale > 1.01) {
+                    ctrl.reset({ animate: true });
+                } else {
+                    const baseW = img.offsetWidth || 0;
+                    const baseH = img.offsetHeight || 0;
+                    const natRatio = (baseW > 0 && baseH > 0 && img.naturalWidth && img.naturalHeight)
+                        ? Math.max(img.naturalWidth / baseW, img.naturalHeight / baseH)
+                        : 2;
+                    const targetScale = natRatio > 1.05 ? Math.min(8, natRatio) : 2;
+                    ctrl.setScale(targetScale, {
+                        clientX: anchorEvent ? anchorEvent.clientX : null,
+                        clientY: anchorEvent ? anchorEvent.clientY : null,
+                        animate: true,
+                    });
+                }
+            }
+
+            img.addEventListener('click', (e) => {
+                if (ctrl.consumeSuppressClick()) return;
+                _toggleZoom(e);
+            });
+            zoomHint.addEventListener('click', (e) => {
+                e.stopPropagation();
+                _toggleZoom(null);
+            });
+
+            actions.append(ctrl.createControls({ variant: 'inline' }), zoomHint);
+        } else {
+            let zoomed = false;
+            function _toggleZoomFallback() {
+                zoomed = !zoomed;
+                stage.classList.toggle('fp-img-stage-zoomed', zoomed);
+                _syncZoomClass(zoomed);
+            }
+            img.addEventListener('click', _toggleZoomFallback);
+            zoomHint.addEventListener('click', _toggleZoomFallback);
+            actions.append(zoomHint);
+        }
+
+        bar.append(dimBadge, actions);
 
         img.addEventListener('load', () => {
             if (img.naturalWidth && img.naturalHeight) {
@@ -1944,6 +2013,15 @@
         let showSource = Boolean(ctx.lineRange);
         let darkBg = true;
         let cachedSource = null;
+        let activeCleanup = null;
+
+        function _cleanupSvg() {
+            if (activeCleanup) {
+                try { activeCleanup(); } catch {}
+                activeCleanup = null;
+            }
+        }
+        ctx.registerCleanup?.(_cleanupSvg);
 
         async function _loadSourceText() {
             if (cachedSource !== null) return cachedSource;
@@ -1959,6 +2037,7 @@
         }
 
         async function _paint() {
+            _cleanupSvg();
             if (showSource) {
                 ctx.contentEl.textContent = _t(ctx, 'Loading…');
                 try {
@@ -1984,6 +2063,9 @@
             const badge = document.createElement('span');
             badge.className = 'fp-stats-badge';
             badge.textContent = 'SVG';
+
+            const actions = document.createElement('div');
+            actions.className = 'fp-img-bar-actions';
 
             const bgBtn = document.createElement('button');
             bgBtn.type = 'button';
@@ -2014,7 +2096,18 @@
                 }
             });
 
-            bar.append(badge, bgBtn);
+            if (typeof window.attachImageZoomPan === 'function') {
+                const ctrl = window.attachImageZoomPan(stage, img, {
+                    keyboard: true,
+                    t: (k) => _t(ctx, k),
+                });
+                activeCleanup = () => ctrl.destroy();
+                actions.append(ctrl.createControls({ variant: 'inline' }), bgBtn);
+            } else {
+                actions.append(bgBtn);
+            }
+
+            bar.append(badge, actions);
             stage.appendChild(img);
             shell.append(bar, stage);
             ctx.contentEl.replaceChildren(shell);
