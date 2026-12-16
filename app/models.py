@@ -656,7 +656,7 @@ MODEL_PROVIDERS: dict[str, str] = {}
 PROVIDER_METADATA: dict[str, ProviderMetadata] = {
     "antigravity": ProviderMetadata(
         id="antigravity", title="Antigravity", ui_provider="google-antigravity",
-        cache_ttl_seconds=0, cache_ttl_approximate=True,
+        cache_ttl_seconds=3300, cache_ttl_approximate=True,
         model_providers=("google-antigravity",),
     ),
     "claude": ProviderMetadata(

@@ -54,22 +54,28 @@ def _number(value: object) -> float | None:
 def _spend() -> dict:
     # turn_usage timestamps can be ISO 8601 with 'T' or SQLite UTC with a space.
     # Bound the indexed ts range first, then compare normalized instants.
-    query = """
-        SELECT model, scope, COUNT(*), TOTAL(cost_usd),
-               COUNT(*) FILTER (WHERE datetime(ts) >= datetime('now', '-24 hours')),
-               TOTAL(cost_usd) FILTER (WHERE datetime(ts) >= datetime('now', '-24 hours'))
-        FROM turn_usage
-        WHERE ts >= date('now', '-7 days') AND datetime(ts) >= datetime('now', '-7 days')
-          AND model LIKE 'hub-%'
-        GROUP BY model, scope
-    """
     day = {"turns": 0, "cost_usd": 0.0}
     week = day.copy()
     models, projects = {}, {}
     try:
         uri = Path(db.DB_PATH).absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-            rows = conn.execute(query).fetchall()
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(turn_usage)")}
+            # Hub subscription history may contain API-equivalent estimates.
+            # Older schemas without billing labels retain their recorded amounts.
+            billed = (
+                "CASE WHEN billing_mode IN ('free', 'subscription') THEN 0.0 ELSE cost_usd END"
+                if "billing_mode" in columns else "cost_usd"
+            )
+            rows = conn.execute(f"""
+                SELECT model, scope, COUNT(*), TOTAL({billed}),
+                       COUNT(*) FILTER (WHERE datetime(ts) >= datetime('now', '-24 hours')),
+                       TOTAL({billed}) FILTER (WHERE datetime(ts) >= datetime('now', '-24 hours'))
+                FROM turn_usage
+                WHERE ts >= date('now', '-7 days') AND datetime(ts) >= datetime('now', '-7 days')
+                  AND model LIKE 'hub-%'
+                GROUP BY model, scope
+            """).fetchall()
     except sqlite3.Error:
         rows = []
 

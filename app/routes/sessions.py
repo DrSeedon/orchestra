@@ -48,7 +48,7 @@ from app.events import MessageProvenance
 from app.models import (
     PersistentModeError, require_persistent_worker,
     ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS,
-    scope_gate_kwargs,
+    get_model_spec, scope_gate_kwargs,
 )
 from app.manager import LifecycleQuarantineError, SpawnConflict
 from app.quota_gate import QuotaGateError
@@ -989,9 +989,19 @@ async def get_session_context(name: str, scope: str):
     if not found:
         return empty_context()
     if not found.loaded:
-        return {"percentage": found._last_context.get("percentage", 0),
-                "total_tokens": found._last_context.get("total_tokens", 0),
-                "max_tokens": 200000}
+        context = found._last_context
+        max_tokens = context.get("max_tokens")
+        if type(max_tokens) is not int or max_tokens <= 0:
+            try:
+                max_tokens = get_model_spec(found.model).context_length
+            except ValueError:
+                max_tokens = 0
+        return {
+            "percentage": context.get("percentage", 0),
+            "total_tokens": context.get("total_tokens", 0),
+            "max_tokens": max_tokens,
+            **{key: context[key] for key in ("known", "cache_hit", "cache_hit_accuracy") if key in context},
+        }
     return await found.get_context()
 
 

@@ -6,6 +6,7 @@ AgentSession — the delta→total rewrite suggested by the audit is a deliberat
 non-goal (behavior-preserving refactor).
 """
 
+import math
 from typing import TYPE_CHECKING
 
 from app.usage_contract import (
@@ -39,7 +40,7 @@ class CostTracker:
         return True
 
     def apply_turn_result(
-        self, meta: dict, usage: TurnUsage | None = None,
+        self, meta: dict, usage: TurnUsage | None = None, *, estimated: bool = False,
     ) -> tuple[bool, str, int]:
         """Update session_id, costs, token totals from turn metadata."""
         s = self.s
@@ -57,7 +58,9 @@ class CostTracker:
         is_delta = bool(meta.get("cost_is_delta"))
         # Claude SDK reports cumulative session cost; CodexBackend normalizes its own
         # cumulative thread counters to a per-turn delta before emitting metadata.
-        if cost_unaccounted:
+        if meta.get("billing_mode") == "free":
+            s._turn_cost = 0.0
+        elif cost_unaccounted:
             # The provider did not report a complete amount. Keep the known cumulative
             # baseline in step without presenting an incomplete total as this turn's cost.
             s._turn_cost = 0.0
@@ -65,24 +68,18 @@ class CostTracker:
                 baseline = meta.get("cost_baseline_usd")
                 if isinstance(baseline, (int, float)) and not isinstance(baseline, bool):
                     s._last_cost = baseline
+                    s._last_cost_cached = baseline
         else:
             s._turn_cost = max(0, new_cost) if is_delta else max(0, new_cost - s._last_cost)
             s.cost_usd += s._turn_cost
             s._context_cost += s._turn_cost
             s._session_cost += s._turn_cost
-            s._last_cost = 0.0 if is_delta else new_cost
-        new_cost_cached = meta.get("cost_usd_cached", 0)
-        if cost_unaccounted:
-            if not is_delta:
-                baseline = meta.get("cost_baseline_usd")
-                if isinstance(baseline, (int, float)) and not isinstance(baseline, bool):
-                    s._last_cost_cached = baseline
-        elif is_delta:
-            s.cost_usd_cached += max(0, new_cost_cached)
-            s._last_cost_cached = 0.0
-        else:
-            s.cost_usd_cached += max(0, new_cost_cached - s._last_cost_cached)
-            s._last_cost_cached = new_cost_cached
+            new_cost_cached = meta.get("cost_usd_cached", 0)
+            s.cost_usd_cached += max(0, new_cost_cached if is_delta else new_cost_cached - s._last_cost_cached)
+            # Estimates have their own per-turn cost and do not establish provider totals.
+            if not estimated:
+                s._last_cost = 0.0 if is_delta else new_cost
+                s._last_cost_cached = 0.0 if is_delta else new_cost_cached
         s.total_turns += nt
         aggregate = usage.aggregate if usage is not None else None
         s.total_input_tokens += (
@@ -151,7 +148,25 @@ class CostTracker:
             known = False
             reason = context.reason
 
-        s._last_context["cache_hit"] = meta.get("cache_hit", 0)
+        normalized = meta.get("normalized_usage")
+        if not isinstance(normalized, dict):
+            normalized = usage.aggregate.derived() if usage is not None else {}
+        accuracy = normalized.get("accuracy", meta.get("accuracy", "reported"))
+        cache_hit = meta.get("cache_hit")
+        if type(cache_hit) not in (int, float) or not math.isfinite(cache_hit):
+            cache_hit = None
+            if accuracy != "unknown":
+                fraction = normalized.get("cache_read_fraction")
+                if type(fraction) in (int, float) and 0 <= fraction <= 1:
+                    cache_hit = round(fraction * 100, 2)
+                else:
+                    counts = (meta.get("input_tokens"), meta.get("cache_read"), meta.get("cache_create", 0))
+                    if all(type(count) is int and count >= 0 for count in counts) and sum(counts) > 0:
+                        cache_hit = round(100 * (counts[1] / sum(counts)), 2)
+        s._last_context["cache_hit"] = cache_hit
+        s._last_context["cache_hit_accuracy"] = (
+            "unknown" if cache_hit is None else "estimated" if accuracy == "estimated" else "reported"
+        )
         s._last_context["cache_read"] = meta.get("cache_read", 0)
         s._last_context["cache_create"] = meta.get("cache_create", 0)
         return known, reason

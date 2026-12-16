@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from app.db import run_write, turn_usage_add
 from app.harness_guards import CacheBustDetector
-from app.usage_contract import DeferredContext
+from app.usage_contract import AggregateUsage, DeferredContext, usage_for_runtime
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.session_state import AgentStatus, DeliveryDeferred
 
@@ -704,8 +704,66 @@ class TurnManager:
             meta.get("cost_unaccounted") is True
             or ("cost_usd" in meta and meta.get("cost_usd") is None)
         )
+        billing_mode = str(meta.get("billing_mode") or "subscription")
+        est_usage = meta.get("estimated_usage")
+        use_estimate = (
+            cost_unaccounted
+            and isinstance(est_usage, dict)
+            and meta.get("stop_reason") != "antigravity_cooldown"
+        )
+        turn_meta = meta
+        usage = event.usage
+        reported_payload = meta.get("normalized_usage")
+        normalized_payload = reported_payload
+        if use_estimate:
+            estimate = AggregateUsage.normalized(
+                input_tokens=est_usage.get("input_tokens"),
+                output_tokens=est_usage.get("output_tokens", 0),
+                cache_read_tokens=est_usage.get("cache_read_tokens"),
+                cache_create_tokens=est_usage.get("cache_create_tokens", 0),
+                accuracy="estimated",
+            )
+            normalized_payload = {**estimate.derived(), **(est_usage.get("normalized") or {})}
+            turn_meta = {
+                **meta,
+                "cost_usd": est_usage.get("cost_usd"),
+                "cost_usd_cached": 0.0,
+                "cost_is_delta": True,
+                "cost_unaccounted": False,
+                "input_tokens": estimate.input_tokens,
+                "output_tokens": estimate.output_tokens,
+                "cache_read": estimate.cache_read_tokens,
+                "cache_create": estimate.cache_create_tokens,
+                "cache_hit": None,
+                "normalized_usage": normalized_payload,
+            }
+            # The typed provider aggregate may be incomplete. Keep its current context below.
+            usage = None
+            cost_unaccounted = turn_meta["cost_usd"] is None
+        aggregate = usage.aggregate if usage is not None else None
+        if billing_mode == "free":
+            cost_unaccounted = False
+            api_equivalent = meta.get("api_equivalent_usd")
+            if api_equivalent is None and isinstance(reported_payload, dict):
+                api_equivalent = reported_payload.get("api_equivalent_usd")
+            if api_equivalent is None and normalized_payload is not None:
+                api_equivalent = normalized_payload.get("api_equivalent_usd")
+            if api_equivalent is None and use_estimate:
+                api_equivalent = est_usage.get("api_equivalent_usd")
+                if api_equivalent is None:
+                    api_equivalent = est_usage.get("cost_usd")
+            if api_equivalent is not None:
+                if normalized_payload is None:
+                    normalized_payload = (aggregate or usage_for_runtime(
+                        s.backend_type,
+                        input_tokens=turn_meta.get("input_tokens", 0),
+                        output_tokens=turn_meta.get("output_tokens", 0),
+                        cache_read_tokens=turn_meta.get("cache_read", 0),
+                        cache_create_tokens=turn_meta.get("cache_create", 0),
+                    )).derived()
+                normalized_payload = {**normalized_payload, "api_equivalent_usd": api_equivalent}
         s._turn_start = 0
-        ok, sr, nt = s._cost.apply_turn_result(meta, event.usage)
+        ok, sr, nt = s._cost.apply_turn_result(turn_meta, usage, estimated=use_estimate)
         _kesha_summary = str(meta.get("assistant_text") or getattr(s, "_last_text_output", "") or "")
         s._spawn_bg(_push_kesha_inbox_if_subscribed(
             s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
@@ -735,25 +793,10 @@ class TurnManager:
                     "terminal_quota": quota_snapshot["state"],
                 },
             )
-        est_usage = meta.get("estimated_usage") if (cost_unaccounted and isinstance(meta.get("estimated_usage"), dict)) else None
         if event_id:
-            cost_fields = {"cost_usd": s._turn_cost}
-            in_tok = meta.get("input_tokens", 0)
-            out_tok = meta.get("output_tokens", 0)
-            cache_read_tok = meta.get("cache_read", 0)
-            cache_create_tok = meta.get("cache_create", 0)
-            normalized_payload = meta.get("normalized_usage")
-            if est_usage is not None and sr != "antigravity_cooldown":
-                cost_fields = {"cost_usd": est_usage.get("cost_usd"), "cost_unaccounted": False}
-                in_tok = est_usage.get("input_tokens", 0)
-                out_tok = est_usage.get("output_tokens", 0)
-                cache_read_tok = est_usage.get("cache_read_tokens", 0)
-                cache_create_tok = est_usage.get("cache_create_tokens", 0)
-                normalized_payload = est_usage.get("normalized")
-            elif cost_unaccounted:
-                cost_fields = {"cost_usd": None, "cost_unaccounted": True}
             baseline_fields = {}
-            if not meta.get("cost_is_delta") and meta.get("session_id"):
+            if (billing_mode != "free" and not use_estimate
+                    and not meta.get("cost_is_delta") and meta.get("session_id")):
                 baseline_fields = {
                     "native_session_id": str(meta["session_id"]),
                     "provider_cost_usd": meta.get("cost_usd"),
@@ -767,15 +810,16 @@ class TurnManager:
                 task_id=s.task_id,
                 runtime=s.backend_type,
                 model=s.model,
-                billing_mode=str(meta.get("billing_mode") or "subscription"),
+                billing_mode=billing_mode,
                 codex_speed=meta.get("codex_speed"),
                 ok=ok,
                 stop_reason=sr,
-                **cost_fields,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                cache_read_tokens=cache_read_tok,
-                cache_create_tokens=cache_create_tok,
+                cost_usd=None if cost_unaccounted else s._turn_cost,
+                cost_unaccounted=cost_unaccounted,
+                input_tokens=aggregate.input_tokens if aggregate else turn_meta.get("input_tokens", 0),
+                output_tokens=aggregate.output_tokens if aggregate else turn_meta.get("output_tokens", 0),
+                cache_read_tokens=aggregate.cache_read_tokens if aggregate else turn_meta.get("cache_read", 0),
+                cache_create_tokens=aggregate.cache_create_tokens if aggregate else turn_meta.get("cache_create", 0),
                 turn_duration_ms=meta.get("turn_duration_ms"),
                 api_duration_ms=meta.get("api_duration_ms"),
                 reasoning_tokens=meta.get("reasoning_tokens"),
@@ -792,7 +836,7 @@ class TurnManager:
                 **quota_snapshot["state"],
             )
         context_known, context_reason = s._cost.update_context_from_turn(
-            meta, event.usage,
+            turn_meta, event.usage,
         )
         if context_reason:
             s._log(
