@@ -792,9 +792,15 @@ def _compute_accounting(state, result, *, reported=None):
     """Report deltas for this native step. A resumed unknown baseline stays unknown."""
     sid, owner = state.session_id, state.owner
     from app.backend_antigravity import (
-        _acp_counter_delta, _acp_reasoning_tokens, _acp_usage_snapshot, _estimated_reasoning_tokens,
-        estimate_antigravity_turn_usage,
+        ANTIGRAVITY_CACHE_TTL_SEC, _acp_counter_delta, _acp_reasoning_tokens, _acp_usage_snapshot,
+        _estimated_reasoning_tokens, estimate_antigravity_turn_usage,
     )
+
+    now_ts = time.time()
+    last_turn_map = getattr(owner, "session_last_turn_at", None)
+    last_turn_at = getattr(state, "last_turn_at", None)
+    if last_turn_at is None and sid and isinstance(last_turn_map, dict):
+        last_turn_at = last_turn_map.get(sid)
 
     usage = _acp_usage_snapshot(result, state.reported_usage) or {}
     values = {key: value for key in ("input_tokens", "output_tokens", "cache_read_tokens")
@@ -829,8 +835,8 @@ def _compute_accounting(state, result, *, reported=None):
             tool_calls=int(getattr(state, "turn_tool_calls", 0) or 0),
             output_chars=int(getattr(state, "turn_output_chars", 0) or 0),
             thinking_chars=thinking_chars,
-            last_turn_at=getattr(state, "last_turn_at", None),
-            now=time.time(),
+            last_turn_at=last_turn_at,
+            now=now_ts,
         )
         if est is not None:
             accounting.setdefault("input_tokens", est["input_tokens"])
@@ -840,7 +846,19 @@ def _compute_accounting(state, result, *, reported=None):
             accounting["accuracy"] = est["accuracy"]
             accounting["context_tokens"] = est["context_tokens"]
             accounting["warm_cache"] = est["warm"]
-    state.last_turn_at = time.time()
+    state.last_turn_at = now_ts
+    if sid and owner is not None:
+        if last_turn_map is None:
+            try:
+                owner.session_last_turn_at = last_turn_map = {}
+            except (AttributeError, TypeError):
+                pass
+        if isinstance(last_turn_map, dict):
+            last_turn_map[sid] = now_ts
+            if len(last_turn_map) > 256:
+                for cached_sid, ts in list(last_turn_map.items()):
+                    if cached_sid != sid and (ts is None or now_ts - float(ts) >= ANTIGRAVITY_CACHE_TTL_SEC):
+                        del last_turn_map[cached_sid]
     return accounting
 
 
@@ -1914,6 +1932,9 @@ class Connection:
                     if self.version == 2:
                         owner.usage_totals[sid].update(duration_seconds=0, num_turns=0)
                     owner.cost_totals[sid] = 0.0
+                    last_turn_map = getattr(owner, "session_last_turn_at", None)
+                    if isinstance(last_turn_map, dict):
+                        last_turn_map.pop(sid, None)
                 else:
                     if (owner.capabilities.get("sessionCapabilities") or {}).get("resume") is None:
                         raise AcpSessionError("uncertain_session")

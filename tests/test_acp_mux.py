@@ -2,11 +2,14 @@ import asyncio
 import base64
 import json
 import stat
+from collections import namedtuple
+from types import SimpleNamespace
 
 import pytest
 
 from app import acp_mux, antigravity_acp, db
 from app.antigravity_acp import AcpProfile
+from app.backend_antigravity import ANTIGRAVITY_CACHE_TTL_SEC
 from app.native_requests import bind_session
 
 
@@ -71,11 +74,13 @@ async def test_mux_audio_shared_slot_updates_cancel_and_reconnect(home, monkeypa
         calls.append(method)
         sid = "kesha-native"
         if method == "session/new":
+            owner.session_last_turn_at[sid] = 1.0
             return {"sessionId": sid, "models": {
                 "currentModelId": "gemini-4-neon-high",
                 "availableModels": [{"modelId": "gemini-4-neon-high"}],
             }}
         if method == "session/prompt":
+            assert sid not in owner.session_last_turn_at
             assert owner.turn_semaphore._value == owner.max_concurrent_turns - 1
             assert params["prompt"][-1]["mimeType"] == "audio/ogg"
             kwargs["on_written"]()
@@ -246,7 +251,6 @@ async def test_mux_reports_quota_window_before_reserving_turn(home, monkeypatch,
 
 @pytest.mark.asyncio
 async def test_disconnect_during_drain_cancels_after_submission(home, monkeypatch):
-    from types import SimpleNamespace
     from app.antigravity_acp import AcpSessionError
 
     owner = AcpProfile(home)
@@ -360,3 +364,66 @@ async def test_mux_reasoning_reset_does_not_repeat_primary_tokens_or_cost(home):
         "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
         "reasoning_tokens": 3, "cost_usd": 0,
     }
+
+
+def estimation_connection(home, owner, sid):
+    conn = acp_mux.Connection(home, None)
+    conn.owner, conn.session_id = owner, sid
+    conn.turn_context_used = 10_000
+    return conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sid,elapsed,release,warm", [
+    pytest.param("native", 30, False, True, id="warm-reconnect"),
+    pytest.param("native", ANTIGRAVITY_CACHE_TTL_SEC + 100, False, False, id="expired"),
+    pytest.param("other", 10, False, False, id="different-session"),
+    pytest.param("native", 310, True, True, id="released"),
+])
+async def test_mux_v1_reconnect_cache_estimate(home, monkeypatch, sid, elapsed, release, warm):
+    now_ts = 10_000.0
+    monkeypatch.setattr(acp_mux, "time", SimpleNamespace(time=lambda: now_ts))
+    owner = AcpProfile(home)
+    owner.sessions.add("native")
+    first = estimation_connection(home, owner, "native").account({})
+    assert first["warm_cache"] is False
+    assert first["input_tokens"] == first["context_tokens"] == 10_000
+
+    now_ts += elapsed
+    if release:
+        await owner.release_session("native")
+        assert "native" not in owner.sessions
+    reconnected = estimation_connection(home, owner, sid)
+    assert reconnected.version == 1 and reconnected.last_turn_at is None
+    second = reconnected.account({})
+    assert second["warm_cache"] is warm
+    assert second["input_tokens"] == (0 if warm else first["input_tokens"])
+    if warm:
+        assert second["cost_usd"] < first["cost_usd"]
+
+
+@pytest.mark.parametrize("owner_type", [
+    pytest.param(SimpleNamespace, id="writable"),
+    pytest.param(namedtuple("ReadOnlyOwner", "usage_totals cost_totals"), id="read-only"),
+])
+def test_mux_estimates_with_owner_stub(home, owner_type):
+    owner = owner_type(usage_totals={}, cost_totals={})
+    conn = estimation_connection(home, owner, "native")
+    assert conn.account({})["warm_cache"] is False
+    if owner_type is SimpleNamespace:
+        assert owner.session_last_turn_at == {"native": conn.last_turn_at}
+
+
+@pytest.mark.asyncio
+async def test_mux_cache_write_prunes_expired_sessions(home, monkeypatch):
+    now_ts = 10_000.0
+    monkeypatch.setattr(acp_mux, "time", SimpleNamespace(time=lambda: now_ts))
+    owner = AcpProfile(home)
+    owner.session_last_turn_at = dict.fromkeys(
+        (f"expired-{i}" for i in range(255)), now_ts - ANTIGRAVITY_CACHE_TTL_SEC,
+    )
+    owner.session_last_turn_at.update(missing=None, recent=now_ts - 30)
+
+    estimation_connection(home, owner, "native").account({})
+
+    assert owner.session_last_turn_at == {"recent": now_ts - 30, "native": now_ts}

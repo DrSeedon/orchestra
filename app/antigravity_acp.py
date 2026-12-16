@@ -301,6 +301,8 @@ class AcpProfile:
         self.model_states = {}
         self.cost_totals = {}
         self.usage_totals = {}
+        # Remote cache estimates survive local session and transport cleanup.
+        self.session_last_turn_at = {}
         self.capabilities = {}
         self.failure = ""
 
