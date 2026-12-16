@@ -7,6 +7,7 @@ import pytest
 from app import db
 from app.antigravity_acp import ensure_interactive_input
 from app.events import MessageProvenance
+from app.quota_gate import get_worker_admission as real_get_worker_admission
 from tests.test_antigravity_acp import stand,USER,turn,end
 from tests.test_antigravity_acp_r2 import real_session,send_and_finish
 from tests.test_antigravity_acp_submission import http_stand
@@ -120,10 +121,8 @@ async def test_hydrogen_orchestrator_exempt_and_codex_child_uses_cached_admissio
     assert models.backend_for_model('antigravity/gemini-4-hydrogen-medium')=='antigravity'
     assert not quota_gate.session_requires_quota('antigravity',is_orchestrator=True)
     loader=AsyncMock(return_value={'providers':{},'observed_at_by_provider':{}})
-    # conftest's default quota mock is not the contract under test.
-    import importlib
-    real=importlib.reload(quota_gate).get_worker_admission
-    decision=await real('gpt-6-luna',observation_loader=loader)
+    # The collection-time import retains the admission function before fixture setup.
+    decision=await real_get_worker_admission('gpt-6-luna',observation_loader=loader)
     quota_gate.require_worker_admission(decision)  # Fresh unknown observation is normal admission, not invented capacity.
     loader.assert_awaited_once()
 
