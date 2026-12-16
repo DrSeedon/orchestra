@@ -4010,6 +4010,72 @@ a.sf-file-name-link:focus-visible {
 #mobile-quotas { display: contents; }
 .mobile-only, .mobile-panel-head, .mobile-close, #mobile-info-backdrop { display: none; }
 
+/* V-1549: keep desktop composer action buttons in a compact top bar above #chat-input
+   so bottom-popping OS docks/taskbars (~56-64 px) never overlap them. */
+#chat-input { min-height: 40px; }
+
+@media (min-width: 769px) {
+    .chat-composer .composer-row {
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 8px;
+    }
+    .chat-composer #voice-controls {
+        order: 1;
+        align-self: center;
+        min-height: 34px;
+        min-width: 0;
+        flex: 0 1 auto;
+    }
+    .chat-composer #voice-btn {
+        width: 34px;
+        height: 34px;
+        flex: 0 0 34px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+    }
+    .chat-composer #voice-btn .voice-icon {
+        font-size: 15px;
+        line-height: 1;
+    }
+    .chat-composer .composer-actions {
+        order: 2;
+        margin-left: auto;
+        flex-direction: row;
+        align-items: center;
+        align-self: center;
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+        gap: 6px;
+    }
+    .chat-composer .composer-actions > div {
+        display: flex;
+        align-items: center;
+        flex-wrap: nowrap;
+        gap: 6px;
+    }
+    .chat-composer .composer-actions button {
+        min-height: 32px;
+        padding: 5px 12px;
+        font-size: 13px;
+        line-height: 1.2;
+        white-space: nowrap;
+    }
+    .chat-composer .composer-actions button:not(.hidden) {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .chat-composer #chat-input {
+        order: 3;
+        flex: 1 0 100%;
+        width: 100%;
+        min-height: 64px;
+    }
+}
+
 @media (min-width: 1025px) and (max-width: 1199px) {
     .orch-sidebar { position: fixed; z-index: 65; inset: 34px auto 0 0; box-shadow: 14px 0 28px rgba(0,0,0,.4); }
 }
@@ -4024,9 +4090,11 @@ a.sf-file-name-link:focus-visible {
     .chat-column { container-type: inline-size; }
     @container (max-width: 500px) {
         .chat-composer .composer-row { flex-wrap: wrap; }
-        .chat-composer #chat-input { flex-basis: 100%; }
-        .chat-composer .composer-actions { margin-left: auto; }
+        .chat-composer #voice-controls { order: 1; }
+        .chat-composer .composer-actions { order: 2; margin-left: auto; }
         .chat-composer .composer-actions button { padding-inline: 6px; font-size: 12px; }
+        .chat-composer .voice-recording { min-width: 0; }
+        .chat-composer #chat-input { order: 3; flex: 1 0 100%; width: 100%; min-height: 64px; }
     }
 }
 
