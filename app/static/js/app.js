@@ -4248,6 +4248,7 @@ function _markUnreadTurns(previous, current) {
     let unreadDirty = false;
     let seenDirty = false;
     for (const fresh of current) {
+        if (!fresh || fresh.parent_name) continue;
         const old = previous.find(o => o.name === fresh.name && o.scope === fresh.scope);
         if (fresh.scope === currentScope) {
             if ($('#chat')?.inert) continue;
@@ -6811,9 +6812,15 @@ function formatContext(ctx) {
     const max = ctx.max_tokens || 0;
     const totalK = total > 1000 ? `${(total/1000).toFixed(0)}k` : total;
     const maxK = max > 1000 ? `${(max/1000).toFixed(0)}k` : max;
-    let s = `${pct}% (${totalK}/${maxK})`;
-    if (ctx.cache_hit !== undefined) s += ` · ${T('cache')} ${Number(ctx.cache_hit).toFixed(2)}%`;
-    return s;
+    const usage = `${pct}% (${totalK}/${maxK})`;
+    if (ctx.cache_hit === null || ctx.cache_hit_accuracy === 'unknown') {
+        return `${usage} · ${T('cache')} —`;
+    }
+    if (!Number.isFinite(ctx.cache_hit)) return usage;
+    if (ctx.cache_hit_accuracy === 'estimated') {
+        return `${usage} · ${T('cache')} ≈${Math.round(ctx.cache_hit)}% ${T('est')}`;
+    }
+    return `${usage} · ${T('cache')} ${ctx.cache_hit.toFixed(2)}%`;
 }
 
 async function _fetchAgentContextNow(name, scope) {
@@ -7496,7 +7503,8 @@ async function refreshSessions(opts = {}) {
         // канале 15–80 КБ/с. Метка, опоздавшая на десяток секунд, никому не мешает.
         if (Date.now() - _orchFreshAt >= _ORCH_REFRESH_MS) try {
             _orchFreshAt = Date.now();
-            const freshOrchs = await api('/api/orchestrators', { signal });
+            const allFreshOrchs = await api('/api/orchestrators', { signal });
+            const freshOrchs = allFreshOrchs.filter(o => !o.parent_name);
             _markUnreadTurns(orchData, freshOrchs);
             for (const fo of freshOrchs) {
                 _noteChatSession(fo.scope, fo.name, fo.id);

@@ -4737,6 +4737,21 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload,
     }
     const statusInsertOpts = liveStatus ? { live: true } : null;
 
+    const reset = payload?.context_reset;
+    if (reset?.detected || reset?.kind === 'hidden_autocompact' || payload?.kind === 'hidden_autocompact'
+        || /^🗜\uFE0F?\s*Antigravity\b/i.test(content || '')) {
+        const [prev, next] = Number.isFinite(reset?.prev_pct) && Number.isFinite(reset?.new_pct)
+            ? [reset.prev_pct, reset.new_pct]
+            : (content || '').match(/(\d+(?:\.\d+)?)%\s*→\s*(\d+(?:\.\d+)?)%/)?.slice(1) || [];
+        const badge = document.createElement('div');
+        badge.className = 'chat-hidden-compact-banner';
+        badge.textContent = prev !== undefined
+            ? `🗜 ${T('Antigravity compacted context: {prev}% → {next}%', { prev, next })}`
+            : (content || `🗜 ${T('Antigravity compacted context')}`);
+        _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat, statusInsertOpts);
+        return true;
+    }
+
     if (/^grok mcp ready\b/i.test(content || '')) {
         const badge = document.createElement('div');
         badge.className = 'text-center text-xs py-1 text-emerald-400 italic';

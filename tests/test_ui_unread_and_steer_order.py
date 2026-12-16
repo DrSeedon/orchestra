@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 from playwright.sync_api import Browser, Page, expect
 
 import tests.test_frontend as tf
@@ -277,6 +278,172 @@ def _base_logs() -> dict[tuple[str, str], list[dict]]:
             }
         ],
     }
+
+
+@pytest.mark.parametrize("entry_point", ["marker", "poll"])
+def test_sub_orchestrator_activity_never_changes_parent_unread_state(
+    dashboard_browser: Browser, entry_point: str,
+):
+    orchestrators = _base_orchs()[:2]
+    parent = orchestrators[0]
+    scope = parent["scope"]
+    sessions = _base_sessions()
+    logs = _base_logs()
+    logs[(scope, "parent-orch")] = logs.pop((scope, parent["name"]))
+    parent["name"] = sessions[scope][0]["name"] = "parent-orch"
+    sub = {
+        **parent,
+        "id": "sess-sub",
+        "name": "sub-orch",
+        "parent_name": "parent-orch",
+        "last_assistant_log_id": 900,
+        "last_log_id": 901,
+        "last_turn_ts": "2026-12-14T10:30:00Z",
+        "total_turns": 20,
+    }
+    page, state, console_errors, page_errors = _open_v1520_harness(
+        dashboard_browser, orchestrators=orchestrators, sessions_by_scope=sessions, logs_by_key=logs,
+    )
+    try:
+        expect(page.locator("#chat")).to_contain_text("Alpha looks clean.")
+        parent_tab = page.locator('#orch-tabs .orch-tab[data-orch-name="parent-orch"]')
+        page.locator('#orch-tabs .orch-tab[data-orch-name="beta-orch"]').click()
+        expect(page.locator("#chat")).to_contain_text("Beta ready.")
+        if entry_point == "poll":
+            state["orchestrators"] = [*orchestrators, sub]
+            page.evaluate("""() => {
+                const markUnreadTurns = _markUnreadTurns;
+                window.polledOrchNames = [];
+                _markUnreadTurns = (previous, current) => {
+                    window.polledOrchNames.push(current.map(o => o.name));
+                    markUnreadTurns(previous, current);
+                };
+            }""")
+
+        for selected in (False, True):
+            if selected:
+                parent_tab.click()
+                expect(page.locator("#chat")).to_contain_text("Alpha looks clean.")
+            page.wait_for_function("() => !document.querySelector('#chat').inert")
+            result = page.evaluate("""async ({entryPoint, sub}) => {
+                const {scope} = sub;
+                if (entryPoint === 'poll') {
+                    _orchFreshAt = 0;
+                    await refreshSessions({force: true});
+                } else {
+                    _markUnreadTurns(orchData, [sub]);
+                }
+                const seen = _loadSeenActivity()[scope];
+                return {
+                    active: currentScope === scope,
+                    unread: _unreadTabs.has(scope),
+                    seen: [seen.lastAssistantLogId, seen.lastLogId, seen.lastTurnTs, seen.totalTurns],
+                    polled: window.polledOrchNames?.at(-1) ?? null,
+                };
+            }""", {"entryPoint": entry_point, "sub": sub})
+            assert result == {
+                "active": selected,
+                "unread": False,
+                "seen": [parent[key] for key in (
+                    "last_assistant_log_id", "last_log_id", "last_turn_ts", "total_turns",
+                )],
+                "polled": ["parent-orch", "beta-orch"] if entry_point == "poll" else None,
+            }
+            expect(parent_tab).to_have_attribute("data-unread", "0")
+        assert console_errors == [], console_errors
+        assert page_errors == [], page_errors
+    finally:
+        state["context"].close()
+
+
+def test_formatContext_distinguishes_omitted_unknown_estimated_and_reported_cache(
+    dashboard_browser: Browser,
+):
+    page, state, _, _ = _open_v1520_harness(
+        dashboard_browser, orchestrators=_base_orchs(), sessions_by_scope=_base_sessions(),
+        logs_by_key=_base_logs(), lang="en",
+    )
+    try:
+        assert page.evaluate("""() => {
+            const usage = { percentage: 1, total_tokens: 1200, max_tokens: 100000 };
+            return [
+                {},
+                { cache_hit: null, cache_hit_accuracy: 'unknown' },
+                { cache_hit_accuracy: 'unknown' },
+                { cache_hit: 84.6, cache_hit_accuracy: 'estimated' },
+                { cache_hit: 92.34, cache_hit_accuracy: 'reported' },
+                { cache_hit: 0 },
+                { cache_hit: Infinity },
+            ].map(cache => formatContext({ ...usage, ...cache }));
+        }""") == [
+            "1% (1k/100k)",
+            "1% (1k/100k) · cache —",
+            "1% (1k/100k) · cache —",
+            "1% (1k/100k) · cache ≈85% est",
+            "1% (1k/100k) · cache 92.34%",
+            "1% (1k/100k) · cache 0.00%",
+            "1% (1k/100k)",
+        ]
+    finally:
+        state["context"].close()
+
+
+@pytest.mark.parametrize("lang,label", [
+    ("ru", "Antigravity сжал контекст"),
+    ("en", "Antigravity compacted context"),
+])
+def test_hidden_compact_status_renders_localized_badge_without_unread(
+    dashboard_browser: Browser, lang: str, label: str,
+):
+    orchestrators = _base_orchs()
+    parent = orchestrators[0]
+    logs = _base_logs()
+    reset = {"detected": True, "kind": "hidden_autocompact", "prev_pct": 62, "new_pct": 18}
+    history_text = "Antigravity compacted context" if lang == "ru" else "Antigravity сжал контекст"
+    status = {
+        "id": 109,
+        "type": "status",
+        "session_id": "sess-alpha",
+        "ts": "2026-12-14T10:01:00Z",
+        "content": f"🗜 {history_text}: 62% → 18%",
+        "origin": "platform",
+        "origin_detail": {"subtype": "hidden_autocompact", "senders": ["Antigravity"], "ref": json.dumps(reset)},
+    }
+    logs[(parent["scope"], parent["name"])].append(status)
+    parent["last_log_id"] = status["id"]
+    page, state, console_errors, page_errors = _open_v1520_harness(
+        dashboard_browser, orchestrators=orchestrators, sessions_by_scope=_base_sessions(),
+        logs_by_key=logs, lang=lang,
+    )
+    try:
+        badges = page.locator("#chat .chat-hidden-compact-banner")
+        expect(badges).to_have_count(1)
+        expect(badges.first).to_contain_text(f"🗜 {label}: 62% → 18%")
+        expect(badges.first).to_have_css("border-top-left-radius", "999px")
+
+        page.wait_for_function("() => window.__sseSources.some(source => !source._closed && source.onmessage)")
+        page.evaluate("""() => {
+            const status = { session_id: 'sess-alpha', type: 'status', ts: '2026-12-14T10:02:00Z' };
+            window.__emitSse({ ...status, id: 110, content: 'Context reduced',
+                context_reset: { detected: true, prev_pct: 53.6, new_pct: 0 } });
+            window.__emitSse({ ...status, id: 111, content: 'Context size unavailable',
+                kind: 'hidden_autocompact' });
+        }""")
+        expect(badges).to_have_count(3)
+        expect(badges.nth(1)).to_contain_text(f"🗜 {label}: 53.6% → 0%")
+        expect(badges.nth(2)).to_contain_text("Context size unavailable")
+
+        page.locator('#orch-tabs .orch-tab[data-orch-name="beta-orch"]').click()
+        expect(page.locator("#chat")).to_contain_text("Beta ready.")
+        state["orchestrators"] = [
+            {**parent, "last_log_id": 112, "last_turn_ts": "2026-12-14T10:03:00Z"}, *orchestrators[1:],
+        ]
+        page.evaluate("() => { _orchFreshAt = 0; return refreshSessions({force: true}); }")
+        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="alpha-orch"]')).to_have_attribute("data-unread", "0")
+        assert console_errors == [], console_errors
+        assert page_errors == [], page_errors
+    finally:
+        state["context"].close()
 
 
 def test_bug1_trailing_service_logs_and_higher_last_log_id_never_mark_unread_on_switch(

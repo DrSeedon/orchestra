@@ -327,6 +327,21 @@ html[data-theme^="winter"] .chat-unread-divider::after {
 }
 .chat-user { background: rgba(99, 102, 241, 0.15); border-left: 3px solid var(--accent); }
 .chat-bot { border-left: 3px solid rgba(99,102,241,0.1); }
+.chat-hidden-compact-banner {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  padding: 4px 12px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 999px;
+  background: rgba(120, 53, 15, 0.28);
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
 .paste-preview-image {
   display: block;
   flex: 0 0 64px;

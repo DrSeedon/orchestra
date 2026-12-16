@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** parent tabs lighting up on sub-orchestrator activity and unknown cache hits
+  appearing as zero. Estimated cache hits are labeled, and Antigravity auto-compaction
+  appears as a localized chat badge (V-1546).
 - **Fixed** sidebar orchestrator tabs falsely turning unread (bright white/bold) on
   service/background events (`tool`, `tool_result`, `thinking`, `status`, `turn_end`)
   or trailing server `last_log_id` without a genuinely new visible assistant reply, and
