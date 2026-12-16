@@ -99,13 +99,14 @@ class ChangeScopeRequest(BaseModel):
 
 @router.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
-    from app import tg_read_sync
+    from app import tg_read_registry, tg_read_sync
 
     return templates.TemplateResponse(request, "dashboard.html", {
         "currency_symbol": os.getenv("CURRENCY_SYMBOL", "₽"),
         "hide_thinking": not is_owner_mode(),
         "is_auth_enabled": is_auth_enabled(),
         "is_owner_mode": is_owner_mode(),
+        "tg_read_poll_enabled": tg_read_registry.poll_enabled() and is_auth_enabled() and is_owner_mode(),
         "tg_read_sync_enabled": tg_read_sync.enabled() and is_auth_enabled() and is_owner_mode(),
         "client_name": os.getenv("CLIENT_NAME", "Client"),
     # Кешировать HTML нельзя: в нём лежат версии статики, устареет он — версии
@@ -4503,7 +4504,8 @@ async def antigravity_mcp_turn(request: Request):
 
 
 @router.get("/api/orchestrators")
-async def list_orchestrators():
+async def list_orchestrators(request: Request = None, response: Response = None):
+    from app import tg_read_poll
     from app.prompting import is_orchestrator_role
     from app.db import get_last_assistant_log_map, get_last_turn_map
     from app.limit_wake import safe_limit_wake_marks
@@ -4524,9 +4526,14 @@ async def list_orchestrators():
         turn_map = get_last_turn_map()
         reply_map = get_last_assistant_log_map(all_ids)
         marks = safe_limit_wake_marks()
-        return db_orchs, turn_map, reply_map, marks
+        inbox, pending = tg_read_poll.dashboard_state(request, active + db_orchs, reply_map)
+        return db_orchs, turn_map, reply_map, marks, inbox, pending
 
-    db_orchs, turn_map, reply_map, marks = await asyncio.to_thread(_load_orchestrator_db_state)
+    db_orchs, turn_map, reply_map, marks, inbox, pending = await asyncio.to_thread(_load_orchestrator_db_state)
+    if response is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+    if pending:
+        tg_read_poll.request_poll(pending)
     result = active + db_orchs
     for o in result:
         if o.get("id") in marks:
@@ -4543,6 +4550,7 @@ async def list_orchestrators():
         if not o.get("last_turn_ts"):
             o["last_turn_ts"] = turn_map.get(o["id"])
         o["last_assistant_log_id"] = reply_map.get(o["id"])
+        o["tg_read_log_id"] = inbox.get(o["id"], 0)
         o.update(cache_policy_for_runtime(runtime_for_record(o)))
     return result
 

@@ -938,3 +938,41 @@ CREATE TABLE IF NOT EXISTS tg_read_progress (
  first_log_id INTEGER NOT NULL, through_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
  PRIMARY KEY(session_id, chat_id, topic_id, message_id)
 );
+
+-- Inbox evidence is independent of outbound marks and their covered flag.
+CREATE TABLE IF NOT EXISTS tg_read_inbox (
+ session_id TEXT NOT NULL, chat_id INTEGER NOT NULL, topic_id INTEGER NOT NULL,
+ checked_id INTEGER NOT NULL, tg_read_log_id INTEGER NOT NULL DEFAULT 0,
+ read_inbox_max_id INTEGER NOT NULL DEFAULT 0, top_message INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(session_id, chat_id, topic_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tg_read_inbox_log
+ ON tg_read_deliveries(session_id, chat_id, topic_id, ack_id);
+CREATE INDEX IF NOT EXISTS idx_tg_read_unbound
+ ON tg_read_deliveries(chat_id, topic_id) WHERE ack_id=0;
+CREATE INDEX IF NOT EXISTS idx_tg_read_retry ON tg_read_state(retry_not_before);
+CREATE TABLE IF NOT EXISTS tg_read_poll_clock (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), next_at REAL NOT NULL
+);
+
+-- Late groups, replays and old futures invalidate proof for the next advance.
+-- A previously published dashboard cursor never moves backwards.
+CREATE TRIGGER IF NOT EXISTS tg_read_inbox_late_insert AFTER INSERT ON tg_read_deliveries
+ WHEN NEW.ack_id>0
+ BEGIN
+ UPDATE tg_read_inbox SET checked_id=NEW.ack_id-1
+ WHERE session_id=NEW.session_id AND chat_id=NEW.chat_id AND topic_id=NEW.topic_id
+ AND checked_id>=NEW.ack_id;
+ END;
+CREATE TRIGGER IF NOT EXISTS tg_read_inbox_late_update
+ AFTER UPDATE OF ack_id, complete, last_msg_id ON tg_read_deliveries
+ WHEN NEW.ack_id>0
+ BEGIN
+ UPDATE tg_read_inbox SET checked_id=NEW.ack_id-1
+ WHERE session_id=NEW.session_id AND chat_id=NEW.chat_id AND topic_id=NEW.topic_id
+ AND checked_id>=NEW.ack_id;
+ END;
+
+CREATE INDEX IF NOT EXISTS idx_tg_read_answer
+ ON tg_read_deliveries(session_id, chat_id, topic_id, ack_id)
+ WHERE log_id=ack_id AND source='log:'||log_id AND complete=1 AND first_msg_id>0;

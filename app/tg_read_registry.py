@@ -1,4 +1,4 @@
-"""Local evidence for web -> Telegram reads. Never performs a Telegram request."""
+"""Local delivery evidence for dashboard and Telegram reads. Never performs a Telegram request."""
 from __future__ import annotations
 
 import asyncio
@@ -24,8 +24,12 @@ def _positive(value):
     return type(value) is int and 0 < value <= _MAX_ID
 
 
+def poll_enabled() -> bool:
+    return bool(os.getenv("ORCHESTRA_TG_READ_POLL_CMD", "").strip())
+
+
 def configured() -> bool:
-    return bool(os.getenv("ORCHESTRA_TG_READ_SYNC_CMD", "").strip())
+    return poll_enabled() or bool(os.getenv("ORCHESTRA_TG_READ_SYNC_CMD", "").strip())
 
 
 def eligible_topic(chat_id: int, topic_id: int) -> bool:
@@ -69,9 +73,11 @@ def read_state(chat_id: int, topic_id: int) -> tuple[int, float]:
         return (row[0], row[1]) if row else (0, 0.0)
 
 
-def global_retry_not_before() -> float:
-    with db._conn() as c:
-        return c.execute("SELECT COALESCE(MAX(retry_not_before),0.0) FROM tg_read_state").fetchone()[0]
+def global_retry_not_before(conn=None) -> float:
+    if conn is None:
+        with db._conn() as c:
+            return global_retry_not_before(c)
+    return conn.execute("SELECT COALESCE(MAX(retry_not_before),0.0) FROM tg_read_state").fetchone()[0]
 
 
 def save_state(chat_id: int, topic_id: int, *, marked_id: int = 0,
@@ -434,12 +440,22 @@ async def link_receipt(dest, log, resolved_name=""):
             changed(dest)
 
 
+def start_inbox(c, dest, first_after):
+    """First attachment excludes history. Upgrades keep actual Phase 1 receipts."""
+    c.execute("""INSERT OR IGNORE INTO tg_read_inbox(session_id,chat_id,topic_id,checked_id)
+                 VALUES(?,?,?,MIN(?,COALESCE((
+                     SELECT ack_id-1 FROM tg_read_deliveries
+                     WHERE session_id=? AND chat_id=? AND topic_id=? AND ack_id>0
+                     ORDER BY ack_id LIMIT 1),?)))""", (*dest, first_after, *dest, first_after))
+
+
 def _checkpoint(dest, last_id, recover):
     with db._conn() as c:
         c.execute("BEGIN IMMEDIATE")
         if recover:
             stream = c.execute("SELECT through_id FROM tg_read_streams WHERE "
                                "session_id=? AND chat_id=? AND topic_id=?", dest).fetchone()
+            start_inbox(c, dest, stream[0] if stream else last_id)
             if stream and stream[0] < last_id:
                 # The bridge attaches at the tail after a restart. Account for
                 # text it skipped, without replaying it or scanning old history.

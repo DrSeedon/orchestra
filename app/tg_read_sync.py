@@ -10,6 +10,7 @@ import shlex
 import signal
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 _CMD = "ORCHESTRA_TG_READ_SYNC_CMD"
@@ -49,8 +50,9 @@ class _Intent:
             self.due = max(now, self.retry_at)
 
 
-# Only the server loop mutates these. A single dispatcher serializes all helpers,
-# so a FloodWait response takes effect before another topic can start a helper.
+# The server loop owns both directions. Keep the helper lock through persistence
+# so a FloodWait takes effect before another topic can start a helper.
+_helper_lock = asyncio.Lock()
 _pending: OrderedDict[tuple[str, int, int], _Intent] = OrderedDict()
 _task: asyncio.Task | None = None
 _wakeup: asyncio.Event | None = None
@@ -123,7 +125,12 @@ async def _dispatch():
                 intent.due = math.inf
                 _pending.move_to_end(key)
                 try:
-                    await _dispatch_one(key, intent)
+                    async with _helper_lock:
+                        # A concurrent inbox check may have advanced the deadline.
+                        if loop.time() < _next_dispatch:
+                            intent.wake(loop.time())
+                        else:
+                            await _dispatch_one(key, intent)
                 except Exception:
                     _backoff(intent)
                     log.warning("Telegram read synchronization could not check or save state")
@@ -164,7 +171,7 @@ def _inspect(registry, session_id, name, topic, frontier):
 
 
 async def _dispatch_one(key, intent):
-    global _flood_until, _next_dispatch, _confirmation
+    global _flood_until, _confirmation
     from app.deps import manager
 
     await _flush_confirmation()
@@ -207,22 +214,49 @@ async def _dispatch_one(key, intent):
     if not argv:
         return
     acknowledged, wait = await _call_helper(argv, chat_id, topic_id, target)
-    _next_dispatch = asyncio.get_running_loop().time() + _DISPATCH_SPACING
     if acknowledged:
         intent.marked = target
         intent.failures = 0
         intent.retry_at = 0.0
         _confirmation = (topic, target, 0.0)
     elif wait > 0:
-        _flood_until = max(_flood_until, time.time() + wait)
         _backoff(intent)
-        _confirmation = (topic, 0, _flood_until)
+        await record_flood(topic, wait)
+        return
     else:
         _backoff(intent)
     await _flush_confirmation()
     if acknowledged and _pending.get(key) is intent:
         # A large ledger can expose the next safe page only after this mark commits.
         intent.wake(asyncio.get_running_loop().time())
+
+
+def poll_busy():
+    return (_stopping or _helper_lock.locked() or _flood_until > time.time()
+            or asyncio.get_running_loop().time() < _next_dispatch)
+
+
+@asynccontextmanager
+async def poll_slot():
+    """Never queue a read behind writes or cooldowns."""
+    if poll_busy():
+        yield False
+        return
+    async with _helper_lock:
+        if _confirmation is not None:
+            # Retry a failed local commit separately. Discard this demand.
+            await _flush_confirmation()
+            yield False
+            return
+        yield True
+
+
+async def record_flood(topic, wait):
+    """Both directions hold the helper lock until the cooldown is durable."""
+    global _flood_until, _confirmation
+    _flood_until = max(_flood_until, time.time() + wait)
+    _confirmation = (topic, 0, _flood_until)
+    await _flush_confirmation()
 
 
 async def _flush_confirmation():
@@ -250,14 +284,35 @@ async def _flush_confirmation():
 
 
 async def _call_helper(argv, chat_id: int, topic_id: int, read_max_id: int) -> tuple[bool, float]:
-    payload = (json.dumps(dict(chat_id=chat_id, topic_id=topic_id, read_max_id=read_max_id)) + "\n").encode("utf-8")
+    request = dict(chat_id=chat_id, topic_id=topic_id, read_max_id=read_max_id)
+    result, wait = await run_helper(argv, request, _MAX_STDOUT)
+    return result is not None, wait
+
+
+def _unique_keys(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate key")
+    return result
+
+
+async def run_helper(argv, request, limit):
+    global _next_dispatch
+    try:
+        return await _exchange(argv, request, limit)
+    finally:
+        _next_dispatch = asyncio.get_running_loop().time() + _DISPATCH_SPACING
+
+
+async def _exchange(argv, request, limit):
+    payload = (json.dumps(request) + "\n").encode("utf-8")
     # Keep application secrets out of the helper environment. Its account setup
     # belongs to the operator-managed executable.
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, env=env, start_new_session=True,
-        limit=_MAX_STDOUT,
+        limit=limit,
     ))
     process = None
     finished = False
@@ -267,22 +322,22 @@ async def _call_helper(argv, chat_id: int, topic_id: int, read_max_id: int) -> t
             process.stdin.write(payload)
             process.stdin.close()
             try:
-                await process.stdout.readexactly(_MAX_STDOUT + 1)
+                await process.stdout.readexactly(limit + 1)
             except asyncio.IncompleteReadError as eof:
                 output = eof.partial
             else:
                 raise ValueError("helper output exceeds limit")
             rc = await process.wait()
             finished = True
-        result = json.loads(output.decode("utf-8"))
+        result = json.loads(output.decode("utf-8"), object_pairs_hook=_unique_keys)
         if isinstance(result, dict):
             if rc == 0 and result.get("ok") is True:
-                return True, 0.0
+                return result, 0.0
             raw_wait = result.get("retry_after")
             if result.get("ok") is False and type(raw_wait) in (int, float):
                 wait = float(raw_wait)
                 if math.isfinite(wait) and wait > 0:
-                    return False, wait
+                    return None, wait
     except (OSError, ValueError, TimeoutError, OverflowError, RecursionError):
         log.warning("Telegram read helper request failed")
     finally:
@@ -300,17 +355,22 @@ async def _call_helper(argv, chat_id: int, topic_id: int, read_max_id: int) -> t
             # Close our read end even if a descendant escaped the process group.
             process._transport.get_pipe_transport(1).close()
             await process.wait()
-    return False, 0.0
+    return None, 0.0
 
 
 async def shutdown() -> None:
     global _task, _wakeup, _flood_until, _next_dispatch, _stopping, _confirmation
+    global _helper_lock
+    from app import tg_read_poll
+
     _stopping = True
     try:
+        await tg_read_poll.shutdown()
         if _task is not None and not _task.done():
             _task.cancel()
             await asyncio.gather(_task, return_exceptions=True)
     finally:
+        _helper_lock = asyncio.Lock()
         _pending.clear()
         _wakeup = _task = None
         _flood_until = _next_dispatch = 0.0

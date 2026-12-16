@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Added** optional read-only Telegram topic checks so an active owner dashboard
+  can clear unread tabs for fully delivered answers read in Telegram (V-1558).
+
 - **Removed** prompt-cache timers and state badges from dashboard tabs, agent
   cards, Info and analytics. Analytics still shows cache-hit percentages,
   historical cold-start counts, token usage and costs (V-1556).

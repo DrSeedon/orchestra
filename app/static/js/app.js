@@ -571,6 +571,8 @@ function _captureChatReadFrontier(options = {}) {
     }
 }
 
+const _TG_READ_POLL_ENABLED = document.querySelector('meta[name="tg-read-poll"]')?.content === 'enabled';
+const _tgReadInbound = new Map();
 const _TG_READ_ACK_ENABLED = document.querySelector('meta[name="tg-read-sync"]')?.content === 'enabled';
 const _TG_READ_ACK_DWELL = 2000;
 const _tgReadSent = new Map();
@@ -607,7 +609,7 @@ function _tgReadCandidate() {
 
     const key = JSON.stringify([currentScope, selectedAgent, _chatSessionId]);
     if (_tgReadInFlight.has(key)) return null;
-    const sent = _tgReadSent.get(key) || 0;
+    const sent = Math.max(_tgReadSent.get(key) || 0, _tgReadInbound.get(key) || 0);
     const bounds = chat.getBoundingClientRect();
     let frontier = sent;
     let hiddenReply = Infinity;
@@ -4374,6 +4376,27 @@ function _markUnreadTurns(previous, current) {
     for (const fresh of current) {
         if (!fresh || fresh.parent_name) continue;
         const old = previous.find(o => o.name === fresh.name && o.scope === fresh.scope);
+        const remote = fresh.tg_read_log_id;
+        const latest = fresh.last_assistant_log_id;
+        if (seenMap && fresh.id && fresh.scope && Number.isSafeInteger(remote) && remote > 0
+            && Number.isSafeInteger(latest) && latest > 0) {
+            // Suppress echoes even on an already-seen tab or a partial advance.
+            const key = JSON.stringify([fresh.scope, fresh.name, fresh.id]);
+            const through = Math.min(remote, latest);
+            _tgReadInbound.set(key, Math.max(through, _tgReadInbound.get(key) || 0));
+            if (_tgReadPending?.key === key && _tgReadPending.frontier <= through) _cancelTgReadAck();
+            if (remote >= latest) {
+                const seen = seenMap[fresh.scope];
+                if (latest > (_seenMaxLogId(seen) || 0) && (!old || (old.id === fresh.id
+                    && !(old.last_assistant_log_id > latest)))) {
+                    // A trailing service log is outside the proof. Leave local scroll anchors alone.
+                    seenMap[fresh.scope] = _buildSeenEntry(null, seen, latest, latest);
+                    seenDirty = true;
+                    if (_unreadTabs.delete(fresh.scope)) unreadDirty = true;
+                }
+                continue;
+            }
+        }
         if (fresh.scope === currentScope) {
             if ($('#chat')?.inert) continue;
             if (seenMap && typeof _hasAnyActivityWatermark === 'function' && _hasAnyActivityWatermark(fresh)) {
@@ -4529,7 +4552,7 @@ async function _loadOrchestratorsNow() {
         // их протухшими и через полсекунды тянет тот же список второй раз (#71).
         _orchFreshAt = Date.now();
         _renderOrchestrators(allOrchs);
-        snapshotSave('orchestrators', allOrchs);
+        snapshotSave('orchestrators', allOrchs.map(({tg_read_log_id, ...row}) => row));
         Connection.clear('orchestrators');
     } catch (e) {
         // Пустые вкладки без причины — это то, на что юзер и жалуется. Молчать нельзя:
@@ -8076,7 +8099,15 @@ async function api(url, opts = {}) {
             try {
                 const timeout = AbortSignal.timeout(opts.timeoutMs ?? (isGet ? _API_TIMEOUT_MS : _API_MUTATION_TIMEOUT_MS));
                 const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
-                const resp = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...requestOpts, signal });
+                const headers = { 'Content-Type': 'application/json' };
+                // Check after GET admission on each attempt, including both list refresh paths.
+                if (url === '/api/orchestrators' && _TG_READ_POLL_ENABLED) {
+                    requestOpts.cache = 'no-store';
+                    if (document.visibilityState === 'visible' && document.hasFocus() && navigator.onLine) {
+                        headers['X-Dashboard-Active'] = '1';
+                    }
+                }
+                const resp = await fetch(url, { headers, ...requestOpts, signal });
                 Connection.observe(resp, url);
                 onResponse?.(resp);
                 if (resp.status === 304) {
