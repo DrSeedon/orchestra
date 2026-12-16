@@ -153,6 +153,13 @@ function _stampChatLogNode(node, payload) {
     const id = Number(payload?.id);
     if (!node || !Number.isFinite(id)) return;
     node.dataset.chatLogId = String(Math.max(id, Number(node.dataset.chatLogId) || 0));
+    if (_TG_READ_ACK_ENABLED && Number.isSafeInteger(id) && id > 0) {
+        const reply = _isVisibleReplyLogRow(payload);
+        if ((reply || payload.type === 'user_message') && id > (Number(node.dataset.tgReadLogId) || 0)) {
+            node.dataset.tgReadLogId = String(id);
+            node.dataset.tgReadReply = reply ? '1' : '0';
+        }
+    }
 }
 
 // Обрезанное сообщение не должно выглядеть законченным. Маркер вешается в _insert —
@@ -509,6 +516,10 @@ function _prevVisibleChatNode(el) {
 }
 
 function _captureChatReadFrontier(options = {}) {
+    if (_TG_READ_ACK_ENABLED) {
+        if (options.forceWhenHiding) _leaveTgReadView();
+        else _updateTgReadAck();
+    }
     if (scrollAfterLoad || _pendingChatRestore) return;
     if ($('#chat')?.dataset?.offlineSnapshot === '1' || $('#chat')?.inert) return;
     const forceWhenHiding = Boolean(options && options.forceWhenHiding);
@@ -558,6 +569,109 @@ function _captureChatReadFrontier(options = {}) {
             );
         }
     }
+}
+
+const _TG_READ_ACK_ENABLED = document.querySelector('meta[name="tg-read-sync"]')?.content === 'enabled';
+const _TG_READ_ACK_DWELL = 2000;
+const _tgReadSent = new Map();
+const _tgReadFailed = new Map();
+const _tgReadInFlight = new Set();
+let _tgReadView = 0;
+let _tgReadPending = null;
+let _tgReadCsrf = null;
+
+function _cancelTgReadAck() {
+    if (!_tgReadPending) return;
+    clearTimeout(_tgReadPending.timer);
+    _tgReadPending = null;
+}
+
+function _leaveTgReadView() {
+    _tgReadView += 1;
+    _cancelTgReadAck();
+}
+
+function _tgReadAtBottom(chat) {
+    return chat.clientHeight > 0 && _chatAtBottom(chat)
+        && chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2
+        && _countUnreadBelowViewport(chat) === 0;
+}
+
+function _tgReadCandidate() {
+    const chat = $('#chat');
+    if (!_chatSnapshotReady || !_chatSessionId || !currentScope || !selectedAgent
+        || scrollAfterLoad || _pendingChatRestore || !chat || chat.inert || chat._preview
+        || chat.dataset.offlineSnapshot === '1' || chat.dataset.agent !== selectedAgent
+        || chat.dataset.scope !== currentScope || navigator.onLine === false
+        || document.visibilityState !== 'visible' || !document.hasFocus() || !_tgReadAtBottom(chat)) return null;
+
+    const key = JSON.stringify([currentScope, selectedAgent, _chatSessionId]);
+    if (_tgReadInFlight.has(key)) return null;
+    const sent = _tgReadSent.get(key) || 0;
+    const bounds = chat.getBoundingClientRect();
+    let frontier = sent;
+    let hiddenReply = Infinity;
+    for (const node of chat.children) {
+        const id = Number(node.dataset?.tgReadLogId);
+        if (!(id > sent)) continue;
+        const rect = node.getBoundingClientRect();
+        if (node.hidden || !rect.width || !rect.height || getComputedStyle(node).visibility !== 'visible') {
+            if (node.dataset.tgReadReply === '1') hiddenReply = Math.min(hiddenReply, id);
+        } else if (rect.top < bounds.bottom - 1 && rect.bottom > bounds.top + 1
+            && rect.bottom <= bounds.bottom + 2) {
+            frontier = Math.max(frontier, id);
+        }
+    }
+    if (frontier === sent || frontier >= hiddenReply) return null;
+    const failed = _tgReadFailed.get(key);
+    if (failed && (frontier < failed.frontier
+        || (failed.frontier === frontier && (failed.view === _tgReadView || failed.attempts >= 2)))) return null;
+    return {key, frontier, generation: _chatLoadGeneration, scope: currentScope,
+        agent: selectedAgent, sessionId: _chatSessionId, view: _tgReadView};
+}
+
+function _sameTgReadCandidate(left, right) {
+    return left && right && left.key === right.key && left.generation === right.generation
+        && left.frontier === right.frontier;
+}
+
+function _updateTgReadAck() {
+    const candidate = _tgReadCandidate();
+    if (_sameTgReadCandidate(candidate, _tgReadPending)) return;
+    _cancelTgReadAck();
+    if (!candidate) return;
+    _tgReadPending = candidate;
+    candidate.timer = setTimeout(async () => {
+        let posting = false;
+        try {
+            if (!_sameTgReadCandidate(candidate, _tgReadCandidate())) return;
+            _tgReadCsrf ??= api('/api/native-requests/csrf', {cache: 'no-store', timeoutMs: 5000}).catch(error => {
+                _tgReadCsrf = null;
+                throw error;
+            });
+            const {token} = await _tgReadCsrf;
+            if (_tgReadPending !== candidate || !_sameTgReadCandidate(candidate, _tgReadCandidate())) return;
+            posting = true;
+            _tgReadInFlight.add(candidate.key);
+            await api(`/api/sessions/${encodeURIComponent(candidate.agent)}/read-ack`, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token},
+                body: JSON.stringify({scope: candidate.scope, session_id: candidate.sessionId,
+                    last_seen_log_id: candidate.frontier}),
+            });
+            _tgReadSent.set(candidate.key, candidate.frontier);
+            _tgReadFailed.delete(candidate.key);
+        } catch (error) {
+            if (error.status === 401 || error.status === 403) _tgReadCsrf = null;
+            const failed = _tgReadFailed.get(candidate.key);
+            _tgReadFailed.set(candidate.key, {frontier: candidate.frontier, view: candidate.view,
+                attempts: failed?.frontier === candidate.frontier ? failed.attempts + 1 : 1});
+        } finally {
+            if (posting) _tgReadInFlight.delete(candidate.key);
+            if (_tgReadPending === candidate) _cancelTgReadAck();
+            _updateTgReadAck();
+        }
+    }, _TG_READ_ACK_DWELL);
 }
 
 function _countUnreadBelowViewport(chat = $('#chat')) {
@@ -686,6 +800,7 @@ function _keepPinnedIfFollowing() {
         _followPinRaf = null;
         const chat = $('#chat');
         if (_chatFollow && _chatIsDocumentVisible() && chat) _pinChatBottom(chat);
+        if (_TG_READ_ACK_ENABLED) _updateTgReadAck();
     });
 }
 
@@ -851,6 +966,7 @@ function _initChatAnswersToggle() {
         try { localStorage.setItem('chatAnswersOnly', String(_chatAnswersOnly)); } catch (_) {}
         sync();
         if (follow) _pinChatBottom($('#chat'));
+        if (_TG_READ_ACK_ENABLED) _updateTgReadAck();
         _syncChatJumpButton();
     });
     // Лежит вместе с остальными настройками чата (рядом с режимом отображения), а не отдельной полосой.
@@ -1391,6 +1507,7 @@ function initChatPositionMemory() {
     const {signal} = chat._positionController;
     chat.addEventListener('scroll', () => {
         _atBottomCache = null;   // положение изменилось — кеш кадра больше не годится
+        if (_TG_READ_ACK_ENABLED && !_tgReadAtBottom(chat)) _leaveTgReadView();
         // Состояние следования меняет ТОЛЬКО ввод юзера (см. _userScrolled ниже).
         // По любому событию scroll его пересчитывать нельзя: браузерный scroll
         // anchoring сам подкручивает позицию при изменении высоты над вьюпортом и шлёт
@@ -1461,6 +1578,12 @@ function initChatPositionMemory() {
     });
     window.addEventListener('beforeunload', () => _captureChatReadFrontier({forceWhenHiding: true}));
     window.addEventListener('pagehide', () => _captureChatReadFrontier({forceWhenHiding: true}));
+    if (_TG_READ_ACK_ENABLED) {
+        window.addEventListener('focus', _updateTgReadAck);
+        window.addEventListener('blur', _leaveTgReadView);
+        window.addEventListener('online', _updateTgReadAck);
+        window.addEventListener('offline', _leaveTgReadView);
+    }
 }
 
 window.compactMode = localStorage.getItem('compactToolMode') === 'true';
@@ -5965,6 +6088,7 @@ function _promoteChatFrame(frame, append) {
 
 async function _showChatFor(name, scope, options = {}) {
     if (!name || !scope) return false;
+    if (_TG_READ_ACK_ENABLED) _leaveTgReadView();
     const preserveExisting = Boolean(options && options.preserveExisting);
     if (eventSource) _closeEventSource();
     if (_chatLoadController) _chatLoadController.abort();

@@ -18,6 +18,8 @@
   appears as a localized chat badge (V-1546).
 - **Fixed** browser CI fixtures for the quota popover, model picker, transcript and chat
   controls. The browser job captures failure logs and test reports before its deadline (V-1553).
+- **Added** opt-in Telegram topic read synchronization when the dashboard owner
+  reaches the latest rendered message in a focused chat (V-1555).
 - **Fixed** sidebar orchestrator tabs falsely turning unread (bright white/bold) on
   service/background events (`tool`, `tool_result`, `thinking`, `status`, `turn_end`)
   or trailing server `last_log_id` without a genuinely new visible assistant reply, and

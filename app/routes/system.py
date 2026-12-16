@@ -99,11 +99,14 @@ class ChangeScopeRequest(BaseModel):
 
 @router.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
+    from app import tg_read_sync
+
     return templates.TemplateResponse(request, "dashboard.html", {
         "currency_symbol": os.getenv("CURRENCY_SYMBOL", "₽"),
         "hide_thinking": not is_owner_mode(),
         "is_auth_enabled": is_auth_enabled(),
         "is_owner_mode": is_owner_mode(),
+        "tg_read_sync_enabled": tg_read_sync.enabled() and is_auth_enabled() and is_owner_mode(),
         "client_name": os.getenv("CLIENT_NAME", "Client"),
     # Кешировать HTML нельзя: в нём лежат версии статики, устареет он — версии
     # не обновятся, и весь механизм из #9 перестанет работать

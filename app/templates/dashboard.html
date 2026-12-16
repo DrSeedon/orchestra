@@ -4,6 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    {% if tg_read_sync_enabled %}<meta name="tg-read-sync" content="enabled">{% endif %}
     <script>try{const t=localStorage.getItem('orchestra_theme');const n=t==='winter'?'winter-town':(t==='winter-town'||t==='winter-pines'||t==='classic'?t:'winter-town');document.documentElement.dataset.theme=n;}catch{}</script>
     <link rel="icon" href="{{ g.asset('favicon.svg') }}" type="image/svg+xml">
     <title>🎼 Orchestra</title>

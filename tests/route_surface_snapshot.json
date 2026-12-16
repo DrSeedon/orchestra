@@ -619,6 +619,12 @@
   ]
  ],
  [
+  "/api/sessions/{name}/read-ack",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/sessions/{name}/rename",
   [
    "POST"

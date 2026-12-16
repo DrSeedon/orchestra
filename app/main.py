@@ -599,6 +599,10 @@ async def _shutdown_runtime(
     restart_guard.note_shutdown_phase("tg_bridge", "stop_bridge")
     await stop_bridge()
 
+    from app.tg_read_sync import shutdown as shutdown_tg_read_sync
+    restart_guard.note_shutdown_phase("tg_read_sync", "tg_read_sync.shutdown")
+    await shutdown_tg_read_sync()
+
     from app.limits_card import shutdown_renderer
     restart_guard.note_shutdown_phase("limits_renderer", "limits_card.shutdown_renderer")
     await shutdown_renderer()

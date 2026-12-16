@@ -21,7 +21,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, StrictFloat, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, field_validator, model_validator
 
 from app.db import (
     run_write,
@@ -1199,6 +1199,61 @@ def _compact_chat_tools(rows: list[dict]) -> None:
                 and "<tool_use_error>" not in content):
             result["content"] = content[:128]
             result["history_deferred"] = True
+
+
+class ReadAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: str = Field(min_length=1)
+    last_seen_log_id: StrictInt = Field(gt=0, le=2**63 - 1)
+    session_id: str | None = Field(default=None, min_length=1)
+
+
+@router.post("/api/sessions/{name}/read-ack")
+async def acknowledge_session_read(name: str, request: Request):
+    from app import db, tg_read_sync
+    from app.auth import require_operator_csrf
+
+    if not tg_read_sync.enabled():
+        return {"ok": True}
+    if not is_owner_mode() or "authorization" in request.headers:
+        return JSONResponse({"error": "owner dashboard required"}, status_code=403)
+    await asyncio.to_thread(require_operator_csrf, request)
+    try:
+        ack = ReadAckRequest.model_validate(await request.json())
+    except ValueError:
+        return JSONResponse({"error": "invalid read acknowledgement"}, status_code=422)
+
+    def resolve():
+        scope, error = _resolve_authorized_scope(request, ack.scope)
+        if error is not None:
+            return None, None, error
+        if not scope:
+            return None, None, JSONResponse({"error": "scope required"}, status_code=422)
+        session_id = manager.get_session_id(name, scope)
+        if not session_id or (ack.session_id is not None and ack.session_id != session_id):
+            return None, None, JSONResponse({"error": "session not found"}, status_code=404)
+        with db._conn() as conn:
+            belongs = conn.execute(
+                """SELECT 1 FROM logs JOIN sessions ON sessions.id = logs.session_id
+                   WHERE logs.id = ? AND sessions.id = ? AND sessions.scope = ?
+                     AND sessions.name = ? AND sessions.status != 'archived'""",
+                (ack.last_seen_log_id, session_id, scope, name),
+            ).fetchone()
+        if not belongs:
+            return None, None, JSONResponse({"error": "log not found in session"}, status_code=404)
+        try:
+            topic = tg_read_sync._registry().primary_topic(name)
+        except ImportError:
+            topic = None
+        return session_id, topic, None
+
+    session_id, topic, error = await asyncio.to_thread(resolve)
+    if error is not None:
+        return error
+    if topic is not None:
+        tg_read_sync.submit(session_id, name, *topic, ack.last_seen_log_id)
+    return {"ok": True}
 
 
 @router.get("/api/sessions/{name}/logs")
