@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 import contextlib
 import os
 import re
@@ -397,6 +398,9 @@ class GrokBackend(JsonRpcStdioTransport):
         self._suppress_history_replay = False
         # turn_completed carries usage; the turn_end is emitted by the prompt completion.
         self._pending_usage: dict = {}
+        self._prompt_usage: dict[str, dict] = {}
+        self._prompt_starts: list[float | None] = []
+        self._awaiting_result = ""
         self._model_context_window = GROK_CONTEXT_LIMITS.get(model, GROK_DEFAULT_CONTEXT)
         self._context_tokens: int | None = None
         self._mcp_canary: str | None = None
@@ -475,6 +479,7 @@ class GrokBackend(JsonRpcStdioTransport):
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "pending_usage": dict(self._pending_usage) if self._pending_usage else {},
+            "prompt_usage": dict(self._prompt_usage),
             "tool_names": dict(self._tool_names) if self._tool_names else {},
             "mcp_aliases": dict(self._mcp_aliases),
             "instance_id": getattr(remote.client, "instance_id", None) if remote is not None else "",
@@ -695,6 +700,9 @@ class GrokBackend(JsonRpcStdioTransport):
         self._active_runner_turn_id = turn_id
         self._active_runner_command_id = str(payload.get("command_id") or "") or None
         self._active_runner_deadline_at = payload.get("deadline_at")
+        self._prompt_starts = [None]  # No trustworthy pre-attach prompt start.
+        self._awaiting_result = ""
+        self._prompt_usage = dict(payload.get("prompt_usage") or {})
         saved_usage = payload.get("pending_usage")
         self._pending_usage = dict(saved_usage) if isinstance(saved_usage, dict) else {}
         saved_tools = payload.get("tool_names")
@@ -1133,6 +1141,7 @@ class GrokBackend(JsonRpcStdioTransport):
             await self.connect()
         if not self._session_id:
             raise RuntimeError("Grok session is not initialized")
+        started = time.monotonic()
         if self._remote_proc is not None and self._active_prompts <= 0:
             from app.runner_client import runner_turn_deadline_s, sanitize_runner_id
 
@@ -1193,6 +1202,7 @@ class GrokBackend(JsonRpcStdioTransport):
                         self._active_runner_rpc_id = None
                         self._active_runner_deadline_at = None
                 raise
+            self._prompt_starts.append(started)
             self._active_prompts += 1
             self._notify_attachment(
                 "upsert",
@@ -1211,6 +1221,7 @@ class GrokBackend(JsonRpcStdioTransport):
             task = asyncio.create_task(_await_prompt_future(request_id, future))
             task.add_done_callback(self._on_prompt_settled)
             return
+        self._prompt_starts.append(started)
         self._active_prompts += 1
         # Fire without awaiting: the session/prompt response only resolves when that turn
         # ENDS, so awaiting here would block the caller for the whole turn.
@@ -1442,6 +1453,10 @@ class GrokBackend(JsonRpcStdioTransport):
         self._stderr_task = None
         self._active_prompts = 0
         self._queue_depth = 0
+        self._prompt_starts.clear()
+        self._pending_usage = {}
+        self._prompt_usage.clear()
+        self._awaiting_result = ""
         self._active_runner_turn_id = None
         self._active_runner_command_id = None
         self._active_runner_rpc_id = None
@@ -1751,15 +1766,21 @@ class GrokBackend(JsonRpcStdioTransport):
         if method == "_x.ai/session_notification":
             update = params.get("update") or {}
             if update.get("sessionUpdate") == "turn_completed":
-                return self._turn_completed(update)
+                return self._turn_completed({"promptId": params.get("promptId"), **update})
             return []
 
         if method == "_x.ai/session/prompt_complete":
-            return self._finish_prompt(params.get("promptId"), params.get("stopReason"))
+            key = str(params.get("promptId") or "")
+            if key and key not in self._completed_prompts:
+                self._awaiting_result = key
+            return self._finish_prompt(key, params.get("stopReason"), params)
 
         if method == "_prompt/result":
             meta = params.get("_meta") or {}
-            return self._finish_prompt(meta.get("promptId"), params.get("stopReason"), meta)
+            key = meta.get("promptId") or params.get("promptId") or self._awaiting_result
+            if self._awaiting_result and str(key or "") == self._awaiting_result:
+                self._awaiting_result = ""
+            return self._finish_prompt(key, params.get("stopReason"), {**params, **meta})
 
         if method == "_session/resume_failed":
             return [AgentEvent(
@@ -1800,27 +1821,11 @@ class GrokBackend(JsonRpcStdioTransport):
         if method == "_process/exited":
             self._active_prompts = 0
             self._queue_depth = 0
-            turn_usage = TurnUsage(
-                AggregateUsage.normalized(accuracy="unknown"),
-                current_context(
-                    None,
-                    self._model_context_window,
-                    unknown_reason="Grok exited before reporting current context",
-                ),
-            )
-            return self._flush_open_streams() + [AgentEvent(
-                "turn_end", "stop_reason=process_exit", metadata={
-                    "session_id": self._session_id,
-                    "ok": False,
-                    "stop_reason": f"process_exit_{params.get('returncode')}",
-                    "returncode": params.get("returncode"),
-                    "stderr_tail": params.get("stderr", ""),
-                    "model_error": "server_error",
-                    "errors": ["server_error"],
-                    "cost_usd": 0,
-                    **turn_usage.metadata(),
-                }, usage=turn_usage,
-            )]
+            end = self._turn_end_event(False, f"process_exit_{params.get('returncode')}", "server_error")
+            end.metadata.update(returncode=params.get("returncode"), stderr_tail=params.get("stderr", ""))
+            self._prompt_starts.clear()
+            self._prompt_usage.clear()
+            return self._flush_open_streams() + [end]
 
         return []
 
@@ -1998,7 +2003,7 @@ class GrokBackend(JsonRpcStdioTransport):
         model_error = "" if ok else ("interrupted" if reason == "cancelled" else "error")
         usage = (meta or {}).get("usage") or {}
         return self._flush_open_streams() + [
-            self._turn_end_event(ok, reason, model_error, usage)
+            self._turn_end_event(ok, reason, model_error, usage, key)
         ]
 
     def _turn_completed(self, update: dict) -> list[AgentEvent]:
@@ -2010,7 +2015,15 @@ class GrokBackend(JsonRpcStdioTransport):
         bookkeeping here would understate, and accumulating would inflate, every session.
         """
         usage = update.get("usage") or {}
-        self._pending_usage = usage
+        key = str(update.get("promptId") or "")
+        # A late anonymous notification between the two completion signals
+        # cannot safely be assigned to a queued successor.
+        if (key in self._completed_prompts or self._active_prompts <= 0
+                or (not key and self._awaiting_result)):
+            return []
+        pending = self._prompt_usage.setdefault(key, {}) if key else self._pending_usage
+        if isinstance(usage, dict):
+            pending.update({k: v for k, v in usage.items() if v is not None})
         if self._remote_proc is not None and self._active_runner_turn_id and not self._detached:
             self._notify_attachment(
                 "upsert",
@@ -2021,22 +2034,35 @@ class GrokBackend(JsonRpcStdioTransport):
         return []
 
     def _turn_end_event(self, ok: bool, stop_reason: str, model_error: str,
-                        usage: dict | None = None) -> AgentEvent:
-        totals: dict = usage or self._pending_usage or {}
-        input_tokens = max(0, int(totals.get("inputTokens") or 0))
-        cached = max(0, int(totals.get("cachedReadTokens") or 0))
-        output_tokens = max(0, int(totals.get("outputTokens") or 0))
+                        usage: dict | None = None, prompt_id: str = "") -> AgentEvent:
+        started = self._prompt_starts.pop(0) if self._prompt_starts else None
+        elapsed = round((time.monotonic() - started) * 1000) if started is not None else None
+        if not prompt_id and len(self._prompt_usage) == 1 and self._active_prompts <= 0:
+            prompt_id = next(iter(self._prompt_usage))
+        totals = {**self._pending_usage, **self._prompt_usage.pop(prompt_id, {})}
+        if isinstance(usage, dict):
+            totals.update({k: v for k, v in usage.items() if v is not None})
+        counts = {k: v for k, v in totals.items() if type(v) is int and v >= 0}
+        input_tokens = counts.get("inputTokens", 0)
+        cached = counts.get("cachedReadTokens", 0)
+        output_tokens = counts.get("outputTokens", 0)
+        complete = {"inputTokens", "cachedReadTokens", "outputTokens"} <= counts.keys() and cached <= input_tokens
+        reasoning = counts.get("reasoningTokens")
+        if "outputTokens" not in counts or (reasoning is not None and reasoning > output_tokens):
+            reasoning = None
         ticks = totals.get("costUsdTicks")
-        if isinstance(ticks, (int, float)) and ticks >= 0:
+        if type(ticks) in (int, float) and math.isfinite(ticks) and ticks >= 0:
             cost = float(ticks) * GROK_COST_TICK_USD
-        else:
+        elif complete and self.model in GROK_TOKEN_PRICES:
             cost = _grok_cost(self.model, input_tokens, cached, output_tokens)
+        else:
+            cost = None
         window = self._model_context_window or GROK_DEFAULT_CONTEXT
         turn_usage = TurnUsage(
             AggregateUsage.normalized(
                 input_tokens=input_tokens,
                 input_includes_cache=True,
-                accuracy="reported" if totals else "unknown",
+                accuracy="reported" if complete else "unknown",
                 output_tokens=output_tokens,
                 cache_read_tokens=cached,
                 model_calls=totals.get("modelCalls"),
@@ -2061,8 +2087,13 @@ class GrokBackend(JsonRpcStdioTransport):
             "cost_usd": cost,
             "cost_usd_cached": cost,
             "cost_is_delta": True,
-            "cache_hit": int(cached * 100 / input_tokens) if input_tokens else 0,
-            **turn_usage.metadata(),
+            "event_id": f"grok:{self._session_id}:{prompt_id or uuid.uuid4().hex}",
+            "turn_duration_ms": elapsed,
+            "duration_basis": "turn" if elapsed is not None else "incomplete",
+            "reasoning_tokens": reasoning,
+            "cost_unaccounted": cost is None,
+            "cache_hit": round(cached * 100 / input_tokens, 2) if complete and input_tokens else None,
+            **turn_usage.metadata(output_complete="outputTokens" in counts),
             "model_error": model_error,
             "errors": [model_error] if model_error else [],
         }, usage=turn_usage)

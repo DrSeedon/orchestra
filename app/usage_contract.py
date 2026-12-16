@@ -186,7 +186,7 @@ class TurnUsage:
     aggregate: AggregateUsage
     current: CurrentContext
 
-    def metadata(self) -> dict:
+    def metadata(self, *, output_complete: bool | None = None) -> dict:
         aggregate = self.aggregate
         result = {
             "input_tokens": aggregate.input_tokens,
@@ -200,6 +200,9 @@ class TurnUsage:
             "normalized_usage": aggregate.derived(),
             **{key: value for key, value in aggregate.derived().items() if key != "cache_read"},
         }
+        # A partial cache split can coexist with a complete output numerator.
+        if output_complete is not None:
+            result["normalized_usage"]["output_complete"] = output_complete
         current = self.current
         if isinstance(current, KnownContext):
             result.update({

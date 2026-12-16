@@ -63,6 +63,9 @@ def _cache_ttl_case() -> tuple[str, tuple[int, ...]]:
 _PROVIDER_SQL = _provider_case("COALESCE(s.backend_type, '')", "s.model")
 _PROVIDER_SQL_USAGE = _provider_case("u.runtime", "u.model")
 
+_STATUS_TAIL = "SUBSTR(l.content, INSTR(l.content, '$') + 1)"
+_STATUS_AMOUNT = f"SUBSTR({_STATUS_TAIL}, 1, INSTR({_STATUS_TAIL}, ' turn') - 1)"
+
 _OBSERVED_TURNS_CTE = f"""
 WITH observed_turns AS (
     SELECT u.ts,
@@ -84,11 +87,11 @@ WITH observed_turns AS (
            s.scope,
            s.model,
            {_PROVIDER_SQL} AS provider,
-           CAST(SUBSTR(
-               l.content,
-               INSTR(l.content, '$') + 1,
-               INSTR(SUBSTR(l.content, INSTR(l.content, '$') + 1), ' ') - 1
-           ) AS REAL) AS cost_usd
+           CASE WHEN INSTR(l.content, '$') > 0
+                     AND INSTR({_STATUS_TAIL}, ' turn') > 1
+                     AND json_valid({_STATUS_AMOUNT})
+                     AND {_STATUS_AMOUNT} NOT GLOB '*[^0-9.]*'
+                THEN CAST({_STATUS_AMOUNT} AS REAL) END AS cost_usd
     FROM logs l
     JOIN sessions s ON s.id = l.session_id
     WHERE l.type = 'status'
@@ -422,7 +425,8 @@ def _speed_summary(model: str, runtime: str, turns: list[dict]) -> dict:
         "median_tokens_per_second": round(median(row["speed"] for row in turns), 2),
         "samples": len(turns),
         "duration_basis": _duration_basis([row["basis"] for row in turns]),
-        "last_turn_at": max(row["ts"] for row in turns),
+        "last_turn_at": max(row["ts"] for row in turns).isoformat(),
+        "estimated_output_samples": sum(row["estimated"] for row in turns),
     }
 
 
@@ -438,49 +442,54 @@ def _model_speed_analytics(
         else now.astimezone(timezone.utc)
     )
     since = now - timedelta(days=days)
+    # Bound the indexed string scan by calendar dates, allowing UTC offsets
+    # and both SQLite space-form and ISO timestamps. Compare instants below.
     rows = conn.execute(
-        """SELECT model, runtime, ts, output_tokens, api_duration_ms,
-                  duration_basis,
-                  turn_duration_ms,
-                  CASE WHEN api_duration_ms > 0 THEN api_duration_ms
-                       WHEN duration_basis = 'incomplete' THEN NULL
-                       ELSE turn_duration_ms END AS speed_duration_ms,
-                  CASE WHEN duration_basis IS NOT NULL THEN duration_basis
-                       WHEN api_duration_ms > 0 THEN 'api' ELSE 'turn' END AS effective_basis
-             FROM turn_usage
-            WHERE ts >= ? AND ok = 1 AND output_tokens > 0
-              AND (api_duration_ms > 0 OR (
-                   turn_duration_ms > 0 AND COALESCE(duration_basis, 'turn') <> 'incomplete'
-              ))
-            ORDER BY ts""",
-        (since.isoformat(),),
-    ).fetchall()
-
+        """SELECT u.model, u.runtime, u.ts, u.output_tokens, u.api_duration_ms,
+                  u.duration_basis, u.turn_duration_ms, m.normalized_json
+             FROM turn_usage u
+             LEFT JOIN turn_usage_measurements m ON m.event_id = u.event_id
+            WHERE u.ts >= ? AND u.ts < ? AND u.ok = 1 AND u.output_tokens > 0
+              AND COALESCE(u.duration_basis, '') <> 'incomplete'
+              AND (u.api_duration_ms > 0 OR u.turn_duration_ms > 0)""",
+        ((since.date() - timedelta(days=1)).isoformat(), (now.date() + timedelta(days=2)).isoformat()),
+    )
     turns = []
     for row in rows:
-        duration_ms = int(row["speed_duration_ms"] or 0)
-        if duration_ms <= 0:
+        try:
+            ts = datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))
+            ts = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
             continue
+        if not since <= ts <= now:
+            continue
+        measurement = json.loads(row["normalized_json"] or "{}")
+        # Cache coverage is independent of the output numerator.
+        if measurement.get("output_complete") is False:
+            continue
+        if (measurement.get("accuracy") == "unknown" and not measurement.get("output_complete")
+                and measurement.get("output") is None):
+            continue
+        if (row["api_duration_ms"] or 0) > 0:
+            duration_ms = row["api_duration_ms"]
+            basis = "model_estimate" if row["duration_basis"] == "model_estimate" else "api"
+        else:
+            duration_ms = row["turn_duration_ms"]
+            basis = "turn"
         turns.append({
             "model": str(row["model"] or "unknown"),
             "runtime": str(row["runtime"] or "unknown"),
-            "ts": str(row["ts"]),
+            "ts": ts,
             "speed": int(row["output_tokens"]) * 1000.0 / duration_ms,
-            "basis": str(row["effective_basis"]),
+            "basis": basis,
+            "estimated": measurement.get("accuracy") == "estimated",
         })
 
     def current(cutoff: datetime) -> list[dict]:
         grouped: dict[tuple[str, str], list[dict]] = {}
         for turn in turns:
-            try:
-                ts = datetime.fromisoformat(turn["ts"].replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            if ts.astimezone(timezone.utc) < cutoff:
-                continue
-            grouped.setdefault((turn["runtime"], turn["model"]), []).append(turn)
+            if turn["ts"] >= cutoff:
+                grouped.setdefault((turn["runtime"], turn["model"]), []).append(turn)
         return [
             _speed_summary(model, runtime, entries)
             for (runtime, model), entries in sorted(grouped.items())
@@ -489,13 +498,7 @@ def _model_speed_analytics(
     bucket_seconds = 3600 if days <= 30 else 86400
     buckets: dict[tuple[int, str, str], list[dict]] = {}
     for turn in turns:
-        try:
-            ts = datetime.fromisoformat(turn["ts"].replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-        bucket = int(ts.timestamp()) // bucket_seconds * bucket_seconds
+        bucket = int(turn["ts"].timestamp()) // bucket_seconds * bucket_seconds
         buckets.setdefault((bucket, turn["runtime"], turn["model"]), []).append(turn)
 
     series = []

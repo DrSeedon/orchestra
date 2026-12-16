@@ -338,7 +338,7 @@ def _rollout_totals_from(info: dict) -> dict[str, int] | None:
     total = info.get("total_token_usage")
     total = total if isinstance(total, dict) else {}
     input_tokens = total.get("input_tokens")
-    if not isinstance(input_tokens, int) or input_tokens < 0:
+    if any(type(total.get(k)) is not int or total[k] < 0 for k in ("input_tokens", "output_tokens")):
         return None
     try:
         latest = {
@@ -752,6 +752,7 @@ class CodexBackend(JsonRpcStdioTransport):
         self._write_lock = asyncio.Lock()
         self._active_turn_id: str | None = None
         self._active_turn_started_monotonic: float | None = None
+        self._timing_reattached = False
         self._tool_item_started_monotonic: dict[str, float] = {}
         self._tool_item_intervals: list[tuple[float, float]] = []
         self._tool_item_completed_ids: set[str] = set()
@@ -1007,6 +1008,7 @@ class CodexBackend(JsonRpcStdioTransport):
             "reasoning_effort": self.reasoning_effort,
             "active_turn_speed": self._active_turn_speed,
             "usage_baseline": dict(self._usage_baseline) if isinstance(self._usage_baseline, dict) else None,
+            "usage_snapshot": self._thread_usage_total,
             "started_items": sorted(self._started_items),
             "instance_id": getattr(remote.client, "instance_id", None) if remote is not None else "",
             "socket_path": str(remote.client.socket_path) if remote is not None else "",
@@ -1243,9 +1245,7 @@ class CodexBackend(JsonRpcStdioTransport):
         self._active_runner_command_id = str(payload.get("command_id") or "") or None
         self._active_runner_deadline_at = payload.get("deadline_at")
         self._active_turn_speed = payload.get("active_turn_speed")
-        self._active_turn_started_monotonic = time.monotonic()
-        baseline = payload.get("usage_baseline")
-        self._usage_baseline = dict(baseline) if isinstance(baseline, dict) else {}
+        self._restore_turn_accounting(payload)
         self._started_items = {
             str(x) for x in (payload.get("started_items") or ()) if isinstance(x, str) and x
         }
@@ -2565,9 +2565,9 @@ class CodexBackend(JsonRpcStdioTransport):
         usage = params.get("tokenUsage") or {}
         total = usage.get("total")
         last = usage.get("last") or {}
-        if total:
-            self._thread_usage_total = self._usage_breakdown(total)
-        self._last_call_usage = self._usage_breakdown(last)
+        self._record_total(total)
+        if isinstance(last, dict) and self._optional_nonnegative_int(last.get("inputTokens")) is not None:
+            self._last_call_usage = self._usage_breakdown(last)
         window = usage.get("modelContextWindow")
         if isinstance(window, int) and window > 0:
             self._model_context_window = window
@@ -2688,7 +2688,7 @@ class CodexBackend(JsonRpcStdioTransport):
             if (op.context_generation == self._context_generation
                     and op.transport_generation == self._transport_generation
                     and op.thread_id == self._thread_id):
-                self._thread_usage_total = self._usage_breakdown(usage.get("total") or {})
+                self._record_total(usage.get("total"))
                 if op.max_tokens:
                     self._model_context_window = op.max_tokens
             return True
@@ -3435,6 +3435,14 @@ class CodexBackend(JsonRpcStdioTransport):
             self._clear_deferred_control()
         return events
 
+    def _record_total(self, total) -> None:
+        # Last-call context and partial compact notifications are not totals.
+        if isinstance(total, dict) and all(
+            self._optional_nonnegative_int(total.get(key)) is not None
+            for key in ("inputTokens", "outputTokens")
+        ):
+            self._thread_usage_total = self._usage_breakdown(total)
+
     @staticmethod
     def _usage_breakdown(data: dict) -> dict[str, int]:
         result = {
@@ -3494,10 +3502,12 @@ class CodexBackend(JsonRpcStdioTransport):
             max(0, int((ended - started) * 1000)) if started is not None else None
         )
         intervals = list(self._tool_item_intervals)
-        intervals.extend(
-            (item_started, ended)
-            for item_started in self._tool_item_started_monotonic.values()
-        )
+        self._tool_item_intervals_missing += len(self._tool_item_started_monotonic)
+        reattached = self._timing_reattached
+        self._timing_reattached = False
+        if reattached:
+            # The post-attach interval only covers a suffix of the provider turn.
+            turn_duration_ms = None
         self._tool_item_started_monotonic.clear()
         self._tool_item_intervals.clear()
         self._tool_item_completed_ids.clear()
@@ -3519,14 +3529,14 @@ class CodexBackend(JsonRpcStdioTransport):
         tool_union_duration_ms = int(sum(end - start for start, end in merged) * 1000)
         model_estimate_duration_ms = (
             max(0, turn_duration_ms - tool_union_duration_ms)
-            if turn_duration_ms is not None
+            if turn_duration_ms is not None and not self._tool_item_intervals_missing
             else None
         )
         provider_api_duration_ms = self._optional_nonnegative_int(provider_api_duration_ms)
         if provider_api_duration_ms and provider_api_duration_ms > 0:
             api_duration_ms = provider_api_duration_ms
             duration_basis = "api"
-        elif self._tool_item_intervals_missing:
+        elif reattached or self._tool_item_intervals_missing:
             api_duration_ms = None
             duration_basis = "incomplete"
         else:
@@ -3662,7 +3672,16 @@ class CodexBackend(JsonRpcStdioTransport):
         path = self._locate_rollout()
         return _read_rollout_context(path) if path is not None else None
 
+    def _restore_turn_accounting(self, payload: dict) -> None:
+        self._active_turn_started_monotonic = time.monotonic()
+        self._timing_reattached = True
+        baseline = payload.get("usage_baseline")
+        # Only an explicitly empty baseline proves this was a fresh thread.
+        self._usage_baseline = {} if baseline == {} else _rollout_totals_from({"total_token_usage": baseline})
+        self._thread_usage_total = _rollout_totals_from({"total_token_usage": payload.get("usage_snapshot")})
+
     def _begin_turn_accounting(self) -> None:
+        self._timing_reattached = False
         self._rollout_before_turn = self._runtime_totals()
         # The rollout may lag a terminal or stream snapshot already observed.
         baseline = self._thread_usage_total

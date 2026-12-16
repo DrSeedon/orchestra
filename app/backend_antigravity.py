@@ -132,11 +132,9 @@ def _acp_counter_delta(values: dict, baseline: dict | None) -> tuple[dict, dict]
         key: value - previous[key] if key in previous and value >= previous[key] else value
         for key, value in values.items() if reset or key in previous
     }
-    totals = {**previous, **values}
-    for key in ("thinking_tokens", "duration_seconds"):
-        if key not in values:
-            totals.pop(key, None)
-    return deltas, totals
+    # Only adjacent samples are attributable. An absent field has to rebase
+    # independently, including when a terminal reports no counters at all.
+    return deltas, dict(values)
 
 
 def _acp_usage_snapshot(result: dict, streamed: dict | None) -> dict | None:
@@ -357,7 +355,8 @@ def _mux_turn_accounting(steps):
             _observe_usage_step(result["usage_steps"], used)
     for key in ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens", "api_calls"):
         result[key] = sum(s.get(key) or 0 for s in steps)
-    for key in ("cost_usd", "quota_delta_pct", "quota_delta_5h_pct"):
+    result["output_complete"] = all("output_tokens" in step for step in steps)
+    for key in ("turn_duration_ms", "cost_usd", "quota_delta_pct", "quota_delta_5h_pct"):
         values = [s.get(key) for s in steps]
         result[key] = round(sum(values), 8) if None not in values else None
     result["quota_delta_shared"] = (
@@ -1450,6 +1449,7 @@ class AntigravityBackend:
         self._context = None
         self._usage_steps = []
         self._mux_steps = []
+        self._reported_usage = None
         self._cost_total = None
         self._cost_baseline = None
         self._instructions_sent = False
@@ -1647,8 +1647,12 @@ class AntigravityBackend:
     def _mux_reported(self, result):
         accounting = result.get("accounting")
         if not isinstance(accounting, dict) or not accounting:
-            return {}
-        self._mux_steps.append(accounting)
+            accounting = {"accuracy": "unknown"}
+        timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        elapsed = timing.get("turn_duration_ms", accounting.get("turn_duration_ms"))
+        if timing.get("duration_basis", accounting.get("duration_basis")) == "incomplete":
+            elapsed = None
+        self._mux_steps.append({**accounting, "turn_duration_ms": _cumulative_value(elapsed)})
         return accounting.get("reported") or {}
 
     async def _verify_turn_egress(self, verify_provider_egress) -> None:
@@ -1686,6 +1690,11 @@ class AntigravityBackend:
     def _conversation_key(self):
         return self.session_id, self.model, self._generation
 
+    def _accounting_gaps(self) -> set[str]:
+        if not hasattr(self._owner, "accounting_gaps"):
+            self._owner.accounting_gaps = {}
+        return self._owner.accounting_gaps.setdefault(self.session_id, set())
+
     def _turn_deltas(self, terminal):
         """agy --conversation reports totals, including on unsuccessful terminals."""
         if self._baseline_key != self._conversation_key():
@@ -1702,6 +1711,25 @@ class AntigravityBackend:
         baseline = {key: value for key, raw in self._cumulative.items()
                     if (value := _cumulative_value(raw, integer=key != "duration_seconds")) is not None}
         deltas, self._cumulative = _acp_counter_delta(values, baseline)
+        if self._owner is None:
+            return deltas
+        gaps = self._accounting_gaps()
+        if not any(k in values for k in _ACP_PRIMARY_COUNTERS):
+            # Preserve the last raw readings for diagnostics across a silent
+            # step. They no longer define the start of the next prompt.
+            gaps.add("tokens")
+            for key in (*_ACP_PRIMARY_COUNTERS, "num_turns"):
+                if key in baseline and key not in values:
+                    self._cumulative[key] = baseline[key]
+        else:
+            if "tokens" in gaps:
+                raw = {k: deltas.pop(k) for k in _ACP_PRIMARY_COUNTERS if k in deltas}
+                deltas.pop("num_turns", None)
+                if raw:
+                    deltas["unallocated"] = {
+                        "scope": "session" if "new" in gaps else "interval", **raw,
+                    }
+            gaps.difference_update(("new", "tokens"))
         return deltas
 
     def _end(self, *, ok=False, reason="error", error=None, usage=None, terminal=None,
@@ -1713,7 +1741,15 @@ class AntigravityBackend:
             usage = {**usage, **{k: mux[k] for k in (
                 "input_tokens", "output_tokens", "cache_read_tokens", "api_calls", "accuracy",
             ) if k in mux}}
+        unallocated = usage.get("unallocated")
+        raw_only = unallocated and not any(k in usage for k in _ACP_PRIMARY_COUNTERS)
+        if raw_only:
+            usage = {**usage, **unallocated}
+            if unallocated["scope"] == "session" and {"input_tokens", "output_tokens"} <= usage.keys():
+                usage["accuracy"] = "reported"
         accuracy = "reported" if "input_tokens" in usage and "output_tokens" in usage else "unknown"
+        output_complete = (mux.get("output_complete", "output_tokens" in mux) if mux
+                           else usage.get("output_complete", "output_tokens" in usage))
         aggregate = AggregateUsage.normalized(
             accuracy=usage.get("accuracy", accuracy), model_calls=usage.get("api_calls"),
             **{key: usage.get(key, 0) for key in ("input_tokens", "output_tokens", "cache_read_tokens")},
@@ -1750,6 +1786,9 @@ class AntigravityBackend:
         started = getattr(self, "_turn_started_monotonic", None)
         if duration_s and duration_s > 0:
             duration_ms = max(1, round(duration_s * 1000))
+        elif started is None and mux:
+            # Reattach has no local start. Every native step must supply timing.
+            duration_ms = mux.get("turn_duration_ms")
         else:
             duration_ms = max(1, round((time.monotonic() - started) * 1000)) if started is not None else None
         thinking = _acp_reasoning_tokens(usage or {})
@@ -1757,7 +1796,7 @@ class AntigravityBackend:
             reasoning_tokens=thinking if thinking is not None else _estimated_reasoning_tokens(
                 getattr(self, "_turn_thinking_chars", 0)),
             turn_duration_ms=duration_ms,
-            duration_basis="turn" if duration_ms is not None else None,
+            duration_basis="turn" if duration_ms is not None else "incomplete",
         )
         if terminal is not None:
             num_turns = _cumulative_value((usage or {}).get("num_turns")) or 0
@@ -1786,6 +1825,7 @@ class AntigravityBackend:
                 event_id=end_event_id,
                 num_turns=1 if ok else 0,
             )
+        unallocated_cost = None
         if self._cost_total is not None:
             # ACP cost is cumulative. Advance the shared baseline on success,
             # error and cancellation alike, so later turns never count it twice.
@@ -1793,9 +1833,16 @@ class AntigravityBackend:
                 self._owner.cost_totals[self.session_id] = self._cost_total
             if self._cost_baseline is not None:
                 baseline = self._cost_baseline if self._cost_total >= self._cost_baseline else 0
-                metadata.update(cost_usd=round(self._cost_total - baseline, 8),
-                                cost_usd_cached=round(self._cost_total - baseline, 8),
-                                cost_unaccounted=False, cost_is_delta=True)
+                change = round(self._cost_total - baseline, 8)
+                if self._owner is not None and "cost" in self._accounting_gaps():
+                    unallocated_cost = change
+                    if cost is None:
+                        metadata.update(cost_usd=change, cost_unaccounted=True)
+                else:
+                    metadata.update(cost_usd=change, cost_usd_cached=change,
+                                    cost_unaccounted=False, cost_is_delta=True, cost_kind="provider")
+            if self._owner is not None:
+                self._accounting_gaps().discard("cost")
         same_session = self.session_id and self.session_id == getattr(self, "_last_usage_sid", None)
         previous = getattr(self, "_last_used", None) if same_session else None
         steps = list(self._usage_steps)
@@ -1824,7 +1871,7 @@ class AntigravityBackend:
                    "normalized": {**aggregate.derived(), **quota, "cost_usd": mux.get("cost_usd"),
                                   "warm_cache": mux.get("warm_cache"), "api_calls": mux.get("api_calls"),
                                   "context_tokens": mux.get("context_tokens")}}
-        elif not mux and metadata["cost_unaccounted"]:
+        elif not mux and metadata["cost_unaccounted"] and not any(k in usage for k in _ACP_PRIMARY_COUNTERS):
             est = estimate_antigravity_turn_usage(
                 self.model, context_tokens=getattr(context or self._context, "tokens", 0),
                 tool_calls=int(getattr(self, "_turn_tool_calls", 0) or 0),
@@ -1836,12 +1883,32 @@ class AntigravityBackend:
         if est is not None:
             metadata.update(estimated_usage=est, normalized_usage=est["normalized"])
         metadata["normalized_usage"].update(quota)
+        if est is None:
+            metadata["normalized_usage"]["output_complete"] = output_complete
+            if usage.get("cache_complete") is False:
+                metadata["normalized_usage"].update(
+                    accuracy="unknown", cache_read=None, cache_read_fraction=None, prompt_total=None,
+                )
         if mux or est:
             source = mux or est
             metadata.update(api_calls=source.get("api_calls"), warm_cache=source.get("warm_cache", source.get("warm")))
             metadata["normalized_usage"].update(api_calls=metadata["api_calls"], warm_cache=metadata["warm_cache"])
+        if unallocated:
+            if raw_only:
+                metadata["usage_scope"] = unallocated["scope"]
+                metadata["normalized_usage"] = {
+                    **AggregateUsage.normalized(accuracy="unknown").derived(), **quota, "output_complete": False,
+                }
+                if metadata.get("cost_kind") == "api_equivalent":
+                    metadata["cost_unaccounted"] = True
+                    unallocated["api_equivalent_usd"] = cost
+            metadata["normalized_usage"]["unallocated"] = unallocated
+        if unallocated_cost is not None:
+            metadata["normalized_usage"]["unallocated_cost_usd"] = unallocated_cost
         if self._relay_spec is not None:
-            raw_cost = est.get("cost_usd") if est else metadata["cost_usd"]
+            raw_cost = est.get("cost_usd") if est else (
+                None if metadata["cost_unaccounted"] else metadata["cost_usd"]
+            )
             metadata.update(billing_mode="free", api_equivalent_usd=raw_cost, cost_usd=0.0, cost_usd_cached=0.0)
             metadata["normalized_usage"].update(api_equivalent_usd=raw_cost, cost_usd=0.0)
             if est is not None:
@@ -2143,7 +2210,7 @@ class AntigravityBackend:
             # Optional vendor token totals use explicit counter names. Never infer
             # input/output from the ACP context fields used/size.
             if isinstance(update.get("usage"), dict):
-                self._reported_usage = update["usage"]
+                self._reported_usage = _acp_usage_snapshot(update, self._reported_usage)
             quota = update.get("quota")
             if isinstance(quota, dict) and not self._relay_spec and not self._isolated_account:
                 owner_home = self._owner.home if self._owner is not None else self.home
@@ -2710,6 +2777,7 @@ class AntigravityBackend:
                                         self._owner.usage_totals[session_id] = dict.fromkeys(
                                             (*_ACP_PRIMARY_COUNTERS, "thinking_tokens", "duration_seconds", "num_turns"), 0,
                                         )
+                                        self._accounting_gaps().add("new")
                                     elif method == "session/resume":
                                         # Existing ACP conversation already holds Turn 1's role
                                         # instructions; avoid re-injecting them on every resume.
@@ -2810,6 +2878,8 @@ class AntigravityBackend:
                                         blocks.insert(0, {"type": "text", "text": "[Orchestra runtime instructions]\n" + extra_overlay})
 
                         self._reported_usage = None
+                        if not external:
+                            self._cost_total = None
                         batch_ref = current_batch
                         batch_started = False
                         batch_written = loop.create_future()
@@ -3039,40 +3109,30 @@ class AntigravityBackend:
                         measured_terminal = {**result, "usage": counters or {}} if (
                             counters is not None or "duration_seconds" in result or "num_turns" in result
                         ) else None
-                        measured = {}
+                        last_measured_terminal = measured_terminal
                         if external:
                             reported = self._mux_reported(result)
                             measured = {key: value for key, value in reported.items() if key != "cost_usd"}
                             cost = reported.get("cost_usd")
                             remote_cost = remote_cost + cost if remote_cost is not None and cost is not None else None
                             self._cost_total, self._cost_baseline = remote_cost, 0.0
-                            last_measured_terminal = measured_terminal
-                            if measured:
-                                if turn_deltas is None:
-                                    turn_deltas = {}
-                                for key, value in measured.items():
-                                    turn_deltas[key] = turn_deltas.get(key, 0) + value
-                        elif measured_terminal is not None:
-                            last_measured_terminal = measured_terminal
-                            baseline = self._owner.usage_totals.get(self.session_id)
-                            self._baseline_key = self._conversation_key()
-                            self._cumulative = dict(baseline or {})
-                            measured = self._turn_deltas(measured_terminal)
-                            self._owner.usage_totals[self.session_id] = dict(self._cumulative)
-                            if baseline is None:
-                                measured = {}
-                            else:
-                                if turn_deltas is None:
-                                    turn_deltas = dict(measured)
-                                else:
-                                    for k, v in measured.items():
-                                        turn_deltas[k] = turn_deltas.get(k, 0) + v
                         else:
-                            totals = self._owner.usage_totals.get(self.session_id)
-                            if totals is not None:
-                                totals.pop("thinking_tokens", None)
-                                totals.pop("duration_seconds", None)
-
+                            self._baseline_key = self._conversation_key()
+                            self._cumulative = dict(self._owner.usage_totals.get(self.session_id) or {})
+                            measured = self._turn_deltas(measured_terminal or {})
+                            self._owner.usage_totals[self.session_id] = dict(self._cumulative)
+                            if self._cost_total is None:
+                                self._accounting_gaps().add("cost")
+                        if turn_deltas is None:
+                            turn_deltas = {"output_complete": True, "cache_complete": True}
+                        if "unallocated" in measured:
+                            turn_deltas["unallocated"] = measured.pop("unallocated")
+                        for key, value in measured.items():
+                            turn_deltas[key] = turn_deltas.get(key, 0) + value
+                        if "input_tokens" not in measured or "output_tokens" not in measured:
+                            turn_deltas["accuracy"] = "unknown"
+                        turn_deltas["output_complete"] &= "output_tokens" in measured
+                        turn_deltas["cache_complete"] &= "cache_read_tokens" in measured
                         all_steps_timed &= bool(measured.get("duration_seconds"))
                         thinking_chars = getattr(self, "_turn_thinking_chars", 0)
                         step_reasoning += measured.get("thinking_tokens", _estimated_reasoning_tokens(
@@ -3554,7 +3614,7 @@ class AntigravityBackend:
         self._active_step_id = auth_step_id
         self._active_turn_ref = turn_ref
         self._active_logical_turn_id = logical_turn_id
-        self._turn_started_monotonic = time.monotonic()
+        self._turn_started_monotonic = None
         self._queue = asyncio.Queue()
         self._interrupted = False
         self._detached = False

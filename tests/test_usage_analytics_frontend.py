@@ -935,3 +935,30 @@ def test_gemini_web_is_removed_from_usage_bar_and_details(browser):
     expect(page.locator('[data-usage-provider="gemini-web"]')).to_have_count(0)
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.close()
+
+
+def test_speed_window_labels_and_tooltip_across_empty_bucket(browser):
+    page = _page(browser)
+    page.evaluate("""async () => {
+        const payload = await window.api('fixture');
+        const speed = payload.model_speeds;
+        const point = speed.series[0];
+        speed.current.last_day = [{...point, duration_basis: 'mixed', samples: 5, estimated_output_samples: 1}];
+        speed.series.push({...point, bucket: '2026-07-25T09:00:00Z', duration_basis: 'turn', samples: 2});
+        window.api = async () => payload;
+        await openAnalyticsModal();
+    }""")
+    page.locator('[data-analytics-view="speeds"]').click()
+    values = page.locator('[data-analytics-speed-model="claude-opus-5[1m]"] .analytics-speed-value')
+    expect(values.first).to_contain_text("API time")
+    expect(values.last).to_contain_text("Mixed duration basis")
+    expect(values.last).to_contain_text("1 with estimated output")
+    data, tooltip = page.evaluate("""() => {
+        const config = analyticsChartConfigs.at(-1);
+        const dataset = config.data.datasets[0];
+        const text = config.options.plugins.tooltip.callbacks.label({dataset, dataIndex: 2, raw: dataset.data[2]});
+        return [dataset.data, text];
+    }""")
+    assert data == [62.5, None, 62.5]
+    assert "2 turns" in tooltip and "Turn time" in tooltip
+    page.close()

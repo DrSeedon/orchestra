@@ -772,6 +772,11 @@ class TurnManager:
         usage = event.usage
         reported_payload = meta.get("normalized_usage")
         normalized_payload = reported_payload
+        if meta.get("usage_scope") in ("session", "interval"):
+            # A cumulative ACP report after an unmetered step spans prompts.
+            # Keep its raw measurement, but only persist attributable turn data.
+            usage = None
+            turn_meta = {**meta, "input_tokens": 0, "output_tokens": 0, "cache_read": 0, "cache_create": 0}
         if use_estimate:
             estimate = AggregateUsage.normalized(
                 input_tokens=est_usage.get("input_tokens"),
@@ -821,6 +826,8 @@ class TurnManager:
                 normalized_payload = {**normalized_payload, "api_equivalent_usd": api_equivalent}
         s._turn_start = 0
         ok, sr, nt = s._cost.apply_turn_result(turn_meta, usage, estimated=use_estimate)
+        if billing_mode != "free" and turn_meta.get("cost_unaccounted"):
+            cost_unaccounted = True
         _kesha_summary = str(meta.get("assistant_text") or getattr(s, "_last_text_output", "") or "")
         s._spawn_bg(_push_kesha_inbox_if_subscribed(
             s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
@@ -856,7 +863,10 @@ class TurnManager:
                     and not meta.get("cost_is_delta") and meta.get("session_id")):
                 baseline_fields = {
                     "native_session_id": str(meta["session_id"]),
-                    "provider_cost_usd": meta.get("cost_usd"),
+                    "provider_cost_usd": (
+                        s._last_cost if meta.get("provider_cost_cumulative") and meta.get("cost_usd") is not None
+                        else meta.get("cost_usd")
+                    ),
                 }
             s._submit_db_write(
                 turn_usage_add,

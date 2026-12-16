@@ -133,11 +133,7 @@ def _summarize_tool_input(tool_name: str, tool_input: object) -> str:
 
 
 def _safe_int(value: object) -> int:
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, (int, float)):
-        return max(0, int(value))
-    return 0
+    return value if type(value) is int and value >= 0 else 0
 
 
 class OpenCodeBackend:
@@ -282,7 +278,7 @@ class OpenCodeBackend:
                 started_at=started_at,
                 input_tokens=0,
                 output_tokens=0,
-                reasoning_tokens=0,
+                reasoning_tokens=None,
                 cache_read_tokens=0,
                 cache_write_tokens=0,
                 cost_usd=0.0,
@@ -310,6 +306,8 @@ class OpenCodeBackend:
         input_tokens = 0
         output_tokens = 0
         reasoning_tokens = 0
+        step_ids = set()
+        prompt_complete = output_complete = reasoning_complete = True
         cache_read_tokens = 0
         cache_write_tokens = 0
         cost_usd = 0.0
@@ -380,11 +378,21 @@ class OpenCodeBackend:
                             },
                         )
                 elif ev_type == "step_finish":
+                    step_id = part.get("id")
+                    if isinstance(step_id, str) and step_id:
+                        if step_id in step_ids:
+                            continue
+                        step_ids.add(step_id)
                     reason = part.get("reason")
                     if isinstance(reason, str) and reason.strip():
                         stop_reason = "end_turn" if reason == "stop" else reason
                     tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
                     cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+                    prompt_complete &= all(type(v) is int and v >= 0 for v in (
+                        tokens.get("input"), cache.get("read"), cache.get("write"),
+                    ))
+                    output_complete &= type(tokens.get("output")) is int and tokens["output"] >= 0
+                    reasoning_complete &= type(tokens.get("reasoning")) is int and tokens["reasoning"] >= 0
                     step_in = _safe_int(tokens.get("input"))
                     step_out = _safe_int(tokens.get("output"))
                     step_reason = _safe_int(tokens.get("reasoning"))
@@ -451,7 +459,9 @@ class OpenCodeBackend:
                 started_at=started_at,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                reasoning_tokens=reasoning_tokens,
+                reasoning_tokens=reasoning_tokens if reasoning_complete and final_step_received else None,
+                prompt_complete=prompt_complete and final_step_received,
+                output_complete=output_complete and final_step_received,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 cost_usd=cost_usd,
@@ -473,7 +483,9 @@ class OpenCodeBackend:
             started_at=started_at,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            reasoning_tokens=reasoning_tokens,
+            reasoning_tokens=reasoning_tokens if reasoning_complete and final_step_received else None,
+            prompt_complete=prompt_complete and final_step_received,
+            output_complete=output_complete and final_step_received,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
             cost_usd=cost_usd,
@@ -489,7 +501,9 @@ class OpenCodeBackend:
         started_at: float,
         input_tokens: int,
         output_tokens: int,
-        reasoning_tokens: int,
+        reasoning_tokens: int | None,
+        prompt_complete: bool = False,
+        output_complete: bool = False,
         cache_read_tokens: int,
         cache_write_tokens: int,
         cost_usd: float,
@@ -500,6 +514,7 @@ class OpenCodeBackend:
             AggregateUsage.normalized(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                accuracy="reported" if prompt_complete and output_complete else "unknown",
                 cache_read_tokens=cache_read_tokens,
                 cache_create_tokens=cache_write_tokens,
             ),
@@ -510,8 +525,8 @@ class OpenCodeBackend:
             ),
         )
         duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
-        prompt_sum = input_tokens + cache_read_tokens
-        cache_hit = round(100.0 * cache_read_tokens / prompt_sum, 1) if prompt_sum > 0 else 0.0
+        prompt_sum = input_tokens + cache_read_tokens + cache_write_tokens
+        cache_hit = round(100.0 * cache_read_tokens / prompt_sum, 2) if prompt_complete and prompt_sum else None
         return AgentEvent(
             "turn_end",
             f"stop_reason={stop_reason}",
@@ -529,7 +544,7 @@ class OpenCodeBackend:
                 "turn_duration_ms": duration_ms,
                 "reasoning_tokens": reasoning_tokens,
                 "duration_basis": "turn",
-                **turn_usage.metadata(),
+                **turn_usage.metadata(output_complete=output_complete),
             },
             usage=turn_usage,
         )

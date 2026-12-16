@@ -673,8 +673,14 @@ class OpenRouterClient:
                         message, code = error, None
                     raise _StreamError(f"OpenRouter stream error: {message}", code)
                 # usage-only chunk (OpenRouter sends a trailing chunk with empty choices)
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
+                if isinstance(chunk.get("usage"), dict):
+                    # Chunks are snapshots for one request. Preserve complementary
+                    # fields and let the latest value win for repeated counters.
+                    for key, value in chunk["usage"].items():
+                        if isinstance(value, dict) and isinstance(usage.get(key), dict):
+                            value = {**usage[key], **value}
+                        if value is not None:
+                            usage[key] = value
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue

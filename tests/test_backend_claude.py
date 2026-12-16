@@ -265,14 +265,19 @@ async def test_cold_starts_share_slots_and_queue_time_is_outside_deadline(monkey
 
     monkeypatch.setattr(claude, "_CLAUDE_STARTUP_TIMEOUT", 0.25)
     monkeypatch.setattr(claude, "_CLAUDE_CONTENDED_STARTUP_TIMEOUT", 2.0)
-    real_wait_for = asyncio.wait_for
     deadlines = []
 
-    async def record_deadline(awaitable, timeout):
-        deadlines.append(timeout)
-        return await real_wait_for(awaitable, timeout)
+    class StartupAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
 
-    monkeypatch.setattr(claude.asyncio, "wait_for", record_deadline)
+        async def wait_for(self, awaitable, timeout):
+            deadlines.append(timeout)
+            return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(claude, "asyncio", StartupAsyncio())
+    # Unrelated waits in the same event loop must not enter the SDK deadline list.
+    await asyncio.wait_for(asyncio.sleep(0), timeout=0.5)
     first, second, cancelled, queued = [_backend() for _ in range(4)]
     entered = [asyncio.Event() for _ in range(4)]
     release = [asyncio.Event() for _ in range(4)]

@@ -32,7 +32,7 @@ if __name__ == "__main__":
 
 from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_acp_mux_enabled
 from app.acp_mux_policy import ProfilePolicy, oauth_policy, verify_relay_boundary
-from app.backend_antigravity import _QuotaTurn, _context_reset, _cumulative_value, _observe_usage_step
+from app.backend_antigravity import _QuotaTurn, _acp_usage_snapshot, _context_reset, _cumulative_value, _observe_usage_step
 from app.antigravity_acp import (
     AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
     AcpSessionError, cached_profile, get_profile, _timeout_seconds, mcp_config_hash, request_prompt, select_model,
@@ -841,7 +841,7 @@ def _compute_accounting(state, result, *, reported=None):
     """Report deltas for this native step. A resumed unknown baseline stays unknown."""
     sid, owner = state.session_id, state.owner
     from app.backend_antigravity import (
-        ANTIGRAVITY_CACHE_TTL_SEC, _acp_counter_delta, _acp_reasoning_tokens, _acp_usage_snapshot,
+        ANTIGRAVITY_CACHE_TTL_SEC, _acp_counter_delta, _acp_reasoning_tokens,
         _antigravity_cost, _cache_warm, _estimated_reasoning_tokens, estimate_antigravity_turn_usage,
     )
     from app.models import ANTIGRAVITY_CONTEXT_LENGTHS
@@ -884,6 +884,8 @@ def _compute_accounting(state, result, *, reported=None):
         if previous is not None:
             accounting["cost_usd"] = round(cost - previous if cost >= previous else cost, 6)
         owner.cost_totals[sid] = cost
+    else:
+        owner.cost_totals.pop(sid, None)
     if reported is None:
         reported = {}
     reported.update(accounting)
@@ -1227,7 +1229,7 @@ class StepRun:
             _observe_context(self, update)
             usage = update.get("usage")
             if isinstance(usage, dict):
-                self.reported_usage = usage
+                self.reported_usage = _acp_usage_snapshot(update, self.reported_usage)
             quota = update.get("quota")
             if isinstance(quota, dict) and self.policy.publish_quota:
                 try:
@@ -1542,7 +1544,6 @@ class StepRun:
         return True, released
 
     async def execute(self, params, model, effort):
-        from app.backend_antigravity import _acp_usage_snapshot
 
         owner, sid = self.owner, self.session_id
         step = (self.app_session_id, self.logical_turn_id, self.step_id, self.prompt_generation)
@@ -1882,7 +1883,7 @@ class Connection:
             _observe_context(self, update)
             usage = update.get("usage")
             if isinstance(usage, dict):
-                self.reported_usage = usage
+                self.reported_usage = _acp_usage_snapshot(update, self.reported_usage)
             quota = update.get("quota")
             if isinstance(quota, dict) and self.policy.publish_quota:
                 try:

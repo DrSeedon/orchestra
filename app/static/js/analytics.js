@@ -185,26 +185,28 @@ function _analyticsRenderSpeeds(body) {
         const key = `${item.runtime}:${item.model}`;
         const hour = hourByModel.get(key);
         const day = dayByModel.get(key);
-        const basis = _analyticsDurationBasis((hour || day || {}).duration_basis);
+        const value = (point, windowLabel) => `<div class="analytics-speed-value">
+            <b>${_analyticsSpeed(point?.median_tokens_per_second)}</b>
+            <small>${windowLabel}${point ? ' · ' + _analyticsSpeedDetails(point) : ''}</small>
+        </div>`;
         return `<article class="analytics-speed-card" data-analytics-speed-model="${_analyticsEsc(item.model)}">
             <div><strong class="ds-model-text" style="--ds-c:${modelColorVar(item.model)}">${_analyticsEsc(item.model)}</strong><span>${_analyticsEsc(item.runtime)}</span></div>
-            <div class="analytics-speed-value"><b>${_analyticsSpeed((hour || {}).median_tokens_per_second)}</b><small>${T('last hour')} · ${T('{n} turns', {n: _analyticsNumber((hour || {}).samples || 0)})}</small></div>
-            <div class="analytics-speed-value"><b>${_analyticsSpeed((day || {}).median_tokens_per_second)}</b><small>${T('last 24 hours')} · ${T('{n} turns', {n: _analyticsNumber((day || {}).samples || 0)})}</small></div>
-            <span class="analytics-speed-basis">${basis}</span>
+            ${value(hour, T('last hour'))}
+            ${value(day, T('last 24 hours'))}
         </article>`;
     }).join('');
     body.innerHTML = `<section class="analytics-speed-grid">
         <article class="analytics-panel">
             <div class="analytics-section-head"><div><span class="analytics-kicker">${T('Generation')}</span><h3>${T('Model speed')}</h3></div><span>${T('Median output tokens per second')}</span></div>
             <div class="analytics-speed-cards">${cards || `<div class="analytics-empty">${T('No timed model turns in this period.')}</div>`}</div>
-            <p class="analytics-footnote">${T('API duration is used when the provider reports it; otherwise the full turn duration is used. Old turns without timing are not estimated.')}</p>
+            <p class="analytics-footnote">${T('Speed uses API time, estimated model time with overlapping tool intervals removed once, or full turn time. Incomplete samples are excluded. Estimated output counts are marked separately.')}</p>
         </article>
         <article class="analytics-panel">
             <div class="analytics-section-head"><div><span class="analytics-kicker">${T('Trend')}</span><h3>${T('Generation speed over time')}</h3></div><span>${Number(speeds.bucket_seconds) === 3600 ? T('hourly') : T('daily')}</span></div>
             ${(speeds.series || []).length ? '<div class="analytics-chart-wrap"><canvas id="analytics-speed-chart"></canvas></div>' : `<div class="analytics-empty">${T('No timed model turns in this period.')}</div>`}
         </article>
     </section>`;
-    _analyticsRenderSpeedChart(speeds.series || []);
+    _analyticsRenderSpeedChart(speeds.series || [], speeds.bucket_seconds);
 }
 
 function _analyticsSpeed(value) {
@@ -218,7 +220,14 @@ function _analyticsDurationBasis(basis) {
     return basis === 'mixed' ? T('Mixed duration basis') : T('no data');
 }
 
-async function _analyticsRenderSpeedChart(series) {
+function _analyticsSpeedDetails(point) {
+    const count = T('{n} turns', {n: _analyticsNumber(point.samples)});
+    const estimated = point.estimated_output_samples
+        ? ' · ' + T('{n} with estimated output', {n: _analyticsNumber(point.estimated_output_samples)}) : '';
+    return `${count} · ${_analyticsDurationBasis(point.duration_basis)}${estimated}`;
+}
+
+async function _analyticsRenderSpeedChart(series, bucketSeconds) {
     const canvas = document.getElementById('analytics-speed-chart');
     if (!canvas || !series.length) return;
     try {
@@ -229,7 +238,10 @@ async function _analyticsRenderSpeedChart(series) {
         }));
         return;
     }
-    const labels = [...new Set(series.map(point => point.bucket))].sort();
+    const times = series.map(point => Date.parse(point.bucket)).sort((a, b) => a - b);
+    const interval = Number(bucketSeconds) === 86400 ? 86400000 : 3600000;
+    const labels = [];
+    for (let time = times[0]; time <= times.at(-1); time += interval) labels.push(time);
     const models = [...new Map(series.map(point => [
         `${point.runtime}:${point.model}`, point,
     ])).values()];
@@ -237,10 +249,11 @@ async function _analyticsRenderSpeedChart(series) {
     const datasets = models.map(item => {
         const key = `${item.runtime}:${item.model}`;
         const points = new Map(series.filter(point => `${point.runtime}:${point.model}` === key)
-            .map(point => [point.bucket, point]));
+            .map(point => [Date.parse(point.bucket), point]));
         return {
             label: `${item.model} (${item.runtime})`,
             data: labels.map(label => points.get(label)?.median_tokens_per_second ?? null),
+            samples: labels.map(label => points.get(label)),
             borderColor: modelColor(item.model, item.provider),
             backgroundColor: modelColor(item.model, item.provider),
             pointRadius: 2,
@@ -250,12 +263,18 @@ async function _analyticsRenderSpeedChart(series) {
     });
     _analyticsChart = new Chart(canvas, {
         type: 'line',
-        data: { labels: labels.map(label => _analyticsDateTime(label)), datasets },
+        data: { labels: labels.map(label => _analyticsDateTime(new Date(label).toISOString())), datasets },
         options: {
             responsive: true,
             maintainAspectRatio: false,
             interaction: { mode: 'index', intersect: false },
-            plugins: { legend: { position: 'bottom', labels: { color: '#94a3b8', boxWidth: 10, font: { size: 9 } } } },
+            plugins: {
+                legend: { position: 'bottom', labels: { color: '#94a3b8', boxWidth: 10, font: { size: 9 } } },
+                tooltip: { callbacks: { label(ctx) {
+                    const point = ctx.dataset.samples[ctx.dataIndex];
+                    return point ? `${ctx.dataset.label} · ${_analyticsSpeed(ctx.raw)} · ${_analyticsSpeedDetails(point)}` : '';
+                } } },
+            },
             scales: {
                 x: { ticks: { color: '#64748b', maxTicksLimit: 10, font: { size: 8 } }, grid: { display: false } },
                 y: { beginAtZero: true, title: { display: true, text: T('tokens/s'), color: '#94a3b8' }, ticks: { color: '#64748b', font: { size: 8 } }, grid: { color: 'rgba(51, 65, 85, .35)' } },

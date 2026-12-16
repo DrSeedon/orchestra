@@ -301,6 +301,8 @@ class AcpProfile:
         self.model_states = {}
         self.cost_totals = {}
         self.usage_totals = {}
+        # Last readings are useful evidence even if they span missing steps.
+        self.accounting_gaps: dict[str, set[str]] = {}
         # Remote cache estimates survive local session and transport cleanup.
         self.session_last_turn_at = {}
         self.capabilities = {}
@@ -530,6 +532,7 @@ class AcpProfile:
                 self.mux_config_hashes.clear()
                 self.cost_totals.clear()
                 self.usage_totals.clear()
+                self.accounting_gaps.clear()
                 self.uncertain_sessions.clear()
                 self._late_prompts.clear()
                 self._open_tools.clear()
@@ -1224,6 +1227,7 @@ class AcpProfile:
             self.session_locks.pop(sid, None)
             self.cost_totals.pop(sid, None)
             self.usage_totals.pop(sid, None)
+            self.accounting_gaps.pop(sid, None)
             self._open_tools.pop(sid, None)
             if sid not in self._quarantined_slots:
                 self.uncertain_sessions.discard(sid)

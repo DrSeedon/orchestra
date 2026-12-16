@@ -1071,7 +1071,7 @@ class HubBackend:
         self._ensure_model_allowed()
         reattach_ctx, self._reattach_context = self._reattach_context, None
         message, self._pending = self._pending, None
-        self._turn_started = time.perf_counter()
+        self._turn_started = time.perf_counter() if reattach_ctx is None else None
         self._usage_runs = []
         self._usage_thread_id = None
         self._prompt_chars = 0
@@ -2137,7 +2137,7 @@ class HubBackend:
             "sync_changed_files": self._sync_changed_files,
             "api_duration_ms": None,
             "reasoning_tokens": reasoning,
-            "duration_basis": "turn" if elapsed is not None else None,
+            "duration_basis": "turn" if elapsed is not None else "incomplete",
             **usage.metadata(),
         }, usage=usage)
 

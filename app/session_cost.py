@@ -1,9 +1,7 @@
 """CostTracker — turn cost/token accounting system over AgentSession state.
 
-Stateless method-holder (ECS style): all fields live on the session; this class
-only encapsulates the delta-based cost arithmetic. Extracted AS-IS from
-AgentSession — the delta→total rewrite suggested by the audit is a deliberate
-non-goal (behavior-preserving refactor).
+The session holds durable totals. The tracker remembers gaps in a live
+cumulative cost stream so reconciliation is never priced as a single turn.
 """
 
 import math
@@ -25,6 +23,7 @@ if TYPE_CHECKING:
 class CostTracker:
     def __init__(self, s: "AgentSession") -> None:
         self.s = s
+        self._cost_gap = False
 
     def adopt_session_id(self, sid: str | None) -> bool:
         """Switch to the native session id; True when it changed."""
@@ -33,6 +32,7 @@ class CostTracker:
             return False
         # SDK reports cost_usd cumulative per session_id — reset baseline
         # when a new session starts (e.g. after compact creates a fresh session)
+        self._cost_gap = False
         s._last_cost = 0.0
         s._last_cost_cached = 0.0
         s._context_cost = 0.0
@@ -53,9 +53,24 @@ class CostTracker:
         self.adopt_session_id(meta.get("session_id"))
         new_cost = meta.get("cost_usd", 0)
         cost_unaccounted = meta.get("cost_unaccounted") is True or new_cost is None
-        if not isinstance(new_cost, (int, float)) or isinstance(new_cost, bool):
+        if type(new_cost) not in (int, float) or not math.isfinite(new_cost):
             new_cost = 0.0
+            cost_unaccounted = True
         is_delta = bool(meta.get("cost_is_delta"))
+        cached_delta = meta.get("cached_cost_is_delta") is True
+        if cached_delta and meta.get("billing_mode") != "free":
+            cached = meta.get("cost_usd_cached")
+            if type(cached) in (int, float) and math.isfinite(cached) and cached >= 0:
+                s.cost_usd_cached += cached
+        if not is_delta and meta.get("provider_cost_cumulative"):
+            if cost_unaccounted or new_cost < s._last_cost:
+                # A falling same-session total cannot prove a fresh billing epoch.
+                self._cost_gap = cost_unaccounted = True
+                meta["cost_unaccounted"] = True
+            elif self._cost_gap:
+                # Reconcile the session below, but the difference spans multiple turns.
+                self._cost_gap = False
+                meta["cost_unaccounted"] = True
         # Claude SDK reports cumulative session cost; CodexBackend normalizes its own
         # cumulative thread counters to a per-turn delta before emitting metadata.
         if meta.get("billing_mode") == "free":
@@ -74,13 +89,19 @@ class CostTracker:
             s.cost_usd += s._turn_cost
             s._context_cost += s._turn_cost
             s._session_cost += s._turn_cost
-            new_cost_cached = meta.get("cost_usd_cached", 0)
-            s.cost_usd_cached += max(0, new_cost_cached if is_delta else new_cost_cached - s._last_cost_cached)
+            if not cached_delta:
+                new_cost_cached = meta.get("cost_usd_cached") or 0
+                s.cost_usd_cached += max(0, new_cost_cached if is_delta else new_cost_cached - s._last_cost_cached)
             # Estimates have their own per-turn cost and do not establish provider totals.
             if not estimated:
                 s._last_cost = 0.0 if is_delta else new_cost
-                s._last_cost_cached = 0.0 if is_delta else new_cost_cached
+                if not cached_delta:
+                    s._last_cost_cached = 0.0 if is_delta else new_cost_cached
+            if meta.get("cost_unaccounted"):
+                s._turn_cost = 0.0
         s.total_turns += nt
+        if meta.get("usage_scope") in ("session", "interval"):
+            return ok, sr, nt
         aggregate = usage.aggregate if usage is not None else None
         s.total_input_tokens += (
             aggregate.input_tokens if aggregate else meta.get("input_tokens", 0)
@@ -153,16 +174,16 @@ class CostTracker:
             normalized = usage.aggregate.derived() if usage is not None else {}
         accuracy = normalized.get("accuracy", meta.get("accuracy", "reported"))
         cache_hit = meta.get("cache_hit")
-        if type(cache_hit) not in (int, float) or not math.isfinite(cache_hit):
+        fraction = normalized.get("cache_read_fraction")
+        if accuracy == "unknown":
             cache_hit = None
-            if accuracy != "unknown":
-                fraction = normalized.get("cache_read_fraction")
-                if type(fraction) in (int, float) and 0 <= fraction <= 1:
-                    cache_hit = round(fraction * 100, 2)
-                else:
-                    counts = (meta.get("input_tokens"), meta.get("cache_read"), meta.get("cache_create", 0))
-                    if all(type(count) is int and count >= 0 for count in counts) and sum(counts) > 0:
-                        cache_hit = round(100 * (counts[1] / sum(counts)), 2)
+        elif type(fraction) in (int, float) and 0 <= fraction <= 1:
+            cache_hit = round(fraction * 100, 2)
+        elif type(cache_hit) not in (int, float) or not math.isfinite(cache_hit):
+            cache_hit = None
+            counts = (meta.get("input_tokens"), meta.get("cache_read"), meta.get("cache_create", 0))
+            if all(type(count) is int and count >= 0 for count in counts) and sum(counts) > 0:
+                cache_hit = round(100 * (counts[1] / sum(counts)), 2)
         s._last_context["cache_hit"] = cache_hit
         s._last_context["cache_hit_accuracy"] = (
             "unknown" if cache_hit is None else "estimated" if accuracy == "estimated" else "reported"

@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** per-turn API time, cached costs, token coverage and speed calculations
+  across providers. Recovered turns retain measured counters and charts now show
+  the timing source for each window and gaps between samples (V-1552).
+- **Changed** the Claude Code limit from 200 to 400 turns per request (V-1552).
+
 - **Fixed** Codex sessions trusting their project and worktree at startup, including
   sessions using isolated accounts (V-1550).
 - **Fixed** parent tabs lighting up on sub-orchestrator activity and unknown cache hits

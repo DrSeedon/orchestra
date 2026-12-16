@@ -82,7 +82,7 @@ def _reasoning_tokens(usage: dict) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return max(0, int(value))
+        return int(value) if int(value) == float(value) and int(value) >= 0 else None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -106,13 +106,17 @@ def _source_records(round_usages: list[dict]) -> list[dict]:
 
 
 def _reasoning_tokens_total(round_usages: list[dict]) -> int | None:
-    openrouter_rounds = [
-        usage for usage in round_usages if isinstance(usage.get("_provider_source_record"), dict)
-    ]
-    counts = [_reasoning_tokens(usage) for usage in openrouter_rounds]
+    counts = [_reasoning_tokens(usage) for usage in round_usages]
     if not counts or any(count is None for count in counts):
         return None
     return sum(count for count in counts if count is not None)
+
+
+def _request_duration(records: list[dict], rounds: int) -> int | None:
+    values = [record.get("api_duration_ms") for record in records]
+    if not rounds or len(values) != rounds or any(type(v) is not int or v < 0 for v in values):
+        return None
+    return sum(values)
 
 
 class HarnessBackend:
@@ -157,6 +161,7 @@ class HarnessBackend:
         self._turn_started_at: float | None = None
         self._turn_cost_unaccounted = False
         self._turn_cache_complete = True
+        self._turn_output_complete = True
 
         # Gated planning (#125) — a per-session todo list; the todo_write tool is hard-gated onto
         # complex (effort=="high") turns only (_turn_tool_schemas). Simple turns never see it.
@@ -421,6 +426,7 @@ class HarnessBackend:
         self._turn_cost_usd = 0.0
         self._turn_cost_unaccounted = False
         self._turn_cache_complete = True
+        self._turn_output_complete = True
         self._refresh_system_prompt()
         self._usage_baseline = (self._cumulative_input, self._cumulative_output,
                                 self._cumulative_cached)
@@ -509,16 +515,18 @@ class HarnessBackend:
     def _accumulate(self, usage: dict) -> None:
         """Add session token totals and this turn's request-level cost."""
         cached = _cached_prompt_tokens(usage)
-        if cached is None:
+        completion = usage.get("completion_tokens")
+        if type(completion) is not int or completion < 0:
+            self._turn_output_complete = False
+        prompt = usage.get("prompt_tokens")
+        if cached is None or type(prompt) is not int or prompt < cached:
             self._turn_cache_complete = False
-        else:
+        if cached is not None:
             self._cumulative_cached += cached
-        if not usage:
-            return
-        in_tok = int(usage.get("prompt_tokens", 0) or 0)
-        out_tok = int(usage.get("completion_tokens", 0) or 0)
-        self._cumulative_input += in_tok
-        self._cumulative_output += out_tok
+        if type(prompt) is int and prompt >= 0:
+            self._cumulative_input += prompt
+        if type(completion) is int and completion >= 0:
+            self._cumulative_output += completion
         cost = usage.get("cost")
         if cost is not None:
             self._turn_cost_usd += float(cost)
@@ -540,7 +548,7 @@ class HarnessBackend:
     def _turn_end(self, loop: AgentLoop, ok: bool, stop_reason: str,
                   detail: str = "") -> AgentEvent:
         usage = loop.last_usage or {}
-        turn_input = int(usage.get("prompt_tokens", 0) or 0)
+        turn_input = usage.get("prompt_tokens")
         max_tokens = self._max_context()
         prompt_turn = self._cumulative_input - self._usage_baseline[0]
         cached_turn = self._cumulative_cached - self._usage_baseline[2]
@@ -555,7 +563,7 @@ class HarnessBackend:
         turn_usage = TurnUsage(
             AggregateUsage.normalized(
                 input_tokens=prompt_turn - cached_turn,
-                accuracy="reported" if complete else "unknown",
+                accuracy="reported" if complete and self._turn_output_complete else "unknown",
                 output_tokens=self._cumulative_output - self._usage_baseline[1],
                 cache_read_tokens=cached_turn,
             ),
@@ -568,16 +576,12 @@ class HarnessBackend:
         content = f"stop_reason={stop_reason}" + (f" ({detail})" if detail else "")
         round_usages = getattr(loop, "round_usages", [])
         source_records = _source_records(round_usages)
-        api_durations = [
-            record["api_duration_ms"] for record in source_records
-            if isinstance(record.get("api_duration_ms"), int)
-            and not isinstance(record.get("api_duration_ms"), bool)
-        ]
+        api_ms = _request_duration(source_records, len(round_usages))
         reasoning_tokens = _reasoning_tokens_total(round_usages)
         billing_mode = _billing_mode(self.model)
         from app.models import PAID_HARNESS_ROUTES
         cost_unaccounted = self._turn_cost_unaccounted or (
-            self.model in PAID_HARNESS_ROUTES and not source_records
+            self.model in PAID_HARNESS_ROUTES and (not source_records or len(source_records) != len(round_usages))
         )
         prefix_tracker = getattr(loop, "prefix_tracker", None)
         return AgentEvent("turn_end", content, metadata={
@@ -596,12 +600,12 @@ class HarnessBackend:
             "prefix_cache_shape": prefix_tracker.shape.as_dict() if prefix_tracker and prefix_tracker.shape else None,
             "prefix_cache_changes": sorted(getattr(loop, "prefix_cache_changes", ())),
             "turn_duration_ms": _elapsed_ms(self._turn_started_at),
-            "api_duration_ms": sum(api_durations) if api_durations else None,
+            "api_duration_ms": api_ms,
             "reasoning_tokens": reasoning_tokens,
             "duration_basis": (
-                "api" if api_durations else "turn" if self._turn_started_at is not None else None
+                "api" if api_ms else "turn" if self._turn_started_at is not None else None
             ),
-            **turn_usage.metadata(),
+            **turn_usage.metadata(output_complete=self._turn_output_complete),
         }, usage=turn_usage)
 
     def _error_turn_end(self, reason: str, loop: AgentLoop | None = None) -> AgentEvent:
@@ -612,7 +616,7 @@ class HarnessBackend:
         turn_usage = TurnUsage(
             AggregateUsage.normalized(
                 input_tokens=prompt_turn - cached_turn,
-                accuracy="reported" if complete else "unknown",
+                accuracy="reported" if complete and self._turn_output_complete else "unknown",
                 output_tokens=self._cumulative_output - self._usage_baseline[1],
                 cache_read_tokens=cached_turn,
             ),
@@ -625,11 +629,7 @@ class HarnessBackend:
         source_records = _source_records(round_usages)
         from app.models import PAID_HARNESS_ROUTES
         paid_openrouter = self.model in PAID_HARNESS_ROUTES
-        api_durations = [
-            record["api_duration_ms"] for record in source_records
-            if isinstance(record.get("api_duration_ms"), int)
-            and not isinstance(record.get("api_duration_ms"), bool)
-        ]
+        api_ms = _request_duration(source_records, len(round_usages))
         reasoning_tokens = _reasoning_tokens_total(round_usages)
         return AgentEvent("turn_end", f"stop_reason={reason}", metadata={
             "event_id": str(uuid4()),
@@ -645,12 +645,12 @@ class HarnessBackend:
             "cost_unaccounted": self._turn_cost_unaccounted or paid_openrouter,
             "provider_source_records": source_records,
             "turn_duration_ms": _elapsed_ms(self._turn_started_at),
-            "api_duration_ms": sum(api_durations) if api_durations else None,
+            "api_duration_ms": api_ms,
             "reasoning_tokens": reasoning_tokens,
             "duration_basis": (
-                "api" if api_durations else "turn" if self._turn_started_at is not None else None
+                "api" if api_ms else "turn" if self._turn_started_at is not None else None
             ),
-            **turn_usage.metadata(),
+            **turn_usage.metadata(output_complete=self._turn_output_complete),
         }, usage=turn_usage)
 
     # ── teardown ──

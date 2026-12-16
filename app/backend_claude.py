@@ -6,6 +6,7 @@ import hashlib
 import importlib.metadata
 import json as _json
 import logging
+import math
 import os
 import re
 import shlex
@@ -1173,6 +1174,8 @@ class ClaudeBackend:
         self._unattended_turn: bool = False
         self._stderr_tail = ""
         self._pending_model_error = ""
+        self._result_ids: set[str] = set()
+        self._reset_result_clock()
         self._assistant_usage_by_message_id: dict[str, dict] = {}
         self._assistant_usage_incomplete = False
         # SDK content events point at parent tool_use_id, while Task* lifecycle
@@ -1252,6 +1255,31 @@ class ClaudeBackend:
         self._catalog_model = catalog_model
         # Keep the inspectable launch options aligned with the live control-protocol state.
         self._client.options.model = model
+
+    def _reset_result_clock(self) -> None:
+        # Even --resume launches a new process with a zero API clock.
+        self._api_session = None
+        self._api_total_ms: int | None = 0
+
+    def _api_delta(self, total: int | None) -> int | None:
+        # Claude Code duration_api_ms is cumulative. A missing sample breaks
+        # attribution through the next reading, which establishes a new base.
+        previous = self._api_total_ms if self._api_session == self._session_id else 0
+        self._api_session = self._session_id
+        self._api_total_ms = total
+        if total is None or previous is None:
+            return None
+        return total if total < previous else total - previous
+
+    def _price_model(self, model: str) -> str:
+        from app.models import resolve_model
+
+        if self._profile_spec and model == self.model:
+            return self._catalog_model
+        try:
+            return resolve_model(model)
+        except ValueError:
+            return model
 
     def _window_model_id(self) -> str:
         from app.models import resolve_model
@@ -1669,7 +1697,7 @@ class ClaudeBackend:
             permission_mode="default", can_use_tool=_make_auto_approve(self._is_orchestrator),
             disallowed_tools=list(self._cli_disallowed_tools),
             hooks={"PreToolUse": pretooluse_hooks} if pretooluse_hooks is not None else None,
-            include_partial_messages=True, max_turns=200,
+            include_partial_messages=True, max_turns=400,
             max_buffer_size=50 * 1024 * 1024,
             env=env,
             user=agent_uid,
@@ -1901,6 +1929,7 @@ class ClaudeBackend:
                 await self._verify_history_versions()
             try:
                 self._client = self._make_client()
+                self._reset_result_clock()
                 await asyncio.wait_for(self._client.connect(), timeout=timeout)
             except BaseException:
                 await self._cleanup_failed_client()
@@ -2337,6 +2366,11 @@ class ClaudeBackend:
             }))
 
         elif isinstance(msg, ResultMessage):
+            event_id = getattr(msg, "uuid", None) or ""
+            if event_id:
+                if event_id in self._result_ids:
+                    return []
+                self._result_ids.add(event_id)
             sr = getattr(msg, "stop_reason", None) or "unknown"
             nt = getattr(msg, "num_turns", 0) or 0
             if msg.session_id:
@@ -2363,7 +2397,10 @@ class ClaudeBackend:
                         err_list.append("credentials")
             denials = getattr(msg, "permission_denials", None) or []
 
-            cost = getattr(msg, "total_cost_usd", 0) or 0
+            cost = getattr(msg, "total_cost_usd", None)
+            if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
+                cost = None
+            price_model = self._price_model(self.model)
             usage = getattr(msg, "usage", None)
             turn_duration_ms = getattr(msg, "duration_ms", None)
             provider_api_duration_ms = getattr(msg, "duration_api_ms", None)
@@ -2377,12 +2414,12 @@ class ClaudeBackend:
                 provider_api_duration_ms = None
             reasoning_tokens = None
             max_tokens = 200000
-            cache_hit = 0
+            cache_hit = None
             cache_read = 0
             cache_create = 0
             input_tokens = 0
             output_tokens = 0
-            cost_cached = 0.0
+            cost_cached = None
             price_may_be_understated = False
 
             if usage and isinstance(usage, dict):
@@ -2421,16 +2458,16 @@ class ClaudeBackend:
                     )
                 else:
                     cache_create_1h = cache_create
-                cache_total = cache_create + cache_read
+                cache_total = input_tokens + cache_create + cache_read
 
                 from app.models import CONTEXT_LIMITS, calculate_cached_cost_usd
                 max_tokens = CONTEXT_LIMITS.get(self.model, 200000)
                 if self._relay_spec:
                     from app.models import resolve_model
                     max_tokens = CONTEXT_LIMITS.get(resolve_model(self.model), max_tokens)
-                cache_hit = int(cache_read * 100 / cache_total) if cache_total else 0
+                cache_hit = round(cache_read * 100 / cache_total, 2) if cache_total else None
                 from app.models import TOKEN_PRICES
-                prices = TOKEN_PRICES.get(self.model) or {}
+                prices = TOKEN_PRICES.get(price_model) or {}
                 threshold = prices.get("prompt_price_threshold", 0)
                 if threshold:
                     request_prompt_totals = {
@@ -2507,14 +2544,14 @@ class ClaudeBackend:
 
                     if not request_prompt_usage_complete:
                         cost_cached = calculate_cached_cost_usd(
-                            self.model,
+                            price_model,
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                             cache_read_tokens=cache_read,
                             cache_write_5m_tokens=cache_create_5m,
                             cache_write_1h_tokens=cache_create_1h,
                             apply_prompt_tier=False,
-                        ) or 0.0
+                        )
                         prompt_tokens = input_tokens + cache_read + cache_create
                         if request_usages:
                             prompt_tokens = max(
@@ -2528,17 +2565,17 @@ class ClaudeBackend:
                         price_may_be_understated = prompt_tokens > threshold
                 else:
                     cost_cached = calculate_cached_cost_usd(
-                        self.model,
+                        price_model,
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
                         cache_read_tokens=cache_read,
                         cache_write_5m_tokens=cache_create_5m,
                         cache_write_1h_tokens=cache_create_1h,
-                    ) or 0.0
+                    )
             elif request_usages:
                 from app.models import TOKEN_PRICES, calculate_cached_cost_usd
 
-                prices = TOKEN_PRICES.get(self.model) or {}
+                prices = TOKEN_PRICES.get(price_model) or {}
                 threshold = prices.get("prompt_price_threshold", 0)
                 request_costs = [
                     calculate_cached_cost_usd(
@@ -2557,13 +2594,19 @@ class ClaudeBackend:
                 if threshold and request_usage_incomplete:
                     price_may_be_understated = True
 
+            output_complete = (isinstance(usage, dict) and type(usage.get("output_tokens")) is int
+                               and usage["output_tokens"] >= 0)
+            complete = output_complete and type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0
+            if (usage and not complete) or (not usage and request_usage_incomplete):
+                cost_cached = None
+            api_duration_ms = self._api_delta(provider_api_duration_ms)
             if denials:
                 logger.info(f"[{self.model}] {len(denials)} permission denial(s) this turn")
 
             turn_usage = TurnUsage(
                 AggregateUsage.normalized(
                     input_tokens=input_tokens,
-                    accuracy="reported" if usage else "unknown",
+                    accuracy="reported" if complete else "unknown",
                     output_tokens=output_tokens,
                     cache_read_tokens=cache_read,
                     cache_create_tokens=cache_create,
@@ -2572,7 +2615,7 @@ class ClaudeBackend:
                 deferred_context(max_tokens, "claude_context_usage"),
             )
             events.append(AgentEvent("turn_end", f"stop_reason={sr}, num_turns={nt}", metadata={
-                "event_id": getattr(msg, "uuid", None) or "",
+                "event_id": event_id,
                 "session_id": self._session_id,
                 "ok": not is_err,
                 "is_error": is_err,
@@ -2581,15 +2624,19 @@ class ClaudeBackend:
                 "stop_reason": sr,
                 "num_turns": nt,
                 "turn_duration_ms": turn_duration_ms,
-                "api_duration_ms": provider_api_duration_ms,
-                "duration_basis": "api" if provider_api_duration_ms else "turn" if turn_duration_ms else None,
+                "api_duration_ms": api_duration_ms,
+                "duration_basis": "api" if api_duration_ms else "turn" if turn_duration_ms else None,
+                # Verbatim process counter, never the effective speed denominator.
                 "provider_api_duration_ms": provider_api_duration_ms,
                 "reasoning_tokens": reasoning_tokens,
                 "cost_usd": cost,
-                "cost_usd_cached": round(cost_cached, 6),
+                "cost_unaccounted": cost is None,
+                "provider_cost_cumulative": True,
+                "cost_usd_cached": round(cost_cached, 6) if cost_cached is not None else None,
+                "cached_cost_is_delta": True,
                 "price_may_be_understated": price_may_be_understated,
                 "cache_hit": cache_hit,
-                **turn_usage.metadata(),
+                **turn_usage.metadata(output_complete=output_complete),
             }, usage=turn_usage))
 
         # V-919: the session id used to arrive only with ResultMessage, so a first turn cut by a
@@ -2656,7 +2703,7 @@ class ClaudeBackend:
             cache_create = max(cache_create, cache_create_5m + cache_create_1h)
 
         request_usage = {
-            "model": str(getattr(msg, "model", "") or ""),
+            "model": self._price_model(str(getattr(msg, "model", "") or "")),
             "input_tokens": int(usage.get("input_tokens", 0) or 0),
             "output_tokens": int(usage.get("output_tokens", 0) or 0),
             "cache_read_tokens": int(usage.get("cache_read_input_tokens", 0) or 0),
