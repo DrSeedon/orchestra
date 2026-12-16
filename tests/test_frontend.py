@@ -1071,7 +1071,7 @@ def test_header_has_orch_tabs(dashboard_browser: Browser):
         page.close()
 
 
-def test_hidden_orchestrator_menu_shares_tab_status_and_cache_builders():
+def test_hidden_orchestrator_menu_shares_tab_status_builder():
     source = (Path(__file__).parent.parent / "app/static/js/app.js").read_text()
 
     def function_source(name):
@@ -1087,84 +1087,73 @@ def test_hidden_orchestrator_menu_shares_tab_status_and_cache_builders():
     assert "_orchState(o)" in painter
     assert "_paintStatusDot(dot, o)" in tabs
     assert "_paintStatusDot(status, o)" in hidden
-    assert "_orchCachePill(o)" in tabs
-    assert "_orchCachePill(o)" in hidden
     assert "_updateHiddenBtn()" in live_update
 
 
-def test_hidden_orchestrator_list_reuses_tab_status_and_cache(dashboard_browser: Browser):
+def test_orchestrator_tabs_and_hidden_list_show_status_without_cache_warmth(
+    dashboard_browser: Browser,
+):
     page = dashboard_browser.new_page()
     try:
         _goto_dashboard(page)
         result = page.evaluate("""() => {
-            const now = Date.now();
-            Date.now = () => now;
-            const turn = new Date(now - 5 * 60_000).toISOString();
+            const turn = minutesAgo => new Date(Date.now() - minutesAgo * 60_000).toISOString();
             const rows = [
-                {name: 'running-orchestrator', status: 'running', any_running: true, any_waiting: false},
-                {name: 'waiting-orchestrator', status: 'idle', any_running: false, any_waiting: true},
-                {name: 'idle-orchestrator', status: 'idle', any_running: false, any_waiting: false},
-            ].map((row, index) => ({
-                id: `hidden-${index}`, scope: `/hidden/${index}`, ...row,
-                cache_ttl_seconds: 3600, last_turn_ts: turn,
-            }));
+                {name: 'running-orchestrator', status: 'running', model: 'agy-sonnet',
+                 cache_ttl_seconds: 3300, cache_ttl_approximate: true, last_turn_ts: turn(1)},
+                {name: 'waiting-orchestrator', status: 'idle', any_waiting: true, model: 'codex',
+                 cache_ttl_seconds: 0, cache_persistent: true, last_turn_ts: turn(120)},
+                {name: 'idle-orchestrator', status: 'idle', model: 'sonnet',
+                 cache_ttl_seconds: 3600, last_turn_ts: turn(90)},
+            ].map((row, index) => ({id: `hidden-${index}`, scope: `/hidden/${index}`, ...row}));
+            const readStatus = (item) => {
+                const dot = item.querySelector('.tab-dot');
+                return {
+                    status: dot.dataset.status,
+                    svgIcon: dot.querySelector('svg')?.dataset.statusIcon || '',
+                    text: item.textContent,
+                    hasCacheTag: Boolean(item.querySelector(
+                        '.cache-pill, [data-tier], [data-cache-expires], [title*="cache" i]'
+                    )),
+                };
+            };
+
             orchData = rows;
             _setHiddenTabs(new Set());
             renderOrchTabs(orchData);
-            const pinned = Object.fromEntries(rows.map(row => {
-                const tab = document.querySelector(
-                    `#orch-tabs .orch-tab[data-orch-name="${row.name}"]`,
-                );
-                const pill = tab.querySelector('.cache-pill');
-                return [row.name, {
-                    status: tab.querySelector('.tab-dot').dataset.status,
-                    svgIcon: tab.querySelector('.tab-dot svg')?.dataset.statusIcon || '',
-                    cache: pill.textContent,
-                    cacheTier: pill.dataset.tier,
-                    cacheExpires: pill.dataset.cacheExpires,
-                }];
-            }));
+            const pinned = rows.map(({name}) => {
+                const tab = document.querySelector(`#orch-tabs [data-orch-name="${name}"]`);
+                return {...readStatus(tab), model: tab.querySelector('.orch-tab-model').title};
+            });
 
             _setHiddenTabs(new Set(rows.map(row => row.name)));
             renderOrchTabs(orchData);
             document.querySelector('#hidden-tabs-btn').click();
-            const hidden = name => {
-                const item = document.querySelector(
-                    `#hidden-tabs-dropdown [data-orch-name="${name}"]`,
-                );
-                const pill = item.querySelector('.cache-pill');
-                return {
-                    status: item.querySelector('.hidden-tab-status').dataset.status,
-                    svgIcon: item.querySelector('.hidden-tab-status svg')?.dataset.statusIcon || '',
-                    cache: pill.textContent,
-                    cacheTier: pill.dataset.tier,
-                    cacheExpires: pill.dataset.cacheExpires,
-                };
-            };
-            const before = Object.fromEntries(rows.map(row => [row.name, hidden(row.name)]));
+            const hidden = name => readStatus(document.querySelector(
+                `#hidden-tabs-dropdown [data-orch-name="${name}"]`
+            ));
+            const before = rows.map(({name}) => hidden(name));
 
-            const waiting = orchData.find(row => row.name === 'waiting-orchestrator');
+            const waiting = rows[1];
             waiting.any_waiting = false;
             waiting.status = 'running';
             waiting.any_running = true;
             updateOrchTabDots();
-            const afterLiveUpdate = hidden(waiting.name);
-            return {pinned, before, afterLiveUpdate};
+            return {pinned, before, afterLiveUpdate: hidden(waiting.name)};
         }""")
     finally:
         page.close()
 
-    assert result["pinned"] == result["before"]
-    assert result["before"]["running-orchestrator"]["status"] == "running"
-    assert result["before"]["running-orchestrator"]["svgIcon"] == "running"
-    assert result["before"]["waiting-orchestrator"]["status"] == "waiting"
-    assert result["before"]["waiting-orchestrator"]["svgIcon"] == "waiting"
-    assert result["before"]["idle-orchestrator"]["status"] == "idle"
-    assert result["before"]["idle-orchestrator"]["svgIcon"] == "idle"
-    assert "🔥" in result["before"]["idle-orchestrator"]["cache"]
-    assert result["afterLiveUpdate"]["status"] == "running"
-    assert result["afterLiveUpdate"]["svgIcon"] == "running"
-    assert result["afterLiveUpdate"]["cache"] == "🔥"
+    for pinned, hidden, state in zip(result["pinned"], result["before"], ("running", "waiting", "idle"), strict=True):
+        assert pinned["status"] == pinned["svgIcon"] == state
+        assert pinned["model"]
+        assert pinned["text"] == state
+        assert hidden["status"] == hidden["svgIcon"] == state
+        assert hidden["text"] == f"👁{state}"
+        assert not pinned["hasCacheTag"] and not hidden["hasCacheTag"]
+    assert result["afterLiveUpdate"] == {
+        "status": "running", "svgIcon": "running", "text": "👁waiting", "hasCacheTag": False,
+    }
 
 
 def test_unread_dot_survives_orchestrator_list_poll(dashboard_browser: Browser):
@@ -1572,128 +1561,44 @@ def test_no_js_errors(dashboard_browser: Browser):
     assert len(errors) == 0, f"JS errors on page: {errors}"
 
 
-def _load_cache_pill_code(page: Page):
-    source = (Path(__file__).parent.parent / "app/static/js/app.js").read_text()
-    block = "function _cachePillState" + source.split(
-        "function _cachePillState", 1,
-    )[1].split("// Client-side countdown", 1)[0]
-    page.set_content("<body></body>")
-    _load_i18n(page)
-    page.add_script_tag(content=block)
-
-
-def test_codex_cache_pill_is_approximate_and_expires_to_unknown(
-    dashboard_browser: Browser,
+@pytest.mark.parametrize(
+    ("model", "status", "age_minutes", "cache_fields"),
+    [
+        ("agy-sonnet", "running", 1, {"cache_ttl_seconds": 3300, "cache_ttl_approximate": True}),
+        ("agy-sonnet", "idle", 29, {"cache_ttl_seconds": 3300, "cache_ttl_approximate": True}),
+        ("agy-sonnet", "idle", 70, {"cache_ttl_seconds": 3300, "cache_ttl_approximate": True}),
+        ("codex", "idle", 120, {"cache_ttl_seconds": 0, "cache_persistent": True}),
+        ("sonnet", "idle", 49, {"cache_ttl_seconds": 3600}),
+        ("sonnet", "idle", 61, {"cache_ttl_seconds": 3600}),
+    ],
+    ids=("running", "warm", "expired-approximate", "persistent", "cooling", "cold"),
+)
+def test_worker_card_preserves_model_status_and_cost_without_cache_warmth(
+    dashboard_browser: Browser, model, status, age_minutes, cache_fields,
 ):
     page = dashboard_browser.new_page()
-    _load_cache_pill_code(page)
-    states = page.evaluate("""() => {
-        const snapshot = (pill) => pill && ({
-            text: pill.textContent,
-            tier: pill.dataset.tier,
-            title: pill.title,
-            approximate: pill.dataset.cacheApproximate,
-        });
-        const recent = new Date(Date.now() - 5 * 60000).toISOString();
-        const expired = new Date(Date.now() - 37 * 60000).toISOString();
-        return {
-            running: snapshot(_cachePill({
-                status: 'running',
-                cache_ttl_seconds: 1800,
-                cache_ttl_approximate: true,
-            })),
-            recent: snapshot(_cachePill({
-                status: 'idle',
-                last_turn_ts: recent,
-                cache_ttl_seconds: 1800,
-                cache_ttl_approximate: true,
-            })),
-            expired: snapshot(_cachePill({
-                status: 'idle',
-                last_turn_ts: expired,
-                cache_ttl_seconds: 1800,
-                cache_ttl_approximate: true,
-            })),
-            invalidTtl: _cachePill({
-                status: 'idle',
-                last_turn_ts: recent,
-                cache_ttl_seconds: 0,
-                cache_ttl_approximate: true,
-            }),
-            missingTurn: _cachePill({
-                status: 'idle',
-                cache_ttl_seconds: 1800,
-                cache_ttl_approximate: true,
-            }),
-            malformedTurn: _cachePill({
-                status: 'idle',
-                last_turn_ts: 'not-a-date',
-                cache_ttl_seconds: 1800,
-                cache_ttl_approximate: true,
-            }),
-        };
-    }""")
-    page.close()
-
-    assert states["running"]["text"] == "🔥≈"
-    assert states["recent"]["text"].startswith("🔥≈")
-    assert states["recent"]["approximate"] == "1"
-    assert states["expired"]["text"] == "🧊? +7m"
-    assert states["expired"]["tier"] == "unknown"
-    assert "7m past" in states["expired"]["title"]
-    assert "not guaranteed" in states["expired"]["title"]
-    assert states["invalidTtl"] is None
-    assert states["missingTurn"] is None
-    assert states["malformedTurn"] is None
-
-
-def test_persistent_cache_pill_never_goes_cold(dashboard_browser: Browser):
-    page = dashboard_browser.new_page()
-    _load_cache_pill_code(page)
-    states = page.evaluate("""() => {
-        const old = new Date(Date.now() - 30 * 3600000).toISOString();
-        const snap = (pill) => pill && {text: pill.textContent, tier: pill.dataset.tier};
-        return {
-            idle: snap(_cachePill({status: 'idle', last_turn_ts: old,
-                cache_ttl_seconds: 0, cache_persistent: true})),
-            running: snap(_cachePill({status: 'running',
-                cache_ttl_seconds: 0, cache_persistent: true})),
-            neverRan: _cachePill({status: 'idle', cache_persistent: true}),
-        };
-    }""")
-    page.close()
-
-    assert states["idle"] == {"text": "♾", "tier": "persistent"}
-    assert states["running"]["text"] == "🔥"
-    assert states["neverRan"] is None
-
-
-def test_claude_cache_pill_keeps_exact_thresholds(dashboard_browser: Browser):
-    page = dashboard_browser.new_page()
-    _load_cache_pill_code(page)
-    states = page.evaluate("""() => {
-        const stateAt = (minutesAgo) => {
-            const pill = _cachePill({
-                status: 'idle',
-                last_turn_ts: new Date(Date.now() - minutesAgo * 60000).toISOString(),
-                cache_ttl_seconds: 3600,
-                cache_ttl_approximate: false,
-            });
-            return {tier: pill.dataset.tier};
-        };
-        return {
-            hot: stateAt(20),
-            warm: stateAt(45),
-            cooling: stateAt(49),
-            cold: stateAt(61),
-        };
-    }""")
-    page.close()
-
-    assert states["hot"]["tier"] == "hot"
-    assert states["warm"]["tier"] == "warm"
-    assert states["cooling"]["tier"] == "cooling"
-    assert states["cold"]["tier"] == "cold"
+    try:
+        _goto_dashboard(page)
+        page.evaluate("""({model, status, ageMinutes, cacheFields}) => {
+            const worker = {
+                id: 'cache-policy-worker', name: 'sample-worker', role: 'worker',
+                model, status, cost_usd: 2.25, ...cacheFields,
+                last_turn_ts: new Date(Date.now() - ageMinutes * 60_000).toISOString(),
+            };
+            const list = document.createElement('div');
+            list.id = 'worker-fixture';
+            list.append(createAgentItem(worker));
+            document.body.prepend(list);
+        }""", {"model": model, "status": status, "ageMinutes": age_minutes, "cacheFields": cache_fields})
+        card = page.locator("#worker-fixture .agent-item")
+        expect(card.get_by_text("sample-worker", exact=True)).to_be_visible()
+        expect(card.locator(".agent-status")).to_have_attribute("data-status", status)
+        expect(card.locator(".ds-model")).to_be_visible()
+        expect(card.get_by_text("$2.25", exact=True)).to_be_visible()
+        expect(card.locator('.cache-pill, [data-tier], [data-cache-expires], [title*="cache" i]')).to_have_count(0)
+        expect(card).not_to_contain_text(re.compile(r"[🔥🟡🔴🧊♾∞]|\b\d+m\b"))
+    finally:
+        page.close()
 
 
 def _open_tool_fixture_page(browser: Browser) -> Page:

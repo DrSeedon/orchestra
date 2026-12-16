@@ -307,7 +307,7 @@ def _payload():
     }
 
 
-def _page(browser: Browser, width=1600, height=1000) -> Page:
+def _page(browser: Browser, width=1600, height=1000, *, payload=None) -> Page:
     page = browser.new_page(viewport={"width": width, "height": height})
     page.set_content(
         """
@@ -346,7 +346,7 @@ def _page(browser: Browser, width=1600, height=1000) -> Page:
                 destroy() { this.destroyed = true; }
             };
         }""",
-        _payload(),
+        _payload() if payload is None else payload,
     )
     page.add_style_tag(path=str(ROOT / "app/static/css/style.css"))
     page.add_script_tag(path=str(UTILS_JS.with_name("theme.js")))
@@ -475,6 +475,40 @@ def test_modal_uses_one_snapshot_request_and_tabs_do_not_refetch(browser):
     expect(page.locator("#analytics-agent-table tr")).to_have_count(2)
     assert len(page.evaluate("analyticsCalls")) == 2
     page.close()
+
+
+def test_provider_and_efficiency_cards_show_cache_metrics_without_ttl(browser):
+    payload = _payload()
+    payload["providers"]["codex"].update(
+        cache_ttl_seconds=0, cache_ttl_approximate=False, cache_persistent=True,
+    )
+    payload["providers"]["antigravity"] = {
+        "turns": 24, "priced_turns": 24, "cost_usd": 6.75,
+        "comparable_turns": 18, "cold_starts": 3, "cache_hit_pct": 82,
+        "cache_ttl_seconds": 3300, "cache_ttl_approximate": True,
+    }
+    page = _page(browser, payload=payload)
+    removed_labels = re.compile(r"\bTTL\b|\b(?:30|55|60)\s+min\b|[∞♾]|Cache lifetime")
+    try:
+        page.evaluate("openAnalyticsModal()")
+        body = page.locator("#analytics-body")
+        agy = body.locator('[data-analytics-provider="antigravity"]')
+        expect(agy).to_contain_text("$6.75")
+        metrics = agy.locator(".analytics-provider-metrics")
+        expect(metrics.locator("span")).to_have_text(["Turns", "Cache hit", "Cold starts"])
+        expect(metrics.locator("strong")).to_have_text(["24", "82%", "3"])
+        expect(body.locator('[data-analytics-provider="codex"]')).to_contain_text("71%")
+        expect(body.locator(".analytics-signal", has_text="68 cold starts")).to_be_visible()
+        expect(body).not_to_contain_text(removed_labels)
+
+        page.locator('[data-analytics-view="efficiency"]').click()
+        cards = body.locator(".analytics-cache-card")
+        expect(cards.filter(has_text="82%")).to_contain_text("comparable turns: 18 · cold starts: 3")
+        expect(cards.filter(has_text="71%")).to_contain_text("comparable turns: 133 · cold starts: 38")
+        expect(body.get_by_text("Where work went")).to_be_visible()
+        expect(body).not_to_contain_text(removed_labels)
+    finally:
+        page.close()
 
 
 def test_model_speed_view_renders_current_values_and_history_chart(browser):

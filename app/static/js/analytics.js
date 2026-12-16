@@ -485,11 +485,6 @@ function _analyticsProviderCard(provider, stats) {
     };
     const capacity = _analyticsCapacity(provider);
     const { title, runtime } = meta;
-    const ttl = stats.cache_persistent
-        ? '∞'
-        : stats.cache_ttl_seconds
-        ? `${Math.round(stats.cache_ttl_seconds / 60)} min${stats.cache_ttl_approximate ? ' ≈' : ''}`
-        : '—';
     let windows = '';
     if (capacity) {
         windows = meta.windows(capacity)
@@ -513,7 +508,6 @@ function _analyticsProviderCard(provider, stats) {
             <div><span>${T('Turns')}</span><strong>${_analyticsNumber(stats.turns)}</strong></div>
             <div><span>${T('Cache hit')}</span><strong>${stats.cache_hit_pct == null ? '—' : `${_formatPercent(stats.cache_hit_pct)}%`}</strong></div>
             <div><span>${T('Cold starts')}</span><strong>${_analyticsNumber(stats.cold_starts)}</strong></div>
-            <div><span>${T('TTL')}</span><strong>${ttl}</strong></div>
         </div>
         <div class="analytics-window-list">${windows || '<span class="analytics-muted">' + T('Provider limits unavailable — values not substituted with zeros.') + '</span>'}</div>
     </article>`;
@@ -564,7 +558,7 @@ function _analyticsSignalRows() {
     const period = _analyticsPayload.period || {};
     return `
         <div class="analytics-signal"><span class="${anomalies.length ? 'analytics-text-warn' : 'analytics-text-ok'}">${anomalies.length ? T('CHECK') : T('OK')}</span><div><strong>${T('{n} anomalous agents', {n: anomalies.length})}</strong><p>${T('Signal: priced turn cost ≥ 4× median with two or more priced turns.')}</p></div></div>
-        <div class="analytics-signal"><span>${cold ? _analyticsEsc(cold[0].toUpperCase()) : '—'}</span><div><strong>${cold ? T('{n} cold starts', {n: _analyticsNumber(cold[1].cold_starts)}) : T('Cache still empty')}</strong><p>${T('Cache lifetime computed separately per client.')}</p></div></div>
+        ${cold ? `<div class="analytics-signal"><span>${_analyticsEsc(cold[0].toUpperCase())}</span><div><strong>${T('{n} cold starts', {n: _analyticsNumber(cold[1].cold_starts)})}</strong></div></div>` : ''}
         <div class="analytics-signal"><span class="${period.complete ? 'analytics-text-ok' : 'analytics-text-warn'}">${period.complete ? T('FULL') : T('PART')}</span><div><strong>${period.complete ? T('Full window') : T('Partial retention')}</strong><p>${period.observed_from ? T('Observing since {time}.', {time: _analyticsDateTime(period.observed_from)}) : T('No observations for period.')}</p></div></div>`;
 }
 
@@ -644,9 +638,8 @@ function _analyticsRenderEfficiency(body) {
                 <div class="analytics-section-head"><div><span class="analytics-kicker">${T('Cache')}</span><h3>${T('Efficiency by clients')}</h3></div><span>${T('only comparable turns')}</span></div>
                 <div class="analytics-cache-grid">${Object.keys(_PROVIDER_META).filter(p => providers[p]).map(provider => {
                     const item = providers[provider] || {};
-                    const ttl = item.cache_ttl_seconds ? Math.round(item.cache_ttl_seconds / 60) : null;
                     return `<div class="analytics-cache-card">
-                        <div><strong>${T(_PROVIDER_META[provider].title)}</strong><span>${T('TTL')} ${item.cache_persistent ? '∞' : ttl == null ? '—' : `${ttl} min${item.cache_ttl_approximate ? ' ≈' : ''}`}</span></div>
+                        <strong>${T(_PROVIDER_META[provider].title)}</strong>
                         <b>${item.cache_hit_pct == null ? '—' : `${_formatPercent(item.cache_hit_pct)}%`}</b>
                         <p>${T('comparable turns: {n}', {n: _analyticsNumber(item.comparable_turns)})} · ${T('cold starts: {n}', {n: _analyticsNumber(item.cold_starts)})}</p>
                     </div>`;

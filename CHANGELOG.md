@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Removed** prompt-cache timers and state badges from dashboard tabs, agent
+  cards, Info and analytics. Analytics still shows cache-hit percentages,
+  historical cold-start counts, token usage and costs (V-1556).
 - **Fixed** per-turn API time, cached costs, token coverage and speed calculations
   across providers. Recovered turns retain measured counters and charts now show
   the timing source for each window and gaps between samples (V-1552).

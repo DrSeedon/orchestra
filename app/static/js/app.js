@@ -1917,7 +1917,6 @@ document.addEventListener('DOMContentLoaded', () => {
     initUsageBar();
     QuotaPanel.init();
     Connection.init();
-    _startCacheCountdown();
 });
 
 let eventSource = null;
@@ -2041,6 +2040,8 @@ function _initPollingVisibility() {
 
 function scheduleRefresh() {
     _pollRegister('sessions', refreshSessions, 3000);
+    // Refresh the full tab list to discover orchestrators added or removed elsewhere.
+    _pollRegister('orchestrators', loadOrchestrators, 60000, false);
 }
 
 // Чей журнал сейчас в #chat. Сверяется с тем, что называет поток: сервер разрешает
@@ -4622,17 +4623,6 @@ function _syncUnreadDot(tab, scope, orch = null) {
     }
 }
 
-function _orchCachePill(o) {
-    const pill = _cachePill(o);
-    if (!pill) return null;
-    pill.style.fontSize = '9px';
-    pill.style.marginLeft = '3px';
-    pill.style.verticalAlign = 'middle';
-    pill.dataset.hideCold = '1';
-    if (pill.dataset.tier === 'cold') pill.style.display = 'none';
-    return pill;
-}
-
 function renderOrchTabs(sorted) {
     const tabs = $('#orch-tabs');
     tabs.innerHTML = '';
@@ -4667,11 +4657,6 @@ function renderOrchTabs(sorted) {
             modelDot.style.setProperty('--ds-c', modelColorVar(o.model));
             modelDot.title = _shortModel(o.model);
             rightCluster.appendChild(modelDot);
-        }
-        // Cache indicator on orch tab — reuse _cachePill / _renderCachePill so countdown ticks them
-        const orchPill = _orchCachePill(o);
-        if (orchPill) {
-            rightCluster.appendChild(orchPill);
         }
         const dot = document.createElement('span');
         dot.className = 'tab-dot';
@@ -5004,8 +4989,6 @@ function _renderHiddenTabsDropdown(dd) {
         label.dataset.i18nSkip = '1';
 
         item.append(restore, status, label);
-        const cachePill = _orchCachePill(o);
-        if (cachePill) item.appendChild(cachePill);
         item.addEventListener('mouseenter', () => item.style.background = 'rgba(51,65,85,0.5)');
         item.addEventListener('mouseleave', () => item.style.background = '');
         item.addEventListener('click', () => {
@@ -7074,64 +7057,8 @@ function renderAgentList(sessions) {
 let _roleIcons = {'orchestrator':'👑','worker':'⚙️','full-cycle':'🔄','sub-orchestrator':'🎯','reviewer':'🔍','watcher':'👁️'};
 fetch('/api/role-icons').then(r=>r.json()).then(d=>{_roleIcons={..._roleIcons,...d}}).catch(()=>{});
 
-// Cache timer pill. Claude has an exact 1h policy; Codex exposes a ≈30m reference window.
 function _shortModel(m) {
     return modelShortLabel(m);
-}
-
-function _cachePillState({running, expiresAt, ttlMs, approximate, nowMs = Date.now()}) {
-    const ttlMin = ttlMs / 60000;
-    if (running) {
-        return approximate
-            ? {
-                tier: 'hot', label: '🔥≈', color: '#22c55e',
-                title: T('Running — Codex cache reference window ≈{ttl}m; actual ChatGPT TTL is not guaranteed', {ttl: ttlMin}),
-            }
-            : {
-                tier: 'hot', label: '🔥', color: '#22c55e',
-                title: T('Running — cache refreshes every turn'),
-            };
-    }
-
-    const remMin = Math.floor((expiresAt - nowMs) / 60000);
-    if (remMin <= 0) {
-        const pastReferenceMin = Math.max(0, Math.floor((nowMs - expiresAt) / 60000));
-        const pastReference = _cacheDuration(pastReferenceMin);
-        return approximate
-            ? {
-                tier: 'unknown', label: `🧊? +${pastReference}`, color: '#64748b',
-                title: T('Codex cache state unknown · {past} past the ≈{ttl}m reference window; actual ChatGPT TTL is not guaranteed', {past: pastReference, ttl: ttlMin}),
-            }
-            : {
-                tier: 'cold', label: '🧊', color: '#64748b',
-                title: T('Cache cold — next turn ~20× costlier'),
-            };
-    }
-
-    let tier, label, color;
-    const marker = approximate ? '≈' : '';
-    if (remMin > ttlMin * 0.5) {
-        tier = 'hot'; label = `🔥${marker}${remMin}m`; color = '#22c55e';
-    } else if (remMin >= ttlMin * 0.2) {
-        tier = 'warm'; label = `🟡${marker}${remMin}m`; color = '#eab308';
-    } else {
-        tier = 'cooling'; label = `🔴${marker}${remMin}m`; color = '#ef4444';
-    }
-    const title = approximate
-        ? T('Codex cache ≈{rem}m within a {ttl}m reference window; actual ChatGPT TTL is not guaranteed', {rem: remMin, ttl: ttlMin})
-        : T('Cache {rem}m — after expiry ~20× costlier', {rem: remMin});
-    return {tier, label, color, title};
-}
-
-function _cacheDuration(totalMinutes) {
-    const minutes = Math.max(0, Math.floor(totalMinutes));
-    if (minutes < 60) return `${minutes}m`;
-    const hours = Math.floor(minutes / 60);
-    const remainingMinutes = minutes % 60;
-    if (hours < 24) return `${hours}h${remainingMinutes ? `${remainingMinutes}m` : ''}`;
-    const days = Math.floor(hours / 24);
-    const remainingHours = hours % 24;
-    return `${days}d${remainingHours ? `${remainingHours}h` : ''}`;
 }
 
 // Native player chrome covers burned-in subtitles: hide it (and the cursor) 2 s after the last
@@ -7153,71 +7080,6 @@ function _autoHideVideoControls(video, delayMs = 2000) {
         .forEach(ev => video.addEventListener(ev, show));
     video.addEventListener('pause', () => clearTimeout(timer));
     video.tabIndex = 0;
-}
-
-function _cachePill(s) {
-    const isDead = s.status === 'stopped' || s.status === 'error' || s.status === 'archived';
-    if (isDead) return null;
-    const running = s.status === 'running' || s.status === 'starting';
-    if (s.cache_persistent === true) {
-        if (!running && !s.last_turn_ts) return null;
-        const pill = document.createElement('span');
-        pill.className = 'cache-pill';
-        pill.textContent = running ? '🔥' : '♾';
-        pill.style.color = '#22c55e';
-        pill.title = T('Cache is kept indefinitely for ChatGPT login — resuming an old conversation hits it');
-        pill.dataset.tier = 'persistent';
-        return pill;
-    }
-    const rawTtl = s.cache_ttl_seconds == null ? 3600 : Number(s.cache_ttl_seconds);
-    if (!Number.isFinite(rawTtl) || rawTtl <= 0) return null;
-    const ttl = rawTtl * 1000;
-    let expiresAt = null;
-    if (!running) {
-        if (!s.last_turn_ts) return null;  // never ran a turn → no cache to time
-        const lastTurn = new Date(s.last_turn_ts).getTime();
-        if (!Number.isFinite(lastTurn)) return null;
-        expiresAt = lastTurn + ttl;
-    }
-    const pill = document.createElement('span');
-    pill.className = 'cache-pill';
-    pill.dataset.cacheTtlMs = String(ttl);
-    pill.dataset.cacheApproximate = s.cache_ttl_approximate === true ? '1' : '0';
-    if (running) {
-        pill.dataset.cacheRunning = '1';
-    } else {
-        pill.dataset.cacheExpires = String(expiresAt);
-    }
-    _renderCachePill(pill);
-    return pill;
-}
-
-function _renderCachePill(pill) {
-    const running = pill.dataset.cacheRunning === '1';
-    const ttlMs = Number(pill.dataset.cacheTtlMs);
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return;
-    const state = _cachePillState({
-        running,
-        expiresAt: Number(pill.dataset.cacheExpires),
-        ttlMs,
-        approximate: pill.dataset.cacheApproximate === '1',
-    });
-    pill.textContent = state.label;
-    pill.style.color = state.color;
-    pill.title = state.title;
-    pill.dataset.tier = state.tier;
-    if (pill.dataset.hideCold === '1') pill.style.display = state.tier === 'cold' ? 'none' : '';
-}
-
-// Client-side countdown — re-render all pills every 30s without re-polling
-function _startCacheCountdown() {
-    if (window._cacheTimer) return;
-    window._cacheTimer = setInterval(() => {
-        document.querySelectorAll('.cache-pill[data-cache-expires]').forEach(_renderCachePill);
-    }, 30000);
-    // Refresh orch tabs every 60s to pick up new last_turn_ts; the poll coordinator
-    // pauses it while hidden and coalesces the startup request with this first tick.
-    _pollRegister('orchestrators', loadOrchestrators, 60000, false);
 }
 
 function _styleAgentItem(item, session) {
@@ -7267,8 +7129,6 @@ function createAgentItem(s) {
 
     const meta = document.createElement('div');
     meta.className = 'text-xs text-slate-600 mt-0.5 flex items-center gap-1';
-    const pill = _cachePill(s);
-    if (pill) meta.appendChild(pill);
     meta.appendChild(modelBadge(s.model || ''));
     if (isHubModel(s.model)) meta.appendChild(hubBadge());
     if (s.cost_usd > 0) {
@@ -8465,60 +8325,7 @@ function _checklistCardHtml(session) {
     return `<article class="info-worker-card"><div class="info-worker-head"><span style="color:${stateColor}">●</span><span class="info-worker-name">${name}</span><span class="info-worker-model">${model}</span></div><div class="text-[9px] text-slate-500 mt-1">${escHtml(T(session.status || 'running'))}${checklist.updated_at ? ` · ${T('Updated')} ${escHtml(_infoTime(checklist.updated_at))}` : ''}</div><div class="info-check-progress"><div class="info-check-progress-head"><span>${T('Checklist')}</span><strong>${checklist.completed} ${T('of')} ${checklist.total}</strong></div><div class="info-check-track"><span style="width:${percent}%"></span></div>${checklist.current ? `<div class="info-check-current">${T('Current step')}: ${escHtml(checklist.current)}</div>` : ''}</div><div class="info-checklist">${items}</div>${reminder}</article>`;
 }
 
-function _cacheWarmthTier(ageMinutes, providerPinConfigured) {
-    if (providerPinConfigured) return 'provider-pin';
-    if (!Number.isFinite(ageMinutes) || ageMinutes < 0) return 'unknown';
-    if (ageMinutes <= 10) return 'sticky-boundary';
-    if (ageMinutes <= 30) return 'observed-window';
-    return 'unknown';
-}
-
-function _cacheWarmthHtml(session, usage) {
-    const model = session.model || '';
-    const providerMeta = _modelMeta(model);
-    if (session.backend_type !== 'harness' || providerMeta?.provider !== 'openrouter') return '';
-    const turn = usage?.turns?.[0];
-    const pin = usage?.provider_pin_configured === true;
-    let state = T('No successful OpenRouter turn recorded for this session.');
-    let details = '';
-    let tier = 'no-data';
-    if (turn) {
-        const ts = new Date(turn.ts);
-        const ageMinutes = (Date.now() - ts.getTime()) / 60000;
-        tier = _cacheWarmthTier(ageMinutes, pin);
-        const ageLabel = Number.isFinite(ageMinutes) && ageMinutes >= 0
-            ? T('{n} min ago', {n: new Intl.NumberFormat(orchLocale(), {maximumFractionDigits: 0}).format(ageMinutes)})
-            : T('time unavailable');
-        if (tier === 'provider-pin') {
-            state = T('Manual provider pin configured — OpenRouter sticky routing is not applied. Cache state is not inferred from these boundaries.');
-        } else if (tier === 'sticky-boundary') {
-            state = T('Within the 10-minute OpenRouter sticky-routing boundary; this is not a cache TTL guarantee.');
-        } else if (tier === 'observed-window') {
-            state = T('Within the empirically observed 10–30 minute cache behavior window; not a provider TTL guarantee.');
-        } else {
-            state = T('Beyond the empirically observed 30-minute window; cache state is unknown, not a provider TTL guarantee.');
-        }
-        const cacheTotal = Number(turn.input_tokens || 0) + Number(turn.cache_read_tokens || 0);
-        const cacheShare = cacheTotal > 0
-            ? `${new Intl.NumberFormat(orchLocale(), {style: 'percent', maximumFractionDigits: 1}).format(Number(turn.cache_read_tokens || 0) / cacheTotal)}`
-            : T('not measurable');
-        const records = Array.isArray(turn.provider_source_records) ? turn.provider_source_records : [];
-        const response = records.at(-1)?.response || {};
-        const actualProvider = response.provider_name || response.provider || T('unknown');
-        const actualModel = response.model || turn.model || model || T('unknown');
-        const cost = turn.cost_unaccounted || turn.cost_usd == null ? T('unknown') : fmtCost(turn.cost_usd);
-        details = `<div>${T('Last successful turn')}: ${escHtml(ageLabel)} · ${escHtml(ts.toLocaleString(orchLocale()))}</div>
-            <div>${T('Provider / model')}: ${escHtml(actualProvider)} · ${escHtml(actualModel)}</div>
-            <div>${T('Measured cache share')}: ${escHtml(cacheShare)} · ${T('Turn cost')}: ${escHtml(cost)}</div>`;
-    }
-    return `<section class="info-cache-warmth" data-tier="${tier}" aria-label="${escHtml(T('OpenRouter cache warmth'))}">
-        <div class="info-panel-heading">${T('OpenRouter cache warmth')}</div>
-        <p>${escHtml(state)}</p>${details}
-        <small>${T('Routing evidence: 10-minute sticky-routing boundary; cache persistence has been observed at 10–30 minutes and beyond 30 minutes is unknown. These are empirical observations, not provider TTL guarantees.')}</small>
-    </section>`;
-}
-
-function renderInfoPanel(data, usage = null) {
+function renderInfoPanel(data) {
     const panel = $('#info-panel');
     if (!panel) return;
     if (!data) {
@@ -8527,7 +8334,6 @@ function renderInfoPanel(data, usage = null) {
     }
     const session = currentSessions.find(s => s.name === data.session?.name) || {name: data.session?.name || selectedAgent};
     let html = '';
-    html += _cacheWarmthHtml(session, usage);
     if (data.session?.is_orchestrator) {
         const workers = (data.children || []).filter(child => child.checklist?.total > 0);
         html += `<div class="info-panel-heading">${T('Workers this session')}</div>`;
@@ -8550,12 +8356,7 @@ async function loadInfoPanel() {
     if (!_infoTabActive || !selectedAgent || !currentScope) return;
     try {
         const data = await api(`/api/sessions/${encodeURIComponent(selectedAgent)}/info-panel?scope=${encodeURIComponent(currentScope)}`, {pollKey: 'info-panel'});
-        let warmth = null;
-        const session = currentSessions.find(s => s.name === data.session?.name);
-        if (session?.backend_type === 'harness' && _modelMeta(session.model)?.provider === 'openrouter') {
-            warmth = await api(`/api/usage/turns?scope=${encodeURIComponent(currentScope)}&session_id=${encodeURIComponent(data.session.id)}&limit=1`, {pollKey: 'cache-warmth'});
-        }
-        if (selectedAgent === data.session?.name) renderInfoPanel(data, warmth);
+        if (selectedAgent === data.session?.name) renderInfoPanel(data);
     } catch (error) {
         const panel = $('#info-panel');
         if (panel && _infoTabActive) panel.innerHTML = `<div class="p-3 text-center text-slate-500">${T('Could not load information panel')}: ${escHtml(error.message)}</div>`;

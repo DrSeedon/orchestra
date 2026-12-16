@@ -28,7 +28,6 @@ function T(text, args={}) {
     for (const [key, value] of Object.entries(args)) text = text.replaceAll('{'+key+'}', value);
     return text;
 }
-function _cachePill() { return null; }
 function modelBadge() { return new Element(); }
 function _modelReasonBadge() { return null; }
 function isHubModel() { return false; }

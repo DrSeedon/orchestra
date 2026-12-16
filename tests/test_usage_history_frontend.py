@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Browser, sync_playwright
+from playwright.sync_api import Browser, expect, sync_playwright
 
 ROOT = Path(__file__).parent.parent
 UTILS_JS = ROOT / "app/static/js/utils.js"
@@ -135,21 +135,55 @@ def test_slow_usage_aggregation_is_one_valid_request_not_a_network_failure(brows
     page.close()
 
 
-def test_openrouter_cache_warmth_classifies_empirical_windows_and_pin(browser):
+def test_openrouter_info_shows_checklist_and_measured_context_without_warmth(browser):
     page = _page_with_api(browser)
-    tiers = page.evaluate("""() => [
-        _cacheWarmthTier(10, false),
-        _cacheWarmthTier(10.01, false),
-        _cacheWarmthTier(30, false),
-        _cacheWarmthTier(30.01, false),
-        _cacheWarmthTier(2, true),
-        _cacheWarmthTier(NaN, false),
-    ]""")
-    assert tiers == [
-        "sticky-boundary", "observed-window", "observed-window", "unknown",
-        "provider-pin", "unknown",
-    ]
-    page.close()
+    session = {
+        "id": "sample-session", "name": "sample-worker", "scope": "/sample",
+        "backend_type": "harness", "model": "sample-openrouter-model", "status": "running",
+    }
+    usage_requests = []
+
+    def usage_turns(route):
+        usage_requests.append(route.request.url)
+        route.fulfill(json={
+            "provider_pin_configured": True,
+            "turns": [{"ts": "2026-07-24T05:10:00Z", "input_tokens": 4000,
+                       "cache_read_tokens": 6000, "cost_usd": 0.02}],
+        })
+
+    page.route("**/api/usage/turns?**", usage_turns)
+    page.route("**/info-panel?**", lambda route: route.fulfill(json={
+        "session": session,
+        "checklist": {"completed": 0, "total": 1, "current": "Review report", "items": [
+            {"text": "Review report", "current": True, "estimate_minutes": 5, "actual_seconds": 75},
+        ]},
+    }))
+    page.route("**/context?**", lambda route: route.fulfill(json={
+        "percentage": 25, "total_tokens": 10000, "max_tokens": 40000,
+        "cache_hit": 60, "cache_hit_accuracy": "measured",
+    }))
+    try:
+        page.evaluate("""async session => {
+            document.body.insertAdjacentHTML('beforeend', '<div id="info-panel"></div><span id="ai-context"></span>');
+            _MODELS = [{id: session.model, provider: 'openrouter'}];
+            currentSessions = [session];
+            selectedAgent = session.name;
+            currentScope = session.scope;
+            _infoTabActive = true;
+            await loadInfoPanel();
+            await fetchAgentContext(session.name);
+        }""", session)
+        panel = page.locator("#info-panel")
+        expect(panel.get_by_text("Task progress", exact=True)).to_be_visible()
+        expect(panel.locator(".info-check-current")).to_contain_text("Review report")
+        expect(panel.locator("[data-checklist-elapsed]")).to_have_text("1:15")
+        expect(panel.locator("[data-estimate-minutes]")).to_contain_text("5 min")
+        expect(panel.locator(".info-cache-warmth, [data-tier]")).to_have_count(0)
+        expect(panel).not_to_contain_text(re.compile(r"sticky.routing|cache warmth|provider pin|TTL", re.I))
+        expect(page.locator("#ai-context")).to_have_text("25% (10k/40k) · cache 60.00%")
+        assert usage_requests == []
+    finally:
+        page.close()
 
 
 def _history(count: int, *, provider_usage=None, step: int = 30, skip: int = 0,
