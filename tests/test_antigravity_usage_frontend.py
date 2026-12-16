@@ -201,6 +201,8 @@ def test_t4_antigravity_does_not_regress_desktop_usage_bar_overflow(browser):
 
 def test_antigravity_desktop_renders_two_distinct_single_row_chips(browser):
     page = _page(browser, _three_groups(), width=1720)
+    # Classic gives provider buckets distinct borders; winter themes use a shared border.
+    page.evaluate("setTheme('classic', {persist: false})")
     compact = page.locator('[data-usage-compact-provider="antigravity"]')
     # Compact top bar shows both 5h and 7d windows for Gemini and Claude/3P (Argon removed)
     expect(compact.locator("[data-agy-window]")).to_have_count(4)
@@ -271,14 +273,22 @@ def test_v1320_exact_provider_order_and_no_argon_or_gemini_web(browser):
             "[data-usage-compact-provider]",
             "nodes => nodes.map(node => node.dataset.usageCompactProvider)",
         )
-        assert providers == ["antigravity", "codex", "openrouter"]
+        assert providers == ["antigravity", "codex"]
         bar_text = page.locator("#usage-bar").inner_text()
         assert "Argon" not in bar_text
         assert "Gemini Web" not in bar_text
-        assert "0/1000" in bar_text
-        assert "0/20" in bar_text
         assert page.locator('[data-usage-compact-provider="gemini-web"]').count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        # OpenRouter counters moved to the usage overview when isolated accounts
+        # gained a place in the compact bar (V-1495).
         page.evaluate("openUsageOverview()")
-        assert page.locator('[data-usage-provider="gemini-web"]').count() == 0
+        overview = page.locator("#usage-popover")
+        expect(overview).to_be_visible()
+        assert overview.locator("[data-usage-provider]").evaluate_all(
+            "nodes => nodes.map(node => node.dataset.usageProvider)"
+        ) == ["antigravity", "codex", "openrouter", "hub"]
+        openrouter = overview.locator('[data-usage-provider="openrouter"]')
+        expect(openrouter).to_contain_text("0/1000")
+        expect(openrouter).to_contain_text("0/20")
+        assert overview.locator('[data-usage-provider="gemini-web"]').count() == 0
         page.close()

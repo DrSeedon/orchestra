@@ -1,11 +1,12 @@
 """Workflow detail API and chat-card rendering regression coverage."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-pytest_plugins = ("tests.test_frontend",)
+from tests.test_frontend import dashboard_browser  # noqa: F401
 
 
 def _workflow_fixture(root: Path, run_id: str = "V-776-fixture") -> Path:
@@ -223,16 +224,18 @@ def test_dynamic_workflow_call_renders_detail_card_and_expands_answer(dashboard_
 
     from playwright.sync_api import expect
 
-    from tests.test_frontend import _goto_dashboard, _repo_scope, _route_frontend_sources
+    from tests.test_frontend import _open_tool_correlation_page
 
-    actual_id = "V-167-3df7f2f85763"
-    actual_dir = Path(_repo_scope()) / "data" / "workflow-runs" / actual_id
     actual_detail = None
     actual_request = None
     actual_repo = ""
-    if actual_dir.is_dir():
+    actual_run_dir = os.environ.get("ORCHESTRA_TEST_WORKFLOW_RUN_DIR")
+    if actual_run_dir is not None:
         from app.routes.bg import _workflow_detail
 
+        actual_dir = Path(actual_run_dir).expanduser().resolve()
+        assert actual_dir.is_dir(), f"ORCHESTRA_TEST_WORKFLOW_RUN_DIR missing: {actual_dir}"
+        actual_id = actual_dir.name
         actual_request = json.loads((actual_dir / "request.json").read_text())
         actual_detail = _workflow_detail(actual_id, actual_dir)
         manifest = json.loads((actual_dir / "manifest.json").read_text())
@@ -240,25 +243,7 @@ def test_dynamic_workflow_call_renders_detail_card_and_expands_answer(dashboard_
         if "--repo" in command:
             actual_repo = command[command.index("--repo") + 1]
 
-    page = dashboard_browser.new_page()
-    page.set_default_navigation_timeout(120_000)
-    _route_frontend_sources(page)
-    _goto_dashboard(page)
-    page.wait_for_function("() => typeof addChatEntry === 'function'")
-    page.evaluate("""() => {
-        Object.defineProperty(document, 'hidden', {configurable: true, value: true});
-        document.dispatchEvent(new Event('visibilitychange'));
-    }""")
-    page.wait_for_function(
-        "() => !_pollCanRun() && !refreshInProgress && _pollTimers.size === 0 && _pollInFlight.size === 0",
-        timeout=10_000,
-    )
-    page.evaluate("""() => {
-        selectedAgent = null;
-        if (eventSource) { eventSource.close(); eventSource = null; }
-        window.compactMode = false;
-        document.querySelector('#chat').innerHTML = '';
-    }""")
+    page = _open_tool_correlation_page(dashboard_browser, False)
     fixture_detail = {
         "run_id": "V-776-fixture", "mode": "parallel", "task_id": "V-776",
         "repo": "/repo", "budget_usd": 3, "max_calls": 12,
@@ -280,6 +265,7 @@ def test_dynamic_workflow_call_renders_detail_card_and_expands_answer(dashboard_
             tasks: [{prompt: 'First task prompt', model: 'luna'}],
         }), null, null, {tool_use_id: toolId});
     }""", tool_id)
+    page.evaluate("expandFixtureToolSteps()")
     card = page.locator('[data-tool-raw-name="mcp__orchestra__dynamic_workflow"]')
     _watch_workflow_fixture(page, fixture_detail, "V-776-fixture")
     page.wait_for_function("() => window.__workflowApiRequests.includes('/api/bg/workflows/V-776-fixture')")
@@ -307,6 +293,7 @@ def test_dynamic_workflow_call_renders_detail_card_and_expands_answer(dashboard_
         budget_usd: 3, max_calls: 12, max_concurrency: 5, task_id: 'V-167', repo: '/repo',
         mode: 'parallel', tasks: prompts.map(prompt => ({prompt, model: 'luna'})),
     }), null, null, {tool_use_id: 'workflow-repeat'});""", repeated)
+    page.evaluate("expandFixtureToolSteps()")
     compact_card = page.locator('[data-tool-raw-name="mcp__orchestra__dynamic_workflow"]').nth(1)
     expect(compact_card).to_contain_text("×10")
     expect(compact_card).to_contain_text("8401")
@@ -319,6 +306,7 @@ def test_dynamic_workflow_call_renders_detail_card_and_expands_answer(dashboard_
         mode: 'stages', stages: [{prompt: 'Номер прогона: {item}. Прочитай общий файл и проверь итог.',
             items: [8401, 8402, 8403, 8404, 8405, 8406, 8407, 8408, 8409, 8410]}],
     }), null, null, {tool_use_id: 'workflow-items'});""")
+    page.evaluate("expandFixtureToolSteps()")
     item_card = page.locator('[data-tool-raw-name="mcp__orchestra__dynamic_workflow"]').nth(2)
     expect(item_card).to_contain_text("Items:")
     expect(item_card).to_contain_text("×10")
@@ -336,6 +324,7 @@ def test_dynamic_workflow_call_renders_detail_card_and_expands_answer(dashboard_
             addChatEntry('tool', 'mcp__orchestra__dynamic_workflow: ' + JSON.stringify(args),
                 null, null, {tool_use_id: toolId});
         }""", {"toolId": actual_tool_id, "args": args, "runId": actual_id})
+        page.evaluate("expandFixtureToolSteps()")
         real_card = page.locator('[data-tool-raw-name="mcp__orchestra__dynamic_workflow"]').nth(3)
         _watch_workflow_fixture(page, actual_detail, actual_id, card_index=3)
         expect(real_card).to_contain_text("8410")

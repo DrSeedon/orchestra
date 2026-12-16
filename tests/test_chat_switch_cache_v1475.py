@@ -280,11 +280,13 @@ def test_stalled_preview_queue_echo_and_late_validation(warm):
         window.queued = _enqueuePendingSend({scope: currentScope, agent: 'a', text: 'still queued'});
         queued.sent = true;
         queued.finalMessage = queued.text;
-        window.initialSeen = JSON.stringify(_loadSeenActivity());
     }""")
     page.evaluate("() => selectAgent('b')")
     rows.append(dict(rows[0], id=105, content="still queued"))
     page.evaluate("""() => {
+        // Leaving the confirmed chat records its seen frontier. The stalled
+        // preview must preserve the state recorded after that transition.
+        window.initialSeen = JSON.stringify(_loadSeenActivity());
         const originalApi = api;
         api = (path, opts) => {
             if (!path.includes('/a/logs?')) return originalApi(path, opts);
@@ -294,9 +296,17 @@ def test_stalled_preview_queue_echo_and_late_validation(warm):
         back();
     }""")
     page.wait_for_timeout(610)
-    assert page.evaluate("""() => oldPanel.contains(oldRow) && oldPanel.inert && !oldPanel.dataset.offlineSnapshot
-        && initialSeen === JSON.stringify(_loadSeenActivity()) && !liveSources().length
-        && !oldPanel.querySelector('.chat-pending-queued')""")
+    preview = page.evaluate("""() => ({
+        retained: oldPanel.contains(oldRow), inert: oldPanel.inert,
+        offline: Boolean(oldPanel.dataset.offlineSnapshot),
+        seenUnchanged: initialSeen === JSON.stringify(_loadSeenActivity()),
+        sources: liveSources().length,
+        queued: Boolean(oldPanel.querySelector('.chat-pending-queued')),
+    })""")
+    assert preview == {
+        "retained": True, "inert": True, "offline": False, "seenUnchanged": True,
+        "sources": 0, "queued": False,
+    }
     page.evaluate("() => selectAgent('b')")
     page.evaluate("() => selectAgent('a')")
     page.evaluate("() => { release([]); return returning; }")

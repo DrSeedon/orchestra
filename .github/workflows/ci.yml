@@ -138,7 +138,7 @@ jobs:
     # Браузерные тесты сняты с БЛОКИРУЮЩЕГО набора (решение владельца 07.09: «выносим их
     # из гейта, не убиваем»), поэтому джоба помечена `continue-on-error` — она остаётся
     # СИГНАЛОМ, видимым в списке проверок, но не решает судьбу прогона. Гоняются те же
-    # 167 узлов, что снимает с себя merge-гейт: состав закреплён
+    # узлы, что снимает с себя merge-гейт: состав проверяет
     # `tests/test_merge_test_gate.py::test_browser_inventory_is_explicit`.
     runs-on: ubuntu-24.04
     continue-on-error: true
@@ -149,8 +149,24 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       - run: uv sync --dev
-      - run: uv run playwright install --with-deps chromium
+      - name: Install Chromium for browser tests
+        timeout-minutes: 4
+        run: uv run playwright install --with-deps chromium
       - name: pytest browser
+        timeout-minutes: 14
         run: |
-          PYTHONUNBUFFERED=1 /usr/bin/time -v uv run pytest --rootdir=. -n 2 --dist=loadscope -v -rf --timeout=30 \
-            -m "browser" tests/
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/browser-results"
+          # Let Playwright's 30s action timeout report the locator before pytest can
+          # interrupt its sync event loop and strand the rest of the worker.
+          # Interrupt pytest early enough to print traces, finalize XML and upload the log.
+          PYTHONUNBUFFERED=1 timeout --signal=INT --kill-after=20s 13m \
+            /usr/bin/time -v uv run pytest --rootdir=. -n 2 --dist=loadscope -v -rf --timeout=45 \
+            --junitxml="$RUNNER_TEMP/browser-results/junit.xml" -m "browser" tests/ \
+            2>&1 | tee "$RUNNER_TEMP/browser-results/pytest.log"
+      - name: Upload browser failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-test-results
+          path: ${{ runner.temp }}/browser-results/

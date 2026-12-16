@@ -10,6 +10,8 @@ from tests import test_frontend as frontend
 
 def test_dashboard_server_handles_output_larger_than_pipe(tmp_path, monkeypatch):
     popen = subprocess.Popen
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "operator-config"))
+    monkeypatch.setenv("NOTIFY_SOCKET", str(tmp_path / "operator-notify.sock"))
     script = """
 import http.server, os, sys
 os.write(1, b'x' * 262144)
@@ -19,6 +21,13 @@ server.serve_forever()
 
     def start(args, **kwargs):
         port = args[args.index("--port") + 1]
+        env = kwargs["env"]
+        assert env["HOME"] == str(tmp_path / "home")
+        assert env["ORCHESTRA_DB_PATH"] == str(tmp_path / "test.db")
+        assert env["ORCHESTRA_TASK_REPOSITORY"] == str(tmp_path / "tasks")
+        assert env["ORCHESTRA_ACP_OFFLINE"] == env["PYTHON_DOTENV_DISABLED"] == "1"
+        assert "CLAUDE_CONFIG_DIR" not in env
+        assert "NOTIFY_SOCKET" not in env
         return popen([sys.executable, "-c", script, port], **kwargs)
 
     monkeypatch.setattr(frontend.subprocess, "Popen", start)

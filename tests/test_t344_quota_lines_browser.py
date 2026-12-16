@@ -17,6 +17,7 @@ from playwright.sync_api import Browser, sync_playwright
 ROOT = Path(__file__).parent.parent
 I18N_JS = ROOT / "app/static/js/i18n.js"
 UTILS_JS = ROOT / "app/static/js/utils.js"
+USAGE_JS = ROOT / "app/static/js/usage.js"
 QUOTA_JS = ROOT / "app/static/js/quota-lines.js"
 CONNECTION_JS = ROOT / "app/static/js/connection.js"
 APP_JS = ROOT / "app/static/js/app.js"
@@ -44,6 +45,13 @@ def browser():
         instance = playwright.chromium.launch(headless=True)
         yield instance
         instance.close()
+
+
+@pytest.fixture(autouse=True)
+def _close_quota_contexts(browser):
+    yield
+    for context in browser.contexts:
+        context.close()
 
 
 CURVE_EXPONENT = 2.5
@@ -146,6 +154,7 @@ def _render(browser: Browser, payload, as_json: bool = False, language: str = "e
         browser.new_context(timezone_id=timezone_id).new_page()
         if timezone_id else browser.new_page()
     )
+    page.set_default_timeout(10000)
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
     page.route("http://harness.local/**", lambda route: route.fulfill(
@@ -160,6 +169,7 @@ def _render(browser: Browser, payload, as_json: bool = False, language: str = "e
     page.add_script_tag(path=str(I18N_JS))
     page.add_script_tag(path=str(UTILS_JS.with_name("theme.js")))
     page.add_script_tag(path=str(UTILS_JS))
+    page.add_script_tag(path=str(USAGE_JS))
     page.add_script_tag(path=str(QUOTA_JS))
     page.add_script_tag(path=str(CONNECTION_JS))
     page.add_script_tag(path=str(APP_JS))
@@ -178,10 +188,14 @@ def _render(browser: Browser, payload, as_json: bool = False, language: str = "e
                 : (raw === null ? Promise.reject(new Error('boom')) : raw);
             QuotaPanel.init();
             await QuotaPanel.fetch();
+            _usageData = {};
+            renderUsageBar();
         }""",
         {"raw": page_payload, "resetHistory": reset_history},
     )
-    page.click("#quota-lines-toggle")
+    # The dashboard opens this popover from the Gate chip in the usage bar.
+    page.locator('#usage-bar [data-usage-compact-provider="gate"]').click()
+    assert page.locator('#quota-lines.ql-popover-open .ql-body').is_visible(), errors
     return page, errors
 
 
@@ -1067,23 +1081,21 @@ def test_antigravity_zero_point_labels_fit_inside_both_plots(browser):
     assert page.locator('svg.ql-chart').count() == 2
     panel = page.locator('[data-ql-panel="all"]')
 
-    def coordinates(selector):
-        return sorted(float(value) for value in panel.locator(selector).evaluate_all(
+    def assert_rows(labels, count, min_gap, min_y=30):
+        rows = sorted(float(value) for value in labels.evaluate_all(
             "nodes => nodes.map(node => node.getAttribute('y'))"
         ))
-
-    def assert_rows(selector, count, min_gap, min_y=30):
-        rows = coordinates(selector)
         assert len(rows) == count
         assert min(rows) >= min_y and max(rows) <= 426 - 8
         assert all(b - a >= min_gap for a, b in zip(rows, rows[1:]))
 
     # 5 7d pools (Codex, Claude, Gemini, Argon, Claude/3P); zero-util Antigravity omits line-2 norm
-    assert_rows("[data-ql-timeline-label]", 5, 15)
-    assert_rows("[data-ql-label^='agy_']", 3, 20, min_y=426 - 0.35 * 408)
-    assert_rows("[data-ql-label]", 5, 20)
-    assert_rows("[data-ql-detail]", 2, 28)
-    assert_rows(".ql-timeline-edge-label", 6, 15)
-    assert_rows("[data-ql-stop-label]", 2, 14)
+    assert_rows(panel.locator("[data-ql-timeline-label]"), 5, 15)
+    assert_rows(panel.locator("[data-ql-label^='agy_']"), 3, 20, min_y=426 - 0.35 * 408)
+    assert_rows(panel.locator("[data-ql-label]"), 5, 20)
+    assert_rows(panel.locator("[data-ql-detail]"), 2, 28)
+    assert_rows(panel.locator(".ql-timeline-edge-label"), 6, 15)
+    for chart in panel.locator('svg.ql-chart').all():
+        assert_rows(chart.locator("[data-ql-stop-label]"), 2, 14)
     assert errors == []
     page.close()

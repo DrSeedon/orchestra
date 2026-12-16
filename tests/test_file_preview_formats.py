@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import shutil
 import struct
 import zipfile
 import zlib
 from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
 
 from playwright.sync_api import Browser, Page, expect
 
@@ -17,12 +20,8 @@ from tests.test_frontend import (  # noqa: F401
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-REAL_OWNER_XLSX = (
-    Path.home() / "projects/seedon/.orchestra/private/demo-bssmebel/demo-bssmebel.xlsx"
-)
-SCREENSHOT_PATH = (
-    ROOT / ".orchestra/private/file-preview-v1434/demo-bssmebel-xlsx.png"
-)
+WORKBOOK_SHEETS = ("Позиции", "Условия", "Риски", "Характеристики ТЗ", "Документы", "Выжимка")
+SYNTHETIC_WORKBOOK_ID = "0008123456700000042"
 
 # Valid 8x6 solid teal PNG generated deterministically without external deps.
 def _make_png_bytes(width: int = 8, height: int = 6, rgb: tuple[int, int, int] = (45, 212, 191)) -> bytes:
@@ -257,18 +256,76 @@ def _build_synthetic_pptx(path: Path) -> None:
         )
 
 
-def test_real_owner_xlsx_demo_bssmebel_live_and_screenshot(dashboard_browser: Browser):
-    assert REAL_OWNER_XLSX.is_file(), f"Missing real owner workbook: {REAL_OWNER_XLSX}"
+def _build_multisheet_xlsx(path: Path) -> None:
+    spreadsheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    document_rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package_rels = "http://schemas.openxmlformats.org/package/2006/relationships"
+    content_types = "http://schemas.openxmlformats.org/package/2006/content-types"
+    excel_part = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    rows_by_sheet = (
+        ["Наименование", "Ключница, тип 1", "Скамейка для раздевалок"],
+        ["Идентификатор", SYNTHETIC_WORKBOOK_ID],
+        ["Риск", "Проверить срок поставки"],
+        ["Характеристика", "Сварная рама", *[f"Параметр {i}" for i in range(1, 61)]],
+        ["Документ", "Техническое описание"],
+        ["Вывод", "Сверить характеристики"],
+    )
+    sheets, relationships, overrides = [], [], []
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as workbook:
+        for index, (name, rows) in enumerate(zip(WORKBOOK_SHEETS, rows_by_sheet, strict=True), 1):
+            target = f"worksheets/sheet{index}.xml"
+            sheets.append(f'<sheet name={quoteattr(name)} sheetId="{index}" r:id="rId{index}"/>')
+            relationships.append(
+                f'<Relationship Id="rId{index}" Type="{document_rels}/worksheet" Target="{target}"/>'
+            )
+            overrides.append(f'<Override PartName="/xl/{target}" ContentType="{excel_part}.worksheet+xml"/>')
+            sheet_rows = "".join(
+                f'<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{escape(value)}</t></is></c></row>'
+                for row, value in enumerate(rows, 1)
+            )
+            workbook.writestr(f"xl/{target}", f'<worksheet xmlns="{spreadsheet}"><sheetData>{sheet_rows}</sheetData></worksheet>')
+        workbook.writestr("[Content_Types].xml", (
+            f'<Types xmlns="{content_types}">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/xl/workbook.xml" ContentType="{excel_part}.sheet.main+xml"/>'
+            f'{"".join(overrides)}</Types>'
+        ))
+        workbook.writestr("_rels/.rels", (
+            f'<Relationships xmlns="{package_rels}">'
+            f'<Relationship Id="rId1" Type="{document_rels}/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>'
+        ))
+        workbook.writestr("xl/workbook.xml", (
+            f'<workbook xmlns="{spreadsheet}" xmlns:r="{document_rels}"><sheets>{"".join(sheets)}</sheets></workbook>'
+        ))
+        workbook.writestr("xl/_rels/workbook.xml.rels", (
+            f'<Relationships xmlns="{package_rels}">{"".join(relationships)}</Relationships>'
+        ))
+
+
+def test_six_sheet_xlsx_preview_and_screenshot(dashboard_browser: Browser, tmp_path: Path):
+    """Use a generated workbook in CI or explicitly opt in to the original real-workbook checks."""
+    workbook = tmp_path / "workbook.xlsx"
+    live_path = os.environ.get("ORCHESTRA_TEST_PREVIEW_XLSX")
+    if live_path is not None:
+        source = Path(live_path).expanduser().resolve()
+        assert source.is_file(), f"ORCHESTRA_TEST_PREVIEW_XLSX workbook missing: {source}"
+        # Stage only the requested file in the existing isolated preview root.
+        shutil.copyfile(source, workbook)
+        expected_id = "0372500014026000091"
+    else:
+        _build_multisheet_xlsx(workbook)
+        expected_id = SYNTHETIC_WORKBOOK_ID
     page = _open_preview_page(dashboard_browser, language="ru", viewport={"width": 1400, "height": 900})
     try:
         # Lazy loading: zero bytes loaded before first openFilePreview call.
         assert page.evaluate("() => typeof window.FilePreviewRenderers === 'undefined'")
 
-        page.evaluate("(p) => openFilePreview(p)", str(REAL_OWNER_XLSX))
+        page.evaluate("(p) => openFilePreview(p)", str(workbook))
         modal = page.locator("#file-preview-modal")
         expect(modal).to_be_visible()
 
-        # Wait for all 6 real sheet tabs to render.
         tabs = page.locator("#file-preview-content .fp-sheet-tab")
         expect(tabs).to_have_count(6, timeout=10000)
 
@@ -276,30 +333,21 @@ def test_real_owner_xlsx_demo_bssmebel_live_and_screenshot(dashboard_browser: Br
         assert "binary file" not in content_text.lower()
 
         tab_names = tabs.evaluate_all("els => els.map(e => e.textContent.trim())")
-        assert tab_names == [
-            "Позиции",
-            "Условия",
-            "Риски",
-            "Характеристики ТЗ",
-            "Документы",
-            "Выжимка",
-        ]
+        assert tab_names == list(WORKBOOK_SHEETS)
 
-        # Sheet 1 real cell verification
         expect(page.locator("#file-preview-content .fp-data-table")).to_contain_text("Ключница, тип 1")
         expect(page.locator("#file-preview-content .fp-data-table")).to_contain_text("Скамейка для раздевалок")
 
-        # Save real screenshot for visual inspection
-        SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        page.screenshot(path=str(SCREENSHOT_PATH))
-        assert SCREENSHOT_PATH.is_file() and SCREENSHOT_PATH.stat().st_size > 10_000
+        screenshot = tmp_path / ("explicit-workbook.png" if live_path is not None else "synthetic-workbook.png")
+        page.screenshot(path=str(screenshot))
+        assert screenshot.is_file() and screenshot.stat().st_size > 10_000
 
-        # Switch to sheet 2 ("Условия") and verify real cell text
         tabs.nth(1).click()
-        expect(page.locator("#file-preview-content .fp-data-table")).to_contain_text("0372500014026000091")
+        expect(page.locator("#file-preview-content .fp-data-table").get_by_text(expected_id, exact=True)).to_be_visible()
 
         # Switch to sheet 4 ("Характеристики ТЗ") and verify search filter narrows rows
         tabs.nth(3).click()
+        expect(page.locator("#file-preview-content .fp-data-table tbody")).to_be_visible()
         rows_before = page.locator("#file-preview-content .fp-data-table tbody tr").count()
         assert rows_before > 50
 

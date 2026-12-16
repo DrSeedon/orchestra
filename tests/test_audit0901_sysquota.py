@@ -10,10 +10,8 @@
 """
 
 import asyncio
-import json
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,17 +19,7 @@ from playwright.sync_api import sync_playwright
 
 import app.quota_gate as quota_gate
 import app.routes.system as system
-
-ROOT = Path(__file__).parent.parent
-VENDOR_JS = [
-    ROOT / "app/static/css/vendor/marked.min.js",
-    ROOT / "app/static/css/vendor/purify.min.js",
-    ROOT / "app/static/css/vendor/diff_match_patch.js",
-    ROOT / "app/static/css/vendor/highlight.min.js",
-]
-UTILS_JS = ROOT / "app/static/js/utils.js"
-CONNECTION_JS = ROOT / "app/static/js/connection.js"
-QUOTA_JS = ROOT / "app/static/js/quota-lines.js"
+from tests.test_t344_quota_lines_browser import _render
 
 
 
@@ -171,47 +159,28 @@ def test_lane_label_prints_the_threshold_that_actually_gates_it():
     payload = _quota_map_payload()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
-        page = browser.new_page()
-        errors: list = []
-        page.on("pageerror", lambda e: errors.append(str(e)))
-        page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
-        page.route("http://harness.local/**", lambda route: route.fulfill(
-            status=200, content_type="text/html",
-            body="<body><div id='usage-bar'></div></body>"))
-        page.goto("http://harness.local/")
-        for vendor in VENDOR_JS:
-            page.add_script_tag(path=str(vendor))
-        page.add_script_tag(path=str(UTILS_JS.with_name("theme.js")))
-        page.add_script_tag(path=str(UTILS_JS))
-        page.add_script_tag(path=str(CONNECTION_JS))
-        page.evaluate("""window.T = (key, values = {}) => Object.entries(values).reduce(
-            (text, [name, value]) => text.replaceAll(`{${name}}`, value), key,
-        )""")
-        page.add_script_tag(path=str(QUOTA_JS))
-        # Символ, которого нет в пустой странице: зелень на неподгруженном коде исключена.
-        assert page.evaluate("typeof window.QuotaPanel?.init") == "function"
-        page.evaluate(
-            """async raw => {
-                const data = JSON.parse(raw);
-                window._fetchQuotaMapShared = async () => data;
-                QuotaPanel.init();
-                await QuotaPanel.fetch();
-            }""",
-            json.dumps(payload),
-        )
-        page.click("#quota-lines-toggle")
-
+        page, errors = _render(browser, payload)
         sol_detail = page.locator("[data-ql-detail='sol']").text_content()
-        luna_detail = page.locator("[data-ql-detail='luna']").text_content()
         panel_text = page.locator("#quota-lines").text_content()
-        browser_errors = list(errors)
+        assert page.locator("[data-ql-point='luna']").count() == 0
+        assert not errors, errors
+        page.close()
+
+        # The shared Codex pool only has one point. Exercise the ungated lane on
+        # its own to make sure it does not inherit Sol's or the bucket's limit.
+        payload["buckets"][0]["lanes"] = [
+            lane for lane in payload["buckets"][0]["lanes"] if lane["lane"] == "luna"
+        ]
+        luna_page, errors = _render(browser, payload)
+        assert luna_page.locator("[data-ql-point='luna']").count() == 1
+        assert luna_page.locator("[data-ql-label='luna']").text_content().strip()
+        luna_detail = luna_page.locator("[data-ql-label='luna'], [data-ql-detail='luna']").all_text_contents()
+        assert not errors, errors
         browser.close()
 
-    assert browser_errors == [], browser_errors
     assert "81.3%" in sol_detail, sol_detail
     assert "55.5" not in sol_detail, sol_detail
-    assert "81.3%" not in luna_detail, luna_detail
-    assert "55.5" not in luna_detail, luna_detail
+    assert all("81.3%" not in text and "55.5" not in text for text in luna_detail), luna_detail
     # `buckets[].limit_pct` остаётся в ответе как справочная прямая пула, и в панели ему
     # места нет НИГДЕ: всплывёт снова — вернулось расхождение «показываем не тот порог».
     assert str(BUCKET_STRAIGHT_LIMIT) not in panel_text, panel_text

@@ -54,6 +54,19 @@ def _load_i18n(page: Page) -> None:
     """
     page.add_script_tag(content="window.__ORCH_LANG__ = 'en';")
     page.add_script_tag(path=str(_I18N_JS))
+
+
+def _set_harness_document(page: Page, html: str) -> None:
+    # Scripts loaded after navigation can use storage on this intercepted origin.
+    url = "http://dashboard-fixture.test/"
+    page.set_default_timeout(10000)
+    page.route(url, lambda route: route.fulfill(content_type="text/html", body=html))
+    page.goto(url)
+    vendor = _I18N_JS.parents[1] / "css/vendor"
+    for script in ("marked.min.js", "purify.min.js"):
+        page.add_script_tag(path=str(vendor / script))
+
+
 # Cold starts measured 34.574s and >60s under host contention; keep a finite 2x bound.
 _DASHBOARD_START_TIMEOUT_S = 120.0
 HTML_ARTIFACT_CSP = (
@@ -402,19 +415,29 @@ def _seed_dashboard_db(db_path: Path) -> None:
 
 
 def _start_dashboard_server(db_path: Path) -> tuple[subprocess.Popen, str]:
-    # Empty strings beat load_dotenv(): existing keys are not overwritten, so
-    # the subprocess cannot pick up the machine unit's DASHBOARD_* / tunnels.
-    env = os.environ.copy()
-    env["ORCHESTRA_DB_PATH"] = str(db_path)
-    # Сервер поднимается ОТДЕЛЬНЫМ процессом, где `pytest` в sys.modules нет, а
-    # `load_dotenv()` в lifespan читает `.env` чекаута с БОЕВЫМИ путями. Не передав
-    # хранилище задач явно, мы отдаём подпроцессу живое: 22.09.2026 так было
-    # переписано 1863 записи боевого хранилища.
-    env["ORCHESTRA_TASK_REPOSITORY"] = str(db_path.parent / "tasks")
-    env["DASHBOARD_USER"] = ""
-    env["DASHBOARD_PASSWORD"] = ""
-    env["OWNER_MODE"] = ""
-    env["SSH_TUNNELS"] = ""
+    # Match a clean CI runner even when pytest is started from an operator shell.
+    # Keep provider homes, CLI tools, credentials and systemd sockets out of uvicorn.
+    home = db_path.parent / "home"
+    home.mkdir(exist_ok=True)
+    env = {
+        key: os.environ[key]
+        for key in (
+            "INTERNAL_TOKEN", "PYTEST_CURRENT_TEST", "ORCHESTRA_PROJECT_CATALOG",
+            "ORCHESTRA_PROJECT_CATALOG_ROOT", "ORCHESTRA_RUNNER_SOCKET",
+            "ORCHESTRA_ACP_MUX_SOCKET", "ORCHESTRA_HUB_PROJECTS_FILE",
+            "ORCHESTRA_CLAUDE_PROFILES_FILE", "ORCHESTRA_PROVIDER_ACCOUNTS_FILE",
+        )
+        if key in os.environ
+    }
+    env.update({
+        "HOME": str(home),
+        "PATH": os.defpath,
+        "ORCHESTRA_ACP_OFFLINE": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "ORCHESTRA_DB_PATH": str(db_path),
+        "ORCHESTRA_TASK_REPOSITORY": str(db_path.parent / "tasks"),
+        "ALLOWED_ROOTS": str(db_path.parent.parent),
+    })
     port = _free_port()
     root = Path(__file__).resolve().parent.parent
     # A pipe fills across tests and blocks the server event loop on logging.
@@ -493,6 +516,7 @@ def _stop_dashboard_server(proc: subprocess.Popen) -> None:
 def _goto_dashboard(page: Page, language: str = "en"):
     """Open the fixture dashboard. Missing HTML is a failure, not a skip (#242)."""
     origin = _dashboard_base()
+    page.set_default_timeout(10000)
     page.add_init_script(f"window.__ORCH_LANG__ = {json.dumps(language)};")
     try:
         resp = page.goto(origin, wait_until="domcontentloaded")
@@ -574,6 +598,23 @@ def dashboard_page(dashboard_browser: Browser):
     page.close()
 
 
+@pytest.fixture(autouse=True)
+def _close_test_dashboard_contexts(request):
+    if "dashboard_browser" not in request.fixturenames:
+        yield
+        return
+    browser = request.getfixturevalue("dashboard_browser")
+    # The authenticated i18n fixture returns (browser, origin) and closes its own contexts.
+    if not isinstance(browser, Browser):
+        yield
+        return
+    existing = set(browser.contexts)
+    yield
+    for context in browser.contexts:
+        if context not in existing:
+            context.close()
+
+
 def _repo_scope():
     """Scope сервера — путь РЕПОЗИТОРИЯ, а не рабочей копии: из worktree они разные."""
     common = subprocess.run(
@@ -591,24 +632,20 @@ def _repo_scope():
 def test_model_picker_preserves_same_runtime_dialog_and_surfaces_transfer_result(
     dashboard_browser: Browser, target_model, reason,
 ):
-    source = (Path(__file__).parent.parent / "app/static/js/app.js").read_text()
-    helper = source.split("function _historyTransferMessage", 1)[1].split(
-        "async function _showModelPicker", 1,
-    )[0]
-    picker = source.split("async function _showModelPicker", 1)[1].split(
-        "function updateAgentInfo", 1,
-    )[0]
-
+    scripts = Path(__file__).parent.parent / "app/static/js"
     page = dashboard_browser.new_page()
     try:
-        page.set_content("<button id='anchor'>Models</button><span id='ai-model'></span>")
+        _set_harness_document(page, "<button id='anchor'>Models</button><span id='ai-model'></span>")
+        _load_i18n(page)
+        for script in ("theme.js", "utils.js", "app.js"):
+            page.add_script_tag(path=str(scripts / script))
         page.evaluate("""({model, reason}) => {
-            window._MODELS = [{id: model, label: 'Target model'}];
-            window.currentScope = 'picker-test-scope';
-            window.$ = selector => document.querySelector(selector);
-            window.T = text => text;
-            window._ensureModels = async () => {};
+            _MODELS = [{id: model, label: 'Target model'}];
+            currentScope = 'picker-test-scope';
+            _ensureModels = async () => {};
+            window.reasonPrompts = 0;
             window.prompt = () => {
+                window.reasonPrompts++;
                 if (reason === null) throw new Error('Unexpected reason prompt');
                 return reason;
             };
@@ -624,14 +661,10 @@ def test_model_picker_preserves_same_runtime_dialog_and_surfaces_transfer_result
             window.sessionReloads = 0;
             window.loadSessions = () => { window.sessionReloads++; };
         }""", {"model": target_model, "reason": reason})
-        page.add_script_tag(path=str(Path(__file__).parent.parent / "app/static/js/theme.js"))
-        page.add_script_tag(content=(
-            "function _historyTransferMessage" + helper
-            + "async function _showModelPicker" + picker
-        ))
         page.evaluate("_showModelPicker('picker-worker', 'claude-opus-5-5', $('#anchor'))")
-        page.locator("#model-picker-dd button.model-picker-row").click()
-        if target_model == "hub-claude-sonnet-5-5":
+        page.locator("#model-picker-dd button.model-picker-row").click(timeout=5000)
+        assert page.evaluate("window.reasonPrompts") == 0
+        if target_model == "hub-gpt-6.1-sol":
             assert page.evaluate("window.requests") == []
             assert page.evaluate("window.alerts") == 1
             assert page.evaluate("window.transfers") == []
@@ -640,13 +673,12 @@ def test_model_picker_preserves_same_runtime_dialog_and_surfaces_transfer_result
             assert page.locator("#model-picker-dd").count() == 0
             return
         expected_body = {"model": target_model, "scope": "picker-test-scope"}
-        if reason is not None:
-            expected_body["model_reason"] = reason
         assert page.evaluate("window.requests") == [{
             "url": "/api/sessions/picker-worker/change-model",
             "method": "POST",
             "body": expected_body,
         }]
+        assert page.evaluate("window.alerts") == 0
         assert page.evaluate("window.transfers.map(entry => entry.type)") == ["status"]
         assert page.locator("#ai-model").inner_text() == target_model
         assert page.evaluate("window.sessionReloads") == 1
@@ -974,40 +1006,12 @@ def test_model_xml_is_displayed_without_execution_verdict(dashboard_browser: Bro
     browser = dashboard_browser
     root = Path(__file__).parent.parent / "app/static"
     source = (root / "js/chat.js").read_text()
-    app_source = (root / "js/app.js").read_text()
-    transcript_code = (
-        "function _saCollapsible"
-        + app_source.split("function _saCollapsible", 1)[1].split(
-            "function renderTasksPanel", 1,
-        )[0]
-    )
-    finalize_code = (
-        "function _finalizeStreamBubble"
-        + source.split("function _finalizeStreamBubble", 1)[1].split(
-            "function _completeStreamBubble", 1,
-        )[0]
-    )
     page = browser.new_page()
-    page.set_content('<div id="message"></div><div id="stream" class="streaming"></div>')
-    page.add_script_tag(path=str(root / "css/vendor/marked.min.js"))
-    page.add_script_tag(path=str(root / "css/vendor/purify.min.js"))
-    page.add_script_tag(content="""
-        function _escHtml(text) {
-            const node = document.createElement('div');
-            node.textContent = text;
-            return node.innerHTML;
-        }
-        function T(key, values = {}) {
-            return Object.entries(values).reduce(
-                (text, [name, value]) => text.replaceAll(`{${name}}`, value), key,
-            );
-        }
-        function addCopyBtn() {}
-        function addTimestamp() {}
-        let streamBubble = document.querySelector('#stream');
-        let streamContent = '', streamPending = '', _lastFinalizedStreamText = '';
-        let _streamDeferredFinal = null;
-    """ + transcript_code + finalize_code)
+    _set_harness_document(page, '<div id="message"></div><div id="stream" class="streaming"></div>')
+    _load_i18n(page)
+    for script in ("theme.js", "utils.js", "live-activity.js", "chat.js", "app.js"):
+        page.add_script_tag(path=str(root / "js" / script))
+    page.evaluate("streamBubble = document.querySelector('#stream')")
     text = '<function_calls><invoke name="Bash"><parameter name="cmd">pwd</parameter></invoke>'
     for content in (text, [{'type': 'text', 'text': text}]):
         page.evaluate("""content => {
@@ -1512,7 +1516,10 @@ def test_info_panel_shows_only_workers_with_checklists(dashboard_page: Page):
     expect(panel.locator("details")).to_have_count(0)
 
 
-def test_info_panel_displays_step_estimate_and_live_elapsed_time(dashboard_page: Page):
+def test_info_panel_displays_step_estimate_and_live_elapsed_time(dashboard_browser: Browser):
+    dashboard_page = dashboard_browser.new_page()
+    _goto_dashboard(dashboard_page)
+    dashboard_page.wait_for_function("() => selectedAgent && currentScope", timeout=5000)
     payload = {
         "session": {"name": dashboard_page.evaluate("() => selectedAgent"), "is_orchestrator": True},
         "children": [{
@@ -1528,7 +1535,7 @@ def test_info_panel_displays_step_estimate_and_live_elapsed_time(dashboard_page:
         }],
     }
     dashboard_page.route("**/info-panel*", lambda route: route.fulfill(json=payload))
-    dashboard_page.evaluate("() => loadInfoPanel()")
+    dashboard_page.get_by_role("button", name="Details", exact=True).click()
     panel = dashboard_page.locator("#info-panel")
     expect(panel.locator('[data-estimate-minutes="10"]')).to_be_visible()
     expect(panel.locator('[data-estimate-minutes="5"]')).to_be_visible()
@@ -1705,6 +1712,7 @@ def _open_tool_fixture_page(browser: Browser) -> Page:
         window.compactMode = false;
         document.querySelector('#chat').innerHTML = '';
     }""")
+    _install_tool_step_expander(page)
     return page
 
 
@@ -2347,6 +2355,10 @@ def _open_tool_correlation_page(
         timeout=10000,
     )
     page.evaluate("""compactMode => {
+        _chatLoadController?.abort();
+        _chatLoadController = null;
+        ++_chatLoadGeneration;
+        _chatSessionId = null;
         selectedAgent = null;
         if (eventSource) {
             eventSource.close();
@@ -2355,7 +2367,19 @@ def _open_tool_correlation_page(
         window.compactMode = compactMode;
         document.querySelector('#chat').innerHTML = '';
     }""", compact_mode)
+    _install_tool_step_expander(page)
     return page
+
+
+def _install_tool_step_expander(page: Page) -> None:
+    page.evaluate("""() => {
+        window.expandFixtureToolSteps = () => {
+            document.querySelectorAll('#chat .t3-activity-toggle[aria-expanded="false"]')
+                .forEach(button => button.click());
+            document.querySelectorAll('#chat .t3-step-header[aria-expanded="false"]')
+                .forEach(button => button.click());
+        };
+    }""")
 
 
 def test_orchestra_tool_cards_have_compact_and_readable_full_views(
@@ -2387,10 +2411,7 @@ def test_orchestra_tool_cards_have_compact_and_readable_full_views(
     }""")
     page.wait_for_timeout(100)
     # V-1403: ordinary tools collapse by default; expand activity group & step rows to inspect compact cards.
-    for toggle in page.locator('#chat .t3-activity-toggle').all():
-        toggle.click()
-    for step_btn in page.locator('#chat .t3-step-header').all():
-        step_btn.click()
+    page.evaluate("expandFixtureToolSteps()")
     compact_rows = page.locator('#chat [data-compact-tool]')
     expect(compact_rows).to_have_count(4)
     for row in compact_rows.all():
@@ -2454,6 +2475,7 @@ def test_orchestra_agent_counts_do_not_expose_pluralization_markers_in_english(
         addChatEntry('tool_result', 'Worker A | idle | sonnet · ctx:4%', null, null,
             {tool_use_id: 'agents-count'});
     }""")
+    page.evaluate("expandFixtureToolSteps()")
     result = page.locator('[data-tool-use-id="agents-count"] .compact-result').inner_text()
     page.close()
 
@@ -2471,7 +2493,7 @@ def test_parallel_tool_results_follow_tool_use_id_in_both_renderers(
     source_override = os.environ.get("ORCHESTRA_TOOL_CORRELATION_SOURCE")
     source_path = Path(source_override) if source_override else None
     page = _open_tool_correlation_page(dashboard_browser, compact_mode, source_path)
-    result_by_id = page.evaluate("""() => {
+    page.evaluate("""() => {
         const calls = [
             ['mcp__orchestra__task_create', {title:'CALL-A'} , 'parallel-a', 26001],
             ['mcp__orchestra__list_agents', {}, 'parallel-b', 26002],
@@ -2491,6 +2513,9 @@ def test_parallel_tool_results_follow_tool_use_id_in_both_renderers(
         ]) {
             addChatEntry('tool_result', marker, null, null, {id, tool_use_id:toolUseId});
         }
+    }""")
+    page.evaluate("expandFixtureToolSteps()")
+    result_by_id = page.evaluate("""() => {
         const selector = window.compactMode ? '[data-compact-tool]' : '[data-tool-use-id]:not([data-compact-tool])';
         return Object.fromEntries([...document.querySelectorAll(`#chat ${selector}`)]
             .map(card => [
@@ -2542,6 +2567,7 @@ def test_orchestra_tool_result_uses_structured_outcome_not_error_words(
             \"{'operation_state': 'FAILED', 'error': {'code': 'CONFLICT'}}\", false);
         add('mcp__orchestra__merge_worker', 'mcp-error', 'tool_error: denied', true);
     }""", {"loggedSuccess": logged_success})
+    page.evaluate("expandFixtureToolSteps()")
 
     success = page.locator('[data-tool-use-id="logged-success"]')
     expect(success.locator('.flex.items-center')).to_contain_text('Merged')
@@ -2550,9 +2576,12 @@ def test_orchestra_tool_result_uses_structured_outcome_not_error_words(
 
     empty_error = page.locator('[data-tool-use-id="empty-error"]')
     expect(empty_error.locator('.flex.items-center')).not_to_contain_text('Tool failed')
-    for tool_id in ('partial', 'failed', 'mcp-error'):
+    for tool_id in ('partial', 'failed'):
         card = page.locator(f'[data-tool-use-id="{tool_id}"]')
         expect(card.locator('.flex.items-center')).to_contain_text('Tool failed')
+    mcp_error = page.locator('[data-tool-use-id="mcp-error"] .text-red-400')
+    expect(mcp_error).to_be_visible()
+    expect(mcp_error).to_contain_text('tool_error: denied')
     page.close()
 
 
@@ -2586,7 +2615,7 @@ def test_split_history_page_pairs_results_with_calls_that_arrive_later(
     `hasAnchor: true` — вызова в DOM ещё нет, и exact-only оставлял вечную сироту.
     """
     page = _open_tool_correlation_page(dashboard_browser, compact_mode)
-    rendered = page.evaluate(
+    orphans_before = page.evaluate(
         """({baseId, idOnlyInBody}) => {
         const chat = document.querySelector('#chat');
         const idA = baseId + '-a';
@@ -2610,6 +2639,13 @@ def test_split_history_page_pairs_results_with_calls_that_arrive_later(
             addChatEntry('tool', `${name}: ${JSON.stringify(args)}`, null, anchor, payload);
         }
 
+        return orphansBefore;
+    }""",
+        {"baseId": base_id, "idOnlyInBody": id_only_in_body},
+    )
+    page.evaluate("expandFixtureToolSteps()")
+    rendered = page.evaluate("""() => {
+        const chat = document.querySelector('#chat');
         const sel = window.compactMode
             ? '[data-compact-tool]'
             : '[data-tool-use-id]:not([data-compact-tool])';
@@ -2618,25 +2654,21 @@ def test_split_history_page_pairs_results_with_calls_that_arrive_later(
             window.compactMode ? (card.dataset.resultContent || '') : card.innerText,
         ]));
         return {
-            orphansBefore,
             orphansAfter: chat.querySelectorAll('[data-unmatched-tool-result]').length,
             cards,
-            idA,
-            idB,
         };
-    }""",
-        {"baseId": base_id, "idOnlyInBody": id_only_in_body},
-    )
+    }""")
     page.close()
 
-    assert rendered["orphansBefore"] == 2, "результаты без вызова обязаны быть видны сразу"
+    assert orphans_before == 2, "результаты без вызова обязаны быть видны сразу"
     assert rendered["orphansAfter"] == 0, "приехавший вызов обязан забрать свою сироту"
     cards = rendered["cards"]
-    assert set(cards) == {rendered["idA"], rendered["idB"]}
-    assert "SPLIT-RESULT-A" in cards[rendered["idA"]]
-    assert "SPLIT-RESULT-B" not in cards[rendered["idA"]]
-    assert "SPLIT-RESULT-B" in cards[rendered["idB"]]
-    assert "SPLIT-RESULT-A" not in cards[rendered["idB"]]
+    id_a, id_b = f"{base_id}-a", f"{base_id}-b"
+    assert set(cards) == {id_a, id_b}
+    assert "SPLIT-RESULT-A" in cards[id_a]
+    assert "SPLIT-RESULT-B" not in cards[id_a]
+    assert "SPLIT-RESULT-B" in cards[id_b]
+    assert "SPLIT-RESULT-A" not in cards[id_b]
 
 
 @pytest.mark.parametrize("compact_mode", [False, True], ids=["normal", "compact"])
@@ -2667,6 +2699,7 @@ def test_notify_user_call_is_highlighted_and_navigable_from_the_timeline(
     }""",
         reason,
     )
+    page.evaluate("expandFixtureToolSteps()")
     # Свой потолок с диагнозом: без него пропажа зова из списка падает молчаливым
     # 30-секундным таймаутом и не говорит, ЧТО именно сломалось.
     try:
@@ -3832,6 +3865,7 @@ def test_legacy_rows_without_tool_use_id_pair_by_adjacency(
         addChatEntry('tool_result', 'LEGACY-RESULT-ONE', null, null, {id:32002});
         addChatEntry('tool', 'Bash: {"command":"echo LEGACY-TWO"}', null, null, {id:32003});
         addChatEntry('tool_result', 'LEGACY-RESULT-TWO', null, null, {id:32004});
+        expandFixtureToolSteps();
         const sel = window.compactMode
             ? '[data-compact-tool]'
             : '[data-tool-raw-name]:not([data-compact-tool])';
@@ -3874,10 +3908,11 @@ def test_unmatched_tool_result_is_visible_and_never_attaches_to_another_call(
             null,
             {id:26012, tool_use_id:'missing-call'},
         );
+        expandFixtureToolSteps();
         const call = document.querySelector('[data-tool-use-id="known-call"]');
         const orphan = document.querySelector('[data-unmatched-tool-result]');
         return {
-            callText: call?.innerText || '',
+            callText: call.innerText,
             orphanText: orphan?.innerText || '',
             orphanId: orphan?.dataset.orphanResultFor || '',
             orphanCount: document.querySelectorAll('[data-unmatched-tool-result]').length,
@@ -3912,13 +3947,14 @@ def test_v1392_acp_orphan_placeholder_is_hidden_and_real_output_is_readable(
             {id: 33006, tool_use_id: prefix + 'call_6'});
         addChatEntry('tool_result', 'Tool execution was canceled: user requested a stop', null, null,
             {id: 33007, tool_use_id: prefix + 'call_7', tool_is_error: true});
-        const text = chat.innerText;
         const useful = chat.querySelector('[data-chat-log-id="33006"]');
         const remainsExpandable = useful.querySelector('summary')?.textContent.includes('USEFUL-OUTPUT')
             && useful.querySelector('details').textContent.includes('second line <sample>');
 
         // A hidden screenshot-shaped row still completes a call on an older page.
         addChatEntry('tool', 'fixture: {}', null, anchor, {id: 33000, tool_use_id: toolId});
+        expandFixtureToolSteps();
+        const text = chat.innerText;
         const call = chat.querySelector('[data-chat-log-id="33000"]');
         return {
             before, text, remainsExpandable,
@@ -3957,7 +3993,8 @@ def test_v1392_acp_call_suffix_pairs_in_both_orders_without_crossing_turns(
 
         result(34002, scope + 'call_late', 'LATE-RESULT');
         const anchor = card(34002);
-        call(34001, 'call_late', anchor);
+        // History prepends before a direct child; the orphan row now lives inside its group.
+        call(34001, 'call_late', anchor.closest('#chat > *'));
         result(34002, scope + 'call_late', 'LATE-RESULT');
 
         call(34003, scope + 'call_early');
@@ -3981,6 +4018,7 @@ def test_v1392_acp_call_suffix_pairs_in_both_orders_without_crossing_turns(
         call(34015, scope + 'call_ambiguous');
         call(34016, otherTurn + 'call_ambiguous');
         result(34017, 'call_ambiguous', 'AMBIGUOUS-RESULT');
+        expandFixtureToolSteps();
         if (window.compactMode) card(34015).click();
 
         return {
@@ -4056,6 +4094,7 @@ def test_load_more_keeps_tool_use_id_for_old_parallel_calls(
         currentScope = '/fixture';
         chatLogs[selectedAgent] = {lastId:100, firstId:100, initialCount:1};
         await loadMoreLogs();
+        expandFixtureToolSteps();
         const selector = compactMode
             ? '[data-compact-tool]'
             : '[data-tool-use-id]:not([data-compact-tool])';
@@ -4074,7 +4113,7 @@ def test_load_more_keeps_tool_use_id_for_old_parallel_calls(
 
 
 def test_load_more_increases_visible_cards(dashboard_browser: Browser):
-    """Нажатие «Дозагрузить предыдущие 500» увеличивает число карточек один раз."""
+    """Loading older rows grows the visible history and preserves the current messages."""
     page = _open_tool_correlation_page(dashboard_browser, False)
     page.route(
         "**/api/sessions/history-fixture/logs*",
@@ -4101,14 +4140,13 @@ def test_load_more_increases_visible_cards(dashboard_browser: Browser):
             eventSource.close();
             eventSource = null;
         }
-        if (window.chatLogs) chatLogs = {};
-        chatLogs[selectedAgent] = {lastId: 1499, firstId: 1000, initialCount: 500};
         const chat = document.querySelector('#chat');
-        chat.innerHTML = '';
-        for (let id = 1000; id <= 1499; id += 1) {
-            addChatEntry('tool', `visible-${id}`, null, null, {id});
-        }
-        updateLoadMoreBtn();
+        chat.replaceChildren();
+        _renderHistory(selectedAgent, Array.from({length: 500}, (_, i) => ({
+            id: 1000 + i, type: 'text', content: `visible-${1000 + i}`,
+        })));
+        chat.scrollTop = 0;
+        _chatFollow = false;
         return document.querySelectorAll('#chat [data-chat-log-id]').length;
     }""")
     page.click("#load-more-btn")
@@ -4155,6 +4193,7 @@ def test_short_snapshot_offers_one_shot_previous_100_without_cache(
     before = page.evaluate("""() => {
         selectedAgent = 'history-fixture';
         currentScope = '/fixture';
+        _chatSessionId = 'history-id';
         if (eventSource) { eventSource.close(); eventSource = null; }
         const chat = document.querySelector('#chat');
         chat.replaceChildren();
@@ -4221,6 +4260,7 @@ def test_full_previous_page_keeps_offering_older_history(
     page.evaluate("""() => {
         selectedAgent = 'history-fixture';
         currentScope = '/fixture';
+        _chatSessionId = 'history-id';
         if (eventSource) { eventSource.close(); eventSource = null; }
         document.querySelector('#chat').replaceChildren();
         _renderHistory(selectedAgent, Array.from({length: 10}, (_, i) => ({
@@ -4318,6 +4358,7 @@ def test_task_result_leads_with_action_and_keeps_raw_details(
             null,
             {id:26102, tool_use_id:'task-create-260'},
         );
+        expandFixtureToolSteps();
         const compactCard = document.querySelector('[data-tool-use-id="task-create-260"]');
         const compactResult = compactCard.querySelector('.compact-result')?.textContent || '';
         if (compactMode) compactCard.click();
@@ -4327,7 +4368,7 @@ def test_task_result_leads_with_action_and_keeps_raw_details(
         const details = card.querySelector('details[data-tool-technical-details]');
         return {
             compactResult,
-            cardText: card.innerText,
+            cardText: (compactMode ? card : card.closest('.t3-step-row')).innerText,
             detailsLabel: details.querySelector('summary').textContent,
             detailsOpen: details.open,
             raw: details.querySelector('pre').textContent,
@@ -4363,6 +4404,7 @@ def test_live_task_tool_rows_show_russian_labels_and_escaped_title(
             null,
                 {id:27001, tool_use_id:'live-create'},
             );
+            expandFixtureToolSteps();
             const createActionBeforeResult = toolText('[data-tool-use-id="live-create"]');
             addChatEntry(
             'tool_result',
@@ -4451,6 +4493,7 @@ def test_live_task_tool_rows_show_russian_labels_and_escaped_title(
             {id:27010, tool_use_id:'live-unknown'},
         );
 
+            expandFixtureToolSteps();
             const compactCard = document.querySelector('[data-tool-use-id="live-create"]');
             const compactCreatePreview = compactCard.querySelector('.compact-preview')?.textContent || '';
             const compactResult = compactCard.querySelector('.compact-result')?.textContent || '';
@@ -4588,8 +4631,9 @@ def test_task_tool_rows_from_history_keep_raw_details_and_fallback(
             eventSource = null;
         }
         if (window.chatLogs) chatLogs = {};
-        chatLogs[selectedAgent] = {lastId:27110, firstId:27101, initialCount:1};
+        chatLogs[selectedAgent] = {lastId:27111, firstId:27111, initialCount:1};
         await loadMoreLogs();
+        expandFixtureToolSteps();
 
         const compactCard = (id) =>
             document.querySelector(`[data-compact-tool][data-tool-use-id="${id}"]`);
@@ -4666,6 +4710,7 @@ def test_agent_result_summarizes_statuses_and_keeps_raw_details(
             null,
             {id:26202, tool_use_id:'agent-list-260'},
         );
+        expandFixtureToolSteps();
         const compactCard = document.querySelector('[data-tool-use-id="agent-list-260"]');
         const compactResult = compactCard.querySelector('.compact-result')?.textContent || '';
         if (compactMode) compactCard.click();
@@ -5058,15 +5103,9 @@ def test_chat_timeline_marker_height_tracks_message_height(
     Меряем ОТРИСОВАННУЮ высоту через getBoundingClientRect, а не класс и не длину текста.
     """
     root = Path(__file__).parent.parent
-    source = (root / "app/static/js/app.js").read_text()
-    timeline_code = (
-        "let _chatTimelineObserver"
-        + source.split("let _chatTimelineObserver", 1)[1].split(
-            "function _prepareChatAnchorRestore", 1,
-        )[0]
-    )
     page = dashboard_browser.new_page(viewport={"width": 900, "height": 700})
-    page.set_content(
+    _set_harness_document(
+        page,
         """
         <div style="position:relative;width:520px;height:600px">
           <div id="chat" style="height:100%;overflow-y:auto"></div>
@@ -5082,20 +5121,11 @@ def test_chat_timeline_marker_height_tracks_message_height(
         """
     )
     page.add_style_tag(path=str(root / "app/static/css/style.css"))
+    _load_i18n(page)
+    for script in ("theme.js", "utils.js", "live-activity.js", "chat.js", "app.js"):
+        page.add_script_tag(path=str(root / "app/static/js" / script))
     page.add_script_tag(
         content="""
-        const $ = selector => document.querySelector(selector);
-        const T = (key, values = {}) => Object.entries(values).reduce(
-            (text, [name, value]) => text.replaceAll(`{${name}}`, value), key,
-        );
-        const orchLocale = () => 'en-US';  // global from utils.js; _tagChatTimelineNode formats time with it
-        let _chatFollow = true;
-        let scrollAfterLoad = true;
-        let _pendingChatRestore = null;
-        const _syncChatJumpButton = () => {};
-        """
-        + timeline_code
-        + """
         window.addSized = (label, px) => {
             const node = document.createElement('div');
             node.style.cssText = `height:${px}px;flex:0 0 ${px}px`;
@@ -5122,12 +5152,19 @@ def test_chat_timeline_marker_height_tracks_message_height(
         });
         window.measure = () => {
             const track = $('#chat-timeline-track');
-            const rows = [...$('#chat').children].map(node => ({
-                label: node.dataset.testLabel,
-                node: node.getBoundingClientRect().height,
-                marker: node._chatTimelineMarker.getBoundingClientRect().height,
-            }));
-            return {rows, track: track.getBoundingClientRect().height};
+            const chat = $('#chat');
+            const trackRect = track.getBoundingClientRect();
+            const rows = [...chat.children].map(node => {
+                const marker = node._chatTimelineMarker.getBoundingClientRect();
+                return {
+                    label: node.dataset.testLabel,
+                    node: node.getBoundingClientRect().height,
+                    marker: marker.height,
+                    top: marker.top - trackRect.top,
+                    bottom: marker.bottom - trackRect.top,
+                };
+            });
+            return {rows, track: trackRect.height, scrollHeight: chat.scrollHeight};
         };
         addSized('short', 50);
         addSized('tall', 250);
@@ -5168,16 +5205,25 @@ def test_chat_timeline_marker_height_tracks_message_height(
             f"все метки — {grown['rows']}"
         )
 
-    # Гигант не съедает полосу, а мелкие остаются кликабельными.
+    # V-1329 maps the entire scroll height to the track, even for one very tall message.
     page.evaluate("() => setSized('short', 12000)")
     huge = page.evaluate("() => settled()")
-    by_label = {row["label"]: row["marker"] for row in huge["rows"]}
-    assert by_label["short"] < huge["track"] * 0.85, (
-        f"гигантское сообщение съело полосу: {huge}"
-    )
-    for label, height in by_label.items():
-        assert height >= 2, f"метка {label} выродилась в невидимую полоску: {huge}"
-    assert sum(by_label.values()) <= huge["track"] + 1, (
+    for row in huge["rows"]:
+        scaled_height = row["node"] / huge["scrollHeight"] * huge["track"]
+        assert row["marker"] == pytest.approx(scaled_height, abs=2), huge
+        assert row["marker"] >= 2, huge
+        assert 0 <= row["top"] < row["bottom"] <= huge["track"], huge
+    markers = page.locator("#chat-timeline-track .chat-timeline-marker")
+    for index, label in ((1, "tall"), (2, "mid")):
+        marker = markers.nth(index)
+        marker.click()
+        expect(marker).to_have_class(re.compile(r"\bis-active\b"))
+        assert page.evaluate(
+            "label => document.querySelector(`[data-test-label='${label}']`)._chatTimelineMarker"
+            " === document.querySelector('#chat-timeline-track .is-active')",
+            label,
+        )
+    assert sum(row["marker"] for row in huge["rows"]) <= huge["track"] + 1, (
         f"метки не поместились в дорожку и обрезаны: {huge}"
     )
     page.close()
@@ -5408,6 +5454,7 @@ def test_codex_web_search_renders_queries_without_transport_json(
         );
     }""")
 
+    page.evaluate("expandFixtureToolSteps()")
     card = page.locator("#chat .codex-tool-card")
     expect(card).to_have_count(1)
     expect(card.locator(".codex-tool-title")).to_have_text("Web search")
@@ -5485,6 +5532,7 @@ def test_codex_file_change_renders_structured_kind(
         );
     }""")
 
+    page.evaluate("expandFixtureToolSteps()")
     card = page.locator("#chat .codex-tool-card")
     expect(card.locator(".codex-change-kind")).to_have_text("update")
     expect(card).not_to_contain_text("[object Object]")
@@ -5493,10 +5541,11 @@ def test_codex_file_change_renders_structured_kind(
 
 
 def test_codex_view_image_retries_after_initial_load_failure(
-    dashboard_browser: Browser,
+    dashboard_browser: Browser, tmp_path: Path,
 ):
     page = _open_tool_fixture_page(dashboard_browser)
-    image_path = str((Path(__file__).parents[1] / "docs/dashboard-real.png").resolve())
+    image_path = tmp_path / "sample.png"
+    shutil.copyfile(Path(__file__).parents[1] / "docs/dashboard-real.png", image_path)
     requests = 0
 
     def fail_first_image_request(route):
@@ -5521,7 +5570,7 @@ def test_codex_view_image_retries_after_initial_load_failure(
                 {tool_use_id: 'image-1'}
             );
         }""",
-        [image_path],
+        [str(image_path)],
     )
 
     image = page.locator("#chat .codex-tool-image")
@@ -5536,7 +5585,7 @@ def test_codex_view_image_retries_after_initial_load_failure(
                 {tool_use_id: 'image-1'}
             );
         }""",
-        [image_path],
+        [str(image_path)],
     )
 
     page.wait_for_function(
@@ -5551,9 +5600,7 @@ def test_codex_view_image_retries_after_initial_load_failure(
 def test_truncated_read_image_restores_full_log_when_source_file_is_gone(
     dashboard_browser: Browser,
 ):
-    root = Path(__file__).parent.parent
-    source = (root / "app/static/js/app.js").read_text()
-    page = dashboard_browser.new_page()
+    page = _open_tool_correlation_page(dashboard_browser, False)
     png = (
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
         "+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -5584,31 +5631,14 @@ def test_truncated_read_image_restores_full_log_when_source_file_is_gone(
 
     page.route("**/api/files/raw?**", missing_source)
     page.route(re.compile(r".*/api/logs/\d+$"), full_log)
-    page.route(
-        "**/static/js/app.js*",
-        lambda route: route.fulfill(
-            status=200, content_type="text/javascript", body=source,
-        ),
-    )
-    _goto_dashboard(page)
-    page.wait_for_function("() => typeof _restoreToolResultImage === 'function'")
-    page.wait_for_function(
-        "() => typeof selectedAgent !== 'undefined' && selectedAgent !== null"
-    )
     page.evaluate(
         """() => {
-            selectedAgent = null;
-            if (eventSource) {
-                eventSource.close();
-                eventSource = null;
-            }
-            window.compactMode = false;
-            document.querySelector('#chat').innerHTML = '';
             addChatEntry(
                 'tool',
                 'Read: {"file_path":"/tmp/already-gone.png"}',
                 null, null, {tool_use_id: 'read-1'}
             );
+            expandFixtureToolSteps();
             addChatEntry(
                 'tool_result',
                 "{'type': 'image', 'source': {'type': 'base64', 'data': 'cut",
@@ -5634,12 +5664,14 @@ def test_truncated_read_image_restores_full_log_when_source_file_is_gone(
 
     page.evaluate(
         """() => {
+            _resetChatFrameState();
             document.querySelector('#chat').innerHTML = '';
             addChatEntry(
                 'tool',
                 'Read: {"file_path":"/tmp/already-gone.png"}',
                 null, null, {tool_use_id: 'read-2'}
             );
+            expandFixtureToolSteps();
             addChatEntry(
                 'tool_result',
                 "{'type': 'image', 'source': {'type': 'base64', 'data': '"
@@ -5653,12 +5685,14 @@ def test_truncated_read_image_restores_full_log_when_source_file_is_gone(
 
     page.evaluate(
         """() => {
+            _resetChatFrameState();
             document.querySelector('#chat').innerHTML = '';
             addChatEntry(
                 'tool',
                 'Read: {"file_path":"/tmp/already-gone.png"}',
                 null, null, {tool_use_id: 'read-3'}
             );
+            expandFixtureToolSteps();
             addChatEntry(
                 'tool_result',
                 "{'type': 'image', 'source': {'type': 'base64', 'data': 'cut",

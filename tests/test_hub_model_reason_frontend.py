@@ -7,6 +7,8 @@ import subprocess
 import pytest
 from playwright.sync_api import Browser
 
+from tests.test_frontend import _load_i18n, _set_harness_document
+
 
 def test_reason_stays_in_info_only_and_non_sol_selection_is_refused():
     node = shutil.which('node')
@@ -40,7 +42,8 @@ for (const model of [
 assert.equal(_modelReasonForSelection('hub-grok-4.7'), null);
 assert.equal(_modelReasonForSelection('hub-gpt-6-luna'), null);
 assert.equal(_modelReasonForSelection('hub-gpt-6.1-terra'), null);
-assert.equal(alerts.length, 3);
+assert.equal(_modelReasonForSelection('hub-gpt-6.1-sol'), null);
+assert.equal(alerts.length, 4);
 const reason = '<img src=x onerror=alert(1)> creative direction';
 const badge = _modelReasonBadge(reason);
 assert.equal(badge.textContent, reason);
@@ -76,35 +79,24 @@ console.log('info-only reason and model selection: passed');
 def test_agent_card_without_reason_preserves_layout_and_actions(browser: Browser, width, model):
     """Render the production card and styles with synthetic data, without a server."""
     root = Path(__file__).resolve().parents[1]
-    source = (root / 'app/static/js/app.js').read_text()
-    card = source[source.index('function createAgentItem('):source.index('function _applyLiveAgentStatus(')]
-    cache = source[source.index('function _cachePillState('):source.index('// Client-side countdown')]
-    reason = source[source.index('function _modelReasonBadge('):source.index('async function _showModelPicker(')]
-    utils = (root / 'app/static/js/utils.js').read_text()
-    runtime = utils[utils.index('function _runtimeStatusDetail('):utils.index('// Client task/payment')]
     page = browser.new_page(viewport={'width': width, 'height': 600})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.route('**/*', lambda route: route.abort())
-    page.set_content('<div class="tree-children"><div id="agent-list"></div></div>')
+    _set_harness_document(page, '<div class="tree-children"><div id="agent-list"></div></div>')
     for css in ('vendor/tailwind.css', 'design-system.css', 'style.css'):
         page.add_style_tag(path=str(root / 'app/static/css' / css))
-    page.add_script_tag(content="""
-        const T = (text, values = {}) => Object.entries(values).reduce(
-            (out, [key, value]) => out.replaceAll(`{${key}}`, value), text);
-        const selectedAgent = null;
-        const _roleIcons = {worker: '⚙️'};
-        const orchLocale = () => 'en-US';
-        const fmtCost = value => '$' + value.toFixed(2);
-        const selectAgent = name => { window.clickedAgent = name; };
-        const _showAgentContextMenu = (event, session) => {
+    _load_i18n(page)
+    for script in ('theme.js', 'utils.js', 'app.js'):
+        page.add_script_tag(path=str(root / 'app/static/js' / script))
+    page.evaluate("""() => {
+        selectAgent = name => { window.clickedAgent = name; };
+        _showAgentContextMenu = (event, session) => {
             window.contextAgent = session.name;
         };
-        const _MODELS = [{id:'gpt-6.1-sol', label:'GPT', provider:'openai'},
+        _MODELS = [{id:'gpt-6.1-sol', label:'GPT', provider:'openai'},
             {id:'hub-gpt-6.1-sol', label:'GPT', provider:'openai'}];
-    """)
-    page.add_script_tag(path=str(root / 'app/static/js/theme.js'))
-    page.add_script_tag(content=runtime + cache + reason + card)
+    }""")
     session = dict(
         id=1199, name='layout-worker', role='worker', status='running', model=model,
         description='Keep this stored description', model_reason='Gray explanation ' * 40,

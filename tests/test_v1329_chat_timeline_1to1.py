@@ -50,7 +50,6 @@ def timeline_page(browser):
     page.on("pageerror", lambda error: errors.append(str(error)))
     try:
         _boot(page)
-        page.add_script_tag(path=str(ROOT / "app/static/js/layout.js"))
         page.evaluate("""() => {
             initChatPositionMemory();
             window.compactMode = true;
@@ -157,7 +156,11 @@ def test_timeline_scrubs_and_keeps_message_navigation(timeline_page):
     def jumped_to(log_id):
         page.wait_for_function("""id => {
             const chat = $('#chat');
-            const node = chat.querySelector(`[data-chat-log-id="${id}"]`);
+            // Collapsed tool rows have one minimap marker on the enclosing activity group.
+            const node = chat.querySelector(`:scope > [data-chat-log-id="${id}"]`)
+                || [...chat.querySelectorAll(':scope > .t3-activity-group')].find(group =>
+                    group._t3State.items.some(item => item.rawPayload?.id === id));
+            if (!node?._chatTimelineMarker) return false;
             const rect = node.getBoundingClientRect();
             const top = rect.top - chat.getBoundingClientRect().top + chat.scrollTop;
             const target = Math.max(0, Math.min(chat.scrollHeight - chat.clientHeight,
@@ -197,7 +200,7 @@ def test_timeline_resizes_with_expansion_images_filter_and_live_rows(timeline_pa
         details.innerHTML = '<summary>More</summary><div style="height:600px"></div>';
         node.append(details);
         $('#load-more-btn').style.paddingBlock = '30px';
-        $('#chat [data-chat-log-id="2"]').style.display = 'none';
+        $('#chat > .t3-activity-group').style.display = 'none';
     }""")
     collapsed = _geometry(page)
     _assert_geometry(collapsed)
