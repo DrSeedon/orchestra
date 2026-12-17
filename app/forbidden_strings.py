@@ -7,7 +7,7 @@ Layer 2 (`data/secrets/public-forbidden-strings.txt`, override
 `ORCHESTRA_PUBLIC_FORBIDDEN_STRINGS`, plus `$ORCHESTRA_OVERLAY_DIR/security/public-forbidden-strings.txt`
 and word-bounded auto-derived identifiers from `$ORCHESTRA_OVERLAY_DIR/projects.yaml`
 and `data/provider_accounts.json`): private brand/project names enforced on public
-publications and skipped only with explicit `include_public=False` / `--secrets-only`.
+publications. Merge and hook callers scope this layer by repository identity.
 
 Matches are reported by rule label/line number only — values are never printed.
 Stdlib only: `scripts/secret_scan.py` imports this module in git hooks.
@@ -367,16 +367,55 @@ class _RulePath(Path):
         self.from_list_path = True
 
 
-def _repo_common_parent(repo: str | Path | None) -> Path | None:
+def _repo_common_parent(repo: str | Path | None, *, platform: bool = False) -> Path | None:
     if repo is None:
         return None
+    # Git exports repository-local variables to hooks. They belong to the
+    # scanned repository and would override -C when looking up the scanner.
+    env = None
+    if platform:
+        env = os.environ.copy()
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"):
+            env.pop(key, None)
     common = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=env,
     )
-    if common.returncode == 0 and common.stdout.strip():
-        return Path(common.stdout.strip()).parent
+    directory = common.stdout.removesuffix("\n")
+    if common.returncode == 0 and directory:
+        return Path(directory).resolve(strict=True).parent
     return None
+
+
+def is_public_repository(repo: str | Path) -> bool:
+    """Only the core Git repository and explicitly marked repositories use Layer 2.
+
+    Compare main checkouts, never ancestors or fallback dictionary paths.
+    The scanner itself may run from a linked checkout.
+    """
+    main = _repo_common_parent(repo)
+    if main is None:
+        raise RuntimeError("publish guard: cannot determine repository identity")
+    platform = publication_secrets.PLATFORM_ROOT.resolve()
+    try:
+        (platform / ".git").lstat()
+    except FileNotFoundError:
+        # A standalone source bundle has no linked checkouts. Never let
+        # Git discover an unrelated repository above the bundle.
+        core = platform
+    else:
+        core = _repo_common_parent(platform, platform=True)
+        if core is None:
+            raise RuntimeError("publish guard: cannot determine core repository identity")
+    marker = main / PUBLIC_REL_PATH
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return main == core
+    if not marker.is_file():
+        raise RuntimeError("publish guard: invalid public dictionary marker")
+    return True
 
 
 def _overlay_forbidden_path() -> Path | None:

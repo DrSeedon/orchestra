@@ -221,20 +221,34 @@ def _pre_push(*, include_public: bool = True) -> list[str]:
     return findings
 
 
+def _include_public() -> bool:
+    # Direct CLI invocations can explicitly request a public scan with a
+    # dictionary override. Hooks inherit service settings: Git exports
+    # GIT_PREFIX, and the squash pre-commit hook uses an isolated index.
+    hook = any(key in os.environ for key in ("GIT_PREFIX", "GIT_INDEX_FILE", "GIT_DIR"))
+    if not hook and os.environ.get(forbidden_strings.PUBLIC_ENV_VAR):
+        return True
+    return forbidden_strings.is_public_repository(os.getcwd())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--all-files", action="store_true", help="все отслеживаемые файлы")
     ap.add_argument("--staged", action="store_true", help="проиндексированные файлы (pre-commit)")
     ap.add_argument("--pre-push", action="store_true", help="публикуемые коммиты (pre-push)")
     ap.add_argument("--commit-msg", help="файл с сообщением коммита (commit-msg)")
-    ap.add_argument(
+    scope = ap.add_mutually_exclusive_group()
+    scope.add_argument("--public", action="store_true", help="enforce both layers for public publication")
+    scope.add_argument(
         "--secrets-only",
         action="store_true",
         help="только секреты/PII (Layer 1 + regexes), без Layer 2 public-boundary имён (для приватного task_repo)",
     )
     ap.add_argument("paths", nargs="*", help="файлы на диске")
     args = ap.parse_args()
-    include_public = not args.secrets_only
+    include_public = False
+    if not args.secrets_only and (args.all_files or args.staged or args.pre_push or args.commit_msg):
+        include_public = args.public or _include_public()
 
     findings: list[str] = []
     if args.all_files:

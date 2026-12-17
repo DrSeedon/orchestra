@@ -109,7 +109,7 @@ fi
 "$PYTHON" -B "$BOUNDARY_SCRIPT" --repo "$REPO_ROOT" "${BOUNDARY_ARGS[@]}"
 
 # 3. Full tracked tree secret + Layer 2 scan (fail-closed).
-"$PYTHON" -B "$SCANNER_SCRIPT" --all-files
+"$PYTHON" -B "$SCANNER_SCRIPT" --all-files --public
 
 # 4. Outgoing ref-range per-commit scan (fail-closed across every commit, path, and message).
 LOCAL_SHA="$(git rev-parse "refs/heads/$BRANCH")"
@@ -121,7 +121,7 @@ else
 fi
 
 printf 'refs/heads/%s %s refs/heads/%s %s\n' "$BRANCH" "$LOCAL_SHA" "$BRANCH" "$REMOTE_SHA" \
-  | "$PYTHON" -B "$SCANNER_SCRIPT" --pre-push
+  | "$PYTHON" -B "$SCANNER_SCRIPT" --pre-push --public
 
 # 5. Dry-run or push (never --no-verify).
 if [[ "$DRY_RUN" -eq 1 ]]; then

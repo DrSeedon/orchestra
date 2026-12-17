@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** private merges and Git hooks blocking public-only terms. Secret
+  checks remain active in every repository.
+
 - **Fixed** chat attachments to keep their selected order when uploads finish
   out of order (V-1561).
 
