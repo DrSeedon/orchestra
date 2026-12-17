@@ -1618,6 +1618,12 @@ class AgentSession:
                 return _post_compact_rehydrate_note(payload) + message, payload
         return message, None
 
+    def _post_compact_rehydrate_options(self, rehydrate: dict | None) -> dict[str, Callable[[], None]]:
+        # ACP queues in send() and confirms the prompt write separately.
+        if rehydrate is None:
+            return {}
+        return {"on_submitted": partial(self._ack_post_compact_rehydrate, rehydrate)}
+
     def _ack_post_compact_rehydrate(self, payload: dict | None) -> None:
         if payload is None:
             return
@@ -2775,11 +2781,7 @@ class AgentSession:
                     "</current-user-message>"
                 )
             outbound_message, rehydrate = self._attach_post_compact_rehydrate(outbound_message, [provenance])
-            # ACP queues in send() and confirms the prompt write separately.
-            rehydrate_options = (
-                {"on_submitted": partial(self._ack_post_compact_rehydrate, rehydrate)}
-                if rehydrate is not None else {}
-            )
+            rehydrate_options = self._post_compact_rehydrate_options(rehydrate)
             dispatch_started = False
             acp_receipt = delivery is not None and self.backend_type == "antigravity"
             receipt_listener_started = False
@@ -4625,14 +4627,10 @@ class AgentSession:
                         )
                     combined, fact_keys = self._attach_pending_facts(combined)
                     combined, rehydrate = self._attach_post_compact_rehydrate(combined, acp_inputs)
+                    rehydrate_options = self._post_compact_rehydrate_options(rehydrate)
                     if self.backend_type == "antigravity":
                         combined = InjectedMessage(combined, acp_provenance, "")
-                    if rehydrate is not None:
-                        await backend.send(
-                            combined, on_submitted=partial(self._ack_post_compact_rehydrate, rehydrate),
-                        )
-                    else:
-                        await backend.send(combined)
+                    await backend.send(combined, **rehydrate_options)
                 except BaseException:
                     await self._turns.release_mailbox_held_after_stop(held)
                     raise
