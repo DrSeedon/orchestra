@@ -555,17 +555,11 @@ function _captureChatReadFrontier(options = {}) {
                 Number(chatLogs[selectedAgent]?.lastId) || 0,
                 Number(activeOrch.last_log_id) || 0,
             );
-            const seenAssistantId = Math.max(
-                Number(activeOrch.last_assistant_log_id) || 0,
-                typeof _maxVisibleAssistantLogIdInChat === 'function'
-                    ? (_maxVisibleAssistantLogIdInChat(chat) || 0)
-                    : 0,
-            );
             _recordScopeSeen(
                 currentScope,
                 activeOrch,
                 seenLogId > 0 ? seenLogId : null,
-                seenAssistantId > 0 ? seenAssistantId : null,
+                _maxVisibleAssistantLogIdInChat(chat),
             );
         }
     }
@@ -4254,6 +4248,14 @@ function _seenMaxLogId(seenEntry) {
     return vals.length ? Math.max(...vals) : null;
 }
 
+function _seenReplyLogId(seenEntry) {
+    if (!seenEntry) return null;
+    // Older entries may have only a general log frontier.
+    if (!Object.hasOwn(seenEntry, 'lastAssistantLogId')) return _seenMaxLogId(seenEntry);
+    const id = seenEntry.lastAssistantLogId;
+    return Number.isFinite(id) && id > 0 ? id : 0;
+}
+
 function _isNewerActivity(orch, seenEntry) {
     if (!orch || !seenEntry) return false;
     // When the server explicitly reports `last_assistant_log_id` (real /api/orchestrators),
@@ -4264,7 +4266,7 @@ function _isNewerActivity(orch, seenEntry) {
         if (!Number.isFinite(orch.last_assistant_log_id) || orch.last_assistant_log_id <= 0) {
             return false;
         }
-        const seenMax = _seenMaxLogId(seenEntry);
+        const seenMax = _seenReplyLogId(seenEntry);
         if (seenMax !== null) {
             return orch.last_assistant_log_id > seenMax;
         }
@@ -4329,6 +4331,16 @@ function _recordScopeSeen(scope, orch = null, lastLogId = null, lastAssistantLog
     const seenMap = _loadSeenActivity();
     const prev = seenMap[scope] || {};
     const liveOrch = orch || orchData.find(o => o.scope === scope) || null;
+    const hasReplyWatermark = _hasExplicitVisibleWatermark(liveOrch);
+    const latestReplyId = liveOrch?.last_assistant_log_id || 0;
+    const hasCurrentReply = lastAssistantLogId > 0 && scope === currentScope
+        && liveOrch?.name === selectedAgent && _chatSessionId
+        && liveOrch.id === _chatSessionId && _chatIsDocumentVisible();
+    if (hasReplyWatermark) {
+        // A list poll can advertise a reply ahead of the history or SSE we've rendered.
+        if (lastAssistantLogId > 0 && !hasCurrentReply) return;
+        if (latestReplyId > Math.max(prev.lastAssistantLogId || 0, lastAssistantLogId || 0)) return;
+    }
     if (liveOrch) {
         if (
             Number.isFinite(lastAssistantLogId) && lastAssistantLogId > 0
@@ -4347,6 +4359,11 @@ function _recordScopeSeen(scope, orch = null, lastLogId = null, lastAssistantLog
     }
     seenMap[scope] = _buildSeenEntry(liveOrch, prev, lastLogId, lastAssistantLogId);
     _saveSeenActivity(seenMap);
+    if (hasReplyWatermark && hasCurrentReply && lastAssistantLogId >= latestReplyId
+        && _unreadTabs.delete(scope)) {
+        _saveUnreadScopes();
+        updateOrchTabDots();
+    }
 }
 
 const _unreadTabs = new Set(_loadUnreadScopes());
@@ -4387,7 +4404,7 @@ function _markUnreadTurns(previous, current) {
             if (_tgReadPending?.key === key && _tgReadPending.frontier <= through) _cancelTgReadAck();
             if (remote >= latest) {
                 const seen = seenMap[fresh.scope];
-                if (latest > (_seenMaxLogId(seen) || 0) && (!old || (old.id === fresh.id
+                if (latest > (_seenReplyLogId(seen) || 0) && (!old || (old.id === fresh.id
                     && !(old.last_assistant_log_id > latest)))) {
                     // A trailing service log is outside the proof. Leave local scroll anchors alone.
                     seenMap[fresh.scope] = _buildSeenEntry(null, seen, latest, latest);
@@ -4397,7 +4414,8 @@ function _markUnreadTurns(previous, current) {
                 continue;
             }
         }
-        if (fresh.scope === currentScope) {
+        const hasAssistantIdField = Object.hasOwn(fresh, 'last_assistant_log_id');
+        if (fresh.scope === currentScope && !hasAssistantIdField) {
             if ($('#chat')?.inert) continue;
             if (seenMap && typeof _hasAnyActivityWatermark === 'function' && _hasAnyActivityWatermark(fresh)) {
                 const prevSeen = seenMap[fresh.scope];
@@ -4417,16 +4435,9 @@ function _markUnreadTurns(previous, current) {
         }
         const orchIsRunning = fresh.status === 'running';
         const seen = seenMap ? seenMap[fresh.scope] : null;
-        const hasAssistantIdField = Boolean(
-            fresh && Object.prototype.hasOwnProperty.call(fresh, 'last_assistant_log_id')
-        );
-        const seenMaxId = seen ? (() => {
-            const vals = [seen.lastAssistantLogId, seen.lastLogId]
-                .filter(v => Number.isFinite(v) && v > 0);
-            return vals.length ? Math.max(...vals) : null;
-        })() : null;
         let shouldMark = false;
         if (hasAssistantIdField) {
+            const seenMaxId = _seenReplyLogId(seen);
             const hasFreshReply = Number.isFinite(fresh.last_assistant_log_id) && fresh.last_assistant_log_id > 0;
             const alreadySeen = Boolean(hasFreshReply && seenMaxId !== null && fresh.last_assistant_log_id <= seenMaxId);
             if (old) {
@@ -4465,6 +4476,7 @@ function _markUnreadTurns(previous, current) {
                 }
             }
         } else if (old) {
+            const seenMaxId = seen ? _seenMaxLogId(seen) : null;
             const newTurnTs = Boolean(
                 fresh.last_turn_ts
                 && isNewerTs(fresh.last_turn_ts, old.last_turn_ts)
@@ -5077,11 +5089,12 @@ function _syncActiveOrchTab(name, scope) {
     let matched = false;
     tabs.forEach(tab => {
         const isActive = tab.dataset.orchName === name && tab.dataset.scope === scope;
+        const changed = tab.classList.contains('active') !== isActive;
         tab.classList.toggle('active', isActive);
-        if (isActive) {
-            matched = true;
-            const o = orchData.find(x => x.scope === scope && x.name === name);
-            if (o) _syncUnreadDot(tab, scope, o);
+        if (isActive) matched = true;
+        if (changed) {
+            const o = orchData.find(x => x.scope === tab.dataset.scope && x.name === tab.dataset.orchName);
+            if (o) _syncUnreadDot(tab, o.scope, o);
         }
     });
     return matched;
@@ -6207,18 +6220,15 @@ async function _showChatFor(name, scope, options = {}) {
             initChatPositionMemory();
             initChatTimeline();
         }
-        if (promote || !rows.length) {
-            const orch = orchData.find(item => item.scope === scope && item.name === name);
-            if (orch) {
-                const maxAssistantId = _maxAssistantLogIdFromRows(promote ? (fetchMeta?.append || []) : rows);
-                const lastLogId = Number.isFinite(chatLogs[name]?.lastId) && chatLogs[name].lastId > 0
-                    ? chatLogs[name].lastId
-                    : null;
-                _recordScopeSeen(scope, orch, lastLogId, maxAssistantId);
-            }
+        const orch = orchData.find(item => item.scope === scope && item.name === name);
+        if (orch && (promote || !rows.length)) {
+            const maxAssistantId = _maxAssistantLogIdFromRows(rows);
+            const lastLogId = Number.isFinite(chatLogs[name]?.lastId) && chatLogs[name].lastId > 0
+                ? chatLogs[name].lastId
+                : null;
+            _recordScopeSeen(scope, orch, lastLogId, maxAssistantId);
         }
-        if (_unreadTabs.has(currentScope)) {
-            _unreadTabs.delete(currentScope);
+        if (orch && !_hasExplicitVisibleWatermark(orch) && _unreadTabs.delete(scope)) {
             _saveUnreadScopes();
             updateOrchTabDots();
         }

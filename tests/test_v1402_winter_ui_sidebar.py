@@ -5,6 +5,7 @@
 import json
 import os
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from playwright.sync_api import Browser, expect
 
@@ -231,15 +232,15 @@ def _install_mock_routes(page, state):
         )
 
     def handle_sessions(route):
-        url = route.request.url
-        scope = "/proj/orchestra"
-        if "scope=" in url:
-            from urllib.parse import parse_qs, urlsplit
-            scope = parse_qs(urlsplit(url).query).get("scope", [scope])[0]
+        scope = parse_qs(urlsplit(route.request.url).query).get("scope", ["/proj/orchestra"])[0]
+        sessions = _sample_sessions(scope)
+        orch = next((o for o in state["orchs"] if o["scope"] == scope), None)
+        if orch:
+            sessions[0].update(orch)
         route.fulfill(
             status=200,
             content_type="application/json",
-            body=json.dumps(_sample_sessions(scope)),
+            body=json.dumps(sessions),
         )
 
     def handle_stats(route):
@@ -250,10 +251,24 @@ def _install_mock_routes(page, state):
         )
 
     def handle_logs(route):
+        url = urlsplit(route.request.url)
+        query = parse_qs(url.query)
+        scope = query["scope"][0]
+        name = unquote(url.path.split("/")[-2])
+        orch = next((o for o in state["orchs"] if (o["scope"], o["name"]) == (scope, name)), None)
+        if not orch:
+            route.fulfill(json=[])
+            return
+        if "logs_by_session" in state:
+            rows = state["logs_by_session"].get(orch["id"], [])
+        else:
+            rows = [{**row, "session_id": orch["id"]} for row in state["logs"]]
+        after = int(query.get("after_id", [0])[0])
+        before = int(query.get("before_id", [2**31 - 1])[0])
         route.fulfill(
             status=200,
             content_type="application/json",
-            body=json.dumps(state["logs"]),
+            body=json.dumps([row for row in rows if after < row["id"] < before]),
         )
 
     def handle_stream(route):
@@ -437,12 +452,18 @@ def test_sidebar_states_svg_icons_unread_reload_and_3_themes(dashboard_browser: 
         assert page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"].is-unread').count() == 1
         assert page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"] .tab-dot[data-status="ready"]').count() == 1
 
-        # Click katya-work -> clears unread immediately & saves seenActivity
-        page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"]').click()
-        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"]')).to_have_class(
+        # The active badge changes before the loaded chat is recorded as seen.
+        unread_tab = page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"]')
+        unread_scope = unread_tab.get_attribute("data-scope")
+        unread_tab.click()
+        expect(unread_tab).to_have_class(
             __import__("re").compile(r"\bactive\b")
         )
         assert page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"].is-unread').count() == 0
+        page.wait_for_function("""scope => _chatSnapshotReady && currentScope === scope
+            && document.querySelector('#chat')?.dataset.scope === scope
+            && !JSON.parse(localStorage.getItem('orchestra_unread_scopes_v1') || '[]').includes(scope)
+        """, arg=unread_scope)
         stored_after_click = page.evaluate("""() => ({
             unread: JSON.parse(localStorage.getItem('orchestra_unread_scopes_v1') || '[]'),
             seen: JSON.parse(localStorage.getItem('orchestra_seen_activity_v1') || '{}'),
@@ -607,13 +628,52 @@ def test_fast_idle_to_idle_reply_and_child_running_unread_white_highlight(dashbo
     for idx, o in enumerate(base_orchs):
         o["last_assistant_log_id"] = 100 + idx * 10
         o["total_turns"] = 3
-    state = {"orchs": [dict(o) for o in base_orchs], "logs": _sample_chat_logs()}
+    logs_by_session = {
+        o["id"]: [{
+            "id": o["last_assistant_log_id"],
+            "session_id": o["id"],
+            "type": "assistant",
+            "content": "Previous reply.",
+            "ts": o["last_turn_ts"],
+        }]
+        for o in base_orchs
+    }
+    state = {"orchs": [dict(o) for o in base_orchs], "logs_by_session": logs_by_session}
+    home = base_orchs[0]
+    vpn = base_orchs[4]
+    vpn_scope = vpn["scope"]
+    stale_reply = logs_by_session[vpn["id"]][0]
+    fresh_reply = {**stale_reply, "id": 505, "content": "New reply from this session."}
 
     page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
+
+    def wait_for_history(orch, reply):
+        page.wait_for_function("""({id, name, scope, replyId}) => {
+            const chat = document.querySelector('#chat');
+            return _chatSnapshotReady && _chatSessionId === id && currentScope === scope
+                && selectedAgent === name && chat.dataset.scope === scope && chat.dataset.agent === name
+                && chatLogs[name]?.lastId === replyId
+                && !chat.inert && chat.dataset.offlineSnapshot !== '1';
+        }""", arg={**orch, "replyId": reply["id"]})
+        expect(page.locator(f'#chat .chat-bot[data-chat-log-id="{reply["id"]}"]')).to_be_visible()
+
+    def vpn_read_state():
+        return page.evaluate("""scope => ({
+            frontier: JSON.parse(localStorage.getItem('orchestra_seen_activity_v1') || '{}')[scope]?.lastAssistantLogId,
+            unread: JSON.parse(localStorage.getItem('orchestra_unread_scopes_v1') || '[]').includes(scope),
+        })""", vpn_scope)
+
+    def is_vpn_history(url):
+        parsed = urlsplit(url)
+        query = parse_qs(parsed.query)
+        return (unquote(parsed.path) == f'/api/sessions/{vpn["name"]}/logs'
+                and query.get("scope") == [vpn_scope] and "before_id" in query)
+
     try:
         _install_mock_routes(page, state)
         _goto_dashboard(page, language="ru")
         page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')
+        wait_for_history(home, logs_by_session[home["id"]][0])
 
         # Initial load: VPN and katya are read (muted gray); seedon is running (muted gray + spinner).
         expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).not_to_have_class(
@@ -683,16 +743,49 @@ def test_fast_idle_to_idle_reply_and_child_running_unread_white_highlight(dashbo
         page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')
         expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "1")
         expect(page.locator('#orch-tabs .orch-tab[data-orch-name="katya-work-orchestrator"]')).to_have_attribute("data-unread", "1")
+        wait_for_history(home, logs_by_session[home["id"]][0])
+
+        # Hold the history request across the active badge assertion, then deliver
+        # a successful response for the right session that predates the new reply.
+        open_requests = []
+        page.route(is_vpn_history, lambda route: open_requests.append(route))
+        home_tab = page.locator(f'#orch-tabs .orch-tab[data-orch-name="{home["name"]}"]')
+        with page.expect_request(lambda request: is_vpn_history(request.url)):
+            vpn_tab.click()
+        expect(vpn_tab).to_have_attribute("data-unread", "0")
+        before_history = vpn_read_state()
+        open_requests.pop().fulfill(json=[stale_reply])
+        wait_for_history(vpn, stale_reply)
+        expect(page.locator(f'#chat [data-chat-log-id="{fresh_reply["id"]}"]')).to_have_count(0)
+        after_stale = vpn_read_state()
+        page.evaluate("() => { _orchFreshAt = 0; return refreshSessions({force: true}); }")
+        after_active_poll = vpn_read_state()
+        assert before_history == after_stale == after_active_poll == {
+            "frontier": stale_reply["id"], "unread": True,
+        }, (before_history, after_stale, after_active_poll)
+        home_tab.click()
+        expect(vpn_tab).to_have_attribute("data-unread", "1")
+        wait_for_history(home, logs_by_session[home["id"]][0])
 
         # 3. Click VPN -> clears unread, persists lastAssistantLogId=505, turns muted gray after switching away + reload!
-        page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]').click()
-        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "0")
-        seen_vpn = page.evaluate("() => JSON.parse(localStorage.getItem('orchestra_seen_activity_v1') || '{}')['/proj/vpn']")
-        assert seen_vpn["lastAssistantLogId"] == 505
-        page.locator('#orch-tabs .orch-tab[data-orch-name="Orchestra-orchestrator"]').click()
-        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "0")
+        logs_by_session[vpn["id"]].append(fresh_reply)
+        with page.expect_request(lambda request: is_vpn_history(request.url)):
+            vpn_tab.click()
+        expect(vpn_tab).to_have_attribute("data-unread", "0")
+        assert vpn_read_state() == before_history
+        open_requests.pop().fulfill(json=logs_by_session[vpn["id"]])
+        wait_for_history(vpn, fresh_reply)
+        page.wait_for_function("""({scope, id}) =>
+            JSON.parse(localStorage.getItem('orchestra_seen_activity_v1') || '{}')[scope]?.lastAssistantLogId === id
+            && !JSON.parse(localStorage.getItem('orchestra_unread_scopes_v1') || '[]').includes(scope)
+        """, arg={"scope": vpn_scope, "id": fresh_reply["id"]})
+        assert vpn_read_state() == {"frontier": 505, "unread": False}
+        home_tab.click()
+        expect(vpn_tab).to_have_attribute("data-unread", "0")
+        assert vpn_read_state() == {"frontier": 505, "unread": False}
         page.reload(wait_until="domcontentloaded")
-        page.wait_for_selector('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')
-        expect(page.locator('#orch-tabs .orch-tab[data-orch-name="VPN-orchestrator"]')).to_have_attribute("data-unread", "0")
+        expect(vpn_tab).to_have_attribute("data-unread", "0")
+        wait_for_history(home, logs_by_session[home["id"]][0])
+        assert vpn_read_state() == {"frontier": 505, "unread": False}
     finally:
         page.close()
