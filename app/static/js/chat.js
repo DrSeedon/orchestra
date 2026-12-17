@@ -70,7 +70,7 @@ function _isTransientSendError(error) {
 
 function _composeQueuedMessage(text, paths) {
     const cleanText = String(text || '').trim();
-    const extraPaths = (paths || []).filter(p => p && !cleanText.includes(p));
+    const extraPaths = [...new Set(paths || [])].filter(p => p && !cleanText.includes(p));
     if (!extraPaths.length) return cleanText;
     if (!cleanText) return extraPaths.join('\n');
     return `${cleanText}\n${extraPaths.join('\n')}`;
@@ -84,7 +84,7 @@ function _activeComposerUploadsFor(scope, agent) {
         && !item.claimedBySendId
         && item.scope === s
         && item.agent === a
-        && (item.status === 'preparing' || item.status === 'uploading' || item.status === 'waiting_network'),
+        && item.status !== 'error',
     );
 }
 
@@ -99,7 +99,8 @@ function _appendUploadedPathToDraft(scope, agent, path, url) {
     try {
         const key = typeof _draftStorageKey === 'function' ? _draftStorageKey(scope, agent) : '';
         const store = typeof _readDraftStore === 'function' ? _readDraftStore() : {};
-        const prev = (key && store[key]) || drafts[agent] || {text: '', images: []};
+        const ownsCachedDraft = typeof _draftScopeByAgent === 'undefined' || _draftScopeByAgent.get(agent) === scope;
+        const prev = (key && store[key]) || (ownsCachedDraft && drafts[agent]) || {text: '', images: []};
         const prevText = String(prev.text || '');
         const nextText = prevText.includes(path)
             ? prevText
@@ -107,7 +108,7 @@ function _appendUploadedPathToDraft(scope, agent, path, url) {
         const nextImages = Array.isArray(prev.images) ? [...prev.images] : [];
         if (url && !nextImages.includes(url)) nextImages.push(url);
         const entry = {text: nextText, images: nextImages};
-        drafts[agent] = entry;
+        if (ownsCachedDraft) drafts[agent] = entry;
         if (typeof _setStoredDraft === 'function') _setStoredDraft(scope, agent, entry);
     } catch {}
 }
@@ -169,7 +170,7 @@ function _cancelPendingSend(clientMsgId) {
 function _retryPendingSend(clientMsgId) {
     const item = _pendingSendQueue.find(q => q.id === clientMsgId);
     if (!item || item.cancelled || item.sent || item.sending) return;
-    if (item.attachments.some(att => att.tooLarge)) return;
+    if (item.attachments.some(att => !att.cancelled && att.tooLarge)) return;
     item.attempt = 0;
     item.errorMessage = '';
     if (item.retryTimer) {
@@ -256,6 +257,7 @@ function _updatePendingSendBubble(item) {
         attWrap.replaceChildren();
         for (const att of item.attachments || []) {
             if (att.cancelled) continue;
+            let attachment;
             if (att.isImage && (att.objectUrl || att.url)) {
                 const thumb = document.createElement('div');
                 thumb.className = 'chat-pending-thumb';
@@ -274,7 +276,7 @@ function _updatePendingSendBubble(item) {
                             : (att.progress > 1 ? `${Math.round(att.progress)}%` : T('⏳ Uploading…'));
                     thumb.appendChild(st);
                 }
-                attWrap.appendChild(thumb);
+                attachment = thumb;
             } else {
                 const chip = document.createElement('div');
                 chip.className = 'chat-pending-file';
@@ -285,17 +287,40 @@ function _updatePendingSendBubble(item) {
                 nm.className = 'chat-pending-file-name';
                 nm.textContent = att.filename;
                 chip.append(ic, nm);
-                attWrap.appendChild(chip);
+                attachment = chip;
             }
+            if (att.batch && att.status === 'error') {
+                // A failed file must not strand the other files in a claimed batch.
+                if (attachment.classList.contains('chat-pending-thumb')) {
+                    const group = document.createElement('div');
+                    group.className = 'chat-pending-file';
+                    group.appendChild(attachment);
+                    attachment = group;
+                }
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'chat-pending-cancel';
+                remove.textContent = '×';
+                remove.title = `${T('Cancel upload')}: ${att.filename}`;
+                remove.setAttribute('aria-label', remove.title);
+                remove.addEventListener('click', () => {
+                    att.cancelled = true;
+                    att.status = 'cancelled';
+                    if (typeof att.card === 'function') att.card();
+                    _onQueuedAttachmentChanged(item.id);
+                });
+                attachment.appendChild(remove);
+            }
+            attWrap.appendChild(attachment);
         }
     }
 
     const badge = el.querySelector('.chat-pending-badge');
     if (badge) badge.textContent = _pendingBadgeText(item);
     const retryBtn = el.querySelector('.chat-pending-retry');
-    if (retryBtn) retryBtn.hidden = item.attachments.some(att => att.tooLarge)
+    if (retryBtn) retryBtn.hidden = item.attachments.some(att => !att.cancelled && att.tooLarge)
         || !(item.status === 'waiting_network' || item.status === 'error');
-    const cancelBtn = el.querySelector('.chat-pending-cancel');
+    const cancelBtn = el.querySelector('.chat-pending-footer .chat-pending-cancel');
     if (cancelBtn) cancelBtn.hidden = item.sent || item.sending;
 }
 
@@ -577,7 +602,7 @@ function _syncComposerUploadsForSession(scope, agent) {
     const s = scope || '';
     const a = agent || '';
     for (const item of _uploadItems) {
-        if (item.cancelled || item.claimedBySendId || item.status === 'uploaded') continue;
+        if (item.cancelled || item.claimedBySendId) continue;
         if (item.scope === s && item.agent === a) {
             item.card?.attachToComposer?.();
         } else {
@@ -1468,6 +1493,37 @@ function _removeUploadItem(item) {
     if (idx !== -1) _uploadItems.splice(idx, 1);
 }
 
+function _publishComposerUpload(item) {
+    const curScope = (typeof currentScope === 'string' && currentScope) ? currentScope : '';
+    const curAgent = (typeof selectedAgent === 'string' && selectedAgent) ? selectedAgent : '';
+    const isSameTarget = (!item.agent && !curAgent) || (item.agent === curAgent && item.scope === curScope);
+    if (isSameTarget) {
+        item.card.complete?.(item.path, item.url);
+        _insertPathAtCaret($('#chat-input'), item.path, item.url, false);
+    } else {
+        _appendUploadedPathToDraft(item.scope, item.agent, item.path, item.url);
+        if (typeof item.card === 'function') item.card();
+    }
+    _removeUploadItem(item);
+}
+
+function _flushComposerUploadBatch(batch) {
+    const items = _uploadItems.filter(item => item.batch === batch && !item.cancelled && !item.claimedBySendId);
+    // Keep successful uploads claimable until the whole batch can use the current caret.
+    if (items.some(item => item.status !== 'uploaded' && item.status !== 'error')) return;
+    const paths = new Set();
+    for (const item of items) {
+        if (item.status !== 'uploaded') continue;
+        if (paths.has(item.path)) {
+            if (typeof item.card === 'function') item.card();
+            _removeUploadItem(item);
+        } else {
+            paths.add(item.path);
+            _publishComposerUpload(item);
+        }
+    }
+}
+
 function _dismissFailedComposerUploads() {
     for (const item of _failedComposerUploads()) {
         _removeUploadItem(item);
@@ -1479,7 +1535,7 @@ function _dismissFailedComposerUploads() {
 // Одна дорога для paste и drop: на транзиентных сбоях (offline / network error / 502-504 / timeout)
 // файл НЕ теряется и НЕ падает красной ошибкой — ждёт сеть в очереди с экспоненциальным backoff,
 // авто-повтором на online/recover и кнопками ↻ / ×.
-function _createUploadQueueItem(file, filename, uploadCard = null, initialStatus = 'uploading') {
+function _createUploadQueueItem(file, filename, uploadCard = null, initialStatus = 'uploading', batch = null) {
     const card = uploadCard || (typeof _showUploadingChip === 'function'
         ? _showUploadingChip(file, filename)
         : {
@@ -1495,6 +1551,7 @@ function _createUploadQueueItem(file, filename, uploadCard = null, initialStatus
         id: `up-${Date.now()}-${++_uploadItemSeq}`,
         scope: (typeof currentScope === 'string' && currentScope) ? currentScope : '',
         agent: (typeof selectedAgent === 'string' && selectedAgent) ? selectedAgent : '',
+        batch,
         file,
         filename,
         isImage,
@@ -1543,6 +1600,7 @@ function _createUploadQueueItem(file, filename, uploadCard = null, initialStatus
         }
         _removeUploadItem(item);
         item._resolveSettled(null);
+        if (item.batch) _flushComposerUploadBatch(item.batch);
         _syncChatDropError();
     });
     return item;
@@ -1580,6 +1638,7 @@ function _handleUploadAttemptFailure(item, error) {
     if (item.claimedBySendId) {
         _onQueuedAttachmentChanged(item.claimedBySendId);
     } else {
+        if (item.batch) _flushComposerUploadBatch(item.batch);
         _syncChatDropError();
     }
     item._resolveSettled(null);
@@ -1657,17 +1716,10 @@ function _startUploadAttempt(item) {
         item.url = data.url || data.path;
         if (item.claimedBySendId) {
             _onQueuedAttachmentChanged(item.claimedBySendId);
+        } else if (item.batch) {
+            _flushComposerUploadBatch(item.batch);
         } else {
-            item.card.complete?.(data.path, data.url || data.path);
-            const curScope = (typeof currentScope === 'string' && currentScope) ? currentScope : '';
-            const curAgent = (typeof selectedAgent === 'string' && selectedAgent) ? selectedAgent : '';
-            const isSameTarget = (!item.agent && !curAgent) || (item.agent === curAgent && item.scope === curScope);
-            if (isSameTarget) {
-                _insertPathAtCaret($('#chat-input'), data.path, data.url || data.path, false);
-            } else {
-                _appendUploadedPathToDraft(item.scope, item.agent, data.path, data.url || data.path);
-            }
-            _removeUploadItem(item);
+            _publishComposerUpload(item);
         }
         item._resolveSettled(data);
     });
@@ -1699,8 +1751,8 @@ function _startUploadAttempt(item) {
     }
 }
 
-async function _uploadToChat(file, filename, uploadCard = null) {
-    const item = _createUploadQueueItem(file, filename, uploadCard, 'uploading');
+async function _uploadToChat(file, filename, uploadCard = null, batch = null) {
+    const item = _createUploadQueueItem(file, filename, uploadCard, 'uploading', batch);
     _startUploadAttempt(item);
     return await item.settledPromise;
 }
@@ -2078,7 +2130,7 @@ function clearPastePreview(options = {}) {
     pastedImages = [];
     if (options && options.preserveActiveUploads) {
         for (const item of _uploadItems) {
-            if (!item.cancelled && !item.claimedBySendId && item.status !== 'uploaded') {
+            if (!item.cancelled && !item.claimedBySendId) {
                 item.card?.detachFromComposer?.();
             }
         }

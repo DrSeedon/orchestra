@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** chat attachments to keep their selected order when uploads finish
+  out of order (V-1561).
+
 - **Fixed** the lightbox browser test to wait for the backdrop to receive clicks
   after a keyboard zoom reset (V-1560).
 

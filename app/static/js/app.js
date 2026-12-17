@@ -4772,7 +4772,8 @@ async function _handleChatDrop(input, dataTransfer) {
     _syncChatDropError();
     const files = [...(dataTransfer?.files || [])];
     if (files.length) {
-        files.forEach(file => { void _trackUpload(_uploadToChat(file, file.name)); });
+        const batch = files.length > 1 ? {} : null;
+        files.forEach(file => { void _trackUpload(_uploadToChat(file, file.name, null, batch)); });
         input.focus();
         return;
     }
