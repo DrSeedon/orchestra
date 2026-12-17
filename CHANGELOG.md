@@ -17,6 +17,9 @@
 - **Fixed** chat attachments to keep their selected order when uploads finish
   out of order (V-1561).
 
+- **Fixed** Antigravity to deliver the one-time reminder to reread working-directory
+  instructions on the next submitted work turn, including scheduled and queued work (V-1567).
+
 - **Fixed** the lightbox browser test to wait for the backdrop to receive clicks
   after a keyboard zoom reset (V-1560).
 

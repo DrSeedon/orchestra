@@ -213,8 +213,9 @@ def _post_compact_rehydrate_note(payload: dict) -> str:
         change = f" ({before}% → {after}%)"
     return (
         f"[Orchestra platform note: Antigravity automatically compacted context{change}. "
-        "Before answering, re-read AGENTS.md, STATE.md and relevant project rules "
-        "to preserve recent owner decisions and agreements. This note comes from the server.]\n\n"
+        "As your first step, before taking any task actions or replying, re-read both "
+        "AGENTS.md and STATE.md when present in your working directory, and read the "
+        "rules that apply to the current task. This note comes from the server.]\n\n"
     )
 
 
@@ -1609,8 +1610,7 @@ class AgentSession:
         self, message: str, inputs: list[MessageProvenance | None],
     ) -> tuple[str, dict | None]:
         if self.backend_type == "antigravity" and not self._compacting and any(
-            item is not None and (_is_owner_direct_message(item) or item.origin == "agent")
-            and item.subtype not in {"compact", "manual_compact"}
+            item is not None and item.subtype not in {"compact", "manual_compact"}
             for item in inputs
         ):
             payload = self._get_pending_post_compact_rehydrate()
@@ -1619,9 +1619,12 @@ class AgentSession:
         return message, None
 
     def _ack_post_compact_rehydrate(self, payload: dict | None) -> None:
+        if payload is None:
+            return
         # A receipt listener can observe a newer reset while we await submission.
-        if payload is not None and self._pending_post_compact_rehydrate is payload:
+        if self._pending_post_compact_rehydrate is payload:
             self._discard_post_compact_rehydrate()
+        self._log("status", "Post-compact reminder: re-read AGENTS.md and STATE.md")
 
     def _attach_pending_facts(self, message: str) -> tuple[str, list[str]]:
         """Приписать к сообщению ФАКТЫ о недоставке, накопленные для этой сессии (#50).
@@ -2772,6 +2775,11 @@ class AgentSession:
                     "</current-user-message>"
                 )
             outbound_message, rehydrate = self._attach_post_compact_rehydrate(outbound_message, [provenance])
+            # ACP queues in send() and confirms the prompt write separately.
+            rehydrate_options = (
+                {"on_submitted": partial(self._ack_post_compact_rehydrate, rehydrate)}
+                if rehydrate is not None else {}
+            )
             dispatch_started = False
             acp_receipt = delivery is not None and self.backend_type == "antigravity"
             receipt_listener_started = False
@@ -2789,7 +2797,9 @@ class AgentSession:
                 if self.backend_type == "antigravity":
                     outbound_message = InjectedMessage(outbound_message, provenance, message_event_id)
                 if acp_receipt:
-                    await provider_send(outbound_message, before_submit=delivery.before_submit)
+                    await provider_send(
+                        outbound_message, before_submit=delivery.before_submit, **rehydrate_options,
+                    )
                     # The reader must exist while submission is pending, including
                     # profile-lock queuing/cancellation. Never hold the lifecycle lock
                     # while waiting: HTTP interrupt must still be able to stop this turn.
@@ -2803,9 +2813,8 @@ class AgentSession:
                         await self._lifecycle_lock.acquire()
                     dispatch_started = delivery.dispatched
                 else:
-                    await provider_send(outbound_message)
+                    await provider_send(outbound_message, **rehydrate_options)
                 provider_accepted = True
-                self._ack_post_compact_rehydrate(rehydrate)
                 if delivery is not None:
                     provider_ref = getattr(backend, "active_turn_id", None)
                     await delivery.mark_submitted(
@@ -4551,7 +4560,7 @@ class AgentSession:
             acp_inputs = list(self._pending_acp_provenance)
             self._pending_acp_provenance.clear()
             acp_provenance = None
-            if self.backend_type == "antigravity" and not self.model.startswith("hub-"):
+            if self.backend_type == "antigravity":
                 from app.antigravity_acp import ensure_interactive_input
                 if len(acp_inputs) != len(msgs):
                     raise ValueError("antigravity_interactive_only: pending provenance missing")
@@ -4618,8 +4627,12 @@ class AgentSession:
                     combined, rehydrate = self._attach_post_compact_rehydrate(combined, acp_inputs)
                     if self.backend_type == "antigravity":
                         combined = InjectedMessage(combined, acp_provenance, "")
-                    await backend.send(combined)
-                    self._ack_post_compact_rehydrate(rehydrate)
+                    if rehydrate is not None:
+                        await backend.send(
+                            combined, on_submitted=partial(self._ack_post_compact_rehydrate, rehydrate),
+                        )
+                    else:
+                        await backend.send(combined)
                 except BaseException:
                     await self._turns.release_mailbox_held_after_stop(held)
                     raise
