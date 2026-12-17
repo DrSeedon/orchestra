@@ -208,6 +208,13 @@ def test_lightbox_zoom_pan_hud_keyboard_and_overlay_delegation(
         assert _zoom_state(page, ".img-lightbox img")["scale"] == 1.0
 
         # 8. Plain click on backdrop closes lightbox.
+        # The keyboard reset updates zoom state before the image finishes moving.
+        page.wait_for_function("""() => {
+            const backdrop = document.querySelector('.img-lightbox');
+            const image = backdrop?.querySelector('img');
+            return image && getComputedStyle(image).transform === 'none'
+                && document.elementFromPoint(6, 6) === backdrop;
+        }""")
         page.mouse.click(6, 6)
         expect(page.locator(".img-lightbox")).to_have_count(0)
 

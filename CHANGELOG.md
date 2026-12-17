@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** the lightbox browser test to wait for the backdrop to receive clicks
+  after a keyboard zoom reset (V-1560).
+
 - **Fixed** free turns so status logs and Telegram anchors label available API
   equivalents as estimates while analytics still records zero spend (V-1559).
 
