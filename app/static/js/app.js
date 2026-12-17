@@ -4361,14 +4361,19 @@ function _recordScopeSeen(scope, orch = null, lastLogId = null, lastAssistantLog
     }
     seenMap[scope] = _buildSeenEntry(liveOrch, prev, lastLogId, lastAssistantLogId);
     _saveSeenActivity(seenMap);
-    if (hasReplyWatermark && hasCurrentReply && lastAssistantLogId >= latestReplyId
-        && _unreadTabs.delete(scope)) {
-        _saveUnreadScopes();
-        updateOrchTabDots();
+    if (hasReplyWatermark && hasCurrentReply && lastAssistantLogId >= latestReplyId) {
+        _clearCurrentScopeUnread(scope);
     }
 }
 
 const _unreadTabs = new Set(_loadUnreadScopes());
+
+function _clearCurrentScopeUnread(scope) {
+    if (scope !== currentScope || !_unreadTabs.has(currentScope)) return;
+    _unreadTabs.delete(currentScope);
+    _saveUnreadScopes();
+    updateOrchTabDots();
+}
 
 function _hasAnyActivityWatermark(orch) {
     return Boolean(
@@ -6230,9 +6235,8 @@ async function _showChatFor(name, scope, options = {}) {
                 : null;
             _recordScopeSeen(scope, orch, lastLogId, maxAssistantId);
         }
-        if (orch && !_hasExplicitVisibleWatermark(orch) && _unreadTabs.delete(scope)) {
-            _saveUnreadScopes();
-            updateOrchTabDots();
+        if (orch && !_hasExplicitVisibleWatermark(orch)) {
+            _clearCurrentScopeUnread(scope);
         }
         _saveChatOfflineSnapshot(scope, name, rows, _chatSessionId);
         if (typeof _reconcileAndMountPendingSendsForChat === 'function') {

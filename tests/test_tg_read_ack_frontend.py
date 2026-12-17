@@ -160,7 +160,10 @@ def test_read_ack_requires_uninterrupted_focused_visible_bottom_and_fresh_scope(
     assert not calls
 
     page.evaluate("setTestVisibility('visible')")
+    _jump(page)
+    _pending(page, 12)
     _interrupt_dwell(page, hide=False)
+    assert page.evaluate("!document.hasFocus()")
     assert not calls
     page.evaluate("setTestFocus(true)")
 
