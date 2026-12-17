@@ -2578,7 +2578,7 @@ function isVideoMedia(src) {
     try {
         const url = new URL(src, window.location.href);
         const path = url.searchParams.get('path') || url.pathname;
-        return /\.(mp4|webm|mov)$/i.test(path);
+        return _isFilePreviewVideoPath(path);
     } catch {
         return false;
     }
@@ -2596,6 +2596,158 @@ function _fullQualityMediaUrl(src) {
     } catch {
         return src;
     }
+}
+
+const _videoPreviewResume = (() => {
+    const storageKey = 'orchestra.videoPreviewResume.v1';
+    const limit = 32;
+    const isDigest = (key) => /^[\da-f]{64}$/.test(key);
+    const entries = new Map();
+    let loaded = false;
+
+    function load() {
+        if (loaded) return;
+        loaded = true;
+        try {
+            const stored = JSON.parse(sessionStorage.getItem(storageKey));
+            if (!Array.isArray(stored)) return;
+            for (const entry of stored.slice(-limit)) {
+                if (!Array.isArray(entry)) continue;
+                const [key, time, rate] = entry;
+                if (typeof key === 'string' && isDigest(key) && Number.isFinite(time) && time >= 0
+                    && Number.isFinite(rate) && rate > 0) entries.set(key, {time, rate});
+            }
+        } catch { /* Storage can be blocked or unavailable. */ }
+    }
+
+    async function keyFor(src) {
+        const url = new URL(src, window.location.href);
+        url.hash = '';
+        if (url.origin === window.location.origin && url.pathname === '/api/files/raw') {
+            for (const hint of ['preview', 'download', 't']) url.searchParams.delete(hint);
+        }
+        const canonical = url.href;
+        try {
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
+            return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+        } catch {
+            // In an insecure context only the private, bounded in-memory cache is available.
+            return canonical;
+        }
+    }
+
+    function read(key) {
+        load();
+        return entries.get(key);
+    }
+
+    function save(key, time, rate) {
+        entries.delete(key);
+        entries.set(key, {time, rate});
+        if (entries.size > limit) entries.delete(entries.keys().next().value);
+        if (!isDigest(key)) return;
+        try {
+            const stored = Array.from(entries, ([id, state]) => [id, state.time, state.rate]);
+            sessionStorage.setItem(storageKey, JSON.stringify(stored.filter(([id]) => isDigest(id))));
+        } catch { /* Keep the in-memory entry. */ }
+    }
+
+    return {keyFor, read, save};
+})();
+const _videoPreviewCleanups = new WeakMap();
+
+function _videoPreviewAtEnd(video, time) {
+    return Number.isFinite(video.duration) && video.duration > 0 && video.duration - time <= 1;
+}
+
+function _prepareVideoPreview(video, src) {
+    const events = new AbortController();
+    const {signal} = events;
+    let key;
+    let restoreFinished = false;
+    let restored = false;
+    let resumeSeekStart;
+
+    const reveal = (success) => {
+        events.abort();
+        clearTimeout(deadline);
+        restoreFinished = true;
+        restored = success;
+        if (!success && resumeSeekStart !== undefined && video.seeking) {
+            // Cancel a stalled resume seek before handing control back to the user.
+            try { video.currentTime = resumeSeekStart; } catch {}
+        }
+        video.style.removeProperty('visibility');
+    };
+    const pauseAndSave = () => {
+        video.pause();
+        // An interrupted restore must leave the previous checkpoint intact.
+        if (!key || !restoreFinished || video.readyState < 1 || (!restored && !video.played.length)) return;
+        const position = video.currentTime;
+        const time = video.ended || _videoPreviewAtEnd(video, position) ? 0 : position;
+        const rate = video.playbackRate;
+        if (Number.isFinite(time) && time >= 0 && Number.isFinite(rate) && rate > 0) {
+            _videoPreviewResume.save(key, time, rate);
+        }
+    };
+
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.style.visibility = 'hidden';
+    // Some browsers ignore metadata preload, and a seek can stall on a slow source.
+    const deadline = setTimeout(() => reveal(false), 5000);
+    video.addEventListener('error', () => reveal(false), {once: true, signal});
+    window.addEventListener('pagehide', pauseAndSave);
+    _videoPreviewCleanups.set(video, () => {
+        events.abort();
+        clearTimeout(deadline);
+        window.removeEventListener('pagehide', pauseAndSave);
+        pauseAndSave();
+    });
+
+    _videoPreviewResume.keyFor(src).then((id) => {
+        if (signal.aborted) return;
+        key = id;
+        const saved = _videoPreviewResume.read(key);
+        if (!saved) { reveal(true); return; }
+        const restore = () => {
+            try { video.playbackRate = saved.rate; } catch { /* Unsupported rate. */ }
+            if (saved.time > 0 && saved.time !== video.currentTime && !_videoPreviewAtEnd(video, saved.time)) {
+                resumeSeekStart = video.currentTime;
+                try {
+                    video.currentTime = saved.time;
+                    if (video.seeking) {
+                        video.addEventListener('seeked', () => reveal(true), {once: true, signal});
+                        return;
+                    }
+                } catch {
+                    reveal(false);
+                    return;
+                }
+                if (video.currentTime === resumeSeekStart) {
+                    reveal(false);
+                    return;
+                }
+            }
+            reveal(true);
+        };
+        if (video.readyState >= 1) restore();
+        else video.addEventListener('loadedmetadata', restore, {once: true, signal});
+    }, () => { if (!signal.aborted) reveal(false); });
+    video.src = src;
+}
+
+function _releaseVideoPreview(video) {
+    const cleanup = _videoPreviewCleanups.get(video);
+    if (cleanup) {
+        _videoPreviewCleanups.delete(video);
+        cleanup();
+    } else {
+        video.pause();
+    }
+    video.removeAttribute('src');
+    video.load();
 }
 
 function createMediaPreview(src, {className = '', alt = '', style = '', openOnClick = true, fullSrc = ''} = {}) {
@@ -2638,8 +2790,12 @@ function _mobileCloseButton() {
     return button;
 }
 
+let _closeActiveLightbox = null;
+
 function openImageLightbox(src, opts = {}) {
     const fullSrc = _fullQualityMediaUrl(src);
+    _closeActiveLightbox?.();
+    if (_isFilePreviewVideoPath(_filePreviewState.path)) closeFilePreview();
     const overlay = document.createElement('div');
     overlay.className = 'img-lightbox';
     const video = isVideoMedia(fullSrc);
@@ -2654,11 +2810,8 @@ function openImageLightbox(src, opts = {}) {
     let openLinkEl = null;
 
     if (video) {
-        media.src = fullSrc;
         media.style.cssText = 'max-width:92vw;max-height:92vh;width:auto;height:auto;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.6);object-fit:contain';
-        media.controls = true;
-        media.playsInline = true;
-        media.preload = 'metadata';
+        _prepareVideoPreview(media, fullSrc);
         overlay.append(media, closeBtn);
     } else {
         const resolved = _resolveLightboxGallery(fullSrc, opts);
@@ -2739,8 +2892,9 @@ function openImageLightbox(src, opts = {}) {
     const close = () => {
         if (closed) return;
         closed = true;
+        _closeActiveLightbox = null;
         if (zoomCtrl) zoomCtrl.destroy();
-        if (video) { media.pause(); media.removeAttribute('src'); media.load(); }
+        if (video) _releaseVideoPreview(media);
         overlay.remove();
         document.removeEventListener('keydown', onKey);
     };
@@ -2772,6 +2926,7 @@ function openImageLightbox(src, opts = {}) {
         }
     };
     document.addEventListener('keydown', onKey);
+    _closeActiveLightbox = close;
 }
 
 function _resolveLightboxGallery(fullSrc, opts = {}) {
@@ -3757,6 +3912,24 @@ function _ensureFilePreviewControls() {
     };
 }
 
+function _isFilePreviewVideoPath(path) {
+    return /\.(mp4|webm|mov|m4v)$/i.test(path);
+}
+
+function _createFilePreviewVideo(rawUrl) {
+    const video = document.createElement('video');
+    _filePreviewState.cleanups.push(_autoHideVideoControls(video));
+    _prepareVideoPreview(video, rawUrl);
+    return video;
+}
+
+function _stopFilePreviewMedia(contentEl) {
+    const video = contentEl?.querySelector('video');
+    if (video) _releaseVideoPreview(video);
+    const audio = contentEl?.querySelector('audio');
+    if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
+}
+
 async function openFilePreview(path, opts = {}) {
     const ui = _ensureFilePreviewControls();
     if (!ui) return;
@@ -3764,13 +3937,11 @@ async function openFilePreview(path, opts = {}) {
     const { cleanPath, lineRange } = _splitFilePathAndLines(path, opts);
     if (!cleanPath) return;
 
+    _closeActiveLightbox?.();
     const reqSeq = ++_filePreviewState.reqSeq;
     _runFilePreviewCleanups();
+    _stopFilePreviewMedia(contentEl);
     _revokeFilePreviewBlobs();
-    const prevVideo = contentEl.querySelector('video');
-    if (prevVideo) { prevVideo.pause(); prevVideo.removeAttribute('src'); prevVideo.load(); }
-    const prevAudio = contentEl.querySelector('audio');
-    if (prevAudio) { prevAudio.pause(); prevAudio.removeAttribute('src'); prevAudio.load(); }
 
     _filePreviewState.path = cleanPath;
     _filePreviewState.lineRange = lineRange;
@@ -3848,7 +4019,7 @@ async function openFilePreview(path, opts = {}) {
                         return DOMPurify.sanitize(html, { ADD_ATTR: ['loading', 'data-file-path', 'data-file-lines', 'target', 'rel'] });
                     },
                     prettyJsonText: (raw) => (typeof _prettyJsonText === 'function' ? _prettyJsonText(raw) : raw),
-                    autoHideVideoControls: (video) => { if (typeof _autoHideVideoControls === 'function') _autoHideVideoControls(video); },
+                    createVideo: _createFilePreviewVideo,
                     T: (key) => (typeof T === 'function' ? T(key) : key),
                 });
                 if (handled) return;
@@ -3867,16 +4038,13 @@ async function openFilePreview(path, opts = {}) {
         }
     }
 
-    if (/\.(mp4|webm|mov|m4v)$/i.test(cleanPath)) {
+    if (_isFilePreviewVideoPath(cleanPath)) {
         contentEl.className = 'flex-1 p-4';
         contentEl.style.cssText = 'display:flex;align-items:center;justify-content:center;max-height:calc(86vh - 54px)';
-        const video = document.createElement('video');
-        video.src = rawUrl;
-        video.controls = true;
-        video.playsInline = true;
-        video.preload = 'metadata';
-        video.style.cssText = 'max-width:100%;max-height:70vh;border-radius:8px';
-        _autoHideVideoControls(video);
+        const video = _createFilePreviewVideo(rawUrl);
+        video.style.maxWidth = '100%';
+        video.style.maxHeight = '70vh';
+        video.style.borderRadius = '8px';
         contentEl.replaceChildren(video);
         return;
     }
@@ -3953,6 +4121,8 @@ function closeFilePreview() {
     if (!modal) return;
     _filePreviewState.reqSeq += 1;
     _runFilePreviewCleanups();
+    const contentEl = $('#file-preview-content');
+    _stopFilePreviewMedia(contentEl);
     _revokeFilePreviewBlobs();
     _filePreviewState.path = '';
     _filePreviewState.lineRange = null;
@@ -3987,14 +4157,7 @@ function closeFilePreview() {
         linesBadge.textContent = '';
         linesBadge.classList.add('hidden');
     }
-    const contentEl = $('#file-preview-content');
-    if (contentEl) {
-        const video = contentEl.querySelector('video');
-        if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
-        const audio = contentEl.querySelector('audio');
-        if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
-        contentEl.innerHTML = '';
-    }
+    if (contentEl) contentEl.innerHTML = '';
 }
 
 function initFilePreviewModal() {
@@ -7104,6 +7267,7 @@ function _shortModel(m) {
 // Native player chrome covers burned-in subtitles: hide it (and the cursor) 2 s after the last
 // pointer/touch/key activity while playing; paused/ended keeps it visible.
 function _autoHideVideoControls(video, delayMs = 2000) {
+    const events = new AbortController();
     let timer = null;
     const show = () => {
         clearTimeout(timer);
@@ -7117,9 +7281,12 @@ function _autoHideVideoControls(video, delayMs = 2000) {
         video.style.cursor = 'none';
     };
     ['mousemove', 'pointerdown', 'touchstart', 'click', 'keydown', 'focus', 'play', 'pause', 'ended', 'seeked']
-        .forEach(ev => video.addEventListener(ev, show));
-    video.addEventListener('pause', () => clearTimeout(timer));
+        .forEach(ev => video.addEventListener(ev, show, {signal: events.signal}));
     video.tabIndex = 0;
+    return () => {
+        events.abort();
+        clearTimeout(timer);
+    };
 }
 
 function _styleAgentItem(item, session) {

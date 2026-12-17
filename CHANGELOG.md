@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** dashboard video previews to pause when closed and remember playback position and speed (V-1577).
+
 - **Fixed** automatic Codex compaction racing turn completion and closed
   connections, so queued messages can resume safely (V-1564).
 

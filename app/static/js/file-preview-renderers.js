@@ -1840,13 +1840,8 @@
     async function _renderVideo(ctx) {
         ctx.contentEl.className = 'flex-1 p-4 fp-container-media';
         ctx.contentEl.style.cssText = 'display:flex;align-items:center;justify-content:center;max-height:calc(86vh - 54px)';
-        const video = document.createElement('video');
-        video.src = ctx.rawUrl;
-        video.controls = true;
-        video.playsInline = true;
-        video.preload = 'metadata';
+        const video = ctx.createVideo(ctx.rawUrl);
         video.className = 'fp-preview-video';
-        if (ctx.autoHideVideoControls) ctx.autoHideVideoControls(video);
         ctx.contentEl.replaceChildren(video);
     }
 
