@@ -2171,7 +2171,9 @@ function connectSSE(fromHistoryLoad) {
                 $('#chat').scrollTop = $('#chat').scrollHeight;
                 _scheduleChatReadCapture();
             } else {
-                if (Number.isFinite(l.id)) _markChatHasNewBelow();
+                const isReminder = typeof _isPostCompactReminder === 'function'
+                    && _isPostCompactReminder(l.type, l.content);
+                if (Number.isFinite(l.id) && !isReminder) _markChatHasNewBelow();
                 else _syncChatJumpButton();
             }
             if (scrollAfterLoad) _scheduleChatInitialSettle();

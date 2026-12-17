@@ -127,6 +127,7 @@
     'Close analytics': 'Закрыть аналитику',
     'Codex context compacted natively': 'Контекст Codex уплотнён штатно',
     'Antigravity compacted context': 'Antigravity сжал контекст',
+    'Post-compact reminder · re-read AGENTS.md and STATE.md': 'Напоминание после сжатия · перечитать AGENTS.md и STATE.md',
     'Compacted': 'Сжатие',
     '~auto-compact soon': '~скоро авто-компакт',
     'Antigravity may auto-compact around 45–50% context. You can run manual compact early to preserve key context.': 'Antigravity может автоматически сжать контекст около 45–50%. При желании можно сделать управляемый компакт заранее.',

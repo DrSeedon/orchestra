@@ -327,6 +327,14 @@ html[data-theme^="winter"] .chat-unread-divider::after {
 }
 .chat-user { background: rgba(99, 102, 241, 0.15); border-left: 3px solid var(--accent); }
 .chat-bot { border-left: 3px solid rgba(99,102,241,0.1); }
+.chat-post-compact-reminder {
+  padding: 3px var(--sp-2);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
 .chat-hidden-compact-banner {
   display: flex;
   align-items: center;

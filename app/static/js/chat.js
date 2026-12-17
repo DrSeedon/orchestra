@@ -9277,10 +9277,23 @@ function _isChatImageContent(content) {
     return content.includes("'type': 'image'") || content.includes('"type": "image"') || content.includes('"type":"image"') || /['"]?data['"]?\s*[:=]\s*['"][A-Za-z0-9+/=\s]{500,}['"]/.test(content);
 }
 
+function _isPostCompactReminder(type, content) {
+    return type === 'status' && content === 'Post-compact reminder: re-read AGENTS.md and STATE.md';
+}
+
 function addChatEntry(type, content, ts, anchor, payload) {
     const _logId = payload && payload.id;
     if (_logId != null && _renderedLogIds.has(_logId)) return;
     if (_logId != null) _renderedLogIds.add(_logId);
+    if (_isPostCompactReminder(type, content)) {
+        const chat = _chatRoot();
+        const marker = document.createElement('div');
+        marker.className = 'chat-post-compact-reminder';
+        marker.textContent = T('Post-compact reminder · re-read AGENTS.md and STATE.md');
+        // Keep the marker in the chat without registering a timeline or read position.
+        chat.insertBefore(marker, anchor || null);
+        return;
+    }
     if (HIDE_THINKING && (type === 'thinking' || type === 'thinking_stream')) return;
     if (type === 'thinking' && !String(content || '').trim()) return;
     if (_renderAcpSegment(type, content, ts, anchor, payload)) return;
