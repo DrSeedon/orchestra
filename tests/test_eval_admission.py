@@ -1003,7 +1003,11 @@ async def test_native_thread_and_turn_use_normal_backend_without_experiment_sand
     assert backend.reasoning_effort == expected_effort
     monkeypatch.setattr(native, "_base_codex_home", lambda: tmp_path / "fake-auth-base")
     monkeypatch.setattr(native.RuntimeProcessGroup, "create", lambda **kwargs: (None, "offline fake"))
-    monkeypatch.setattr(native.asyncio, "create_subprocess_exec", AsyncMock(return_value=_FakeProcess()))
+    # No child inherits real pipe ends here. Use the fake process's open stdio.
+    process = _FakeProcess()
+    process.stdin.is_closing = lambda: False
+    monkeypatch.setattr(backend, "new_child_pipes", lambda: (None,) * 4)
+    monkeypatch.setattr(native.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     backend._read_stdout = AsyncMock()
     backend._drain_stderr = AsyncMock()
     backend._notify = AsyncMock()
