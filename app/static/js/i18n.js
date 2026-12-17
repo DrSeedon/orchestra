@@ -127,7 +127,7 @@
     'Close analytics': 'Закрыть аналитику',
     'Codex context compacted natively': 'Контекст Codex уплотнён штатно',
     'Antigravity compacted context': 'Antigravity сжал контекст',
-    'Antigravity compacted context: {prev}% → {next}%': 'Antigravity сжал контекст: {prev}% → {next}%',
+    'Compacted': 'Сжатие',
     '~auto-compact soon': '~скоро авто-компакт',
     'Antigravity may auto-compact around 45–50% context. You can run manual compact early to preserve key context.': 'Antigravity может автоматически сжать контекст около 45–50%. При желании можно сделать управляемый компакт заранее.',
     'Codex is compacting context · {seconds} s elapsed · usually 1–4 min': 'Codex сжимает контекст · прошло {seconds} с · обычно 1–4 мин',

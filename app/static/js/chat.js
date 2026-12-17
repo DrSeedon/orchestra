@@ -4739,28 +4739,28 @@ function _findAdjacentStatusBadge(chat, anchor, dedupeKey) {
 function _bumpStatusBadgeCount(badge, ts, isPrependJoin) {
     const nextCount = (Number(badge.dataset.statusCount) || 1) + 1;
     badge.dataset.statusCount = String(nextCount);
-    let pill = badge.querySelector('.status-repeat-count');
+    const body = badge.querySelector('.chat-hidden-compact-capsule') || badge;
+    const timeEl = body.querySelector('.chat-time');
+    let pill = body.querySelector('.status-repeat-count');
     if (!pill) {
         pill = document.createElement('span');
         pill.className = 'status-repeat-count';
-        pill.style.cssText = 'margin-left:6px;padding:0 5px;border-radius:999px;font-size:10px;font-style:normal;background:rgba(148,163,184,0.16);color:#94a3b8;font-variant-numeric:tabular-nums';
-        const timeEl = badge.querySelector('.chat-time');
-        if (timeEl) badge.insertBefore(pill, timeEl);
-        else badge.appendChild(pill);
+        if (body === badge) pill.style.cssText = 'margin-left:6px;padding:0 5px;border-radius:999px;font-size:10px;font-style:normal;background:rgba(148,163,184,0.16);color:#94a3b8;font-variant-numeric:tabular-nums';
+        body.insertBefore(pill, timeEl);
     }
     pill.textContent = `×${nextCount}`;
     if (!isPrependJoin && ts) {
-        const timeEl = badge.querySelector('.chat-time');
         if (timeEl) {
             timeEl.textContent = _formatChatTime(new Date(ts), true);
         } else {
-            addTimestamp(badge, ts);
+            addTimestamp(body, ts);
         }
     }
 }
 
 function _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat, insertOptions) {
-    const dedupeKey = `${badge.className}|${badge.textContent}`;
+    const capsule = badge.querySelector('.chat-hidden-compact-capsule');
+    const dedupeKey = `${badge.className}|${capsule?.title ?? badge.textContent}`;
     const targetChat = chat || (typeof document !== 'undefined' ? document.getElementById('chat') : null);
     const adjacent = _findAdjacentStatusBadge(targetChat, anchor, dedupeKey);
     if (adjacent) {
@@ -4769,7 +4769,7 @@ function _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat, insertOption
     }
     badge.dataset.statusKey = dedupeKey;
     badge.dataset.statusCount = '1';
-    addTimestamp(badge, ts);
+    addTimestamp(capsule || badge, ts);
     insertAndFollow(badge, null, insertOptions);
 }
 
@@ -4791,15 +4791,39 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload,
 
     const reset = payload?.context_reset;
     if (reset?.detected || reset?.kind === 'hidden_autocompact' || payload?.kind === 'hidden_autocompact'
-        || /^🗜\uFE0F?\s*Antigravity\b/i.test(content || '')) {
+        || /^🗜[\uFE0E\uFE0F]?\s*Antigravity\b/i.test(content || '')) {
         const [prev, next] = Number.isFinite(reset?.prev_pct) && Number.isFinite(reset?.new_pct)
             ? [reset.prev_pct, reset.new_pct]
             : (content || '').match(/(\d+(?:\.\d+)?)%\s*→\s*(\d+(?:\.\d+)?)%/)?.slice(1) || [];
         const badge = document.createElement('div');
         badge.className = 'chat-hidden-compact-banner';
-        badge.textContent = prev !== undefined
-            ? `🗜 ${T('Antigravity compacted context: {prev}% → {next}%', { prev, next })}`
-            : (content || `🗜 ${T('Antigravity compacted context')}`);
+        const capsule = document.createElement('span');
+        capsule.className = 'chat-hidden-compact-capsule';
+        capsule.setAttribute('role', 'group');
+        capsule.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M8 1.75v4m-2.25-2.25L8 5.75l2.25-2.25M8 14.25v-4m-2.25 2.25L8 10.25l2.25 2.25"/></svg>';
+        const label = document.createElement('span');
+        label.className = 'chat-hidden-compact-label';
+        label.setAttribute('aria-hidden', 'true');
+        const detail = (content || '').replace(/🗜[\uFE0E\uFE0F]?/gu, '').trim();
+        const localizedLabel = T('Antigravity compacted context');
+        label.textContent = prev !== undefined || !detail || /^(?:Antigravity compacted context|Antigravity сжал контекст)$/i.test(detail)
+            ? localizedLabel : detail;
+        capsule.appendChild(label);
+        capsule.title = label.textContent;
+        if (prev !== undefined) {
+            const values = document.createElement('span');
+            values.className = 'chat-hidden-compact-values';
+            values.setAttribute('aria-hidden', 'true');
+            values.textContent = ` · ${prev}% → ${next}%`;
+            capsule.appendChild(values);
+            capsule.title += values.textContent;
+            const shortLabel = document.createElement('span');
+            shortLabel.className = 'chat-hidden-compact-short-label';
+            shortLabel.setAttribute('aria-hidden', 'true');
+            shortLabel.textContent = T('Compacted');
+            capsule.insertBefore(shortLabel, label);
+        }
+        badge.appendChild(capsule);
         _emitStatusBadge(badge, ts, anchor, insertAndFollow, chat, statusInsertOpts);
         return true;
     }

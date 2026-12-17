@@ -388,29 +388,28 @@ def test_formatContext_distinguishes_omitted_unknown_estimated_and_reported_cach
         state["context"].close()
 
 
-@pytest.mark.parametrize("lang,label", [
-    ("ru", "Antigravity сжал контекст"),
-    ("en", "Antigravity compacted context"),
+@pytest.mark.parametrize("lang,label,short_label", [
+    ("ru", "Antigravity сжал контекст", "Сжатие"),
+    ("en", "Antigravity compacted context", "Compacted"),
 ])
 def test_hidden_compact_status_renders_localized_badge_without_unread(
-    dashboard_browser: Browser, lang: str, label: str,
+    dashboard_browser: Browser, lang: str, label: str, short_label: str,
 ):
     orchestrators = _base_orchs()
     parent = orchestrators[0]
     logs = _base_logs()
-    reset = {"detected": True, "kind": "hidden_autocompact", "prev_pct": 62, "new_pct": 18}
+    reset = {"detected": True, "kind": "hidden_autocompact", "prev_pct": 49.3, "new_pct": 5.5}
     history_text = "Antigravity compacted context" if lang == "ru" else "Antigravity сжал контекст"
     status = {
-        "id": 109,
+        "id": 100,
         "type": "status",
         "session_id": "sess-alpha",
-        "ts": "2026-12-14T10:01:00Z",
-        "content": f"🗜 {history_text}: 62% → 18%",
+        "ts": "2026-12-14T09:58:24Z",
+        "content": f"🗜 {history_text}: 49.3% → 5.5%",
         "origin": "platform",
         "origin_detail": {"subtype": "hidden_autocompact", "senders": ["Antigravity"], "ref": json.dumps(reset)},
     }
-    logs[(parent["scope"], parent["name"])].append(status)
-    parent["last_log_id"] = status["id"]
+    logs[(parent["scope"], parent["name"])].insert(0, status)
     page, state, console_errors, page_errors = _open_v1520_harness(
         dashboard_browser, orchestrators=orchestrators, sessions_by_scope=_base_sessions(),
         logs_by_key=logs, lang=lang,
@@ -418,25 +417,106 @@ def test_hidden_compact_status_renders_localized_badge_without_unread(
     try:
         badges = page.locator("#chat .chat-hidden-compact-banner")
         expect(badges).to_have_count(1)
-        expect(badges.first).to_contain_text(f"🗜 {label}: 62% → 18%")
-        expect(badges.first).to_have_css("border-top-left-radius", "999px")
+        first = badges.first
+        capsule = first.locator(".chat-hidden-compact-capsule")
+        time = capsule.locator(".chat-time")
+        full_label = f"{label} · 49.3% → 5.5%"
+        history_time = page.evaluate("(ts) => _formatChatTime(new Date(ts), true)", status["ts"])
+        expect(capsule).to_have_attribute("title", full_label)
+        expect(capsule).to_have_accessible_name(full_label)
+        expect(capsule.locator(".chat-hidden-compact-label")).to_have_text(label)
+        expect(capsule.locator(".chat-hidden-compact-values")).to_have_text("· 49.3% → 5.5%")
+        expect(capsule.locator(".chat-hidden-compact-short-label")).to_be_hidden()
+        expect(capsule.locator("svg[viewBox] path")).to_have_count(1)
+        expect(capsule.locator("svg")).to_have_attribute("aria-hidden", "true")
+        expect(capsule.locator("svg")).to_have_attribute("stroke", "currentColor")
+        expect(capsule).to_have_css("white-space", "nowrap")
+        expect(capsule).to_have_css("align-items", "baseline")
+        expect(time).to_have_text(history_time)
+        expect(time).to_have_css("margin-top", "0px")
+        expect(time).to_have_css("font-variant-numeric", "tabular-nums")
+        message_time = page.locator("#chat .chat-bot .chat-time").first
+        expect(message_time).to_have_css("margin-top", "4px")
+        expect(message_time).to_have_css("font-size", "9px")
+        assert first.evaluate("""row => {
+            const rules = ['::before', '::after'].map(pseudo => getComputedStyle(row, pseudo));
+            const height = row.firstElementChild.getBoundingClientRect().height;
+            return getComputedStyle(row).display === 'flex'
+                && height >= 24 && height <= 28
+                && rules.every(style => style.content === '""' && style.height === '1px'
+                    && style.backgroundImage.startsWith('linear-gradient('));
+        }""")
+
+        older = {**status, "id": 99, "ts": "2026-12-14T09:57:11Z", "origin_detail": None}
+        page.route(
+            lambda url: parse_qs(urlparse(url).query).get("before_id") == ["100"],
+            lambda route: route.fulfill(json=[older]),
+        )
+        page.evaluate("() => loadMoreLogs()")
+        expect(badges).to_have_count(1)
+        expect(first).to_have_attribute("data-status-count", "2")
+        expect(capsule.locator(".status-repeat-count + .chat-time")).to_have_text(history_time)
+        expect(first.locator(".chat-time")).to_have_count(1)
 
         page.wait_for_function("() => window.__sseSources.some(source => !source._closed && source.onmessage)")
         page.evaluate("""() => {
             const status = { session_id: 'sess-alpha', type: 'status', ts: '2026-12-14T10:02:00Z' };
-            window.__emitSse({ ...status, id: 110, content: 'Context reduced',
-                context_reset: { detected: true, prev_pct: 53.6, new_pct: 0 } });
-            window.__emitSse({ ...status, id: 111, content: 'Context size unavailable',
+            const compact = { ...status, id: 110, content: 'Context reduced',
+                context_reset: { detected: true, prev_pct: 53.6, new_pct: 0 } };
+            window.__emitSse(compact);
+            const repeat = { ...compact, id: 111, ts: '2026-12-14T10:02:34Z' };
+            window.__emitSse(repeat);
+            window.__emitSse(repeat);
+            window.__emitSse({ ...status, id: 112, content: '🗜️ Context size unavailable <b>unknown</b> while reconstructing the previous session state',
                 kind: 'hidden_autocompact' });
+            window.__emitSse({ ...status, id: 113, content: '🗜️ Antigravity compacted context' });
         }""")
-        expect(badges).to_have_count(3)
-        expect(badges.nth(1)).to_contain_text(f"🗜 {label}: 53.6% → 0%")
-        expect(badges.nth(2)).to_contain_text("Context size unavailable")
+        expect(badges).to_have_count(4)
+        live = badges.nth(1)
+        live_capsule = live.locator(".chat-hidden-compact-capsule")
+        expect(live_capsule).to_have_accessible_name(f"{label} · 53.6% → 0%")
+        expect(live.locator(".status-repeat-count")).to_have_text("×2")
+        expect(live.locator(".chat-time")).to_have_count(1)
+        expect(live.locator(".chat-time")).to_have_text(
+            page.evaluate("() => _formatChatTime(new Date('2026-12-14T10:02:34Z'), true)")
+        )
+        unknown = badges.nth(2)
+        unknown_text = "Context size unavailable <b>unknown</b> while reconstructing the previous session state"
+        expect(unknown.locator(".chat-hidden-compact-label")).to_have_text(unknown_text)
+        expect(unknown.locator(".chat-hidden-compact-capsule")).to_have_accessible_name(unknown_text)
+        expect(badges.nth(2).locator("b")).to_have_count(0)
+        expect(badges.nth(3).locator(".chat-hidden-compact-label")).to_have_text(label)
+        assert all("🗜" not in text for text in badges.all_text_contents())
+
+        page.set_viewport_size({"width": 320, "height": 720})
+        expect(live_capsule.locator(".chat-hidden-compact-label")).to_be_hidden()
+        expect(live_capsule.locator(".chat-hidden-compact-short-label")).to_be_visible()
+        expect(live_capsule.locator(".chat-hidden-compact-short-label")).to_have_text(short_label)
+        expect(live_capsule).to_have_accessible_name(f"{label} · 53.6% → 0%")
+        expect(live_capsule.locator(".chat-hidden-compact-short-label")).to_have_attribute("aria-hidden", "true")
+        clipped = badges.evaluate_all("""rows => rows.flatMap(row => {
+            const capsule = row.firstElementChild;
+            const box = capsule.getBoundingClientRect();
+            if (row.scrollWidth > row.clientWidth || box.right > innerWidth) return [capsule.title];
+            const text = [...capsule.querySelectorAll('span')].filter(el => el.getClientRects().length);
+            return text.filter(el => {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const rects = [...range.getClientRects()];
+                const canEllipsize = el.matches('.chat-hidden-compact-label');
+                return new Set(rects.map(rect => rect.top)).size !== 1
+                    || (!canEllipsize && el.scrollWidth > el.clientWidth)
+                    || el.getBoundingClientRect().right >= box.right;
+            }).map(el => el.textContent);
+        })""")
+        assert clipped == []
+        assert unknown.locator(".chat-hidden-compact-label").evaluate("el => el.scrollWidth > el.clientWidth")
+        page.set_viewport_size({"width": 1440, "height": 900})
 
         page.locator('#orch-tabs .orch-tab[data-orch-name="beta-orch"]').click()
         expect(page.locator("#chat")).to_contain_text("Beta ready.")
         state["orchestrators"] = [
-            {**parent, "last_log_id": 112, "last_turn_ts": "2026-12-14T10:03:00Z"}, *orchestrators[1:],
+            {**parent, "last_log_id": 114, "last_turn_ts": "2026-12-14T10:03:00Z"}, *orchestrators[1:],
         ]
         page.evaluate("() => { _orchFreshAt = 0; return refreshSessions({force: true}); }")
         expect(page.locator('#orch-tabs .orch-tab[data-orch-name="alpha-orch"]')).to_have_attribute("data-unread", "0")

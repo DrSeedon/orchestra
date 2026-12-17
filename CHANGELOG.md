@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Changed** context compression notices to compact chat dividers (V-1563).
+
 - **Fixed** private merges and Git hooks blocking public-only terms. Secret
   checks remain active in every repository.
 
