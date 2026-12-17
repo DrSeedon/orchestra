@@ -890,6 +890,27 @@ class CodexBackend(JsonRpcStdioTransport):
         """Includes an unknown remote outcome after a local timeout/cancellation."""
         return self._compact_operation is not None
 
+    def _transport_closed(self) -> bool:
+        # A writer can start closing before the reader sees EOF or the child exits.
+        writer = self._owned_writer or getattr(self._proc, "stdin", None)
+        closing = getattr(writer, "is_closing", None)
+        return self._stdout_closed or (callable(closing) and closing() is True)
+
+    @property
+    def auto_compact_ready(self) -> bool:
+        """Only an idle thread on an open app-server can accept a background compact."""
+        if (self._active_turn_id or self._events_active or self._starting_user_turn is not None
+                or self._active_runner_turn_id or self.has_pending_step_ack
+                or self.compact_pending or not self._thread_id or not self.is_alive
+                or self._disconnecting or self._detached or self._teardown_error
+                or self._reader_failure is not None or self._transport_closed()
+                or self._recycle_after_turn or self._write_lock.locked()):
+            return False
+        reader = self._owned_reader or getattr(self._proc, "stdout", None)
+        return ((self._owned_writer is not None or getattr(self._proc, "stdin", None) is not None)
+                and (self._reader_task is None or not self._reader_task.done())
+                and reader is not None and not getattr(reader, "at_eof", lambda: False)())
+
     @property
     def turn_compaction_started_at(self) -> float | None:
         """Start of Codex's in-turn compaction; bound to the active turn so it cannot stick."""
@@ -1393,7 +1414,8 @@ class CodexBackend(JsonRpcStdioTransport):
             )
 
     async def _connect_unlocked(self) -> None:
-        if self.is_alive and not self._teardown_error:
+        # send() requests a reconnect on EOF, which can precede process exit.
+        if self.is_alive and not self._teardown_error and not self._transport_closed():
             return
 
         self._connect_stage_started = time.monotonic()
@@ -1619,7 +1641,7 @@ class CodexBackend(JsonRpcStdioTransport):
             self._recycle_after_turn = False
             await self.disconnect()
             await self.connect()
-        elif self._teardown_error or not self.is_alive or self._stdout_closed:
+        elif self._teardown_error or not self.is_alive or self._transport_closed():
             await self.connect()
         if not self._thread_id:
             raise RuntimeError("Codex thread is not initialized")
@@ -2132,13 +2154,21 @@ class CodexBackend(JsonRpcStdioTransport):
             logger.warning("Codex turn interrupt failed: %s", exc)
             return False
 
-    async def compact_context(self) -> dict:
+    async def compact_context(self, *, auto_guard: Callable[[], bool] | None = None) -> dict:
         """Await ACK, compaction evidence and a successful terminal as one operation."""
         # A session installs its publication hook before starting the coroutine.
         # Capture it per operation, including across cancellation. A later failed
         # attempt cannot replace the unresolved operation's observer.
         observer, self._compact_reconciler = self._compact_reconciler, None
+
+        def deferred():
+            return auto_guard is not None and (not auto_guard() or not self.auto_compact_ready)
+
+        if deferred():
+            return {"ok": False, "deferred": True}
         await self._verify_access()
+        if deferred():
+            return {"ok": False, "deferred": True}
         if not self.is_alive or self._reader_failure is not None or self._stdout_closed:
             raise RuntimeError("Codex app-server is not running or its transport is closed")
         if not self._thread_id:
@@ -2156,19 +2186,33 @@ class CodexBackend(JsonRpcStdioTransport):
             context_generation=self._context_generation,
             on_reconciled=observer,
         )
-        self._compact_operation = op
-        self._compact_future = future
+
+        def reserve():
+            self._compact_operation = op
+            self._compact_future = future
+
+        async def submit():
+            if auto_guard is not None:
+                # create_task yields once more. Claim the idle thread in the
+                # same iteration as the write, never leaving a phantom owner.
+                if deferred():
+                    return False
+                reserve()
+            await self._request("thread/compact/start", {"threadId": op.thread_id})
+            return True
+
+        if auto_guard is None:
+            reserve()
         # ACK and notifications are independent. A definitive error/EOF must also
         # wake a caller whose ACK is missing; notifications may precede the ACK.
-        request = asyncio.create_task(self._request(
-            "thread/compact/start", {"threadId": op.thread_id},
-        ))
+        request = asyncio.create_task(submit())
         try:
             async with asyncio.timeout(CODEX_COMPACT_TIMEOUT_SECONDS):
                 await asyncio.wait((request, future), return_when=asyncio.FIRST_COMPLETED)
                 if future.done() and future.exception() is not None:
                     return await future
-                await request
+                if not await request:
+                    return {"ok": False, "deferred": True}
                 op.acknowledged = True
                 op.times["ack"] = round(time.monotonic() - op.started_at, 3)
                 self._finish_compact_if_ready(op)
@@ -2210,11 +2254,12 @@ class CodexBackend(JsonRpcStdioTransport):
                 future.cancel()
             elif not future.cancelled():
                 future.exception()
-            self._compact_future = None
-            if op.terminal is not None:
-                self._release_compact(op)
-            self._last_compact = op
-            self._log_compact_state(op)
+            if self._compact_future is future:
+                self._compact_future = None
+                if op.terminal is not None:
+                    self._release_compact(op)
+                self._last_compact = op
+                self._log_compact_state(op)
             await asyncio.gather(request, return_exceptions=True)
 
     @staticmethod

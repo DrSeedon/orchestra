@@ -563,6 +563,15 @@ def _accept_is_orchestrator_init_alias(cls):
     return cls
 
 
+@dataclass(frozen=True)
+class _CodexCompactSnapshot:
+    turn_gen: int
+    stop_gen: int
+    identity: tuple
+    limit: int | None
+    context: dict
+
+
 @_accept_is_orchestrator_init_alias
 @dataclass
 class AgentSession:
@@ -724,6 +733,9 @@ class AgentSession:
     # Codex pre-limit compaction (session_turns) is not retried before this monotonic time.
     _codex_pre_limit_retry_at: float = field(default=0.0, repr=False)
     _codex_pre_limit_postpone_logged: float = field(default=0.0, repr=False)
+    _codex_auto_compact_owner: tuple[asyncio.Task, Callable[[], bool]] | None = field(
+        default=None, repr=False,
+    )
     # Wall-clock start of the running Orchestra compaction, shown by the dashboard.
     _compaction_started_at: float = field(default=0.0, repr=False)
     _restart_cut_pending: bool = field(default=False, repr=False)
@@ -953,9 +965,10 @@ class AgentSession:
             "status",
             f"precompact timer scheduled: {self._precompact_payload(self._precompact_timer)}",
         )
-        self._precompact_timer_task = self._spawn_bg(self._run_precompact_timer())
+        snapshot = self._codex_compact_snapshot() if self.backend_type == "codex" else None
+        self._precompact_timer_task = self._spawn_bg(self._run_precompact_timer(snapshot))
 
-    async def _run_precompact_timer(self) -> None:
+    async def _run_precompact_timer(self, snapshot=None) -> None:
         try:
             delay = (
                 self._precompact_timer.get("delay_seconds")
@@ -963,6 +976,9 @@ class AgentSession:
                 else self.PRECOMPACT_DELAY_SECONDS
             )
             await asyncio.sleep(delay)
+            if snapshot is not None and snapshot != self._codex_compact_snapshot():
+                self._precompact_timer = self._precompact_timer_task = None
+                return
             await self._fire_precompact_timer()
         except asyncio.CancelledError:
             pass
@@ -1040,9 +1056,9 @@ class AgentSession:
             "status",
             f"precompact timer fired: {self._precompact_payload(state)}",
         )
-        result = await self.compact()
+        result = await self._run_scheduled_compact()
         state["compact_result"] = result
-        outcome = "compacted" if result.get("ok") else "failed"
+        outcome = "skipped" if result.get("deferred") else "compacted" if result.get("ok") else "failed"
         self._log(
             "status",
             f"precompact timer {outcome}: {self._precompact_payload(state)}",
@@ -3872,7 +3888,9 @@ class AgentSession:
                         runtime_attachment_delete(self.id, turn_ref=reattached_ref)
                 except Exception as exc:
                     logger.warning("[%s] reattached turn attachment cleanup failed: %s", self.name, exc)
-            if not self._compacting and not preserve_turn:
+            if not self._compacting and not preserve_turn and not (
+                self.backend_type == "codex" and self._overflow_compact_scheduled
+            ):
                 self._wake_durable_message_deliveries()
 
     async def _send_turn_guard_hint(self, send_hint, message: str, backend, turn_gen: int) -> None:
@@ -3946,8 +3964,15 @@ class AgentSession:
 
     def _wake_durable_message_deliveries(self) -> None:
         try:
-            from app.message_deliveries import ensure_target_runner
+            from app.message_deliveries import _target_runner_tasks, ensure_target_runner
 
+            # A pre-limit decline can precede the delivery runner returning
+            # from its owned send task. An immediate wake would be coalesced
+            # into that exiting runner and leave the receipt in PREPARING.
+            current = _target_runner_tasks.get(self.id)
+            if self.backend_type == "codex" and current is not None and not current.done():
+                current.add_done_callback(lambda _: ensure_target_runner(self.id))
+                return
             ensure_target_runner(self.id)
         except Exception as error:
             logger.warning(
@@ -4430,7 +4455,8 @@ class AgentSession:
         admitted_stop_gen = -1
         while True:
             await self._lifecycle_lock.acquire()
-            if self._compacting or self.status == AgentStatus.RUNNING:
+            if (self._compacting or self.status == AgentStatus.RUNNING
+                    or (self.backend_type == "codex" and self._overflow_compact_scheduled)):
                 self._lifecycle_lock.release()
                 return
             if not self._pending_messages:
@@ -4712,8 +4738,10 @@ class AgentSession:
             if self._has_stale_codex_turn():
                 await self._discard_stale_codex_backend()
             was_running = self.status == AgentStatus.RUNNING
+            # An automatic Codex start awaiting verification has no native
+            # operation to interrupt. The generation change above cancels it.
             backend = self._backend if (
-                was_running or self._compacting
+                was_running or (self._compacting and self._codex_auto_compact_owner is None)
                 or getattr(self._backend, "compact_pending", False) is True
             ) else None
             self._turns.cancel_auto_report()
@@ -4802,9 +4830,11 @@ class AgentSession:
             and time.time() >= decision.valid_until
         )
 
-    async def _run_compaction_start(self, permit, operation):
+    async def _run_compaction_start(self, permit, operation, *, ready=None):
         while True:
             async with self._lifecycle_lock:
+                if ready is not None and not ready():
+                    return None
                 if self.status == AgentStatus.RUNNING:
                     raise RuntimeError("cannot compact while agent is running")
                 if self._compaction_permit_valid_locked(permit):
@@ -4829,7 +4859,64 @@ class AgentSession:
             self._log("status", "native Codex compact context usage unknown")
         self._persist()
 
+    def _codex_compact_snapshot(self) -> _CodexCompactSnapshot:
+        backend = self._backend
+        return _CodexCompactSnapshot(
+            self._turn_gen, self._turn_start_cancel_gen,
+            (self.backend_type, self.model, self.session_id, backend,
+             getattr(backend, "session_id", None), getattr(backend, "model", None),
+             getattr(backend, "_transport_generation", None),
+             getattr(backend, "_context_generation", None)),
+            getattr(backend, "auto_compact_token_limit", None), self._last_context.copy(),
+        )
+
+    def _codex_auto_compact_ready(self) -> bool:
+        backend = self._backend
+        return bool(getattr(backend, "auto_compact_ready", False)
+                    and (not self.session_id or self.session_id == backend.session_id))
+
+    async def _run_scheduled_compact(
+        self, snapshot: _CodexCompactSnapshot | None = None, *, before_send: bool = False,
+    ) -> dict:
+        if snapshot is None:
+            if self.backend_type != "codex":
+                return await self.compact()
+            snapshot = self._codex_compact_snapshot()
+
+        def eligible():
+            return (self.status in (AgentStatus.IDLE, AgentStatus.WAITING)
+                    and (before_send or not self._manually_interrupted)
+                    and not _is_draining() and auto_compact_enabled()
+                    and snapshot == self._codex_compact_snapshot())
+
+        # The listener yields turn_end before it drains writes and ACKs the runner.
+        # Wait once outside the lifecycle lock. Never cancel or join our own listener.
+        listener = self._listen_task
+        if (eligible() and self._turns.codex_turn_settling()
+                and isinstance(listener, asyncio.Task) and listener is not asyncio.current_task()
+                and not listener.done()):
+            await asyncio.wait({listener}, timeout=5)
+            if not listener.done() or listener.cancelled() or listener.exception() is not None:
+                return {"ok": False, "deferred": True}
+        if not eligible() or self._compacting or self._codex_auto_compact_owner is not None:
+            return {"ok": False, "deferred": True}
+        # Only this task is automatic. A simultaneous manual compact retains its
+        # normal admission, reconnect and error reporting.
+        self._codex_auto_compact_owner = asyncio.current_task(), eligible
+        try:
+            return await self.compact()
+        finally:
+            self._codex_auto_compact_owner = None
+
     async def _compact_codex_context(self) -> dict:
+        scheduled = self._codex_auto_compact_owner
+        auto_guard = scheduled[1] if scheduled and scheduled[0] is asyncio.current_task() else None
+
+        def ready():
+            return auto_guard is None or (auto_guard() and self._codex_auto_compact_ready())
+
+        if not ready():
+            return {"ok": False, "deferred": True}
         try:
             permit = await self._compaction_permit(reserve=True)
         except QuotaGateError:
@@ -4837,18 +4924,20 @@ class AgentSession:
         except RuntimeError as error:
             return {"ok": False, "error": str(error)}
 
-        if self._precompact_timer and not self._precompact_timer.get("fired_at"):
-            self._cancel_precompact_timer("manual_compact")
         before_pct = self._last_context.get("percentage", 0)
         thread_id = self.session_id
-        self._log(
-            "status",
-            f"compact started (native Codex, context {before_pct}%, thread={thread_id})",
-        )
         try:
             async def start_native_compact():
                 admit_execution(self, kind="substep")
+                if self._precompact_timer and not self._precompact_timer.get("fired_at"):
+                    self._cancel_precompact_timer("manual_compact")
+                self._log(
+                    "status",
+                    f"compact started (native Codex, context {before_pct}%, thread={thread_id})",
+                )
                 backend = await self._ensure_backend()
+                if auto_guard and (backend is not self._backend or not ready()):
+                    return None
                 compact_context = getattr(backend, "compact_context", None)
                 if not callable(compact_context):
                     raise RuntimeError("Codex backend does not support native compact")
@@ -4872,6 +4961,7 @@ class AgentSession:
 
                 def require_current_snapshot():
                     if (owner is not self._backend or turn_gen != self._turn_gen
+                            or (auto_guard and stop_gen != self._turn_start_cancel_gen)
                             or generation != (self.session_id, self.model, self.backend_type)
                             or native_snapshot != backend_snapshot()):
                         error = RuntimeError(
@@ -4886,6 +4976,7 @@ class AgentSession:
                     # reader owns this observation even after the HTTP/auto caller
                     # timed out or was cancelled; it never rewrites that response.
                     if (backend is not self._backend
+                            or (auto_guard and stop_gen != self._turn_start_cancel_gen)
                             or transport_gen != getattr(backend, "_transport_generation", None)
                             or generation != (self.session_id, self.model, self.backend_type)):
                         return
@@ -4916,12 +5007,18 @@ class AgentSession:
                     self._wake_durable_message_deliveries()
 
                 backend._compact_reconciler = reconciled
-                return asyncio.create_task(compact_context()), require_current_snapshot
+                call = compact_context(auto_guard=auto_guard) if auto_guard else compact_context()
+                return asyncio.create_task(call), require_current_snapshot
 
-            compact_task, require_current_snapshot = await self._run_compaction_start(
-                permit, start_native_compact,
+            started = await self._run_compaction_start(
+                permit, start_native_compact, ready=ready,
             )
+            if started is None:
+                return {"ok": False, "deferred": True}
+            compact_task, require_current_snapshot = started
             result = await compact_task
+            if auto_guard and result.get("deferred"):
+                return result
             require_current_snapshot()
 
             context_tokens = result.get("context_tokens")
@@ -4974,11 +5071,13 @@ class AgentSession:
         finally:
             self._compacting = False
             notify_drain_settled()
-            if self._pending_messages:
+            if (self._pending_messages and not self._overflow_compact_scheduled
+                    and (not auto_guard or permit[2] == self._turn_start_cancel_gen)):
                 self._spawn_bg(self._flush_pending())
-            elif self.status == AgentStatus.IDLE:
+            elif not self._pending_messages and self.status == AgentStatus.IDLE:
                 self._hibernate.schedule()
-            self._wake_durable_message_deliveries()
+            if not self._overflow_compact_scheduled:
+                self._wake_durable_message_deliveries()
 
     def _log_compact_event(self, compact_id: str, **event) -> None:
         tool_use_id = str(event.get("tool_use_id") or "")
@@ -5845,19 +5944,26 @@ class AgentSession:
 
     async def _overflow_compact(self) -> None:
         try:
-            await self.compact()
+            # Only Claude's prompt injection arms this guard. A runtime change
+            # before the task starts must not turn it into a native Codex RPC.
+            if self.backend_type != "codex":
+                await self.compact()
         except Exception as e:
             logger.warning(f"[{self.name}] overflow-guard compact failed: {e}")
         finally:
             self._overflow_compact_scheduled = False
             if self._pending_messages and not self._compacting:
                 self._spawn_bg(self._flush_pending())
+            if self.backend_type == "codex":
+                self._wake_durable_message_deliveries()
 
-    async def _auto_compact(self, *, delay_seconds: float = 2) -> None:
+    async def _auto_compact(self, *, delay_seconds: float = 2, snapshot=None) -> None:
         if not get_runtime(self.backend_type).capabilities.automated_prompts:
             self._log("status", "Automatic compaction disabled by runtime policy; owner manual compaction required")
             return
         generation = (self._turn_gen, self._turn_start_cancel_gen)
+        if snapshot is None and self.backend_type == "codex":
+            snapshot = self._codex_compact_snapshot()
         if delay_seconds > 0:
             await asyncio.sleep(delay_seconds)
         if self._manually_interrupted or generation != (
@@ -5865,7 +5971,7 @@ class AgentSession:
         ):
             return
         try:
-            await self.compact()
+            await self._run_scheduled_compact(snapshot)
         except Exception as e:
             logger.warning(f"[{self.name}] auto-compact failed: {e}")
 

@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** automatic Codex compaction racing turn completion and closed
+  connections, so queued messages can resume safely (V-1564).
+
 - **Changed** context compression notices to compact chat dividers (V-1563).
 
 - **Fixed** private merges and Git hooks blocking public-only terms. Secret

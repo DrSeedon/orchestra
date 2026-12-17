@@ -1488,7 +1488,8 @@ class TurnManager:
             s._log("status", f"auto-report skipped: {reason}")
 
         if s._pending_messages:
-            s._spawn_bg(s._flush_pending())
+            if not (s.backend_type == "codex" and s._overflow_compact_scheduled):
+                s._spawn_bg(s._flush_pending())
             return
 
         s._hibernate.schedule()
@@ -1723,7 +1724,10 @@ class TurnManager:
                 f"critical auto-compact triggered ({live_pct}%): "
                 "running immediately; configured window does not apply",
             )
-            s._spawn_bg(s._auto_compact(delay_seconds=0))
+            if s.backend_type == "codex":
+                s._spawn_bg(s._auto_compact(delay_seconds=0, snapshot=s._codex_compact_snapshot()))
+            else:
+                s._spawn_bg(s._auto_compact(delay_seconds=0))
             return
         s._schedule_precompact_timer(live_pct)
         if (
@@ -1767,6 +1771,10 @@ class TurnManager:
                 or s._overflow_compact_scheduled
                 or (s._manually_interrupted and not before_send)):
             return True
+        # A durable delivery retries send() on wake. Never arm its queue barrier
+        # again for a cold/closed backend: the send itself owns reconnection.
+        if not s._codex_auto_compact_ready() and not self.codex_turn_settling():
+            return True
         retry_at = s._codex_pre_limit_retry_at
         retry_in = retry_at - time.monotonic()
         if retry_in > 0:
@@ -1787,29 +1795,56 @@ class TurnManager:
             + ("compacting before this message" if before_send
                else "compacting between turns"),
         )
-        s._spawn_bg(self._run_codex_pre_limit_compact(threshold))
+        snapshot = s._codex_compact_snapshot()
+        released = False
+
+        def release(_task=None):
+            nonlocal released
+            if released:
+                return
+            released = True
+            s._overflow_compact_scheduled = False
+
+            def flush(_done=None):
+                if (s._pending_messages and not s._compacting
+                        and s._turn_start_cancel_gen == snapshot.stop_gen):
+                    s._spawn_bg(s._flush_pending())
+
+            listener = s._listen_task
+            if (self.codex_turn_settling() and isinstance(listener, asyncio.Task)
+                    and not listener.done()):
+                # The bounded wait expired. The listener owns the durable wake;
+                # send() also needs its iterator closed before flushing memory.
+                if s._pending_messages:
+                    listener.add_done_callback(flush)
+            else:
+                flush()
+                s._wake_durable_message_deliveries()
+
+        task = s._spawn_bg(self._run_codex_pre_limit_compact(
+            threshold, snapshot, release, before_send=before_send,
+        ))
+        # Cancellation before the first coroutine step bypasses its finally.
+        if isinstance(task, asyncio.Task):
+            task.add_done_callback(release)
         return True
 
-    async def _run_codex_pre_limit_compact(self, threshold: int) -> None:
+    async def _run_codex_pre_limit_compact(
+        self, threshold: int, snapshot, release, *, before_send: bool = False,
+    ) -> None:
         s = self.s
-        result: dict = {}
         try:
-            result = await s.compact()
+            result = await s._run_scheduled_compact(snapshot, before_send=before_send)
         except Exception as error:
             logger.warning(f"[{s.name}] codex pre-limit compact failed: {error}")
             result = {"ok": False, "mode": "native"}
         finally:
-            s._overflow_compact_scheduled = False
-            if s._pending_messages and not s._compacting:
-                s._spawn_bg(s._flush_pending())
-            # Durable deliveries that met the flag returned to wait; a refused start
-            # never reaches the native compaction's own wake.
-            wake = getattr(s, "_wake_durable_message_deliveries", None)
-            if callable(wake):
-                wake()
+            release()
         # Only an attempted native compaction counts; a refused start (a turn won the
         # race) is retried at the next turn end.
-        if result.get("mode") != "native":
+        if (result.get("mode") != "native" or snapshot.stop_gen != s._turn_start_cancel_gen
+                or snapshot.turn_gen != s._turn_gen
+                or snapshot.identity != s._codex_compact_snapshot().identity):
             return
         after = s._last_context.get("total_tokens")
         if (not result.get("ok") or not s._last_context.get("known")
