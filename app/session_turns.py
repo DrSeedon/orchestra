@@ -60,6 +60,19 @@ UNATTENDED_PROVENANCE_SUBTYPES = frozenset({
 })
 
 
+def _free_turn_cost_summary(api_equivalent: object) -> str:
+    if type(api_equivalent) not in (int, float):
+        return "free"
+    try:
+        amount = float(api_equivalent)
+    except OverflowError:
+        return "free"
+    if not 0 < amount < math.inf:
+        return "free"
+    display = f"{amount:.2f}" if 0.01 <= amount < 1e6 else f"{amount:.4g}"
+    return f"free · ~${display} API eq"
+
+
 def _is_superior_orchestrator_sender(s: "AgentSession", provenance: MessageProvenance) -> bool:
     """Recognize top-down directives using the recipient's active scope hierarchy."""
     if provenance.origin != "agent" or not provenance.senders:
@@ -803,6 +816,7 @@ class TurnManager:
             usage = None
             cost_unaccounted = turn_meta["cost_usd"] is None
         aggregate = usage.aggregate if usage is not None else None
+        api_equivalent = None
         if billing_mode == "free":
             cost_unaccounted = False
             api_equivalent = meta.get("api_equivalent_usd")
@@ -1010,7 +1024,9 @@ class TurnManager:
         ctx_s = f"ctx:{live_pct}%" if live_pct else ""
         def _fc(v):
             return f"{v:.4f}" if v < 0.01 and v > 0 else f"{v:.2f}"
-        if cost_unaccounted and s.backend_type == "antigravity":
+        if billing_mode == "free":
+            cost_summary = _free_turn_cost_summary(api_equivalent)
+        elif cost_unaccounted and s.backend_type == "antigravity":
             cost_summary = "стоимость хода недоступна: ACP не подтвердил дельту"
         elif cost_unaccounted:
             cost_summary = f"cost unaccounted for {s.model}"

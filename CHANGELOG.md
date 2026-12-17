@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** free turns so status logs and Telegram anchors label available API
+  equivalents as estimates while analytics still records zero spend (V-1559).
+
 - **Added** optional read-only Telegram topic checks so an active owner dashboard
   can clear unread tabs for fully delivered answers read in Telegram (V-1558).
 

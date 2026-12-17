@@ -1138,8 +1138,14 @@ def _turn_anchor(actions: list[str], seconds: float, status: str) -> str:
     tally = Counter(line.split(" ", 1)[0] for line in actions)
     if tally:
         parts.append(" · ".join(f"{icon}×{cnt}" for icon, cnt in tally.most_common(3)))
-    cost = re.search(r"\$[\d.]+ turn", status)
-    if cost:
+    free = re.match(
+        r"turn ended \([^,]+, \d+ turns, (?:Codex Fast · )?free"
+        r"(?: · (~\$\d+(?:\.\d+)?(?:e[+-]\d+)?) API eq)?(?=[ )])",
+        status,
+    )
+    if free:
+        parts.append(free.group(1) or "free")
+    elif cost := re.search(r"\$[\d.]+ turn", status):
         parts.append(cost.group(0).replace(" turn", ""))
     return _shorten(_ANCHOR_BAR + "\n" + " · ".join(parts),
                     _ANCHOR_MAX_CHARS).replace("━ ", "━\n", 1)

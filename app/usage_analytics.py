@@ -87,7 +87,11 @@ WITH observed_turns AS (
            s.scope,
            s.model,
            {_PROVIDER_SQL} AS provider,
-           CASE WHEN INSTR(l.content, '$') > 0
+           -- A free status accounts for zero even if no structured row exists.
+           CASE WHEN l.content GLOB 'turn ended (* turns, free[ )]*'
+                     OR l.content GLOB 'turn ended (* turns, Codex Fast · free[ )]*'
+                THEN 0.0
+                WHEN INSTR(l.content, '$') > 0
                      AND INSTR({_STATUS_TAIL}, ' turn') > 1
                      AND json_valid({_STATUS_AMOUNT})
                      AND {_STATUS_AMOUNT} NOT GLOB '*[^0-9.]*'
