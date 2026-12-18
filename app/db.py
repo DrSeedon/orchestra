@@ -3626,9 +3626,41 @@ def usage_exchange_rate(hours: int = 72, min_five_hour_pct: float = 30.0) -> dic
             "seven_day_pct_sum": seven, "window_hours": hours}
 
 
+def latest_profile_observations(profiles, wanted: set[str], now: float) -> dict:
+    """One indexed pass over at most a weekly window, bypassing the chart grid."""
+    from app.usage_profiles import current_windows
+
+    cutoff = datetime.fromtimestamp(now - 7 * 86400, timezone.utc).isoformat()
+    end = datetime.fromtimestamp(now, timezone.utc).isoformat()
+    found = {}
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT ts, provider_usage FROM usage_snapshots WHERE ts >= ? AND ts <= ? "
+            "ORDER BY ts DESC, id DESC", (cutoff, end),
+        )
+        for row in rows:
+            try:
+                ts = datetime.fromisoformat(row["ts"]).timestamp()
+                providers = json.loads(row["provider_usage"] or "{}")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(providers, dict):
+                continue
+            for obs in profiles.normalize(providers, ts).values():
+                pid = obs["profile_id"]
+                if pid in wanted and current_windows(obs["windows"], obs["observed_at"], now):
+                    found.setdefault(pid, obs)
+            if len(found) == len(wanted):
+                break
+    return found
+
+
 def _usage_providers_from_row(row: dict) -> dict:
-    providers = json.loads(row.pop("provider_usage", "{}") or "{}")
-    if providers:
+    try:
+        providers = json.loads(row.pop("provider_usage", "{}") or "{}")
+    except (ValueError, TypeError):
+        providers = {}
+    if isinstance(providers, dict) and providers:
         return providers
     windows = []
     # NULL в колонке = источник молчал (#150). Окно без числа — не точка данных:
@@ -3667,7 +3699,8 @@ def usage_history_ts_before(ts: str) -> str:
         return row["ts"] if row else ""
 
 
-def usage_get_history(hours: int = 24, step_minutes: int = 5, until: str = "") -> list[dict]:
+def usage_get_history(hours: int = 24, step_minutes: int = 5, until: str = "", *,
+                      profile_timeline=None) -> list[dict]:
     # until — правая граница окна, исключительно: фронт передаёт время самой старой
     # уже загруженной точки, и следующий кусок обязан к ней примыкать, а не дублировать её.
     end = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
@@ -3681,6 +3714,8 @@ def usage_get_history(hours: int = 24, step_minutes: int = 5, until: str = "") -
         for db_row in rows:
             row = dict(db_row)
             row["providers"] = _usage_providers_from_row(row)
+            if profile_timeline is not None:
+                profile_timeline.add(row)
             raw.append(row)
     if not raw:
         return []

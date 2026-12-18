@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Added** dashboard quota charts for every enabled Claude, Codex and
+  Antigravity profile. Each account keeps its own history and reset times.
+  Last known readings are marked stale when a refresh fails (V-1587).
+
 - **Fixed** failed background job turns leaving workers waiting without
   notifying their parent. The parent receives a durable event reference
   for recovery without rerunning the job or the failed worker turn. Root

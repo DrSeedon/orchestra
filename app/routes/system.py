@@ -63,6 +63,10 @@ from app.models import (
 from app.pipeline import list_pipelines
 from app.owner_activity import get_owner_activity_state, note_owner_activity
 from app import restart_guard
+from app.usage_profiles import (
+    FAMILIES, ProfileTimeline, UsageProfiles, current_windows, eligible, profile_label, profile_ref,
+    profile_windows, window_data, window_label as _usage_window_label,
+)
 from app.workspace import WORKTREE_ROOT, _slugify
 from app.runtime_registry import get_runtime
 
@@ -868,7 +872,7 @@ async def stats(scope: Optional[str] = None):
 _USAGE_CACHE_FILE = Path(__file__).parent.parent.parent / "data" / "usage_cache.json"
 _usage_cache: dict = {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0}
 _isolated_claude_usage_cache: dict[tuple[str, str], dict] = {}
-_isolated_codex_usage_cache: dict[tuple[str, str], dict] = {}
+_isolated_codex_usage_cache: dict[tuple[str, str, str], dict] = {}
 _isolated_antigravity_usage_cache: dict[tuple[str, str], dict] = {}
 _codex_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
 _grok_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
@@ -1062,17 +1066,15 @@ async def _fetch_anthropic_usage(token: str) -> dict:
         return resp.json()
 
 
-def _dashboard_claude_account():
-    """Both legacy profiles and provider accounts are validated in this view."""
-    from app.claude_profiles import is_claude_profile_disabled
+def _first_dashboard_account(provider: str):
     from app.provider_accounts import load_provider_accounts
 
-    return next((
-        account for account in load_provider_accounts().accounts.values()
-        if account.provider == "claude" and account.claude_profile is not None
-        and account.allow_dashboard and not account.disabled
-        and not is_claude_profile_disabled(account.account_id)
-    ), None)
+    return next((account for account in load_provider_accounts().accounts.values()
+                 if account.provider == provider and eligible(account)), None)
+
+
+def _dashboard_claude_account():
+    return _first_dashboard_account("claude")
 
 
 def _isolated_cache(account) -> dict:
@@ -1083,17 +1085,14 @@ def _isolated_cache(account) -> dict:
     )
 
 
-def _isolated_label(badge: str | None, display_name: str | None) -> str:
-    if badge:
-        return badge if badge.lower().startswith("claude ") else f"Claude {badge}"
-    return display_name or "Claude Team"
-
-
 def _isolated_payload(account, cache: dict) -> dict | None:
-    if not cache.get("data"):
+    windows = profile_windows(account.provider, cache.get("data") or {})
+    if not windows:
         return None
     return {
-        **cache["data"], "profile_id": account.account_id, "display_name": account.display_name,
+        **{win["id"]: {"utilization": win["utilization"], "resets_at": win["resets_at"]}
+           for win in windows},
+        "profile_id": account.account_id, "display_name": account.display_name,
         "badge": account.badge, "fetched_at": cache["ts"],
     }
 
@@ -1108,13 +1107,14 @@ async def _refresh_isolated_usage(account, cache: dict) -> tuple[bool, bool]:
         return False, False
     try:
         data = await _fetch_claude_profile_usage(profile.profile_id, token)
-        if not isinstance(data, dict) or not data:
+        if not isinstance(data, dict) or not profile_windows(account.provider, data):
             raise RuntimeError("empty usage response")
     except PermissionError:
         cache.update(error=ANTHROPIC_TOKEN_STALE_REASON, failed_at=time.time())
         _warn_once("isolated_claude_token", f"Isolated Claude: {ANTHROPIC_TOKEN_STALE_REASON}")
     except Exception as exc:
-        cache.update(error=_sanitize_usage_error(exc, token), failed_at=time.time())
+        cache.update(error=_sanitize_usage_error(exc, token, redact=(account.auth_home, account.proxy_url)),
+                     failed_at=time.time())
         logger.warning("Isolated Claude usage fetch failed: %s", cache["error"])
     else:
         cache.update(data=data, ts=time.time(), error=None, failed_at=0.0)
@@ -1267,36 +1267,22 @@ def _read_codex_account_oauth_credentials(account) -> tuple[str | None, str | No
 
 
 def _dashboard_codex_account():
-    """Return the first enabled, unlatched isolated Codex account eligible for the dashboard."""
-    from app.provider_accounts import is_provider_account_disabled, load_provider_accounts
-
-    return next((
-        account for account in load_provider_accounts().accounts.values()
-        if account.provider == "codex"
-        and account.allow_dashboard and not account.disabled
-        and not is_provider_account_disabled(account.account_id)
-    ), None)
+    return _first_dashboard_account("codex")
 
 
 def _isolated_codex_cache(account) -> dict:
     # A config change during an HTTP request must not populate another login's cache.
     return _isolated_codex_usage_cache.setdefault(
-        (account.account_id, account.auth_home),
+        (account.account_id, account.auth_home, account.expected_workspace_id),
         {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0},
     )
-
-
-def _isolated_codex_label(badge: str | None, display_name: str | None) -> str:
-    if badge:
-        return badge if badge.lower().startswith("codex ") else f"Codex {badge}"
-    return display_name or "Codex Team"
 
 
 def _isolated_codex_payload(account, cache: dict) -> dict | None:
     data = cache.get("data")
     if not data:
         return None
-    label = _isolated_codex_label(account.badge, account.display_name)
+    label = profile_label(account.provider, account.badge, account.display_name)
     primary_win = data.get("five_hour") or data.get("seven_day") or {}
     return {
         **data,
@@ -1441,7 +1427,7 @@ async def _refresh_isolated_codex_usage(account, cache: dict) -> tuple[bool, boo
     try:
         raw = await _fetch_codex_account_usage(account.account_id, token, chatgpt_account_id)
         data = _normalize_isolated_codex_usage(raw)
-        if not isinstance(data, dict) or not data:
+        if not isinstance(data, dict) or not profile_windows(account.provider, data):
             raise RuntimeError("empty usage response")
     except PermissionError:
         cache.update(error=CODEX_TOKEN_STALE_REASON, failed_at=time.time())
@@ -1536,15 +1522,7 @@ async def _fetch_codex_account_usage(
 
 
 def _dashboard_antigravity_account():
-    """Return the first enabled, unlatched isolated Antigravity account eligible for the dashboard."""
-    from app.provider_accounts import is_provider_account_disabled, load_provider_accounts
-
-    return next((
-        account for account in load_provider_accounts().accounts.values()
-        if account.provider == "antigravity"
-        and account.allow_dashboard and not account.disabled
-        and not is_provider_account_disabled(account.account_id)
-    ), None)
+    return _first_dashboard_account("antigravity")
 
 
 def _isolated_antigravity_cache(account) -> dict:
@@ -1555,17 +1533,11 @@ def _isolated_antigravity_cache(account) -> dict:
     )
 
 
-def _isolated_antigravity_label(badge: str | None, display_name: str | None) -> str:
-    if badge:
-        return badge if badge.lower().startswith("antigravity ") else f"Antigravity {badge}"
-    return display_name or "Antigravity Team"
-
-
 def _isolated_antigravity_payload(account, cache: dict) -> dict | None:
     data = cache.get("data")
     if not data:
         return None
-    label = _isolated_antigravity_label(account.badge, account.display_name)
+    label = profile_label(account.provider, account.badge, account.display_name)
     primary_win = (
         data.get("five_hour")
         or data.get("seven_day")
@@ -1601,7 +1573,7 @@ async def _refresh_isolated_antigravity_usage(account, cache: dict) -> tuple[boo
                 "Isolated Antigravity usage unavailable: no OAuth credentials",
             )
             return False, False
-        if not isinstance(data, dict) or not data:
+        if not isinstance(data, dict) or not profile_windows(account.provider, data):
             raise RuntimeError("empty usage response")
     except Exception as exc:
         cache.update(
@@ -1761,14 +1733,6 @@ async def _fetch_grok_usage(token: str) -> dict | None:
         return _normalize_grok_usage(resp.json())
 
 
-def _usage_window_label(window_minutes: int) -> str:
-    if window_minutes % 1440 == 0:
-        return f"{window_minutes // 1440}d"
-    if window_minutes % 60 == 0:
-        return f"{window_minutes // 60}h"
-    return f"{window_minutes}m"
-
-
 def _claude_window_minutes(window_id: str) -> int | None:
     if not isinstance(window_id, str):
         return None
@@ -1878,104 +1842,17 @@ def _provider_usage_snapshot(
             }],
         }
 
-    isolated_windows = []
-    for window_id, label, minutes in (
-        ("five_hour", "5h", 300),
-        ("seven_day", "7d", 10080),
+    for provider, data in (
+        ("claude", isolated_claude),
+        ("codex", isolated_codex),
+        ("antigravity", isolated_antigravity),
     ):
-        window = (isolated_claude or {}).get(window_id)
-        if (
-            not isinstance(window, dict)
-            or isinstance(window.get("utilization"), bool)
-            or not isinstance(window.get("utilization"), (int, float))
-        ):
-            continue
-        isolated_windows.append({
-            "id": window_id,
-            "label": label,
-            "utilization": window["utilization"],
-            "window_minutes": minutes,
-            "resets_at": window.get("resets_at"),
-        })
-    if isolated_windows:
-        providers["isolated_claude"] = {
-            "label": _isolated_label(isolated_claude.get("badge"), isolated_claude.get("display_name")),
-            "profile_id": isolated_claude.get("profile_id"),
-            "windows": isolated_windows,
-        }
-
-    isolated_codex_windows = []
-    for window_id, default_label, default_minutes in (
-        ("five_hour", "5h", 300),
-        ("seven_day", "7d", 10080),
-    ):
-        window = (isolated_codex or {}).get(window_id)
-        if (
-            not isinstance(window, dict)
-            or isinstance(window.get("utilization"), bool)
-            or not isinstance(window.get("utilization"), (int, float))
-        ):
-            continue
-        raw_minutes = window.get("window_minutes")
-        minutes = (
-            raw_minutes
-            if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) and raw_minutes > 0
-            else default_minutes
-        )
-        isolated_codex_windows.append({
-            "id": window_id,
-            "label": _usage_window_label(minutes) if minutes != default_minutes else default_label,
-            "utilization": window["utilization"],
-            "window_minutes": minutes,
-            "resets_at": window.get("resets_at"),
-        })
-    if isolated_codex_windows:
-        providers["isolated_codex"] = {
-            "label": _isolated_codex_label(isolated_codex.get("badge"), isolated_codex.get("display_name")),
-            "profile_id": isolated_codex.get("profile_id"),
-            "windows": isolated_codex_windows,
-        }
-
-    isolated_agy_windows = []
-    for window_id, default_label, default_minutes in (
-        ("five_hour", "5h", 300),
-        ("seven_day", "7d", 10080),
-        ("third_party_five_hour", "3P 5h", 300),
-        ("third_party_seven_day", "3P 7d", 10080),
-    ):
-        window = (isolated_antigravity or {}).get(window_id)
-        if (
-            not isinstance(window, dict)
-            or isinstance(window.get("utilization"), bool)
-            or not isinstance(window.get("utilization"), (int, float))
-        ):
-            continue
-        raw_minutes = window.get("window_minutes")
-        minutes = (
-            raw_minutes
-            if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) and raw_minutes > 0
-            else default_minutes
-        )
-        label = (
-            default_label
-            if window_id.startswith("third_party_") or minutes == default_minutes
-            else _usage_window_label(minutes)
-        )
-        isolated_agy_windows.append({
-            "id": window_id,
-            "label": label,
-            "utilization": window["utilization"],
-            "window_minutes": minutes,
-            "resets_at": window.get("resets_at"),
-        })
-    if isolated_agy_windows:
-        providers["isolated_antigravity"] = {
-            "label": _isolated_antigravity_label(
-                isolated_antigravity.get("badge"), isolated_antigravity.get("display_name")
-            ),
-            "profile_id": isolated_antigravity.get("profile_id"),
-            "windows": isolated_agy_windows,
-        }
+        if data and (windows := profile_windows(provider, data)):
+            providers[f"isolated_{provider}"] = {
+                "label": profile_label(provider, data.get("badge"), data.get("display_name")),
+                "profile_id": data.get("profile_id"),
+                "windows": windows,
+            }
 
     for provider_id, label, usage in (
         ("codex", "Codex", codex),
@@ -2465,6 +2342,153 @@ async def _refresh_antigravity_usage(*, force_refresh=False) -> None:
             logger.warning("Antigravity quota observation unavailable (%s)", type(error).__name__)
 
 
+def _profile_cache(account) -> dict:
+    return {
+        "claude": _isolated_cache,
+        "codex": _isolated_codex_cache,
+        "antigravity": _isolated_antigravity_cache,
+    }[account.provider](account)
+
+
+async def _refresh_dashboard_profiles(*, force: bool, required: str = "", snapshot: bool = False) -> None:
+    """Sequential probes, shared across simultaneous dashboard and collector requests."""
+    from app.provider_accounts import get_provider_account
+
+    started = time.time()
+    profiles = UsageProfiles()
+    for pid, account in profiles.accounts.items():
+        if required and required != profiles.keys[pid]:
+            continue
+        cache = _profile_cache(account)
+        lock = cache.setdefault("lock", asyncio.Lock())
+        async with lock:
+            now = time.time()
+            if force and max(cache["ts"], cache["failed_at"]) > started:
+                # Another request covered this login while we waited. Never
+                # authorize a forced refresh with the old value on failure.
+                if required and cache["error"]:
+                    raise RuntimeError(f"fresh {required} usage is unavailable")
+                continue
+            if not force:
+                pending = snapshot and cache["ts"] > cache.get("persisted_ts", 0)
+                if pending or (cache["data"] and now - cache["ts"] < _USAGE_CACHE_TTL):
+                    continue
+                if now - cache["failed_at"] < _USAGE_FAILURE_TTL:
+                    if required:
+                        raise RuntimeError(f"fresh {required} usage is unavailable")
+                    continue
+            # Another probe may have yielded while the registry or latch changed.
+            if get_provider_account(pid) != account or not eligible(account):
+                continue
+            refresh = {
+                "claude": _refresh_isolated_usage,
+                "codex": _refresh_isolated_codex_usage,
+                "antigravity": _refresh_isolated_antigravity_usage,
+            }[account.provider]
+            asked, fresh = await refresh(account, cache)
+            cache["asked"] = asked
+            if required and not fresh:
+                raise RuntimeError(f"fresh isolated {FAMILIES[account.provider]} usage is unavailable: {cache['error']}")
+
+
+def _append_profile_snapshots(providers: dict) -> list:
+    profiles = UsageProfiles()
+    pending = []
+    for pid, account in profiles.accounts.items():
+        cache = _profile_cache(account)
+        persisted = cache.get("persisted_ts", 0)
+        if cache["data"] and cache["ts"] > persisted:
+            observed = cache["ts"]
+            windows = profile_windows(account.provider, cache["data"])
+            if not windows:
+                continue
+            record = {"windows": windows}
+        elif cache.get("asked") and cache["failed_at"] > persisted:
+            observed = cache["failed_at"]
+            record = {"windows": [], "status": "unavailable", "error": cache["error"] or "no data"}
+        else:
+            continue
+        providers[profiles.keys[pid]] = {
+            "profile_id": pid, "label": profiles.labels[pid], "profile_ref": profile_ref(account),
+            "observed_at": observed, **record,
+        }
+        pending.append((cache, observed))
+    return pending
+
+
+async def _load_profile_history(profiles: UsageProfiles) -> None:
+    """Cache dashboard-only fallback separately from live quota and persistence state."""
+    from app.db import latest_profile_observations
+
+    now = time.time()
+    missing = {}
+    for pid, account in profiles.accounts.items():
+        cache = _profile_cache(account)
+        if not cache["data"] and now - cache.get("history_checked", 0) >= _USAGE_FAILURE_TTL:
+            missing[pid] = cache
+    if not missing:
+        return
+    try:
+        found = await asyncio.to_thread(latest_profile_observations, profiles, set(missing), now)
+    except sqlite3.Error as error:
+        logger.warning("Profile history unavailable (%s)", type(error).__name__)
+        return
+    for pid, cache in missing.items():
+        cache.update(history=found.get(pid), history_checked=now)
+
+
+def _profile_dashboard_data(account, cache: dict, now: float) -> dict | None:
+    observed = cache["ts"]
+    windows = profile_windows(account.provider, cache["data"] or {})
+    historical = not windows and cache.get("history")
+    if historical:
+        observed = historical["observed_at"]
+        windows = historical["windows"]
+    windows = current_windows(windows, observed, now)
+    if not windows or observed <= 0:
+        return None
+    stale = bool(historical or cache["error"] or now - observed >= _USAGE_CACHE_TTL)
+    return {
+        **window_data(windows), "profile_id": account.account_id, "badge": account.badge,
+        "label": profile_label(account.provider, account.badge, account.display_name),
+        "resets_at": windows[0]["resets_at"],
+        "display_name": account.display_name, "fetched_at": observed, "stale": stale,
+        "stale_reason": (cache["error"] or "last known observation") if stale else None,
+    }
+
+
+async def _dashboard_profile_usage(required: str, force: bool) -> dict:
+    await _refresh_dashboard_profiles(force=force, required=required)
+    if not required and is_owner_mode():
+        await _load_profile_history(UsageProfiles())
+    # Check eligibility and auth homes again after all I/O, including history.
+    profiles = UsageProfiles()
+    result = {"quota_profiles": [], "isolated_antigravity_observed_at": None}
+    for family in FAMILIES:
+        key = f"isolated_{family}"
+        result.update({key: None, key + "_configured": False, key + "_error": None, key + "_label": None})
+    now = time.time()
+    for pid, account in profiles.accounts.items():
+        cache = _profile_cache(account)
+        key = profiles.keys[pid]
+        result["quota_profiles"].append({
+            "profile_id": pid, "provider": account.provider, "label": profiles.labels[pid],
+            "history_provider": key, "data": _profile_dashboard_data(account, cache, now),
+            "error": cache["error"],
+        })
+        if key == f"isolated_{account.provider}":
+            payload = {
+                "claude": _isolated_payload,
+                "codex": _isolated_codex_payload,
+                "antigravity": _isolated_antigravity_payload,
+            }[account.provider]
+            result.update({key: payload(account, cache), key + "_configured": True,
+                           key + "_error": cache["error"], key + "_label": profiles.labels[pid]})
+            if account.provider == "antigravity":
+                result["isolated_antigravity_observed_at"] = cache["ts"] or None
+    return result
+
+
 async def _get_usage_data(
     *,
     force_refresh: bool = False,
@@ -2616,60 +2640,7 @@ async def _get_usage_data(
     if not grok_disabled and required_provider == "grok" and not grok_fetched:
         raise RuntimeError("fresh Grok usage is unavailable")
 
-    account = _dashboard_claude_account()
-    isolated_data = None
-    if account:
-        cache = _isolated_cache(account)
-        if required_provider in ("", "isolated_claude") and (force_refresh or (
-            (not cache["data"] or now - cache["ts"] >= _USAGE_CACHE_TTL)
-            and now - cache["failed_at"] >= _USAGE_FAILURE_TTL
-        )):
-            _, fresh = await _refresh_isolated_usage(account, cache)
-            if required_provider == "isolated_claude" and not fresh:
-                raise RuntimeError(f"fresh isolated Claude usage is unavailable: {cache['error']}")
-            # A ban or config change while awaiting egress invalidates the selection.
-            account = _dashboard_claude_account()
-        if account:
-            cache = _isolated_cache(account)
-            isolated_data = _isolated_payload(account, cache)
-
-    codex_account = _dashboard_codex_account()
-    isolated_codex_data = None
-    codex_cache: dict = {}
-    if codex_account:
-        codex_cache = _isolated_codex_cache(codex_account)
-        if required_provider in ("", "isolated_codex") and (force_refresh or (
-            (not codex_cache["data"] or now - codex_cache["ts"] >= _USAGE_CACHE_TTL)
-            and now - codex_cache["failed_at"] >= _USAGE_FAILURE_TTL
-        )):
-            _, fresh = await _refresh_isolated_codex_usage(codex_account, codex_cache)
-            if required_provider == "isolated_codex" and not fresh:
-                raise RuntimeError(f"fresh isolated Codex usage is unavailable: {codex_cache['error']}")
-            # A ban or config change while awaiting egress invalidates the selection.
-            codex_account = _dashboard_codex_account()
-        if codex_account:
-            codex_cache = _isolated_codex_cache(codex_account)
-            isolated_codex_data = _isolated_codex_payload(codex_account, codex_cache)
-
-    agy_account = _dashboard_antigravity_account()
-    isolated_agy_data = None
-    agy_iso_cache: dict = {}
-    if agy_account:
-        agy_iso_cache = _isolated_antigravity_cache(agy_account)
-        if required_provider in ("", "isolated_antigravity") and (force_refresh or (
-            (not agy_iso_cache["data"] or now - agy_iso_cache["ts"] >= _USAGE_CACHE_TTL)
-            and now - agy_iso_cache["failed_at"] >= _USAGE_FAILURE_TTL
-        )):
-            _, fresh = await _refresh_isolated_antigravity_usage(agy_account, agy_iso_cache)
-            if required_provider == "isolated_antigravity" and not fresh:
-                raise RuntimeError(
-                    f"fresh isolated Antigravity usage is unavailable: {agy_iso_cache['error']}"
-                )
-            # A ban or config change while awaiting egress invalidates the selection.
-            agy_account = _dashboard_antigravity_account()
-        if agy_account:
-            agy_iso_cache = _isolated_antigravity_cache(agy_account)
-            isolated_agy_data = _isolated_antigravity_payload(agy_account, agy_iso_cache)
+    profile_fields = await _dashboard_profile_usage(required_provider, force_refresh)
 
     if not claude_disabled:
         anthropic_data = _latest_claude_data(anthropic_data)
@@ -2707,21 +2678,7 @@ async def _get_usage_data(
         "antigravity_cooldown": None if agy_disabled else get_antigravity_cooldown(),
         "anthropic": anthropic_data,
         "anthropic_error": None if claude_disabled else _usage_cache.get("error"),
-        "isolated_claude": isolated_data,
-        "isolated_claude_error": cache.get("error") if account else None,
-        "isolated_claude_configured": account is not None,
-        "isolated_claude_label": _isolated_label(account.badge, account.display_name) if account else None,
-        "isolated_codex": isolated_codex_data,
-        "isolated_codex_error": codex_cache.get("error") if codex_account else None,
-        "isolated_codex_configured": codex_account is not None,
-        "isolated_codex_label": _isolated_codex_label(codex_account.badge, codex_account.display_name) if codex_account else None,
-        "isolated_antigravity": isolated_agy_data,
-        "isolated_antigravity_error": agy_iso_cache.get("error") if agy_account else None,
-        "isolated_antigravity_configured": agy_account is not None,
-        "isolated_antigravity_label": _isolated_antigravity_label(agy_account.badge, agy_account.display_name) if agy_account else None,
-        "isolated_antigravity_observed_at": (
-            agy_iso_cache.get("ts") if agy_account and agy_iso_cache.get("ts") else None
-        ),
+        **profile_fields,
         "codex": codex_data,
         "codex_error": None,
         "grok": grok_data,
@@ -3180,64 +3137,7 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
                 _grok_usage_cache["failed_at"] = 0.0
                 _last_snapshot_persisted_ts["grok"] = ts_now
 
-    account = _dashboard_claude_account()
-    isolated_data = None
-    isolated_error = ""
-    isolated_asked = False
-    isolated_label = ""
-    if account:
-        isolated_label = _isolated_label(account.badge, account.display_name)
-        cache = _isolated_cache(account)
-        fresh = respect_idle and cache["data"] and cache["ts"] > cache.get("persisted_ts", 0.0)
-        if not fresh and (not respect_idle or (
-            now - cache["ts"] >= _USAGE_CACHE_TTL and now - cache["failed_at"] >= _USAGE_FAILURE_TTL
-        )):
-            isolated_asked, fresh = await _refresh_isolated_usage(account, cache)
-            isolated_error = cache["error"] or ""
-        if fresh and account == _dashboard_claude_account():
-            isolated_data = _isolated_payload(account, cache)
-            _stale_logged.discard("isolated_claude_token_snapshot")
-
-    codex_account = _dashboard_codex_account()
-    isolated_codex_data = None
-    isolated_codex_error = ""
-    isolated_codex_asked = False
-    isolated_codex_label = ""
-    codex_cache: dict = {}
-    if codex_account:
-        isolated_codex_label = _isolated_codex_label(codex_account.badge, codex_account.display_name)
-        codex_cache = _isolated_codex_cache(codex_account)
-        codex_fresh = respect_idle and codex_cache["data"] and codex_cache["ts"] > codex_cache.get("persisted_ts", 0.0)
-        if not codex_fresh and (not respect_idle or (
-            now - codex_cache["ts"] >= _USAGE_CACHE_TTL and now - codex_cache["failed_at"] >= _USAGE_FAILURE_TTL
-        )):
-            isolated_codex_asked, codex_fresh = await _refresh_isolated_codex_usage(codex_account, codex_cache)
-            isolated_codex_error = codex_cache["error"] or ""
-        if codex_fresh and codex_account == _dashboard_codex_account():
-            isolated_codex_data = _isolated_codex_payload(codex_account, codex_cache)
-            _stale_logged.discard("isolated_codex_token_snapshot")
-
-    agy_account = _dashboard_antigravity_account()
-    isolated_agy_data = None
-    isolated_agy_error = ""
-    isolated_agy_asked = False
-    isolated_agy_label = ""
-    agy_iso_cache: dict = {}
-    if agy_account:
-        isolated_agy_label = _isolated_antigravity_label(agy_account.badge, agy_account.display_name)
-        agy_iso_cache = _isolated_antigravity_cache(agy_account)
-        agy_fresh = (
-            respect_idle
-            and agy_iso_cache["data"]
-            and agy_iso_cache["ts"] > agy_iso_cache.get("persisted_ts", 0.0)
-        )
-        if not agy_fresh and (not respect_idle or (
-            now - agy_iso_cache["ts"] >= _USAGE_CACHE_TTL and now - agy_iso_cache["failed_at"] >= _USAGE_FAILURE_TTL
-        )):
-            isolated_agy_asked, agy_fresh = await _refresh_isolated_antigravity_usage(agy_account, agy_iso_cache)
-            isolated_agy_error = agy_iso_cache["error"] or ""
-        if agy_fresh and agy_account == _dashboard_antigravity_account():
-            isolated_agy_data = _isolated_antigravity_payload(agy_account, agy_iso_cache)
+    await _refresh_dashboard_profiles(force=not respect_idle, snapshot=True)
 
     # В историю идут ТОЛЬКО свежие ответы. Подстановка кеша (как было раньше)
     # штампует последнее известное значение новым временем — рисует ровную
@@ -3246,36 +3146,21 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
     # agy-acp-mux (PR-2B), mux never writes orchestra.db, so passively sync any newer
     # cached mux observation here (refresh=False, zero OAuth/CLI probes).
     await _sync_external_mux_antigravity_quota()
-    providers = _provider_usage_snapshot(
-        anthropic_data, codex_data, grok_data,
-        isolated_claude=isolated_data,
-        isolated_codex=isolated_codex_data,
-        isolated_antigravity=isolated_agy_data,
-    )
+    providers = _provider_usage_snapshot(anthropic_data, codex_data, grok_data)
+    pending = _append_profile_snapshots(providers)
     # Спросили, но не ответил → явная метка. Без неё «молчит» неотличимо от
     # «не настроен»: в обоих случаях ключа провайдера просто нет.
     for provider_id, label, asked, answered, error in (
         ("anthropic", "Claude", claude_asked, anthropic_data, anthropic_error),
-        ("isolated_claude", isolated_label, isolated_asked, isolated_data, isolated_error),
-        ("isolated_codex", isolated_codex_label, isolated_codex_asked, isolated_codex_data, isolated_codex_error),
-        ("isolated_antigravity", isolated_agy_label, isolated_agy_asked, isolated_agy_data, isolated_agy_error),
         ("codex", "Codex", codex_asked, codex_data, codex_error),
         ("grok", "Grok", grok_asked, grok_data, grok_error),
     ):
         if asked and not answered:
-            profile_extra = {}
-            if provider_id == "isolated_claude" and account:
-                profile_extra = {"profile_id": account.account_id}
-            elif provider_id == "isolated_codex" and codex_account:
-                profile_extra = {"profile_id": codex_account.account_id}
-            elif provider_id == "isolated_antigravity" and agy_account:
-                profile_extra = {"profile_id": agy_account.account_id}
             providers[provider_id] = {
                 "label": label,
                 "windows": [],
                 "status": "unavailable",
                 "error": error or "no data",
-                **profile_extra,
             }
             message = (
                 f"usage snapshot: {provider_id} asked and did not answer — "
@@ -3304,12 +3189,9 @@ async def _collect_usage_snapshot(*, respect_idle: bool = False) -> None:
         fh.get("resets_at", ""), sd.get("resets_at", ""),
         round(cost, 4), active, providers=providers,
     )
-    if isolated_data:
-        cache["persisted_ts"] = isolated_data["fetched_at"]
-    if isolated_codex_data:
-        codex_cache["persisted_ts"] = isolated_codex_data["fetched_at"]
-    if isolated_agy_data:
-        agy_iso_cache["persisted_ts"] = isolated_agy_data["fetched_at"]
+    # Mark only the observation actually written, and only after commit.
+    for cache, observed_at in pending:
+        cache["persisted_ts"] = observed_at
 
 
 async def _usage_snapshot_loop():
@@ -3342,36 +3224,6 @@ async def usage_history(hours: int = 24, step_minutes: int = 0, until: str = "")
     return await asyncio.to_thread(usage_history_data, hours, step_minutes, until)
 
 
-def _normalize_isolated_history(providers: dict, account, codex_account=None, agy_account=None) -> None:
-    if account:
-        legacy = account.account_id.replace("-", "_")
-        if legacy in providers and legacy not in {
-            "isolated_claude", "isolated_codex", "isolated_antigravity", "anthropic", "anthropic_fable", "codex",
-            "codex_spark", "grok", "antigravity_gemini", "antigravity_3p", "antigravity_argon",
-        }:
-            providers.setdefault("isolated_claude", providers.pop(legacy))
-        observation = providers.get("isolated_claude")
-        if isinstance(observation, dict):
-            if observation.get("profile_id") not in (None, account.account_id):
-                del providers["isolated_claude"]
-            else:
-                observation["label"] = _isolated_label(account.badge, account.display_name)
-    if codex_account:
-        codex_obs = providers.get("isolated_codex")
-        if isinstance(codex_obs, dict):
-            if codex_obs.get("profile_id") not in (None, codex_account.account_id):
-                del providers["isolated_codex"]
-            else:
-                codex_obs["label"] = _isolated_codex_label(codex_account.badge, codex_account.display_name)
-    if agy_account:
-        agy_obs = providers.get("isolated_antigravity")
-        if isinstance(agy_obs, dict):
-            if agy_obs.get("profile_id") not in (None, agy_account.account_id):
-                del providers["isolated_antigravity"]
-            else:
-                agy_obs["label"] = _isolated_antigravity_label(agy_account.badge, agy_account.display_name)
-
-
 def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
     """История снимков: {step_minutes, rows, oldest_ts}.
 
@@ -3396,19 +3248,18 @@ def usage_history_data(hours: int = 24, step_minutes: int = 0, until: str = ""):
         previous = usage_history_ts_before(until)
         if previous:
             until = (datetime.fromisoformat(previous) + timedelta(microseconds=1)).isoformat()
-    rows = usage_get_history(hours, step, until)
+    profiles = UsageProfiles()
+    end = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
+    timeline = ProfileTimeline(profiles, end, hours, step)
+    rows = usage_get_history(hours, step, until, profile_timeline=timeline)
     # Хвост в полном разрешении нужен только живому виду: в куске из прошлого
     # «последние 48 часов» — это такое же прошлое, детализация там не нужна.
     if not until and not step_minutes and hours > HISTORY_FINE_HOURS:
-        fine = usage_get_history(HISTORY_FINE_HOURS, HISTORY_FINE_STEP)
+        fine = usage_get_history(HISTORY_FINE_HOURS, HISTORY_FINE_STEP, profile_timeline=timeline)
         cut = fine[0]["ts"] if fine else None
         rows = [row for row in rows if cut is None or row["ts"] < cut] + fine
-    account = _dashboard_claude_account()
-    codex_account = _dashboard_codex_account()
-    agy_account = _dashboard_antigravity_account()
-    for row in rows:
-        _normalize_isolated_history(row.get("providers") or {}, account, codex_account, agy_account)
-    return {"step_minutes": step, "rows": rows, "oldest_ts": usage_history_oldest_ts()}
+    return {"step_minutes": step, "rows": rows, "oldest_ts": usage_history_oldest_ts(),
+            "profile_rows": timeline.rows()}
 
 
 @router.get("/api/usage/analytics")
@@ -3766,7 +3617,7 @@ def _build_quota_map_sync() -> dict:
             "progress": progress,
         }
 
-    dashboard_account = _dashboard_claude_account()
+    dashboard_profiles = UsageProfiles()
 
     def _extract_provider_usage(row: dict) -> dict:
         raw = row.get("provider_usage")
@@ -3781,7 +3632,7 @@ def _build_quota_map_sync() -> dict:
         if not isinstance(providers, dict):
             providers = {}
         if providers:
-            _normalize_isolated_history(providers, dashboard_account)
+            dashboard_profiles.normalize(providers, parse_quota_timestamp(row.get("ts")) or now)
             return providers
         # Fallback для строк до внедрения provider_usage: для Claude-окна есть
         # отдельные legacy-столбцы (5h и 7d), Codex/Spark в них не восстанавливаются.
