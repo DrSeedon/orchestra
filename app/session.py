@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app import agentic_compact, db, temp_rules, timers
+from app import agentic_compact, background_turns, db, temp_rules, timers
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
@@ -888,7 +888,7 @@ class AgentSession:
 
     def _queue_pending(self, message: str, owner_initiated: bool, provenance=None) -> None:
         self._pending_messages.append(message)
-        if self.backend_type == "antigravity":
+        if self.backend_type == "antigravity" or background_turns.is_job_input(provenance):
             self._pending_acp_provenance.append(provenance)
         self._pending_owner_initiated_turn |= owner_initiated
         if owner_initiated:
@@ -1867,6 +1867,7 @@ class AgentSession:
         owner_initiated: bool = False,
         auto_continuation: bool = False,
         input_provenance=None,
+        batch_inputs: tuple[MessageProvenance, ...] = (),
     ) -> None:
         """Publish the single in-memory/DB transition into a running turn."""
         self._check_persistent_deadline()
@@ -1885,6 +1886,8 @@ class AgentSession:
         if not compact_ack:
             self._note_next_precompact_activity()
         self._turns.bump_turn_gen()
+        if not owner_initiated:
+            self._turns.track_job_inputs(batch_inputs or (input_provenance,))
         self._turns.begin_turn_shell_policy(
             input_provenance, owner_initiated=owner_initiated,
         )
@@ -2007,6 +2010,7 @@ class AgentSession:
         delivery=None, retry_generation: tuple[int, int] | None = None,
         chat_text: str | None = None, require_submit: bool = False,
         message_kind: str | None = None,
+        batch_inputs: tuple[MessageProvenance, ...] = (),
     ) -> tuple[str, str | None, bool] | None:
         """`chat_text` replaces the chat log of `message`; "" logs no user message.
 
@@ -2691,6 +2695,7 @@ class AgentSession:
                 self._start_turn_state(
                     owner_initiated=owner_initiated,
                     input_provenance=provenance,
+                    batch_inputs=batch_inputs,
                     auto_continuation=(
                         provenance.subtype == "turn_limit_continue"
                         and retry_generation is not None
@@ -4360,6 +4365,8 @@ class AgentSession:
                 # Terminal subscription/usage limits — never retry
                 if self._session_limit_hit:
                     return
+                elif self._turns.has_job_input:
+                    self._log("status", "background wake rate limited")
                 elif self._rate_limit_retries < self.RATE_LIMIT_MAX_RETRIES:
                     self._rate_limit_retries += 1
                     delay = self.RATE_LIMIT_DELAY * self._rate_limit_retries
@@ -4409,6 +4416,9 @@ class AgentSession:
             senders=("user" if self._pending_owner_initiated_turn else "unknown",),
             subtype="quota_pending", ref=delivery_id,
         )
+        if (len(messages) == len(self._pending_acp_provenance) == 1
+                and background_turns.is_job_input(self._pending_acp_provenance[0])):
+            provenance = self._pending_acp_provenance[0]
         resource, status = await accept_message_delivery(
             delivery_id=delivery_id, source_principal="platform:quota-pending",
             source_scope=self.scope, target_session_id=self.id, target_name=self.name,
@@ -4420,6 +4430,7 @@ class AgentSession:
             raise RuntimeError(f"pending quota delivery was not accepted: {resource.get('error')}")
         # Clear only after the durable acceptance; a failed write retains the batch.
         self._pending_messages.clear()
+        self._pending_acp_provenance.clear()
         self._pending_owner_initiated_turn = False
         self._pending_owner_texts.clear()
 
@@ -4438,9 +4449,9 @@ class AgentSession:
         acp_inputs = list(self._pending_acp_provenance)
         if owner_initiated:
             provenance = MessageProvenance(origin="user", senders=("user",), subtype=f"pending_{reason}")
-        elif len(acp_inputs) == 1:
+        elif len(acp_inputs) == len(messages) == 1:
             provenance = acp_inputs[0]
-        elif acp_inputs:
+        elif acp_inputs and self.backend_type == "antigravity":
             senders = tuple(dict.fromkeys(sender for item in acp_inputs for sender in item.senders))
             provenance = MessageProvenance(
                 origin=acp_inputs[0].origin, senders=senders or ("unknown",), subtype=f"pending_{reason}",
@@ -4606,7 +4617,8 @@ class AgentSession:
                         (item for item in acp_inputs if is_unattended_provenance(item)),
                         acp_inputs[0],
                     )
-                self._start_turn_state(owner_initiated=owner_initiated, input_provenance=turn_provenance)
+                self._start_turn_state(owner_initiated=owner_initiated, input_provenance=turn_provenance,
+                                       batch_inputs=tuple(acp_inputs))
                 if any(getattr(item, "subtype", "") in RESTART_INPUTS for item in acp_inputs):
                     self._restart_recovery_turn = True
                 if len(msgs) != 1:

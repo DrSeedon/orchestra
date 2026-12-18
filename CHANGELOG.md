@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** failed background job turns leaving workers waiting without
+  notifying their parent. The parent receives a durable event reference
+  for recovery without rerunning the job or the failed worker turn. Root
+  orchestrators retain bounded retries for their own jobs (V-1585).
+
 - **Fixed** resumed vision conversations failing when an earlier image had
   disappeared from disk, including attachments with brackets in their names.
   The model receives a placeholder while the saved conversation keeps the

@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from app import background_turns
 from app.db import run_write, turn_usage_add
 from app.harness_guards import CacheBustDetector
 from app.usage_contract import AggregateUsage, DeferredContext, usage_for_runtime
@@ -456,6 +457,8 @@ class TurnManager:
         self.s = s
         self._cache_bust = CacheBustDetector()
         self._turn_mailbox_lock = asyncio.Lock()
+        self._job_inputs: tuple[MessageProvenance, ...] = ()
+        self._job_failure_handled = False
 
     def cancel_auto_report(self) -> None:
         s = self.s
@@ -466,8 +469,49 @@ class TurnManager:
     def bump_turn_gen(self) -> None:
         """Новый ход начался. Авто-отчёт прошлого хода НЕ отменяется: это уже факт, он
         записывается и доставляется durable (`turn_signals`), новый ход его не стирает."""
+        self._job_inputs = ()
+        self._job_failure_handled = False
         self.s._turn_gen += 1
         self.s._turn_finished_event.clear()
+
+    @property
+    def has_job_input(self) -> bool:
+        return bool(self._job_inputs)
+
+    def track_job_inputs(self, inputs) -> None:
+        # A root has no superior to recover its jobs. Leave its own wakes on
+        # the ordinary retry path, but never retry a failure notice from a child.
+        tracked = (background_turns.is_notice if self.s.is_root_orchestrator
+                   else background_turns.is_job_input)
+        self._job_inputs = tuple(p for p in inputs if tracked(p))
+
+    def _handle_job_failure(self, reason: str, model_error: str = "") -> bool:
+        """A wake may already have consumed its signal. Never retry its provider turn."""
+        s = self.s
+        if not self._job_inputs:
+            return False
+        if self._job_failure_handled or s._manually_interrupted or reason in {
+            "interrupted", "cancelled", "canceled",
+        }:
+            return True
+        from app.turn_signals import make_key
+
+        self._job_failure_handled = True
+        delivery = s._active_delivery_context
+        for item in self._job_inputs:
+            if background_turns.is_notice(item):
+                s._log("warning", f"Background failure notice turn failed. notice={item.ref}")
+                continue
+            delivery_id = ""
+            if getattr(delivery, "provenance", None) == item:
+                delivery_id = getattr(delivery, "delivery_id", "")
+            try:
+                background_turns.escalate(s, item, delivery_id, make_key(s, s.name), model_error)
+            except Exception as error:
+                # A notice failure must not strand the worker in RUNNING or expose the source.
+                s._log("error", f"Background failure notice unavailable ({type(error).__name__}) "
+                       f"job={item.ref} delivery_id={delivery_id}")
+        return True
 
     def begin_turn_shell_policy(
         self,
@@ -706,7 +750,8 @@ class TurnManager:
         self._cache_bust = CacheBustDetector()
         s._last_turn_ok = False
         s._last_stop_reason = reason
-        self.fire_auto_report(include_owner_initiated=True)
+        if not self._handle_job_failure(reason):
+            self.fire_auto_report(include_owner_initiated=True)
 
     def _observe_prefix_cache(self, event: AgentEvent) -> None:
         from app.backend_antigravity import ANTIGRAVITY_CACHE_TTL_SEC
@@ -1004,7 +1049,8 @@ class TurnManager:
 
         server_error_retry = None
         model_error = str(meta.get("model_error") or "")
-        if not ok and model_error == "server_error" and not subscription_limited:
+        job_failure = not ok and self._handle_job_failure(sr, model_error)
+        if not ok and not job_failure and model_error == "server_error" and not subscription_limited:
             if s._server_error_retries < s.SERVER_ERROR_MAX_RETRIES:
                 s._server_error_retries += 1
                 delay = s.SERVER_ERROR_RETRY_DELAY * s._server_error_retries
@@ -1059,7 +1105,7 @@ class TurnManager:
         self.finish_turn_status()
         self.after_turn_idle_actions(
             live_pct,
-            allow_auto_report=server_error_retry is None,
+            allow_auto_report=server_error_retry is None and not job_failure,
             allow_precompact=(
                 allow_context_compaction and context_known and not context_deferred
             ),
@@ -1483,7 +1529,8 @@ class TurnManager:
         # really "done", so reporting now spams a half-status to the orchestrator.
         if allow_auto_report and s.status != AgentStatus.WAITING:
             self.fire_auto_report()
-        elif s.on_idle and not s.is_orchestrator and getattr(s, "role", "") != "sub-orchestrator":
+        elif ((allow_auto_report or not self._job_inputs) and s.on_idle and not s.is_orchestrator
+              and getattr(s, "role", "") != "sub-orchestrator"):
             reason = "background jobs pending" if s.status == AgentStatus.WAITING else "server error retry pending"
             s._log("status", f"auto-report skipped: {reason}")
 
@@ -1595,6 +1642,11 @@ class TurnManager:
             # Rows stay claimed, not delivered, until the text is really submitted:
             # an in-memory queue would lose them with the process.
             extra = {"require_submit": True}
+            # The rendered batch has only a mailbox range. Retain the actual wake
+            # identities separately without changing authorship or the chat log.
+            inputs = tuple(background_turns.mailbox_input(s, m["provenance"]) for m in queued)
+            if any(map(background_turns.is_job_input, inputs)):
+                extra["batch_inputs"] = inputs
             if chat_text is not None:
                 extra["chat_text"] = chat_text
             route = await s.send(text, provenance=provenance, **extra)

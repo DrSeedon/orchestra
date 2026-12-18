@@ -19,6 +19,7 @@ from app.quota_queue import quota_wait_action, wait_error
 
 logger = logging.getLogger("orchestra.message_deliveries")
 SCHEMA_VERSION = 2
+BACKGROUND_FAILURE_PRINCIPAL = "platform:background-turn-failed"
 FAILURE_NOTICE_BACKFILL_MAX_AGE = timedelta(hours=24)
 _STEERED_PROVIDER_REF_PREFIX = "steered:"
 # 02.11: WAITING_NEXT_TURN of a message a Codex orchestrator's running turn held for its
@@ -75,7 +76,18 @@ def record_delivery_failure(connection, row, *, initial: bool = False,
     fail loudly again while recovery of the same attempt stays idempotent.
     """
     if row["origin"] != "agent":
-        if not initial and _is_cron_delivery(row):
+        if not initial and row["source_principal"] == BACKGROUND_FAILURE_PRINCIPAL:
+            # No recursive wake or ambiguous resubmission. Keep the parent able
+            # to inspect the failed notice even if dispatch cleared its chat log.
+            connection.execute(
+                """INSERT INTO logs (session_id, ts, type, content, event_id, origin, origin_detail)
+                   SELECT id, ?, 'warning', ?, ?, ?, ? FROM sessions
+                   WHERE id=? AND scope=? AND NOT EXISTS (SELECT 1 FROM logs WHERE event_id=?)""",
+                (row["updated_at"], f"Background failure notice {row['delivery_id']} {row['state']}",
+                 row["delivery_id"], row["origin"], row["origin_detail"], row["target_session_id"],
+                 row["target_scope"], row["delivery_id"]),
+            )
+        elif not initial and _is_cron_delivery(row):
             error = json.loads(row["error_json"] or "{}")
             event_id = f"cron-delivery-failed:{row['delivery_id']}:{row['updated_at']}"
             # A terminal cron error must be visible without starting another
@@ -407,7 +419,7 @@ def _is_chat_logged(row) -> bool:
     return isinstance(parsed, dict) and parsed.get("chat_logged") is True
 
 
-async def accept_message_delivery(
+def accept_message_delivery_now(
     *,
     delivery_id: str,
     source_session_id: str | None = None,
@@ -570,6 +582,11 @@ async def accept_message_delivery(
 
         report_holds.ensure_runner()
     return resource, 202
+
+
+async def accept_message_delivery(**kwargs) -> tuple[dict, int]:
+    """Async entry point for the same non-yielding receipt transaction."""
+    return accept_message_delivery_now(**kwargs)
 
 
 def prepare_message_delivery(delivery_id: str) -> dict:
@@ -749,7 +766,8 @@ def mark_message_delivery_failed_before_submit(delivery_id: str, error: BaseExce
         delivery_id,
         "FAILED_BEFORE_SUBMIT",
         error=_failure(error),
-        clear_user_log=isinstance(error, QuotaGateError) or _is_cron_delivery(row),
+        clear_user_log=(isinstance(error, QuotaGateError) or _is_cron_delivery(row)
+                        or (row is not None and row["source_principal"] == BACKGROUND_FAILURE_PRINCIPAL)),
     )
 
 
@@ -1294,6 +1312,13 @@ async def run_message_delivery(delivery_id: str, manager=None) -> None:
     # The manager rechecks paths under the lock against the actual live owner.
     if _retire_unavailable_target(row["target_session_id"], check_paths=False):
         return
+    if row["source_principal"] == BACKGROUND_FAILURE_PRINCIPAL:
+        parent = db.get_session(row["target_session_id"])
+        if not parent or parent["scope"] != row["target_scope"]:
+            mark_message_delivery_failed_before_submit(
+                delivery_id, TargetTaskChangedError("parent scope changed before delivery"),
+            )
+            return
     intercepted = fan_barrier.intercept_delivery_report(
         row["source_name"],
         row["target_name"],
@@ -1334,7 +1359,8 @@ async def run_message_delivery(delivery_id: str, manager=None) -> None:
 
         if context.dispatched:
             mark_message_delivery_unknown(delivery_id, error)
-        elif _is_cron_delivery(row, context.provenance) or is_draining(manager):
+        elif (row["source_principal"] == BACKGROUND_FAILURE_PRINCIPAL
+              or _is_cron_delivery(row, context.provenance) or is_draining(manager)):
             # Runtime teardown or drain may cancel a runner before it reaches the
             # provider. Keep the already accepted payload QUEUED for reopen/boot.
             if _is_chat_logged(row):
