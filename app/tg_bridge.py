@@ -116,6 +116,8 @@ def _incoming_message_parts(log: dict, target_name: str) -> tuple[str | None, st
 _manager = None
 _tasks = []
 _stream_tasks: dict[tuple[str, int], asyncio.Task] = {}
+_active_read_streams: set[asyncio.Task] = set()
+_draining_streams: set[asyncio.Task] = set()
 _topic_status_tasks: dict[str, asyncio.Task] = {}
 _topic_status_desired: dict[str, tuple[bool, bool, bool]] = {}
 _topic_status_last_attempt: dict[str, float] = {}
@@ -1642,6 +1644,11 @@ async def _primary_send(delivery, kind, send, *args, **kwargs):
         kwargs["preview_delivery"] = delivery
     try:
         sent = await send(*args, **kwargs)
+    except asyncio.CancelledError:
+        # Preserve already returned split IDs. The missing result belongs to
+        # an interrupted attempt, distinct from an invalid transport receipt.
+        delivery.cancel(splits)
+        raise
     except BaseException:
         delivery.failed = True
         await delivery.part(None, kind, splits)
@@ -4480,13 +4487,16 @@ async def stream_logs(orch_name: str, thread_id: int):
     _pending_turn_end_mention = False
     _idle_ticks = 0
     current_log_previous_id = last_id
+    stream_task = asyncio.current_task()
 
     try:
-        while True:
+        while stream_task not in _draining_streams:
             try:
                 logs = get_logs(session_id, after_id=last_id, conn=_poll_conn)
                 _idle_ticks = 0 if logs else _idle_ticks + 1
                 for log in logs:
+                    if stream_task in _draining_streams:
+                        return
                     if log["id"] <= last_id:
                         continue
                     current_log_previous_id = last_id
@@ -4503,6 +4513,8 @@ async def stream_logs(orch_name: str, thread_id: int):
                     ):
                         continue
                     dest = read_destination()
+                    if dest:
+                        _active_read_streams.add(stream_task)
                     turn.read_dest = dest
                     delivery = reads.Delivery(dest, last_id)
                     is_anchor = False
@@ -4886,6 +4898,10 @@ async def stream_logs(orch_name: str, thread_id: int):
             except Exception as e:
                 logger.error(f"Stream error for {orch_name}: {e}")
                 _idle_ticks = 0
+            finally:
+                _active_read_streams.discard(stream_task)
+            if stream_task in _draining_streams:
+                return
             # Poll faster when active, slow down when idle to save CPU on long-running idle sessions
             await asyncio.sleep(2 if _idle_ticks < 3 else 5)
     finally:
@@ -6001,9 +6017,10 @@ async def start_bridge(manager):
         logger.info("TG Bridge disabled (no TG_BRIDGE_TOKEN/TG_BRIDGE_GROUP)")
         return
 
+    config["group_id"] = group
+    await reads.startup()
     _manager = manager
     _live_limits_wake = asyncio.Event()
-    config["group_id"] = group
     save_config()
 
     local_api = os.getenv("TG_LOCAL_API_URL", "")
@@ -6116,6 +6133,15 @@ async def stop_bridge():
         if buf.debounce_task is not None
     ]
     _mirror_stopping.update(config.get("mirrors", {}))
+    # Give the current row a short chance to record its real result while
+    # dispatchers are still running. Never start the next row during drain.
+    draining = _active_read_streams.intersection(_stream_tasks.values())
+    if draining:
+        _draining_streams.update(draining)
+        try:
+            await asyncio.wait(draining, timeout=0.25)
+        finally:
+            _draining_streams.difference_update(draining)
     owners = set(_tasks)
     owners.update(_stream_tasks.values())
     owners.update(_topic_status_tasks.values())
@@ -6143,6 +6169,7 @@ async def stop_bridge():
     _mirror_outboxes.clear()
     _mirror_dropped.clear()
     _buffers.clear()
+    await reads.drain_observers()
     await _reset_tg_delivery_state()
     try:
         if bot:

@@ -52,6 +52,13 @@ for _quota_var in (
 ):
     os.environ.pop(_quota_var, None)
 
+# Either helper enables the read registry. Tests opt in with synthetic
+# commands and topic bindings after collection.
+for _tg_read_var in (
+    "ORCHESTRA_TG_READ_POLL_CMD", "ORCHESTRA_TG_READ_SYNC_CMD", "ORCHESTRA_TG_READ_SYNC_TOPICS",
+):
+    os.environ.pop(_tg_read_var, None)
+
 # Боевые пути снимаются ТОЖЕ до импорта app и до любой фикстуры. Пофикстурная изоляция
 # опаздывает: приложение поднимается и из module/session-фикстур, и из кода, который
 # выполняется на сборе тестов. 22.09.2026 это стоило боевого хранилища задач — тест вошёл

@@ -423,6 +423,11 @@ def _ensure_always_on_schema(connection: sqlite3.Connection) -> None:
     timer_columns = {row[1] for row in connection.execute("PRAGMA table_info(timers)")}
     if timer_columns and "cancel_on_owner_reply" not in timer_columns:
         connection.execute("ALTER TABLE timers ADD COLUMN cancel_on_owner_reply INTEGER NOT NULL DEFAULT 0")
+    delivery_columns = {row[1] for row in connection.execute("PRAGMA table_info(tg_read_deliveries)")}
+    if delivery_columns and "owner_epoch" not in delivery_columns:
+        connection.execute("ALTER TABLE tg_read_deliveries ADD COLUMN owner_epoch TEXT NOT NULL DEFAULT ''")
+    if delivery_columns and "attempt_state" not in delivery_columns:
+        connection.execute("ALTER TABLE tg_read_deliveries ADD COLUMN attempt_state TEXT NOT NULL DEFAULT 'legacy'")
     # The fresh schema owns the definitions. Execute complete statements separately
     # so this helper never commits the caller's transaction via executescript().
     schema = Path(__file__).with_name("schema.sql").read_text()

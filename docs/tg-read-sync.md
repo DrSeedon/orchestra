@@ -59,6 +59,33 @@ can block the prefix and require manual reconciliation. The barrier survives
 elapsed time and reading the topic on mobile. Neither helper should clear
 mentions or reactions.
 
+### Delivery recovery at restart
+
+The managed bridge checks its existing primary streams once per process, after
+loading the topic bindings and before starting stream workers. It records a
+process identifier separately from the replay generation. Reconnecting a stream
+cannot retire a live send. On shutdown the bridge gives the current row and
+queued receipt observers a short, bounded chance to finish.
+
+An interrupted text or user message, or a terminal notice linked to an answer,
+retains its journal binding and all known message IDs. The first attachment of
+an inherited stream also accounts for text skipped at the journal tail before
+the send began. Recovery examines at most 4,096 journal entries per stream.
+Overflow, unexplained gaps, recorded failures, unbound sends and ambiguous
+bindings remain barriers. Durable file and ACP deliveries keep their own
+recovery rules.
+
+The registry leaves interrupted deliveries incomplete. It never sends a read
+acknowledgement on startup. A dashboard read must cover the logical group of
+every included message. An inbox read must reach the highest recorded ID of
+each group. An interrupted answer alone cannot establish a read, even when
+some of its parts arrived. A later complete answer can advance the cursor.
+A replay reopens the barrier and retains message IDs from earlier attempts.
+
+Older databases lack per-attempt failure information. For an otherwise valid
+open stream row, a lost error and a process interruption can look identical.
+The upgrade treats those rows as interrupted without claiming receipt.
+
 ## Telegram to dashboard
 
 A visible, focused owner dashboard requests a check during its normal

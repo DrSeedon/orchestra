@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Telegram and dashboard read positions getting stuck after a bridge
+  restart interrupted a reply. Later confirmed replies can advance both
+  positions while known message parts still limit reads (V-1580).
+
 - **Fixed** background job delivery to resumed sessions in nested repositories when a linked worktree has a knowledge base but no personal memory layout (V-1579).
 
 - **Fixed** dashboard video previews to pause when closed and remember playback position and speed (V-1577).

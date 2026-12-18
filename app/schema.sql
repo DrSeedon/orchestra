@@ -913,6 +913,8 @@ CREATE TABLE IF NOT EXISTS tg_read_deliveries (
  before_msg_id INTEGER NOT NULL,
  first_msg_id INTEGER NOT NULL DEFAULT 0, last_msg_id INTEGER NOT NULL DEFAULT 0,
  complete INTEGER NOT NULL DEFAULT 0, covered INTEGER NOT NULL DEFAULT 0,
+ owner_epoch TEXT NOT NULL DEFAULT '',
+ attempt_state TEXT NOT NULL DEFAULT 'legacy',
  UNIQUE(session_id, chat_id, topic_id, source)
 );
 CREATE INDEX IF NOT EXISTS idx_tg_read_range

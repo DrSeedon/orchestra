@@ -18,6 +18,11 @@ _MAX_ID = 2**31 - 1
 # missed row for recovery and inhibit reads until the next process start.
 _uncertain_topics = set()
 _reported_stops = set()
+# Replays increment generation within one process too. Only the managed bridge
+# startup (under the service writer lock) can retire an earlier process.
+_EPOCH = uuid.uuid4().hex
+_started = set()
+_startup_streams = set()
 
 
 def _positive(value):
@@ -66,6 +71,59 @@ def primary_topic(name: str) -> tuple[int, int] | None:
     return chat, topic
 
 
+def _primary_streams(c):
+    # ACP has its own resumable cursor and unknown-send handling. Even a
+    # zero-part ACP delivery may be awaiting a retry or reconciliation.
+    acp = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_tg_cursor'").fetchone()
+    for row in c.execute("""SELECT r.session_id,r.chat_id,r.topic_id,s.name FROM tg_read_streams r
+                            JOIN sessions s ON s.id=r.session_id AND s.status!='archived'
+                            WHERE NOT EXISTS (SELECT 1 FROM sessions other WHERE other.name=s.name
+                              AND other.id<>s.id AND other.status!='archived')"""):
+        dest = tuple(row[:3])
+        if primary_topic(row["name"]) != dest[1:]:
+            continue
+        if acp and c.execute("SELECT 1 FROM acp_tg_cursor WHERE destination=?",
+                             (":".join(map(str, dest)),)).fetchone():
+            continue
+        yield dest
+
+
+def reconcile_startup():
+    """Run after primary bindings load, before any bridge stream starts."""
+    key = (db.DB_PATH, _EPOCH)
+    if not configured() or key in _started:
+        return
+    with db._conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        streams = set(_primary_streams(c))
+        for dest in streams:
+            # Canonical stream rows only. Legacy rows have neither owner nor
+            # failure metadata. A terminal anchor must refer to a real answer.
+            c.execute("""UPDATE tg_read_deliveries AS d SET attempt_state='interrupted'
+                         WHERE session_id=? AND chat_id=? AND topic_id=? AND complete=0
+                         AND covered=0 AND ack_id>0 AND source='log:'||log_id AND generation>0
+                         AND ((attempt_state='legacy' AND owner_epoch='') OR
+                              (attempt_state='open' AND owner_epoch<>'' AND owner_epoch<>?))
+                         AND EXISTS (SELECT 1 FROM logs l WHERE l.id=d.log_id AND l.session_id=d.session_id
+                            AND ((l.type IN ('text','user_message') AND d.ack_id=d.log_id AND d.attention_id=0)
+                              OR (l.type='status' AND instr(l.content,'turn ended')>0 AND d.ack_id<d.log_id
+                                  AND EXISTS (SELECT 1 FROM logs a WHERE a.id=d.ack_id
+                                              AND a.session_id=d.session_id AND a.type='text'))))
+                         AND before_msg_id BETWEEN 0 AND ?
+                         AND ((first_msg_id=0 AND last_msg_id=0) OR
+                              (first_msg_id>0 AND last_msg_id BETWEEN first_msg_id AND ?))
+                         AND first_msg_id=COALESCE((SELECT MIN(message_id) FROM tg_read_parts
+                                                    WHERE delivery_id=d.id),0)
+                         AND last_msg_id=COALESCE((SELECT MAX(message_id) FROM tg_read_parts
+                                                   WHERE delivery_id=d.id),0)
+                         AND NOT EXISTS (SELECT 1 FROM tg_read_parts WHERE delivery_id=d.id
+                             AND (message_id<=0 OR kind NOT IN
+                                  ('text','split','teaser','document','media','preview','anchor','notify')))""",
+                      (*dest, _EPOCH, _MAX_ID, _MAX_ID))
+    _startup_streams.update((*key, *dest) for dest in streams)
+    _started.add(key)
+
+
 def read_state(chat_id: int, topic_id: int) -> tuple[int, float]:
     with db._conn() as c:
         row = c.execute("SELECT last_marked_msg_id,retry_not_before FROM tg_read_state "
@@ -91,7 +149,8 @@ def save_state(chat_id: int, topic_id: int, *, marked_id: int = 0,
         if marked_id > 0:
             c.execute("""UPDATE tg_read_deliveries SET covered=1
                          WHERE chat_id=? AND topic_id=? AND covered=0
-                         AND complete=1 AND last_msg_id<=?""", (chat_id, topic_id, marked_id))
+                         AND (complete=1 OR (attempt_state='interrupted' AND first_msg_id>0))
+                         AND last_msg_id<=?""", (chat_id, topic_id, marked_id))
 
 
 def safe_read_max_id(session_id: str, chat_id: int, topic_id: int, up_to_log_id: int) -> int:
@@ -117,20 +176,25 @@ def safe_read_max_id(session_id: str, chat_id: int, topic_id: int, up_to_log_id:
                             ORDER BY first_msg_id LIMIT ?""", (*dest, _MAX_WINDOW + 1)).fetchall()
         logical = c.execute("""SELECT id,ack_id FROM tg_read_deliveries
                                WHERE session_id=? AND chat_id=? AND topic_id=?
-                               AND covered=0 AND ack_id>0 ORDER BY ack_id LIMIT ?""",
+                               AND covered=0 AND ack_id>0
+                               AND (attempt_state!='interrupted' OR first_msg_id>0)
+                               ORDER BY ack_id LIMIT ?""",
                             (session_id, *dest, _MAX_WINDOW + 1)).fetchall()
         # Even a pending send with no known ID limits us to messages
         # observed before it began, in any session sharing this topic.
         ceiling = c.execute("""SELECT COALESCE(MIN(before_msg_id),?) FROM tg_read_deliveries
-                               WHERE chat_id=? AND topic_id=? AND complete=0""",
-                            (_MAX_ID, *dest)).fetchone()[0]
+                               WHERE chat_id=? AND topic_id=? AND complete=0
+                               AND (attempt_state!='interrupted' OR session_id<>? OR ack_id>?)""",
+                            (_MAX_ID, *dest, session_id, up_to_log_id)).fetchone()[0]
     if len(rows) > _MAX_WINDOW:
         ceiling = min(ceiling, rows.pop()["first_msg_id"] - 1)
     if len(logical) > _MAX_WINDOW:
         up_to_log_id = min(up_to_log_id, logical.pop()["ack_id"] - 1)
-    delivered = {row["id"] for row in rows if row["complete"]}
+    # Both kinds have a fixed physical range. Only complete deliveries can
+    # separately prove an answer was received in the opposite direction.
+    settled = {row["id"] for row in rows if row["complete"] or row["attempt_state"] == "interrupted"}
     for row in logical:
-        if row["id"] not in delivered:
+        if row["id"] not in settled:
             up_to_log_id = min(up_to_log_id, row["ack_id"] - 1)
             break
 
@@ -138,7 +202,7 @@ def safe_read_max_id(session_id: str, chat_id: int, topic_id: int, up_to_log_id:
     for row in rows:
         first, last = row["first_msg_id"], row["last_msg_id"]
         ack = row["ack_id"]
-        if row["session_id"] != session_id or not ack or not row["complete"]:
+        if row["session_id"] != session_id or not ack or row["id"] not in settled:
             if first:
                 ceiling = min(ceiling, first - 1)
                 if (not ack or row["session_id"] != session_id) and dest not in _reported_stops:
@@ -162,15 +226,18 @@ def safe_read_max_id(session_id: str, chat_id: int, topic_id: int, up_to_log_id:
     return 0
 
 
-def _begin(c, dest, source, log_id, ack_id, attention_id=0, *, replay=False):
+def _begin(c, dest, source, log_id, ack_id, attention_id=0, *, replay=False, state="open"):
     # dest is always (session_id, chat_id, topic_id).
-    conflict = ("DO UPDATE SET generation=generation+1,complete=0,covered=0" if replay else "DO NOTHING")
+    conflict = ("""DO UPDATE SET generation=generation+1,complete=0,covered=0,
+                   owner_epoch=excluded.owner_epoch,attempt_state=excluded.attempt_state"""
+                if replay else "DO NOTHING")
     c.execute(f"""INSERT INTO tg_read_deliveries
-                  (session_id,chat_id,topic_id,source,log_id,ack_id,attention_id,before_msg_id)
-                  VALUES(?,?,?,?,?,?,?,COALESCE((SELECT MAX(last_msg_id) FROM tg_read_deliveries
+                  (session_id,chat_id,topic_id,source,log_id,ack_id,attention_id,owner_epoch,
+                   attempt_state,before_msg_id)
+                  VALUES(?,?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(last_msg_id) FROM tg_read_deliveries
                                                 WHERE chat_id=? AND topic_id=?),0))
                   ON CONFLICT(session_id,chat_id,topic_id,source) {conflict}""",
-              (*dest, source, log_id, ack_id, attention_id, *dest[1:]))
+              (*dest, source, log_id, ack_id, attention_id, _EPOCH, state, *dest[1:]))
     return tuple(c.execute("SELECT id,generation FROM tg_read_deliveries WHERE "
                            "session_id=? AND chat_id=? AND topic_id=? AND source=?",
                            (*dest, source)).fetchone())
@@ -179,6 +246,19 @@ def _begin(c, dest, source, log_id, ack_id, attention_id=0, *, replay=False):
 def _start_log(dest, log_id, ack_id, attention_id, source):
     with db._conn() as c:
         return _begin(c, dest, source or f"log:{log_id}", log_id, ack_id, attention_id, replay=True)
+
+
+def _failed(token):
+    with db._conn() as c:
+        c.execute("""UPDATE tg_read_deliveries SET attempt_state='failed'
+                     WHERE id=? AND generation=? AND complete=0 AND attempt_state='open'""", token)
+
+
+def _registration_failed(dest, log_id):
+    # A send may proceed even after a ledger error. Distinguish it from a
+    # skipped tail if SQLite is available again before transport starts.
+    with db._conn() as c:
+        _begin(c, dest, f"log:{log_id}", log_id, log_id, replay=True, state="failed")
 
 
 def _part(c, row_id, message_id, kind):
@@ -191,11 +271,11 @@ def _part(c, row_id, message_id, kind):
 
 
 def _seal(c, token):
-    c.execute("""UPDATE tg_read_deliveries SET complete=1,
+    c.execute("""UPDATE tg_read_deliveries SET complete=1,attempt_state='sealed',
                  covered=last_msg_id<=COALESCE((SELECT last_marked_msg_id FROM tg_read_state s
                                                 WHERE s.chat_id=tg_read_deliveries.chat_id
                                                 AND s.topic_id=tg_read_deliveries.topic_id),0)
-                 WHERE id=? AND generation=?""", token)
+                 WHERE id=? AND generation=? AND attempt_state IN ('legacy','open','sealed')""", token)
 
 
 def _record(token, message_id, kind):
@@ -221,6 +301,11 @@ async def _write(operation, *args):
     except Exception:
         logger.warning("Read ledger write failed", exc_info=True)
         return False
+
+
+async def startup():
+    if configured():
+        await _write(reconcile_startup)
 
 
 async def session_destination(session_id, chat_id, topic_id):
@@ -251,6 +336,16 @@ def _later(coro):
     task.add_done_callback(_tasks.discard)
 
 
+async def drain_observers():
+    """Wait for receipts before outbox reset resolves abandoned calls to None."""
+    if _tasks:
+        _, pending = await asyncio.wait(tuple(_tasks), timeout=0.25)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=0.05)
+
+
 @dataclass
 class Delivery:
     """One stream row. Declare before the first actual send, seal after all parts."""
@@ -273,6 +368,8 @@ class Delivery:
             self.failed = not self.token
             if self.failed:
                 _uncertain_topics.add((db.DB_PATH, *self.dest[1:]))
+                if not self.source and not self.ack_id and self.log_id > 0:
+                    await _write(_registration_failed, self.dest, self.log_id)
 
     async def part(self, result, kind, splits=()):
         if not self.token:
@@ -294,18 +391,39 @@ class Delivery:
             # sharing the same status row is still a required, separate part.
             if kind != "anchor" and not self.optional:
                 self.failed = True
+                await _write(_failed, self.token)
         elif await _write(_record, self.token, mid, kind) is False:
             self.failed = True
+            await _write(_failed, self.token)
         else:
             changed(self.dest)
+
+    def cancel(self, splits):
+        # A cancelled stream must not block shutdown on SQLite lock retries.
+        # Salvage known split receipts under the same bounded drain as futures.
+        self.failed = True
+        for part in splits:
+            _later(self.part(part, "split"))
 
     async def _deferred(self, future, kind, splits):
         try:
             try:
                 result = await asyncio.shield(future)
-            except (Exception, asyncio.CancelledError):
+            except asyncio.CancelledError:
+                # Cancellation of the observer is not a transport result.
+                # Leave this attempt open for the next process.
+                if asyncio.current_task().cancelling():
+                    self.failed = True
+                    for part in splits:
+                        await self.part(part, "split")
+                    raise
+                result = None
+            except Exception:
                 result = None
             await self.part(result, kind, splits)
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
         finally:
             self.waiting -= 1
             if self.finished:
@@ -450,6 +568,7 @@ def start_inbox(c, dest, first_after):
 
 
 def _checkpoint(dest, last_id, recover):
+    key = (db.DB_PATH, _EPOCH, *dest)
     with db._conn() as c:
         c.execute("BEGIN IMMEDIATE")
         if recover:
@@ -457,6 +576,15 @@ def _checkpoint(dest, last_id, recover):
                                "session_id=? AND chat_id=? AND topic_id=?", dest).fetchone()
             start_inbox(c, dest, stream[0] if stream else last_id)
             if stream and stream[0] < last_id:
+                # Only a tail skipped on the first attachment of a stream
+                # inherited at startup is known to have lost its producer.
+                # A hole before observed deliveries remains unexplained.
+                skipped_after = last_id
+                if key in _startup_streams:
+                    skipped_after = c.execute("""SELECT COALESCE(MAX(ack_id),?) FROM tg_read_deliveries
+                                                 WHERE session_id=? AND chat_id=? AND topic_id=?
+                                                 AND ack_id>? AND source='log:'||log_id""",
+                                              (stream[0], *dest, stream[0])).fetchone()[0]
                 # The bridge attaches at the tail after a restart. Account for
                 # text it skipped, without replaying it or scanning old history.
                 rows = c.execute("""SELECT id,type,origin,origin_detail,tool_name,tool_is_error,
@@ -472,15 +600,17 @@ def _checkpoint(dest, last_id, recover):
                                 bridge._is_internal_chatter(log, bridge._incoming_message_parts(
                                     log, "")[0])):
                             continue
-                        _begin(c, dest, f"log:{row['id']}", row["id"], row["id"])
+                        state = "interrupted" if row["id"] > skipped_after else "gap"
+                        _begin(c, dest, f"log:{row['id']}", row["id"], row["id"], state=state)
                     elif row["type"] == "tool_result":
                         _bind_receipt(c, dest, dict(row))
                 if len(rows) > _MAX_WINDOW:
                     gap = rows[-1]["id"]
-                    _begin(c, dest, f"gap:{gap}", gap, gap)
+                    _begin(c, dest, f"gap:{gap}", gap, gap, state="gap")
         c.execute("""INSERT INTO tg_read_streams VALUES (?,?,?,?)
                      ON CONFLICT(session_id,chat_id,topic_id) DO UPDATE SET
                      through_id=MAX(through_id,excluded.through_id)""", (*dest, last_id))
+        _startup_streams.discard(key)
 
 
 async def checkpoint(dest, last_id, *, recover=False):

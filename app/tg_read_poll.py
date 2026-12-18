@@ -148,17 +148,25 @@ def _prefix(c, target, checked, watermark):
     if not logs:
         return checked, 0
     through = logs[-1]["id"]
-    rows = c.execute("""SELECT ack_id,log_id,source,complete,first_msg_id,last_msg_id
+    rows = c.execute("""SELECT ack_id,log_id,source,complete,first_msg_id,last_msg_id,attempt_state
                         FROM tg_read_deliveries WHERE session_id=? AND chat_id=? AND topic_id=?
                         AND ack_id>? AND ack_id<=? ORDER BY ack_id LIMIT ?""",
                      (*target.dest, checked, through, registry._MAX_WINDOW + 1)).fetchall()
     if len(rows) > registry._MAX_WINDOW:
         through = rows.pop()["ack_id"] - 1
     confirmed = set()
+    interrupted = set()
     for row in rows:
         ack = row["ack_id"]
         # last_msg_id is maintained as MAX over every part, including old generations.
         direct = row["source"] == f"log:{row['log_id']}"
+        if (direct and row["attempt_state"] == "interrupted"
+                and row["last_msg_id"] <= watermark):
+            # Retired parts still gate the physical prefix. Even a known
+            # partial answer cannot itself establish a dashboard cursor.
+            if row["log_id"] == ack:
+                interrupted.add(ack)
+            continue
         if (not row["complete"] or row["last_msg_id"] > watermark
                 or not (direct or row["source"].startswith(("file:", "artifact:")))):
             through = min(through, ack - 1)
@@ -170,6 +178,8 @@ def _prefix(c, target, checked, watermark):
         if row["id"] > through:
             break
         if row["type"] == "text":
+            if row["id"] in interrupted:
+                continue
             if row["id"] not in confirmed:
                 through = row["id"] - 1
                 break
