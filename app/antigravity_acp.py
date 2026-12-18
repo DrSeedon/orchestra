@@ -31,6 +31,19 @@ _TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _OPEN_TOOL_STATUSES = frozenset({"in_progress", "pending"})
 
 
+def is_acp_error_banner(text: str) -> bool:
+    """Match a standalone provider failure, leaving quoted or recovered replies intact."""
+    banner = text.strip()
+    if not banner.startswith("⚠") or len(banner.splitlines()) != 1:
+        return False
+    return bool(re.fullmatch(
+        r"⚠\ufe0f?[ \t]*(?:NOT_FOUND \(code 404\)(?::.*)?"
+        r"|agent executor error: generating and executing: (?:.+ )?"
+        r"Output retries exhausted after [1-9][0-9]* attempts?\.?)",
+        banner,
+    ))
+
+
 def _sid_hash(sid: str | None) -> str:
     if not isinstance(sid, str) or not sid:
         return "none"
@@ -1302,8 +1315,18 @@ class AcpProfile:
 
 async def request_prompt(owner, params, *, relay: bool, **kwargs):
     if relay:
-        return await owner.relay_prompt(params, **kwargs)
-    return await owner.request("session/prompt", params, **kwargs)
+        result = await owner.relay_prompt(params, **kwargs)
+    else:
+        result = await owner.request("session/prompt", params, **kwargs)
+    # The mux forwards stopReason and accounting only. Resolve contradictory
+    # terminal flags here, after the relay's OAuth handling and before projection.
+    if result.get("stopReason") == "end_turn" and (
+        result.get("ok") is False or result.get("isError") is True
+        or result.get("error") or result.get("errorMessage")
+        or result.get("status") in ("error", "failed")
+    ):
+        return {**result, "stopReason": "provider_error"}
+    return result
 
 
 async def select_model(owner, sid, model, effort=None):

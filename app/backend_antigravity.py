@@ -23,7 +23,7 @@ from pathlib import Path
 from app.acp_mux_client import (
     MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
-from app.antigravity_acp import AcpRelayOAuthError, request_prompt
+from app.antigravity_acp import AcpRelayOAuthError, is_acp_error_banner, request_prompt
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
     atomic_private_write,
@@ -1735,6 +1735,11 @@ class AntigravityBackend:
     def _end(self, *, ok=False, reason="error", error=None, usage=None, terminal=None,
              context=None):
         self._flush_segment()
+        assistant_text = "".join(self._assistant_reply)
+        # Direct, multiplexed and reattached turns all finish here. Wait for the
+        # whole reply so quoted diagnostics and recovered warnings stay ordinary text.
+        if ok and reason == "end_turn" and is_acp_error_banner(assistant_text):
+            ok, reason, error = False, "provider_error", "provider_error"
         mux = _mux_turn_accounting(self._mux_steps) if self._mux_steps else (terminal or {}).get("accounting")
         usage = usage or {}
         if mux:
@@ -1768,7 +1773,7 @@ class AntigravityBackend:
         )
         metadata = {
             "session_id": self.session_id,
-            "assistant_text": "".join(self._assistant_reply),
+            "assistant_text": assistant_text,
             "selected_model": getattr(self,"_selected_model",self.model),
             "profile_epoch": self._owner.epoch if self._owner else (self._mux_lease or {}).get("epoch"),
             "ok": ok,

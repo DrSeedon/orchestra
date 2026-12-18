@@ -26,6 +26,7 @@ from typing import AsyncIterator, Optional
 from uuid import uuid4
 
 from app import hub_workspace as hw
+from app.antigravity_acp import is_acp_error_banner
 from app.hub_activity import HubActivityStream
 from app.hub_outbox import OUTBOX_NAME, OutboxReport, is_orchestrator_identity, parse_outbox, _request_for, _worktree_head_sha
 from app.events import AgentEvent
@@ -1126,6 +1127,8 @@ class HubBackend:
                 self._turn_active = self._finalizing_turn = False
         if self._abort:
             ok, stop_reason = False, "interrupted"
+        elif ok and HUB_MODELS[self.model][0] == "antigravity" and is_acp_error_banner(reply):
+            ok, stop_reason = False, "provider_error"
         yield self._turn_end(ok, stop_reason, detail, telemetry, ended=ended)
 
     async def _run_reattached_turn(self, ctx: dict) -> AsyncIterator[AgentEvent]:

@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from app.antigravity_acp import is_acp_error_banner
 from app.mcp_proof import WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER
 from app.session_state import RESTART_INPUTS
 
@@ -197,13 +198,21 @@ class WorkflowAgent:
                         import jsonschema
                         jsonschema.validators.validator_for(schema).check_schema(schema)
                         prompt += "\nReturn only JSON matching this schema: " + json.dumps(schema)
-                    result.text = await self._deliver(prompt)
-                    if schema is not None:
+                    for attempt in range(2):
+                        result.text = await self._deliver(prompt)
+                        # Replayed or remote turns can still claim success with
+                        # only a provider failure. Never send these for JSON repair.
+                        if is_acp_error_banner(result.text):
+                            raise WorkflowError(f"provider_error: {result.text.strip()}")
+                        if schema is None:
+                            break
                         try:
                             result.data = _parse(result.text, schema)
+                            break
                         except SchemaValidationError as error:
-                            result.text = await self._deliver(f"Repair the JSON: {error}. Return only valid JSON for {json.dumps(schema)}")
-                            result.data = _parse(result.text, schema)
+                            if attempt:
+                                raise
+                            prompt = f"Repair the JSON: {error}. Return only valid JSON for {json.dumps(schema)}"
                     result.ok = True
             except asyncio.CancelledError:
                 result.error = "cancelled"
@@ -248,6 +257,7 @@ class WorkflowAgent:
         baseline = self.cursor
         ended_at = None
         text = ""
+        text_id = 0
         attempt = 0
         disconnected = None
 
@@ -256,8 +266,14 @@ class WorkflowAgent:
             anchor = receipt.get("user_log_id") or 0
             if anchor > baseline:
                 baseline = anchor
-                text = ""
+                if text_id <= baseline:
+                    text = ""
             return _submitted(receipt)
+
+        async def logged_reply(through):
+            logs = await _api("GET", self.path + "/logs", params=dict(scope=SCOPE, after_id=baseline))
+            return next((row["content"] for row in reversed(logs)
+                         if row["type"] == "text" and baseline < row.get("id", through) <= through), "")
 
         while True:
             submitted = submission(await _api("GET", path))
@@ -293,11 +309,12 @@ class WorkflowAgent:
                             if detail.get("subtype") in RESTART_INPUTS:
                                 baseline, text, ended_at = row_id, "", None
                         if kind == "text":
-                            text = content
+                            text, text_id = content, row_id
                         status = event.get("agent_status")
                         if status == "interrupted":
                             raise WorkflowError("interrupted_by_restart")
                         if status in {"error", "stopped"}:
+                            self.turns[-1].text = text
                             raise WorkflowError(content or "worker failed")
                         # A submitted receipt plus idle is also visible during
                         # auto-resume. Only a persisted turn end proves completion.
@@ -307,8 +324,16 @@ class WorkflowAgent:
                                 submitted = submission(await _api("GET", path))
                             if row_id <= baseline:
                                 continue
-                            if terminal[1] not in {"end_turn", "ok", "success", "completed", "stop"}:
-                                raise WorkflowError(content)
+                            if event.get("ok") is False or terminal[1] not in {
+                                "end_turn", "ok", "success", "completed", "stop",
+                            }:
+                                if not text and submitted and terminal[1] == "provider_error":
+                                    try:
+                                        text = await logged_reply(row_id)
+                                    except WorkflowError:
+                                        pass  # The failed terminal is still authoritative.
+                                self.turns[-1].text = text
+                                raise WorkflowError(event.get("error") or content)
                             ended_at = row_id
                         if submitted and ended_at is not None and ended_at > baseline:
                             break
@@ -324,10 +349,7 @@ class WorkflowAgent:
             raise WorkflowError("interrupted_by_restart")
         if not submission(final) or ended_at <= baseline:
             raise WorkflowError("worker completion no longer matches delivery")
-        if not text:
-            logs = await _api("GET", self.path + "/logs", params=dict(scope=SCOPE, after_id=baseline))
-            text = next((row["content"] for row in reversed(logs) if row["type"] == "text"), "")
-        return text
+        return text or await logged_reply(ended_at)
 
     async def _inspect(self):
         wip = await _api("GET", self.path + "/wip", params={"scope": SCOPE})
