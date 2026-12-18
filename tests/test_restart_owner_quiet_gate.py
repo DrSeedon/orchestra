@@ -25,6 +25,18 @@ from app.routes import (
 pytestmark = pytest.mark.usefixtures("no_real_exit_guard")
 
 
+@pytest.fixture
+def advance_owner_clock(monkeypatch):
+    now = 2_000_000.0
+    monkeypatch.setattr(owner_activity, "_now", lambda: now)
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    return advance
+
+
 def _seed_orchestra_root_orch(sid: str = "root-orch-quiet") -> dict:
     db.init_db()
     scope = str(Path(temp_rules.ORCHESTRA_SCOPE))
@@ -156,7 +168,9 @@ async def test_active_owner_defers_restart_without_pending_countdown_banner(monk
 
 
 @pytest.mark.asyncio
-async def test_deferred_waiter_extends_on_new_activity_and_fires_after_continuous_quiet(monkeypatch):
+async def test_deferred_waiter_extends_on_new_activity_and_fires_after_continuous_quiet(
+    monkeypatch, advance_owner_clock,
+):
     _seed_orchestra_root_orch()
     monkeypatch.setenv("ORCHESTRA_RESTART_OWNER_QUIET_S", "0.15")
 
@@ -172,7 +186,6 @@ async def test_deferred_waiter_extends_on_new_activity_and_fires_after_continuou
 
     app = _mini_app(monkeypatch)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        # Record activity right before the request so FastAPI/httpx setup time doesn't eat the 0.15s window.
         owner_activity.note_owner_activity("dashboard_send")
         resp = await client.post(
             "/api/system/restart-orchestra",
@@ -183,16 +196,37 @@ async def test_deferred_waiter_extends_on_new_activity_and_fires_after_continuou
         assert resp.json()["status"] == "deferred_owner_active"
         assert not fired.is_set()
 
-        # Simulate the owner typing again before the quiet window finishes (two extensions).
-        await asyncio.sleep(0.07)
+        # Let the watcher start waiting on the original quiet deadline.
+        await asyncio.sleep(0)
+        polled = asyncio.Event()
+        get_owner_state = system_routes.get_owner_activity_state
+
+        def observe_owner_state() -> dict:
+            state = get_owner_state()
+            polled.set()
+            return state
+
+        monkeypatch.setattr(system_routes, "get_owner_activity_state", observe_owner_state)
+
+        # Type again and let the watcher check after the original quiet deadline.
+        advance_owner_clock(0.07)
         assert not fired.is_set()
         owner_activity.note_owner_activity("dashboard_typing")
+        advance_owner_clock(0.09)
+        await asyncio.wait_for(polled.wait(), timeout=1.5)
+        assert not fired.is_set()
 
-        await asyncio.sleep(0.07)
+        # Type again and let the watcher check after the previous quiet deadline.
+        polled.clear()
+        advance_owner_clock(0.04)
         assert not fired.is_set(), "restart must not fire while owner keeps typing"
         owner_activity.note_owner_activity("dashboard_typing")
+        advance_owner_clock(0.04)
+        await asyncio.wait_for(polled.wait(), timeout=1.5)
+        assert not fired.is_set()
 
-        # Now stop typing and wait for continuous 0.15s quiet to elapse.
+        # Now stop typing for a full quiet window.
+        advance_owner_clock(0.12)
         await asyncio.wait_for(fired.wait(), timeout=1.5)
         assert fired_reasons == ["batch rollout"]
         assert system_routes._deferred_owner_restart is None
@@ -241,7 +275,9 @@ async def test_idempotent_second_restart_call_reuses_single_deferred_watcher(mon
 
 
 @pytest.mark.asyncio
-async def test_cancel_via_restart_orchestra_and_cancel_endpoint_stops_deferred_restart(monkeypatch):
+async def test_cancel_via_restart_orchestra_and_cancel_endpoint_stops_deferred_restart(
+    monkeypatch, advance_owner_clock,
+):
     _seed_orchestra_root_orch()
     monkeypatch.setenv("ORCHESTRA_RESTART_OWNER_QUIET_S", "0.15")
 
@@ -258,6 +294,8 @@ async def test_cancel_via_restart_orchestra_and_cancel_endpoint_stops_deferred_r
             headers=_root_headers(),
         )
         assert r_defer.json()["status"] == "deferred_owner_active"
+        first_task = system_routes._deferred_owner_restart.task
+        await asyncio.sleep(0)
 
         r_cancel = await client.post(
             "/api/system/restart-orchestra",
@@ -271,8 +309,10 @@ async def test_cancel_via_restart_orchestra_and_cancel_endpoint_stops_deferred_r
         assert cancel_data["status"] == "cancelled"
         assert cancel_data["was_deferred_owner_active"] is True
         assert system_routes._deferred_owner_restart is None
+        assert first_task.cancelling()
 
-        await asyncio.sleep(0.25)
+        advance_owner_clock(0.25)
+        await first_task
         schedule_mock.assert_not_awaited()
 
         # 2) Cancel via POST /api/restart/cancel
@@ -283,6 +323,8 @@ async def test_cancel_via_restart_orchestra_and_cancel_endpoint_stops_deferred_r
             headers=_root_headers(),
         )
         assert r_defer2.json()["status"] == "deferred_owner_active"
+        second_task = system_routes._deferred_owner_restart.task
+        await asyncio.sleep(0)
 
         r_cancel2 = await client.post("/api/restart/cancel")
         assert r_cancel2.status_code == 200
@@ -292,13 +334,17 @@ async def test_cancel_via_restart_orchestra_and_cancel_endpoint_stops_deferred_r
         assert c2["status"] == "cancelled"
         assert c2["was_deferred_owner_active"] is True
         assert system_routes._deferred_owner_restart is None
+        assert second_task.cancelling()
 
-        await asyncio.sleep(0.25)
+        advance_owner_clock(0.25)
+        await second_task
         schedule_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_force_while_owner_active_bypasses_gate_and_cancels_deferred_watcher(monkeypatch):
+async def test_force_while_owner_active_bypasses_gate_and_cancels_deferred_watcher(
+    monkeypatch, advance_owner_clock,
+):
     _seed_orchestra_root_orch()
     monkeypatch.setenv("ORCHESTRA_RESTART_OWNER_QUIET_S", "0.4")
 
@@ -322,6 +368,7 @@ async def test_force_while_owner_active_bypasses_gate_and_cancels_deferred_watch
         assert r_defer.json()["status"] == "deferred_owner_active"
         deferred_task = system_routes._deferred_owner_restart.task
         assert deferred_task is not None
+        await asyncio.sleep(0)
 
         # Explicit owner "restart now" override bypasses gate immediately and cancels watcher.
         r_now = await client.post(
@@ -339,7 +386,9 @@ async def test_force_while_owner_active_bypasses_gate_and_cancels_deferred_watch
         assert schedule_calls[0]["reason"] == "owner requested now"
 
         # Wait past quiet window — cancelled deferred watcher must NOT fire a second time.
-        await asyncio.sleep(0.5)
+        assert deferred_task.cancelling()
+        advance_owner_clock(0.5)
+        await deferred_task
         assert len(schedule_calls) == 1
         assert deferred_task.done()
 
