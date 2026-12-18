@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+- **Changed** shortened the repository guide. When root `AGENTS.md` or `CLAUDE.md`
+  links to its counterpart, Hub bundles include the target contents under both
+  names for transfer only. Source symlinks and repository rules stay unchanged.
+- **Added** a read-only prompt size and reference audit. Run
+  `.venv/bin/python -IB scripts/prompt_audit.py` for Markdown or add
+  `--format json` for structured output.
+
 - **Added** dashboard quota charts for every enabled Claude, Codex and
   Antigravity profile. Each account keeps its own history and reset times.
   Last known readings are marked stale when a refresh fails (V-1587).
