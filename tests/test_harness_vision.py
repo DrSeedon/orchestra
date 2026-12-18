@@ -411,3 +411,282 @@ def test_snapshot_is_message_scoped_for_uploads_and_workspace_files(tmp_path, mo
     monkeypatch.setattr(llm, "MAX_INLINE_IMAGE_BYTES", len(_png(b"first")))
     with pytest.raises(ValueError, match="inline images"):
         client._prepare_messages(history)
+
+
+def _vision_loop(root, history, http, **kwargs):
+    from app.harness import tools
+
+    client = OpenRouterClient(
+        "test", "vendor/vision:free", supported_parameters=("tools",),
+        input_modalities=("text", "image"), workspace_root=root,
+        attachments_root=root / "uploads", http=http,
+    )
+    return AgentLoop(
+        llm=client, mcp=None, cwd=str(root), history=history,
+        tool_schemas=tools.tool_schemas(), max_context=8000, **kwargs,
+    )
+
+
+def _completion(*paths):
+    delta = {"content": "done"}
+    if paths:
+        delta = {"tool_calls": [
+            {"index": i, "id": f"image-{i}", "type": "function",
+             "function": {"name": "read_image", "arguments": json.dumps({"path": path})}}
+            for i, path in enumerate(paths)
+        ]}
+    choice = {"delta": delta, "finish_reason": "tool_calls" if paths else "stop"}
+    return httpx.Response(200, text="data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["workspace", "upload"])
+async def test_missing_image_replays_only_on_wire_after_jsonl_reload(tmp_path, missing):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (tmp_path / "assets").mkdir()
+    workspace = tmp_path / "assets" / "old logo.png"
+    upload = uploads / "old.png"
+    for path in (workspace, upload, tmp_path / "other.png", uploads / "other.png"):
+        path.write_bytes(_png(path.name.encode()))
+    prompt = f"before [file: {upload} | original.png] between [photo: {uploads / 'other.png'}] after"
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        return _completion("assets/old logo.png", "other.png") if len(requests) == 1 else _completion()
+
+    store = SessionStore(str(tmp_path / "sessions"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        first = _vision_loop(tmp_path, [], http)
+        _ = [event async for event in first.run(prompt)]
+        assert first.ok, first.error_detail
+        assert len(requests) == 2
+        await store.append_messages(first.new_messages)
+        await store.close()
+        original = store.path.read_bytes()
+        assert b"assets/old%20logo.png" in original
+        assert b"base64," not in original
+
+        (workspace if missing == "workspace" else upload).unlink()
+        resumed = SessionStore(str(tmp_path / "sessions"), session_id=store.session_id)
+        second = _vision_loop(tmp_path, resumed.load(), http)
+        _ = [event async for event in second.run("continue")]
+        assert second.ok, second.error_detail
+        assert len(requests) == 3
+        assert resumed.path.read_bytes() == original
+        await resumed.append_messages(second.new_messages)
+        await resumed.close()
+        assert resumed.load() == first.history + second.new_messages
+        assert second.history == resumed.load()
+        assert b"image unavailable" not in resumed.path.read_bytes()
+        assert b"base64," not in resumed.path.read_bytes()
+
+    user, assistant, tool, other, images, answer, followup = requests[-1]
+    assert assistant == first.history[1]
+    assert tool["role"] == other["role"] == "tool"
+    assert [tool["tool_call_id"], other["tool_call_id"]] == ["image-0", "image-1"]
+    assert other == requests[1][3]
+    assert answer["content"] == "done" and followup["content"] == "continue"
+    if missing == "workspace":
+        assert tool["content"] == "[image unavailable on disk: old logo.png]"
+        assert user == requests[1][0]
+        assert images["content"][1:] == requests[1][4]["content"][2:]
+    else:
+        assert tool == requests[1][2]
+        assert images == requests[1][4]
+        assert user["content"][0]["text"] == prompt.replace(
+            f"[file: {upload} | original.png]", "[image unavailable on disk: old.png]")
+        assert user["content"][1:] == requests[1][0]["content"][2:]
+
+
+@pytest.mark.asyncio
+async def test_context_retry_and_steering_do_not_age_current_tool_output(tmp_path):
+    from app.harness import tools
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    history = [
+        {"role": "user", "content": f"old [photo: {uploads / 'gone.png'}] caption"},
+        *[{"role": "assistant", "content": "x" * 1000} for _ in range(6)],
+    ]
+    fresh = tmp_path / "fresh.png"
+    fresh.write_bytes(_png())
+    requests = []
+    steering = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            return httpx.Response(400, text="context_length_exceeded")
+        return _completion("fresh.png") if len(requests) == 2 else _completion()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        loop = _vision_loop(tmp_path, history, http,
+                            drain_injected=lambda: [steering.pop()] if steering else [])
+        async for event in loop.run("inspect"):
+            if event.type == "tool_result":
+                assert event.content == "[workspace image: fresh.png]"
+                fresh.unlink()
+                steering.append("continue")
+    assert loop.truncated_dropped > 0
+    assert len(requests) == 2
+    assert all(messages[0]["content"] == "old [image unavailable on disk: gone.png] caption"
+               for messages in requests)
+    assert loop.history[-1]["content"] == "continue"
+    assert not loop.ok and "image file unavailable: fresh.png" in loop.error_detail
+    result, _ = await tools.dispatch("read_image", {"path": "fresh.png"}, str(tmp_path))
+    assert result.startswith("[read_image error]") and "unavailable on disk" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["prompt", "steer", "carried"])
+async def test_new_upload_is_strict_even_before_other_user_messages(tmp_path, source):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    tag = f"[photo: {uploads / 'fresh.png'}]"
+    history = [{"role": "assistant", "content": "x" * 25000}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail("unexpected HTTP"))) as http:
+        loop = _vision_loop(
+            tmp_path, history, http, carried_over=[tag] if source == "carried" else [],
+            drain_injected=lambda: [tag, "continue"] if source == "steer" else ["continue"],
+            take_guard_hint=lambda: "wrap up",
+        )
+        _ = [event async for event in loop.run(tag if source == "prompt" else "inspect")]
+    assert loop.truncated_dropped == 1
+    assert not loop.ok and "fresh.png" in loop.error_detail
+
+
+def _workspace_pair(path):
+    return [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "a", "function": {"name": "read_image", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "content": f"[workspace image: {path}]"},
+    ]
+
+
+def test_replay_requires_safe_missing_path_and_explicit_history_boundary(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "nested").mkdir()
+    (root / "broken.png").symlink_to(root / "absent.png")
+    (root / "link").symlink_to(root / "nested")
+    (root / "escape").symlink_to(tmp_path)
+    (root / "dangling").symlink_to(tmp_path / "absent")
+    client = OpenRouterClient("test", "vendor/vision:free", input_modalities=("image",),
+                              attachments_root=root, workspace_root=root)
+    for path in (tmp_path / "outside.png", root / ".." / "root" / "absent.png",
+                 "broken.png", "escape/missing.png", "dangling/missing.png",
+                 "link/missing.png", "nested/../missing.png"):
+        with pytest.raises(ValueError, match="unavailable"):
+            client._prepare_messages(_workspace_pair(path), replay_count=2)
+    for path in (tmp_path / "outside.png", root / "broken.png", root / "nested" / "missing.png",
+                 root / "nested" / ".." / "absent.png", "too large"):
+        with pytest.raises(ValueError, match="unavailable"):
+            client._prepare_messages([{"role": "user", "content": f"[file: {path} | test.png]"}],
+                                     replay_count=1)
+    with pytest.raises(ValueError, match="unavailable"):
+        client._prepare_messages(_workspace_pair("missing.png") + [{"role": "user", "content": "new"}])
+    with pytest.raises(ValueError, match="unavailable"):
+        client._prepare_messages(_workspace_pair("%2E%2E/outside.png"), replay_count=2)
+    old = _workspace_pair("lost/folder/missing.png")
+    assert client._prepare_messages(old, replay_count=2)[1]["content"] == "[image unavailable on disk: missing.png]"
+    # A missing snapshot must not be cached. A restored file can be inlined again.
+    (root / "lost" / "folder").mkdir(parents=True)
+    (root / "lost" / "folder" / "missing.png").write_bytes(_png())
+    assert client._prepare_messages(old, replay_count=2)[2]["content"][1]["type"] == "image_url"
+
+
+def test_replay_keeps_permission_mime_and_both_size_limits_strict(tmp_path, monkeypatch):
+    from app.harness import images, llm
+
+    client = _client(tmp_path)
+    photo = tmp_path / "photo.png"
+    messages = [{"role": "user", "content": f"[photo: {tmp_path / 'gone.png'}] [photo: {photo}]"}]
+    photo.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="valid supported image"):
+        client._prepare_messages(messages, replay_count=1)
+    photo.write_bytes(_png())
+    with monkeypatch.context() as patch:
+        def denied(*args, **kwargs):
+            raise PermissionError("access denied")
+
+        patch.setattr(images.os, "open", denied)
+        with pytest.raises(ValueError, match="access denied"):
+            client._prepare_messages(messages, replay_count=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(images, "MAX_INLINE_IMAGE_BYTES", 8)
+        with pytest.raises(ValueError, match="exceeds 8 bytes"):
+            client._prepare_messages(messages, replay_count=1)
+    monkeypatch.setattr(llm, "MAX_INLINE_IMAGE_BYTES", len(_png()))
+    client._prepare_messages(messages, replay_count=1)
+    messages.append({"role": "user", "content": f"[photo: {photo}]"})
+    with pytest.raises(ValueError, match="inline images"):
+        client._prepare_messages(messages, replay_count=2)
+
+
+def test_replay_scopes_reused_call_ids_and_replaces_each_missing_tag(tmp_path):
+    client = OpenRouterClient("test", "vendor/vision:free", input_modalities=("image",),
+                              attachments_root=tmp_path, workspace_root=tmp_path)
+    other = _workspace_pair("unrelated.png")
+    other[0]["tool_calls"][0]["function"]["name"] = "read"
+    history = [
+        *_workspace_pair("missing.png"), *other,
+        {"role": "user", "content": f"[photo: {tmp_path / 'a.png'}] + [file: {tmp_path / 'b.png'} | b]"},
+    ]
+    prepared = client._prepare_messages(history, replay_count=len(history))
+    assert prepared[1]["content"] == "[image unavailable on disk: missing.png]"
+    assert prepared[2:4] == other
+    assert prepared[4]["content"] == "[image unavailable on disk: a.png] + [image unavailable on disk: b.png]"
+
+
+@pytest.mark.parametrize(("name", "label"), [
+    ("missing.png", "screenshot [1].png"),
+    ("missing.png", "[01] export.png"),
+    ("draft [1] [2].png", "draft [1] [2].png"),
+    ("[01] export.png", "cached.png"),
+])
+def test_bracketed_upload_replay_preserves_caption_and_next_image(tmp_path, name, label):
+    path = tmp_path / name
+    other = tmp_path / "other [2].png"
+    other.write_bytes(_png())
+    tag = f"[file: {path} | {label}]"
+    text = f"before {tag} caption [photo: {other}] after"
+    messages = [{"role": "user", "content": text}]
+    client = _client(tmp_path)
+
+    with pytest.raises(ValueError, match="unavailable"):
+        client._prepare_messages(messages)
+    content = client._prepare_messages(messages, replay_count=1)[0]["content"]
+    assert content[0]["text"] == text.replace(tag, f"[image unavailable on disk: {name}]")
+    assert [part["type"] for part in content] == ["text", "image_url"]
+    assert messages[0]["content"] == text
+    path.write_bytes(_png())
+    restored = client._prepare_messages(messages, replay_count=1)[0]["content"]
+    assert restored[0]["text"] == text
+    assert [part["type"] for part in restored] == ["text", "image_url", "image_url"]
+
+
+@pytest.mark.parametrize("tag", [
+    "[file: missing [1].png | label [1].png",
+    "[file: missing [1.png | label].png]",
+    "[file: missing.png | label [1.png]",
+    "[file: missing.png | label [photo: outside.png]]",
+    "[photo: missing [file: outside.png | other.png]]",
+    "[file: missing.png | ]",
+    pytest.param("[file: missing.png | " + "[" * 10000 + "]" * 10000, id="deep-missing-end"),
+])
+def test_malformed_bracketed_upload_stays_strict(tmp_path, tag):
+    with pytest.raises(ValueError):
+        _client(tmp_path)._prepare_messages([{"role": "user", "content": tag}], replay_count=1)
+
+
+@pytest.mark.parametrize("kind", ["file", "photo"])
+def test_bracketed_upload_never_hides_following_escape(tmp_path, kind):
+    root = tmp_path / "uploads"
+    root.mkdir()
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(_png())
+    text = f"[file: missing.png | screenshot [1].png][{kind}: {outside}]"
+    with pytest.raises(ValueError, match="outside the Telegram uploads"):
+        _client(root)._prepare_messages([{"role": "user", "content": text}], replay_count=1)

@@ -15,6 +15,35 @@ _MIME_TYPES = {
 }
 
 
+class MissingImageError(ValueError):
+    """A missing file under the allowed root, eligible for historical replay."""
+
+
+def _missing_in_root(candidate: Path, root: Path, direct_child: bool) -> bool:
+    # Strict resolution also reports ENOENT for escapes and dangling symlinks.
+    # Verify the original components without following links, including parents.
+    if not candidate.is_relative_to(root) or ".." in candidate.parts:
+        return False
+    if direct_child and candidate.parent != root:
+        return False
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            return False
+    except OSError:
+        return False
+    current = root
+    try:
+        for part in candidate.relative_to(root).parts:
+            current /= part
+            if stat.S_ISLNK(current.lstat().st_mode):
+                return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def _validated_mime(data: bytes) -> str:
     from PIL import Image
 
@@ -33,17 +62,13 @@ def read_image(path: str, allowed_root: str | Path, *, root_label: str = "worksp
                direct_child: bool = False) -> tuple[Path, bytes, str]:
     """Read and validate one image that resolves inside an explicitly allowed root."""
     root = Path(allowed_root).resolve()
-    candidate = Path(path)
+    candidate = root / path
     try:
-        resolved = ((root / candidate).resolve(strict=True) if not candidate.is_absolute()
-                    else candidate.resolve(strict=True))
-    except OSError as exc:
-        raise ValueError(f"image file unavailable: {path}: {exc}") from exc
-    if (resolved == root or root not in resolved.parents
-            or (direct_child and resolved.parent != root)):
-        raise ValueError(f"image path is outside the {root_label}: {path}")
+        resolved = candidate.resolve(strict=True)
+        if (resolved == root or root not in resolved.parents
+                or (direct_child and resolved.parent != root)):
+            raise ValueError(f"image path is outside the {root_label}: {path}")
 
-    try:
         fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as image_file:
             info = os.fstat(image_file.fileno())
@@ -55,5 +80,7 @@ def read_image(path: str, allowed_root: str | Path, *, root_label: str = "worksp
         if len(data) > MAX_INLINE_IMAGE_BYTES:
             raise ValueError(f"image exceeds {MAX_INLINE_IMAGE_BYTES} bytes: {path}")
     except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and _missing_in_root(candidate, root, direct_child):
+            raise MissingImageError(f"image file unavailable: {path}: {exc}") from exc
         raise ValueError(f"image file unavailable: {path}: {exc}") from exc
     return resolved, data, _validated_mime(data)

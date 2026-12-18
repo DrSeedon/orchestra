@@ -22,14 +22,14 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AsyncIterator, Iterable
+from typing import AsyncIterator, Iterable, Iterator
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
 
 from app import openrouter_counter as _counter
-from app.harness.images import MAX_INLINE_IMAGE_BYTES, read_image
+from app.harness.images import MAX_INLINE_IMAGE_BYTES, MissingImageError, read_image
 
 
 def _provider_order() -> list[str]:
@@ -43,7 +43,7 @@ def _provider_order() -> list[str]:
 
 logger = logging.getLogger(__name__)
 
-_IMAGE_TAG = re.compile(r"\[(?:photo|file):\s*([^|\]\n]+)")
+_IMAGE_TAG = re.compile(r"\[(?:photo|file):")
 _WORKSPACE_IMAGE_RESULT = re.compile(r"^\[workspace image: ([^\]]+)\]$")
 
 GIGACHAT_AUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
@@ -354,6 +354,39 @@ class _ReasoningAccumulator:
         return [self._by_index[i] for i in self._order]
 
 
+def _upload_tags(text: str) -> Iterator[tuple[int, int, str]]:
+    """Yield complete tag spans and paths, allowing balanced brackets in either field."""
+    offset = 0
+    while match := _IMAGE_TAG.search(text, offset):
+        depth = 0
+        separator = None
+        for i in range(match.end(), len(text)):
+            char = text[i]
+            if char in "\r\n":
+                raise ValueError("unterminated image tag")
+            if char == "[":
+                # Never consume another attachment as part of a path or label.
+                if _IMAGE_TAG.match(text, i):
+                    raise ValueError("nested image tag")
+                depth += 1
+            elif char == "|" and separator is None:
+                if depth:
+                    raise ValueError("unbalanced image path")
+                separator = i
+            elif char == "]":
+                if depth:
+                    depth -= 1
+                    continue
+                path = text[match.end():separator if separator is not None else i].strip()
+                if not path or (separator is not None and not text[separator + 1:i].strip()):
+                    raise ValueError("empty image path or label")
+                offset = i + 1
+                yield match.start(), offset, path
+                break
+        else:
+            raise ValueError("unterminated image tag")
+
+
 class _ImageText(str):
     """JSON remains the original tag. Dropping the message releases its validated images."""
 
@@ -401,20 +434,15 @@ class OpenRouterClient:
         self.supported_parameters = frozenset(str(p) for p in supported_parameters)
         self.input_modalities = frozenset(str(m) for m in input_modalities)
 
-    def _prepare_messages(self, messages: list[dict]) -> list[dict]:
-        """Inline only validated Telegram uploads for routes that advertise image input."""
+    def _prepare_messages(self, messages: list[dict], *, replay_count: int = 0) -> list[dict]:
+        """Inline validated images. Only a known pre-turn prefix can lose an image."""
         if "image" not in self.input_modalities:
             return messages
 
         root = self.attachments_root.resolve()
         total_image_bytes = 0
         prepared = []
-        read_image_ids = {
-            tc.get("id")
-            for message in messages if message.get("role") == "assistant"
-            for tc in message.get("tool_calls", []) or []
-            if tc.get("id") and (tc.get("function") or {}).get("name") == "read_image"
-        }
+        read_image_ids: set[str] = set()
         pending_workspace_images: list[tuple[str, bytes, str]] = []
 
         def add_image(message: dict, path: str, allowed_root: Path, *, root_label: str,
@@ -447,7 +475,7 @@ class OpenRouterClient:
             prepared.append({"role": "user", "content": parts})
             pending_workspace_images.clear()
 
-        for message in messages:
+        for index, message in enumerate(messages):
             if message.get("role") == "tool":
                 prepared.append(message)
                 if (message.get("tool_call_id") in read_image_ids and self.workspace_root
@@ -455,8 +483,16 @@ class OpenRouterClient:
                     match = _WORKSPACE_IMAGE_RESULT.fullmatch(message["content"])
                     if match:
                         rel_path = unquote(match.group(1))
-                        data, mime = add_image(
-                            message, rel_path, self.workspace_root, root_label="workspace")
+                        try:
+                            data, mime = add_image(
+                                message, rel_path, self.workspace_root, root_label="workspace")
+                        except MissingImageError:
+                            if index >= replay_count:
+                                raise
+                            prepared[-1] = {
+                                **message, "content": f"[image unavailable on disk: {Path(rel_path).name}]",
+                            }
+                            continue
                         pending_workspace_images.append((
                             str(Path(rel_path)), data, mime))
                         prepared[-1] = {
@@ -465,19 +501,39 @@ class OpenRouterClient:
                         }
                 continue
             append_workspace_images()
+            # Call IDs can recur in later rounds. Only pair this assistant's results.
+            read_image_ids = {
+                tc["id"] for tc in message.get("tool_calls") or []
+                if message.get("role") == "assistant" and tc.get("id")
+                and (tc.get("function") or {}).get("name") == "read_image"
+            }
             content = message.get("content")
             if message.get("role") != "user" or not isinstance(content, str):
                 prepared.append(message)
                 continue
-            parts: list[dict] = [{"type": "text", "text": content}]
-            for match in _IMAGE_TAG.finditer(content):
-                raw_path = match.group(1).strip()
-                data, mime = add_image(
-                    message, raw_path, root, root_label="Telegram uploads directory", direct_child=True)
+            parts: list[dict] = []
+            fragments = []
+            start = 0
+            for tag_start, tag_end, raw_path in _upload_tags(content):
+                try:
+                    data, mime = add_image(
+                        message, raw_path, root, root_label="Telegram uploads directory", direct_child=True)
+                except MissingImageError:
+                    # The bridge also emits size errors in place of a path.
+                    if index >= replay_count or raw_path in ("too large", "file too large"):
+                        raise
+                    fragments.extend((content[start:tag_start],
+                                      f"[image unavailable on disk: {Path(raw_path).name}]"))
+                    start = tag_end
+                    continue
                 encoded = base64.b64encode(data).decode("ascii")
                 parts.append({"type": "image_url", "image_url": {
                     "url": f"data:{mime};base64,{encoded}"}})
-            prepared.append({**message, "content": parts} if len(parts) > 1 else message)
+            if fragments:
+                content = "".join(fragments) + content[start:]
+            if parts:
+                content = [{"type": "text", "text": content}, *parts]
+            prepared.append({**message, "content": content} if parts or fragments else message)
         append_workspace_images()
         return prepared
 
@@ -526,14 +582,14 @@ class OpenRouterClient:
         return body
 
     async def stream(self, messages: list[dict], tools: list[dict],
-                     abort=None, effort: str | None = None) -> AsyncIterator[LLMEvent]:
+                     abort=None, effort: str | None = None, *, replay_count: int = 0) -> AsyncIterator[LLMEvent]:
         """Yield LLMEvents for one completion. Retries only before the first byte.
 
         abort: optional callable () -> bool; checked between retry attempts. Mid-stream
         abort is handled by the loop (it stops consuming), not here.
         effort: OpenRouter reasoning effort for this turn (None → no reasoning field).
         """
-        body = self._build_body(self._prepare_messages(messages), tools, effort)
+        body = self._build_body(self._prepare_messages(messages, replay_count=replay_count), tools, effort)
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",

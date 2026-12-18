@@ -245,6 +245,7 @@ class AgentLoop:
         self.truncated_dropped = 0
         self._round_hint: dict | None = None
         self.new_messages: list[dict] = []  # messages produced this turn (for persistence)
+        self._turn_start: dict | None = None
 
     async def run(self, user_msg: str) -> AsyncIterator[AgentEvent]:
         context_retried = False
@@ -272,6 +273,7 @@ class AgentLoop:
                                    content.removesuffix("\n\n" + self._transcript_guidance)}
                 self.history_rewritten = True
         detector = LoopDetector()
+        start = len(self.history)
         for stale in self.carried_over:
             entry = {"role": "user", "content": CARRIED_OVER_PREFIX + stale}
             self.history.append(entry)
@@ -281,6 +283,7 @@ class AgentLoop:
         user_entry = {"role": "user", "content": user_msg}
         self.history.append(user_entry)
         self.new_messages.append(user_entry)
+        self._turn_start = self.history[start]
 
         try:
             for round_no in range(self.max_rounds):
@@ -571,10 +574,15 @@ class AgentLoop:
             tool_schemas=tools,
             history=[message for message in self.history if message.get('role') not in {'system', 'developer'}],
         ))
-        if self.effort is None:
-            gen = self.llm.stream(messages, tools, abort=self._abort)
-        else:
-            gen = self.llm.stream(messages, tools, abort=self._abort, effort=self.effort)
+        options = {}
+        if self.effort is not None:
+            options["effort"] = self.effort
+        if isinstance(self.llm, OpenRouterClient) and "image" in self.llm.input_modalities:
+            # Compaction keeps user anchors but shifts their indices. Recompute on
+            # every retry. If transcript editing replaced the anchor, stay strict.
+            options["replay_count"] = next(
+                (i for i, msg in enumerate(self.history) if msg is self._turn_start), 0)
+        gen = self.llm.stream(messages, tools, abort=self._abort, **options)
         async for ev in gen:
             if ev.kind == "text_delta":
                 text_parts.append(ev.text)
