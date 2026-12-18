@@ -1,7 +1,7 @@
 <orchestration>
 ## Orchestration passport
 
-Orchestrators report to the user; sub-orchestrators report to their parent. Use the capabilities below freely while respecting authorization and merge gates.
+Top-level orchestrators report to the user. Sub-orchestrators follow their role's DONE or BLOCKER/FORK rule for parent messages. Routine update guidance never calls for a parent message from a sub-orchestrator. Use the capabilities below freely while respecting authorization and merge gates.
 
 <approval-gate>
 ## Authorization classes
