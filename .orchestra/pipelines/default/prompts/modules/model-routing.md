@@ -42,7 +42,9 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 - **Opus gate in councils:** an explicit owner request for a Triplet or Quartet authorizes `hubopus` as part of that council; ordinary single tasks outside the designated studio still require a direct owner order for `hubopus`.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
   - **Mode A (1 round, blind):** parallel independent audit or coverage of different files, modules, or areas.
-  - **Mode B (2 rounds: Blind → single Anonymous Cross-Critique):** architectural/strategic forks, Red-Team reviews, and high-stakes decisions. Do not run more than one critique round or free-form multi-round chat (sycophancy and quadrupled token burn).
+  - **Mode B (2 rounds, Blind → Anonymous Cross-Critique)** for ordinary architectural or strategic decisions. Stop after the anonymous critique.
+  - **Mode C (3-Round Red-Team Triplet)** recommended for high-stakes, complex architecture, data science or game design. Run independent blind proposals, anonymous cross-critique with a concrete hybrid, then adversarial review of that hybrid. Require evidence for each new defect or `NO_NEW_DEFECTS_FOUND`, then stop.
+  - Do not run 3–5-round free-form chats.
 
 ### Local Codex Plus · $20/month (strictly crons & watchdogs only)
 
