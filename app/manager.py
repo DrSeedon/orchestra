@@ -2591,6 +2591,7 @@ class SessionManager:
         repository_path: str = "", parent_name: str | None = None,
         allow_missing_layout: bool = False,
         allow_overlay_context: bool = False,
+        _resume_cwd: str = "",
     ) -> tuple[str, str | None]:
         """Собрать системный промпт из файлов ролей — один владелец на двух вызывающих.
 
@@ -2654,6 +2655,7 @@ class SessionManager:
             prompt_without_memory, name, role, scope, repository_path,
             allow_absent_project=True,
             allow_missing_layout=allow_missing_layout,
+            _resume_cwd=_resume_cwd,
         )
         # Last on purpose: the volatile block must not invalidate the cached stable prefix.
         return temp_rules.with_block(
@@ -2727,6 +2729,7 @@ class SessionManager:
             branch=db_row.get("branch") or db_row.get("base_branch") or "",
             stored_overlay=db_row.get("prompt_overlay"), old_prompt=old_prompt,
             repository_path=wt_path if wt_path and Path(wt_path).is_dir() else "",
+            _resume_cwd=cwd,
             parent_name=db_row.get("parent_name") or None,
         )
 

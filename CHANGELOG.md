@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** background job delivery to resumed sessions in nested repositories when a linked worktree has a knowledge base but no personal memory layout (V-1579).
+
 - **Fixed** dashboard video previews to pause when closed and remember playback position and speed (V-1577).
 
 - **Fixed** automatic Codex compaction racing turn completion and closed

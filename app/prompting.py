@@ -198,6 +198,56 @@ def safe_format_prompt(template: str, **kwargs: str) -> str:
     return _IDENTITY_PLACEHOLDERS.sub(lambda m: kwargs.get(m.group(1), m.group(0)), template)
 
 
+def _nested_kb_without_memory(scope: str, cwd: str, worktree: Path, primary: Path) -> bool:
+    """Prove a resumed session owns a KB-only branch of a nested source repo.
+
+    The parent's layout identifies the routing scope only. It never authorizes
+    reads from either checkout or supplies the session's personal memory.
+    """
+    from app.orchestra_layout import (
+        JOURNAL_FILE, LAYOUT_FILE, _has_legacy_layout_roots, _layout_state,
+    )
+    from app.workspace import validate_repo_root
+
+    if not scope:
+        return False
+    parent = Path(scope)
+    if not parent.is_absolute() or Path(cwd) != worktree or primary == worktree:
+        return False
+    if parent not in primary.parents:
+        return False
+    marker = parent / LAYOUT_FILE
+    try:
+        if parent.resolve(strict=True) != parent or worktree.resolve(strict=True) != worktree:
+            return False
+        if (parent / ".git").exists() or (parent / ".git").is_symlink():
+            return False
+        if marker.parent.is_symlink() or marker.is_symlink() or not marker.is_file():
+            return False
+        if (_has_legacy_layout_roots(parent) or (parent / JOURNAL_FILE).is_symlink()
+                or _layout_state(parent)[0] != "current"):
+            return False
+        if _has_worker_memory_project_state(primary) or _has_legacy_layout_roots(worktree):
+            return False
+        state = worktree / ".orchestra"
+        if state.is_symlink() or not state.is_dir():
+            return False
+        if any(
+            entry.name not in {"kb", "private", "tasks"} or entry.is_symlink() or not entry.is_dir()
+            for entry in state.iterdir()
+        ):
+            return False
+        # Inspect the directory boundary and Git index only, never KB or private contents.
+        return (
+            (state / "kb").is_dir()
+            and validate_repo_root(str(worktree)) == primary
+            and bool(tracked_paths(worktree, [".orchestra/kb"]))
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        # A failed identity or metadata probe is not evidence of absence.
+        return False
+
+
 def load_worker_memory(
     name: str,
     role: str,
@@ -205,6 +255,7 @@ def load_worker_memory(
     repository_path: str = "",
     allow_absent_project: bool = False,
     allow_missing_layout: bool = False,
+    _resume_cwd: str = "",
 ) -> str:
     """Load persistent memory from .orchestra/workers/{name}.md or {role}.md.
 
@@ -235,10 +286,16 @@ def load_worker_memory(
                 from app.orchestra_layout import _base_checkout
 
                 # A linked branch can contain task outputs over a source-only base.
-                # Do not skip missing memory if either checkout has managed state.
-                if not any(_has_worker_memory_project_state(root) for root in (
-                    base, _base_checkout(base),
-                )):
+                # The general source-only rule requires both checkouts to lack managed state.
+                primary = _base_checkout(base)
+                if not any(_has_worker_memory_project_state(root) for root in (base, primary)):
+                    return ""
+                # Only after the migration probe has returned normally. The scope
+                # alone cannot opt a new session or task transition into this case.
+                if _resume_cwd and repository_path and _nested_kb_without_memory(
+                    scope, _resume_cwd, base, primary,
+                ):
+                    logger.info("Skipping unavailable personal memory for nested worktree %s", base)
                     return ""
             raise LayoutMigrationError(
                 "ORCHESTRA_LAYOUT_MISSING", base, ".orchestra/layout.json is missing"
@@ -278,6 +335,7 @@ def refresh_worker_memory(
     *,
     allow_absent_project: bool = False,
     allow_missing_layout: bool = False,
+    _resume_cwd: str = "",
 ) -> str:
     """Re-read personal memory from disk and swap it into an already-assembled prompt.
 
@@ -294,6 +352,7 @@ def refresh_worker_memory(
         repository_path,
         allow_absent_project,
         allow_missing_layout,
+        _resume_cwd,
     )
     block = f"<worker-memory>\n{mem}\n</worker-memory>" if mem else ""
     return f"{prompt_without_memory}\n\n{block}" if block else prompt_without_memory

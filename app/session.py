@@ -2516,6 +2516,7 @@ class AgentSession:
                 # The same argument applies to the ROLE text itself (#220 T1): rebuild it
                 # from .orchestra/pipelines/** instead of replaying the string assembled at startup,
                 # otherwise a rule edit waits for a restart (median 3.3h, p75 22.9h).
+                resume_cwd = self.cwd if self.session_id else ""
                 if self.prompt_overlay is None:
                     # A full prompt set by the operator has no component boundary —
                     # rebuilding it would silently drop the authority they gave.
@@ -2524,6 +2525,7 @@ class AgentSession:
                         self.worktree_path or "",
                         allow_absent_project=True,
                         allow_missing_layout=delivery is not None,
+                        _resume_cwd=resume_cwd,
                     )
                 else:
                     from app.deps import manager
@@ -2538,6 +2540,7 @@ class AgentSession:
                             old_prompt=self._current_prompt,
                             repository_path=self.worktree_path or "",
                             allow_missing_layout=delivery is not None,
+                            _resume_cwd=resume_cwd,
                         )
                     except Exception as error:
                         # Пересборка читает .orchestra/pipelines/** на ГОРЯЧЕМ пути, а
@@ -2556,6 +2559,7 @@ class AgentSession:
                             self.worktree_path or "",
                             allow_absent_project=True,
                             allow_missing_layout=delivery is not None,
+                            _resume_cwd=resume_cwd,
                         )
                 self._current_prompt = temp_rules.with_block(
                     self._current_prompt, role=self.role, is_orch=self.is_orchestrator,
