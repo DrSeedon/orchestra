@@ -32,6 +32,8 @@ function _newChatLogState() {
         firstId: null,
         canLoadOlder: false,
         olderPageLoaded: false,
+        unreadAfter: null,
+        unreadGap: false,
     };
 }
 // localMessages tracks messages sent from this tab so SSE echo doesn't create duplicates
@@ -477,17 +479,21 @@ function _attachTruncNotice(node, row, type, ts, segment = null) {
     node.appendChild(notice);
 }
 
-function _chatStampedNodes(chat = $('#chat')) {
+function _chatIsStampedMessage(node, includeActivity = false) {
+    return node.nodeType === Node.ELEMENT_NODE && _chatReadAnchorId(node, includeActivity) && !node.hidden
+        && !node.classList.contains('hidden') && node.style?.display !== 'none';
+}
+
+function _chatReadAnchorId(node, includeActivity = false) {
+    return _chatNodeLogId(node) || (includeActivity ? Number(node.dataset?.chatActivityLogId) : null);
+}
+
+function _chatStampedNodes(chat = $('#chat'), includeActivity = false) {
     if (!chat) return [];
     const checkLayout = chat.clientHeight > 0 && chat.clientWidth > 0;
     const nodes = [];
     for (const node of chat.children) {
-        if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        if (!_chatNodeLogId(node)) continue;
-        if (node.hidden || node.classList.contains('hidden')) continue;
-        if (node.classList.contains('chat-unread-divider')) continue;
-        if (node.style && node.style.display === 'none') continue;
-        if (node.dataset?.t3ActivityGroup === '1' || node.dataset?.t3RestartCluster === '1') continue;
+        if (!_chatIsStampedMessage(node, includeActivity)) continue;
         if (checkLayout) {
             const rect = node.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0) continue;
@@ -520,7 +526,7 @@ function _captureChatReadFrontier(options = {}) {
         if (options.forceWhenHiding) _leaveTgReadView();
         else _updateTgReadAck();
     }
-    if (scrollAfterLoad || _pendingChatRestore) return;
+    if (scrollAfterLoad || _pendingChatRestore || _chatLogView()?.unreadGap) return;
     if ($('#chat')?.dataset?.offlineSnapshot === '1' || $('#chat')?.inert) return;
     const forceWhenHiding = Boolean(options && options.forceWhenHiding);
     if (!_chatIsDocumentVisible() && !(forceWhenHiding && _chatDocumentWasVisible)) return;
@@ -529,14 +535,19 @@ function _captureChatReadFrontier(options = {}) {
     if (!chat || !key) return;
     const bounds = chat.getBoundingClientRect();
     if (bounds.height <= 0 || bounds.width <= 0) return;
-    const trulyAtBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 4;
+    const bottomGap = chat.scrollHeight - chat.scrollTop - chat.clientHeight;
+    if (_atBottomCache !== null) _atBottomCache = bottomGap < _CHAT_BOTTOM_GAP;
+    const trulyAtBottom = bottomGap <= 4;
     let lastVisibleId = null;
     let lastStampedId = null;
-    for (const node of _chatStampedNodes(chat)) {
+    const firstDeferred = chat._deferredTail?.firstId ?? Infinity;
+    for (const node of chat.children) {
+        if (!_chatIsStampedMessage(node)) continue;
         const id = _chatNodeLogId(node);
-        if (!id) continue;
-        lastStampedId = Math.max(lastStampedId || 0, id);
+        if (id >= firstDeferred) continue;
         const rect = node.getBoundingClientRect();
+        if (rect.height <= 0 || rect.width <= 0) continue;
+        lastStampedId = Math.max(lastStampedId || 0, id);
         if (rect.top < bounds.bottom - 1 && rect.bottom > bounds.top + 1) {
             lastVisibleId = Math.max(lastVisibleId || 0, id);
         }
@@ -544,8 +555,12 @@ function _captureChatReadFrontier(options = {}) {
     if (trulyAtBottom && lastStampedId) {
         lastVisibleId = Math.max(lastVisibleId || 0, lastStampedId);
     }
+    const meta = _chatLogView();
+    if (trulyAtBottom && !chat._deferredTail && meta?.unreadAfter && _chatSnapshotReady) {
+        lastVisibleId = Math.max(lastVisibleId || 0, meta.lastId);
+    }
     if (lastVisibleId) _saveChatReadReceipt(key, lastVisibleId);
-    if (trulyAtBottom && currentScope && selectedAgent) {
+    if (trulyAtBottom && !chat._deferredTail && currentScope && selectedAgent) {
         const activeOrch = typeof orchData !== 'undefined' && Array.isArray(orchData)
             ? orchData.find(o => o.scope === currentScope && o.name === selectedAgent)
             : null;
@@ -561,6 +576,10 @@ function _captureChatReadFrontier(options = {}) {
                 seenLogId > 0 ? seenLogId : null,
                 _maxVisibleAssistantLogIdInChat(chat),
             );
+            if (!_hasExplicitVisibleWatermark(activeOrch)
+                && (!meta?.unreadAfter || (_chatSnapshotReady && (activeOrch.last_log_id || 0) <= meta.lastId))) {
+                _clearCurrentScopeUnread(currentScope);
+            }
         }
     }
 }
@@ -596,7 +615,8 @@ function _tgReadAtBottom(chat) {
 function _tgReadCandidate() {
     const chat = $('#chat');
     if (!_chatSnapshotReady || !_chatSessionId || !currentScope || !selectedAgent
-        || scrollAfterLoad || _pendingChatRestore || !chat || chat.inert || chat._preview
+        || scrollAfterLoad || _pendingChatRestore || _chatLogView()?.unreadGap
+        || !chat || chat.inert || chat._preview || chat._deferredTail
         || chat.dataset.offlineSnapshot === '1' || chat.dataset.agent !== selectedAgent
         || chat.dataset.scope !== currentScope || navigator.onLine === false
         || document.visibilityState !== 'visible' || !document.hasFocus() || !_tgReadAtBottom(chat)) return null;
@@ -671,19 +691,18 @@ function _updateTgReadAck() {
 }
 
 function _countUnreadBelowViewport(chat = $('#chat')) {
-    if (!chat || chat.scrollHeight <= chat.clientHeight + 1) return 0;
-    if (chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2) return 0;
+    if (!chat) return 0;
+    let count = chat._deferredTail?.messages || 0;
+    if (chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2) return count;
     const key = _chatPositionKey();
     const lastRead = key ? _chatReadReceipt(key) : null;
-    if (lastRead === null) return 0;
+    if (lastRead === null) return count;
     const bounds = chat.getBoundingClientRect();
-    if (bounds.height <= 0 || bounds.width <= 0) return 0;
-    let count = 0;
-    for (const node of _chatStampedNodes(chat)) {
-        const id = _chatNodeLogId(node);
-        if (!id || id <= lastRead) continue;
+    if (bounds.height <= 0 || bounds.width <= 0) return count;
+    for (const node of chat.children) {
+        if (!_chatIsStampedMessage(node) || _chatNodeLogId(node) <= lastRead) continue;
         const rect = node.getBoundingClientRect();
-        if (rect.top >= bounds.bottom - 1) {
+        if (rect.height > 0 && rect.width > 0 && rect.top >= bounds.bottom - 1) {
             count += 1;
         }
     }
@@ -705,7 +724,7 @@ function _syncChatJumpButton() {
     const button = $('#chat-jump-latest');
     if (!chat || !button) return;
     const unreadBelow = _countUnreadBelowViewport(chat);
-    if (chat.scrollHeight <= chat.clientHeight + 1 || (unreadBelow === 0 && _chatAtBottom(chat))) {
+    if (!chat._deferredTail && (chat.scrollHeight <= chat.clientHeight + 1 || (unreadBelow === 0 && _chatAtBottom(chat)))) {
         _chatHasNewBelow = false;
         button.classList.add('hidden');
         button.classList.remove('has-unread');
@@ -773,23 +792,38 @@ function _pinChatBottom(chat) {
 const MAX_CHAT_NODES_DETACHED = 300;
 function _trimChatNodes(chat) {
     if (!chat || _replayingHistory) return;
-    if (chat.children.length > (_chatFollow ? _chatTrimLimit : Math.max(MAX_CHAT_NODES_DETACHED, _chatTrimLimit))) {
-        chat._trimmed = true;
+    const meta = _chatLogView();
+    const follow = _chatFollow && !meta?.unreadGap && !chat._deferredTail;
+    const limit = follow ? _chatTrimLimit : Math.max(MAX_CHAT_NODES_DETACHED, _chatTrimLimit);
+    if (chat.children.length <= limit) return;
+    chat._trimmed = true;
+    while (chat.children.length > limit) {
+        const node = follow ? chat.firstChild : chat.lastChild;
+        const id = _chatReadAnchorId(node, true);
+        if (!follow && id && meta?.unreadAfter) {
+            // The journal can replay this suffix when the reader reaches the end of the mounted window.
+            chat._deferredTail ??= {firstId: id, messages: 0};
+            chat._deferredTail.firstId = Math.min(chat._deferredTail.firstId, id);
+            if (_chatIsStampedMessage(node) && node.getBoundingClientRect().height > 0) chat._deferredTail.messages++;
+        }
+        chat.removeChild(node);
     }
-    if (_chatFollow) {
-        while (chat.children.length > _chatTrimLimit) chat.removeChild(chat.firstChild);
-        return;
-    }
-    const limit = Math.max(MAX_CHAT_NODES_DETACHED, _chatTrimLimit);
-    while (chat.children.length > limit) chat.removeChild(chat.lastChild);
 }
 
 function _collapseLoadedArchiveAtBottom(chat) {
     if (!_chatFollow || typeof _chatTrimLimit === 'undefined'
-        || _chatTrimLimit === MAX_CHAT_NODES) return;
+        || _chatTrimLimit === MAX_CHAT_NODES || _chatLogView()?.unreadGap || chat?._deferredTail) return;
     _chatTrimLimit = MAX_CHAT_NODES;
     _trimChatNodes(chat);
 }
+
+function _chatReaderCanFollow(chat) {
+    const meta = _chatLogView();
+    if (meta?.unreadGap || chat._deferredTail) return false;
+    const atEnd = meta?.unreadAfter ? chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2 : _chatAtBottom(chat);
+    return atEnd && _countUnreadBelowViewport(chat) === 0;
+}
+
 function _keepPinnedIfFollowing() {
     if (!_chatFollow || _followPinRaf || !_chatIsDocumentVisible() || $('#chat')?.inert) return;
     _followPinRaf = requestAnimationFrame(() => {
@@ -803,6 +837,7 @@ function _keepPinnedIfFollowing() {
 function _scrollChatToBottom(behavior = 'auto') {
     const chat = $('#chat');
     if (!chat) return;
+    if (_refreshDeferredChatTail(chat, true)) return;
     _chatUserScrolledSinceLoad = true;
     _chatHasNewBelow = false;
     _chatFollow = true;
@@ -815,6 +850,15 @@ function _scrollChatToBottom(behavior = 'auto') {
         chat.scrollTo({top: chat.scrollHeight, behavior});
     }
     _syncChatJumpButton();
+}
+
+function _refreshDeferredChatTail(chat, jump = false) {
+    if (!chat._deferredTail || _chatLogView()?.unreadGap) return false;
+    if (_chatSnapshotReady && !chat.inert && chat.dataset.offlineSnapshot !== '1') {
+        _dropChatSnapshot(chat._snapshot);
+        void _showChatFor(selectedAgent, currentScope, {preserveExisting: true, restoreUnread: !jump});
+    }
+    return true;
 }
 
 let _chatTimelineObserver = null;
@@ -1405,6 +1449,37 @@ function _prepareChatAnchorRestore(enable = true) {
     }
 }
 
+function _chatLogView() {
+    return typeof chatLogs === 'undefined' ? null : chatLogs[selectedAgent];
+}
+
+function _createUnreadDivider() {
+    const divider = document.createElement('div');
+    divider.className = 'chat-unread-divider';
+    divider.setAttribute('role', 'separator');
+    return divider;
+}
+
+function _placeUnreadDivider(chat, afterId) {
+    const staged = chat.querySelector(':scope > .chat-unread-divider');
+    const meta = _chatLogView();
+    const nodes = _chatStampedNodes(chat, Boolean(meta?.expandedUnread));
+    const unread = node => _chatReadAnchorId(node, true) > afterId;
+    const firstUnread = nodes.find(unread) || (meta?.unreadAfter && _chatStampedNodes(chat, true).find(unread));
+    const olderThanWindow = meta?.unreadAfter ? meta.unreadGap
+        : Boolean(firstUnread && firstUnread === nodes[0] && (meta?.firstId == null || afterId < meta.firstId));
+    if (!firstUnread && !olderThanWindow) {
+        staged?.remove();
+        return null;
+    }
+    const divider = staged || _createUnreadDivider();
+    if (olderThanWindow) divider.dataset.olderThanWindow = '1';
+    else delete divider.dataset.olderThanWindow;
+    divider.textContent = olderThanWindow ? T('Unread messages (above loaded window)') : T('Unread messages');
+    chat.insertBefore(divider, firstUnread || chat.firstChild);
+    return divider;
+}
+
 function _scrollToUnreadDivider(chat, divider, prevReadNode, olderThanWindow) {
     if (!chat || !divider) return;
     const maxScroll = Math.max(0, chat.scrollHeight - chat.clientHeight);
@@ -1431,39 +1506,18 @@ function _restoreChatAnchor(key) {
     const pending = _pendingChatRestore && _pendingChatRestore.key === key ? _pendingChatRestore : null;
     if (!pending) return false;
     _pendingChatRestore = null;
-    chat.querySelectorAll(':scope > .chat-unread-divider').forEach(node => node.remove());
-    const {afterId} = pending;
-    const nodes = _chatStampedNodes(chat);
-    const firstUnreadIndex = nodes.findIndex(node => (_chatNodeLogId(node) || 0) > afterId);
-    if (firstUnreadIndex === -1) {
+    const divider = _placeUnreadDivider(chat, pending.afterId);
+    if (!divider) {
         _scrollChatToBottom('auto');
         scrollAfterLoad = false;
         _captureChatReadFrontier();
         return false;
     }
-    const firstUnread = nodes[firstUnreadIndex];
-    const earliestNodeId = _chatNodeLogId(nodes[0]);
-    const loadedFirstId = typeof chatLogs !== 'undefined' ? chatLogs[selectedAgent]?.firstId : null;
-    const olderThanWindow = firstUnreadIndex === 0
-        && earliestNodeId !== null
-        && afterId < earliestNodeId
-        && (loadedFirstId == null || afterId < loadedFirstId);
-    const divider = document.createElement('div');
-    divider.className = 'chat-unread-divider';
-    divider.setAttribute('role', 'separator');
-    if (olderThanWindow) {
-        divider.dataset.olderThanWindow = '1';
-        divider.textContent = T('Unread messages (above loaded window)');
-    } else {
-        divider.textContent = T('Unread messages');
-    }
-    chat.insertBefore(divider, firstUnread);
-    const prevReadNode = firstUnreadIndex > 0 ? nodes[firstUnreadIndex - 1] : null;
-    _scrollToUnreadDivider(chat, divider, prevReadNode, olderThanWindow);
+    _scrollToUnreadDivider(chat, divider, _prevVisibleChatNode(divider), divider.dataset.olderThanWindow === '1');
     _atBottomCache = null;
     scrollAfterLoad = false;
     const unreadBelow = _countUnreadBelowViewport(chat);
-    _chatFollow = unreadBelow === 0 && _chatAtBottom(chat);
+    _chatFollow = unreadBelow === 0 && chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2;
     _chatHasNewBelow = unreadBelow > 0;
     _syncChatJumpButton();
     if (_chatIsDocumentVisible()) _scheduleChatReadCapture();
@@ -1487,9 +1541,7 @@ function _scheduleChatInitialSettle() {
 // === Актуальный snapshot истории чата ===
 // Only the server tail can confirm a preview and authorize the live cursor.
 const _sessionIds = {};  // _chatPositionKey() -> session.id, сверяется с handshake SSE
-// При первом открытии всегда просим последние 100 строк. Суммарный byte-budget здесь
-// нарушал этот контракт и останавливал страницу на 35–70 строках. От одиночного blob
-// по-прежнему защищает per-row cap; старшая история грузится отдельно по кнопке.
+// The initial tail stays at 100 raw rows, with a separate cap on each row.
 const _CHAT_PAGE = 100;
 const _CHAT_ROW_CAP = 16384;
 
@@ -1512,7 +1564,11 @@ function initChatPositionMemory() {
         // в любом случае.
         if (_userScrolled) {
             _userScrolled = false;
-            _chatFollow = _chatAtBottom(chat) && _countUnreadBelowViewport(chat) === 0;
+            if (chat._deferredTail && chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2) {
+                _captureChatReadFrontier();
+                if (_refreshDeferredChatTail(chat)) return;
+            }
+            _chatFollow = _chatReaderCanFollow(chat);
             _collapseLoadedArchiveAtBottom(chat);
         }
         _syncChatJumpButton();
@@ -1529,7 +1585,7 @@ function initChatPositionMemory() {
             // иначе состояние осталось бы от середины жеста.
             if (type === 'pointerup' || type === 'touchend') {
                 _userScrolled = false;
-                _chatFollow = _chatAtBottom(chat) && _countUnreadBelowViewport(chat) === 0;
+                _chatFollow = _chatReaderCanFollow(chat);
                 _collapseLoadedArchiveAtBottom(chat);
                 _syncChatJumpButton();
             }
@@ -1895,7 +1951,6 @@ document.addEventListener('DOMContentLoaded', () => {
             window.compactMode = !window.compactMode;
             localStorage.setItem('compactToolMode', window.compactMode);
             syncCompactButton();
-            _prepareChatAnchorRestore(true);
             _showChatFor(selectedAgent, currentScope);  // перерисовать всё в новом режиме
         });
     }
@@ -2008,7 +2063,6 @@ function _pollWakeAll() {
     } else if (selectedAgent && currentScope) {
         const showingOffline = $('#chat')?.dataset?.offlineSnapshot === '1';
         if ((!_chatSnapshotReady || showingOffline) && !_chatLoading) {
-            if (typeof _prepareChatAnchorRestore === 'function') _prepareChatAnchorRestore(true);
             void _showChatFor(selectedAgent, currentScope, {preserveExisting: true});
         } else if (!eventSource) {
             connectSSE();
@@ -2057,8 +2111,7 @@ function _onForeignSession(agent, realId) {
     _saveChatOfflineSnapshot(currentScope, agent, []);
     _sessionIds[_chatPositionKey(currentScope, agent)] = realId;
     _chatSessionId = realId;
-    _prepareChatAnchorRestore(true);
-    _showChatFor(agent, currentScope);
+    _showChatFor(agent, currentScope, {restoreUnread: false});
 }
 
 // Пока история едет, eventSource намеренно null. Восстановительные вызовы connectSSE
@@ -2235,12 +2288,14 @@ async function loadMoreLogs() {
     const firstId = chatLogs[targetAgent]?.firstId;
     if (!firstId) return;
     const btn = $('#load-more-btn');
+    if (btn?.disabled || $('#chat')?.inert || $('#chat')?.dataset.offlineSnapshot === '1') return;
     if (btn) { btn.textContent = T('⏳ Loading previous messages…'); btn.disabled = true; }
     try {
         const q = new URLSearchParams({
             scope: targetScope,
             before_id: String(firstId),
             limit: String(_OLDER_PAGE_SIZE),
+            compact_tools: '1',
             cap: String(_CHAT_ROW_CAP),
         });
         const logs = await api(
@@ -2256,17 +2311,19 @@ async function loadMoreLogs() {
         if (_chatSessionId && logs.some(row => row.session_id && row.session_id !== _chatSessionId)) {
             _saveChatOfflineSnapshot(targetScope, targetAgent, []);
             _forgetChatSession(targetScope, targetAgent);
-            return _showChatFor(targetAgent, targetScope);
+            return _showChatFor(targetAgent, targetScope, {restoreUnread: false});
+        }
+        if (chatLogs[targetAgent].unreadGap && !_isChatHistoryPage(logs, _chatSessionId, firstId)) {
+            throw new TypeError('Invalid older chat page');
         }
         // A full page means older rows may remain: the button comes back for the next page.
         const exhausted = logs.length < _OLDER_PAGE_SIZE;
-        chatLogs[targetAgent].olderPageLoaded = exhausted;
-        if (logs.length === 0) {
-            if (btn) btn.remove();
-            return;
-        }
+        const meta = chatLogs[targetAgent];
+        meta.olderPageLoaded = exhausted;
         const chat = $('#chat');
-        const oldHeight = chat.scrollHeight;
+        const top = chat.getBoundingClientRect().top;
+        const visible = [...chat.children].find(node => node !== btn && node.getBoundingClientRect().bottom > top);
+        const offset = visible?.getBoundingClientRect().top;
         if (btn) btn.remove();
         // Пока юзер читает загруженный архив, нельзя возвращать обычный потолок: ветка
         // detached режет lastChild, то есть именно текущий хвост и новые SSE-сообщения.
@@ -2279,21 +2336,32 @@ async function loadMoreLogs() {
         // prepend в правильном порядке (logs уже ASC из db)
         // фиксируем anchor = текущий firstChild, вставляем все перед ним по порядку
         const anchor = chat.firstChild;
+        const hadGap = meta.unreadGap;
         _replayingHistory = true;
         try {
             for (const raw of logs) {
                 const l = _chatProjection(chat._snapshot, raw);
                 addChatEntry(l.type, l.content, l.ts, anchor, l);
-                if (!chatLogs[targetAgent]) chatLogs[targetAgent] = _newChatLogState();
-                if (chatLogs[targetAgent].firstId === null || l.id < chatLogs[targetAgent].firstId) {
-                    chatLogs[targetAgent].firstId = l.id;
-                }
             }
         } finally {
             _replayingHistory = false;
         }
-        if (!exhausted) _addLoadMoreBtn();
-        chat.scrollTop = chat.scrollHeight - oldHeight;
+        meta.firstId = Math.min(firstId, _minFiniteRowId(logs) ?? firstId);
+        meta.canLoadOlder = !exhausted && meta.firstId > 1;
+        updateLoadMoreBtn();
+        if (hadGap) {
+            meta.unreadGap = meta.canLoadOlder && meta.firstId > meta.unreadAfter;
+            _chatFollow = false;
+            if (!meta.unreadGap) {
+                _pendingChatRestore = {key: _chatPositionKey(), afterId: meta.unreadAfter};
+                _restoreChatAnchor(_chatPositionKey());
+                return;
+            }
+            _placeUnreadDivider(chat, meta.unreadAfter);
+        }
+        if (visible?.isConnected) chat.scrollTop += visible.getBoundingClientRect().top - offset;
+        _atBottomCache = null;
+        _syncChatJumpButton();
     } catch (e) {
         if (!_chatLoadIsCurrent(targetGeneration, targetAgent, targetScope)) return;
         if (_chatAccessDenied(e)) return _denyChatHistory(targetScope, targetAgent, e);
@@ -4493,6 +4561,14 @@ function _buildSeenEntry(orch, prev = null, explicitLastLogId = null, explicitAs
 
 function _recordScopeSeen(scope, orch = null, lastLogId = null, lastAssistantLogId = null) {
     if (!scope || (scope === currentScope && $('#chat')?.inert)) return;
+    if (scope === currentScope && _pendingChatRestore && !_chatSnapshotReady) return;
+    const meta = _chatLogView();
+    if (scope === currentScope && meta?.unreadAfter) {
+        const chat = $('#chat');
+        if (meta.unreadGap || chat?._deferredTail || !_chatSnapshotReady || !_chatIsDocumentVisible() || !chat?.clientHeight
+            || chat.dataset.offlineSnapshot === '1' || chat.scrollHeight - chat.scrollTop - chat.clientHeight > 2
+            || (orch?.last_log_id || 0) > meta.lastId) return;
+    }
     const seenMap = _loadSeenActivity();
     const prev = seenMap[scope] || {};
     const liveOrch = orch || orchData.find(o => o.scope === scope) || null;
@@ -4586,7 +4662,7 @@ function _markUnreadTurns(previous, current) {
         }
         const hasAssistantIdField = Object.hasOwn(fresh, 'last_assistant_log_id');
         if (fresh.scope === currentScope && !hasAssistantIdField) {
-            if ($('#chat')?.inert) continue;
+            if ($('#chat')?.inert || (typeof _chatLogView === 'function' && (_pendingChatRestore || _chatLogView()?.unreadAfter))) continue;
             if (seenMap && typeof _hasAnyActivityWatermark === 'function' && _hasAnyActivityWatermark(fresh)) {
                 const prevSeen = seenMap[fresh.scope];
                 const nextEntry = _buildSeenEntry(fresh, prevSeen);
@@ -4605,6 +4681,7 @@ function _markUnreadTurns(previous, current) {
         }
         const orchIsRunning = fresh.status === 'running';
         const seen = seenMap ? seenMap[fresh.scope] : null;
+        const receipt = seenMap && !old && !seen ? _chatReadReceipt(_chatPositionKey(fresh.scope, fresh.name)) : null;
         let shouldMark = false;
         if (hasAssistantIdField) {
             const seenMaxId = _seenReplyLogId(seen);
@@ -4628,6 +4705,8 @@ function _markUnreadTurns(previous, current) {
                     if (!orchIsRunning && hasFreshReply && !alreadySeen && typeof _isNewerActivity === 'function' && _isNewerActivity(fresh, seen)) {
                         shouldMark = true;
                     }
+                } else if (receipt && latest > receipt) {
+                    shouldMark = true;
                 } else if (!_unreadTabs.has(fresh.scope) && typeof _hasAnyActivityWatermark === 'function' && _hasAnyActivityWatermark(fresh)) {
                     seenMap[fresh.scope] = _buildSeenEntry(fresh, null);
                     seenDirty = true;
@@ -4670,7 +4749,8 @@ function _markUnreadTurns(previous, current) {
                 if (!orchIsRunning && typeof _isNewerActivity === 'function' && _isNewerActivity(fresh, seen)) {
                     shouldMark = true;
                 }
-            } else if (!_unreadTabs.has(fresh.scope) && typeof _hasAnyActivityWatermark === 'function' && _hasAnyActivityWatermark(fresh)) {
+            } else if ((!receipt || !(fresh.last_log_id > receipt)) && !_unreadTabs.has(fresh.scope)
+                && typeof _hasAnyActivityWatermark === 'function' && _hasAnyActivityWatermark(fresh)) {
                 seenMap[fresh.scope] = _buildSeenEntry(fresh, null);
                 seenDirty = true;
             }
@@ -5298,14 +5378,23 @@ function _renderHistory(agent, rows, options = {}) {
     _resetChatFrameState();
     _chatTrimLimit = MAX_CHAT_NODES;
     const meta = chatLogs[agent] = _newChatLogState();
+    meta.unreadAfter = options.unreadAfter ?? null;
+    meta.unreadGap = Boolean(options.unreadGap);
+    meta.expandedUnread = Boolean(meta.unreadAfter && rows.length > _CHAT_PAGE);
     const chat = $('#chat');
+    if (chat) chat._deferredTail = null;
     // Batch all history nodes into a DocumentFragment so the entire snapshot mounts in
     // one layout/MutationObserver pass without per-message reflows.
     const frag = document.createDocumentFragment();
     _replayingHistory = true;
     _historyRenderRoot = frag;
+    let markUnread = Boolean(meta.unreadAfter && !meta.unreadGap);
     try {
         for (const raw of rows) {
+            if (markUnread && raw.id > meta.unreadAfter) {
+                frag.appendChild(_createUnreadDivider());
+                markUnread = false;
+            }
             const l = _chatProjection(chat?._snapshot, raw);
             addChatEntry(l.type, l.content, l.ts, null, l);
             if (!Number.isFinite(l.id)) continue;
@@ -5320,12 +5409,14 @@ function _renderHistory(agent, rows, options = {}) {
             chat.appendChild(frag);
         }
     }
-    if (chat && chat.children.length > _chatTrimLimit) {
+    if (chat && meta.expandedUnread) {
+        _chatTrimLimit = Math.max(_chatTrimLimit, chat.children.length + MAX_CHAT_NODES);
+    } else if (chat && chat.children.length > _chatTrimLimit) {
         _chatTrimLimit = chat.children.length + 50;
     }
     const explicitHasMore = typeof options?.hasMore === 'boolean' ? options.hasMore : null;
     meta.canLoadOlder = explicitHasMore !== null ? explicitHasMore : rows.length > 0;
-    if (currentScope) {
+    if (currentScope && !meta.unreadAfter) {
         const activeOrch = orchData.find(o => o.scope === currentScope && o.name === agent);
         if (activeOrch) {
             const maxAssistantId = _maxAssistantLogIdFromRows(rows);
@@ -5369,6 +5460,69 @@ const _CHAT_VISIBLE_CONVERSATION_TYPES = new Set([
     'error',
 ]);
 const _historyFetchMeta = new WeakMap();
+const _CHAT_UNREAD_CONTEXT = 15;
+const _CHAT_UNREAD_MAX_ROWS = 2500;
+const _CHAT_UNREAD_PAGE = 500;
+const _CHAT_UNREAD_MAX_BYTES = 8 * 1024 * 1024;
+const _CHAT_UNREAD_BUDGET_MS = 6000;
+
+function _chatUnreadOlderLimit(rows, afterId, hasMore) {
+    if (!hasMore || !afterId || !(rows.at(-1)?.id > afterId)) return 0;
+    if (rows[0].id > afterId) return _CHAT_UNREAD_PAGE;
+    return Math.max(0, _CHAT_UNREAD_CONTEXT - rows.slice(0, _CHAT_UNREAD_CONTEXT).filter(row => row.id <= afterId).length);
+}
+
+function _isChatHistoryPage(rows, sessionId, beforeId) {
+    return Array.isArray(rows) && rows.every((row, index) => row?.session_id === sessionId
+        && Number.isSafeInteger(row?.id) && row.id > 0 && row.id < beforeId
+        && (!index || row.id > rows[index - 1].id));
+}
+
+async function _expandChatUnreadHistory(name, scope, rows, hasMore, afterId, signal) {
+    if (!_chatUnreadOlderLimit(rows, afterId, hasMore)) return {rows, hasMore, failedSoft: false};
+    const tail = rows;
+    const sessionId = rows.at(-1).session_id;
+    let bytes = _chatEncoder.encode(JSON.stringify(rows)).length;
+    const deadline = performance.now() + _CHAT_UNREAD_BUDGET_MS;
+    let failedSoft = false;
+    for (let wanted; (wanted = _chatUnreadOlderLimit(rows, afterId, hasMore));) {
+        signal?.throwIfAborted();
+        const limit = Math.min(wanted, _CHAT_UNREAD_MAX_ROWS - rows.length);
+        const remainingBytes = _CHAT_UNREAD_MAX_BYTES - bytes;
+        const remainingMs = Math.floor(deadline - performance.now());
+        if (limit <= 0 || remainingBytes <= 0 || remainingMs <= 0) break;
+        const firstId = rows[0].id;
+        const q = new URLSearchParams({scope, before_id: String(firstId), limit: String(limit),
+            compact_tools: '1', cap: String(_CHAT_ROW_CAP), max_bytes: String(Math.min(1048576, remainingBytes))});
+        let older;
+        try {
+            older = await api(`/api/sessions/${encodeURIComponent(name)}/logs?${q}`, {
+                signal, priority: 'critical', cache: 'no-store', timeoutMs: remainingMs,
+            });
+            signal?.throwIfAborted();
+            if (!_isChatHistoryPage(older, sessionId, firstId) || older.length > limit) {
+                throw new TypeError('Invalid older chat page');
+            }
+        } catch (error) {
+            if (signal?.aborted || error.name === 'AbortError' || _chatAccessDenied(error)) throw error;
+            failedSoft = true;
+            break;
+        }
+        if (!older.length) {
+            hasMore = false;
+            break;
+        }
+        bytes += _chatEncoder.encode(JSON.stringify(older)).length;
+        if (bytes > _CHAT_UNREAD_MAX_BYTES) break;
+        rows = older.concat(rows);
+        // max_bytes can shorten a page even when many rows remain.
+        hasMore = rows[0].id > 1;
+    }
+    // Keep the entire original page and only the nearest read context from the older pages.
+    const firstUnread = rows.findIndex(row => row.id > afterId);
+    const extraContext = Math.min(rows.length - tail.length, Math.max(0, firstUnread - _CHAT_UNREAD_CONTEXT));
+    return {rows: extraContext ? rows.slice(extraContext) : rows, hasMore: hasMore || extraContext > 0, failedSoft};
+}
 
 function _isVisibleConversationRow(row) {
     if (!row || typeof row !== 'object') return false;
@@ -5543,7 +5697,7 @@ function _noteChatSession(scope, agent, sessionId) {
             initChatPositionMemory();
             initChatTimeline();
             if (sessionId) _sessionIds[key] = sessionId;
-            void _showChatFor(agent, scope);
+            void _showChatFor(agent, scope, {restoreUnread: false});
             return;
         }
     }
@@ -5686,6 +5840,7 @@ function _commitChatSnapshot(scope, agent, rows, meta) {
     entry.wireTail = meta.wireTail;
     entry.etag = meta.etag;
     entry.hasMore = meta.hasMore;
+    entry.unreadExpanded = Boolean(meta.unreadExpanded);
     for (const row of rows) {
         _rememberChatBody(entry, row);
         if (!_chatHistorySnapshots.has(key)) return null;
@@ -5693,7 +5848,7 @@ function _commitChatSnapshot(scope, agent, rows, meta) {
     return entry;
 }
 
-async function _fetchHistory(name, scope, signal) {
+async function _fetchHistory(name, scope, signal, afterId = null, receiptSession = null) {
     const previous = _lookupChatSnapshot(scope, name);
     const covered = previous && _chatCoverage(previous.rows, previous.hasMore);
     const validated = covered && previous.wireTail.at(-1)?.id === previous.rows.at(-1)?.id;
@@ -5714,33 +5869,47 @@ async function _fetchHistory(name, scope, signal) {
         onResponse: resp => { etag = resp.headers.get('ETag') || ''; },
     });
     let initialRows = await fetchTail(true);
+    signal?.throwIfAborted();
     if (initialRows === null && (!validated || previous !== _lookupChatSnapshot(scope, name))) {
-        signal?.throwIfAborted();
         initialRows = await fetchTail(false);
+        signal?.throwIfAborted();
     }
-    if (initialRows === null) {
+    const unchanged = initialRows === null;
+    if (unchanged) {
         if (!validated || !previous?.etag || previous !== _lookupChatSnapshot(scope, name)) throw new TypeError('chat history returned 304 without a validated snapshot');
-        const rows = previous.rows.slice();
-        _historyFetchMeta.set(rows, {reuse: true, unchanged: true, hasMore: previous.hasMore, append: [], lastId: previous.rows.at(-1).id});
-        return rows;
+        initialRows = previous.wireTail;
     }
-    if (!Array.isArray(initialRows)) throw new TypeError('chat history response is not an array');
-    const sessionId = initialRows.at(-1)?.session_id;
-    if (initialRows.some((row, index) => row.session_id !== sessionId || !Number.isSafeInteger(row.id)
-        || row.id <= 0 || (index && row.id <= initialRows[index - 1].id))) throw new TypeError('Invalid chat tail');
-    const overlap = covered && previous === _lookupChatSnapshot(scope, name) ? _chatOverlap(previous, initialRows) : -1;
-    if (overlap >= 0) {
-        const append = initialRows.slice(overlap);
-        const rows = previous.rows.slice(0, previous.rows.length - overlap).concat(initialRows);
-        _historyFetchMeta.set(rows, {reuse: true, append, etag, wireTail: initialRows, hasMore: previous.hasMore, lastId: previous.rows.at(-1).id});
-        return rows;
+    const sessionId = initialRows?.at?.(-1)?.session_id;
+    if (!_isChatHistoryPage(initialRows, sessionId, Infinity)) throw new TypeError('Invalid chat tail');
+    if (receiptSession && receiptSession !== sessionId) afterId = null;
+    const unreadAfter = initialRows.at(-1)?.id > afterId ? afterId : null;
+    const overlap = !unchanged && covered && previous === _lookupChatSnapshot(scope, name)
+        ? _chatOverlap(previous, initialRows) : -1;
+    if ((unchanged || overlap >= 0) && (!previous.unreadExpanded || unreadAfter)) {
+        const append = unchanged ? [] : initialRows.slice(overlap);
+        const rows = unchanged ? previous.rows.slice()
+            : previous.rows.slice(0, previous.rows.length - overlap).concat(initialRows);
+        if (!_chatUnreadOlderLimit(rows, unreadAfter, previous.hasMore)) {
+            _historyFetchMeta.set(rows, {reuse: true, unchanged, append, etag, wireTail: initialRows,
+                unreadExpanded: previous.unreadExpanded,
+                hasMore: previous.hasMore, lastId: previous.rows.at(-1).id, unreadAfter, unreadGap: false});
+            return rows;
+        }
     }
-    const result = await _backfillEmptyHistory(name, scope, initialRows, signal);
+    const tailHasMore = initialRows.length >= _CHAT_PAGE && initialRows[0].id > 1;
+    const result = afterId
+        ? await _expandChatUnreadHistory(name, scope, initialRows, tailHasMore, unreadAfter, signal)
+        : await _backfillEmptyHistory(name, scope, initialRows, signal);
+    signal?.throwIfAborted();
     if (result.rows.some(row => row.session_id !== sessionId)) throw new TypeError('Mixed chat sessions');
+    const receiptBeforeShortTail = Boolean(unreadAfter && !tailHasMore && result.rows[0].id > unreadAfter);
     _historyFetchMeta.set(result.rows, {
-        hasMore: result.hasMore,
+        hasMore: result.hasMore || receiptBeforeShortTail,
         backfilled: result.backfilled,
-        etag: result.failedSoft ? '' : etag,
+        unreadExpanded: Boolean(unreadAfter && result.rows.length > initialRows.length),
+        unreadAfter,
+        unreadGap: Boolean(unreadAfter && (result.hasMore || receiptBeforeShortTail) && result.rows[0].id > unreadAfter),
+        etag: result.failedSoft ? '' : (unchanged ? previous.etag : etag),
         wireTail: initialRows,
     });
     return result.rows;
@@ -6033,6 +6202,7 @@ function _renderChatOfflineSnapshot(name, scope, snapshot) {
     if (!chat || !snapshot || !Array.isArray(snapshot.rows) || !snapshot.rows.length) return false;
     _resetChatFrameState();
     chat.replaceChildren();
+    chat._deferredTail = null;
     chat.dataset.offlineSnapshot = '1';
     chat.dataset.agent = name || '';
     chat.dataset.scope = scope || '';
@@ -6153,6 +6323,7 @@ function _suspendChatBindings(chat) {
 function _canParkChat(chat, entry) {
     return _chatSnapshotReady && entry && entry === _lookupChatSnapshot(currentScope, selectedAgent)
         && entry.sessionId === _chatSessionId && entry.rows.at(-1)?.id === chatLogs[selectedAgent]?.lastId
+        && entry.rows[0]?.id === chatLogs[selectedAgent]?.firstId
         && _chatCoverage(entry.rows, entry.hasMore) && !chat.dataset.offlineSnapshot
         && !chat._trimmed && chat._nodeCount <= 16000 && !streamBubble && !_streamDeferredFinal
         && !(typeof _sealedStreamFragments !== 'undefined' && _sealedStreamFragments.length)
@@ -6240,10 +6411,12 @@ function _switchChatPanel(scope, agent) {
     _expireChatSnapshots();
 }
 
-function _promoteChatFrame(frame, append) {
+function _promoteChatFrame(frame, {append, unreadAfter, unreadGap}) {
     const {chat, meta} = frame;
     _resumeChatIndices(frame.indices);
     chatLogs[selectedAgent] = meta;
+    meta.unreadAfter = unreadAfter;
+    meta.unreadGap = unreadGap;
     _chatTrimLimit = frame.trimLimit;
     _chatFollow = frame.follow;
     _replayingHistory = true;
@@ -6285,6 +6458,11 @@ async function _showChatFor(name, scope, options = {}) {
     const controller = new AbortController();
     const generation = ++_chatLoadGeneration;
     _chatLoadController = controller;
+    _prepareChatAnchorRestore(true);
+    if (options.restoreUnread === false) _pendingChatRestore = null;
+    const receipt = _pendingChatRestore;
+    const knownSession = _sessionIds[_chatPositionKey(scope, name)];
+    const receiptSession = receipt && (_loadChatOfflineSnapshot(scope, name)?.sessionId || knownSession);
     const chatEl = $('#chat');
     const preview = chatEl?._preview;
     const hasRenderedSameSession = Boolean(
@@ -6303,6 +6481,7 @@ async function _showChatFor(name, scope, options = {}) {
         if (preview || chatEl.inert) _clearChatPreview(chatEl);
         chatEl._snapshot = null;
         chatEl._trimmed = false;
+        chatEl._deferredTail = null;
     }
 
     let slowFallbackTimer = null;
@@ -6325,7 +6504,7 @@ async function _showChatFor(name, scope, options = {}) {
             return true;
         }
         const saved = _loadChatOfflineSnapshot(scope, name);
-        if (!saved) return false;
+        if (!saved || (knownSession && saved.sessionId && saved.sessionId !== knownSession)) return false;
         return _renderChatOfflineSnapshot(name, scope, saved);
     };
 
@@ -6357,10 +6536,11 @@ async function _showChatFor(name, scope, options = {}) {
     }
 
     try {
-        const rows = await _fetchHistory(name, scope, controller.signal);
+        const rows = await _fetchHistory(name, scope, controller.signal, receipt?.afterId, receiptSession);
         clearSlowFallback();
         if (!_chatLoadIsCurrent(generation, name, scope)) return false;
         const fetchMeta = _historyFetchMeta.get(rows);
+        if (receiptSession && receiptSession !== rows.at(-1)?.session_id) _pendingChatRestore = null;
         if (preview && fetchMeta?.reuse) {
             await new Promise(resolve => setTimeout(resolve, 0));
             if (!_chatLoadIsCurrent(generation, name, scope) || controller.signal.aborted) return false;
@@ -6382,7 +6562,7 @@ async function _showChatFor(name, scope, options = {}) {
             }
         }
         _showChatOfflineBanner(false);
-        if (promote) _promoteChatFrame(preview, fetchMeta.append);
+        if (promote) _promoteChatFrame(preview, fetchMeta);
         else _renderHistory(name, rows, fetchMeta || {});
         if (!freshChat.dataset.positionReady) {
             if (!promote || fetchMeta.append.length) freshChat._nodeCount = _chatTreeSize(freshChat);
@@ -6391,14 +6571,14 @@ async function _showChatFor(name, scope, options = {}) {
             initChatTimeline();
         }
         const orch = orchData.find(item => item.scope === scope && item.name === name);
-        if (orch && (promote || !rows.length)) {
+        if (orch && !fetchMeta?.unreadAfter && (promote || !rows.length)) {
             const maxAssistantId = _maxAssistantLogIdFromRows(rows);
             const lastLogId = Number.isFinite(chatLogs[name]?.lastId) && chatLogs[name].lastId > 0
                 ? chatLogs[name].lastId
                 : null;
             _recordScopeSeen(scope, orch, lastLogId, maxAssistantId);
         }
-        if (orch && !_hasExplicitVisibleWatermark(orch)) {
+        if (orch && !fetchMeta?.unreadAfter && !_hasExplicitVisibleWatermark(orch)) {
             _clearCurrentScopeUnread(scope);
         }
         _saveChatOfflineSnapshot(scope, name, rows, _chatSessionId);
@@ -6491,7 +6671,6 @@ async function onOrchestratorChange() {
         localStorage.setItem('lastOrchScope', currentScope);
         localStorage.setItem('lastOrchName', selectedAgent);
     }
-    _prepareChatAnchorRestore(true);
     // Dispatch the primary GET before presence, sidebar work and optional panels.
     _showChatFor(selectedAgent, currentScope);
     $('#agent-list')?.replaceChildren();
@@ -6516,7 +6695,6 @@ async function selectAgent(name) {
     const previousAgent = selectedAgent;
     selectedAgent = name;
     _hideRateLimitBanner();
-    _prepareChatAnchorRestore(true);
     const history = _showChatFor(name, currentScope);
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateInputState();

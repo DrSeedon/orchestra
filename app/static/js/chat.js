@@ -7620,11 +7620,19 @@ function _t3FindLazyToolForResult(chat, payload, anchor, compact) {
     return pending.length === 1 ? {group: prev, item: pending[0]} : null;
 }
 
+function _t3StampActivityLogId(group, rawId) {
+    const id = Number(rawId);
+    if (Number.isSafeInteger(id) && id > (Number(group.dataset.chatActivityLogId) || 0)) {
+        group.dataset.chatActivityLogId = String(id);
+    }
+}
+
 function _t3RecordLazyToolResult(match, content, ts, payload, isBase64Image, isError) {
     const {group, item} = match;
     if (!group || !item || !group._t3State) return;
     if (!item.results) item.results = [];
     item.results.push({content, ts, payload, isBase64Image, isError});
+    _t3StampActivityLogId(group, payload?.id);
     item.status = isError ? 'error' : 'ok';
     const state = group._t3State;
     const replaying = typeof _replayingHistory !== 'undefined' && _replayingHistory;
@@ -8683,6 +8691,7 @@ function _t3HandleRestartClusterEntry(chat, type, content, ts, anchor, payload) 
     }
 
     const cluster = openCluster || _t3CreateRestartCluster(chat, anchor, ts);
+    _t3StampActivityLogId(cluster, payload?.id);
     const st = cluster._t3RestartState;
     st.items.push({ type, kind: match.kind, text: String(content || '').trim(), ts: ts || null });
     if (ts) st.lastTs = ts;
@@ -8703,6 +8712,7 @@ function _t3AddStep(group, item) {
         item.node._t3Item = item;
     }
     state.items.push(item);
+    _t3StampActivityLogId(group, item.rawPayload?.id ?? item.node?.dataset.chatLogId);
     if (Number.isFinite(item.tsMs)) {
         if (!Number.isFinite(state.startTsMs) || item.tsMs < state.startTsMs) state.startTsMs = item.tsMs;
         if (!Number.isFinite(state.endTsMs) || item.tsMs > state.endTsMs) state.endTsMs = item.tsMs;
@@ -9215,6 +9225,7 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
     if (!live) {
         segment.final = true;
         _stampChatLogNode(segment.node, payload);
+        if (segment.node._t3Group) _t3StampActivityLogId(segment.node._t3Group, payload?.id);
         addTimestamp(segment.node, ts);
         if (type === 'text') {
             addCopyBtn(segment.node, segment.content);
