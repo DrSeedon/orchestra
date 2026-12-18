@@ -153,6 +153,7 @@ class TestBackendAntigravityInlineAudio:
         [
             ("hub-gemini-4-neon", "gemini-4-neon-high"),
             ("hub-gemini-4-hydrogen", "gemini-4-hydrogen-high"),
+            ("hub-gemini-4-helium", "gemini-helium-high"),
         ],
     )
     def test_hub_gemini_direct_relay_resolves_gemini_model_and_attaches_inline_audio(
@@ -788,6 +789,12 @@ if (!sandbox._isNativeAudioTarget({ sessionName: "hub-hydro-1", scope: "/s" })) 
 if (sandbox._isNativeAudioTarget({ sessionName: "hub-argon-1", scope: "/s" })) throw new Error("Unexpected retired Hub Argon match");
 if (sandbox._isNativeAudioTarget({ sessionName: "hub-sol-1", scope: "/s" })) throw new Error("Unexpected Hub Sol match");
 if (sandbox._isNativeAudioTarget({ sessionName: "codex-1", scope: "/s" })) throw new Error("Unexpected non-Gemini match");
+for (const model of ["hubhelium", "hub-gemini-4-helium", "Hub: Gemini 4 Helium", "agy-helium", "agy-helium-low",
+                     "antigravity/gemini-helium-medium", "hubhelium-xhigh", "agy-helium-xhigh", "antigravity/gemini-helium-xhigh"]) {
+  sandbox.currentSessions.push({ name: model, scope: "/s", model });
+  const result = sandbox._isNativeAudioTarget({ sessionName: model, scope: "/s" });
+  if (result !== !model.endsWith("-xhigh")) throw new Error("Unexpected native audio decision for " + model);
+}
 
 (async () => {
   await sandbox._voiceRestoreDraft();

@@ -21,6 +21,7 @@ const _MODEL_FAMILY_RULES = [
     ['grok', /grok/i],
     ['carbon', /carbon/i],
     ['hydrogen', /hydrogen/i],
+    ['helium', /helium/i],
     ['argon', /argon/i],
 ];
 // Каждый поставщик моделей обязан иметь токен --provider-<id> (tests/test_usage_analytics_frontend.py).

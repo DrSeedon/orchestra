@@ -15,6 +15,7 @@ _MODELS = {
     "hub-grok-4.7": "grok",
     "hub-gemini-4-neon": "antigravity",
     "hub-gemini-4-hydrogen": "antigravity",
+    "hub-gemini-4-helium": "antigravity",
     "hub-gemini-4-carbon": "antigravity",
     "hub-gemini-4-argon": "antigravity",
 }
@@ -46,13 +47,18 @@ def is_hub_direct_enabled(model_id: str) -> bool:
 
 
 def relay_underlying_model(model_id: str) -> str:
+    from app.models import HELIUM_FAMILY, HUB_HELIUM_MODEL
+
     if model_id not in _MODELS:
         return model_id
-    model = model_id.removeprefix("hub-")
+    model = HELIUM_FAMILY if model_id == HUB_HELIUM_MODEL else model_id.removeprefix("hub-")
     return model + "-high" if _MODELS[model_id] == "antigravity" else model
 
 
 def relay_effort(model_id: str, effort: str | None) -> str:
+    from app.models import validate_helium_effort
+
+    validate_helium_effort(model_id, effort)
     return effort or ("xhigh" if model_id == "hub-claude-opus-5-5" else "high")
 
 

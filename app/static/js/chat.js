@@ -952,8 +952,13 @@ function _isNativeAudioTarget(target = _voiceTarget) {
         model = (typeof document !== 'undefined' ? document.querySelector?.('#ai-model')?.textContent : '') || '';
     }
     const normalized = String(model || '').trim().toLowerCase();
+    if (/^antigravity\/gemini-(?:4-)?helium/.test(normalized)) {
+        return /^antigravity\/gemini-helium-(?:high|medium|low)$/.test(normalized);
+    }
     return (
         normalized.startsWith('antigravity/gemini-')
+        || /^agy-helium(?:-(?:high|medium|low))?$/.test(normalized)
+        || /^(?:hub-gemini-4-helium|hubhelium|hub:\s*gemini\s+4\s+helium)$/.test(normalized)
         || /^agy-(?:neon|hydrogen|argon|flash)\b/.test(normalized)
         || /^(?:hub-gemini-4-(?:neon|hydrogen)|hubneon|hubhydrogen)\b/.test(normalized)
         || /^hub:\s*gemini\s+4\s+(?:neon|hydrogen)\b/.test(normalized)

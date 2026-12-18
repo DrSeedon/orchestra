@@ -33,6 +33,7 @@ from app.events import AgentEvent
 from app.models import (
     ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec,
     require_persistent_worker,
+    HELIUM_EFFORTS, HELIUM_FAMILY, HUB_HELIUM_MODEL, validate_helium_effort,
 )
 from app.hub_client import HubClient, HubError, _last_assistant_text
 from app.usage_contract import AggregateUsage, TurnUsage, current_context
@@ -52,12 +53,14 @@ HUB_MODELS: dict[str, tuple[str, str]] = {
     "hub-gemini-4-neon": ("antigravity", "gemini-4-neon"),
     "hub-gemini-4-carbon": ("antigravity", "gemini-4-carbon"),
     "hub-gemini-4-hydrogen": ("antigravity", "gemini-4-hydrogen"),
+    HUB_HELIUM_MODEL: ("antigravity", HELIUM_FAMILY),
     "hub-grok-4.7": ("grok", "grok-4.7"),
 }
 # Live Antigravity ACP models whose family options are not yet in T3's static catalog.
 HUB_UNLISTED_EFFORT_OPTIONS: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {
     ("antigravity", "gemini-4-neon"): ("reasoningEffort", ("low", "medium", "high", "xhigh")),
     ("antigravity", "gemini-4-hydrogen"): ("reasoningEffort", ("low", "medium", "high", "xhigh")),
+    ("antigravity", HELIUM_FAMILY): ("reasoningEffort", HELIUM_EFFORTS),
 }
 TERMINAL = {"completed", "failed", "interrupted", "cancelled", "rolled_back"}
 WAIT_SLICE_MS = 4_000   # also the poll interval of the live activity feed
@@ -443,8 +446,9 @@ class HubBackend:
             raise ValueError(f"unknown hub model '{model}'")
         if effort == "persistent":
             require_persistent_worker(model, is_orchestrator=False, role=role)
+        validate_helium_effort(model, effort)
         self.model = model
-        self._effort = effort
+        self._effort = "high" if model == HUB_HELIUM_MODEL and effort is None else effort
         self._pipeline = pipeline
         self._role = role
         self._task_id = task_id
@@ -601,6 +605,7 @@ class HubBackend:
                                effort: str | None) -> dict:
         instance, hub_model = HUB_MODELS[model]
         selection = {"instanceId": instance, "model": hub_model}
+        validate_helium_effort(model, effort)
         if effort is None:
             return selection
         if self._effort_options is None:
@@ -610,6 +615,9 @@ class HubBackend:
             options = {}
             for provider in capabilities["providers"]:
                 for advertised in provider.get("models", []):
+                    # An explicitly listed Helium family must advertise its own effort selector.
+                    if (provider.get("providerInstanceId"), advertised.get("id")) == HUB_MODELS[HUB_HELIUM_MODEL]:
+                        options[HUB_MODELS[HUB_HELIUM_MODEL]] = ("reasoningEffort", ())
                     for option in advertised.get("options", []):
                         # Codex/Grok use reasoningEffort; Claude advertises effort.
                         if option.get("id") in ("reasoningEffort", "effort") and option.get("type") == "select":
@@ -677,6 +685,8 @@ class HubBackend:
             role = get_role(self._pipeline, self._role)
             if role is not None:
                 effort = resolve_effort(role.effort, model, "hub")
+        if model == HUB_HELIUM_MODEL and effort is None:
+            effort = "high"
         state = self._state
         mc = await self._client() if effort is not None or (state and state.thread_id) else None
         # Validation errors must propagate, not trigger the new-thread fallback.

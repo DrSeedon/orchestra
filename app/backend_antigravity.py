@@ -31,7 +31,11 @@ from app.antigravity_auth import (
 )
 from app.events import AgentEvent, InjectedMessage
 from app.mcp_proof import ACP_MCP_TOKEN_ENV
-from app.models import ANTIGRAVITY_NEON_RAW_MODELS, ANTIGRAVITY_NEON_TOKEN_PRICES
+from app.models import (
+    ANTIGRAVITY_CATALOG_PRICES,
+    ANTIGRAVITY_NEON_RAW_MODELS as ANTIGRAVITY_NEON_RAW_MODELS,
+    validate_helium_effort,
+)
 from app.usage_contract import (
     AggregateUsage, KnownContext, TurnUsage, UnknownContext, current_context,
 )
@@ -83,7 +87,7 @@ ANTIGRAVITY_CACHE_TTL_SEC = 3300.0
 # Hydrogen $1.50/$7.50, cached $0.075). Note: agy usage.output_tokens already includes
 # thinking_tokens, and usage.input_tokens excludes cache_read_tokens.
 ANTIGRAVITY_TOKEN_PRICES: dict[str, dict[str, float]] = {
-    **{raw: ANTIGRAVITY_NEON_TOKEN_PRICES for raw in ANTIGRAVITY_NEON_RAW_MODELS},
+    **ANTIGRAVITY_CATALOG_PRICES,
     "gemini-4-carbon-high": {"input": 2.0, "cached": 0.10, "output": 10.0},
     "gemini-4-carbon-medium": {"input": 2.0, "cached": 0.10, "output": 10.0},
     "gemini-4-carbon-low": {"input": 2.0, "cached": 0.10, "output": 10.0},
@@ -784,7 +788,7 @@ def normalize_isolated_antigravity_quota(raw: object) -> dict | None:
                 is_third_party = ("3p" in bid or "claude" in combined_hint or "anthropic" in combined_hint)
                 is_gemini_like = (
                     not is_third_party
-                    and any(tok in combined_hint for tok in ("gemini", "hydrogen", "neon", "flash", "pro"))
+                    and any(tok in combined_hint for tok in ("gemini", "hydrogen", "helium", "neon", "flash", "pro"))
                 )
                 slot, minutes = _isolated_agy_window_minutes(bucket.get("window"))
                 if slot is None or minutes is None:
@@ -1409,7 +1413,7 @@ class AntigravityBackend:
         self._account_id = None if self._relay_spec else isolated_account_for_model(raw_model)
         if self._relay_spec:
             self.model = relay_underlying_model(raw_model)
-            self.effort = getattr(context, "effort", None) or relay_effort(raw_model, None)
+            self.effort = relay_effort(raw_model, getattr(context, "effort", None))
         elif self._account_id:
             from app.models import account_underlying_model
 
@@ -1418,6 +1422,7 @@ class AntigravityBackend:
         else:
             self.model = raw_model.removeprefix("antigravity/")
             self.effort = getattr(context, "effort", None)
+        validate_helium_effort(self.model, self.effort)
         self.home = mux_home_for_session(context)
         self.cwd = context.cwd
         self.system_prompt = context.system_prompt

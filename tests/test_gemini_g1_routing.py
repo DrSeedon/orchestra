@@ -13,6 +13,7 @@ RAW={
  "gemini-4-neon-high","gemini-4-neon-medium","gemini-4-neon-low","gemini-pro-orchestrator-neon",
  "gemini-4-carbon-high","gemini-4-carbon-medium","gemini-4-carbon-low","gemini-pro-orchestrator",
  "gemini-4-hydrogen-high","gemini-4-hydrogen-medium","gemini-4-hydrogen-low",
+ "gemini-helium-high","gemini-helium-medium","gemini-helium-low",
  "gemini-4-argon-high","gemini-4-argon-medium","gemini-4-argon-low","gemini-pro-orchestrator-g1-pro","gemini-pro-orchestrator-argon",
  "gemini-3.8-flash-high","gemini-3.8-flash-medium","gemini-3.8-flash-low"}
 GEMINI_ALLOWED={"antigravity/"+raw for raw in RAW}
@@ -34,10 +35,10 @@ def catalog(tmp_path,monkeypatch):
     monkeypatch.setattr(db,"DB_PATH",tmp_path/"catalog.db");db.init_db()
     monkeypatch.setattr(models,"is_provider_disabled",lambda _:False)
 
-def test_default_agent_exception_is_exactly_the_owner_list(catalog):
+def test_default_agent_exception_is_exactly_the_owner_list():
     assert models.ANTIGRAVITY_G1_GEMINI_AGENT_MODELS==GEMINI_ALLOWED
     assert models.ANTIGRAVITY_G1_CLAUDE_AGENT_MODELS==CLAUDE_ALLOWED
-    assert models.ANTIGRAVITY_G1_AGENT_MODELS==ALLOWED and len(ALLOWED)==26
+    assert models.ANTIGRAVITY_G1_AGENT_MODELS==ALLOWED and len(ALLOWED)==29
     for mid in ("antigravity/"+raw for raw in models.ANTIGRAVITY_RAW_MODELS):
         assert models.get_model_spec(mid).default_agents is (mid in ALLOWED)
 

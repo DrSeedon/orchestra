@@ -65,6 +65,7 @@ TOOL_EXEC = Path("/run/orchestra-agy/tool-exec.sock")
 KILLSWITCH = Path("/run/orchestra-oauth-killswitch.ready")
 MODEL = re.compile(
     r"(?:gemini-4-(?:neon|hydrogen|carbon|argon)-(?:low|medium|high)"
+    r"|gemini-helium-(?:low|medium|high)"
     r"|gemini-3\.8-flash-(?:low|medium|high)"
     r"|gemini-pro-orchestrator(?:-neon|-g1-pro|-argon)?"
     r"|claude-(?:sonnet|opus)-5-5-(?:low|medium|high)"

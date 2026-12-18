@@ -1330,11 +1330,18 @@ async def request_prompt(owner, params, *, relay: bool, **kwargs):
 
 
 async def select_model(owner, sid, model, effort=None):
+    from app.models import ANTIGRAVITY_HELIUM_RAW_MODELS, HELIUM_FAMILY
+
     state = owner.model_states[sid]
     suffix = re.search(r"-(xhigh|high|medium|low)$", model)
     wanted = effort or (suffix.group(1) if suffix else None)
     base = re.sub(r"-(?:xhigh|high|medium|low)$", "", model)
     requested = base + "-" + wanted if wanted else model
+    if model.startswith((HELIUM_FAMILY, "gemini-4-helium")) and (
+        (model != HELIUM_FAMILY and model not in ANTIGRAVITY_HELIUM_RAW_MODELS)
+        or requested not in ANTIGRAVITY_HELIUM_RAW_MODELS
+    ):
+        raise AcpSessionError("Unsupported Helium model/effort variant")
     split = bool(state["config_id"] and base in state["available"] and base != requested and requested not in state["available"])
     if split:
         if state["current"] != base:

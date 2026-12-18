@@ -281,15 +281,18 @@ async def test_persisted_queued_delivery_recovery_fails_before_submit_and_keeps_
     pipeline.load_pipeline.cache_clear()
 
 
-def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(monkeypatch):
-    monkeypatch.setattr(models, '_load_model_flags', lambda: {})
+def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(tmp_path, monkeypatch):
+    from app import db
+
+    monkeypatch.setattr(db, 'DB_PATH', tmp_path / 'catalog.db')
+    db.init_db()
     enabled = {
         spec.id for spec in models.SELECTABLE_MODEL_SPECS
         if spec.runtime == 'hub' and models.get_model_flags(spec.id)['agents']
     }
     assert enabled == models.ALLOWED_HUB_WORKER_MODELS == {
         'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5',
-        'hub-gemini-4-neon', 'hub-gemini-4-hydrogen',
+        'hub-gemini-4-neon', 'hub-gemini-4-hydrogen', 'hub-gemini-4-helium',
         'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra', 'hub-gpt-6.3-astra',
         'hub-grok-4.7',
     }

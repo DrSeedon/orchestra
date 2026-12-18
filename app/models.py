@@ -82,6 +82,13 @@ RETIRED_SELECTABLE_MODEL_IDS = frozenset({
     "grok-4.5", "claude-opus-5[1m]", "claude-sonnet-5[1m]", "claude-opus-4-6",
 })
 
+# Helium's public Hub ID is versioned, but the ACP family is not.
+HUB_HELIUM_MODEL = "hub-gemini-4-helium"
+HELIUM_FAMILY = "gemini-helium"
+HELIUM_EFFORTS = ("low", "medium", "high")
+ANTIGRAVITY_HELIUM_RAW_MODELS = tuple(f"{HELIUM_FAMILY}-{level}" for level in HELIUM_EFFORTS)
+ANTIGRAVITY_HELIUM_TOKEN_PRICES = {"input": 1.5, "cached": 0.075, "output": 7.5}
+
 # THE single place a selectable model is declared. Everything below —
 # MODELS, CONTEXT_LIMITS, BACKENDS, MODEL_PROVIDERS, TOKEN_PRICES — is derived
 # from this list, so adding a model means adding exactly one ModelSpec here.
@@ -210,6 +217,13 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         input_modalities=(),
     ),
     ModelSpec(
+        id=HUB_HELIUM_MODEL, name="Hub: Gemini 4 Helium",
+        runtime="hub", provider="hub", context_length=1_000_000, default_agents=True,
+        price_input=ANTIGRAVITY_HELIUM_TOKEN_PRICES["input"],
+        price_output=ANTIGRAVITY_HELIUM_TOKEN_PRICES["output"],
+        input_modalities=(),
+    ),
+    ModelSpec(
         id="hub-grok-4.7", name="Hub: Grok 4.7",
         runtime="hub", provider="hub", default_agents=True,
     ),
@@ -271,12 +285,17 @@ ANTIGRAVITY_NEON_MODEL_IDS = frozenset("antigravity/" + raw for raw in ANTIGRAVI
 RETIRED_ANTIGRAVITY_XHIGH_IDS = frozenset({
     "gemini-4-neon-xhigh", "antigravity/gemini-4-neon-xhigh", "agy-neon-xhigh",
     "gemini-4-hydrogen-xhigh", "antigravity/gemini-4-hydrogen-xhigh", "agy-hydrogen-xhigh",
+    "gemini-helium-xhigh", "antigravity/gemini-helium-xhigh", "agy-helium-xhigh",
     "gemini-4-carbon-xhigh", "antigravity/gemini-4-carbon-xhigh",
     "gemini-4-argon-xhigh", "antigravity/gemini-4-argon-xhigh",
     "claude-opus-5-5-xhigh", "antigravity/claude-opus-5-5-xhigh",
     "claude-sonnet-5-5-xhigh", "antigravity/claude-sonnet-5-5-xhigh",
 })
 ANTIGRAVITY_NEON_TOKEN_PRICES = {"input": 3.0, "cached": 0.15, "output": 15.0}
+ANTIGRAVITY_CATALOG_PRICES = {
+    **dict.fromkeys(ANTIGRAVITY_NEON_RAW_MODELS, ANTIGRAVITY_NEON_TOKEN_PRICES),
+    **dict.fromkeys(ANTIGRAVITY_HELIUM_RAW_MODELS, ANTIGRAVITY_HELIUM_TOKEN_PRICES),
+}
 
 ANTIGRAVITY_G1_GEMINI_AGENT_MODELS = frozenset(
     "antigravity/" + raw for raw in (
@@ -285,6 +304,7 @@ ANTIGRAVITY_G1_GEMINI_AGENT_MODELS = frozenset(
         "gemini-pro-orchestrator",
         "gemini-4-hydrogen-high",
         "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+        *ANTIGRAVITY_HELIUM_RAW_MODELS,
         "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
         "gemini-pro-orchestrator-g1-pro", "gemini-pro-orchestrator-argon",
         "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
@@ -308,6 +328,7 @@ ANTIGRAVITY_RAW_MODELS = (
     *ANTIGRAVITY_NEON_RAW_MODELS,
     "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-carbon-low",
     "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+    *ANTIGRAVITY_HELIUM_RAW_MODELS,
     "gemini-4-argon-medium", "gemini-4-argon-high", "gemini-4-argon-low",
     "gemini-pro-orchestrator", "gemini-pro-orchestrator-g1-pro", "gemini-pro-orchestrator-argon",
     "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
@@ -330,6 +351,7 @@ ANTIGRAVITY_DISPLAY_NAMES = {
     "gemini-4-hydrogen-high": "Antigravity: Gemini 4 Hydrogen (High)",
     "gemini-4-hydrogen-medium": "Antigravity: Gemini 4 Hydrogen (Medium)",
     "gemini-4-hydrogen-low": "Antigravity: Gemini 4 Hydrogen (Low)",
+    **{f"{HELIUM_FAMILY}-{level}": f"Antigravity: Gemini Helium ({level.title()})" for level in HELIUM_EFFORTS},
     "gemini-4-argon-medium": "Antigravity: Gemini 4 Argon (Medium)",
     "gemini-4-argon-high": "Antigravity: Gemini 4 Argon (High)",
     "gemini-4-argon-low": "Antigravity: Gemini 4 Argon (Low)",
@@ -351,6 +373,7 @@ ANTIGRAVITY_DISPLAY_NAMES = {
 # and a too-small window compacted them several times earlier than needed.
 ANTIGRAVITY_CONTEXT_LENGTHS = {
     **dict.fromkeys(ANTIGRAVITY_NEON_RAW_MODELS, 1_000_000),
+    **dict.fromkeys(ANTIGRAVITY_HELIUM_RAW_MODELS, 1_000_000),
     "gemini-4-carbon-high": 1_000_000,
     "gemini-4-carbon-medium": 1_000_000,
     "gemini-4-carbon-low": 1_000_000,
@@ -379,8 +402,8 @@ SELECTABLE_MODEL_SPECS += tuple(
               name=ANTIGRAVITY_DISPLAY_NAMES.get(raw, f"Antigravity {raw}"),
               runtime="antigravity", provider="google-antigravity",
               context_length=ANTIGRAVITY_CONTEXT_LENGTHS.get(raw, 128_000),
-              price_input=ANTIGRAVITY_NEON_TOKEN_PRICES["input"] if raw in ANTIGRAVITY_NEON_RAW_MODELS else None,
-              price_output=ANTIGRAVITY_NEON_TOKEN_PRICES["output"] if raw in ANTIGRAVITY_NEON_RAW_MODELS else None,
+              price_input=ANTIGRAVITY_CATALOG_PRICES.get(raw, {}).get("input"),
+              price_output=ANTIGRAVITY_CATALOG_PRICES.get(raw, {}).get("output"),
               default_dashboard=raw in ANTIGRAVITY_DISPLAY_NAMES,
               default_agents=f"antigravity/{raw}" in ANTIGRAVITY_G1_AGENT_MODELS)
     for raw in ANTIGRAVITY_RAW_MODELS
@@ -440,6 +463,8 @@ ALIASES = {
     "agy-neon-orch": "antigravity/gemini-pro-orchestrator-neon",
     "agy-hydrogen": "antigravity/gemini-4-hydrogen-high",
     "agy-hydrogen-med": "antigravity/gemini-4-hydrogen-medium",
+    "agy-helium": "antigravity/gemini-helium-high",
+    **{f"agy-helium-{level}": f"antigravity/{HELIUM_FAMILY}-{level}" for level in HELIUM_EFFORTS},
     "fable": "claude-fable-5-1[1m]",
     "fable5": "claude-fable-5-1[1m]",
     "fable5.1": "claude-fable-5-1[1m]",
@@ -495,6 +520,7 @@ ALIASES = {
     "hubneon": "hub-gemini-4-neon",
     "hubcarbon": "hub-gemini-4-carbon",
     "hubhydrogen": "hub-gemini-4-hydrogen",
+    "hubhelium": HUB_HELIUM_MODEL,
     "hubgrok": "hub-grok-4.7",
     "savant": "opencode/subq-savant-1.4-free",
     "opencode-savant": "opencode/subq-savant-1.4-free",
@@ -1514,7 +1540,7 @@ NATIVE_CODEX_AGENT_MODELS = frozenset({
     "gpt-5.3-codex-spark",
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
-    HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL,
+    HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL, HUB_HELIUM_MODEL,
     HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_ASTRA62_MODEL, HUB_GROK_MODEL,
 })
 HUB_SPECIALIST_ROLE = "specialist"
@@ -2680,6 +2706,14 @@ def _ensure_model_not_retired(model: str) -> None:
         raise ValueError(f"model {model!r} is retired; Antigravity xhigh is disabled (use high or medium)")
 
 
+def validate_helium_effort(model: str, effort: str | None) -> None:
+    """Enforce the supported subset even if a peer advertises more levels."""
+    model = ALIASES.get(model, model)
+    if model == HUB_HELIUM_MODEL or model.removeprefix("antigravity/") in ANTIGRAVITY_HELIUM_RAW_MODELS:
+        if effort is not None and effort not in HELIUM_EFFORTS:
+            raise ValueError(f"model '{model}' does not support effort '{effort}'")
+
+
 def validate_model_reason(model: str, reason: str = "", **context) -> str:
     _ensure_model_not_retired(model)
     ensure_hub_worker_allowed(model, **context)
@@ -2709,7 +2743,7 @@ def require_persistent_worker(model: str, *, is_orchestrator: bool, role: str = 
         raise PersistentModeError("persistent effort is restricted to regular workers", 403)
 
 
-HUB_NATIVE_AUDIO_MODELS = frozenset({HUB_NEON_MODEL, HUB_HYDROGEN_MODEL})
+HUB_NATIVE_AUDIO_MODELS = frozenset({HUB_NEON_MODEL, HUB_HYDROGEN_MODEL, HUB_HELIUM_MODEL})
 # Verified with codex-cli 0.177.3 both locally and over the Hub relay.
 NATIVE_CODEX_AUDIO_MODELS = frozenset({"gpt-6.3-astra", HUB_ASTRA_MODEL})
 
@@ -2737,6 +2771,8 @@ def supports_native_audio_input(target: object) -> bool:
     if (spec is not None and spec.provider_account is not None and spec.runtime == "antigravity"
             and str(spec.underlying_model or "").startswith("gemini-")):
         return True
+    if resolved.startswith(("antigravity/gemini-helium", "antigravity/gemini-4-helium")):
+        return resolved.removeprefix("antigravity/") in ANTIGRAVITY_HELIUM_RAW_MODELS
     return (
         resolved.startswith("antigravity/gemini-")
         or resolved in HUB_NATIVE_AUDIO_MODELS
