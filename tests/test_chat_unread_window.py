@@ -17,6 +17,7 @@ SCOPE = "/example/unread"
 KEY = f"{SCOPE}\0alpha"
 LAST_PAGE = 2**31 - 1
 DIVIDER = "#chat > .chat-unread-divider"
+OLDER_ROUTE_HELD = "Older history route held"
 
 
 def test_unread_history_node():
@@ -114,6 +115,7 @@ def reader(dashboard_browser):
                 rows = [r for r in (data if agent == "alpha" else beta) if r["id"] < before][-limit:]
                 if agent == "alpha" and before != LAST_PAGE and controls["older"] == "hold":
                     held.append((route, rows))
+                    page.evaluate("message => console.debug(message)", OLDER_ROUTE_HELD)
                 elif agent == "alpha" and before != LAST_PAGE and controls["older"] == "fail":
                     route.fulfill(status=503, json={"error": "temporarily unavailable"})
                 elif agent == "alpha" and before == LAST_PAGE and controls["status"] == 304 and etag:
@@ -235,16 +237,19 @@ def test_switch_cancels_warm_expansion_and_retry_reopens_uncovered_receipt(reade
     page.evaluate("() => selectAgent('beta')")
     controls.update(status=status, older="hold")
     page.evaluate("key => { localStorage.setItem('orchestraChatReadReceipts', JSON.stringify({[key]: 25 * 11})); }", KEY)
-    page.evaluate("""() => {
-        const originalApi = api;
-        api = (path, opts) => {
-            if (path.includes('/alpha/logs') && !path.includes('before_id=2147483647')) window.olderSignal = opts.signal;
-            return originalApi(path, opts);
-        };
-        void selectAgent('alpha');
-    }""")
-    page.wait_for_function("() => window.olderSignal && !_chatSnapshotReady && !eventSource")
+    with page.expect_console_message(lambda message: message.text == OLDER_ROUTE_HELD):
+        page.evaluate("""() => {
+            const originalApi = api;
+            api = (path, opts) => {
+                if (path.includes('/alpha/logs') && !path.includes('before_id=2147483647')) {
+                    window.olderSignal ??= opts.signal;
+                }
+                return originalApi(path, opts);
+            };
+            void selectAgent('alpha');
+        }""")
     assert held
+    assert page.evaluate("() => window.olderSignal && !olderSignal.aborted && !_chatSnapshotReady && !eventSource")
     assert _alpha_requests(requests)[1] == (LAST_PAGE, 100, '"alpha"')
     page.evaluate("() => selectAgent('beta')")
     assert page.evaluate("olderSignal.aborted")
