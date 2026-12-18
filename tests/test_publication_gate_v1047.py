@@ -20,7 +20,6 @@ sys.path.insert(0, str(ROOT))
 from app import forbidden_strings as guard, publication_secrets as secrets
 from scripts import install_git_hooks as installer
 
-ARTIFACTS = ROOT / ".orchestra" / "tasks" / "V-1047"
 SCANNER = ROOT / "scripts" / "secret_scan.py"
 MODULES = ("publication_secrets.py", "forbidden_strings.py", "secret_mask.py", "runtime_history.py",
            "workspace.py", "private_folder.py", "sparse_worktree.py", "diff_budget.py")
@@ -28,8 +27,7 @@ MODULES = ("publication_secrets.py", "forbidden_strings.py", "secret_mask.py", "
 
 class GateTests(unittest.TestCase):
     def setUp(self):
-        ARTIFACTS.mkdir(parents=True, exist_ok=True)
-        temporary = tempfile.TemporaryDirectory(dir=ARTIFACTS, prefix="offline-")
+        temporary = tempfile.TemporaryDirectory(prefix="offline-")
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         environment = patch.dict(os.environ, {
@@ -492,9 +490,8 @@ class MutationTests(unittest.TestCase):
              '            raise HookInstallError(f"foreign hook preserved: {path}; chain it explicitly before retrying")',
              '            pass', "GateTests.test_installer_idempotent_and_preserves_foreign_hooks"),
         )
-        ARTIFACTS.mkdir(parents=True, exist_ok=True)
         for filename, original, replacement, test in mutations:
-            with self.subTest(check=test), tempfile.TemporaryDirectory(dir=ARTIFACTS, prefix="mutation-") as tmp:
+            with self.subTest(check=test), tempfile.TemporaryDirectory(prefix="mutation-") as tmp:
                 directory = Path(tmp)
                 for name in MODULES:
                     target = directory / "app" / name
