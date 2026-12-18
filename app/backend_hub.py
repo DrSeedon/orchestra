@@ -1505,7 +1505,7 @@ class HubBackend:
             state.uploaded = True
             state.save()
         elif fresh:
-            await asyncio.to_thread(hw.write_tar, root, sorted(plan.manifest), tar_path)
+            await asyncio.to_thread(hw.write_tar, root, sorted(plan.manifest), tar_path, plan=plan)
             await ssh.put(state.remote_dir, tar_path)
             state.manifest = dict(plan.manifest)
             state.uploaded = True
@@ -1518,7 +1518,7 @@ class HubBackend:
                 await asyncio.to_thread(hw.check_refresh, snapshot, state.manifest, plan,
                                         send, drop, state.input_manifest or {})
             if send:
-                await asyncio.to_thread(hw.write_tar, root, send, tar_path)
+                await asyncio.to_thread(hw.write_tar, root, send, tar_path, plan=plan)
                 await ssh.put(state.remote_dir, tar_path)
             await ssh.delete_files(state.remote_dir, drop)
             for rel in send:
@@ -1902,9 +1902,10 @@ class HubBackend:
             # broker crash. Immutable-input and conflict decisions still belong
             # to apply_changes, never to this journal.
             result.changed = sorted(set(result.changed) | {
-                rel for rel, digest in result.manifest.items() if before.get(rel) != digest})
+                rel for rel, digest in result.manifest.items()
+                if rel != result.mirror and before.get(rel) != digest})
             result.deleted = sorted(set(result.deleted) | (set(before) - set(result.manifest)
-                                    - set(state.input_manifest or {})))
+                                    - set(state.input_manifest or {}) - {result.mirror}))
             self._record_sync(state, result, before)
         if pending["phase"] == "commit":
             changed, deleted = pending["changed"], pending["deleted"]
@@ -2008,8 +2009,8 @@ class HubBackend:
         no_work = not (result.changed or result.deleted or result.conflicts
                        or result.rejected or result.outbox or result.manifest != before)
         state.manifest = result.manifest
-        state.hub_made = sorted((set(state.hub_made) | {r for r, d in result.manifest.items()
-                                                         if before.get(r) != d}) & set(result.manifest))
+        imported = {r for r, d in result.manifest.items() if before.get(r) != d}
+        state.hub_made = sorted(((set(state.hub_made) | imported) & set(result.manifest)) - {result.mirror})
         self._sync_changed_files += len(result.changed) + len(result.deleted)
         state.turns += 1
         who = self._bridge.identity() if self._bridge is not None else None

@@ -29,6 +29,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field, fields as dataclass_fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -298,6 +299,38 @@ def _uv_snapshot(scratch: Path) -> tuple[Path, str, str]:
         ) from None
 
 
+_INSTRUCTION_PEER = {"AGENTS.md": "CLAUDE.md", "CLAUDE.md": "AGENTS.md"}
+
+
+@dataclass(frozen=True)
+class _InstructionAlias:
+    name: str
+    source: str
+    link_id: tuple[int, int, int]
+    source_id: tuple[int, int, int]
+
+
+def _file_id(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def _instruction_alias(root: Path, candidates: Collection[str] | None) -> _InstructionAlias | None:
+    """Only direct root siblings independently included in the copy. Never resolve a link."""
+    if not candidates or not all(name in candidates for name in _INSTRUCTION_PEER):
+        return None
+    for name, source in _INSTRUCTION_PEER.items():
+        try:
+            link = (root / name).lstat()
+            if not stat.S_ISLNK(link.st_mode) or os.readlink(root / name) not in (source, "./" + source):
+                continue
+            target = (root / source).lstat()
+            if stat.S_ISREG(target.st_mode):
+                return _InstructionAlias(name, source, _file_id(link), _file_id(target))
+        except OSError:
+            continue
+    return None
+
+
 @dataclass
 class UploadPlan:
     manifest: dict[str, str] = field(default_factory=dict)   # rel path -> sha256
@@ -305,12 +338,15 @@ class UploadPlan:
     total_bytes: int = 0
     new_paths: list[str] = field(default_factory=list)       # owned paths that are not in HEAD at all
     materialized: list[str] = field(default_factory=list)    # owned paths pulled in from the sparse cone
+    alias: _InstructionAlias | None = None
+    sizes: dict[str, int] = field(default_factory=dict)
 
 
-def _git_files(root: Path) -> list[str] | None:
+def _git_files(root: Path, *paths: str) -> list[str] | None:
     try:
         out = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+             "--", *paths],
             capture_output=True, check=True, timeout=60,
         ).stdout
     except (OSError, subprocess.SubprocessError):
@@ -418,14 +454,23 @@ def plan_upload(root: Path, paths: list[str] | None = None,
     if prefixes:
         in_head, plan.new_paths, plan.materialized = prepare_scope(root, prefixes)
     candidates = _git_files(root)
+    alias = _instruction_alias(root, candidates)
     if candidates is None:
         candidates = _walk_files(root)
+    elif alias:
+        # Charge a second regular file only after its source passed every normal check.
+        candidates.remove(alias.name)
+        candidates.append(alias.name)
     over: dict[str, int] = {}          # bytes per top-level entry, filled once a limit is hit
     limit_hit = False
     for rel in candidates:
         if not _under(rel, prefixes):
             continue
-        full = root / rel
+        is_alias = alias is not None and rel == alias.name
+        if is_alias and alias.source not in plan.manifest:
+            plan.skipped.append((rel, "symlink"))
+            continue
+        full = root / (alias.source if is_alias else rel)
         try:
             info = full.lstat()
         except OSError:
@@ -446,15 +491,23 @@ def plan_upload(root: Path, paths: list[str] | None = None,
             limit_hit = True
             for done in plan.manifest:
                 top = done.split("/", 1)[0] if "/" in done else "(top-level files)"
-                over[top] = over.get(top, 0) + (root / done).stat().st_size
+                over[top] = over.get(top, 0) + plan.sizes[done]
         if limit_hit:
             top = rel.split("/", 1)[0] if "/" in rel else "(top-level files)"
             over[top] = over.get(top, 0) + info.st_size
             continue
-        if _file_has_secret(full, known):
-            plan.skipped.append((rel, "contains a credential"))
-            continue
-        plan.manifest[rel] = sha256_file(full)
+        if is_alias:
+            if _file_id(info) != alias.source_id or info.st_size != plan.sizes[alias.source]:
+                raise HubWorkspaceError(f"{rel}: instruction source changed during planning")
+            plan.alias = alias
+            plan.manifest[rel] = plan.manifest[alias.source]
+        else:
+            _, data = _read_upload(root, rel, info.st_size, alias)
+            if _bytes_has_secret(data, known):
+                plan.skipped.append((rel, "contains a credential"))
+                continue
+            plan.manifest[rel] = hashlib.sha256(data).hexdigest()
+        plan.sizes[rel] = info.st_size
         plan.total_bytes += info.st_size
     if limit_hit:
         biggest = ", ".join(f"{name} ({size // (1024 * 1024)} MiB)"
@@ -483,12 +536,40 @@ def _clean_rel(rel: str) -> str:
     return rel.removeprefix("./")
 
 
-def _file_has_secret(path: Path, known: list[str]) -> bool:
+def _read_upload(root: Path, rel: str, size: int | None,
+                 alias: _InstructionAlias | None) -> tuple[os.stat_result, bytes]:
+    """Open each component without following links and bound the read to the planned size."""
+    dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    path = Path(rel)
+    if not path.parts or path.is_absolute() or ".." in path.parts:
+        raise HubWorkspaceError(f"{rel}: invalid upload path")
     try:
-        data = path.read_bytes()
-    except OSError:
-        return False
-    return _bytes_has_secret(data, known)
+        parent = os.open(root, dirs)
+        try:
+            *parts, name = path.parts
+            for part in parts:
+                child = os.open(part, dirs, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        finally:
+            os.close(parent)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise HubWorkspaceError(f"{rel}: is no longer a regular file; upload stopped")
+            if alias and rel == alias.source and _file_id(info) != alias.source_id:
+                raise HubWorkspaceError(f"{rel}: instruction source changed before read")
+            if size is None:
+                size = info.st_size
+            data = handle.read(size + 1)
+            if info.st_size != size or len(data) != size:
+                raise HubWorkspaceError(f"{rel}: size changed during upload")
+            return info, data
+    except OSError as error:
+        raise HubWorkspaceError(
+            f"{rel}: cannot be read for upload ({error.strerror or error}); "
+            f"it changed after the upload was planned") from error
 
 
 def _bytes_has_secret(data: bytes, known: list[str]) -> bool:
@@ -497,7 +578,8 @@ def _bytes_has_secret(data: bytes, known: list[str]) -> bool:
     return secret_in_text(data.decode("utf-8", "ignore"), known) is not None
 
 
-def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = None) -> None:
+def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = None,
+              *, plan: UploadPlan | None = None) -> None:
     """Pack exactly the bytes that were checked for credentials.
 
     `plan_upload` scans a file, the upload happens later: a file rewritten in between
@@ -506,23 +588,18 @@ def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = 
     """
     assert_file_policy(rels)
     known = known_secret_values() if known is None else known
+    alias = plan.alias if plan else None
+    if alias and alias != _instruction_alias(root, _git_files(root, *_INSTRUCTION_PEER)):
+        raise HubWorkspaceError(f"{alias.name}: instruction alias changed after planning")
     with tarfile.open(out, "w") as archive:
         for rel in rels:
-            full = root / rel
-            try:
-                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            except OSError as error:
-                raise HubWorkspaceError(
-                    f"{rel}: cannot be read for upload ({error.strerror or error}); "
-                    f"it changed after the upload was planned") from error
-            with os.fdopen(fd, "rb") as handle:
-                st = os.fstat(handle.fileno())
-                if not stat.S_ISREG(st.st_mode):
-                    raise HubWorkspaceError(f"{rel}: is no longer a regular file; upload stopped")
-                data = handle.read()
+            source = alias.source if alias and rel == alias.name else rel
+            st, data = _read_upload(root, source, plan.sizes.get(rel) if plan else None, alias)
             if _bytes_has_secret(data, known):
                 raise HubWorkspaceError(
                     f"{rel}: contains a credential after the upload was planned; upload stopped")
+            if plan and hashlib.sha256(data).hexdigest() != plan.manifest.get(rel):
+                raise HubWorkspaceError(f"{rel}: changed after the upload was planned; upload stopped")
             info = tarfile.TarInfo(rel)
             info.size = len(data)
             info.mode = stat.S_IMODE(st.st_mode)
@@ -531,6 +608,8 @@ def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = 
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             archive.addfile(info, io.BytesIO(data))
+    if alias and alias != _instruction_alias(root, _git_files(root, *_INSTRUCTION_PEER)):
+        raise HubWorkspaceError(f"{alias.name}: instruction alias changed during upload")
 
 
 # ── transport (SSH) ──────────────────────────────────────────────────────────────────
@@ -985,6 +1064,7 @@ class SyncResult:
     rejected: list[tuple[str, str]] = field(default_factory=list)
     manifest: dict[str, str] = field(default_factory=dict)  # updated manifest after the sync
     outbox: bytes = b""     # the worker's outbox file (never imported as a file; the broker executes it)
+    mirror: str | None = None  # remote-only regular copy, never a local edit or deletion
 
 
 def _member_path(name: str) -> str | None:
@@ -1018,6 +1098,9 @@ def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
     inputs = inputs or {}
     input_parents = _parents(inputs)
     result = SyncResult(manifest=dict(manifest))
+    alias = _instruction_alias(root, manifest)
+    if alias:
+        result.mirror = alias.name
     seen: set[str] = set()
     # Name-blocked directories are omitted by the return packager. Their absence
     # is never evidence of an intentional deletion, including in legacy records.
@@ -1085,6 +1168,12 @@ def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
             if b"\0" not in data[:4096] and secret_in_text(data.decode("utf-8", "ignore"), known):
                 result.rejected.append((rel, "contains a credential"))
                 continue
+            if rel == result.mirror:
+                # Remember the actual remote bytes for the next guarded refresh.
+                # A subsequent independent edit must still trigger a WIP conflict.
+                result.manifest[rel] = digest
+                result.rejected.append((rel, "read-only instruction alias"))
+                continue
             if Path(rel).suffix.lower() in MEDIA_ARTIFACT_SUFFIXES:
                 ignored = _git_out(root, "check-ignore", "--quiet", "--", rel)
                 if ignored is not None and ignored.returncode == 0:
@@ -1143,6 +1232,10 @@ def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
         gone = []
     for rel in gone:
         target = root / rel
+        if rel == result.mirror:
+            result.manifest.pop(rel, None)
+            result.rejected.append((rel, "read-only instruction alias missing from snapshot"))
+            continue
         if not _contained(root, target) or target.is_symlink():
             continue
         destination = str(Path(os.path.realpath(target)).relative_to(root))
@@ -1569,7 +1662,7 @@ async def provision_from_base(ssh: HubSsh, root: Path, scope: str, plan: UploadP
         try:
             if send:
                 tar_path = scratch / "base.tar"
-                await asyncio.to_thread(write_tar, root, send, tar_path)
+                await asyncio.to_thread(write_tar, root, send, tar_path, plan=plan)
                 await ssh.put(base_dir, tar_path)
             else:
                 await ssh.run(f"mkdir -p -- {shlex.quote(base_dir)}")
