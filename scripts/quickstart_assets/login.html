@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Orchestra Demo</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230B57D0'/%3E%3Cpath d='M9 19v-6m7 10V9m7 10v-6' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/demo.css">
+  <script src="/demo.js" defer></script>
+</head>
+<body>
+  <main class="login-page">
+    <section class="panel login" aria-labelledby="login-title">
+      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span> Orchestra</div>
+      <h1 id="login-title">Start the local demo</h1>
+      <p>Follow two simulated workers from a failing test to a Git diff you can review.</p>
+      <form method="post" action="/login">
+        <label for="code">Temporary access code</label>
+        <p id="code-help">Copy the code from the terminal where you started the demo.</p>
+        <input id="code" name="code" type="password" required maxlength="64" autocomplete="off" aria-describedby="code-help">
+        <p id="login-error" class="error" role="alert" hidden>That code didn’t match. Use the code from the current demo run.</p>
+        <button type="submit" class="primary">Open dashboard</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

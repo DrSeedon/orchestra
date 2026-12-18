@@ -1429,7 +1429,8 @@
             var button = document.createElement('button');
             button.type = 'button';
             button.dataset.lang = code;
-            button.textContent = code.toUpperCase();
+            button.textContent = mount.hasAttribute('data-full-labels')
+                ? (code === 'ru' ? 'Русский' : 'English') : code.toUpperCase();
             button.title = code === 'ru' ? 'Русский язык интерфейса' : 'English interface';
             button.setAttribute('aria-pressed', code === lang ? 'true' : 'false');
             if (code === lang) button.className = 'is-active';

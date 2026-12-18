@@ -35,6 +35,18 @@
             margin-bottom: 8px;
             min-height: 20px;
         }
+        .login-card #lang-switch button {
+            padding: 4px 8px;
+            color: var(--ink);
+            font-size: 13px;
+        }
+        .login-card #lang-switch button.is-active {
+            color: white;
+        }
+        .login-card #lang-switch button:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+        }
         .login-card h1 {
             text-align: center;
             font-size: 28px;
@@ -84,7 +96,7 @@
 </head>
 <body>
     <div class="login-card">
-        <div class="lang-row"><span id="lang-switch"></span></div>
+        <div class="lang-row"><span id="lang-switch" role="group" aria-label="Language" data-full-labels></span></div>
         <h1>🎼 Orchestra</h1>
         <div class="subtitle" data-i18n>AI Agent Orchestrator</div>
         <form method="POST" action="/login">

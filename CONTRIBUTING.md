@@ -4,8 +4,9 @@
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/) — package manager
-- [Claude CLI](https://github.com/anthropics/claude-code) — installed and logged in (`claude --version`)
-- Node.js (optional — only for Codex CLI integration)
+- Git
+
+The local demo and test suite need no provider credentials. For live runtime configuration, see [Use Orchestra with your own project](README.md#use-orchestra-with-your-own-project).
 
 ## Setup
 
@@ -14,21 +15,14 @@ git clone https://github.com/DrSeedon/orchestra.git
 cd orchestra
 
 # Install dependencies
-uv sync
+uv sync --frozen --group dev
 
 # Install the secret gate (git hooks are not versioned — run this once per clone)
 uv run python scripts/install_git_hooks.py
 
-# Configure environment
-cp .env.example .env
-# Edit .env — set DASHBOARD_USER, DASHBOARD_PASSWORD, INTERNAL_TOKEN at minimum
-# Generate INTERNAL_TOKEN: openssl rand -hex 32
-
-# Run
-uv run uvicorn app.main:app --host 127.0.0.1 --port 8888
+# Run the isolated local demo
+python3 -I -B scripts/quickstart.py --demo
 ```
-
-Dashboard opens at http://localhost:8888.
 
 The hooks installed above (`pre-commit`, `pre-push`) refuse any commit or push carrying a
 value in a provider's key format. They live in the shared git dir, so one install covers

@@ -1,86 +1,50 @@
-<p align="center">
-  <img src="docs/banner.png" alt="Orchestra" width="100%">
-</p>
+# Orchestra
 
-<h1 align="center">Orchestra</h1>
-<h3 align="center">AI agent teams that think like managers, not state machines</h3>
+Run a team of coding agents on your own machine. Each worker changes a separate Git worktree. Follow a task from assignment to a tested diff, then decide what to merge.
 
-<p align="center">
-  <sub><b>English</b> · <a href="README.ru.md">Русский</a></sub>
-</p>
-
-<p align="center">
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#how-it-works">How It Works</a> ·
-  <a href="#what-orchestra-does-and-does-not-enforce">What It Enforces</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#a-team-at-work">A Team at Work</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/DrSeedon/orchestra/commits/main"><img src="https://img.shields.io/github/last-commit/DrSeedon/orchestra" alt="Last commit"></a>
-  <a href="https://github.com/DrSeedon/orchestra/stargazers"><img src="https://img.shields.io/github/stars/DrSeedon/orchestra?style=social" alt="Stars"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/DrSeedon/orchestra" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/python-3.12+-blue" alt="Python">
-</p>
-
----
-
-**Orchestra is a self-hosted platform for managing persistent AI agent teams.** You describe an outcome to a project orchestrator. It breaks the work into tasks, assigns workers, coordinates their progress, and brings code changes through review and merge checks. You stay in control of the goal and the approvals you choose to keep; the dashboard shows the work as it happens.
-
-Workers run in separate Git worktrees and persist across turns. They can exchange messages directly, keep a durable checklist, and continue after idle time or a service restart. Orchestra is intended for work that needs planning, handoffs, and verification—not just one answer from one model.
-
-<p align="center">
-  <img src="docs/dashboard-live.gif" alt="Live Orchestra dashboard: task, worker report, review, tests, merge and quota panels" width="100%">
-  <br>
-  <em>The dashboard follows a task from worker execution through review, checks, and merge.</em>
-</p>
-
-**🎬 Product tour, with sound:**
-
-https://github.com/user-attachments/assets/4e1cc784-9d47-4dd6-af51-d1f314b42506
-
-<p align="center">
-  <img src="docs/dashboard-real.png" alt="Orchestra dashboard with orchestrator chat, worker list, status and quota panels" width="100%">
-  <br>
-  <em>A dashboard view with an orchestrator and workers in separate Git branches; sample project data.</em>
-</p>
+[Русский](README.ru.md) · [How it works](#how-it-works) · [Product tour](#product-tour) · [Changelog](CHANGELOG.md)
 
 ## Quick Start
 
-**Requirements:** Python 3.12+, [uv](https://docs.astral.sh/uv/), Git, and credentials for a supported agent runtime or provider. Node.js is optional for some CLI integrations.
+Install Git and Python 3.12 or later, then run the demo from a terminal.
 
 ```bash
 git clone https://github.com/DrSeedon/orchestra.git
 cd orchestra
-cp .env.example .env
-uv sync
+python3 -I -B scripts/quickstart.py --demo
 ```
 
-Before starting, replace the placeholder dashboard password and internal token in `.env`, and configure the credentials for your chosen runtime or provider. Then run:
+Open the printed loopback URL and enter the temporary access code from the terminal. Run the regression test, apply the fix, and inspect the Git diff for the $50 free-shipping rule. The two workers are simulated. The test failure, passing rerun, and diff come from a real disposable Git repository.
+
+The Python command uses only the standard library. The running demo uses loopback only and needs no provider account or API key. Press Ctrl+C to stop it and remove its temporary repository.
+
+If you already use [uv](https://docs.astral.sh/uv/), the following also works. This path can download locked dependencies and update the project's virtual environment.
 
 ```bash
-uv run uvicorn app.main:app --host 127.0.0.1 --port 8888
+uv run --frozen --no-dev python scripts/quickstart.py --demo
 ```
 
-Open <http://localhost:8888>, create an orchestrator for a Git project, and describe the outcome you want. This command binds the dashboard to loopback; put it behind appropriate access controls before making it reachable from a network.
+### Use Orchestra with your own project
 
-### Offline install (Linux, no network at install time)
+Install uv and run as your regular user. Use a disposable Git project for your first task. Agents can read and modify files accessible to the Orchestra user. Git worktrees isolate repository changes, and Claude Code tool calls can be automatically approved subject to Orchestra’s hooks and tool restrictions. Real runtimes use your subscription limits or API balance.
 
-Build a Linux x86-64 / CPython 3.12 bundle on a connected build machine:
+1. Copy `.env.example` to `.env` for a new install. Set both `DASHBOARD_USER` and `DASHBOARD_PASSWORD`, then generate a separate random `INTERNAL_TOKEN` (for example with `openssl rand -hex 32`). Set `DEFAULT_MODEL=sonnet` to give the starter orchestrator a valid initial model. You can change its model in the dashboard before sending a task.
+2. Choose a runtime.
+   - **Claude Code subscription.** Install Claude Code CLI, sign in with your subscription as the user running Orchestra, and check `claude --version`. Select a Claude Code model for the orchestrator and its workers. Use Orchestra’s [subscription egress configuration](docs/provider-safety-checklist.md) where required. `ANTHROPIC_API_KEY` is a separate API billing route.
+   - **OpenRouter (Harness).** Set `OPENROUTER_API_KEY` in `.env` to your own OpenRouter key. After startup, refresh the dashboard’s Models catalog and choose an available OpenRouter route that supports tools and is enabled for both the orchestrator and its workers. Orchestra admits eligible `:free` routes and explicitly allowed paid routes. Paid calls draw from your OpenRouter balance.
+3. Start the dashboard on loopback.
 
-```bash
-scripts/build_offline_bundle.sh
-```
+   ```bash
+   uv run --frozen --no-dev uvicorn app.main:app --env-file .env --host 127.0.0.1 --port 8888
+   ```
 
-The archive contains the application and hash-pinned runtime wheels. On the target Linux machine, install Python 3.12 with `venv`, Git, and `openssl`, extract the archive, then run:
+4. Open <http://127.0.0.1:8888/login> and select **English** if needed. A fresh session database gets a starter Git project beside the database. You can also create an orchestrator for a different Git project by selecting its path on the server. Confirm the selected runtime works for the project’s orchestrator and worker roles before assigning a task. If a runtime reports missing credentials, check the CLI login or API key for the same user and restart after changing `.env`.
 
-```bash
-sudo ./deploy/install-offline.sh
-```
+For a first task, try **“Find an untested branch in a small function. Add a regression test, show the test output and diff, and stop before merging.”** Follow the worker in the dashboard and inspect its changes before you approve a merge.
 
-The installer creates a service account, virtual environment, and systemd service; it generates dashboard credentials if no `.env` exists and preserves existing `.env` and `data/`. Use `--dir`, `--user`, `--port`, or `--no-service` to customize installation. The bundle builder and [offline installer](deploy/install-offline.sh) are the source of truth for current behavior.
+## Product Tour
+
+[Watch the product tour with sound](https://github.com/user-attachments/assets/4e1cc784-9d47-4dd6-af51-d1f314b42506) · [See the task-to-merge walkthrough](docs/dashboard-live.gif) · [View the dashboard screenshot](docs/dashboard-real.png)
 
 ## How It Works
 
@@ -219,6 +183,22 @@ Optional Telegram bridge ◄──────► Orchestra service
 ```
 
 SQLite stores sessions, logs, task state, deliveries, background jobs, and usage snapshots. Git worktrees isolate worker changes; merge operations coordinate publication back to the target branch. The Telegram bridge and individual agent runtimes are optional integrations.
+
+## Offline deployment on Linux
+
+Build a Linux x86-64 / CPython 3.12 bundle on a connected build machine:
+
+```bash
+scripts/build_offline_bundle.sh
+```
+
+The archive contains the application and hash-pinned runtime wheels. On the target Linux machine, install Python 3.12 with `venv`, Git, and `openssl`, extract the archive, then run:
+
+```bash
+sudo ./deploy/install-offline.sh
+```
+
+The installer creates a service account, virtual environment, and systemd service; it generates dashboard credentials if no `.env` exists and preserves existing `.env` and `data/`. Use `--dir`, `--user`, `--port`, or `--no-service` to customize installation. The bundle builder and [offline installer](deploy/install-offline.sh) are the source of truth for current behavior.
 
 ## Telegram Bridge Setup
 

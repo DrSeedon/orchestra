@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Parcel Shop · Orchestra Demo</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230B57D0'/%3E%3Cpath d='M9 19v-6m7 10V9m7 10v-6' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/demo.css">
+  <script src="/demo.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="top-inner">
+      <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span> Orchestra</div>
+      <span class="local-label">Local demo</span>
+      <a class="top-link" href="#connect">Connect a real runtime</a>
+    </div>
+  </header>
+  <main class="shell" id="dashboard">
+    <div class="project">
+      <div>
+        <p class="context">Parcel Shop <span aria-hidden="true">/</span> <code>fix/free-shipping</code></p>
+        <h1>Fix the free-shipping threshold</h1>
+        <p class="lede">Orders of $50 or more should qualify for free shipping.</p>
+      </div>
+      <ol class="steps" aria-label="Task progress">
+        <li id="step-test"><span aria-hidden="true">1</span> Failing test</li>
+        <li id="step-fix"><span aria-hidden="true">2</span> Fix</li>
+        <li id="step-review"><span aria-hidden="true">3</span> Review</li>
+      </ol>
+    </div>
+    <div class="layout">
+      <aside class="panel team" aria-labelledby="team-title">
+        <h2 id="team-title">Team</h2>
+        <p class="simulation">Worker activity is simulated. Tests and Git run locally.</p>
+        <ol class="workers">
+          <li>
+            <span class="avatar" aria-hidden="true">O</span>
+            <div><h3>Orchestrator</h3><p>Assign a regression test and a fix.</p></div>
+          </li>
+          <li>
+            <span class="avatar test-avatar" aria-hidden="true">T</span>
+            <div><h3>Test worker</h3><p id="test-worker">Ready to test the $50 boundary.</p></div>
+          </li>
+          <li>
+            <span class="avatar fix-avatar" aria-hidden="true">F</span>
+            <div><h3>Fix worker</h3><p id="fix-worker">Waiting for the failing test.</p></div>
+          </li>
+        </ol>
+      </aside>
+      <div class="work">
+        <section class="panel activity" aria-labelledby="activity-title">
+          <div class="activity-head">
+            <div>
+              <h2 id="activity-title" tabindex="-1">Regression test</h2>
+              <p id="step-copy">Add a test for an order of exactly $50 and run the test suite.</p>
+            </div>
+            <button type="button" class="primary" id="action" disabled>Run regression test</button>
+          </div>
+          <p id="error" class="error" role="alert" hidden></p>
+          <p id="result" class="result" role="status">Loading project…</p>
+          <details id="red-report" hidden>
+            <summary>Failing test output</summary>
+            <pre id="red" tabindex="0" aria-label="Failing test output"></pre>
+          </details>
+          <details id="green-report" hidden>
+            <summary>Passing test output</summary>
+            <pre id="green" tabindex="0" aria-label="Passing test output"></pre>
+          </details>
+        </section>
+        <section class="panel review" id="review" aria-labelledby="review-title">
+          <div class="review-head">
+            <h2 id="review-title" tabindex="-1">Git diff</h2>
+            <code>git diff HEAD</code>
+          </div>
+          <p class="empty" id="diff-empty">The patch and regression test will appear here after the fix.</p>
+          <pre id="diff" tabindex="0" aria-label="Git diff" hidden></pre>
+        </section>
+      </div>
+    </div>
+    <details class="connect" id="connect">
+      <summary>Connect a real runtime</summary>
+      <p>Stop this demo with Ctrl+C. Then follow <strong>Use Orchestra with your own project</strong> in the repository README to connect Claude Code or OpenRouter (Harness) and choose a Git project.</p>
+    </details>
+  </main>
+</body>
+</html>
