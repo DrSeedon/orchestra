@@ -31,10 +31,7 @@ def decision(seconds=3600, reset_at=None):
 
 class DeliveryVisibility(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        # Keep all test artifacts inside the task's sandbox, including SQLite WAL.
-        root = Path(".orchestra/tasks/V-1036")
-        root.mkdir(parents=True, exist_ok=True)
-        self.tmp = tempfile.TemporaryDirectory(dir=root)
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.patchers = []
         self.use(patch.object(db, "DB_PATH", Path(self.tmp.name) / "test.db"))
