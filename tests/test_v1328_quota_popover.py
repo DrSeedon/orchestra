@@ -21,8 +21,8 @@ POOLS = (
 )
 
 
-def _mock_usage(page):
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+def _mock_usage(page, *, now=None, configure=None):
+    now = now or datetime.now(timezone.utc).replace(second=0, microsecond=0)
     payload = _payload(generated_at=now.isoformat(), rule_history=[])
     rule = payload["rule"]
     rule.update(antigravity_default_hard_stop_pct=95,
@@ -148,6 +148,7 @@ def _mock_usage(page):
     rows.append({**carry, "ts": (now - timedelta(hours=81.5)).isoformat(), "sample_ts": carry_ts})
     rows.sort(key=lambda row: row["ts"])
     responses = {"/api/usage": usage, "/api/usage/quota-map": payload}
+    profile_rows = configure(usage, now, rows) if configure else None
 
     def serve_usage(route):
         request = urlsplit(route.request.url)
@@ -155,8 +156,11 @@ def _mock_usage(page):
         if path == "/api/usage/history":
             hours = int(parse_qs(request.query).get("hours", ["24"])[0])
             cutoff = (now - timedelta(hours=hours)).isoformat()
-            route.fulfill(json={"step_minutes": 15, "oldest_ts": rows[0]["ts"],
-                                "rows": [row for row in rows if row["ts"] >= cutoff]})
+            history = {"step_minutes": 15, "oldest_ts": rows[0]["ts"],
+                       "rows": [row for row in rows if row["ts"] >= cutoff]}
+            if profile_rows is not None:
+                history["profile_rows"] = [row for row in profile_rows if row["ts"] >= cutoff]
+            route.fulfill(json=history)
         elif path in responses:
             route.fulfill(json=responses[path])
         else:

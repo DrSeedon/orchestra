@@ -49,26 +49,21 @@ function _hasAntigravityUsage() {
             || Object.prototype.hasOwnProperty.call(_usageData, 'antigravity_5h'));
 }
 function _formatShortCountdown(isoStr) {
-    const raw = _resetCountdown(isoStr);
-    if (!raw) return '';
+    const remaining = new Date(isoStr).getTime() - Date.now();
+    return remaining > 0 ? _formatShortDuration(remaining / 1000) : '';
+}
+
+function _formatShortDuration(seconds) {
+    if (!Number.isFinite(seconds)) return '';
+    const minutes = Math.max(0, Math.floor(seconds / 60));
+    const days = Math.floor(minutes / 1440);
+    const hours = Math.floor(minutes / 60) % 24;
+    const mins = minutes % 60;
     const isRu = typeof orchLocale === 'function' && String(orchLocale()).startsWith('ru');
-    const dUnit = isRu ? 'д' : 'd';
-    const hUnit = isRu ? 'ч' : 'h';
-    const mUnit = isRu ? 'м' : 'm';
-    const dMatch = raw.match(/(\d+)d/);
-    const hMatch = raw.match(/(\d+)h/);
-    const mMatch = raw.match(/(\d+)m/);
-    if (dMatch) {
-        const d = Number(dMatch[1]);
-        const h = hMatch ? Number(hMatch[1]) : 0;
-        return h > 0 ? `${d}${dUnit} ${h}${hUnit}` : `${d}${dUnit}`;
-    }
-    if (hMatch) {
-        const h = Number(hMatch[1]);
-        const m = mMatch ? Number(mMatch[1]) : 0;
-        return m > 0 ? `${h}${hUnit} ${m}${mUnit}` : `${h}${hUnit}`;
-    }
-    return mMatch ? `${Number(mMatch[1])}${mUnit}` : raw;
+    const [d, h, m] = isRu ? ['д', 'ч', 'м'] : ['d', 'h', 'm'];
+    if (days) return `${days}${d}${hours ? ` ${hours}${h}` : ''}`;
+    if (hours) return `${hours}${h}${mins ? ` ${mins}${m}` : ''}`;
+    return `${mins}${m}`;
 }
 
 function _antigravityGateLabel(key) {
@@ -94,48 +89,41 @@ function _antigravityReset(sample) {
         : '';
 }
 
-function _antigravityCompactWindow(key, period, sample) {
-    const gate = _usageData?.antigravity_gate?.[key];
-    const windowMs = period === '5h' ? 5 * 3600000 : 7 * 86400000;
-    const normNum = sample.resets_at ? _resetPctNum(sample.resets_at, windowMs) : null;
-    const normPct = normNum != null ? Math.round(normNum) : null;
-    const utilPct = Math.round(Number(sample.utilization) || 0);
-    const shortReset = _formatShortCountdown(sample.resets_at);
-    const isBlocked = gate?.state === 'blocked';
-    const barColor = isBlocked ? '#f87171' : _usageColor(sample.utilization, normNum);
-    const showNorm = period === '7d' && (utilPct > 5 || isBlocked) && normPct != null;
-    const normHtml = showNorm
-        ? `<span class="usage-norm">(${T('norm {pct}%', {pct: normPct})})</span>`
-        : '';
-    const resetHtml = shortReset
-        ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-agy-reset">${shortReset}</span>`
-        : '';
-    const stopHtml = isBlocked
-        ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-workers-stop" data-agy-stop="true">${T('workers paused')}</span>`
-        : '';
-
-    const tipParts = [];
-    if (isBlocked) {
-        tipParts.push(T('Over weekly pace ({util}% vs norm {norm}%). Ordinary workers wait for pace to cool down; orchestrators & Kesha work normally.', {
-            util: utilPct,
-            norm: normPct != null ? normPct : '—',
-        }));
-    } else if (normPct != null) {
-        tipParts.push(`${period}: ${utilPct}% (${T('norm {pct}%', {pct: normPct})})`);
-    }
-    if (shortReset) tipParts.push(`${T('Reset in')}: ${shortReset}`);
-    return `<span class="usage-agy-win" data-agy-window="${key}" title="${escHtml(tipParts.join(' · '))}">`
-        + `<span class="usage-win-label">${period}</span>`
-        + `${_miniBar(sample.utilization, barColor, 0, 44)}${normHtml}${resetHtml}${stopHtml}</span>`;
+function _usageCompactWindow(sample, period, options = {}) {
+    const {agyKey, blocked, showPrefix = true, showNorm = true, lock, detail = '', legacy} = options;
+    const normNum = _resetPctNum(sample.resets_at, sample.window_minutes * 60000);
+    const normPct = normNum == null ? null : Math.round(normNum);
+    const utilPct = Math.round(sample.utilization);
+    const reset = legacy ? _resetCountdown(sample.resets_at) : _formatShortCountdown(sample.resets_at);
+    const barColor = blocked ? '#f87171' : _usageColor(sample.utilization, normNum);
+    const norm = legacy ? `${_resetPctText(normNum)}%` : T('norm {pct}%', {pct: normPct});
+    const normHtml = showNorm && normPct != null ? `<span class="usage-norm">(${norm})</span>` : '';
+    const sep = '<span class="usage-agy-sep" aria-hidden="true">·</span>';
+    const prefix = showPrefix ? `<span class="usage-win-label">${legacy ? T(period) : period}</span>` : '';
+    const resetHtml = reset ? `${legacy ? '' : sep}<span class="${agyKey ? 'usage-agy-reset' : 'usage-reset-time'}">${reset}</span>` : '';
+    const stopHtml = blocked
+        ? `${sep}<span class="usage-workers-stop" ${agyKey ? 'data-agy-stop' : 'data-quota-blocked'}="true">${T('workers paused')}</span>` : '';
+    const pace = blocked
+        ? T('Over weekly pace ({util}% vs norm {norm}%). Ordinary workers wait for pace to cool down; orchestrators & Kesha work normally.', {
+            util: utilPct, norm: normPct ?? '—',
+        })
+        : `${period}: ${utilPct}%${normPct == null ? '' : ` (${T('norm {pct}%', {pct: normPct})})`}`;
+    const tip = reset ? `${pace} · ${T('Reset in')}: ${reset}` : pace;
+    const attrs = agyKey ? `class="usage-agy-win" data-agy-window="${agyKey}"` : 'class="usage-win-item"';
+    return `<span ${attrs} title="${_usageAttribute(tip)}">${prefix}`
+        + _miniBar(sample.utilization, barColor, lock?.locked || 0, agyKey ? 44 : 56)
+        + (lock ? _weekLockLabel(lock) : '') + normHtml + resetHtml + stopHtml + detail + '</span>';
 }
 
-function _antigravityCompactBucket(bucket) {
-    const w5h = bucket.windows.find(w => w.period === '5h');
-    const w7d = bucket.windows.find(w => w.period === '7d');
-    const chunks = [];
-    if (w5h?.sample) chunks.push(_antigravityCompactWindow(w5h.key, '5h', w5h.sample));
-    if (w7d?.sample) chunks.push(_antigravityCompactWindow(w7d.key, '7d', w7d.sample));
-    else if (w5h?.sample) {
+function _antigravityCompactBucket(bucket, primary = false) {
+    const chunks = bucket.windows.flatMap(({key, period, sample}) => {
+        if (!sample) return [];
+        const blocked = primary && _usageData?.antigravity_gate?.[key]?.state === 'blocked';
+        const showNorm = (period === '7d' && (Math.round(sample.utilization) > 5 || blocked)) || !primary;
+        return [_usageCompactWindow(sample, period, {agyKey: key, blocked, showNorm})];
+    });
+    const [w5h, w7d] = bucket.windows;
+    if (w5h.sample && !w7d.sample) {
         chunks.push(`<span class="usage-agy-win" data-agy-window="${w7d.key}"><span class="usage-win-label">7d</span><span class="usage-no-data">${T('no data')}</span></span>`);
     }
     const body = chunks.length
@@ -172,7 +160,7 @@ function _usageColor(usagePct, resetPct) {
 function _resetCountdown(isoStr) {
     if (!isoStr) return '';
     const ms = new Date(isoStr) - Date.now();
-    if (ms <= 0) return '';
+    if (!Number.isFinite(ms) || ms <= 0) return '';
     const h = Math.floor(ms / 3600000); const m = Math.floor((ms % 3600000) / 60000);
     if (h >= 24) { const d = Math.floor(h / 24); return `${d}d ${h % 24}h ${m}m`; }
     return `${h}h ${m}m`;
@@ -192,6 +180,7 @@ function _krskReset(isoStr) {
 function _resetPctNum(isoStr, windowMs) {
     if (!isoStr) return null;
     const remaining = new Date(isoStr) - Date.now();
+    if (!Number.isFinite(remaining) || !(windowMs > 0)) return null;
     const elapsed = windowMs - remaining;
     return Math.max(0, Math.min(100, elapsed / windowMs * 100));
 }
@@ -378,25 +367,78 @@ function _usageProviderAccent(providerId) {
     return providerColorVar(meta.provider);
 }
 
-function _isolatedClaudeLabel(data) {
-    const profile = data?.isolated_claude;
-    const badge = profile?.badge;
-    if (badge) return /^claude /i.test(badge) ? badge : `Claude ${badge}`;
-    return profile?.display_name || data?.isolated_claude_label || 'Claude Team';
+const _USAGE_PROFILE_FAMILIES = ['claude', 'codex', 'antigravity'];
+
+function _usageQuotaProfiles(data) {
+    if (Array.isArray(data?.quota_profiles)) {
+        const usedFamilies = new Set();
+        return data.quota_profiles.filter(profile =>
+            _USAGE_PROFILE_FAMILIES.includes(profile?.provider)
+            && typeof profile.profile_id === 'string' && profile.profile_id
+            && typeof profile.history_provider === 'string' && profile.history_provider
+        ).map(profile => {
+            const family = profile.provider;
+            const base = `isolated-${family}`;
+            const id = usedFamilies.has(family) ? `${base}:${profile.profile_id}` : base;
+            usedFamilies.add(family);
+            return {
+                id, family, profileId: profile.profile_id, historyProvider: profile.history_provider,
+                label: profile.label || _PROVIDER_META[base].title, data: profile.data, error: profile.error,
+                stale: Boolean(profile.data?.stale || (data === _usageData && _usageError)),
+            };
+        });
+    }
+    return _USAGE_PROFILE_FAMILIES.flatMap(family => {
+        const historyProvider = `isolated_${family}`;
+        const payload = data?.[historyProvider];
+        if (!payload && !data?.[`${historyProvider}_configured`]) return [];
+        const id = `isolated-${family}`;
+        const title = _PROVIDER_META[id].title;
+        const name = title.split(' ')[0];
+        const badge = payload?.badge;
+        const label = badge
+            ? (badge.toLowerCase().startsWith(`${name.toLowerCase()} `) ? badge : `${name} ${badge}`)
+            : payload?.display_name || data?.[`${historyProvider}_label`] || title;
+        return [{id, family, historyProvider, label, data: payload, error: data?.[`${historyProvider}_error`]}];
+    });
 }
 
-function _isolatedCodexLabel(data) {
-    const profile = data?.isolated_codex;
-    const badge = profile?.badge;
-    if (badge) return /^codex /i.test(badge) ? badge : `Codex ${badge}`;
-    return profile?.display_name || data?.isolated_codex_label || 'Codex Team';
+function _usageProfileObservation(row, profile) {
+    const providers = row?.providers;
+    const observation = providers?.[profile.historyProvider];
+    if (observation?.profile_id === profile.profileId) return observation;
+    if (!profile.profileId) return observation;
+    // In-flight history can still use the previous first-account alias.
+    const base = `isolated_${profile.family}`;
+    return Object.entries(providers || {}).find(([key, value]) =>
+        (key === base || key.startsWith(`${base}:`)) && value?.profile_id === profile.profileId)?.[1];
 }
 
-function _isolatedAntigravityLabel(data) {
-    const profile = data?.isolated_antigravity;
-    const badge = profile?.badge;
-    if (badge) return /^antigravity /i.test(badge) ? badge : `Antigravity ${badge}`;
-    return profile?.display_name || data?.isolated_antigravity_label || 'Antigravity Team';
+function _usageProfileWindow(data, key, minutes) {
+    const sample = data?.[key];
+    return Number.isFinite(sample?.utilization)
+        ? {...sample, id: key, window_minutes: Number(sample.window_minutes) || minutes} : null;
+}
+
+function _usageProfileAttributes(profile) {
+    return profile?.profileId
+        ? ` data-usage-profile-id="${_usageAttribute(profile.profileId)}" data-usage-family="${profile.family}"` : '';
+}
+
+function _usageAttribute(value) {
+    return _escHtml(String(value)).replaceAll('"', '&quot;');
+}
+
+function _usageAgyProfileBuckets(profile) {
+    return [
+        {id:'gemini-weekly', label:'Gemini', tone:'gemini', prefix:''},
+        {id:'3p-weekly', label:'Claude/3P', tone:'3p', prefix:'third_party_'},
+    ].map(bucket => ({
+        ...bucket,
+        windows: [['five_hour', '5h', 300], ['seven_day', '7d', 10080]].map(([key, period, minutes]) => ({
+            key: bucket.prefix + key, period, sample: _usageProfileWindow(profile.data, bucket.prefix + key, minutes),
+        })),
+    }));
 }
 
 function _usageProviderWindows(providerId, capacity) {
@@ -430,15 +472,13 @@ function _renderUsageBarShell(bar, groups) {
     const warnHtml = (_usageError && !Connection.ownsErrors())
         ? `<span style="color:var(--warn)" title="${T('Using cached data')}">⚠️</span>`
         : '';
-    // Gate chip sits right after the isolated profile (or last if hidden).
     const gateChip = window.QuotaPanel?.gateChipHtml?.() || '';
     const chipGroups = [...groups];
     if (gateChip) {
-        const isolatedIdx = chipGroups.map(g =>
-            String(g).includes('data-usage-compact-provider="isolated-claude"')
-            || String(g).includes('data-usage-compact-provider="isolated-codex"')
-            || String(g).includes('data-usage-compact-provider="isolated-antigravity"')
-        ).lastIndexOf(true);
+        const isolatedIdx = chipGroups.findLastIndex(group => group.includes('data-usage-family=')
+            || group.includes('data-usage-compact-provider="isolated-claude"')
+            || group.includes('data-usage-compact-provider="isolated-codex"')
+            || group.includes('data-usage-compact-provider="isolated-antigravity"'));
         chipGroups.splice(isolatedIdx >= 0 ? isolatedIdx + 1 : chipGroups.length, 0, gateChip);
     }
     bar.innerHTML = `<div class="usage-limits">${chipGroups.join('')}</div>`
@@ -474,510 +514,136 @@ function renderUsageBar() {
     bar.title = T('Click to refresh usage data');
 
     const a = _usageData.anthropic || {};
-    const isolated = _usageData.isolated_claude || null;
-    const isolatedCodex = _usageData.isolated_codex || null;
-    const isolatedAgy = _usageData.isolated_antigravity || null;
     const cx = _usageData.codex || {};
     const gx = _usageData.grok || null;
+    const profiles = _usageQuotaProfiles(_usageData);
     const groups = [];
 
-    const _renderCompactProvider = (provider) => {
-        const meta = _PROVIDER_META[provider.id];
-        const color = _usageProviderAccent(provider.id);
-        const title = T(provider.compactTitle || meta.compactTitle || meta.title);
-        const titleHtml = `<span class="usage-provider-title" style="color:${color}">`
-            + `<span class="usage-provider-dot" style="background:${color}" aria-hidden="true"></span>${title}</span>`;
-        if (!provider.windows.length) {
-            groups.push(
-                `<span class="usage-provider-group" data-usage-compact-provider="${provider.id}">`
-                + titleHtml
-                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
-                + '</span>',
-            );
-            return;
-        }
-        const providerParts = [];
-        for (const item of provider.windows) {
-            const window = item.window;
-            const windowMs = window.window_minutes * 60000;
-            const rpNum = _resetPctNum(window.resets_at, windowMs);
-            const c = _usageColor(window.utilization, rpNum);
-            const utilRounded = Math.round(Number(window.utilization) || 0);
-            if (provider.id === 'codex') {
-                const showPrefix = provider.windows.length > 1 || Number(window.window_minutes) === 300;
-                const prefixHtml = showPrefix
-                    ? `<span class="usage-win-label">${windowLabel(window.window_minutes)}</span>`
-                    : '';
-                const normPct = rpNum != null ? Math.round(rpNum) : null;
-                const normHtml = normPct != null && (utilRounded > 5 || showPrefix)
-                    ? `<span class="usage-norm">(${T('norm {pct}%', {pct: normPct})})</span>`
-                    : '';
-                const shortCd = _formatShortCountdown(window.resets_at);
-                const release = _quotaMapLaneRelease(window, provider.bucketId);
-                const isBlocked = release.status === 'opens_in' || release.status === 'at_reset';
-                const stopHtml = isBlocked
-                    ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-workers-stop" data-quota-blocked="true">${T('workers paused')}</span>`
-                    : '';
-                const tip = isBlocked
-                    ? T('Over weekly pace ({util}% vs norm {norm}%). Ordinary workers wait for pace to cool down; orchestrators & Kesha work normally.', {
-                        util: utilRounded, norm: normPct != null ? normPct : '—',
-                    })
-                    : (normPct != null ? T('Weekly pace OK ({util}% vs norm {norm}%).', {util: utilRounded, norm: normPct}) : '');
-                providerParts.push(
-                    `<span class="usage-win-item" title="${escHtml(tip)}">${prefixHtml}${_miniBar(window.utilization, isBlocked ? '#f87171' : c, 0, 56)}${normHtml}`
-                    + `${shortCd ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span class="usage-reset-time">${shortCd}</span>` : ''}${stopHtml}</span>`,
-                );
-                continue;
-            }
-            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(window.resets_at);
-            const release = _quotaMapLaneStatusText(window, provider.bucketId);
-            const headroom = _quotaMapLaneHeadroomText(window, provider.bucketId);
-            const label = windowLabel(window.window_minutes);
-            providerParts.push(
-                `<span class="usage-win-item"><span class="usage-win-label">${label}</span>${_miniBar(window.utilization, c, 0, 56)}${rp}`
-                + `${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}`
-                + `${headroom ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span data-quota-headroom="true">${headroom}</span>` : release ? `<span class="usage-agy-sep" aria-hidden="true">·</span>${release}` : ''}</span>`,
-            );
-        }
+    const renderGroup = (id, label, accent, parts, profile) => {
+        const status = profile?.data && profile.stale
+            ? ` <span class="usage-no-data" title="${_usageAttribute(profile.data.stale_reason || T('Using cached data'))}">${T('stale')}</span>` : '';
+        // Недоступное окно показывает «нет данных»; 0% означает полученное измерение.
+        const noData = profile ? T('no data') : _usageNoDataLabel();
         groups.push(
-            `<span class="usage-provider-group" data-usage-compact-provider="${provider.id}">`
-            + titleHtml
-            + `<span class="usage-provider-values">${providerParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
+            `<span class="usage-provider-group" data-usage-compact-provider="${_usageAttribute(id)}"${_usageProfileAttributes(profile)}>`
+            + `<span class="usage-provider-title" style="color:${accent}"><span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${escHtml(label)}${status}</span>`
+            + `<span class="usage-provider-values">${parts.length ? parts.join('<span class="usage-win-sep" aria-hidden="true"></span>') : `<span class="usage-no-data">${noData}</span>`}</span>`
             + '</span>',
         );
     };
+    const renderWindows = ({id, bucketId, windows, compactTitle, profile}) => {
+        const meta = _PROVIDER_META[id];
+        const canonical = Boolean(profile?.profileId);
+        const codex = id === 'codex';
+        const parts = windows.filter(({window}) => Number.isFinite(window.utilization)).map(({window, label}) => {
+            const release = bucketId ? _quotaMapLaneRelease(window, bucketId) : {};
+            const blocked = codex && (release.status === 'opens_in' || release.status === 'at_reset');
+            const showPrefix = !codex || windows.length > 1 || Number(window.window_minutes) === 300;
+            const canShowStatus = bucketId && !codex && (id !== 'claude' || window.window_minutes >= 1440);
+            const headroom = canShowStatus ? _quotaMapLaneHeadroomText(window, bucketId) : '';
+            const status = canShowStatus ? _quotaMapLaneStatusText(window, bucketId) : '';
+            const detail = headroom || status
+                ? `<span class="usage-agy-sep" aria-hidden="true">·</span>${headroom ? `<span data-quota-headroom="true">${headroom}</span>` : status}` : '';
+            const period = canonical || profile?.family === 'codex' ? windowLabel(window.window_minutes) : label;
+            return _usageCompactWindow(window, period, {
+                blocked, showPrefix, showNorm: !codex || Math.round(window.utilization) > 5 || showPrefix,
+                detail, lock: id === 'claude' && window.window_minutes === 300 ? _weekLockInfo() : null,
+                legacy: Boolean(profile && !canonical) || id === 'grok' || id === 'codex-spark',
+            });
+        });
+        renderGroup(profile?.id || id, profile?.label || T(compactTitle || meta.compactTitle || meta.title),
+            _usageProviderAccent(canonical ? profile.family : id), parts, profile);
+    };
 
-    // 1st: Antigravity (Gemini + visually distinct Claude/3P)
     if (_hasAntigravityUsage()) {
-        const parts = _antigravityUsageBuckets().map(_antigravityCompactBucket);
-        groups.push(
-            '<span class="usage-provider-group" data-usage-compact-provider="antigravity">'
-            + '<span class="usage-provider-title" style="color:var(--provider-google-antigravity)">'
-            + '<span class="usage-provider-dot" style="background:var(--provider-google-antigravity)" aria-hidden="true"></span>Antigravity</span>'
-            + `<span class="usage-provider-values">${parts.join('')}</span></span>`,
-        );
+        // Keep the two primary buckets together.
+        const buckets = _antigravityUsageBuckets().map(bucket => _antigravityCompactBucket(bucket, true)).join('');
+        renderGroup('antigravity', 'Antigravity', _usageProviderAccent('antigravity'), [buckets]);
     }
 
-    // 2nd: Codex (and Codex Spark when present)
     const codexProviders = [
         {id:'codex', bucketId:'codex', windows:_usageProviderWindows('codex', cx)},
         {id:'codex-spark', bucketId:'codex_spark', windows:_usageProviderWindows('codex', cx.spark), compactTitle:'Codex Spark'},
     ].filter(provider => !_isProviderDisabled('codex') && provider.windows.length);
-    for (const provider of codexProviders) _renderCompactProvider(provider);
+    for (const provider of codexProviders) renderWindows(provider);
 
-    // 3rd: isolated Claude profile
-    if (isolated || _usageData.isolated_claude_configured) {
-        const accent = _usageProviderAccent('isolated-claude');
-        const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
-            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${escHtml(_isolatedClaudeLabel(_usageData))}</span>`;
-        const isolatedParts = [];
-        const isolatedFh = isolated?.five_hour;
-        if (isolatedFh && typeof isolatedFh.utilization === 'number' && Number.isFinite(isolatedFh.utilization)) {
-            const rpNum = _resetPctNum(isolatedFh.resets_at, 5 * 3600000);
-            const c = _usageColor(isolatedFh.utilization, rpNum);
-            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(isolatedFh.resets_at);
-            isolatedParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('5h')}</span>${_miniBar(isolatedFh.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
-        }
-        const isolatedSd = isolated?.seven_day;
-        if (isolatedSd && typeof isolatedSd.utilization === 'number' && Number.isFinite(isolatedSd.utilization)) {
-            const rpNum = _resetPctNum(isolatedSd.resets_at, 7 * 86400000);
-            const c = _usageColor(isolatedSd.utilization, rpNum);
-            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(isolatedSd.resets_at);
-            isolatedParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('7d')}</span>${_miniBar(isolatedSd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
-        }
-        if (!isolatedParts.length) {
-            // V-1495: недоступные данные — явное «нет данных», не ноль: ноль
-            // читается как «квота свободна».
-            groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="isolated-claude">'
-                + titleHtml
-                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
-                + '</span>',
-            );
+    for (const profile of profiles) {
+        if (profile.family === 'antigravity' && profile.profileId) {
+            const buckets = _usageAgyProfileBuckets(profile).filter(bucket => bucket.windows.some(({sample}) => sample));
+            renderGroup(profile.id, profile.label, _usageProviderAccent('antigravity'),
+                buckets.length ? [buckets.map(bucket => _antigravityCompactBucket(bucket)).join('')] : [], profile);
         } else {
-            groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="isolated-claude">'
-                + titleHtml
-                + `<span class="usage-provider-values">${isolatedParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
-                + '</span>',
-            );
+            const id = `isolated-${profile.family}`;
+            renderWindows({id, profile, windows:_usageProviderWindows(id, profile.data)});
         }
     }
 
-    // 4th: isolated Codex profile
-    if (isolatedCodex || _usageData.isolated_codex_configured) {
-        const accent = _usageProviderAccent('isolated-codex');
-        const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
-            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${escHtml(_isolatedCodexLabel(_usageData))}</span>`;
-        const isolatedCodexParts = [];
-        const icFh = isolatedCodex?.five_hour;
-        if (icFh && typeof icFh.utilization === 'number' && Number.isFinite(icFh.utilization)) {
-            const fhMins = Number(icFh.window_minutes) || 300;
-            const rpNum = _resetPctNum(icFh.resets_at, fhMins * 60000);
-            const c = _usageColor(icFh.utilization, rpNum);
-            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(icFh.resets_at);
-            isolatedCodexParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T(windowLabel(fhMins))}</span>${_miniBar(icFh.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
-        }
-        const icSd = isolatedCodex?.seven_day;
-        if (icSd && typeof icSd.utilization === 'number' && Number.isFinite(icSd.utilization)) {
-            const sdMins = Number(icSd.window_minutes) || 10080;
-            const rpNum = _resetPctNum(icSd.resets_at, sdMins * 60000);
-            const c = _usageColor(icSd.utilization, rpNum);
-            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(icSd.resets_at);
-            isolatedCodexParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T(windowLabel(sdMins))}</span>${_miniBar(icSd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
-        }
-        if (!isolatedCodexParts.length) {
-            groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="isolated-codex">'
-                + titleHtml
-                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
-                + '</span>',
-            );
-        } else {
-            groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="isolated-codex">'
-                + titleHtml
-                + `<span class="usage-provider-values">${isolatedCodexParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
-                + '</span>',
-            );
-        }
-    }
-
-    // 5th: isolated Antigravity profile
-    if (isolatedAgy || _usageData.isolated_antigravity_configured) {
-        const accent = _usageProviderAccent('isolated-antigravity');
-        const titleHtml = `<span class="usage-provider-title" style="color:${accent}">`
-            + `<span class="usage-provider-dot" style="background:${accent}" aria-hidden="true"></span>${escHtml(_isolatedAntigravityLabel(_usageData))}</span>`;
-        const isolatedAgyParts = [];
-        for (const [win, defaultMins, fixedLabel] of [
-            [isolatedAgy?.five_hour, 300, null],
-            [isolatedAgy?.seven_day, 10080, null],
-            [isolatedAgy?.third_party_five_hour, 300, '3P 5h'],
-            [isolatedAgy?.third_party_seven_day, 10080, '3P 7d'],
-        ]) {
-            if (!win || typeof win.utilization !== 'number' || !Number.isFinite(win.utilization)) continue;
-            const mins = Number(win.window_minutes) || defaultMins;
-            const rpNum = _resetPctNum(win.resets_at, mins * 60000);
-            const c = _usageColor(win.utilization, rpNum);
-            const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-            const cd = _resetCountdown(win.resets_at);
-            const lbl = fixedLabel || T(windowLabel(mins));
-            isolatedAgyParts.push(`<span class="usage-win-item"><span class="usage-win-label">${lbl}</span>${_miniBar(win.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
-        }
-        if (!isolatedAgyParts.length) {
-            groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="isolated-antigravity">'
-                + titleHtml
-                + `<span class="usage-provider-values"><span class="usage-no-data">${_usageNoDataLabel()}</span></span>`
-                + '</span>',
-            );
-        } else {
-            groups.push(
-                '<span class="usage-provider-group" data-usage-compact-provider="isolated-antigravity">'
-                + titleHtml
-                + `<span class="usage-provider-values">${isolatedAgyParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
-                + '</span>',
-            );
-        }
-    }
-
-    // Secondary / optional providers (shown only when enabled)
-    const claudeParts = [];
-    const fh = a.five_hour;
-    if (fh) {
-        const rpNum = _resetPctNum(fh.resets_at, 5 * 3600000);
-        const c = _usageColor(fh.utilization, rpNum);
-        const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-        const cd = _resetCountdown(fh.resets_at);
-        const lock = _weekLockInfo();
-        claudeParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('5h')}</span>${_miniBar(fh.utilization, c, lock ? lock.locked : 0, 56)}${lock ? _weekLockLabel(lock) : ''}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}</span>`);
-    }
-    const sd = a.seven_day;
-    if (sd) {
-        const rpNum = _resetPctNum(sd.resets_at, 7 * 86400000);
-        const c = _usageColor(sd.utilization, rpNum);
-        const rp = rpNum != null ? `<span class="usage-norm">(${_resetPctText(rpNum)}%)</span>` : '';
-        const cd = _resetCountdown(sd.resets_at);
-        const release = _quotaMapLaneStatusText(sd, 'anthropic');
-        const headroom = _quotaMapLaneHeadroomText(sd, 'anthropic');
-        claudeParts.push(`<span class="usage-win-item"><span class="usage-win-label">${T('7d')}</span>${_miniBar(sd.utilization, c, 0, 56)}${rp}${cd ? `<span class="usage-reset-time">${cd}</span>` : ''}${headroom ? `<span class="usage-agy-sep" aria-hidden="true">·</span><span data-quota-headroom="true">${headroom}</span>` : release ? `<span class="usage-agy-sep" aria-hidden="true">·</span>${release}` : ''}</span>`);
-    }
-    if (!_isProviderDisabled('claude') && claudeParts.length) {
-        const claudeColor = _usageProviderAccent('claude');
-        groups.push(
-            '<span class="usage-provider-group" data-usage-compact-provider="claude">'
-            + `<span class="usage-provider-title" style="color:${claudeColor}"><span class="usage-provider-dot" style="background:${claudeColor}" aria-hidden="true"></span>Claude</span>`
-            + `<span class="usage-provider-values">${claudeParts.join('<span class="usage-win-sep" aria-hidden="true"></span>')}</span>`
-            + '</span>',
-        );
+    const claudeWindows = _usageProviderWindows('claude', a);
+    if (!_isProviderDisabled('claude') && claudeWindows.length) {
+        renderWindows({id:'claude', bucketId:'anthropic', windows:claudeWindows, compactTitle:'Claude'});
     }
 
     if (!_isProviderDisabled('grok')) {
-        _renderCompactProvider({id:'grok', bucketId:'grok', windows:_usageProviderWindows('grok', gx), showUnavailable:true});
+        renderWindows({id:'grok', bucketId:'grok', windows:_usageProviderWindows('grok', gx)});
     }
 
     _renderUsageBarShell(bar, groups);
 
     {
-        let tip = null, showTimer = null, hideTimer = null;
-        const hideTip = () => {
-            clearTimeout(showTimer);
-            clearTimeout(hideTimer);
-            if (tip) { tip.remove(); tip = null; }
-        };
-        let focusProvider = '';
-        const showTip = (anchor, delay = 200) => {
-            clearTimeout(hideTimer);
-            const anchorEl = anchor instanceof Element ? anchor : bar;
-            showTimer = setTimeout(async () => {
-                if (tip?.isConnected) return;
-                document.getElementById('usage-popover')?.remove();
-                const _a = _usageData?.anthropic || {};
-                const _isolated = _usageData?.isolated_claude || null;
-                const _isolatedCodex = _usageData?.isolated_codex || null;
-                const _isolatedAgy = _usageData?.isolated_antigravity || null;
-                const _c = _usageData?.codex || {};
-                const _g = _usageData?.grok || null;
-                const _o = _usageData?.orchestra || {};
-                const _row = (label, val, color) => `<div style="display:flex;justify-content:space-between"><span>${label}</span><span style="color:${color || '#cbd5e1'}">${val}</span></div>`;
-                const _windowBlock = (window, label, accent) => {
-                    const windowMs = window.window_minutes * 60000;
-                    const cd = _resetCountdown(window.resets_at);
-                    const pace = _paceIndicator(window.utilization, window.resets_at, windowMs);
-                    const eta = _etaToLimit(window.utilization, window.resets_at, windowMs);
-                    const rpNum = _resetPctNum(window.resets_at, windowMs);
-                    let html = `<div style="margin-bottom:9px"><div style="color:${accent};font-weight:600;margin-bottom:2px">${T('{label} window', {label})}</div>`;
-                    html += _row(T('Used'), `${_formatPercent(window.utilization)}%`, window.utilization >= 80 ? '#ef4444' : window.utilization >= 50 ? '#eab308' : '#22c55e');
-                    if (cd) html += _row(T('Reset in'), cd, '#64748b');
-                    // Weekly window lives in days — "in 3d 21h" doesn't read as a moment in time.
-                    if (window.window_minutes >= 1440) {
-                        const krsk = _krskReset(window.resets_at);
-                        if (krsk) html += _row(T('Reset (Krasnoyarsk)'), krsk, '#64748b');
-                    }
-                    if (rpNum != null) html += _row(T('Window progress'), `${_resetPctText(rpNum)}%`, '#64748b');
-                    html += _row(T('Deviation'), pace, null);
-                    if (eta) html += _row(T('Limit in'), eta, null);
-                    return html + '</div>';
-                };
-                let h = '';
-                const claudeMeta = _PROVIDER_META.claude;
-                let claudeHtml = '';
-                if (!_isProviderDisabled('claude')) {
-                    claudeHtml = '<section data-usage-provider="claude" style="min-width:0">';
-                    claudeHtml += `<div style="color:${_usageProviderAccent('claude')};font-weight:700;margin-bottom:7px">${T(claudeMeta.usageTitle)}</div>`;
-                    for (const item of _usageProviderWindows('claude', _a)) {
-                        claudeHtml += _windowBlock(item.window, T(item.label), claudeMeta.windowAccent);
-                    }
-                    claudeHtml += `<div data-usage-history="${claudeMeta.historyProviders.join(',')}"></div></section>`;
-                }
-
-                const codexMeta = _PROVIDER_META.codex;
-                const codexProviders = [
-                    {title:codexMeta.usageTitle, accent:_usageProviderAccent('codex'), windowAccent:codexMeta.windowAccent, windows:_usageProviderWindows('codex', _c).map(item => item.window)},
-                    {title:'⚡ GPT-5.3-Codex-Spark', accent:'var(--model-spark)', windowAccent:'var(--model-spark-soft)', windows:_usageProviderWindows('codex', _c.spark).map(item => item.window)},
-                ].filter(provider => provider.windows.length);
-                let codexHtml = '<section data-usage-provider="codex" style="min-width:0">';
-                for (const provider of codexProviders) {
-                    codexHtml += `<div data-codex-block="${provider.accent === 'var(--model-spark)' ? 'spark' : 'main'}" style="border-bottom:1px solid rgba(51,65,85,0.45);padding-bottom:4px;margin-bottom:7px">`;
-                    codexHtml += `<div style="color:${provider.accent};font-weight:700;margin-bottom:5px">${T(provider.title)}</div>`;
-                    for (const window of provider.windows) {
-                        codexHtml += _windowBlock(window, T(windowLabel(window.window_minutes)), provider.windowAccent);
-                    }
-                    codexHtml += '</div>';
-                }
-                codexHtml += `<div data-usage-history="${codexMeta.historyProviders.join(',')}"></div></section>`;
-
-                const grokMeta = _PROVIDER_META.grok;
-                const grokWindows = _usageProviderWindows('grok', _g);
-                let grokHtml = '<section data-usage-provider="grok" style="min-width:0">';
-                grokHtml += `<div style="color:${_usageProviderAccent('grok')};font-weight:700;margin-bottom:7px">${T(grokMeta.usageTitle)}</div>`;
-                if (grokWindows.length) {
-                    for (const item of grokWindows) {
-                        grokHtml += _windowBlock(item.window, T(windowLabel(item.window.window_minutes)), grokMeta.windowAccent);
-                    }
-                    grokHtml += `<div data-usage-history="${grokMeta.historyProviders.join(',')}"></div>`;
-                } else {
-                    grokHtml += `<div style="color:var(--ink-dim);font-style:italic">${T('Limit data unavailable')}</div>`;
-                }
-                grokHtml += '</section>';
-
-                let antigravityHtml = '';
-                if (_hasAntigravityUsage()) {
-                    antigravityHtml = '<section data-usage-provider="antigravity" style="min-width:0">'
-                        + '<div style="color:var(--provider-google-antigravity);font-weight:700;margin-bottom:7px">Antigravity</div>';
-                    for (const {id, label, provider, tone, windows} of _antigravityUsageBuckets()) {
-                        const bucketColor = `var(--quota-${provider.replaceAll('_', '-')})`;
-                        antigravityHtml += `<div class="usage-agy-details usage-agy-details-${tone}" data-antigravity-bucket="${id}"><b style="color:${bucketColor}">${label}</b>`;
-                        for (const {key, period, sample} of windows) {
-                            const reading = sample
-                                ? _windowBlock(sample, period, bucketColor)
-                                    + _antigravityReset(sample) + _antigravityGateLabel(key)
-                                : `<div>${period} · ${T('Данные лимита недоступны')}</div>`;
-                            antigravityHtml += `<div data-agy-window="${key}">${reading}</div>`;
-                        }
-                        antigravityHtml += `</div>`;
-                    }
-                    antigravityHtml += '<div data-usage-history="antigravity_gemini,antigravity_3p"></div></section>';
-                }
-
-                const isolatedMeta = _PROVIDER_META['isolated-claude'];
-                let isolatedHtml = '';
-                if (_isolated || _usageData?.isolated_claude_configured) {
-                    const isolatedWindows = _usageProviderWindows('isolated-claude', _isolated)
-                        .filter(item => typeof item.window?.utilization === 'number' && Number.isFinite(item.window.utilization));
-                    isolatedHtml = '<section data-usage-provider="isolated-claude" style="min-width:0">';
-                    isolatedHtml += `<div style="color:${_usageProviderAccent('isolated-claude')};font-weight:700;margin-bottom:7px">${escHtml(_isolatedClaudeLabel(_usageData))}</div>`;
-                    if (isolatedWindows.length) {
-                        for (const item of isolatedWindows) {
-                            isolatedHtml += _windowBlock(item.window, T(item.label), isolatedMeta.windowAccent);
-                        }
-                    } else {
-                        const errReason = _usageData?.isolated_claude_error;
-                        isolatedHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
-                    }
-                    isolatedHtml += `<div data-usage-history="${isolatedMeta.historyProviders.join(',')}"></div></section>`;
-                }
-
-                const isolatedCodexMeta = _PROVIDER_META['isolated-codex'];
-                let isolatedCodexHtml = '';
-                if (_isolatedCodex || _usageData?.isolated_codex_configured) {
-                    const isolatedCodexWindows = _usageProviderWindows('isolated-codex', _isolatedCodex)
-                        .filter(item => typeof item.window?.utilization === 'number' && Number.isFinite(item.window.utilization));
-                    isolatedCodexHtml = '<section data-usage-provider="isolated-codex" style="min-width:0">';
-                    isolatedCodexHtml += `<div style="color:${_usageProviderAccent('isolated-codex')};font-weight:700;margin-bottom:7px">${escHtml(_isolatedCodexLabel(_usageData))}</div>`;
-                    if (isolatedCodexWindows.length) {
-                        for (const item of isolatedCodexWindows) {
-                            isolatedCodexHtml += _windowBlock(item.window, T(item.label), isolatedCodexMeta.windowAccent);
-                        }
-                    } else {
-                        const errReason = _usageData?.isolated_codex_error;
-                        isolatedCodexHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
-                    }
-                    isolatedCodexHtml += `<div data-usage-history="${isolatedCodexMeta.historyProviders.join(',')}"></div></section>`;
-                }
-
-                const isolatedAgyMeta = _PROVIDER_META['isolated-antigravity'];
-                let isolatedAgyHtml = '';
-                if (_isolatedAgy || _usageData?.isolated_antigravity_configured) {
-                    const isolatedAgyWindows = _usageProviderWindows('isolated-antigravity', _isolatedAgy)
-                        .filter(item => typeof item.window?.utilization === 'number' && Number.isFinite(item.window.utilization));
-                    isolatedAgyHtml = '<section data-usage-provider="isolated-antigravity" style="min-width:0">';
-                    isolatedAgyHtml += `<div style="color:${_usageProviderAccent('isolated-antigravity')};font-weight:700;margin-bottom:7px">${escHtml(_isolatedAntigravityLabel(_usageData))}</div>`;
-                    if (isolatedAgyWindows.length) {
-                        for (const item of isolatedAgyWindows) {
-                            isolatedAgyHtml += _windowBlock(item.window, T(item.label), isolatedAgyMeta.windowAccent);
-                        }
-                    } else {
-                        const errReason = _usageData?.isolated_antigravity_error;
-                        isolatedAgyHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(errReason || T('Limit data unavailable'))}</div>`;
-                    }
-                    isolatedAgyHtml += `<div data-usage-history="${isolatedAgyMeta.historyProviders.join(',')}"></div></section>`;
-                }
-
-                const orMeta = _usageData?.openrouter || null;
-                let orHtml = '';
-                if (orMeta && !_isProviderDisabled('harness')) {
-                    orHtml = '<section data-usage-provider="openrouter" style="min-width:0">';
-                    orHtml += `<div style="color:var(--provider-openrouter);font-weight:700;margin-bottom:7px">${T('OpenRouter (free)')}</div>`;
-                    if (!orMeta.available) {
-                        orHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(orMeta.reason || T('Data unavailable'))}</div>`;
-                    } else {
-                        const d = orMeta.daily || {}, m = orMeta.minute || {};
-                        orHtml += _row(T('Daily'), `${d.count}/${d.limit}`, '#cbd5e1');
-                        orHtml += _row(T('Minute'), `${m.count}/${m.limit}`, '#cbd5e1');
-                        orHtml += _row(T('Count source'), T('local'), '#64748b');
-                        const rec = orMeta.reconciliation;
-                        if (rec) {
-                            orHtml += `<div style="margin-top:4px;color:var(--ink-muted)">${T('Yesterday ({day}): provider {provider}, local {local}, Δ {delta}', {day: escHtml(rec.day), provider: rec.provider_requests, local: rec.local_requests, delta: rec.delta})}</div>`;
-                            const bs = rec.local_by_status || {};
-                            const parts = Object.keys(bs).map(k => `${k}×${bs[k]}`).join(', ');
-                            if (parts) orHtml += `<div style="color:var(--ink-dim);font-size:10px">${T('Local attempts yesterday: {parts}', {parts: escHtml(parts)})}</div>`;
-                        }
-                    }
-                    orHtml += '</section>';
-                }
-
-                h += focusProvider
-                    ? '<div id="usage-sparkline-slot" class="usage-tip-grid usage-tip-single" style="display:block">'
-                    : '<div id="usage-sparkline-slot" class="usage-tip-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">';
-                const hubMeta = _PROVIDER_META.hub;
-                const hubHtml = '<section data-usage-provider="hub" style="min-width:0">'
-                    + `<div style="color:${_usageProviderAccent('hub')};font-weight:700;margin-bottom:7px">${T(hubMeta.usageTitle)}</div>`
-                    + `<div data-usage-hub-pool style="color:var(--ink-dim);font-style:italic">${T('Loading…')}</div></section>`;
-                h += antigravityHtml
-                    + (_isProviderDisabled('codex') ? '' : codexHtml)
-                    + isolatedHtml
-                    + isolatedCodexHtml
-                    + isolatedAgyHtml
-                    + orHtml
-                    + claudeHtml
-                    + (_isProviderDisabled('grok') ? '' : grokHtml)
-                    + (_isProviderDisabled('hub') ? '' : hubHtml) + '</div>';
-                if (typeof _o.total_cost_usd === 'number') {
-                    h += '<div style="border-top:1px solid rgba(51,65,85,0.5);padding-top:6px;margin-top:4px">';
-                    h += _row(T('💰 Cost'), `${MODEL_COST_CURRENCY}${_o.total_cost_usd.toLocaleString(orchLocale(), {minimumFractionDigits: 0, maximumFractionDigits: 0})}`, '#22c55e');
-                    if (typeof _usageData.voice_cost_usd === 'number') {
-                        h += `<div style="font-size:10px">${_row(T('🎤 Voice'), `${MODEL_COST_CURRENCY}${_usageData.voice_cost_usd.toLocaleString(orchLocale(), {minimumFractionDigits: 2, maximumFractionDigits: 2})}`, '#94a3b8')}</div>`;
-                    }
-                    // Subscription price comes from SUBSCRIPTION_COST (.env). Not set — no row:
-                    // hardcoded constant was already wrong, and among calculated numbers a fake
-                    // one is indistinguishable from real.
-                    if (_usageData.subscription_cost) {
-                        h += _row(T('Subscription'), escHtml(_usageData.subscription_cost), '#64748b');
-                    }
-                    h += '</div>';
-                }
-                if (typeof _o.agents_count === 'number') {
-                    h += `<div style="border-top:1px solid rgba(51,65,85,0.5);padding-top:6px;margin-top:4px">📈 ${T('Agents')}: <span style="color:var(--ink-body)">${_o.agents_count}</span></div>`;
-                }
-                tip = document.createElement('div');
-                tip.id = 'usage-popover';
-                tip.dataset.focus = focusProvider;
-                const focusSection = {gemini: 'antigravity', '3p': 'antigravity', 'codex-spark': 'codex'}[focusProvider] || focusProvider;
-                const charts = ['gemini', '3p', 'codex', 'claude'].includes(focusProvider)
+        const showTip = (anchorEl, focusProvider = '', profile = null, bucket = '') => {
+            _closeUsagePopover();
+            const tip = document.createElement('div');
+            tip.id = 'usage-popover';
+            tip.dataset.focus = focusProvider;
+            const focusSection = {gemini: 'antigravity', '3p': 'antigravity', 'codex-spark': 'codex'}[focusProvider] || focusProvider;
+            const charts = profile?.profileId
+                ? window.QuotaPanel?.profilePanelHtml(profile, bucket)
+                : ['gemini', '3p', 'codex', 'claude'].includes(focusProvider)
                     ? window.QuotaPanel?.providerPanelHtml?.(focusProvider, true) : '';
-                if (charts) {
-                    tip.classList.add('usage-popover-charts');
-                    tip.innerHTML = `<div id="usage-sparkline-slot">
-                        <section data-usage-provider="${focusSection}" class="usage-provider-focused">${charts}</section>
-                    </div>`;
-                } else if (!focusProvider) {
-                    tip.innerHTML = '<div class="usage-view-tabs"></div>'
-                        + `<div>${h}</div><div hidden></div>`;
-                    _initUsageTabs(...tip.children);
-                } else {
-                    tip.innerHTML = h;
-                    _focusUsagePopover(tip, focusProvider);
-                    const focused = tip.querySelector(`[data-usage-provider="${focusSection}"]`);
-                    if (focused) {
-                        focused.classList.add('usage-provider-focused');
-                        const panel = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
-                        if (panel) focused.insertAdjacentHTML('beforeend', panel);
-                    }
+            if (charts) {
+                tip.classList.add('usage-popover-charts');
+                tip.innerHTML = `<div id="usage-sparkline-slot">
+                    <section data-usage-provider="${_usageAttribute(focusSection)}" class="usage-provider-focused"${_usageProfileAttributes(profile)}>${charts}</section>
+                </div>`;
+            } else if (!focusProvider) {
+                tip.innerHTML = '<div class="usage-view-tabs"></div>'
+                    + `<div>${_usagePopoverDetails(focusProvider, profiles)}</div><div hidden></div>`;
+                _initUsageTabs(...tip.children);
+            } else {
+                tip.innerHTML = _usagePopoverDetails(focusProvider, profiles);
+                _focusUsagePopover(tip, focusProvider);
+                const focused = tip.querySelector('section[data-usage-provider]');
+                if (focused) {
+                    focused.classList.add('usage-provider-focused');
+                    const panel = window.QuotaPanel?.providerPanelHtml?.(focusProvider) || '';
+                    if (panel) focused.insertAdjacentHTML('beforeend', panel);
                 }
-                const rect = anchorEl.getBoundingClientRect();
-                tip.style.setProperty('--usage-anchor-left', `${rect.left}px`);
-                tip.style.setProperty('--usage-top', `${rect.bottom + 6}px`);
-                document.body.appendChild(tip);
-                if (!charts) {
-                    _loadSparkline(tip);
-                    _loadHubPool(tip);
-                }
-                tip.addEventListener('click', (event) => event.stopPropagation());
-            }, delay);
+            }
+            const rect = anchorEl.getBoundingClientRect();
+            tip.style.setProperty('--usage-anchor-left', `${rect.left}px`);
+            tip.style.setProperty('--usage-top', `${rect.bottom + 6}px`);
+            document.body.appendChild(tip);
+            if (focusProvider) {
+                tip.setAttribute('role', 'dialog');
+                tip.setAttribute('aria-label', profile?.label || anchorEl.querySelector('.usage-provider-title, .usage-agy-bucket-name')?.textContent || T('Usage & Limits'));
+                tip.tabIndex = -1;
+                tip.usageAnchor = anchorEl;
+                anchorEl.setAttribute('aria-expanded', 'true');
+                tip.focus({preventScroll: true});
+            }
+            if (profile?.profileId && charts) {
+                window.QuotaPanel.loadProfileHistory(tip);
+            } else if (!charts) {
+                _loadSparkline(tip);
+                _loadHubPool(tip);
+            }
+            if (charts) _wireUsageChartTooltips(tip);
+            tip.addEventListener('click', event => event.stopPropagation());
         };
-        // The freshness label opens the overview. Provider chips retain their focused charts.
+        // The freshness label opens the overview.
         window.openUsageOverview = () => {
-            hideTip();
-            document.getElementById('usage-popover')?.remove();
             window.QuotaPanel?.closePopover?.();
-            focusProvider = '';
-            showTip(bar, 0);
+            showTip(bar);
         };
         const freshness = bar.querySelector('#usage-freshness');
         if (freshness && !window.matchMedia('(max-width: 768px)').matches) {
@@ -991,66 +657,261 @@ function renderUsageBar() {
                 }
             });
         }
-        // Every provider chip opens the same rich popover, focused on that provider.
-        bar.querySelectorAll('[data-usage-compact-provider]').forEach((chip) => {
+        const wireChip = (chip, id, profile = null, bucket = '') => {
             chip.setAttribute('role', 'button');
             chip.setAttribute('tabindex', '0');
-            const open = (event) => {
+            if (id !== 'gate') chip.setAttribute('aria-expanded', 'false');
+            const open = event => {
                 event.preventDefault();
                 event.stopPropagation();
-                const id = chip.dataset.usageCompactProvider;
                 if (id === 'gate') {
-                    hideTip();
-                    document.getElementById('usage-popover')?.remove();
+                    _closeUsagePopover();
                     window.QuotaPanel?.togglePopover?.(chip);
                     return;
                 }
                 window.QuotaPanel?.closePopover?.();
-                const existing = document.getElementById('usage-popover');
-                if (existing) {
-                    const same = existing.dataset.focus === id;
-                    existing.remove();
-                    tip = null;
-                    if (same) return;
+                const current = document.getElementById('usage-popover');
+                if (current && _usageAnchorMatches(current.usageAnchor, chip)) {
+                    _closeUsagePopover(true);
+                    return;
                 }
-                hideTip();
-                focusProvider = id;
-                showTip(chip, 0);
+                showTip(chip, id, profile, bucket);
             };
             chip.addEventListener('click', open);
-            chip.addEventListener('keydown', (event) => {
+            chip.addEventListener('keydown', event => {
                 if (event.key === 'Enter' || event.key === ' ') open(event);
             });
-        });
-        // Gemini and Claude/3P buckets inside the Antigravity chip each own a popover.
+        };
         const bucketFocus = {'gemini-weekly': 'gemini', '3p-weekly': '3p'};
-        bar.querySelectorAll('.usage-agy-bucket[data-antigravity-bucket]').forEach((bucket) => {
-            const id = bucketFocus[bucket.dataset.antigravityBucket];
-            if (!id) return;
-            bucket.setAttribute('role', 'button');
-            bucket.setAttribute('tabindex', '0');
-            bucket.dataset.usageFocus = id;
-            const open = (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                window.QuotaPanel?.closePopover?.();
-                const existing = document.getElementById('usage-popover');
-                if (existing) {
-                    const same = existing.dataset.focus === id;
-                    existing.remove();
-                    tip = null;
-                    if (same) return;
-                }
-                hideTip();
-                focusProvider = id;
-                showTip(bucket, 0);
-            };
-            bucket.addEventListener('click', open);
-            bucket.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter' || event.key === ' ') open(event);
+        bar.querySelectorAll('[data-usage-compact-provider]').forEach(chip => {
+            const id = chip.dataset.usageCompactProvider;
+            const profile = profiles.find(item => item.id === id);
+            wireChip(chip, id, profile);
+            chip.querySelectorAll('.usage-agy-bucket[data-antigravity-bucket]').forEach(bucket => {
+                const bucketId = bucket.dataset.antigravityBucket;
+                bucket.dataset.usageFocus = profile ? id : bucketFocus[bucketId];
+                wireChip(bucket, bucket.dataset.usageFocus, profile, bucketId);
             });
         });
+        const anchor = document.getElementById('usage-popover')?.usageAnchor;
+        if (anchor) _currentUsageAnchor(anchor)?.setAttribute('aria-expanded', 'true');
+        window.QuotaPanel?.refreshProfile?.();
     }
+}
+
+function _usageAnchorMatches(previous, next) {
+    if (!previous || !next) return false;
+    const group = node => node.closest('[data-usage-compact-provider]')?.dataset || {};
+    const a = group(previous), b = group(next);
+    return previous.dataset.antigravityBucket === next.dataset.antigravityBucket
+        && (a.usageProfileId
+            ? a.usageProfileId === b.usageProfileId && a.usageFamily === b.usageFamily
+            : !b.usageProfileId && a.usageCompactProvider === b.usageCompactProvider);
+}
+
+function _currentUsageAnchor(anchor) {
+    if (anchor.isConnected) return anchor;
+    const chips = Array.from(document.querySelectorAll('#usage-bar [data-usage-compact-provider], #usage-bar [data-usage-focus]'));
+    return chips.find(node => _usageAnchorMatches(anchor, node))
+        || chips.find(node => _usageAnchorMatches(anchor.closest('[data-usage-compact-provider]'), node));
+}
+
+function _closeUsagePopover(restoreFocus = false) {
+    const tip = document.getElementById('usage-popover');
+    if (!tip) return false;
+    const anchor = tip.usageAnchor && _currentUsageAnchor(tip.usageAnchor);
+    tip.remove();
+    anchor?.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) anchor?.focus({preventScroll: true});
+    return true;
+}
+
+function _wireUsageChartTooltips(tip) {
+    const tooltip = document.createElement('div');
+    tooltip.className = 'ql-hover-tooltip';
+    tooltip.setAttribute('role', 'tooltip');
+    tooltip.hidden = true;
+    tip.appendChild(tooltip);
+    const show = event => {
+        const mark = event.target.closest('[data-ql-hover], [data-ql-label], [data-ql-detail], [data-ql-5h-pace], [data-ql-weekly-pace]');
+        const text = mark?.querySelector('title')?.textContent;
+        if (!text) return;
+        tooltip.textContent = text;
+        tooltip.hidden = false;
+        const rect = mark.getBoundingClientRect();
+        const bounds = tip.getBoundingClientRect();
+        const x = (event.clientX ?? rect.left + rect.width / 2) - bounds.left;
+        const y = (event.clientY ?? rect.top) - bounds.top + tip.scrollTop;
+        const above = y - tooltip.offsetHeight - 8;
+        const below = Math.min(y + 12, tip.scrollTop + tip.clientHeight - tooltip.offsetHeight - 8);
+        tooltip.style.left = `${Math.max(8, Math.min(x, tip.clientWidth - tooltip.offsetWidth - 8))}px`;
+        tooltip.style.top = `${above >= tip.scrollTop + 8 ? above : below}px`;
+    };
+    const hide = () => { tooltip.hidden = true; };
+    tip.addEventListener('pointerover', show);
+    tip.addEventListener('pointerout', hide);
+    tip.addEventListener('focusin', show);
+    tip.addEventListener('focusout', hide);
+    tip.addEventListener('scroll', hide);
+}
+
+function _usagePopoverDetails(focusProvider, profiles) {
+    const _a = _usageData?.anthropic || {};
+    const _c = _usageData?.codex || {};
+    const _g = _usageData?.grok || null;
+    const _o = _usageData?.orchestra || {};
+    const _row = (label, val, color) => `<div style="display:flex;justify-content:space-between"><span>${label}</span><span style="color:${color || '#cbd5e1'}">${val}</span></div>`;
+    const _windowBlock = (window, label, accent) => {
+        const windowMs = window.window_minutes * 60000;
+        const cd = _formatShortCountdown(window.resets_at);
+        const pace = _paceIndicator(window.utilization, window.resets_at, windowMs);
+        const eta = _etaToLimit(window.utilization, window.resets_at, windowMs);
+        const rpNum = _resetPctNum(window.resets_at, windowMs);
+        let html = `<div style="margin-bottom:9px"><div style="color:${accent};font-weight:600;margin-bottom:2px">${T('{label} window', {label})}</div>`;
+        html += _row(T('Used'), `${_formatPercent(window.utilization)}%`, window.utilization >= 80 ? '#ef4444' : window.utilization >= 50 ? '#eab308' : '#22c55e');
+        if (cd) html += _row(T('Reset in'), cd, '#64748b');
+        // Weekly window lives in days — "in 3d 21h" doesn't read as a moment in time.
+        if (window.window_minutes >= 1440) {
+            const krsk = _krskReset(window.resets_at);
+            if (krsk) html += _row(T('Reset (Krasnoyarsk)'), krsk, '#64748b');
+        }
+        if (rpNum != null) html += _row(T('Window progress'), `${_resetPctText(rpNum)}%`, '#64748b');
+        html += _row(T('Deviation'), pace, null);
+        if (eta) html += _row(T('Limit in'), eta, null);
+        return html + '</div>';
+    };
+    let h = '';
+    const claudeMeta = _PROVIDER_META.claude;
+    let claudeHtml = '';
+    if (!_isProviderDisabled('claude')) {
+        claudeHtml = '<section data-usage-provider="claude" style="min-width:0">';
+        claudeHtml += `<div style="color:${_usageProviderAccent('claude')};font-weight:700;margin-bottom:7px">${T(claudeMeta.usageTitle)}</div>`;
+        for (const item of _usageProviderWindows('claude', _a)) {
+            claudeHtml += _windowBlock(item.window, T(item.label), claudeMeta.windowAccent);
+        }
+        claudeHtml += `<div data-usage-history="${claudeMeta.historyProviders.join(',')}"></div></section>`;
+    }
+
+    const codexMeta = _PROVIDER_META.codex;
+    const codexProviders = [
+        {title:codexMeta.usageTitle, accent:_usageProviderAccent('codex'), windowAccent:codexMeta.windowAccent, windows:_usageProviderWindows('codex', _c).map(item => item.window)},
+        {title:'⚡ GPT-5.3-Codex-Spark', accent:'var(--model-spark)', windowAccent:'var(--model-spark-soft)', windows:_usageProviderWindows('codex', _c.spark).map(item => item.window)},
+    ].filter(provider => provider.windows.length);
+    let codexHtml = '<section data-usage-provider="codex" style="min-width:0">';
+    for (const provider of codexProviders) {
+        codexHtml += `<div data-codex-block="${provider.accent === 'var(--model-spark)' ? 'spark' : 'main'}" style="border-bottom:1px solid rgba(51,65,85,0.45);padding-bottom:4px;margin-bottom:7px">`;
+        codexHtml += `<div style="color:${provider.accent};font-weight:700;margin-bottom:5px">${T(provider.title)}</div>`;
+        for (const window of provider.windows) {
+            codexHtml += _windowBlock(window, T(windowLabel(window.window_minutes)), provider.windowAccent);
+        }
+        codexHtml += '</div>';
+    }
+    codexHtml += `<div data-usage-history="${codexMeta.historyProviders.join(',')}"></div></section>`;
+
+    const grokMeta = _PROVIDER_META.grok;
+    const grokWindows = _usageProviderWindows('grok', _g);
+    let grokHtml = '<section data-usage-provider="grok" style="min-width:0">';
+    grokHtml += `<div style="color:${_usageProviderAccent('grok')};font-weight:700;margin-bottom:7px">${T(grokMeta.usageTitle)}</div>`;
+    if (grokWindows.length) {
+        for (const item of grokWindows) {
+            grokHtml += _windowBlock(item.window, T(windowLabel(item.window.window_minutes)), grokMeta.windowAccent);
+        }
+        grokHtml += `<div data-usage-history="${grokMeta.historyProviders.join(',')}"></div>`;
+    } else {
+        grokHtml += `<div style="color:var(--ink-dim);font-style:italic">${T('Limit data unavailable')}</div>`;
+    }
+    grokHtml += '</section>';
+
+    let antigravityHtml = '';
+    if (_hasAntigravityUsage()) {
+        antigravityHtml = '<section data-usage-provider="antigravity" style="min-width:0">'
+            + '<div style="color:var(--provider-google-antigravity);font-weight:700;margin-bottom:7px">Antigravity</div>';
+        for (const {id, label, provider, tone, windows} of _antigravityUsageBuckets()) {
+            const bucketColor = `var(--quota-${provider.replaceAll('_', '-')})`;
+            antigravityHtml += `<div class="usage-agy-details usage-agy-details-${tone}" data-antigravity-bucket="${id}"><b style="color:${bucketColor}">${label}</b>`;
+            for (const {key, period, sample} of windows) {
+                const reading = sample
+                    ? _windowBlock(sample, period, bucketColor)
+                        + _antigravityReset(sample) + _antigravityGateLabel(key)
+                    : `<div>${period} · ${T('Данные лимита недоступны')}</div>`;
+                antigravityHtml += `<div data-agy-window="${key}">${reading}</div>`;
+            }
+            antigravityHtml += `</div>`;
+        }
+        antigravityHtml += '<div data-usage-history="antigravity_gemini,antigravity_3p"></div></section>';
+    }
+
+    const profileHtml = profiles.map(profile => {
+        const id = `isolated-${profile.family}`;
+        const meta = _PROVIDER_META[id];
+        const windows = _usageProviderWindows(id, profile.data)
+            .filter(({window}) => Number.isFinite(window.utilization));
+        const accent = _usageProviderAccent(profile.profileId ? profile.family : id);
+        const unavailable = T('Limit data unavailable');
+        const reading = windows.map(({window, label}) => _windowBlock(window, T(label), meta.windowAccent)).join('')
+            || `<div class="usage-no-data" title="${_usageAttribute(profile.error || '')}">${profile.profileId ? unavailable : escHtml(profile.error || unavailable)}</div>`;
+        const stale = profile.data && profile.stale
+            ? `<div class="usage-no-data" title="${_usageAttribute(profile.data.stale_reason || '')}">${T('stale')}</div>` : '';
+        return `<section data-usage-provider="${_usageAttribute(profile.id)}"${_usageProfileAttributes(profile)} style="min-width:0">`
+            + `<div style="color:${accent};font-weight:700;margin-bottom:7px">${escHtml(profile.label)}</div>`
+            + stale + reading + `<div data-usage-history="${_usageAttribute(profile.historyProvider)}"></div></section>`;
+    }).join('');
+
+    const orMeta = _usageData?.openrouter || null;
+    let orHtml = '';
+    if (orMeta && !_isProviderDisabled('harness')) {
+        orHtml = '<section data-usage-provider="openrouter" style="min-width:0">';
+        orHtml += `<div style="color:var(--provider-openrouter);font-weight:700;margin-bottom:7px">${T('OpenRouter (free)')}</div>`;
+        if (!orMeta.available) {
+            orHtml += `<div style="color:var(--ink-dim);font-style:italic">${escHtml(orMeta.reason || T('Data unavailable'))}</div>`;
+        } else {
+            const d = orMeta.daily || {}, m = orMeta.minute || {};
+            orHtml += _row(T('Daily'), `${d.count}/${d.limit}`, '#cbd5e1');
+            orHtml += _row(T('Minute'), `${m.count}/${m.limit}`, '#cbd5e1');
+            orHtml += _row(T('Count source'), T('local'), '#64748b');
+            const rec = orMeta.reconciliation;
+            if (rec) {
+                orHtml += `<div style="margin-top:4px;color:var(--ink-muted)">${T('Yesterday ({day}): provider {provider}, local {local}, Δ {delta}', {day: escHtml(rec.day), provider: rec.provider_requests, local: rec.local_requests, delta: rec.delta})}</div>`;
+                const bs = rec.local_by_status || {};
+                const parts = Object.keys(bs).map(k => `${k}×${bs[k]}`).join(', ');
+                if (parts) orHtml += `<div style="color:var(--ink-dim);font-size:10px">${T('Local attempts yesterday: {parts}', {parts: escHtml(parts)})}</div>`;
+            }
+        }
+        orHtml += '</section>';
+    }
+
+    h += focusProvider
+        ? '<div id="usage-sparkline-slot" class="usage-tip-grid usage-tip-single" style="display:block">'
+        : '<div id="usage-sparkline-slot" class="usage-tip-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px">';
+    const hubMeta = _PROVIDER_META.hub;
+    const hubHtml = '<section data-usage-provider="hub" style="min-width:0">'
+        + `<div style="color:${_usageProviderAccent('hub')};font-weight:700;margin-bottom:7px">${T(hubMeta.usageTitle)}</div>`
+        + `<div data-usage-hub-pool style="color:var(--ink-dim);font-style:italic">${T('Loading…')}</div></section>`;
+    h += antigravityHtml
+        + (_isProviderDisabled('codex') ? '' : codexHtml)
+        + profileHtml
+        + orHtml
+        + claudeHtml
+        + (_isProviderDisabled('grok') ? '' : grokHtml)
+        + (_isProviderDisabled('hub') ? '' : hubHtml) + '</div>';
+    if (typeof _o.total_cost_usd === 'number') {
+        h += '<div style="border-top:1px solid rgba(51,65,85,0.5);padding-top:6px;margin-top:4px">';
+        h += _row(T('💰 Cost'), `${MODEL_COST_CURRENCY}${_o.total_cost_usd.toLocaleString(orchLocale(), {minimumFractionDigits: 0, maximumFractionDigits: 0})}`, '#22c55e');
+        if (typeof _usageData.voice_cost_usd === 'number') {
+            h += `<div style="font-size:10px">${_row(T('🎤 Voice'), `${MODEL_COST_CURRENCY}${_usageData.voice_cost_usd.toLocaleString(orchLocale(), {minimumFractionDigits: 2, maximumFractionDigits: 2})}`, '#94a3b8')}</div>`;
+        }
+        // Subscription price comes from SUBSCRIPTION_COST (.env). Not set — no row:
+        // hardcoded constant was already wrong, and among calculated numbers a fake
+        // one is indistinguishable from real.
+        if (_usageData.subscription_cost) {
+            h += _row(T('Subscription'), escHtml(_usageData.subscription_cost), '#64748b');
+        }
+        h += '</div>';
+    }
+    if (typeof _o.agents_count === 'number') {
+        h += `<div style="border-top:1px solid rgba(51,65,85,0.5);padding-top:6px;margin-top:4px">📈 ${T('Agents')}: <span style="color:var(--ink-body)">${_o.agents_count}</span></div>`;
+    }
+    return h;
 }
 
 // A chip popover shows exactly one provider: drop every other section, the cost footer
@@ -1063,7 +924,7 @@ function _focusUsagePopover(tip, focus) {
     Array.from(tip.children).forEach((node) => {
         if (node.id !== 'usage-sparkline-slot') node.remove();
     });
-    const section = tip.querySelector(`section[data-usage-provider="${sectionId}"]`);
+    const section = tip.querySelector('section[data-usage-provider]');
     if (!section) return;
     const agyBucket = {gemini: 'gemini-weekly', '3p': '3p-weekly'}[focus];
     if (agyBucket) {
@@ -1191,7 +1052,8 @@ async function _loadSparkline(tipEl) {
     }
     _sparkPeriodIdx = {};
     slots.forEach(slot => {
-        const providerFilter = new Set(slot.dataset.usageHistory.split(','));
+        const providerFilter = new Set(slot.closest?.('[data-usage-profile-id]')
+            ? [slot.dataset.usageHistory] : slot.dataset.usageHistory.split(','));
         _renderSparklines(slot, providerFilter);
     });
 }
@@ -1216,11 +1078,16 @@ function _historyProviders(row) {
     return windows.length ? {anthropic:{label:'Claude', windows}} : {};
 }
 
-function _usageHistorySeries(data) {
+function _usageHistorySeries(data, profile = null) {
     const series = new Map();
     for (const row of data) {
-        for (const [providerId, provider] of Object.entries(_historyProviders(row))) {
+        const providers = profile
+            ? [[profile.historyProvider, _usageProfileObservation(row, profile)]]
+            : Object.entries(_historyProviders(row));
+        for (const [providerId, provider] of providers) {
+            if (!provider || (profile && (provider.status === 'unavailable' || provider.stale))) continue;
             for (const window of provider.windows || []) {
+                if (profile && !Number.isFinite(window.utilization)) continue;
                 if (!Number.isFinite(Number(window.utilization)) || !Number(window.window_minutes)) continue;
                 const key = `${providerId}:${window.id}`;
                 if (!series.has(key)) {
@@ -1379,7 +1246,15 @@ function _renderSparklines(slot, providerFilter = null) {
     };
 
     const grouped = new Map();
-    for (const series of _usageHistorySeries(data)) {
+    const section = slot.closest?.('[data-usage-profile-id]');
+    const profile = section && _usageQuotaProfiles(_usageData).find(item =>
+        item.profileId === section.dataset.usageProfileId && item.family === section.dataset.usageFamily);
+    if (section && !profile) {
+        _sparkMessage(slot, T('Limit data unavailable'), false);
+        return;
+    }
+    if (profile) providerFilter = new Set([profile.historyProvider]);
+    for (const series of _usageHistorySeries(data, profile)) {
         if (!grouped.has(series.providerId)) grouped.set(series.providerId, []);
         grouped.get(series.providerId).push(series);
     }
@@ -1424,12 +1299,12 @@ function _renderSparklines(slot, providerFilter = null) {
             const current = period[period.length - 1].utilization;
             const points = mkPts(period, providerId);
             const older = isAnchor && hasOlder
-                ? `<span data-spark-nav="older" data-spark-key="${series.key}" data-spark-periods="${periods.length}" style="cursor:pointer;color:var(--ink-dim)">◀</span>`
+                ? `<span data-spark-nav="older" data-spark-key="${_usageAttribute(series.key)}" data-spark-periods="${periods.length}" style="cursor:pointer;color:var(--ink-dim)">◀</span>`
                 : isAnchor ? '<span style="color:var(--surface-2)">◀</span>' : '';
             const newer = isAnchor && hasNewer
-                ? `<span data-spark-nav="newer" data-spark-key="${series.key}" style="cursor:pointer;color:var(--ink-dim)">▶</span>`
+                ? `<span data-spark-nav="newer" data-spark-key="${_usageAttribute(series.key)}" style="cursor:pointer;color:var(--ink-dim)">▶</span>`
                 : isAnchor ? '<span style="color:var(--surface-2)">▶</span>' : '';
-            html += `<div data-usage-series="${series.key}" style="margin-bottom:5px"><div style="font-size:10px;display:flex;align-items:center;gap:4px">${older}<span style="color:${color};font-weight:600">${T(series.windowLabel)}</span><span style="color:var(--ink-dim)">${_formatPercent(current)}% · ${periodLabel}</span>${newer}</div>`;
+            html += `<div data-usage-series="${_usageAttribute(series.key)}" style="margin-bottom:5px"><div style="font-size:10px;display:flex;align-items:center;gap:4px">${older}<span style="color:${color};font-weight:600">${T(series.windowLabel)}</span><span style="color:var(--ink-dim)">${_formatPercent(current)}% · ${periodLabel}</span>${newer}</div>`;
             html += `<div style="font-size:8px;color:var(--ink-ghost);margin-bottom:2px">${T('━ usage ┈ ideal pace')}</div>${mkSvg(points.pts, points.ideal, color, getGuides(period))}</div>`;
         });
         html += '</div>';
@@ -1573,6 +1448,7 @@ function initUsageBar() {
         bar.addEventListener('click', (event) => {
             if (event.target.closest('[data-usage-compact-provider]')) return;
             if (event.target.closest('#usage-freshness') && !window.matchMedia('(max-width: 768px)').matches) {
+                event.stopPropagation();
                 window.openUsageOverview?.();
                 return;
             }
@@ -1581,10 +1457,10 @@ function initUsageBar() {
             fetchUsage({manual: true});
         });
     }
-    document.addEventListener('click', () => document.getElementById('usage-popover')?.remove());
-    document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape') document.getElementById('usage-popover')?.remove();
-    });
+    document.addEventListener('click', event => _closeUsagePopover(Boolean(event.target.closest('#mobile-chart-close'))));
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && _closeUsagePopover(true)) event.stopPropagation();
+    }, {capture: true});
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible') return;
         const lastRefresh = Math.max(_usageLastSuccessAt, _usageLastFetchStartedAt);

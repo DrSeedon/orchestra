@@ -39,7 +39,7 @@
     function showPanel(name) {
         closeMenus();
         window.QuotaPanel?.closePopover?.();
-        document.getElementById('usage-popover')?.remove();
+        _closeUsagePopover();
         const previous = body.dataset.mobilePanel;
         if (previous === 'mobile-quotas') selectQuotaTab?.('quotas');
         toggleMobileInfoPanel(Boolean(name), name);

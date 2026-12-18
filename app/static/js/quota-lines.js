@@ -48,10 +48,11 @@ function _qlPoolEntries(panel) {
     const disabledProviders = typeof window !== 'undefined' && Array.isArray(window._usageData?.disabled_providers)
         ? window._usageData.disabled_providers : [];
     const entries = [];
-    for (const id of panel.buckets) {
+    const ids = panel.profileBucket ? [panel.profileBucket.bucket] : panel.buckets;
+    for (const id of ids) {
         if (id === 'anthropic' && disabledProviders.includes('claude')) continue;
         if (id.startsWith('antigravity_') && disabledProviders.includes('antigravity')) continue;
-        const bucket = _qlBucket(id);
+        const bucket = panel.profileBucket || _qlBucket(id);
         if (!bucket) continue;
         // Skip anthropic when unconfigured/disabled and other 7d telemetry exists.
         if (id === 'anthropic' && !bucket.data_available) {
@@ -60,10 +61,11 @@ function _qlPoolEntries(panel) {
         }
         // Skip retired Argon when it has no live telemetry.
         if (id === 'antigravity_argon' && !bucket.data_available) continue;
-        const meta = _qlPoolMeta(id);
+        const meta = panel.profileBucket ? {short: bucket.label} : _qlPoolMeta(id);
         const lanes = Array.isArray(bucket.lanes) ? bucket.lanes : [];
         const primaryLane = lanes.find(l => l.gated) || lanes[0] || {
-            lane: id, label: meta.short, gated: false, blocked: false, release_status: 'no_data',
+            lane: panel.profileBucket ? 'profile' : id,
+            label: meta.short, gated: false, blocked: false, release_status: 'no_data',
         };
         const blockedLanes = lanes.filter(l => l.blocked);
         const openLanes = lanes.filter(l => !l.blocked && l.release_status !== 'no_data');
@@ -283,26 +285,11 @@ function _qlLaneSummary(lane) {
     return _qlReleaseText(lane);
 }
 
-function _qlShortDurationFromSeconds(totalSeconds) {
-    const rounded = Math.max(0, Math.round(Number(totalSeconds)));
-    if (!Number.isFinite(rounded)) return '';
-    const isRu = typeof orchLocale === 'function' && String(orchLocale()).startsWith('ru');
-    const dUnit = isRu ? 'д' : 'd';
-    const hUnit = isRu ? 'ч' : 'h';
-    const mUnit = isRu ? 'м' : 'm';
-    const days = Math.floor(rounded / 86400);
-    const hours = Math.floor((rounded % 86400) / 3600);
-    const mins = Math.floor((rounded % 3600) / 60);
-    if (days > 0) return hours > 0 ? `${days}${dUnit} ${hours}${hUnit}` : `${days}${dUnit}`;
-    if (hours > 0) return mins > 0 ? `${hours}${hUnit} ${mins}${mUnit}` : `${hours}${hUnit}`;
-    return `${mins}${mUnit}`;
-}
-
 function _qlShortWait(lane) {
     const status = String(lane?.release_status || '').trim();
     const seconds = Number(lane?.release_in_seconds);
     if ((status === 'opens_in' || status === 'at_reset') && Number.isFinite(seconds)) {
-        return T('in {duration}', {duration: _qlShortDurationFromSeconds(seconds)});
+        return T('in {duration}', {duration: _formatShortDuration(seconds)});
     }
     if (status === 'at_reset') return T('at reset');
     if (status === 'opens_in') return T('soon');
@@ -324,8 +311,8 @@ async function _qlLoadResetHistory() {
     if (_quotaResetHistory && now - _quotaResetHistoryAt < _QL_RESET_HISTORY_CACHE_MS) {
         return _quotaResetHistory;
     }
-    if (now - _quotaResetHistoryAttemptAt < _QL_RESET_HISTORY_CACHE_MS) return _quotaResetHistory;
     if (_quotaResetHistoryPending) return _quotaResetHistoryPending;
+    if (now - _quotaResetHistoryAttemptAt < _QL_RESET_HISTORY_CACHE_MS) return _quotaResetHistory;
     _quotaResetHistoryAttemptAt = now;
     _quotaResetHistoryPending = (async () => {
         const raw = await api(
@@ -614,7 +601,7 @@ function _qlLanes(panel) {
 function _qlTimelineSvg(panel, rule, plot = _QL_FULL_PLOT) {
     const compact = plot === _QL_FOCUSED_PLOT;
     const {width, height, left: plotLeft, top, plotWidth, plotHeight, y} = plot;
-    const now = Date.parse(_quotaLinesData?.generated_at) || Date.now();
+    const now = panel.profileBucket ? Date.now() : Date.parse(_quotaLinesData?.generated_at) || Date.now();
     const half = 84 * 60 * 60 * 1000;
     const from = now - half, to = now + half;
     const x = ts => plot.x((ts - from) / (to - from));
@@ -657,7 +644,7 @@ function _qlTimelineSvg(panel, rule, plot = _QL_FULL_PLOT) {
     for (const event of (compact ? [] : _quotaLinesData?.rule_history || [])) {
         for (const lane of Object.keys(event.policy?.lane_hard_stop_pct || {})) timelineLanes.add(lane);
     }
-    const hardPolicyCuts = [from,
+    const hardPolicyCuts = panel.profileBucket ? [] : [from,
         ...(_quotaLinesData?.rule_history || []).map(event => Number(event.effective_from) * 1000)
             .filter(ts => Number.isFinite(ts) && ts > from && ts < to),
         ...(now > from && now < to ? [now] : []),
@@ -701,18 +688,20 @@ function _qlTimelineSvg(panel, rule, plot = _QL_FULL_PLOT) {
         const reset = Date.parse(window?.resets_at);
         const duration = Number(window?.window_minutes) * 60000;
         if (!Number.isFinite(reset) || !(duration > 0)) continue;
-        if (bucket.bucket.startsWith('antigravity_')) {
-            const lane = entry.primaryLane.lane;
+        if (panel.profileBucket || bucket.bucket.startsWith('antigravity_')) {
+            const color = bucket.color || _qlLaneColor(entry.primaryLane.lane);
             const resetTimes = [reset, ...(bucket.timeline?.reset_events || []).map(event => event.at)];
             for (const at of new Set(resetTimes)) {
                 if (at < from || at > to) continue;
-                p.push(`<line class="ql-agy-reset" data-ql-reset="${_escHtml(bucket.bucket)}" stroke="${_qlLaneColor(lane)}" x1="${x(at)}" x2="${x(at)}" y1="${top}" y2="${top + plotHeight}"><title>${_escHtml(entry.short)} · ${new Date(at).toISOString()}</title></line>`);
+                p.push(`<line class="ql-agy-reset" data-ql-reset="${_usageAttribute(bucket.bucket)}" stroke="${color}" x1="${x(at)}" x2="${x(at)}" y1="${top}" y2="${top + plotHeight}"><title>${_escHtml(entry.short)} · ${_krskReset(new Date(at))}</title></line>`);
             }
         }
         const cycles = [];
         if (Array.isArray(bucket.timeline?.reset_events)
             && bucket.timeline.reset_events.length > 0) {
             cycles.push(..._qlResetCycles(bucket.timeline.reset_events, reset, duration, now));
+        } else if (panel.profileBucket) {
+            cycles.push({start: reset - duration, end: reset});
         } else {
             for (let end = reset; end - duration < to; end += duration) {
                 cycles.push({start: end - duration, end});
@@ -726,6 +715,10 @@ function _qlTimelineSvg(panel, rule, plot = _QL_FULL_PLOT) {
             const left = Math.max(from, start), right = Math.min(to, end);
             if (right <= left) continue;
             const progressAt = ts => Math.max(0, Math.min(1, (ts - (windowStart ?? start)) / span));
+            if (panel.profileBucket) {
+                p.push(`<line class="ql-diag" data-ql-weekly-pace x1="${x(left)}" y1="${y(progressAt(left) * 100)}" x2="${x(right)}" y2="${y(progressAt(right) * 100)}"><title>${T('steady burn')}</title></line>`);
+                continue;
+            }
             const events = (_quotaLinesData?.rule_history || [])
                 .map(event => Number(event.effective_from) * 1000)
                 .filter(ts => Number.isFinite(ts) && ts > left && ts < right)
@@ -775,18 +768,19 @@ function _qlTimelineSvg(panel, rule, plot = _QL_FULL_PLOT) {
     }
     // Facts stop at now. Add one consolidated sample per pool; right half is policy only.
     const timelinePointEntries = poolEntries
-        .filter(entry => entry.point !== null)
+        .filter(entry => entry.point !== null && (!panel.profileBucket || (entry.bucket.observedAt >= from && entry.bucket.observedAt <= now)))
         .sort((a, b) => a.point.util - b.point.util);
     let pointIndex = 0;
     const timelinePointRows = [];
     for (const entry of timelinePointEntries) {
-        const {primaryLane, short, point} = entry;
-        const color = _qlLaneColor(primaryLane.lane);
-        p.push(`<circle data-ql-timeline-point="${_escHtml(primaryLane.lane)}" cx="${x(now)}" cy="${y(point.util)}" r="${5.5 + pointIndex * 2}" fill="none" stroke="${color}" stroke-width="2.5"><title>${_escHtml(short)}: ${_formatPercent(point.util)}%</title></circle>`);
+        const {primaryLane, short, point, bucket} = entry;
+        const color = bucket.color || _qlLaneColor(primaryLane.lane);
+        const pointX = x(panel.profileBucket ? bucket.observedAt : now);
+        p.push(`<circle data-ql-timeline-point="${_escHtml(primaryLane.lane)}" cx="${pointX}" cy="${y(point.util)}" r="${5.5 + pointIndex * 2}" fill="none" stroke="${color}" stroke-width="2.5"><title>${_escHtml(short)}: ${_formatPercent(point.util)}%</title></circle>`);
         const lowPoint = point.util < 15;
         const labelY = _qlPlaceY(y(point.util) + (lowPoint ? -10 : 4),
             timelinePointRows, {gap: 18, upward: lowPoint, plot});
-        p.push(`<text class="ql-timeline-point-label" data-ql-timeline-label="${_escHtml(primaryLane.lane)}" x="${x(now) + 14}" y="${labelY}" text-anchor="start" fill="${color}">${compact ? '' : _escHtml(short) + ' '}${_formatPercent(point.util)}%${point.fresh ? '' : T(' (stale)')}</text>`);
+        p.push(`<text class="ql-timeline-point-label" data-ql-timeline-label="${_escHtml(primaryLane.lane)}" x="${pointX + 14}" y="${labelY}" text-anchor="start" fill="${color}">${compact ? '' : _escHtml(short) + ' '}${_formatPercent(point.util)}%${point.fresh ? '' : T(' (stale)')}</text>`);
         pointIndex++;
     }
     p.push(`<line class="ql-now" x1="${x(now)}" y1="${top}" x2="${x(now)}" y2="${top + plotHeight}"/>`);
@@ -800,7 +794,7 @@ function _qlTimelineSvg(panel, rule, plot = _QL_FULL_PLOT) {
         const isAgy = bucket.bucket.startsWith('antigravity_');
         const withCurrent = [
             ...measured,
-            ...(current ? [{
+            ...(current && !panel.profileBucket ? [{
                 ts: now / 1000,
                 utilization: current.util,
                 resets_at: bucket.window?.resets_at,
@@ -812,11 +806,11 @@ function _qlTimelineSvg(panel, rule, plot = _QL_FULL_PLOT) {
         const coords = tracePoints.map(point => [Number(point.ts) * 1000, Number(point.utilization)])
             .filter(([ts, util]) => Number.isFinite(ts) && Number.isFinite(util) && ts >= from && ts <= now)
             .map(([ts, util]) => `${x(ts)},${y(util)}`);
-        if (coords.length === 1 && isAgy) {
+        if (coords.length === 1 && (isAgy || panel.profileBucket)) {
             const [cx, cy] = coords[0].split(',');
-            p.push(`<circle data-ql-timeline-history="${_escHtml(bucket.bucket)}" cx="${cx}" cy="${cy}" r="3" fill="${_qlLaneColor(bucket.lanes[0].lane)}"/>`);
+            p.push(`<circle data-ql-timeline-history="${_usageAttribute(bucket.bucket)}" cx="${cx}" cy="${cy}" r="3" fill="${bucket.color || _qlLaneColor(bucket.lanes[0].lane)}"/>`);
         }
-        if (coords.length > 1) p.push(`<polyline class="ql-trace ql-timeline-history ql-trace-${bucket.bucket.replaceAll('_', '-') }" data-ql-timeline-history="${_escHtml(bucket.bucket)}" points="${coords.join(' ')}"/>`);
+        if (coords.length > 1) p.push(`<polyline class="ql-trace ql-timeline-history ql-trace-${_usageAttribute(bucket.bucket.replaceAll('_', '-'))}" ${bucket.color ? `stroke="${bucket.color}"` : ''} data-ql-timeline-history="${_usageAttribute(bucket.bucket)}" points="${coords.join(' ')}"/>`);
     }
     const edgeLabelRows = compact ? timelinePointRows : [];
     for (const item of timelineEdgeLabels) {
@@ -859,8 +853,8 @@ function _qlChartSvg(panel, rule, plot = _QL_FULL_PLOT) {
         for (let i = 100; i >= 0; i--) { const t = i / 100; band.push(`${xAt(t)},${yAt(limitAt(t, 'claude'))}`); }
         p.push(`<polygon class="ql-band" points="${band.join(' ')}"/>`);
     }
-    p.push(`<line class="ql-diag" x1="${xAt(0)}" y1="${yAt(0)}" x2="${xAt(1)}" y2="${yAt(100)}"/>`);
-    const gatedLanes = Array.isArray(rule.gated_lanes) ? rule.gated_lanes : [];
+    p.push(`<line class="ql-diag" x1="${xAt(0)}" y1="${yAt(0)}" x2="${xAt(1)}" y2="${yAt(100)}"><title>${T('steady burn')}</title></line>`);
+    const gatedLanes = rule?.gated_lanes || [];
     const _ghost = lane => gatedLanes.includes(lane) && !(rule.override_seconds_left > 0) ? '' : ' ql-gated-off';
     const poolEntries = _qlPoolEntries(panel);
     for (const entry of poolEntries) {
@@ -882,7 +876,7 @@ function _qlChartSvg(panel, rule, plot = _QL_FULL_PLOT) {
     const stopFor = lane => compact && rule.override_seconds_left > 0
         ? Number(rule.hard_stop_pct) : _qlHardStop(rule, lane);
     const stopCaption = compact ? ' ql-stop-caption' : '';
-    const hard = Number(rule.hard_stop_pct);
+    const hard = Number(rule?.hard_stop_pct);
     const stopLabelRows = [];
     if (!compact || lanesWithStops.some(lane => stopFor(lane.lane) === hard)) {
         p.push(`<line class="ql-hard" x1="${xAt(0)}" y1="${yAt(hard)}" x2="${xAt(1)}" y2="${yAt(hard)}"/>`);
@@ -911,16 +905,20 @@ function _qlChartSvg(panel, rule, plot = _QL_FULL_PLOT) {
     for (const {bucket, primaryLane, point} of poolEntries) {
         const points = _qlTrace(bucket, plot);
         if (points.length < 2) {
+            if (panel.profileBucket && points.length && !point) {
+                const [{x, y}] = points;
+                p.push(`<circle class="ql-profile-history-point" cx="${x}" cy="${y}" r="3" fill="${bucket.color}"/>`);
+            }
             if (point && point.progress === null) {
-                p.push(`<line class="ql-noprogress" data-ql-flat="${_escHtml(bucket.bucket)}" x1="${xAt(0)}" y1="${yAt(point.util)}" x2="${xAt(1)}" y2="${yAt(point.util)}"/>`);
+                p.push(`<line class="ql-noprogress" data-ql-flat="${_usageAttribute(bucket.bucket)}" x1="${xAt(0)}" y1="${yAt(point.util)}" x2="${xAt(1)}" y2="${yAt(point.util)}"/>`);
             }
             continue;
         }
-        const traceClass = `ql-trace ql-trace-${bucket.bucket.replaceAll('_', '-')}`;
+        const traceClass = `ql-trace ql-trace-${_usageAttribute(bucket.bucket.replaceAll('_', '-'))}`;
         const tracePoints = points.map(item => `${item.x},${item.y}`).join(' ');
-        p.push(`<polyline class="${traceClass}" points="${tracePoints}"/>`);
+        p.push(`<polyline class="${traceClass}" ${bucket.color ? `stroke="${bucket.color}"` : ''} points="${tracePoints}"/>`);
         if (point && point.progress === null) {
-            p.push(`<line class="ql-noprogress" data-ql-flat="${_escHtml(bucket.bucket)}" x1="${xAt(0)}" y1="${yAt(point.util)}" x2="${xAt(1)}" y2="${yAt(point.util)}"/>`);
+            p.push(`<line class="ql-noprogress" data-ql-flat="${_usageAttribute(bucket.bucket)}" x1="${xAt(0)}" y1="${yAt(point.util)}" x2="${xAt(1)}" y2="${yAt(point.util)}"/>`);
         }
     }
 
@@ -931,8 +929,11 @@ function _qlChartSvg(panel, rule, plot = _QL_FULL_PLOT) {
     for (const entry of sortedEntries) {
         const {bucket, lanes, primaryLane, blockedLanes, short, point} = entry;
         if (point.progress === null) {
-            if (chartIdx === 0) {
+            if (chartIdx === 0 && rule) {
                 p.push(`<text class="ql-axis ql-halo" x="${plotLeft + 6}" y="${yAt(point.util) - 8}" fill="#e2e8f0">${T('{label}: reset time unknown — only hard {pct}%', {label: _escHtml(short), pct: _formatPercent(_qlHardStop(rule, primaryLane.lane))})}</text>`);
+            }
+            if (panel.profileBucket) {
+                p.push(`<text class="ql-axis ql-halo" x="${plotLeft + 6}" y="${Math.max(top + 10, yAt(point.util) - 8)}">${_formatPercent(point.util)}% · ${T('Reset time unavailable')}</text>`);
             }
             chartIdx++;
             continue;
@@ -942,7 +943,7 @@ function _qlChartSvg(panel, rule, plot = _QL_FULL_PLOT) {
         p.push(`<line class="ql-cursor" x1="${x}" y1="${top}" x2="${x}" y2="${top + plotHeight}"/>`);
         const right = point.progress > 0.6;
         const dx = right ? -12 : 12;
-        const color = _qlLaneColor(primaryLane.lane);
+        const color = bucket.color || _qlLaneColor(primaryLane.lane);
         const markerClass = `ql-point-${primaryLane.lane || 'lane'}`;
         const anchor = right ? 'end' : 'start';
         const lowPoint = point.util < 15;
@@ -959,7 +960,7 @@ function _qlChartSvg(panel, rule, plot = _QL_FULL_PLOT) {
         const labelTitle = `${T('actual {util}% · expected {expected}%', {
             util: _formatPercent(point.util), expected: _formatPercent(point.progress * 100),
         })}${laneDetails ? ` · ${laneDetails}` : ''}`;
-        p.push(`<text class="ql-quota-label ql-point-label" data-ql-label="${_escHtml(primaryLane.lane)}" x="${x + dx}" y="${stackedLabelY}" text-anchor="${anchor}" fill="${color}"><title>${_escHtml(labelTitle)}</title>${compact ? '' : _escHtml(short) + ' '}${_formatPercent(point.util)}%${point.fresh ? '' : T(' (stale)')}</text>`);
+        p.push(`<text class="ql-quota-label ql-point-label" tabindex="0" data-ql-label="${_escHtml(primaryLane.lane)}" x="${x + dx}" y="${stackedLabelY}" text-anchor="${anchor}" fill="${color}"><title>${_escHtml(labelTitle)}</title>${compact ? '' : _escHtml(short) + ' '}${_formatPercent(point.util)}%${point.fresh ? '' : T(' (stale)')}</text>`);
         if (showDetail) {
             const detail = T('pace {pct}%', {pct: _formatPercent(point.progress * 100)});
             p.push(`<text class="ql-axis ql-quota-label" data-ql-detail="${_escHtml(primaryLane.lane)}" x="${x + dx}" y="${stackedLabelY + 12}" text-anchor="${anchor}"><title>${_escHtml(labelTitle)}</title>${detail}</text>`);
@@ -1153,8 +1154,9 @@ function renderQuotaLines() {
         };
     }
     _qlUpdateGateChip();
-    const focused = document.querySelector('#usage-popover .ql-focused-panel');
+    const focused = document.querySelector('#usage-popover .ql-focused-panel:not([data-ql-profile])');
     if (focused) focused.outerHTML = _qlProviderPanelHtml(focused.dataset.qlChipPanel, true);
+    _qlRefreshProfile();
 }
 
 async function fetchQuotaLines() {
@@ -1209,6 +1211,10 @@ function _qlShortHistory(source, window, from, to) {
     function add(ts, util, reset) {
         if (ts >= from && ts <= to && Number.isFinite(util)) points.set(ts, {ts, util, reset});
     }
+    if (source.profileHistory) {
+        for (const point of source.profileHistory) add(point.ts * 1000, point.utilization, _qlParseTsMs(point.resets_at));
+        return [...points.values()];
+    }
     const bucketId = source.history_provider || source.bucket;
     // The shared history request also supplies reset provenance for the weekly charts.
     for (const row of _quotaResetHistory?.rows || []) {
@@ -1235,20 +1241,23 @@ function _qlShortHistory(source, window, from, to) {
 function _qlShortSvg(bucket, short, window, rule) {
     const source = short || bucket;
     if (!source) return '';
-    const to = Date.parse(_quotaLinesData?.generated_at) || Date.now();
+    const to = source.profileHistory ? Date.now() : Date.parse(_quotaLinesData?.generated_at) || Date.now();
     const from = to - _QL_SHORT_VIEW_MS;
     const history = _qlShortHistory(source, window, from, to);
+    const duration = source.profileHistory
+        ? (Number(window?.window_minutes) || source.profileHistory.at(-1)?.window_minutes || 300) * 60000
+        : _QL_SHORT_WINDOW_MS;
     if (!window && !history.length) return '';
 
     const plot = _QL_SHORT_PLOT;
     const {width, height, left, top, plotHeight, y} = plot;
     const x = ts => plot.x((ts - from) / (to - from));
     const lane = short?.lanes?.find(item => item.gated) || short?.lanes?.[0];
-    const nativeLimit = ['codex', 'anthropic'].includes(bucket?.bucket);
+    const nativeLimit = Boolean(source.profileHistory) || ['codex', 'anthropic'].includes(bucket?.bucket);
     const cap = nativeLimit ? 100 : lane?.hard_limit_pct
         ?? (lane && rule ? (rule.override_seconds_left > 0
             ? rule.hard_stop_pct : _qlHardStop(rule, lane.lane)) : null);
-    const color = _qlLaneColor(lane?.lane || bucket?.lanes?.[0]?.lane || 'unknown');
+    const color = source.color || _qlLaneColor(lane?.lane || bucket?.lanes?.[0]?.lane || 'unknown');
     const p = [];
 
     const day = 86400000, zoneOffset = 7 * 3600000;
@@ -1278,7 +1287,7 @@ function _qlShortSvg(bucket, short, window, rule) {
     let cycle = null;
     const utilY = util => y(Math.max(0, Math.min(100, util)));
     for (const point of history) {
-        const nextStart = point.reset - _QL_SHORT_WINDOW_MS;
+        const nextStart = point.reset - duration;
         const insideWindow = nextStart <= point.ts && point.ts < point.reset;
         const crossedReset = prev && cycle
             && ((prev.ts < cycle.reset && cycle.reset <= point.ts)
@@ -1302,7 +1311,7 @@ function _qlShortSvg(bucket, short, window, rule) {
         prev = point;
     }
     const currentReset = _qlParseTsMs(window?.resets_at);
-    if (currentReset > to && currentReset - _QL_SHORT_WINDOW_MS <= to) {
+    if (currentReset > to && currentReset - duration <= to) {
         // The current window can be known even when its observation time is missing.
         if (cycle?.reset > to) {
             cycle.reset = cycle.end = currentReset;
@@ -1311,10 +1320,10 @@ function _qlShortSvg(bucket, short, window, rule) {
         }
     }
     for (const {reset, end} of cycles) {
-        const start = reset - _QL_SHORT_WINDOW_MS;
+        const start = reset - duration;
         const a = Math.max(from, start), b = Math.min(to, end);
         if (a >= b) continue;
-        const progress = ts => (ts - start) / _QL_SHORT_WINDOW_MS;
+        const progress = ts => (ts - start) / duration;
         p.push(`<line class="ql-diag" data-ql-5h-pace x1="${x(a)}" y1="${y(progress(a) * 100)}" x2="${x(b)}" y2="${y(progress(b) * 100)}"><title>${T('steady burn')}</title></line>`);
         if (short && lane?.gated && rule && reset === currentReset) {
             const coords = Array.from({length: 51}, (_, i) => {
@@ -1343,7 +1352,11 @@ function _qlShortSvg(bucket, short, window, rule) {
     if (last) {
         const px = x(last.ts), py = utilY(last.util), right = last.ts > from + _QL_SHORT_VIEW_MS * .8;
         const labelY = _qlPlaceY(py - 8, right && Number.isFinite(cap) ? [capLabelY] : [], {plot});
-        p.push(`<circle cx="${px}" cy="${py}" r="4" fill="var(--surface-2)" stroke="${color}" stroke-width="2"/>`);
+        const progress = Number.isFinite(last.reset) ? (1 - (last.reset - last.ts) / duration) : null;
+        const hint = progress != null && progress >= 0 && progress <= 1
+            ? T('actual {util}% · expected {expected}%', {util: _formatPercent(last.util), expected: _formatPercent(progress * 100)})
+            : `${_formatPercent(last.util)}%`;
+        p.push(`<circle data-ql-hover tabindex="0" cx="${px}" cy="${py}" r="4" fill="var(--surface-2)" stroke="${color}" stroke-width="2"><title>${_escHtml(hint)}</title></circle>`);
         p.push(`<text class="ql-point-label ql-halo" x="${px + (right ? -9 : 9)}" y="${labelY}" text-anchor="${right ? 'end' : 'start'}" fill="${color}">${_formatPercent(last.util)}%</text>`);
     } else {
         const note = Number.isFinite(window?.utilization) ? `${_formatPercent(window.utilization)}% · ` : '';
@@ -1373,7 +1386,7 @@ function _qlFocusedWindowDetails(label, window, source) {
     if (Number.isFinite(reset)) {
         const when = _krskReset(new Date(reset));
         resetTime = remaining > 0
-            ? `${T('Reset in')} ${_qlShortDurationFromSeconds(remaining)} · ${when}`
+            ? `${T('Reset in')} ${_formatShortDuration(remaining)} · ${when}`
             : `${T('Reset passed')} · ${when}`;
     }
     const observed = _qlParseTsMs(source?.observed_at);
@@ -1399,42 +1412,169 @@ function _qlProviderPanelHtml(providerId, includeUnavailable = false) {
     const short = _qlBucket(`${bucketId}_5h`) || (bucket?.window?.window_minutes === 300 ? bucket : null);
     const shortWindow = short?.window || bucket?.reference_windows?.find(item => item.window_minutes === 300);
     const weekly = bucket?.window?.window_minutes === 10080 && bucket.data_available ? bucket : null;
-    const noData = `<p class="ql-nodata ql-focused-empty">${T('no data')}</p>`;
-    const plot = _QL_FOCUSED_PLOT;
     const name = _qlPoolMeta(bucketId).short;
-    const hasWeeklyChart = weekly && rule;
     const agyBucket = bucketId.startsWith('antigravity_') ? ` data-antigravity-bucket="${providerId}-weekly"` : '';
     const primaryStatus = _qlFocusedStatus(bucket);
     const shortStatus = short && short !== bucket
         ? `${T('5h')} ${_qlFocusedStatus(short)} · ${T('7d')} ${primaryStatus}` : primaryStatus;
+    const gateStatus = `<div><b>${T('Gate verdict')}</b> · ${shortStatus}${rule?.override_seconds_left > 0 ? ` · ${T('Gate lifted temporarily')}` : ''}</div>`;
+    return _qlFocusedPanelHtml({panel, name, bucket, short, shortWindow, weekly, rule, details: agyBucket, gateStatus, providerId});
+}
 
-    return `<div class="ql-focused-panel" data-ql-chip-panel="${providerId}">
+function _qlFocusedPanelHtml({panel, name, bucket, short, shortWindow, weekly, rule, details = '',
+    gateStatus = '', providerId, profile = false}) {
+    const noData = `<p class="ql-nodata ql-focused-empty">${T('no data')}</p>`;
+    const plot = _QL_FOCUSED_PLOT;
+    const hasWeeklyChart = weekly && (rule || profile);
+    const shortMinutes = shortWindow?.window_minutes || short?.profileHistory?.at(-1)?.window_minutes;
+    const shortLabel = T(profile && shortMinutes ? windowLabel(shortMinutes) : '5h');
+    const longLabel = T(profile && weekly?.window ? windowLabel(weekly.window.window_minutes) : '7d');
+    return `<div class="ql-focused-panel" data-ql-chip-panel="${_usageAttribute(providerId)}"${profile ? ' data-ql-profile' : ''}>
         <div class="ql-focused-plots">
             <section class="ql-focused-short">
-                <header><h3>${T('5h')} · ${name}</h3>
+                <header><h3>${shortLabel} · ${_escHtml(name)}</h3>
                     <div class="ql-focused-key"><span class="ql-key-fact">${T('usage')}</span>
                         <span class="ql-key-pace">${T('steady burn')}</span></div>
                 </header>
                 ${_qlShortSvg(bucket, short, shortWindow, rule) || noData}
             </section>
             <section>
-                <header><h3>${T('7d')} · ${T('Usage over time')}</h3><span>${T('±3.5d · Krasnoyarsk')}</span></header>
+                <header><h3>${longLabel} · ${T('Usage over time')}</h3><span>${T('±3.5d · Krasnoyarsk')}</span></header>
                 ${hasWeeklyChart ? _qlTimelineSvg(panel, rule, plot) : noData}
             </section>
             <section>
-                <header><h3>${T('7d')} · ${T('Window fill')}</h3>
-                    ${hasWeeklyChart && weekly.lanes?.some(lane => rule.gated_lanes?.includes(lane.lane))
+                <header><h3>${longLabel} · ${T('Window fill')}</h3>
+                    ${hasWeeklyChart && weekly.lanes?.some(lane => rule?.gated_lanes?.includes(lane.lane))
                         ? `<span class="ql-focused-key"><span class="ql-key-pace">${T('Gate threshold')}</span></span>` : ''}
                 </header>
                 ${hasWeeklyChart ? _qlChartSvg(panel, rule, plot).svg : noData}
             </section>
         </div>
-        <div class="ql-focused-details" data-usage-details${agyBucket}>
-            ${_qlFocusedWindowDetails(T('5h'), shortWindow, short || bucket)}
-            ${_qlFocusedWindowDetails(T('7d'), weekly?.window, weekly)}
-            <div><b>${T('Gate verdict')}</b> · ${shortStatus}${rule?.override_seconds_left > 0 ? ` · ${T('Gate lifted temporarily')}` : ''}</div>
+        <div class="ql-focused-details" data-usage-details${details}>
+            ${_qlFocusedWindowDetails(shortLabel, shortWindow, profile && !shortWindow ? null : short || bucket)}
+            ${_qlFocusedWindowDetails(longLabel, profile ? weekly?.currentWindow : weekly?.window,
+                profile && !weekly?.currentWindow ? null : weekly)}
+            ${gateStatus}
         </div>
     </div>`;
+}
+
+function _qlProfileHistory(profile) {
+    const byWindow = new Map();
+    const rows = Array.isArray(_quotaResetHistory?.profile_rows)
+        ? _quotaResetHistory.profile_rows : _quotaResetHistory?.rows || [];
+    const now = Date.now() / 1000;
+    const add = (window, at) => {
+        if (!window?.id || !Number.isFinite(window.utilization) || !(Number(window.window_minutes) > 0) || !(at <= now)) return;
+        const reset = _qlParseTsMs(window.resets_at);
+        if (!byWindow.has(window.id)) byWindow.set(window.id, new Map());
+        const points = byWindow.get(window.id);
+        if (points.has(at)) return;
+        points.set(at, {
+            ts: at, utilization: window.utilization, window_minutes: Number(window.window_minutes),
+            resets_at: Number.isFinite(reset) ? new Date(reset).toISOString() : null,
+        });
+    };
+    for (const row of rows) {
+        const observation = _usageProfileObservation(row, profile);
+        if (observation?.stale || observation?.status === 'unavailable' || observation?.data_available === false) continue;
+        const at = _qlParseTsMs(observation?.observed_at ?? row.sample_ts ?? row.ts) / 1000;
+        for (const window of observation?.windows || []) add(window, at);
+    }
+
+    const at = _qlParseTsMs(profile.data?.fetched_at) / 1000;
+    for (const prefix of ['', 'third_party_']) {
+        add(_usageProfileWindow(profile.data, prefix + 'five_hour', 300), at);
+        add(_usageProfileWindow(profile.data, prefix + 'seven_day', 10080), at);
+    }
+    return byWindow;
+}
+
+function _qlProfileWeekly(profile, label, color, currentWindow, points) {
+    if (!currentWindow && !points.length) return null;
+    const observed = _qlParseTsMs(profile.data?.fetched_at);
+    const anchor = currentWindow || points.at(-1);
+    const duration = anchor.window_minutes * 60000;
+    const reset = _qlParseTsMs(anchor.resets_at);
+    const progressAt = (at, resetAt) => Number.isFinite(resetAt)
+        ? Math.max(0, Math.min(1, 1 - (resetAt - at) / duration)) : null;
+    const resetEvents = [];
+    let lastReset = NaN;
+    for (const point of points) {
+        const nextReset = _qlParseTsMs(point.resets_at);
+        if (!Number.isFinite(nextReset)) continue;
+        if (nextReset - lastReset > _QL_RESET_JUMP_MS) {
+            resetEvents.push({
+                at: Math.max(resetEvents.at(-1)?.at || 0, Math.min(lastReset, point.ts * 1000)),
+                prev_resets_at: lastReset,
+            });
+        }
+        lastReset = nextReset;
+    }
+    const trace = points.filter(point => reset === _qlParseTsMs(point.resets_at)
+        && point.ts * 1000 >= reset - duration && point.ts * 1000 <= reset)
+        .map(point => ({...point, progress: progressAt(point.ts * 1000, reset)}));
+    return {
+        bucket: profile.historyProvider, label, color, currentWindow,
+        window: {...anchor, progress: progressAt(Number.isFinite(observed) ? observed : Date.now(), reset)},
+        observed_at: profile.data?.fetched_at, observedAt: observed,
+        data_available: Boolean(currentWindow), fresh: !profile.stale,
+        timeline: {points, reset_events: resetEvents}, trace: {points: trace},
+    };
+}
+
+function _qlProfilePanelHtml(profile, selectedBucket = '') {
+    const history = _qlProfileHistory(profile);
+    const isAgy = profile.family === 'antigravity';
+    const pools = isAgy ? _usageAgyProfileBuckets(profile) : [{
+        prefix: '', windows: [
+            {key:'five_hour', sample:_usageProfileWindow(profile.data, 'five_hour', 300)},
+            {key:'seven_day', sample:_usageProfileWindow(profile.data, 'seven_day', 10080)},
+        ],
+    }];
+    const status = profile.data ? (profile.stale ? T('stale') : '') : T('Limit data unavailable');
+    const diagnostic = profile.data?.stale_reason || profile.error || '';
+    const html = pools.map(pool => {
+        if (selectedBucket && pool.id !== selectedBucket) return '';
+        const name = isAgy ? `${profile.label} · ${pool.label}` : profile.label;
+        const color = isAgy ? cssToken(`--quota-antigravity-${pool.tone}`) :
+            _qlLaneColor(profile.family === 'codex' ? 'sol' : 'claude');
+        const points = window => {
+            const series = [...(history.get(window.key)?.values() || [])].sort((a, b) => a.ts - b.ts);
+            const minutes = window.sample?.window_minutes || series.at(-1)?.window_minutes;
+            return series.filter(point => point.window_minutes === minutes);
+        };
+        const [short, week] = pool.windows;
+        const shortPoints = points(short);
+        const weekly = _qlProfileWeekly(profile, name, color, week.sample, points(week));
+        if (pool.prefix && !selectedBucket && !short.sample && !shortPoints.length && !weekly) return '';
+        return _qlFocusedPanelHtml({
+            panel: {key: `chip-${profile.id}`, buckets: [], profileBucket: weekly},
+            name, weekly, providerId: profile.id, profile: true, shortWindow: short.sample,
+            short: {color, profileHistory: shortPoints, observed_at: profile.data?.fetched_at, fresh: !profile.stale},
+            details: isAgy ? ` data-antigravity-bucket="${pool.id}"` : '',
+        });
+    }).join('');
+    return html + (status ? `<div class="ql-focused-details usage-no-data" title="${_usageAttribute(diagnostic)}">${status}</div>` : '');
+}
+
+function _qlRefreshProfile(tip = document.getElementById('usage-popover')) {
+    const section = tip?.querySelector('.usage-provider-focused[data-usage-profile-id]');
+    if (!section?.isConnected) return;
+    const profile = _usageQuotaProfiles(_usageData).find(item =>
+        item.profileId === section.dataset.usageProfileId && item.family === section.dataset.usageFamily);
+    if (!profile) {
+        _closeUsagePopover();
+        return;
+    }
+    const tooltip = tip.querySelector('.ql-hover-tooltip');
+    if (tooltip) tooltip.hidden = true;
+    section.innerHTML = _qlProfilePanelHtml(profile, tip.usageAnchor?.dataset.antigravityBucket);
+}
+
+async function _qlLoadProfileHistory(tip) {
+    await _qlLoadResetHistory();
+    _qlRefreshProfile(tip);
 }
 
 function _qlGateChip() {
@@ -1476,7 +1616,7 @@ function _qlTogglePopover(anchor) {
     const root = document.getElementById('quota-lines');
     if (!root) return;
     if (_quotaPopoverAnchor === anchor && _qlClosePopover()) return;
-    document.getElementById('usage-popover')?.remove();
+    _closeUsagePopover();
     _quotaLinesOpen = true;
     renderQuotaLines();
     root.classList.add('ql-popover-open');
@@ -1508,6 +1648,9 @@ function initQuotaLines() {
         fetch: fetchQuotaLines,
         render: renderQuotaLines,
         providerPanelHtml: _qlProviderPanelHtml,
+        profilePanelHtml: _qlProfilePanelHtml,
+        loadProfileHistory: _qlLoadProfileHistory,
+        refreshProfile: _qlRefreshProfile,
         gateChipHtml: _qlGateChipHtml,
         togglePopover: _qlTogglePopover,
         closePopover: _qlClosePopover,
