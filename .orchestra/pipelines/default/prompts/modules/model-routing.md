@@ -34,16 +34,16 @@ must be freshly verified below 70%. Set `persistent_deadline_seconds` to 600–2
 Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 `hubluna` and `hub-*terra*`. Direct Haiku 5.5 is disabled for agents.
 
-### Triplet & Quartet councils (owner decisions, 2026-12-13 / 2026-12-14)
+### Triplet & Quartet councils (owner decisions, 2026-12-13 / 2026-12-14 / 2026-12-18)
 
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.5) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok`.
 - **No family duplication:** never pair `hubhydrogen` alongside `hubneon` as a second Gemini in a council; distinct model families are the point.
 - **Opus gate in councils:** an explicit owner request for a Triplet or Quartet authorizes `hubopus` as part of that council; ordinary single tasks outside the designated studio still require a direct owner order for `hubopus`.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
-  - **Mode A (1 round, blind):** parallel independent audit or coverage of different files, modules, or areas.
-  - **Mode B (2 rounds, Blind → Anonymous Cross-Critique)** for ordinary architectural or strategic decisions. Stop after the anonymous critique.
-  - **Mode C (3-Round Red-Team Triplet)** recommended for high-stakes, complex architecture, data science or game design. Run independent blind proposals, anonymous cross-critique with a concrete hybrid, then adversarial review of that hybrid. Require evidence for each new defect or `NO_NEW_DEFECTS_FOUND`, then stop.
+  - **Mode C (3-round Red-Team council)** is the default whenever a Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Reassign reviewers as adversaries of the frozen hybrid. Each reports new evidenced defects or returns exactly `NO_NEW_DEFECTS_FOUND`. Stop after round three.
+  - **Mode A (1 round, blind)** when asked for blind review or independent parallel coverage of different files, modules or areas.
+  - **Mode B (2 rounds, Blind → Anonymous Cross-Critique)** only for simple, quick choices. Stop after the anonymous critique.
   - Do not run 3–5-round free-form chats.
 
 ### Local Codex Plus · $20/month (strictly crons & watchdogs only)

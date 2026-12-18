@@ -23,9 +23,11 @@ Use distinct families. Never pair `hubhydrogen` with `hubneon`.
 - **Triplet:** `["hubastra", "hubopus", "hubneon"]`
 - **Quartet:** `["hubastra", "hubopus", "hubneon", "hubgrok"]`
 
+Default to Mode C for a Triplet or Quartet without an explicit mode. Do not run 3–5-round free-form chats.
+
 ## Mode A — 1-round blind council (parallel audit / coverage)
 
-Use for independent audits or coverage across areas.
+Use when asked for blind review or independent parallel coverage.
 
 ```python
 phase("blind-council")
@@ -41,7 +43,7 @@ for m, ans in zip(models, answers):
 
 ## Mode B — 2-round council: Blind → single Anonymous Cross-Critique
 
-Use for ordinary architectural or strategic decisions. Reuse handles and stop after round two. In B and C, require unsigned replies and strip identities and metadata before relaying peer text under response labels. Do not run 3–5-round free-form chats.
+Use only for simple, quick choices. Reuse handles and stop after round two. In B and C, require unsigned replies and strip identities and metadata before relaying peer text under response labels.
 
 ```python
 phase("round1-blind")
@@ -71,13 +73,13 @@ await parallel(handles, lambda a: a.close(), fail_fast=False)
 
 The example assumes unsigned replies. The parent reports confirmed consensus, unresolved tradeoffs and any missing reviews.
 
-## Mode C — 3-Round Red-Team Triplet
+## Mode C — 3-round Red-Team council
 
-Recommended for high-stakes, complex architecture, data science or game design. Use the canonical Triplet subject to admission and authorization.
+Use for both rosters, including high-stakes decisions in complex architecture, data science or game design.
 
-1. **Blind.** Give all three the same brief in parallel. Each proposes an approach, assumptions and checks independently.
-2. **Anonymous Cross-Critique + hybrid.** Relay peer proposals as in Mode B. Ask for evidence-backed criticism and a concrete hybrid with compatible parts, resolved conflicts and acceptance checks. Define how to synthesize the replies before launch. Freeze one hybrid in the workflow with no extra model turn. Stop and report the gap if none is defensible.
-3. **Adversarial red team.** Reassign reviewers as adversaries. Give each the frozen hybrid and brief in parallel. For each new material defect, give the affected decision, evidence or a reproducible counterexample, impact and a check or mitigation. With no evidence of a new defect, return exactly `NO_NEW_DEFECTS_FOUND`. Never invent one. Close all handles and stop. Report findings, open assumptions and missing reviews.
+1. **Blind.** Give every selected member the same brief in parallel. Each independently proposes an approach, assumptions and checks.
+2. **Anonymous Cross-Critique + hybrid.** Relay peer proposals as in Mode B. Ask for evidence-backed criticism and a hybrid with compatible parts, resolved conflicts and acceptance checks. Define synthesis before launch. Freeze one hybrid without another model turn. If none is defensible, close handles, report the gap and stop.
+3. **Adversarial Red-Team.** Reassign reviewers as adversaries and give each the frozen hybrid and brief in parallel. For each new material defect, give the affected decision, evidence or a reproducible counterexample, impact and a check or mitigation. With no new evidenced defect, return exactly `NO_NEW_DEFECTS_FOUND`. Never invent one. Close all handles and stop. Report findings, open assumptions and missing reviews.
 
 A forecasting hybrid might combine a time-based split and rolling features. A red-team counterexample can show the feature at time `t` reads `t+1`, breaching the cutoff.
 
