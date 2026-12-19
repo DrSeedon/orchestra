@@ -17,6 +17,10 @@
   A listed Neon family must advertise the requested level through `reasoningEffort`
   (V-1624).
 
+- **Added** a 150-second restart canary for local HTTP health, fresh MCP tool
+  schemas and provider failures. It records deduplicated local alarms for
+  operator review and leaves rollback decisions unchanged (V-1625).
+
 - **Changed** the recommended fast Gemini routes to `hubhelium` on Hub and
   `agy-helium-medium` or `agy-helium` for rare local media fallback. Quota suggestions
   and routing diagnostics now reference Helium. Explicit Hydrogen selections remain

@@ -46,6 +46,61 @@ requiring an incompatible schema, dependency environment, external API or
 irreversible state change need a separate migration/recovery plan. V-1383's
 SQLite index is additive and older code can ignore it.
 
+## Restart canary and operator response (V-1625)
+
+The web process runs a separate **alert-only** canary with or without the
+optional rollback drop-in. It runs only in the systemd readiness publisher
+and skips pytest. Before recovery starts it records the database high-water
+marks. A startup exception before serving raises `startup_failed`. Failures
+before the application lifespan, process kills and a blocked event loop still
+require independent service monitoring.
+
+After startup the canary runs in the background for 150 seconds.
+
+- Every five seconds it checks `GET http://127.0.0.1:8888/api/health` without
+  credentials, redirects or environment proxies. It requires HTTP 200,
+  `{"status":"ok"}` and the current `X-Orchestra-Generation`. Three consecutive
+  misses trigger `health_failed`. Only direct loopback GETs to that exact path
+  are exempt from dashboard authentication. The route performs no external checks.
+- It starts a fresh local stdio server with an isolated environment, performs
+  MCP initialization and `tools/list`, and validates the wire catalog with
+  `app.gemini_schema.validate_tools`. Discovery has a 20-second deadline.
+  No tool is called and no inference is requested.
+- It reads new session logs and turn outcomes, including records between
+  startup and readiness. One standalone HTTP 400 `INVALID_ARGUMENT` diagnostic
+  for a tool parameter triggers `invalid_argument_400`. Other recognized
+  provider failures must span two distinct sessions in the observation window
+  to trigger `provider_errors`. Repeated rows, retries or successful turns in
+  the same session cannot create a second failing session.
+
+Monitor the service journal for **CRITICAL restart_canary** and watch for
+atomic replacements of `restart-canary-<reason>.json` beside the application
+database. Each reason is emitted at most once per generation. Each file keeps
+the latest alarm of that kind, with UTC time, generation, reason, action and
+runbook. Match the generation against the direct HTTP response or the service
+journal. Old files persist across healthy starts. A write failure leaves the
+journal alarm intact. There is no automatic forwarding to a chat or pager.
+
+1. Pause the rollout. Check the first startup exception, direct HTTP response
+   and serving generation. Treat observation or baseline failures as missing
+   coverage. Inspect database availability and permissions. If the initial
+   read fails, recovery checks at most the last 4,096 IDs per table against
+   the generation timestamp before returning to incremental reads.
+2. For MCP or provider alarms, validate the deployed catalog offline with
+   `python -B -m app.gemini_schema` using the service interpreter. Require
+   exit code zero and the single line `ORCHESTRA_MCP_SCHEMA_OK_V1`. Review
+   failed turns locally. Avoid copying raw provider responses into alerts.
+3. Verify a known healthy revision independently before considering recovery.
+   The legacy tag and the optional guard's HTTP promotion can both precede
+   a schema or provider alarm. **Never assume the tag is healthy.** Follow the
+   authorized deployment procedure for a fix or a forward rollback after
+   checking schema and dependency compatibility. Verify the next generation,
+   interrupted sessions and the full observation window.
+
+The canary does not change readiness, Git history, tags, service state or the
+independent guard's rollback criteria. A post-readiness alarm cannot cause
+the guard to roll back a running service.
+
 ## Preflight and authorized activation
 
 The files in this repository are staged for review, not installed. At an

@@ -187,6 +187,12 @@
   ]
  ],
  [
+  "/api/health",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/inbox/events",
   [
    "POST"

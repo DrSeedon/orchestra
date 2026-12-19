@@ -706,10 +706,14 @@ async def lifespan(app: FastAPI):
     from app import db as database
     database.DB_PATH = database._db_path_from_env()
     writer_lock = None
-    if not under_pytest:
-        writer_lock = acquire_web_writer_lock(web_writer_lock_path(database.DB_PATH))
-    app.state.web_writer_lock = writer_lock
+    from app.restart_canary import service_canary
+    canary = service_canary(database.DB_PATH, _PROCESS_GENERATION, under_pytest=under_pytest)
     try:
+        if not under_pytest:
+            writer_lock = acquire_web_writer_lock(web_writer_lock_path(database.DB_PATH))
+        app.state.web_writer_lock = writer_lock
+        if canary:
+            await canary.arm()
         if "pytest" in _sys.modules:
             agent_cgroup = None
             os.environ.pop("ORCHESTRA_AGENT_CGROUP", None)
@@ -925,8 +929,12 @@ async def lifespan(app: FastAPI):
                     except Exception as _tag_exc:
                         logger.debug("last-known-good tag update skipped: %s", _tag_exc)
                 manager.schedule_deferred_restart_wakes()
+                if canary:
+                    canary.start()
                 yield
             finally:
+                if canary:
+                    await canary.stop()
                 await manager.cancel_restart_wake_tasks()
                 if delivery_recovery_task is not None and not delivery_recovery_task.done():
                     delivery_recovery_task.cancel()
@@ -952,6 +960,8 @@ async def lifespan(app: FastAPI):
     finally:
         release_web_writer_lock(writer_lock)
         app.state.web_writer_lock = None
+        if canary and canary.task is None:
+            await canary.alarm("startup_failed")
 
 
 class VersionedStatic(StaticFiles):
@@ -1020,6 +1030,11 @@ app.include_router(approvals_router)
 app.include_router(dreaming_router)
 
 
+@app.get("/api/health", include_in_schema=False)
+async def health():
+    return {"status": "ok"}
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     import traceback
@@ -1086,6 +1101,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse({"result": None, "error": error}, status_code=426)
         # This endpoint authenticates the originating turn or signed bot request itself.
         if method == "POST" and path == SKILLCACHE_ENDPOINT:
+            return await call_next(request)
+        # Credential-free liveness only on the direct local socket. Proxied
+        # requests and every other API route retain normal dashboard auth.
+        if (path == "/api/health" and method == "GET" and request.client
+                and request.client.host in {"127.0.0.1", "::1"}
+                and not any(h in request.headers for h in (
+                    "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
+                ))):
             return await call_next(request)
         # Internal token bypasses cookie auth — allows MCP subprocess and workers
         # to call the API without a browser session
