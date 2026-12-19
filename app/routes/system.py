@@ -63,6 +63,7 @@ from app.models import (
 from app.pipeline import list_pipelines
 from app.owner_activity import get_owner_activity_state, note_owner_activity
 from app import restart_guard
+from app.restart_preflight import RestartReadinessError, check_restart_readiness
 from app.usage_profiles import (
     FAMILIES, ProfileTimeline, UsageProfiles, current_windows, eligible, profile_label, profile_ref,
     profile_windows, window_data, window_label as _usage_window_label,
@@ -4983,7 +4984,14 @@ async def restart_server(
     background_tasks: BackgroundTasks | None = None,
     *,
     wake_request: dict | None = None,
+    readiness: bytes | None = None,
+    expected_wake_id: str | None = None,
 ):
+    global _restart_attempt, _pending_restart_wake_id
+    readiness = await _require_restart_readiness(readiness)
+    if expected_wake_id is not None and _pending_restart_wake_id != expected_wake_id:
+        return {"ok": False, "scheduled": False, "reason": "Restart wake is no longer pending"}
+    _cancel_deferred_owner_restart()
     watchdog = None
     preflight_succeeded = False
     saved_wake_id: str | None = None
@@ -4999,7 +5007,6 @@ async def restart_server(
         # The preflight left BOTH gates closed so nothing new starts. If the restart does not
         # actually happen, they must not stay shut: a stuck-closed gate answers every mutating
         # tool call with "retry later" and refuses every agent turn, forever.
-        global _restart_attempt, _pending_restart_wake_id
         _restart_attempt += 1
         attempt = _restart_attempt
         watchdog = asyncio.create_task(_reopen_admission_if_still_alive(attempt))
@@ -5034,6 +5041,16 @@ async def restart_server(
                     await _abort_restart("restart wake marker write failed")
                     saved_wake_id = None  # rollback already cleared this marker
                     raise
+            try:
+                await _require_restart_readiness(readiness)
+            except BaseException as error:
+                reason = (
+                    str(error.detail) if isinstance(error, _RestartReadinessRejected)
+                    else "restart readiness check cancelled during preparation"
+                )
+                await _abort_restart(reason)
+                saved_wake_id = None
+                raise
             if background_tasks is not None:
                 # Starlette runs BackgroundTasks only after the response body is sent. This is
                 # the ordering guarantee the old fixed 0.5-second guess could not provide.
@@ -5041,7 +5058,7 @@ async def restart_server(
                     _signal_restart_and_disarm_on_failure, watchdog,
                 )
             else:
-                # In-process caller (TG) and unit tests have no ASGI response lifecycle.
+                # In-process callers have no ASGI response lifecycle.
                 task = asyncio.create_task(
                     _signal_restart_and_disarm_on_failure(watchdog)
                 )
@@ -5075,6 +5092,22 @@ async def restart_server(
     if previous_abort:
         response["previous_attempt_aborted"] = previous_abort
     return response
+
+
+class _RestartReadinessRejected(HTTPException):
+    pass
+
+
+async def _require_restart_readiness(previous: bytes | None = None) -> bytes:
+    try:
+        return await check_restart_readiness(previous)
+    except RestartReadinessError as error:
+        from app import main as app_main
+
+        reason = f"Restart preflight failed. {error}"
+        app_main.note_restart_failure(reason)
+        logger.warning("%s", reason)
+        raise _RestartReadinessRejected(409, reason) from error
 
 
 def _restart_wake_actor(request: Request) -> dict | None:
@@ -5179,14 +5212,14 @@ async def restart_server_route(request: Request, background_tasks: BackgroundTas
         or ("mode" not in payload and "drain_timeout_s" not in payload)
         or mode == "force"
     ):
-        _cancel_deferred_owner_restart()
         return await restart_server(background_tasks)
 
-    _cancel_deferred_owner_restart()
     drain = get_drain_controller(manager)
+    readiness = await _require_restart_readiness() if not drain.is_draining else None
+    _cancel_deferred_owner_restart()
 
     async def _operator_commit(_drain_id: str, _remaining_busy: list[dict], _wake_req: dict | None) -> dict:
-        return await restart_server(None)
+        return await restart_server(None, readiness=readiness)
 
     return drain.arm_soft_drain(
         reason=reason,
@@ -5356,7 +5389,7 @@ async def _notify_drain_timeout(info: dict) -> None:
         return
     holders = info.get("holders") or []
     waited_s = info.get("waited_s", 0.0)
-    drain_id = info.get("drain_id", "")
+    drain_id = str(info.get("drain_id") or "")
     if holders:
         holder_lines = "\n".join(
             f"- {h.get('session', '?')} ({h.get('kind', 'worker')}, "
@@ -5371,13 +5404,17 @@ async def _notify_drain_timeout(info: dict) -> None:
         f"Blocking holders at deadline:\n{holder_lines}\n"
         f"Retry `restart_orchestra` once clear, or pass `mode='drain_then_force'` if appropriate."
     )
+    await _notify_restart_requester(session_id, body, "restart_drain_timeout", drain_id)
+
+
+async def _notify_restart_requester(session_id: str, body: str, subtype: str, ref: str) -> None:
     from app.events import MessageProvenance
 
     provenance = MessageProvenance(
         origin="platform",
         senders=("Orchestra",),
-        subtype="restart_drain_timeout",
-        ref=str(drain_id or ""),
+        subtype=subtype,
+        ref=ref,
     )
     session = manager.sessions.get(session_id)
     if session is None:
@@ -5392,8 +5429,25 @@ async def _notify_drain_timeout(info: dict) -> None:
             session.id,
             body,
             provenance=provenance,
-            origin_key=f"drain_timeout:{drain_id}:{session.id}",
+            origin_key=f"{subtype.removeprefix('restart_')}:{ref}:{session.id}",
         )
+
+
+def _report_restart_preflight_failure(wake_request: dict, reason: str, ref: str) -> None:
+    session_id = str(wake_request.get("session_id") or "")
+    if not session_id:
+        return
+
+    async def notify() -> None:
+        try:
+            await _notify_restart_requester(session_id, reason, "restart_preflight_failed", ref)
+        except Exception as error:
+            logger.warning("could not notify restart requester: %s", err_text(error))
+
+    # Let the drain callback reopen admissions before delivery starts.
+    task = asyncio.create_task(notify())
+    _restart_tasks.add(task)
+    task.add_done_callback(_restart_tasks.discard)
 
 
 async def _run_deferred_owner_restart(defer_id: str) -> None:
@@ -5401,6 +5455,7 @@ async def _run_deferred_owner_restart(defer_id: str) -> None:
     global _deferred_owner_restart
     state: dict = {}
     current: _DeferredOwnerRestart | None = None
+    readiness: bytes | None = None
     try:
         while True:
             current = _deferred_owner_restart
@@ -5408,8 +5463,21 @@ async def _run_deferred_owner_restart(defer_id: str) -> None:
                 return
             state = get_owner_activity_state()
             if not state["active"]:
-                _deferred_owner_restart = None
-                break
+                try:
+                    readiness = await _require_restart_readiness(readiness)
+                except _RestartReadinessRejected as error:
+                    if _deferred_owner_restart is current:
+                        _deferred_owner_restart = None
+                        _report_restart_preflight_failure(current.wake_request, str(error.detail), defer_id)
+                    return
+                if _deferred_owner_restart is not current:
+                    return
+                # The check yields to owner activity and cancellation. Revalidate
+                # the quiet window before using its result to start a restart.
+                state = get_owner_activity_state()
+                if not state["active"]:
+                    _deferred_owner_restart = None
+                    break
             wait_s = max(0.02, min(float(state["remaining_quiet_s"]), 30.0))
             await asyncio.sleep(wait_s)
     except asyncio.CancelledError:
@@ -5432,6 +5500,7 @@ async def _run_deferred_owner_restart(defer_id: str) -> None:
             cancel=False,
             target=current.target,
             force_while_owner_active=True,
+            readiness=readiness,
         )
     except BaseException:
         logger.exception("deferred owner-quiet restart failed defer_id=%s", defer_id)
@@ -5446,6 +5515,7 @@ async def _request_wake_restart(
     cancel: bool = False,
     target: str = "web",
     force_while_owner_active: bool = False,
+    readiness: bytes | None = None,
 ) -> dict:
     global _force_wake_dispatching, _deferred_owner_restart
     from app.restart_drain import DEFAULT_RESTART_MODE, DrainState, get_drain_controller
@@ -5456,7 +5526,9 @@ async def _request_wake_restart(
 
     effective_mode = "force" if force else (mode or DEFAULT_RESTART_MODE)
 
-    if drain.state is DrainState.COMMITTING or _force_wake_dispatching or _pending_restart_wake_id:
+    def in_progress_response() -> dict | None:
+        if drain.state is not DrainState.COMMITTING and not _force_wake_dispatching and not _pending_restart_wake_id:
+            return None
         return {
             "ok": True,
             "status": "restarting",
@@ -5465,11 +5537,25 @@ async def _request_wake_restart(
             "message": "Restart already in progress.",
         }
 
+    if response := in_progress_response():
+        return response
+
     # Owner decision 2026-12-10 19:46: never interrupt an actively typing/interacting
     # owner (< quiet_required_s idle). `mode="force"` / `force=True` only controls worker
     # drain and must NOT bypass this gate; only `force_while_owner_active=True` does.
+    owner_state = None if force_while_owner_active else get_owner_activity_state()
+    if (
+        readiness is None
+        and (owner_state is None or not owner_state["active"])
+        and (effective_mode == "force" or drain.state is DrainState.OPEN)
+    ):
+        readiness = await _require_restart_readiness()
+        if response := in_progress_response():
+            return response
+        if not force_while_owner_active:
+            owner_state = get_owner_activity_state()
     if not force_while_owner_active:
-        owner_state = get_owner_activity_state()
+        assert owner_state is not None
         if owner_state["active"]:
             if _has_active_deferred_owner_restart():
                 existing = _deferred_owner_restart
@@ -5525,21 +5611,34 @@ async def _request_wake_restart(
     _cancel_deferred_owner_restart()
 
     if effective_mode == "force":
-        if drain.state is DrainState.SOFT_DRAIN:
+        overrides_soft_drain = drain.state is DrainState.SOFT_DRAIN
+        if overrides_soft_drain:
             # Transition directly to COMMITTING without waking parked queues.
             drain.begin_committing(reason=wake_request.get("reason", ""))
         _force_wake_dispatching = True
         try:
-            return {"status": "scheduled", "mode": "force", **await _schedule_wake_restart(wake_request)}
+            return {
+                "status": "scheduled", "mode": "force",
+                **await _schedule_wake_restart(wake_request, readiness=readiness),
+            }
+        except BaseException:
+            if overrides_soft_drain:
+                manager.end_drain()
+            raise
         finally:
             _force_wake_dispatching = False
 
     async def _commit_wake(
-        _drain_id: str,
+        drain_id: str,
         _remaining_busy: list[dict],
         active_wake_req: dict | None,
     ) -> dict:
-        return await restart_server(wake_request=active_wake_req or wake_request)
+        active_wake_req = active_wake_req or wake_request
+        try:
+            return await restart_server(wake_request=active_wake_req, readiness=readiness)
+        except _RestartReadinessRejected as error:
+            _report_restart_preflight_failure(active_wake_req, str(error.detail), drain_id)
+            return {"ok": False, "reason": str(error.detail)}
 
     return drain.arm_soft_drain(
         reason=str(wake_request.get("reason") or ""),
@@ -5559,10 +5658,13 @@ async def _request_wake_restart(
 RESTART_WAKE_DELAY_S = 2.5
 
 
-async def _schedule_wake_restart(wake_request: dict) -> dict:
+async def _schedule_wake_restart(wake_request: dict, *, readiness: bytes | None = None) -> dict:
     global _pending_restart_wake_id
     from app.db import clear_restart_orchestra_wake, save_restart_orchestra_wake
+    from app.restart_drain import DrainState, get_drain_controller
 
+    drain = get_drain_controller(manager)
+    superseded_drain_id = drain.drain_id if drain.state is DrainState.COMMITTING else None
     cut = [s for s in _drain_sessions() if s.is_busy]
     wake_payload = await asyncio.to_thread(
         save_restart_orchestra_wake,
@@ -5579,14 +5681,22 @@ async def _schedule_wake_restart(wake_request: dict) -> dict:
 
     async def _run() -> None:
         global _pending_restart_wake_id
+        attempt = _restart_attempt
         try:
             await asyncio.sleep(RESTART_WAKE_DELAY_S)
-            await restart_server(None)
-        except BaseException:
-            logger.exception("detached restart_orchestra failed; wake marker cleared")
+            if _pending_restart_wake_id != wake_id:
+                return
+            await restart_server(None, readiness=readiness, expected_wake_id=wake_id)
+        except BaseException as error:
             if _pending_restart_wake_id == wake_id:
                 _pending_restart_wake_id = None
-            clear_restart_orchestra_wake(expected_wake_id=wake_id)
+                if _restart_attempt == attempt and superseded_drain_id and drain.drain_id == superseded_drain_id:
+                    manager.end_drain()
+                clear_restart_orchestra_wake(expected_wake_id=wake_id)
+            if isinstance(error, _RestartReadinessRejected):
+                _report_restart_preflight_failure(wake_request, str(error.detail), wake_id)
+            else:
+                logger.exception("detached restart_orchestra failed")
 
     task = asyncio.create_task(_run())
     _restart_tasks.add(task)

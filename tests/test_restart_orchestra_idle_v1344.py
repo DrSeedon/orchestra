@@ -13,6 +13,7 @@ import pytest_asyncio
 from app import db, main as app_main, manager as manager_module, mcp_stdio
 from app.restart_drain import DrainController, DrainState, get_drain_controller
 from app.routes import system
+from tests.test_restart_mcp_preflight import checkout, fast_restart_readiness
 from tests.test_restart_wake_v1321 import (
     _patch_fast_stagger_sleep,
     _save_agy_session,
@@ -25,7 +26,7 @@ REQUEST = {"session_id": "root", "session_name": ROOT, "scope": "/orchestra", "r
 
 
 @pytest_asyncio.fixture
-async def fleet(monkeypatch):
+async def fleet(monkeypatch, fast_restart_readiness):
     root = SimpleNamespace(id="root", name=ROOT, status="running", is_busy=False)
     other = SimpleNamespace(id="other", name=OTHER, status="running", is_busy=False)
     mgr = SimpleNamespace(sessions={s.id: s for s in (other, root)}, draining=False)

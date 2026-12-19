@@ -21,6 +21,7 @@ from app.routes import (
     sessions as sessions_routes,
     system as system_routes,
 )
+from tests.test_restart_mcp_preflight import checkout, fast_restart_readiness
 
 pytestmark = pytest.mark.usefixtures("no_real_exit_guard")
 
@@ -169,7 +170,7 @@ async def test_active_owner_defers_restart_without_pending_countdown_banner(monk
 
 @pytest.mark.asyncio
 async def test_deferred_waiter_extends_on_new_activity_and_fires_after_continuous_quiet(
-    monkeypatch, advance_owner_clock,
+    monkeypatch, advance_owner_clock, fast_restart_readiness,
 ):
     _seed_orchestra_root_orch()
     monkeypatch.setenv("ORCHESTRA_RESTART_OWNER_QUIET_S", "0.15")
@@ -177,7 +178,7 @@ async def test_deferred_waiter_extends_on_new_activity_and_fires_after_continuou
     fired = asyncio.Event()
     fired_reasons: list[str] = []
 
-    async def fake_schedule(wake_request: dict) -> dict:
+    async def fake_schedule(wake_request: dict, *, readiness: bytes) -> dict:
         fired_reasons.append(str(wake_request.get("reason") or ""))
         fired.set()
         return {"ok": True, "scheduled": True, "wake_scheduled": True, "wake_id": "deferred-fired"}
@@ -350,7 +351,7 @@ async def test_force_while_owner_active_bypasses_gate_and_cancels_deferred_watch
 
     schedule_calls: list[dict] = []
 
-    async def fake_schedule(wake_request: dict) -> dict:
+    async def fake_schedule(wake_request: dict, *, readiness: bytes) -> dict:
         schedule_calls.append(dict(wake_request))
         return {"ok": True, "scheduled": True, "wake_scheduled": True, "wake_id": "forced-now"}
 

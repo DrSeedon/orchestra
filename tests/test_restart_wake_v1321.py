@@ -18,6 +18,7 @@ from app.mcp_proof import issue_mcp_proof
 from app.native_requests import bind_session, profile_epoch
 from app.routes import system as system_routes
 from tests.test_antigravity_acp import stand
+from tests.test_restart_mcp_preflight import checkout, fast_restart_readiness
 
 pytestmark = pytest.mark.usefixtures("no_real_exit_guard")
 
@@ -502,7 +503,9 @@ async def test_restart_orchestra_wake_survives_startup_cancellation(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_forced_restart_orchestra_returns_promptly_without_waiting_on_callers_turn(tmp_path, monkeypatch):
+async def test_forced_restart_orchestra_returns_promptly_without_waiting_on_callers_turn(
+    tmp_path, monkeypatch, fast_restart_readiness,
+):
     """V-1324: even an explicitly forced restart must reply before drain/flush."""
     import time
 
