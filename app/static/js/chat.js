@@ -2576,13 +2576,18 @@ const _RICH_CALLOUTS = {
     note: ['info', 'ℹ', 'Note'],
     warning: ['warn', '!', 'Warning'],
     important: ['violet', '!', 'Important'],
+    violet: ['violet', '!', 'Important'],
+    muted: ['muted', '○', 'Muted'],
     caution: ['err', '!', 'Caution'],
 };
 const _RICH_INLINE_START = new RegExp(':(?:' + [...Object.keys(_RICH_BADGES), 'bar'].join('|') + ')\\[');
 const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/;
 const _RICH_INLINE_IN_LABEL = /(\\*):([a-z]+)\[((?:\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/g;
 const _RICH_BAR = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/;
-const _RICH_CALLOUT = /^( {0,3}>)[ \t]*\[!(ok|err|warn|info|tip|note|warning|important|caution)\](?:[ \t]+([^\n]*))?(?=\n|$)/i;
+const _RICH_CALLOUT = new RegExp(
+    String.raw`^( {0,3}>)[ \t]*\[!(${Object.keys(_RICH_CALLOUTS).join('|')})\](?:[ \t]+([^\n]*))?(?=\n|$)`,
+    'i',
+);
 const _RICH_MD_LINK = /\[([^\[\]\r\n]+)\]\(((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+)\)/g;
 const _RICH_BARE_FILE_URI = /(?<!\w)(file:\/\/\/[^\s<>\]\)]+)/gi;
 let _richMarkdownParser;

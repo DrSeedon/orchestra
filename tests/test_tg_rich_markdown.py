@@ -47,7 +47,7 @@ def test_progress_is_compact_text(label, expected):
         ("oK", "🟢 Успех"), ("err", "🔴 Ошибка"), ("warn", "🟡 Предупреждение"),
         ("info", "ℹ️ Сведения"), ("tip", "💡 Совет"), ("NOTE", "ℹ️ Заметка"),
         ("WARNING", "🟡 Предупреждение"), ("IMPORTANT", "❗ Важно"),
-        ("CAUTION", "🔴 Осторожно"),
+        ("CAUTION", "🔴 Осторожно"), ("ViOlEt", "🟣 Важно"), ("MUTED", "⚪ Нейтрально"),
     ],
 )
 def test_callout_default_header_and_nested_body(marker, heading):
@@ -57,6 +57,58 @@ def test_callout_default_header_and_nested_body(marker, heading):
     assert "Metric 🟢 PASS" in text
     assert "5% · 7d" in text
     assert {entity.type for entity in entities} == {"bold", "blockquote"}
+
+
+def test_muted_callout_in_telegram_bridge_and_plain_fallback(monkeypatch):
+    from app import tg_bridge
+
+    source = (
+        "> [!MuTeD] 4. Example <literal> `🔧`\r\n"
+        "> **Quoted** [Docs](https://example.test/)\r\n\r\nOutside"
+    )
+    prefix = "🧪\n"
+    text, entities = tg_bridge._md_entities(source, base_offset=3)
+    quote = "⚪ 4. Example <literal> 🔧\nQuoted Docs"
+    assert text == quote + "\n\nOutside"
+    encoded = (prefix + text).encode("utf-16-le")
+    spans = []
+    for entity in entities:
+        start = 2 * entity.offset
+        end = start + 2 * entity.length
+        spans.append((entity.type, encoded[start:end].decode("utf-16-le")))
+    assert spans == [
+        ("code", "🔧"),
+        ("bold", "4. Example <literal> 🔧"),
+        ("bold", "Quoted"),
+        ("text_link", "Docs"),
+        ("blockquote", quote),
+    ]
+
+    def conversion_failed(_text):
+        raise ValueError("synthetic converter failure")
+
+    monkeypatch.setattr(tg_bridge, "md_convert", conversion_failed)
+    expected = source.replace(
+        "> [!MuTeD] 4. Example <literal> `🔧`", r"> ⚪ **4. Example \<literal\> `🔧`**",
+    )
+    assert tg_bridge._md_entities(source) == (expected, [])
+
+
+def test_muted_callout_only_rewrites_known_quote_headers():
+    literal = (
+        "Inline [!muted] and `> [!violet]`\n\n"
+        "> [!unknown] Title\n> [!muted] inside an existing quote\n\n"
+        "> \\[!muted] Escaped\n\n"
+        "\\> [!violet] Escaped quote\n\n"
+        "> [!muted]tight\n\n"
+        "> [!muted-extra] Unknown\n\n"
+        "> `[!muted]`\n\n"
+        "> ```md\n> > [!muted] Fenced\n> ```\n\n"
+        "    > [!violet] Indented code"
+    )
+    assert telegram_rich_fallback(literal) == literal
+    source = "> Ordinary quote\r> > [!muted]\r> > Nested\r\r> [!violet] End"
+    assert telegram_rich_fallback(source) == "> Ordinary quote\r> > ⚪ **Нейтрально**\r> > Nested\r\r> 🟣 **End**"
 
 
 def test_code_spans_and_fences_are_preserved_byte_for_byte():

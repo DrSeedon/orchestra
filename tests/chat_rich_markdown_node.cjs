@@ -91,6 +91,40 @@ test('callout cards preserve nested lists, Markdown, code and reference links', 
     }
 });
 
+test('muted callouts have a neutral card and preserve body and quote boundaries', () => {
+    const html = render([
+        '> [!MuTeD] 4. Example <literal> `🔧`',
+        '> **Quoted** [Docs](https://example.test/)',
+        '> > [!ViOlEt]',
+        '> > Nested',
+        '',
+        'Outside',
+    ].join('\r\n'));
+    assert.match(html, /rich-callout rich-muted/);
+    assert.match(html, /rich-callout-title.*4\. Example &lt;literal&gt; <code>🔧<\/code>/);
+    assert.match(html, /<strong>Quoted<\/strong> <a href="https:\/\/example\.test\/">Docs<\/a>/);
+    assert.match(html, /rich-callout rich-violet.*rich-callout-title.*Important/);
+    assert.match(html, /<p>Nested<\/p>\n<\/div><\/div>\n<\/div><\/div>\n<p>Outside<\/p>/);
+    assert.match(render('> [!muted]'), /rich-callout-title.*Muted/);
+    assert.equal(render('> [!violet]'), render('> [!important]'));
+});
+
+test('muted and violet markers stay literal outside recognized quote headers', () => {
+    for (const source of [
+        'Inline [!muted] and `> [!violet]`',
+        '> [!unknown] Title\n> [!muted] inside an existing quote',
+        '> \\[!muted] Escaped',
+        '\\> [!violet] Escaped quote',
+        '> [!muted]tight',
+        '> [!muted-extra] Unknown',
+        '> `[!muted]`',
+        '> ```md\n> > [!muted] Fenced\n> ```',
+        '    > [!violet] Indented code',
+    ]) {
+        assert.equal(render(source), marked.parse(source), source);
+    }
+});
+
 test('inline code, fenced code and unfinished streaming input stay intact', () => {
     for (const text of [
         '`literal :ok[PASS]` and ``:bar[64.5%] ` [!ok]``',

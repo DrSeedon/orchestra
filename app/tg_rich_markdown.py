@@ -21,15 +21,16 @@ _CALLOUTS = {
     b"ok": ("🟢", "Успех"), b"err": ("🔴", "Ошибка"),
     b"warn": ("🟡", "Предупреждение"), b"info": ("ℹ️", "Сведения"),
     b"tip": ("💡", "Совет"), b"note": ("ℹ️", "Заметка"),
-    b"warning": ("🟡", "Предупреждение"), b"important": ("❗", "Важно"),
-    b"caution": ("🔴", "Осторожно"),
+    b"warning": ("🟡", "Предупреждение"), b"caution": ("🔴", "Осторожно"),
+    b"important": ("❗", "Важно"), b"violet": ("🟣", "Важно"),
+    b"muted": ("⚪", "Нейтрально"),
 }
 _INLINE_START = re.compile(rb":(" + b"|".join(_BADGES) + rb")\[")
 _INLINE = re.compile(rb"(?<!\\)(?:\\\\)*(" + _INLINE_START.pattern + rb"((?:`[^`\r\n]+`|[^\[\]\r\n`])+)\])")
 _SINGLE_CODE_BADGE = re.compile(rb"^" + _INLINE_START.pattern + rb"((?:`[^`\r\n]+`|[^\[\]\r\n`])+)\]$")
 _CODE_SPAN_SPLIT = re.compile(r"(`[^`\r\n]+`)")
 _CALLOUT = re.compile(
-    rb">[ \t]*\[!(" + b"|".join(_CALLOUTS) + rb")\](?:[ \t]+([^\r\n]*))?(?=\r?\n|$)",
+    rb">[ \t]*\[!(" + b"|".join(_CALLOUTS) + rb")\](?:[ \t]+([^\r\n]*))?(?=[\r\n]|$)",
     re.IGNORECASE,
 )
 _BAR = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\\?\|\s*(.*))?")

@@ -119,6 +119,9 @@
 - **Added** case-insensitive search with line context and optional regex in the
   archived tool-output readers (V-1492).
 
+- **Fixed** `muted` and `violet` Markdown callouts rendering as raw markers in
+  Telegram and the dashboard. Muted callouts use a neutral dashboard style (V-1618).
+
 - **Added** native `workflow_run` (V-1491): asynchronous Python workflows with
   scoped worker access, durable delivery tracking, parallel and multi-turn agents,
   structured results and cleanup that preserves unfinished Git work.

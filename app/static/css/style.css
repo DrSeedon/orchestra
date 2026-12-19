@@ -1173,6 +1173,11 @@ textarea:disabled, button:disabled { opacity: 0.4; cursor: not-allowed; }
     background: linear-gradient(135deg, color-mix(in srgb, var(--rich-accent) 11%, var(--surface)), var(--surface));
     color: var(--ink);
 }
+.rich-callout.rich-muted {
+    --rich-accent: var(--ink-dim);
+    --rich-ink: var(--ink-muted);
+    background: var(--surface);
+}
 .rich-callout-title { color: var(--rich-ink); font-weight: 700; }
 .rich-callout-title > span { display: inline-block; min-width: 1.15em; }
 .rich-callout-body > :last-child { margin-bottom: 0; }
