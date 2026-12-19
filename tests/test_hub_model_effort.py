@@ -103,7 +103,12 @@ async def test_schema_access_and_deadline_guards(tmp_path, monkeypatch):
     for compact in ("0", "1"):
         monkeypatch.setenv("ORCHESTRA_MCP_COMPACT", compact)
         tool = next(t for t in await mcp_stdio.mcp.list_tools() if t.name == "spawn_worker")
-        assert set(tool.inputSchema["properties"]["effort"]["enum"]) == {"", "max", "xhigh", "persistent"}
+        effort_prop = tool.inputSchema["properties"]["effort"]
+        enum_vals = effort_prop.get("enum") or next(
+            branch["enum"] for branch in effort_prop.get("anyOf", []) if "enum" in branch
+        )
+        assert set(enum_vals) == {"max", "xhigh", "persistent"}
+        assert "" not in enum_vals
     args = dict(name="worker", cwd=str(tmp_path), model="hubastra", effort="max")
     response = await sessions.create_session(sessions.CreateSessionRequest(**args, persistent_deadline_seconds=7200))
     assert response.status_code == 400

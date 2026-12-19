@@ -1752,7 +1752,7 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        auto_task_title: str = "",
                        auto_task_priority: int = 2,
                        auto_task_acceptance_command: str = "",
-                       effort: Literal["", "max", "xhigh", "persistent"] = "",
+                       effort: Literal["max", "xhigh", "persistent"] | None = None,
                        persistent_deadline_seconds: int | None = None) -> str:
     """Spawn an isolated git worktree worker. Follow model-routing, with no paid fallback.
     Bind an existing task_id OR create auto_task_title (priority 0-3, orchestrator-only
