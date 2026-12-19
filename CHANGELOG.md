@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** worker creation on nested source branches with a tracked knowledge
+  base and no personal memory layout. Definite layout conflicts on the selected
+  branch now return HTTP 409 before task or worktree allocation (V-1636).
+
 - **Fixed** Gemini rejecting the MCP catalog when `spawn_worker` advertised
   an empty effort option. Effort remains optional.
 - **Added** an offline check of compact, full and deferred MCP tool schemas

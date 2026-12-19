@@ -43,7 +43,7 @@ from app.workspace import (
     create_worktree, discard_prepared_worktree, remove_worktree,
     parse_owned_dirs,
     validate_repo_root, resolve_base_branch as resolve_git_base_branch,
-    repo_root, preflight_worktree_layout,
+    repo_root, preflight_worktree_layout, WorktreeLayoutConflict,
 )
 from app.models import (
     COMPAT_MODEL_SPECS, PersistentModeError, require_persistent_worker,
@@ -1028,10 +1028,16 @@ class SessionManager:
             base_branch = self._resolve_base_branch(
                 base_branch, pipeline, role, parent_name, scope, repo_path,
             )
-            await asyncio.to_thread(
-                preflight_worktree_layout, repo_path, name, task_id, base_branch,
-                allocating_task=should_allocate_task,
-            )
+            try:
+                await asyncio.to_thread(
+                    preflight_worktree_layout, repo_path, name,
+                    public_task_ref(task_identity) if task_identity else task_id, base_branch,
+                    allocating_task=should_allocate_task, scope=scope,
+                )
+            except WorktreeLayoutConflict as error:
+                raise SpawnConflict(
+                    str(error), "ORCHESTRA_LAYOUT_MISSING", {"code": "CHECK_PROJECT_LAYOUT"},
+                ) from error
 
         allocated_task_id = None
         if should_allocate_task:
@@ -1139,6 +1145,8 @@ class SessionManager:
                 branch=session.branch or session.base_branch,
                 stored_overlay=session.prompt_overlay, old_prompt="",
                 repository_path=session.worktree_path or "",
+                # Apply the same proof as resume only to the actual prepared worktree.
+                _resume_cwd=session.cwd if prepared_worktree else "",
                 parent_name=parent_name,
             )
             if not session.is_root_orchestrator:

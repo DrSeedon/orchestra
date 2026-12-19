@@ -852,37 +852,76 @@ def _worker_branch(repo: Path, name: str, task_id: str) -> str:
     return f"feat/{_slugify(str(repo))}/{name}"
 
 
-def preflight_worktree_layout(
-    repo_path: str, name: str, task_id: str, base_branch: str, *, allocating_task: bool,
-) -> None:
-    """Refuse a definite missing-memory prerequisite before spawn allocations.
+class WorktreeLayoutConflict(ValueError):
+    """Missing layout proven before allocating any spawn resources."""
 
-    This is read-only: no worker-branch migration or layout bootstrap. A selected
-    branch that already carries layout may work independently of the checkout;
-    leave its validation to the existing worktree lifecycle. Late errors retain
-    their original exception type and ambiguous HTTP outcome.
-    """
-    from app.orchestra_layout import LayoutMigrationError
-    from app.prompting import load_worker_memory
+
+def _layout_tree_entries(repo: Path, oid: str, *paths: str) -> dict[str, str]:
+    """Read Git entry types without descending into KB, task or private data."""
+    tree = _git_cmd(
+        ["git", "ls-tree", "-z", oid, "--", *paths],
+        cwd=str(repo), capture_output=True, text=True, errors="surrogateescape",
+    )
+    if tree.returncode != 0:
+        raise RuntimeError("cannot inspect spawn source layout")
+    entries = {}
+    for record in tree.stdout.split("\0"):
+        if record:
+            metadata, path = record.split("\t", 1)
+            entries[path] = metadata.split()[1]
+    return entries
+
+
+def preflight_worktree_layout(
+    repo_path: str, name: str, task_id: str, base_branch: str, *, allocating_task: bool, scope: str = "",
+) -> None:
+    """Reject definite layout conflicts without preparing or migrating a worktree."""
+    from app.orchestra_layout import (
+        LayoutMigrationError, _CORE_PIPELINE_MARKER, _LEGACY_LAYOUT_ROOTS, has_effective_layout,
+    )
+    from app.prompting import _nested_kb_scope
 
     repo = Path(repo_path)
-    try:
-        # No repository_path: that mode may migrate a linked worker branch.
-        load_worker_memory(name, "", str(repo), allow_absent_project=True)
-    except LayoutMigrationError as error:
-        ref = base_branch
-        if not allocating_task:
-            ref = _inspect_branch_ref(repo, _worker_branch(repo, name, task_id)) or ref
-        selected_layout = _git_cmd(
-            ["git", "ls-tree", ref, "--", ".orchestra/layout.json"],
-            cwd=str(repo), capture_output=True, text=True,
+    if has_effective_layout(repo):
+        # Current bases may migrate historical branches or supply an ignored layout.
+        return
+
+    branch = base_branch
+    oid = None
+    if not allocating_task:
+        worker = _worker_branch(repo, name, task_id)
+        oid = _inspect_branch_ref(repo, worker)
+        if oid:
+            branch = worker
+    if not oid:
+        # Match create_worktree even when a tag has the same short name.
+        oid = _resolve_commit_oid(repo, f"refs/heads/{base_branch}")
+
+    # Include the root itself for a file/link, and its immediate entries for a tree.
+    entries = _layout_tree_entries(
+        repo, oid, ".orchestra", ".orchestra/", *map(str, _LEGACY_LAYOUT_ROOTS),
+    )
+    if entries.get(".orchestra/layout.json") == "blob":
+        return
+    if private_folder.has_worker_memory_project_state(repo):
+        error = LayoutMigrationError(
+            "ORCHESTRA_LAYOUT_MISSING", repo, ".orchestra/layout.json is missing",
         )
-        if selected_layout.returncode != 0:
-            raise RuntimeError("cannot inspect spawn source layout") from error
-        if selected_layout.stdout:
-            return
-        # Only this pre-allocation refusal uses the existing HTTP 409 mapping.
-        raise ValueError(str(error)) from error
+        raise WorktreeLayoutConflict(str(error)) from error
+
+    if entries.get(".orchestra/pipelines") == "tree" and _layout_tree_entries(
+        repo, oid, str(_CORE_PIPELINE_MARKER),
+    ):
+        # Public core may have a gitignored layout. Check ignore rules in the actual checkout.
+        return
+    allowed = {".orchestra/tasks", ".orchestra/private"}
+    if entries.get(".orchestra/kb") == "tree" and _nested_kb_scope(scope, repo):
+        allowed.add(".orchestra/kb")
+    if any(path not in allowed or kind != "tree" for path, kind in entries.items()):
+        raise WorktreeLayoutConflict(
+            f"ORCHESTRA_LAYOUT_MISSING: selected branch '{branch}' in {repo} has managed "
+            "state without .orchestra/layout.json. Check the branch layout and project scope."
+        )
 
 
 def create_worktree(repo_path: str, name: str, task_id: str = "",
@@ -897,7 +936,7 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
         if base_commit:
             base_ref = _resolve_commit_oid(repo, base_commit)
         else:
-            base_ref = resolve_base_branch(str(repo), base_branch)
+            base_ref = "refs/heads/" + resolve_base_branch(str(repo), base_branch)
 
         # Слаг от repo root, НЕ от scope сессии: родитель может спавнить в чужой проект,
         # и тогда scope-имя папки/ветки врёт про то, какому репозиторию worktree принадлежит.

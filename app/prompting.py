@@ -198,34 +198,41 @@ def safe_format_prompt(template: str, **kwargs: str) -> str:
     return _IDENTITY_PLACEHOLDERS.sub(lambda m: kwargs.get(m.group(1), m.group(0)), template)
 
 
-def _nested_kb_without_memory(scope: str, cwd: str, worktree: Path, primary: Path) -> bool:
-    """Prove a resumed session owns a KB-only branch of a nested source repo.
-
-    The parent's layout identifies the routing scope only. It never authorizes
-    reads from either checkout or supplies the session's personal memory.
-    """
-    from app.orchestra_layout import (
-        JOURNAL_FILE, LAYOUT_FILE, _has_legacy_layout_roots, _layout_state,
-    )
-    from app.workspace import validate_repo_root
+def _nested_kb_scope(scope: str, primary: Path) -> bool:
+    """Check only the supplied routing scope. Its layout never supplies worker memory."""
+    from app.orchestra_layout import JOURNAL_FILE, LAYOUT_FILE, _has_legacy_layout_roots, _layout_state
 
     if not scope:
         return False
     parent = Path(scope)
-    if not parent.is_absolute() or Path(cwd) != worktree or primary == worktree:
-        return False
-    if parent not in primary.parents:
+    if not parent.is_absolute() or parent not in primary.parents:
         return False
     marker = parent / LAYOUT_FILE
     try:
-        if parent.resolve(strict=True) != parent or worktree.resolve(strict=True) != worktree:
+        if parent.resolve(strict=True) != parent:
             return False
         if (parent / ".git").exists() or (parent / ".git").is_symlink():
             return False
         if marker.parent.is_symlink() or marker.is_symlink() or not marker.is_file():
             return False
-        if (_has_legacy_layout_roots(parent) or (parent / JOURNAL_FILE).is_symlink()
-                or _layout_state(parent)[0] != "current"):
+        return (
+            not _has_legacy_layout_roots(parent)
+            and not (parent / JOURNAL_FILE).is_symlink()
+            and _layout_state(parent)[0] == "current"
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def _nested_kb_without_memory(scope: str, cwd: str, worktree: Path, primary: Path) -> bool:
+    """Prove a prepared or resumed session owns a KB-only nested source worktree."""
+    from app.orchestra_layout import _has_legacy_layout_roots
+    from app.workspace import validate_repo_root
+
+    if Path(cwd) != worktree or primary == worktree or not _nested_kb_scope(scope, primary):
+        return False
+    try:
+        if worktree.resolve(strict=True) != worktree:
             return False
         if _has_worker_memory_project_state(primary) or _has_legacy_layout_roots(worktree):
             return False
@@ -290,8 +297,8 @@ def load_worker_memory(
                 primary = _base_checkout(base)
                 if not any(_has_worker_memory_project_state(root) for root in (base, primary)):
                     return ""
-                # Only after the migration probe has returned normally. The scope
-                # alone cannot opt a new session or task transition into this case.
+                # Only a prepared or resumed session supplies its actual cwd.
+                # A scope and repository path alone cannot opt into this case.
                 if _resume_cwd and repository_path and _nested_kb_without_memory(
                     scope, _resume_cwd, base, primary,
                 ):
