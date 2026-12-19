@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("app.session")
 
 PRICE_MAY_BE_UNDERSTATED_MARKER = "[price_may_be_understated]"
+REQUEST_TOO_LARGE = "request_too_large"
 STEER_RECOVERY_RETRY_DELAYS = (1.0, 5.0, 30.0)
 # One-second checks for a deferred mailbox batch, beyond the 660 s compact budget.
 MAILBOX_DEFER_POLLS = 900
@@ -60,6 +61,10 @@ UNATTENDED_PROVENANCE_SUBTYPES = frozenset({
     "webhook",
     "inbox_event",
 })
+
+
+def is_request_too_large(event: AgentEvent) -> bool:
+    return event.metadata.get("ok") is False and event.metadata.get("stop_reason") == REQUEST_TOO_LARGE
 
 
 def _free_turn_cost_summary(api_equivalent: object) -> str:
@@ -824,6 +829,7 @@ class TurnManager:
         s = self.s
         s._cancel_checklist_reminder()
         meta = event.metadata
+        request_too_large = is_request_too_large(event)
         self._observe_prefix_cache(event)
         invocation_id = getattr(s, "_skillcache_invocation_id", None)
         lineage = {}
@@ -879,6 +885,9 @@ class TurnManager:
             # The typed provider aggregate may be incomplete. Keep its current context below.
             usage = None
             cost_unaccounted = turn_meta["cost_usd"] is None
+        if request_too_large and s._compacting and "session_id" in turn_meta:
+            # A rejected compact acknowledgement cannot adopt its candidate context.
+            turn_meta = {**turn_meta, "session_id": None}
         aggregate = usage.aggregate if usage is not None else None
         api_equivalent = None
         if billing_mode == "free":
@@ -904,6 +913,10 @@ class TurnManager:
                 normalized_payload = {**normalized_payload, "api_equivalent_usd": api_equivalent}
         s._turn_start = 0
         ok, sr, nt = s._cost.apply_turn_result(turn_meta, usage, estimated=use_estimate)
+        if request_too_large:
+            s._turn_logs.append(s._record_request_too_large())
+        elif ok and not s._compacting:
+            s._request_too_large = False
         if billing_mode != "free" and turn_meta.get("cost_unaccounted"):
             cost_unaccounted = True
         if ok and sr == "end_turn" and s.backend_type == "antigravity" and meta.get("profile_epoch"):
@@ -934,9 +947,9 @@ class TurnManager:
         if event_id:
             baseline_fields = {}
             if (billing_mode != "free" and not use_estimate
-                    and not meta.get("cost_is_delta") and meta.get("session_id")):
+                    and not meta.get("cost_is_delta") and turn_meta.get("session_id")):
                 baseline_fields = {
-                    "native_session_id": str(meta["session_id"]),
+                    "native_session_id": str(turn_meta["session_id"]),
                     "provider_cost_usd": (
                         s._last_cost if meta.get("provider_cost_cumulative") and meta.get("cost_usd") is not None
                         else meta.get("cost_usd")
@@ -976,15 +989,15 @@ class TurnManager:
                 **baseline_fields,
                 **quota_snapshot["state"],
             )
-        context_known, context_reason = s._cost.update_context_from_turn(
-            turn_meta, event.usage,
-        )
+        context_known, context_reason = False, None
+        if not (request_too_large and s._compacting):
+            context_known, context_reason = s._cost.update_context_from_turn(turn_meta, event.usage)
         if context_reason:
             s._log(
                 "status",
                 f"context unknown ({context_reason}); automatic compaction skipped",
             )
-        if not context_known:
+        if not context_known and not request_too_large:
             s._cancel_precompact_timer("context_unknown")
         subscription_limited = s._session_limit_hit
         # A failed segment is recoverable only on positive SDK evidence.
@@ -1002,22 +1015,23 @@ class TurnManager:
         )
         will_auto_continue = can_continue and s._auto_continue_count < s.AUTO_CONTINUE_MAX
         allow_context_compaction = (
-            not subscription_limited and not will_auto_continue
+            not subscription_limited and not will_auto_continue and not s._request_too_large
         )
         # Deferred context (Claude) still holds the PREVIOUS turn's number;
         # only the fresh API reading may schedule compaction for this turn.
         context_deferred = bool(meta.get("context_deferred")) or isinstance(
             getattr(event.usage, "current", None), DeferredContext)
-        s._spawn_bg(
-            s._refresh_context_from_api(
-                schedule_compaction_on_success=(
-                    allow_context_compaction
-                    and (not context_known or context_deferred)
+        if not request_too_large:
+            s._spawn_bg(
+                s._refresh_context_from_api(
+                    schedule_compaction_on_success=(
+                        allow_context_compaction
+                        and (not context_known or context_deferred)
+                    ),
                 ),
             )
-        )
 
-        if not ok and not will_auto_continue:
+        if not ok and not will_auto_continue and not request_too_large:
             # CLI injects [ede_diagnostic] telemetry on interrupt — cosmetic noise, not real errors
             errors = [e for e in (meta.get("errors") or []) if not str(e).startswith("[ede_diagnostic]")]
             if sr == "interrupted":
@@ -1079,7 +1093,8 @@ class TurnManager:
         server_error_retry = None
         model_error = str(meta.get("model_error") or "")
         job_failure = not ok and self._handle_job_failure(sr, model_error)
-        if not ok and not job_failure and model_error == "server_error" and not subscription_limited:
+        if (not ok and not job_failure and not request_too_large
+                and model_error == "server_error" and not subscription_limited):
             if s._server_error_retries < s.SERVER_ERROR_MAX_RETRIES:
                 s._server_error_retries += 1
                 delay = s.SERVER_ERROR_RETRY_DELAY * s._server_error_retries
@@ -1783,6 +1798,8 @@ class TurnManager:
         if is_draining():
             return
         s = self.s
+        if getattr(s, "_request_too_large", False) is True:
+            return
         from app.runtime_registry import get_runtime
         if not get_runtime(s.backend_type).capabilities.automated_prompts:
             threshold_pct = _auto_compact_threshold_pct(s)
@@ -1842,6 +1859,8 @@ class TurnManager:
         if is_draining():
             return False
         s = self.s
+        if getattr(s, "_request_too_large", False) is True:
+            return False
         measured = _codex_pre_limit_threshold(s)
         if measured is None or not auto_compact_enabled():
             return False

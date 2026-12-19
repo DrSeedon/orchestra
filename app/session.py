@@ -68,8 +68,10 @@ from app.session_state import (  # noqa: F401 — re-exported: importers use app
 )
 from app.session_turns import (
     CRITICAL_AUTO_COMPACT_PCT,
+    REQUEST_TOO_LARGE,
     TURN_END_HOLD_STRICT_RUNTIMES,
     injection_overflows_context,
+    is_request_too_large,
     TurnManager,
     _auto_compact_threshold_pct,
 )
@@ -286,6 +288,16 @@ _COMPACT_TAIL_TYPES = ("user_message", "text")
 
 
 _TERMINAL_COMPACT_ERRORS = ("working directory does not exist",)
+_REQUEST_TOO_LARGE_MESSAGE = (
+    "The provider rejected the request with HTTP 413 because its body exceeds the size limit. "
+    "Try manual compaction if feasible, or start a fresh context. Send media in smaller batches."
+)
+
+
+class _CompactRequestTooLarge(Exception):
+    def __init__(self, cost: float):
+        super().__init__(_REQUEST_TOO_LARGE_MESSAGE)
+        self.cost = cost
 
 
 def _is_terminal_compact_error(error: str) -> bool:
@@ -647,6 +659,7 @@ class AgentSession:
 
     _backend: Optional["BackendLike"] = field(default=None, repr=False)
     _runtime_error: str = field(default="", repr=False)
+    _request_too_large: bool = field(default=False, repr=False)
     _listen_task: Optional[asyncio.Task] = field(default=None, repr=False)
     _heartbeat_task: Optional[asyncio.Task] = field(default=None, repr=False)
     _background_tasks: set = field(default_factory=set, repr=False)
@@ -874,6 +887,7 @@ class AgentSession:
     def _cancel_precompact_timer(self, reason: str = "activity") -> None:
         # Clear session signals the reset here even when there is no active timer.
         if reason == "session_clear":
+            self._request_too_large = False
             self._discard_post_compact_rehydrate()
         if self._precompact_timer_task and not self._precompact_timer_task.done():
             self._precompact_timer_task.cancel()
@@ -2195,6 +2209,7 @@ class AgentSession:
                 and not self._overflow_compact_scheduled
                 and self.status != AgentStatus.RUNNING
                 and self.backend_type == "claude"
+                and not self._request_too_large
                 and auto_compact_enabled()
                 and self._last_context.get("total_tokens") != self._overflow_guard_tokens
                 and injection_overflows_context(
@@ -4014,6 +4029,12 @@ class AgentSession:
 
     # ── Unified event handler ──
 
+    def _record_request_too_large(self) -> str:
+        self._request_too_large = True
+        self._cancel_precompact_timer(REQUEST_TOO_LARGE)
+        self._log("error", _REQUEST_TOO_LARGE_MESSAGE)
+        return _REQUEST_TOO_LARGE_MESSAGE
+
     def _sync_live_activity(self, event: AgentEvent) -> None:
         """Retire replayable live partials once their persisted record exists, and
         follow shell-task output files while the task runs."""
@@ -4893,6 +4914,7 @@ class AgentSession:
             permit = await self._compaction_permit()
 
     def _publish_codex_compact_context(self, result: dict) -> None:
+        self._request_too_large = False
         context_tokens = result.get("context_tokens")
         max_tokens = result.get("max_tokens")
         if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
@@ -4929,6 +4951,8 @@ class AgentSession:
     async def _run_scheduled_compact(
         self, snapshot: _CodexCompactSnapshot | None = None, *, before_send: bool = False,
     ) -> dict:
+        if self._request_too_large:
+            return {"ok": False, "deferred": True}
         if snapshot is None:
             if self.backend_type != "codex":
                 return await self.compact()
@@ -4936,6 +4960,7 @@ class AgentSession:
 
         def eligible():
             return (self.status in (AgentStatus.IDLE, AgentStatus.WAITING)
+                    and not self._request_too_large
                     and (before_send or not self._manually_interrupted)
                     and not _is_draining() and auto_compact_enabled()
                     and snapshot == self._codex_compact_snapshot())
@@ -5181,6 +5206,7 @@ class AgentSession:
             events = shared_events if shared_events is not None else backend.events().__aiter__()
             end_event = None
             next_event = None
+            pass_error = ""
             try:
                 while end_event is None or not persistent_stream:
                     if self._turn_start_cancel_gen != stop_gen:
@@ -5207,12 +5233,17 @@ class AgentSession:
                         next_event = None
                         if end_event is not None:
                             break
-                        raise RuntimeError("compact audit stream ended without turn_end")
+                        raise RuntimeError(pass_error or "compact audit stream ended without turn_end")
                     next_event = None
                     if end_event is not None:
                         continue
                     if event.type == "turn_end":
                         end_event = event
+                        if is_request_too_large(event):
+                            self._cost.apply_turn_result(
+                                {**event.metadata, "session_id": None}, event.usage,
+                            )
+                            raise _CompactRequestTooLarge(cost + self._turn_cost)
                         self._cost.apply_turn_result(event.metadata, event.usage)
                         cost += self._turn_cost
                     elif event.type in {"tool", "tool_result"}:
@@ -5227,7 +5258,9 @@ class AgentSession:
                             is_error=bool(event.metadata.get("is_error")),
                         )
                     elif event.type == "error":
-                        raise RuntimeError(event.content or "provider error during compact audit")
+                        pass_error = event.content or "provider error during compact audit"
+                        if persistent_stream:
+                            raise RuntimeError(pass_error)
                     elif event.type == "provider_limit":
                         self._handle_event(event)
                         if event.metadata.get("status") == "rejected":
@@ -5240,8 +5273,8 @@ class AgentSession:
                             await aclose()
                         except Exception:
                             pass
-            if end_event.metadata.get("ok") is not True:
-                raise RuntimeError("compact audit turn failed")
+            if pass_error or end_event.metadata.get("ok") is not True:
+                raise RuntimeError(pass_error or "compact audit turn failed")
             self._log_compact_event(
                 compact_id,
                 action="step_done",
@@ -5279,6 +5312,8 @@ class AgentSession:
                 f"${cost:.2f}, {time.monotonic() - started:.0f}s",
             )
             return result, False, cost
+        except _CompactRequestTooLarge:
+            raise
         except Exception as error:
             reason = f"{type(error).__name__}: {error}"[:400]
             self._log_compact_event(
@@ -5374,6 +5409,10 @@ class AgentSession:
                 self._wake_durable_message_deliveries()
             return {"ok": False, "error": error, "before_pct": before_pct}
 
+        def abort_oversized_compact(error: str) -> dict:
+            self._last_context = dict(pre_compact_context)
+            return abort_compact(error, flush_pending=False)
+
         if self._listen_task and not self._listen_task.done():
             self._listen_task.cancel()
             try:
@@ -5448,9 +5487,12 @@ class AgentSession:
                         summary_error = event.content or "provider error during compact"
                     elif event.type == "turn_end":
                         summary_turn = event
-                        if event.metadata.get("session_id"):
-                            self.session_id = event.metadata["session_id"]
-                        self._cost.apply_turn_result(event.metadata, event.usage)
+                        turn_meta = event.metadata
+                        if is_request_too_large(event):
+                            turn_meta = {**turn_meta, "session_id": None}
+                        elif turn_meta.get("session_id"):
+                            self.session_id = turn_meta["session_id"]
+                        self._cost.apply_turn_result(turn_meta, event.usage)
                         compact_cost += self._turn_cost
                         self._last_turn_api_calls = max(
                             1, int(event.metadata.get("num_turns") or 1),
@@ -5493,6 +5535,9 @@ class AgentSession:
                     except Exception:
                         pass
                     self._backend = None
+
+            if summary_turn is not None and is_request_too_large(summary_turn):
+                return abort_oversized_compact(self._record_request_too_large())
 
             if self._turn_start_cancel_gen != compact_stop_gen:
                 if keep_backend_open:
@@ -5541,18 +5586,24 @@ class AgentSession:
 
         audit_fallback = False
         if keep_backend_open:
+            audit_oversized = False
             try:
                 summary, audit_fallback, audit_cost = await self._agentic_audit_summary(
                     summary, compact_stop_gen, backend, compact_id,
                     provenance=provenance,
                 )
                 compact_cost += audit_cost
+            except _CompactRequestTooLarge as error:
+                compact_cost += error.cost
+                audit_oversized = True
             finally:
                 try:
                     await backend.disconnect()
                 except Exception:
                     logger.warning("[%s] backend disconnect failed after compact audit", self.name)
                 self._backend = None
+            if audit_oversized:
+                return abort_oversized_compact(self._record_request_too_large())
         if self._turn_start_cancel_gen != compact_stop_gen:
             return abort_compact("compaction cancelled by stop", flush_pending=False)
         tail = _preserved_tail(
@@ -5596,6 +5647,7 @@ class AgentSession:
         self._compact_ack_event = asyncio.Event()
         ack_event = self._compact_ack_event
         ack_deferred = False
+        ack_oversized = False
         try:
             async def start_ack_turn():
                 admit_execution(self, kind="substep")  # bounded substep of already-reserved compaction
@@ -5614,9 +5666,9 @@ class AgentSession:
                 if self.backend_type == "antigravity":
                     acknowledgement = InjectedMessage(acknowledgement, provenance, "")
                 await backend.send(acknowledgement)
-                if self.backend_type == "antigravity":
-                    # Per-turn backends need a reader AFTER submission. _ensure_backend
-                    # starts readers only for persistent streams, not this ACP adapter.
+                if self.backend_type in {"antigravity", "hub"}:
+                    # These runtimes need a reader after submission. _ensure_backend
+                    # starts readers only for persistent streams.
                     self._listen_task = asyncio.create_task(self._turn_event_loop())
                     self._listen_task.add_done_callback(self._on_task_done)
 
@@ -5636,11 +5688,20 @@ class AgentSession:
                 self._persist()
                 self._turns.publish_turn_finished()
                 return {"ok": False, "error": "ack turn did not complete", "before_pct": before_pct}
-            if self.backend_type == "antigravity" and not self._last_turn_ok:
-                await self._disconnect_backend()
-                self.status = AgentStatus.IDLE
-                result = abort_compact("Antigravity compact acknowledgement failed", flush_pending=False)
-                self._persist()
+            ack_oversized = not self._last_turn_ok and self._last_stop_reason == REQUEST_TOO_LARGE
+            if ack_oversized or (self.backend_type in {"antigravity", "hub"} and not self._last_turn_ok):
+                try:
+                    await self._disconnect_backend()
+                finally:
+                    self.status = AgentStatus.IDLE
+                    if ack_oversized:
+                        result = abort_oversized_compact(_REQUEST_TOO_LARGE_MESSAGE)
+                    else:
+                        result = abort_compact(
+                            f"{self.backend_type.capitalize()} compact acknowledgement failed",
+                            flush_pending=False,
+                        )
+                    self._persist()
                 return result
             if self._session_limit_hit:
                 error = "Claude subscription limit hit during compact acknowledgement"
@@ -5697,10 +5758,11 @@ class AgentSession:
             self._compact_ack_gen = -1
             self._compacting = False
             notify_drain_settled()
-            if self._pending_messages and not ack_deferred:
+            if self._pending_messages and not (ack_deferred or ack_oversized):
                 self._spawn_bg(self._flush_pending())
             self._wake_durable_message_deliveries()
 
+        self._request_too_large = False
         self.last_summary = _bounded_summary(summary)
         self.history_import_source = None
         # compact() hands the session a NEW native session_id, and every later
@@ -6229,6 +6291,7 @@ class AgentSession:
         self._handoff_config_dir = ""
         self._handoff_recovery_required = False
         self._runtime_error = ""
+        self._request_too_large = False
         self._session_limit_hit = False
         self._cancel_precompact_timer("text_tail_model_switch")
         if old_runtime == "hub":
@@ -7285,7 +7348,9 @@ class AgentSession:
             "status": "broken" if writer_error is not None else self._display_status(), "model": self.model,
             "model_reason": self.effective_model_reason,
             "runtime_connection": runtime_connection,
-            "runtime_error": writer_error.envelope() if writer_error else self._runtime_error or None,
+            "runtime_error": writer_error.envelope() if writer_error else (
+                self._runtime_error or (_REQUEST_TOO_LARGE_MESSAGE if self._request_too_large else None)
+            ),
             "cost_usd": round(self.cost_usd, 4),
             "cost_usd_cached": round(self.cost_usd_cached, 4),
             "branch": self.branch,
