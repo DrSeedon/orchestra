@@ -45,9 +45,13 @@ N/N-1 rollback drill, startup rollback guard (`V-1383`), and incident troublesho
    /srv/orchestra/scripts/cutover_hub_acp_mux.sh --dry-run
    sudo /srv/orchestra/scripts/cutover_hub_acp_mux.sh --apply
    ```
-   - Isolates Hub Gemini (`hub-gemini-4-neon`, `hub-gemini-4-hydrogen`) onto its own unit
+   - Isolates Hub Gemini (`hub-gemini-4-neon`, `hub-gemini-4-helium`, and compatible
+     routes such as `hub-gemini-4-hydrogen`) onto its own unit
      (`MemoryHigh=3G`, `MemoryMax=4G`, `OOMScoreAdjust=900`, private state DB) and writes
      `/etc/systemd/system/orchestra.service.d/25-hub-acp-mux.conf` (`ORCHESTRA_HUB_ACP_MUX=1`).
+   - Use `hubhelium` (High) for fast Hub Gemini work. When Hub is unavailable, the rare
+     local native video or voice fallback is `agy-helium-medium` or `agy-helium` (High),
+     subject to the 60% local Gemini five-hour worker cutoff.
    - Instant rollback: `sudo /srv/orchestra/scripts/cutover_hub_acp_mux.sh --rollback`
      (`ORCHESTRA_HUB_ACP_MUX=0`).
 3. **Hub T3 reattach sidecar (`PR-2A`):**

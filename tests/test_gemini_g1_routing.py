@@ -140,7 +140,7 @@ async def test_actual_mcp_spawn_reaches_canonical_server_admission_before_mock_d
 def test_passport_lists_active_routes_and_actual_transport_limits():
     root=Path(__file__).resolve().parents[1]
     text=(root/".orchestra/pipelines/default/prompts/modules/model-routing.md").read_text()
-    for name in ("agy-neon", "agy-hydrogen", "agy-flash", "hubneon", "hubhydrogen", "3p-weekly"):
+    for name in ("agy-neon", "`agy-helium-medium`", "`agy-helium`", "agy-flash", "hubneon", "hubhelium", "3p-weekly"):
         assert name in text
     assert models.resolve_model("agy-neon") == "antigravity/gemini-4-neon-medium"
     assert "1,000,000" in text and "1 MiB" in text and "Semaphore(3)" not in text

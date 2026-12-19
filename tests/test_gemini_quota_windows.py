@@ -239,4 +239,4 @@ def test_neon_cost_and_fixed_orchestrator_effort():
         assert (spec.context_length, spec.price_input, spec.price_output) == (1_000_000, 3, 15)
         assert agy._antigravity_cost(raw, 1_000_000, 1_000_000, 1_000_000) == pytest.approx(18.15)
     assert resolve_effort({"default": "high"}, resolve_model("agy-neon-orch"), "antigravity") is None
-    assert quota_gate.ANTIGRAVITY_ALTERNATIVES["antigravity_argon"][0] == resolve_model("agy-hydrogen")
+    assert quota_gate.ANTIGRAVITY_ALTERNATIVES["antigravity_argon"][0] == resolve_model("agy-helium")

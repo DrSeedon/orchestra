@@ -87,15 +87,17 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
   only to local `gpt-6-luna` (`luna`). Keep complex or engineering work off
   `luna` and `sol`/`astra` off crons. Local `sol` is manual-only
   (`MANUAL_ONLY_MODEL_IDS`) and unavailable to workers.
-- Use Hub for coding and audits (`hubsol`, `hubneon`, `hubhydrogen`, `hubastra`
-  → `hub-gpt-6.3-astra`). Rollback routes are `hubastra62`/`astra62`.
+- Use Hub for coding and audits (`hubsol`, `hubneon`, `hubhelium`, `hubastra`).
+  `hubastra` routes to `hub-gpt-6.3-astra`. Rollback routes are `hubastra62`/`astra62`.
   `hubopus` requires a designated studio project or explicit owner order.
   `hubluna` and `hub-*terra*` are forbidden.
 - For local VPS work use `agy-sonnet` (`3p < 70%`) or Hub without secrets.
   `astra` routes to `gpt-6.3-astra`. Native `localAudio` on `astra` and
   `hubastra` uses Codex CLI `v0.177.3`. Argon and Carbon are out of rotation.
-  Current Gemini routes are `hubneon`/`hubhydrogen` on Hub and
-  `antigravity/gemini-4-neon-medium` locally.
+  Use `hubneon` as the primary Hub Gemini route and `hubhelium` (High) as the
+  fast route. Local orchestrators default to `antigravity/gemini-4-neon-medium`.
+  Use `agy-helium-medium` or `agy-helium` (High) only for rare local worker
+  video or voice fallback when Hub is unavailable and Gemini 5h usage is below 60%.
 - `effort="persistent"` is opt-in for a `worker` on `hubastra` with
   `acceptance_command`. Allow one unarchived worker per instance, with fresh
   weekly usage below 70% on the active Hub Codex Pro slot.
@@ -103,7 +105,7 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
   Preserve commits and the working copy on stop.
 - Owner decision, 2026-11-04. All project tasks, internal company data, documents,
   commercial offers, tenders and KB indexes are eligible for `hubneon`,
-  `hubhydrogen`, `hubsol`, `hubastra`, `hubgrok`, `hubopus` (designated studio
+  `hubhelium`, `hubsol`, `hubastra`, `hubgrok`, `hubopus` (designated studio
   projects or explicit owner order) and `hubsonnet` (designated studio projects).
   Their presence must not block dispatch. Exclude credentials. Disabled providers
   stay disabled. Provider failure grants no paid fallback.

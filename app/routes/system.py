@@ -2159,7 +2159,7 @@ def _antigravity_quota_decisions(providers, timestamps, *, now, policy, activity
     from app.backend_antigravity import QUOTA_BUCKETS
     from app.quota_gate import evaluate_worker_admission
 
-    representatives = ("agy-hydrogen", "agy-argon", "agy-opus")
+    representatives = ("agy-helium", "agy-argon", "agy-opus")
     for (bucket, label, weekly_key, short_key), model in zip(QUOTA_BUCKETS, representatives):
         for key, window in ((weekly_key, "7d"), (short_key, "5h")):
             if bucket == "antigravity_argon" and window == "5h" and not any(

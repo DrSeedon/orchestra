@@ -20,7 +20,7 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubsol` | High. Default worker for coding, refactoring, audits and general engineering without VPS secrets. |
 | `hubastra` | High by default for debugging, deep audits, math and science. Hub and local `astra` support native `localAudio` on Codex CLI 0.177.3. Keep `hubastra62` and `astra62` for explicit rollback. |
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
-| `hubhydrogen` | High. Fast Hub Gemini worker for coding, scripting and review. |
+| `hubhelium` | High. Default fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` | Admitted Hub Grok worker (owner decision, 2026-12-04). |
 | `hubopus` | Opus xhigh. Designated studio projects, or any project **strictly on explicit owner order** (owner decision, 2026-12-05; never pick `hubopus` automatically in projects outside the designated studio — require direct owner instruction). **No internal subagent swarms or nested workflows** inside `hubopus` workers (owner decision, 2026-12-05) — execute directly in a single thread. |
 | `hubsonnet` | Designated studio projects only (Sonnet high). Direct Anthropic is also restricted to designated studio projects. |
@@ -38,7 +38,7 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.5) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok`.
-- **No family duplication:** never pair `hubhydrogen` alongside `hubneon` as a second Gemini in a council; distinct model families are the point.
+- **No family duplication:** use at most one Gemini in any council, across all variants and routes.
 - **Opus gate in councils:** an explicit owner request for a Triplet or Quartet authorizes `hubopus` as part of that council; ordinary single tasks outside the designated studio still require a direct owner order for `hubopus`.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
   - **Mode C (3-round Red-Team council)** is the default whenever a Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Reassign reviewers as adversaries of the frozen hybrid. Each reports new evidenced defects or returns exactly `NO_NEW_DEFECTS_FOUND`. Stop after round three.
@@ -51,7 +51,7 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 - `luna`: **only for crons, watchdogs (`*-cron`, `*-watch*`), periodic digests and trivial alerts** (owner decision, 2026-12-08: do not spawn `luna` for complex, multi-step, engineering, analytical or creative tasks). Set `model_reason` to the cron or watchdog requirement.
 - **Local `sol` is banned for agent workers** (owner decision, 2026-12-07;
   hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Send all coding,
-  refactoring, audits and complex engineering to the Hub (`hubsol` / `hubneon` / `hubhydrogen` / `hubastra`, `$0` local quota); for complex local VPS tasks requiring VPS files/credentials, use `agy-sonnet` (while `3p < 70%`) or handle cleanly via Hub without secrets.
+  refactoring, audits and complex engineering to the Hub (`hubsol` / `hubneon` / `hubhelium` / `hubastra`, `$0` local quota); for complex local VPS tasks requiring VPS files/credentials, use `agy-sonnet` (while `3p < 70%`) or handle cleanly via Hub without secrets.
 
 ### Local Antigravity · $100/month · 5× quota (orchestrators & Kesha priority)
 
@@ -65,7 +65,7 @@ automatic retry loops and dreaming remain blocked. Do not use sleep or polling l
 | Pool | Route | Use |
 |---|---|---|
 | Gemini (`gemini-weekly` / `gemini-5h`) | `agy-neon` (`medium` effort) | Default for orchestrators and Kesha (local VPS OAuth Neon is orchestrator-only). |
-| Gemini | `agy-hydrogen-med` / `agy-hydrogen` | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhydrogen`/`hubsol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable; automatically blocked by `quota_gate` at `gemini-5h >= 60%` to reserve 40% for orchestrators and Kesha. |
+| Gemini | `agy-helium-medium` / `agy-helium` (High) | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhelium`/`hubsol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable. `quota_gate` blocks worker use at `gemini-5h >= 60%` to reserve 40% for orchestrators and the owner. |
 | Gemini | `agy-flash` | Bounded local classification and extraction (blocked at `gemini-5h >= 60%`). |
 | 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` / `agy-opus` | Targeted single-worker use across VPS projects for complex writing, proposals, UI/UX and hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
 
@@ -75,7 +75,7 @@ is disabled. Gemini supports a 1,000,000-token context. Read inputs in batches w
 the remaining context and the ACP frame limit of 1 MiB. Verify native media support
 before assigning work that depends on it. Delegate browser checks, parsing and other
 work requiring more than five tools from the Antigravity orchestrator to a worker
-(Hub workers, or `agy-sonnet` while `3p < 70%` for local VPS work — not local `agy-hydrogen`);
+(Hub workers, or `agy-sonnet` while `3p < 70%` for local VPS work);
 exception (owner decision, 2026-12-13): if no admitted worker is available for local
 `pc-home`/VPS work (e.g. local browser/secrets outside Hub while `3P` `agy-sonnet` quota is
 closed), the orchestrator may run bounded browser/CDP checks directly.

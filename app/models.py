@@ -1513,7 +1513,7 @@ def hub_alternative_hint(model_id: str | None = None) -> str:
         if runtime not in ("claude", "codex", "antigravity"):
             return ""
     return ("The Relay Hub pool has its own quota: ordinary workers may use "
-            "model='hubneon', model='hubhydrogen', model='hubsol' or model='hubastra' (high). "
+            "model='hubneon', model='hubhelium', model='hubsol' or model='hubastra' (high). "
             "Designated studio projects may also use model='hubopus' (xhigh effort) or model='hubsonnet' (high). "
             "Select the route explicitly; if unavailable, report the blocker or wait; "
             "no automatic model or API fallback.")
@@ -1657,7 +1657,7 @@ def ensure_hub_worker_allowed(
     if is_hub and model_id not in ALLOWED_HUB_WORKER_MODELS:
         raise ValueError(
             f"{HUB_SOL_ONLY_RULE}: hub worker model '{model}' is forbidden in every scope; "
-            "use hubneon, hubhydrogen, hubsol, hubastra or hubgrok. Designated studio projects may also use hubopus or hubsonnet. "
+            "use hubneon, hubhelium, hubsol, hubastra or hubgrok. Designated studio projects may also use hubopus or hubsonnet. "
             "model_reason and catalog flags do not grant an exception. If the selected "
             "route is at capacity or unavailable, report the blocker or wait; do not "
             "automatically fall back to another model, native workers or API credits. "
@@ -1747,9 +1747,9 @@ def ensure_spawn_allowed(
     ):
         raise ValueError(
             f"{AGENT_HUB_ROUTE_RULE}: model '{model_id}' is disabled for agents on "
-            "subscription routes; use hubsol, hubastra, hubneon or hubhydrogen for Hub work. "
-            "Native exceptions are the exact g1-pro Gemini worker allowlist "
-            "(agy-hydrogen, agy-flash and our local Claude 5.5 routes) and model='luna' for explicitly local "
+            "subscription routes; use hubsol, hubastra, hubneon or hubhelium for Hub work. "
+            "Native exceptions include the exact g1-pro worker allowlist "
+            "(e.g. agy-helium-medium, agy-helium, agy-flash and local Claude 5.5 routes) and model='luna' for explicitly local "
             "work with a non-empty model_reason "
             "naming the local-processing constraint. If neither is possible (or this process "
             "predates the route and needs the owner's idle restart), report the "

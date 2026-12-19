@@ -3126,7 +3126,7 @@ async def change_worker_model(name: str, model: str, model_reason: str = "", cle
     bounded recent dialogue (chat_history_v1). Explicitly pass clean_handoff=True for
     a fresh task-only handoff with git state and failure evidence (clean_handoff_v1).
     A refused transfer returns an error. Refused while the worker is
-    running or compacting. Hub Sonnet (hubsonnet, high) requires a designated studio project. Hub Opus (hubopus, xhigh) also permits explicit owner orders. Other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhydrogen (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
+    running or compacting. Hub Sonnet (hubsonnet, high) requires a designated studio project. Hub Opus (hubopus, xhigh) also permits explicit owner orders. Other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhelium (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
     from app.models import validate_model_reason, HUB_SOL_ONLY_RULE, resolve_model
 
     target_scope = (scope or "").strip() or SCOPE

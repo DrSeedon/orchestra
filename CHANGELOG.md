@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Changed** the recommended fast Gemini routes to `hubhelium` on Hub and
+  `agy-helium-medium` or `agy-helium` for rare local media fallback. Quota suggestions
+  and routing diagnostics now reference Helium. Explicit Hydrogen selections remain
+  supported (V-1616).
+
 - **Added** Gemini Helium on Hub (`hubhelium`) and Antigravity (`agy-helium`).
   Both default to High and support a 1M-token context. Local aliases
   `agy-helium-high`, `agy-helium-medium` and `agy-helium-low` select the

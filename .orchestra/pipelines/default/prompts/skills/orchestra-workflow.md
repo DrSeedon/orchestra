@@ -19,7 +19,7 @@ Pass `script` for inline Python. Run trusted code only. `cwd` defaults to projec
 
 Top-level `await` works. Primitives, `args`, `RUN_ID`, `SCOPE`, `CWD`, `RESULTS_PATH`, `WorkflowResult`, `WorkflowError` and `SchemaValidationError` are globals or imports from `orchestra_wf`.
 
-Use distinct families. Never pair `hubhydrogen` with `hubneon`.
+Use distinct families. Use at most one Gemini per council.
 - **Triplet:** `["hubastra", "hubopus", "hubneon"]`
 - **Quartet:** `["hubastra", "hubopus", "hubneon", "hubgrok"]`
 
