@@ -32,7 +32,7 @@ from app.hub_outbox import OUTBOX_NAME, OutboxReport, is_orchestrator_identity, 
 from app.events import AgentEvent
 from app.models import (
     ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec,
-    require_persistent_worker, HUB_EFFORT_OVERRIDES,
+    require_persistent_worker, HUB_EFFORT_OVERRIDES, HUB_NEON_MODEL,
     HELIUM_EFFORTS, HELIUM_FAMILY, HUB_HELIUM_MODEL, validate_model_effort,
 )
 from app.hub_client import HubClient, HubError, _last_assistant_text
@@ -50,7 +50,7 @@ HUB_MODELS: dict[str, tuple[str, str]] = {
     "hub-gpt-6-luna": ("codex", "gpt-6-luna"),
     "hub-gpt-6.2-sol": ("codex", "gpt-6.2-sol"),
     "hub-gemini-4-argon": ("antigravity", "gemini-4-argon"),
-    "hub-gemini-4-neon": ("antigravity", "gemini-4-neon"),
+    HUB_NEON_MODEL: ("antigravity", "gemini-4-neon"),
     "hub-gemini-4-carbon": ("antigravity", "gemini-4-carbon"),
     "hub-gemini-4-hydrogen": ("antigravity", "gemini-4-hydrogen"),
     HUB_HELIUM_MODEL: ("antigravity", HELIUM_FAMILY),
@@ -58,7 +58,7 @@ HUB_MODELS: dict[str, tuple[str, str]] = {
 }
 # Live Antigravity ACP models whose family options are not yet in T3's static catalog.
 HUB_UNLISTED_EFFORT_OPTIONS: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {
-    ("antigravity", "gemini-4-neon"): ("reasoningEffort", ("low", "medium", "high")),
+    HUB_MODELS[HUB_NEON_MODEL]: ("reasoningEffort", ("low", "medium", "high", "xhigh")),
     ("antigravity", "gemini-4-hydrogen"): ("reasoningEffort", ("low", "medium", "high", "xhigh")),
     ("antigravity", HELIUM_FAMILY): ("reasoningEffort", HELIUM_EFFORTS),
 }
@@ -614,23 +614,27 @@ class HubBackend:
             capabilities = await mc.tool_call("orchestrator_capabilities", {})
             if not isinstance(capabilities, dict) or not isinstance(capabilities.get("providers"), list):
                 raise ValueError("hub capabilities contain no provider model options")
-            options = {}
+            options = HUB_UNLISTED_EFFORT_OPTIONS.copy()
+            # ACP supports Neon even when the provider's static catalog omits the family.
+            neon = HUB_MODELS[HUB_NEON_MODEL]
+            if not any(p.get("providerInstanceId") == neon[0] for p in capabilities["providers"]):
+                options.pop(neon)
             for provider in capabilities["providers"]:
                 for advertised in provider.get("models", []):
-                    # An explicitly listed Helium family must advertise its own effort selector.
-                    if (provider.get("providerInstanceId"), advertised.get("id")) == HUB_MODELS[HUB_HELIUM_MODEL]:
-                        options[HUB_MODELS[HUB_HELIUM_MODEL]] = ("reasoningEffort", ())
+                    # A listed family must supply its own selector and levels.
+                    key = (provider.get("providerInstanceId"), advertised.get("id"))
+                    if key in (neon, HUB_MODELS[HUB_HELIUM_MODEL]):
+                        options[key] = ("reasoningEffort", ())
                     for option in advertised.get("options", []):
+                        if key == neon and option.get("id") != "reasoningEffort":
+                            continue
                         # Codex/Grok use reasoningEffort; Claude advertises effort.
                         if option.get("id") in ("reasoningEffort", "effort") and option.get("type") == "select":
                             options[(provider["providerInstanceId"], advertised["id"])] = (
                                 option["id"], tuple(value["id"] for value in option.get("options", [])))
                             break
             self._effort_options = options
-        option_id, allowed = self._effort_options.get(
-            (instance, hub_model),
-            HUB_UNLISTED_EFFORT_OPTIONS.get((instance, hub_model), ("reasoningEffort", ())),
-        )
+        option_id, allowed = self._effort_options.get((instance, hub_model), ("reasoningEffort", ()))
         if explicit_level and option_id != ("effort" if instance == "claudeAgent" else "reasoningEffort"):
             raise ValueError(f"hub model '{model}' has no matching selector for effort '{effort}'")
         if effort not in allowed:

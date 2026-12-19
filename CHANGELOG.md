@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Hub Neon `xhigh` selection when Antigravity omits Neon from its catalog.
+  A listed Neon family must advertise the requested level through `reasoningEffort`
+  (V-1624).
+
 - **Changed** the recommended fast Gemini routes to `hubhelium` on Hub and
   `agy-helium-medium` or `agy-helium` for rare local media fallback. Quota suggestions
   and routing diagnostics now reference Helium. Explicit Hydrogen selections remain
