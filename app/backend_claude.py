@@ -1102,6 +1102,33 @@ def _oversized_ints(value, path: str = ""):
             yield from _oversized_ints(item, f"{path}[{i}]")
 
 
+def _is_turn_limit(msg: ResultMessage, stop_reason: str, model_error: str) -> bool:
+    """The last model stop can be tool_use even when the SDK loop hit its cap."""
+    limits = ("error_max_turns", "max_turns")
+    terminal = getattr(msg, "terminal_reason", None)
+    if (
+        model_error or msg.permission_denials or msg.api_error_status is not None
+        or msg.deferred_tool_use is not None
+        or stop_reason not in (*limits, "tool_use", "unknown", "end_turn")
+        or terminal not in (*limits, None, "")
+        or msg.subtype not in (*limits, "result", "success", None, "")
+    ):
+        return False
+
+    # Older results may only have the CLI's exact diagnostic. Never search
+    # assistant output, quoted text, or forgive an additional error.
+    errors = msg.errors or []
+    if errors and not (
+        len(errors) == 1 and isinstance(errors[0], str)
+        and re.fullmatch(r"Reached maximum number of turns \([1-9][0-9]*\)", errors[0])
+    ):
+        return False
+    return (
+        msg.subtype in limits or terminal in limits or stop_reason in limits
+        or (msg.is_error and bool(errors))
+    )
+
+
 class ClaudeBackend:
     # Class-level defaults so disconnect() / helpers work on a backend built without __init__.
     _append_prompt_path: Path | None = None
@@ -2396,6 +2423,9 @@ class ClaudeBackend:
                     if "credentials" not in err_list:
                         err_list.append("credentials")
             denials = getattr(msg, "permission_denials", None) or []
+            turn_limit = _is_turn_limit(msg, sr, model_error)
+            if turn_limit and sr not in ("error_max_turns", "max_turns"):
+                sr = "error_max_turns" if is_err else "max_turns"
 
             cost = getattr(msg, "total_cost_usd", None)
             if type(cost) not in (int, float) or not math.isfinite(cost) or cost < 0:
@@ -2621,6 +2651,7 @@ class ClaudeBackend:
                 "is_error": is_err,
                 "errors": err_list,
                 "model_error": model_error,
+                "claude_turn_limit": turn_limit,
                 "stop_reason": sr,
                 "num_turns": nt,
                 "turn_duration_ms": turn_duration_ms,

@@ -407,3 +407,232 @@ async def test_scheduled_auto_continue_reaches_a_real_next_turn(session, monkeyp
     session._turns.fire_auto_report.assert_called_once()
     session._turns.report_abnormal_end.assert_not_called()
 
+
+
+CLAUDE_LIMIT = "Reached maximum number of turns (200)"
+
+
+def claude_result(**fields):
+    from claude_agent_sdk import ResultMessage
+
+    return ResultMessage(**{
+        "subtype": "result", "duration_ms": 1000, "duration_api_ms": 800,
+        "is_error": True, "num_turns": 201, "session_id": "synthetic",
+        "stop_reason": "tool_use", **fields,
+    })
+
+
+@pytest.fixture
+def claude(session):
+    from app.backend_claude import ClaudeBackend
+
+    session.backend_type = "claude"
+    session.model = "claude-sonnet-5-5[1m]"
+    session._backend = ClaudeBackend(model=session.model, cwd=session.cwd)
+    session._submit_db_write = MagicMock()
+    return session._backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields,reason", [
+    (dict(subtype="error_max_turns", terminal_reason="max_turns",
+          errors=[CLAUDE_LIMIT]), "error_max_turns"),
+    (dict(subtype="error_max_turns"), "error_max_turns"),
+    (dict(terminal_reason="max_turns"), "error_max_turns"),
+    (dict(errors=[CLAUDE_LIMIT]), "error_max_turns"),
+    (dict(stop_reason="max_turns"), "max_turns"),
+    (dict(stop_reason=None, terminal_reason="max_turns", is_error=False), "max_turns"),
+])
+async def test_claude_limit_signals_preserve_outcome(session, claude, fields, reason):
+    msg = claude_result(**fields)
+    event = claude._convert(msg)[-1]
+    assert event.metadata["stop_reason"] == reason
+    assert event.metadata["ok"] is (not msg.is_error)
+    assert event.metadata["is_error"] is msg.is_error
+    assert event.metadata["errors"] == (msg.errors or [])
+    session._handle_event(event)
+    assert session.scheduled.count("_auto_continue") == 1
+    assert not session._turn_finished_event.is_set()
+    assert not any(c.args[0] == "error" for c in session._log.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    {}, dict(is_error=False, num_turns=400), dict(result=CLAUDE_LIMIT),
+    dict(is_error=False, errors=[CLAUDE_LIMIT]), dict(errors=["error_max_turns"]),
+    dict(errors=[CLAUDE_LIMIT], stop_reason="cancelled"),
+    dict(errors=[CLAUDE_LIMIT], stop_reason="stop"),
+    dict(errors=[f'quoted: "{CLAUDE_LIMIT}"']), dict(errors=[CLAUDE_LIMIT + " in a file"]),
+    dict(errors=["permission denied"]), dict(errors=["cancelled"]),
+    dict(subtype="error_max_turns", errors=[CLAUDE_LIMIT, "real failure"]),
+    dict(terminal_reason="max_turns", errors=["network error"]),
+    dict(terminal_reason="max_turns", api_error_status=500),
+    dict(subtype="error_max_turns", permission_denials=[{"tool_name": "Write"}]),
+    dict(subtype="error_max_turns", terminal_reason="aborted_tools"),
+    dict(errors=[CLAUDE_LIMIT], terminal_reason="aborted_streaming"),
+    dict(errors=[CLAUDE_LIMIT], stop_reason="interrupted"),
+    dict(errors=[CLAUDE_LIMIT], stop_reason="killed"),
+    dict(errors=[CLAUDE_LIMIT], stop_reason="stop_sequence"),
+    dict(subtype="error_max_budget_usd", errors=[CLAUDE_LIMIT]),
+    dict(stop_reason="max_turns", errors=["cancelled"]),
+    dict(stop_reason="max_turns", is_error=False, terminal_reason="aborted_tools"),
+])
+async def test_claude_non_limit_is_terminal(session, claude, fields):
+    msg = claude_result(**fields)
+    event = claude._convert(msg)[-1]
+    assert event.metadata["stop_reason"] == msg.stop_reason
+    session._handle_event(event)
+    assert session._turn_finished_event.is_set()
+    assert session.status == AgentStatus.IDLE
+    assert "_auto_continue" not in session.scheduled
+    assert session._auto_continue_count == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_native_limit_without_claude_confirmation_is_terminal(session):
+    session._handle_event(AgentEvent("turn_end", metadata={
+        "ok": False, "stop_reason": "error_max_turns", "errors": ["tool failed"],
+    }))
+    assert "_auto_continue" not in session.scheduled
+    assert session._turn_finished_event.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", ["manual", "subscription", "model_error"])
+async def test_claude_limit_yields_to_other_stops(session, claude, block):
+    session._manually_interrupted = block == "manual"
+    session._session_limit_hit = block == "subscription"
+    if block == "model_error":
+        claude._pending_model_error = "invalid_request"
+    event = claude._convert(claude_result(subtype="error_max_turns", errors=[CLAUDE_LIMIT]))[-1]
+    session._handle_event(event)
+    assert session._turn_finished_event.is_set()
+    assert "_auto_continue" not in session.scheduled
+    assert ("schedule_wake_auto" in session.scheduled) == (block == "subscription")
+
+
+@pytest.fixture
+def pending(session, claude, monkeypatch):
+    """Run delayed submissions explicitly between results on the same SDK stream."""
+    continuations = []
+
+    def spawn(coroutine):
+        if coroutine.cr_code.co_name == "_auto_continue":
+            continuations.append(coroutine)
+        else:
+            coroutine.close()
+
+    session._spawn_bg = spawn
+    session._ensure_backend = AsyncMock(return_value=claude)
+    session._attach_pending_facts = lambda message: (message, ())
+    session._ack_pending_facts = MagicMock()
+    claude.send = AsyncMock()
+    claude.reconnect = AsyncMock(side_effect=AssertionError("unexpected reconnect"))
+    monkeypatch.setattr("app.session.asyncio.sleep", AsyncMock())
+    yield continuations
+    for coroutine in continuations:
+        coroutine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["cap", "success", "stop"])
+async def test_claude_persistent_limit_lifecycle(session, claude, pending, end):
+    sends = []
+
+    async def send(message):
+        sends.append(session._auto_continue_count)
+
+    async def receive():
+        for index in range(6):
+            if index == 1 and end == "success":
+                yield claude_result(is_error=False, subtype="success", stop_reason="end_turn")
+                return
+            msg = claude_result(subtype="error_max_turns", terminal_reason="max_turns",
+                                errors=[CLAUDE_LIMIT], uuid=f"segment-{index}")
+            yield msg
+            yield msg  # replay of the same SDK result
+            if index == 5:
+                return
+            assert len(pending) == 1
+            assert not session._turn_finished_event.is_set()
+            session._turns.fire_auto_report.assert_not_called()
+            if end == "stop":
+                await asyncio.wait_for(session.interrupt(), timeout=0.5)
+            await pending.pop()
+            if end == "stop":
+                return
+
+    claude._client = SimpleNamespace(receive_messages=receive, interrupt=AsyncMock())
+    claude.send.side_effect = send
+    await asyncio.wait_for(session._persistent_event_loop(), timeout=2)
+    claude.reconnect.assert_not_awaited()
+    assert not pending
+    assert session._turn_finished_event.is_set()
+    assert session.status == AgentStatus.IDLE
+    assert sends == {"cap": [1, 2, 3, 4, 5], "success": [1], "stop": []}[end]
+    assert session._last_turn_ok is (end == "success")
+    if end == "cap":
+        assert session._last_stop_reason == "error_max_turns"
+        assert session._auto_continue_count == 5
+        rows = [c.kwargs for c in session._submit_db_write.call_args_list if "ok" in c.kwargs]
+        assert [(r["ok"], r["stop_reason"]) for r in rows] == [(False, "error_max_turns")] * 6
+        assert sum("cap reached" in c.args[1] for c in session._log.call_args_list) == 1
+        session._start_turn_state()
+        assert session._auto_continue_count == 0
+    elif end == "success":
+        assert session._auto_continue_count == 0
+    if end != "stop":
+        session._turns.fire_auto_report.assert_called_once()
+    session._turns.report_abnormal_end.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", [
+    "steer", "late_limit", "failed_send", "reconnect", "slow_reconnect", "drain",
+])
+async def test_claude_pending_limit_does_not_duplicate_submission(session, claude, pending, monkeypatch, race):
+    from app import restart_drain
+
+    park = AsyncMock()
+    monkeypatch.setattr("app.session.park_execution", park)
+    if race == "reconnect":
+        claude.reconnect.side_effect = [None, AssertionError("duplicate reconnect")]
+    elif race == "slow_reconnect":
+        async def reconnect():
+            await pending.pop()
+
+        claude.reconnect.side_effect = reconnect
+
+    async def receive():
+        if race == "slow_reconnect" and claude.reconnect.await_count:
+            yield claude_result(is_error=False, stop_reason="end_turn")
+            return
+        if not pending:
+            yield claude_result(errors=[CLAUDE_LIMIT])
+            if race in {"reconnect", "slow_reconnect"}:
+                return
+        if race == "steer":
+            await session.send("new input", provenance=MessageProvenance("user", ("user",)))
+        elif race == "late_limit":
+            session._handle_event(AgentEvent("provider_limit", metadata={"status": "rejected"}))
+        elif race == "failed_send":
+            claude.send.side_effect = RuntimeError("submission failed")
+        elif race == "drain":
+            monkeypatch.setattr(restart_drain, "drain_state", lambda *_: restart_drain.DrainState.SOFT_DRAIN)
+        await pending.pop()
+        if race in {"reconnect", "steer"}:
+            yield claude_result(is_error=False, stop_reason="end_turn")
+
+    claude._client = SimpleNamespace(receive_messages=receive)
+    await asyncio.wait_for(session._persistent_event_loop(), timeout=2)
+    assert not pending
+    assert claude.reconnect.await_count == int(race in {"reconnect", "slow_reconnect"})
+    assert park.await_count == int(race == "drain")
+    assert claude.send.await_count == int(race not in {"late_limit", "drain"})
+    if race == "steer":
+        claude.send.assert_awaited_once_with("new input")
+    if race == "failed_send":
+        session._turns.report_abnormal_end.assert_called_once()
+    assert not session._pending_messages
+    assert session._turn_finished_event.is_set()
+    assert session.status == AgentStatus.IDLE

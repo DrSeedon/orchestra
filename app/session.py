@@ -2008,6 +2008,7 @@ class AgentSession:
     async def send(
         self, message: str | InjectedMessage, *, provenance: MessageProvenance,
         delivery=None, retry_generation: tuple[int, int] | None = None,
+        native_segment: int = 0,
         chat_text: str | None = None, require_submit: bool = False,
         message_kind: str | None = None,
         batch_inputs: tuple[MessageProvenance, ...] = (),
@@ -2080,6 +2081,7 @@ class AgentSession:
             if retry_generation is not None and (
                 retry_generation != (self._turn_gen, self._turn_start_cancel_gen)
                 or self._manually_interrupted
+                or (native_segment and native_segment != self._turns.pending_native_segment)
                 or (self._session_limit_hit and provenance.subtype in {"rate_limit_retry", "server_error_retry"})
                 or (self.status != AgentStatus.IDLE
                     and not (provenance.subtype in {"turn_limit_continue", "runtime_reconnect"}
@@ -2240,8 +2242,9 @@ class AgentSession:
                     and (self.status == AgentStatus.RUNNING or self._mailbox_held_after_stop)):
                 raise DeliveryDeferred("mailbox drain requires a turn to end normally")
             if self.status == AgentStatus.RUNNING:
-                # Class S: same-turn steers PASS in SOFT_DRAIN, park in COMMITTING.
-                admit_execution(self, kind="substep")
+                # Claude keeps RUNNING between SDK results. If drain began
+                # during the delay, park the next segment like any new start.
+                admit_execution(self, kind="new" if native_segment else "substep")
                 if provenance.subtype in RESTART_INPUTS:
                     self._restart_recovery_turn = True
                 if delivery is not None:
@@ -2295,7 +2298,8 @@ class AgentSession:
                             if callable(mark_running_steer):
                                 mark_running_steer()
                             dispatch_started = True
-                            await backend.send(injected)
+                            with self._turns.claim_native_segment():
+                                await backend.send(injected)
                         provider_ref = getattr(backend, "active_turn_id", None)
                         await delivery.mark_submitted(
                             provider_ref=(
@@ -2443,7 +2447,8 @@ class AgentSession:
                         finally:
                             await self._lifecycle_lock.acquire()
                     else:
-                        await backend.send(injected)
+                        with self._turns.claim_native_segment():
+                            await backend.send(injected)
                     if mailbox_id is not None:
                         from app import mailbox
 
@@ -2458,6 +2463,9 @@ class AgentSession:
                         mailbox_id is not None,
                     )
                 except Exception as e:
+                    if native_segment:
+                        # Never requeue a failed continuation as a fresh turn.
+                        raise
                     if durable_acp_steer and mailbox_id is None:
                         raise
                     if require_submit and mailbox_id is None:
@@ -3650,6 +3658,9 @@ class AgentSession:
                 if self._backend is None:
                     return
                 generation = (self._turn_gen, self._turn_start_cancel_gen)
+                # The delayed continuation can submit while reconnect awaits
+                # the transport. It already owns the next prompt in that case.
+                pending_segment = self._turns.pending_native_segment
                 await self._reconnect_backend()
                 if generation != (self._turn_gen, self._turn_start_cancel_gen) or self._manually_interrupted:
                     continue
@@ -3665,7 +3676,8 @@ class AgentSession:
                         "listener recovered without an active Codex turn"
                     )
                     return
-                if self.status == AgentStatus.RUNNING:
+                if (self.status == AgentStatus.RUNNING and not pending_segment
+                        and not self._turns.pending_native_segment):
                     await self.send(
                         "[system] " + platform_interruption_notice("backend disconnect", self.task_id),
                         provenance=MessageProvenance(
@@ -3829,11 +3841,7 @@ class AgentSession:
                             )
                             break
                 if event.type == "turn_end":
-                    continuing = (
-                        event.metadata.get("ok", True)
-                        and event.metadata.get("stop_reason") in ("error_max_turns", "max_turns")
-                        and self._auto_continue_count > 0
-                    )
+                    continuing = bool(self._turns.pending_native_segment)
                     if getattr(backend, "has_pending_step_ack", False):
                         pending_writes = list(self._log_futures)
                         commit_ok = True
@@ -4143,6 +4151,12 @@ class AgentSession:
             if event.metadata.get("status") == "rejected":
                 self._session_limit_hit = True
                 self._log("error", "⏳ subscription limit — ждём сброса квоты. НЕ ретраим")
+                if self._turns.pending_native_segment:
+                    self._auto_continue_count = 0
+                    self._turns.finish_turn_status()
+                    self._turns.after_turn_idle_actions(
+                        0, allow_precompact=False, subscription_limited=True,
+                    )
         elif event.type == "thinking":
             if not rt_committed:
                 self._log("thinking", event.content, event_id=acp_event_id)
@@ -4787,6 +4801,13 @@ class AgentSession:
                 clear_antigravity_quota_wake(self.id)
             self._log("status", "interrupt requested")
             self._persist()
+
+            if self._turns.pending_native_segment:
+                # The SDK already returned its result. No more terminal event
+                # will arrive to release wait_for_turn_completion().
+                self._auto_continue_count = 0
+                self._turns.finish_turn_status()
+                return
 
             if backend:
                 try:
@@ -5876,7 +5897,7 @@ class AgentSession:
             logger.warning(f"[{self.name}] server-error retry failed: {e}")
             self._finish_failed_continuation(generation)
 
-    async def _auto_continue(self, expected_turn_gen: int) -> None:
+    async def _auto_continue(self, expected_turn_gen: int, *, native_segment: int = 0) -> None:
         generation = (expected_turn_gen, self._turn_start_cancel_gen)
         await asyncio.sleep(1)
         if self._manually_interrupted or self._turn_gen != expected_turn_gen:
@@ -5890,6 +5911,7 @@ class AgentSession:
                 continue_text,
                 provenance=provenance,
                 retry_generation=generation,
+                native_segment=native_segment,
             )
         except DrainingRefused as refusal:
             if generation != (self._turn_gen, self._turn_start_cancel_gen):

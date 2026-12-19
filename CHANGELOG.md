@@ -44,6 +44,11 @@
 
 - **Fixed** background job delivery to resumed sessions in nested repositories when a linked worktree has a knowledge base but no personal memory layout (V-1579).
 
+- **Fixed** Claude sessions stopping at the SDK turn limit when the last
+  model action was a tool call. Confirmed limits now use the existing five
+  automatic continuations while preserving each segment’s reported outcome
+  (V-1617).
+
 - **Fixed** dashboard video previews to pause when closed and remember playback position and speed (V-1577).
 
 - **Fixed** automatic Codex compaction racing turn completion and closed

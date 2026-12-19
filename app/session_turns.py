@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -459,6 +460,22 @@ class TurnManager:
         self._turn_mailbox_lock = asyncio.Lock()
         self._job_inputs: tuple[MessageProvenance, ...] = ()
         self._job_failure_handled = False
+        # A persistent stream can span all five retries in one turn generation.
+        # Zero means no continuation is waiting for submission.
+        self.pending_native_segment = 0
+
+    @contextmanager
+    def claim_native_segment(self):
+        """A Claude steer may resume a capped turn before the delayed prompt."""
+        segment = self.pending_native_segment
+        self.pending_native_segment = 0
+        try:
+            yield
+        except BaseException:
+            if (segment and self.s.status == AgentStatus.RUNNING
+                    and self.s._auto_continue_count == segment):
+                self.pending_native_segment = segment
+            raise
 
     def cancel_auto_report(self) -> None:
         s = self.s
@@ -471,6 +488,7 @@ class TurnManager:
         записывается и доставляется durable (`turn_signals`), новый ход его не стирает."""
         self._job_inputs = ()
         self._job_failure_handled = False
+        self.pending_native_segment = 0
         self.s._turn_gen += 1
         self.s._turn_finished_event.clear()
 
@@ -564,6 +582,7 @@ class TurnManager:
         return unattended_shell_policy(bool(getattr(self.s, "_unattended_turn", False)))
 
     def publish_turn_finished(self) -> None:
+        self.pending_native_segment = 0
         self.end_turn_shell_policy()
         self.s._turn_finished_event.set()
         from app.restart_drain import notify_drain_settled
@@ -887,10 +906,6 @@ class TurnManager:
         ok, sr, nt = s._cost.apply_turn_result(turn_meta, usage, estimated=use_estimate)
         if billing_mode != "free" and turn_meta.get("cost_unaccounted"):
             cost_unaccounted = True
-        _kesha_summary = str(meta.get("assistant_text") or getattr(s, "_last_text_output", "") or "")
-        s._spawn_bg(_push_kesha_inbox_if_subscribed(
-            s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
-        ))
         if ok and sr == "end_turn" and s.backend_type == "antigravity" and meta.get("profile_epoch"):
             from app.routes.system import _refresh_antigravity_usage
 
@@ -972,11 +987,20 @@ class TurnManager:
         if not context_known:
             s._cancel_precompact_timer("context_unknown")
         subscription_limited = s._session_limit_hit
-        will_auto_continue = (
-            sr in ("error_max_turns", "max_turns")
-            and ok
-            and s._auto_continue_count < s.AUTO_CONTINUE_MAX
+        # A failed segment is recoverable only on positive SDK evidence.
+        # Other runtimes retain their successful native-limit contract.
+        if sr in ("error_max_turns", "max_turns") and ok:
+            turn_limit = meta.get("claude_turn_limit", True)
+        else:
+            turn_limit = (
+                s.backend_type == "claude" and meta.get("claude_turn_limit") is True
+                and sr in ("error_max_turns", "max_turns")
+            )
+        can_continue = (
+            turn_limit and not subscription_limited and not s._manually_interrupted
+            and s.status == AgentStatus.RUNNING
         )
+        will_auto_continue = can_continue and s._auto_continue_count < s.AUTO_CONTINUE_MAX
         allow_context_compaction = (
             not subscription_limited and not will_auto_continue
         )
@@ -993,7 +1017,7 @@ class TurnManager:
             )
         )
 
-        if not ok:
+        if not ok and not will_auto_continue:
             # CLI injects [ede_diagnostic] telemetry on interrupt — cosmetic noise, not real errors
             errors = [e for e in (meta.get("errors") or []) if not str(e).startswith("[ede_diagnostic]")]
             if sr == "interrupted":
@@ -1006,11 +1030,11 @@ class TurnManager:
             elif not subscription_limited:
                 s._log("status", f"turn interrupted ({sr})")
 
-        # max_turns: SDK hit per-turn ceiling — auto-continue so agent doesn't stop mid-task.
-        # tool_use is NOT included: it means external interrupt (stop/kill/permission), not agent wanting more.
-        if sr in ("error_max_turns", "max_turns") and ok:
+        if can_continue:
             from app.restart_drain import is_draining, park_execution
 
+            if self.pending_native_segment:
+                return
             if s._auto_continue_count >= s.AUTO_CONTINUE_MAX:
                 logger.warning(f"[{s.name}] auto-continue cap ({s.AUTO_CONTINUE_MAX}) reached — staying idle")
                 s._log("error", f"auto-continue cap reached ({s.AUTO_CONTINUE_MAX}) — agent stuck at {sr}")
@@ -1040,13 +1064,18 @@ class TurnManager:
                 return
             else:
                 s._auto_continue_count += 1
+                self.pending_native_segment = s._auto_continue_count
                 s._log("status", f"{sr} ({nt} turns), auto-continuing "
                                  f"({s._auto_continue_count}/{s.AUTO_CONTINUE_MAX})")
-                s._spawn_bg(s._auto_continue(s._turn_gen))
+                s._spawn_bg(s._auto_continue(s._turn_gen, native_segment=self.pending_native_segment))
                 return
         else:
             s._auto_continue_count = 0
 
+        _kesha_summary = str(meta.get("assistant_text") or getattr(s, "_last_text_output", "") or "")
+        s._spawn_bg(_push_kesha_inbox_if_subscribed(
+            s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
+        ))
         server_error_retry = None
         model_error = str(meta.get("model_error") or "")
         job_failure = not ok and self._handle_job_failure(sr, model_error)
