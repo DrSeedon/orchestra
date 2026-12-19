@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from app.antigravity_acp import is_acp_error_banner
+from app.antigravity_acp import REQUEST_TOO_LARGE, is_acp_error_banner, is_request_too_large
 from app.mcp_proof import WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER
 from app.session_state import RESTART_INPUTS
 
@@ -118,6 +118,8 @@ def log(*values):
 
 
 def _check(response):
+    if response.status_code == 413:
+        raise WorkflowError(REQUEST_TOO_LARGE)
     if response.status_code in {502, 503, 504}:
         raise httpx.TransportError(f"HTTP {response.status_code}")
     if not response.is_success:
@@ -202,6 +204,8 @@ class WorkflowAgent:
                         result.text = await self._deliver(prompt)
                         # Replayed or remote turns can still claim success with
                         # only a provider failure. Never send these for JSON repair.
+                        if is_request_too_large(banner=result.text):
+                            raise WorkflowError(REQUEST_TOO_LARGE)
                         if is_acp_error_banner(result.text):
                             raise WorkflowError(f"provider_error: {result.text.strip()}")
                         if schema is None:
@@ -313,9 +317,6 @@ class WorkflowAgent:
                         status = event.get("agent_status")
                         if status == "interrupted":
                             raise WorkflowError("interrupted_by_restart")
-                        if status in {"error", "stopped"}:
-                            self.turns[-1].text = text
-                            raise WorkflowError(content or "worker failed")
                         # A submitted receipt plus idle is also visible during
                         # auto-resume. Only a persisted turn end proves completion.
                         terminal = kind == "status" and row_id and re.match(r"turn ended \(([^,)]+)[,)]", content)
@@ -324,6 +325,9 @@ class WorkflowAgent:
                                 submitted = submission(await _api("GET", path))
                             if row_id <= baseline:
                                 continue
+                            if terminal[1] == REQUEST_TOO_LARGE:
+                                self.turns[-1].text = text
+                                raise WorkflowError(REQUEST_TOO_LARGE)
                             if event.get("ok") is False or terminal[1] not in {
                                 "end_turn", "ok", "success", "completed", "stop",
                             }:
@@ -335,6 +339,9 @@ class WorkflowAgent:
                                 self.turns[-1].text = text
                                 raise WorkflowError(event.get("error") or content)
                             ended_at = row_id
+                        if status in {"error", "stopped"}:
+                            self.turns[-1].text = text
+                            raise WorkflowError(content or "worker failed")
                         if submitted and ended_at is not None and ended_at > baseline:
                             break
                     else:

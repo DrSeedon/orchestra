@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from app.antigravity_acp import is_request_too_large
+
 PROTOCOL_VERSION = "2025-06-18"
 DEFAULT_INSTANCE = "claudeAgent"
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -117,6 +119,8 @@ class HubClient:
                 retryable=isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError,
                                            httpx.ConnectError, httpx.TimeoutException)),
             ) from None
+        if response.status_code == 413:
+            raise HubError("Hub MCP returned HTTP 413", invalid_params=True)
         if response.status_code >= 400:
             body = response.text
             session_expired = "Mcp-Session-Id" in headers and (
@@ -159,6 +163,8 @@ class HubClient:
             raise HubError("Hub MCP returned an invalid JSON-RPC response")
         if result.get("error"):
             error = result["error"]
+            if is_request_too_large(error=error):
+                raise HubError("Hub MCP returned HTTP 413", invalid_params=True)
             raise HubError(f"Hub MCP error {error.get('code', 'unknown')}: "
                                  f"{self._redact(str(error.get('message', 'request failed')))}",
                                  invalid_params=error.get("code") == -32602)
@@ -200,6 +206,9 @@ class HubClient:
         if result.get("isError"):
             detail = " ".join(item.get("text", "") for item in result.get("content", [])
                                if isinstance(item, dict))
+            if (is_request_too_large(error=result.get("structuredContent"))
+                    or is_request_too_large(error=detail)):
+                raise HubError("Hub tool returned HTTP 413", invalid_params=True)
             missing_thread = (_missing_thread_id(detail, arguments.get("threadId"))
                               if name == "t3_thread_read" else "")
             raise HubError(f"Hub tool {name} failed: "

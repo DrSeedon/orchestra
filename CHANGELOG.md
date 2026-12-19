@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Fixed** Antigravity and Hub turns reporting success after HTTP 413, including
+  after tool calls and reconnects. Sessions now explain the request size limit
+  without echoing the rejected body, retrying automatically or applying a quota
+  cooldown. Try manual compaction if feasible, or start a fresh context. Send
+  media in smaller batches (V-1637).
+
 - **Fixed** worker creation on nested source branches with a tracked knowledge
   base and no personal memory layout. Definite layout conflicts on the selected
   branch now return HTTP 409 before task or worktree allocation (V-1636).

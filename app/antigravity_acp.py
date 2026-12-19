@@ -29,6 +29,60 @@ logger = logging.getLogger(__name__)
 
 _TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _OPEN_TOOL_STATUSES = frozenset({"in_progress", "pending"})
+REQUEST_TOO_LARGE = "request_too_large"
+_SIZE_LIMIT = r"Maximum request body size [1-9][0-9]* exceeded\.?"
+_HTTP_CODES = ("code", "status", "statusCode", "status_code", "httpStatus", "http_status", "httpStatusCode")
+_ERROR_FIELDS = (
+    "error", "errorMessage", "message", "detail", "details", "data", "response",
+    "lastError", "failureReason", "reason",
+)
+
+
+def is_request_too_large(*, banner: str = "", error=None) -> bool:
+    """Only trust a complete provider banner in prose, or explicit error fields on failure."""
+    if banner and re.fullmatch(
+        r"[\r\n]* {0,3}⚠\ufe0f?[ \t]*request failed \(code 413\): " + _SIZE_LIMIT, banner.rstrip(),
+    ):
+        return True
+    if isinstance(error, Exception):
+        response = getattr(error, "response", None)
+        return (
+            getattr(error, "code", None) in (413, "413")
+            or getattr(error, "status_code", None) == 413
+            or getattr(response, "status_code", None) == 413
+            or is_request_too_large(error=str(error))
+        )
+    if isinstance(error, dict):
+        # Never search arbitrary serialized payloads, usage counters or tool inputs.
+        return any(error.get(key) in (413, "413") for key in _HTTP_CODES) or any(
+            is_request_too_large(error=error[key]) for key in _ERROR_FIELDS if key in error
+        )
+    if isinstance(error, str):
+        return bool(re.fullmatch(_SIZE_LIMIT, error.strip()) or re.search(
+            r"\bHTTP(?:/\d(?:\.\d)?)?\s+413\b|\brequest failed \(code 413\)"
+            r"|\b413 (?:Payload|Request Entity|Content) Too Large\b",
+            error, re.I,
+        ))
+    return False
+
+
+def acp_stop_reason(result: dict, final_segment: str = "", *, size_error: bool = False) -> str:
+    """Resolve contradictions before mux projection and when consuming older terminals."""
+    reason = result.get("stopReason", "error")
+    if reason not in ("end_turn", "error", "failed", "provider_error", "server_error"):
+        return REQUEST_TOO_LARGE if is_request_too_large(error=reason) else reason
+    failed = (
+        result.get("ok") is False or result.get("isError") is True
+        or result.get("error") or result.get("errorMessage")
+        or result.get("status") in ("error", "failed")
+    )
+    # A successful reply may itself discuss a 413 in message/response.
+    detail = result if failed or reason != "end_turn" else {
+        key: result[key] for key in _HTTP_CODES if key in result
+    }
+    if size_error or is_request_too_large(banner=final_segment, error=detail):
+        return REQUEST_TOO_LARGE
+    return "provider_error" if failed and reason == "end_turn" else reason
 
 
 def is_acp_error_banner(text: str) -> bool:
@@ -138,11 +192,15 @@ class _RelayPromptUpdates:
     def __call__(self, update):
         kind = update.get("sessionUpdate")
         if kind == "error":
+            if is_request_too_large(error=update):
+                self.emit({"sessionUpdate": "error", "code": 413})
+                return
             self.error = json.dumps(update, ensure_ascii=False)
             if is_relay_oauth_poisoned_error(self.error):
                 return
         elif kind == "agent_message_chunk":
-            chunk = (update.get("content") or {}).get("text")
+            content = update.get("content")
+            chunk = content.get("text") if isinstance(content, dict) else None
             if isinstance(chunk, str):
                 candidate = self.text + chunk
                 prefix = candidate.lstrip().removeprefix("⚠").lstrip("\ufe0f ").lower()
@@ -785,6 +843,9 @@ class AcpProfile:
             try:
                 result = await self.request("session/prompt", params, **kwargs)
             except Exception as exc:
+                if is_request_too_large(error=exc):
+                    updates.flush()
+                    raise
                 poisoned = isinstance(exc, AcpRelayOAuthError) or (
                     not isinstance(exc, (AcpQuotaCooldownError, AcpCancelledAfterDeadline))
                     and is_relay_oauth_poisoned_error(str(exc))
@@ -794,6 +855,9 @@ class AcpProfile:
                 if not poisoned:
                     raise
                 raise AcpRelayOAuthError(generation) from None
+            if acp_stop_reason(result) == REQUEST_TOO_LARGE:
+                updates.flush()
+                return result
             # Keep unrelated counters (e.g. 429 input tokens) out of classification.
             detail = {k: result[k] for k in (
                 "error", "errorMessage", "message", "detail", "stopReason", "status", "code",
@@ -1058,7 +1122,8 @@ class AcpProfile:
                         reply["error"] = {"code": -32601, "message": "Client method unsupported"}
                         await self._write(reply)
                     elif method == "session/update" or (
-                        self.relay_spec is not None and method in ("session/error", "error")
+                        method in ("session/error", "error")
+                        and (self.relay_spec is not None or is_request_too_large(error=params))
                     ):
                         sid = params.get("sessionId")
                         update = (params.get("update") or {}) if method == "session/update" else {
@@ -1092,7 +1157,8 @@ class AcpProfile:
                                 else (self.model_states.get(late) or {}).get("current")
                             )
                             is_quota, until_ts, _ = parse_antigravity_quota_cooldown(raw_err, model=late_model)
-                            if is_quota and self.relay_spec is None:
+                            if (is_quota and self.relay_spec is None
+                                    and not is_request_too_large(error=message["error"])):
                                 trip_antigravity_cooldown(
                                     raw_err, until_ts=until_ts, model=late_model, account_id=self.account_id,
                                 )
@@ -1118,6 +1184,9 @@ class AcpProfile:
                                 account_id=self.account_id,
                             )
                             refusal = AcpAccountDisabledError("ACP account disabled; operator recovery required")
+                        elif is_request_too_large(error=error):
+                            # Preserve only the HTTP classification across RPC sanitization.
+                            refusal = AcpRPCRejected(413)
                         else:
                             raw_err = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
                             code = error.get("code") if isinstance(error, dict) else None
@@ -1343,19 +1412,61 @@ class AcpProfile:
 
 
 async def request_prompt(owner, params, *, relay: bool, **kwargs):
-    if relay:
-        result = await owner.relay_prompt(params, **kwargs)
-    else:
-        result = await owner.request("session/prompt", params, **kwargs)
-    # The mux forwards stopReason and accounting only. Resolve contradictory
-    # terminal flags here, after the relay's OAuth handling and before projection.
-    if result.get("stopReason") == "end_turn" and (
-        result.get("ok") is False or result.get("isError") is True
-        or result.get("error") or result.get("errorMessage")
-        or result.get("status") in ("error", "failed")
-    ):
-        return {**result, "stopReason": "provider_error"}
-    return result
+    # A notification may be the only specific error before a generic rejection.
+    # Consume it before the mux can persist or forward the vendor's error body.
+    sid = params["sessionId"]
+    listeners = getattr(owner, "listeners", {})
+    emit = listeners.get(sid)
+    size_error = False
+    segment = ""
+
+    def observe(update):
+        nonlocal size_error, segment
+        kind = update.get("sessionUpdate")
+        if kind == "error":
+            size_error = is_request_too_large(error=update)
+            if size_error:
+                return
+        elif kind in ("tool_call", "tool_call_update"):
+            size_error = False
+            segment = ""
+        elif kind == "agent_message_chunk":
+            content = update.get("content")
+            if not isinstance(content, dict):
+                return
+            chunk = content.get("text")
+            if content.get("type") == "text" and isinstance(chunk, str):
+                if size_error and chunk.strip():
+                    size_error = False
+                # Preserve the verdict even if a reattaching client has
+                # already committed the banner. Never buffer a long reply.
+                if segment is not None:
+                    segment = segment + chunk if len(segment) + len(chunk) <= 512 else None
+        emit(update)
+
+    if emit is not None:
+        listeners[sid] = observe
+    try:
+        if relay:
+            result = await owner.relay_prompt(params, **kwargs)
+        else:
+            result = await owner.request("session/prompt", params, **kwargs)
+    except (AcpCancelledAfterDeadline, AcpQuotaCooldownError, AcpAccountDisabledError):
+        raise
+    except Exception as exc:
+        if not (size_error and isinstance(exc, AcpRPCRejected)) and not is_request_too_large(error=exc):
+            raise
+        return {"stopReason": REQUEST_TOO_LARGE}
+    finally:
+        if listeners.get(sid) is observe:
+            listeners[sid] = emit
+    reason = acp_stop_reason(result, segment or "", size_error=size_error)
+    if reason == REQUEST_TOO_LARGE:
+        # Drop diagnostic fields before either consumer sees the rejected body.
+        return {"stopReason": reason, **{
+            key: result[key] for key in ("usage", "duration_seconds", "num_turns") if key in result
+        }}
+    return result if reason == result.get("stopReason") else {**result, "stopReason": reason}
 
 
 async def select_model(owner, sid, model, effort=None):

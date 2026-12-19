@@ -2184,8 +2184,8 @@ class Connection:
                 _begin_accounting(self, params)
                 _record_activity(standalone=self.standalone)
                 try:
-                    result = await owner.request(
-                        "session/prompt", {"sessionId": sid, "prompt": blocks},
+                    result = await request_prompt(
+                        owner, {"sessionId": sid, "prompt": blocks}, relay=False,
                         before_write=self.before_prompt_write, on_written=self.prompt_written,
                     )
                 finally:

@@ -26,7 +26,7 @@ from typing import AsyncIterator, Optional
 from uuid import uuid4
 
 from app import hub_workspace as hw
-from app.antigravity_acp import is_acp_error_banner
+from app.antigravity_acp import REQUEST_TOO_LARGE, is_acp_error_banner, is_request_too_large
 from app.hub_activity import HubActivityStream
 from app.hub_outbox import OUTBOX_NAME, OutboxReport, is_orchestrator_identity, parse_outbox, _request_for, _worktree_head_sha
 from app.events import AgentEvent
@@ -334,8 +334,15 @@ class _RunEvidence:
         self.run_id = run_id
         self.reasons: list[str] = []
         self.limit: str | None = None
+        self.request_too_large = False
         self.tool_activity = False
         self.activity_complete = True
+
+    def provider_failure(self, value: object) -> None:
+        if is_request_too_large(error=value):
+            self.request_too_large = True
+            return
+        self.failure(value)
 
     def failure(self, value: object) -> None:
         self.limit = self.limit or _provider_limit(value)
@@ -354,11 +361,11 @@ class _RunEvidence:
         # T3 currently returns recentRuns; also accept the runs field our client used.
         for run in (page.get("recentRuns") or []) + (page.get("runs") or []):
             if isinstance(run, dict) and (run.get("runId") or run.get("id")) == self.run_id:
-                self.failure(run)
+                self.provider_failure(run)
         thread = page.get("thread")
         if (isinstance(thread, dict) and thread.get("latestRunId") == self.run_id
                 and thread.get("status") in {"failed", "cancelled", "rolled_back"}):
-            self.failure(thread)
+            self.provider_failure(thread)
         for item in page.get("items") or []:
             if not isinstance(item, dict) or item.get("runId") != self.run_id:
                 continue
@@ -369,11 +376,18 @@ class _RunEvidence:
                     "tool", "command", "file_change", "file_edit", "web_search", "image_generation")):
                 self.tool_activity = True
             if item.get("status") == "failed" or "error" in kind:
+                if kind in {"error", "provider_error"} and (
+                    is_request_too_large(error=item) or is_request_too_large(error=item.get("text"))
+                ):
+                    self.request_too_large = True
+                    continue
                 self.failure(item)
                 self.failure(item.get("text"))
                 self.failure(item.get("title"))
 
     def description(self) -> str:
+        if self.request_too_large:
+            return REQUEST_TOO_LARGE
         return "hub reason: " + "; ".join(self.reasons) if self.reasons else "no reason exposed by hub"
 
 
@@ -1104,6 +1118,7 @@ class HubBackend:
         self._sync_changed_files = 0
         ok, stop_reason, detail = True, "end_turn", ""
         reply = ""
+        segment = []
         try:
             turn_iter = (
                 self._run_reattached_turn(reattach_ctx)
@@ -1114,30 +1129,36 @@ class HubBackend:
                 if event.type == "text":
                     self._response_chars += len(event.content)
                     reply = event.content
+                    segment.append(reply)
+                elif event.type in {"tool_use", "tool_update", "tool_result"}:
+                    segment.clear()
                 yield event
         except asyncio.CancelledError:
             self._turn_active = False
             raise
         except (hw.HubWorkspaceError, HubError, ValueError, OSError) as exc:
-            limit = str(exc) if isinstance(exc, HubProviderLimit) else _provider_limit(str(exc))
-            ok, stop_reason, detail = False, "hub_provider_limit" if limit else "hub_error", str(exc)
-            if limit:
-                from app.hub_pool import alternative_model, provider_for_model
+            if isinstance(exc, HubError) and is_request_too_large(error=exc):
+                ok, stop_reason = False, REQUEST_TOO_LARGE
+            else:
+                limit = str(exc) if isinstance(exc, HubProviderLimit) else _provider_limit(str(exc))
+                ok, stop_reason, detail = False, "hub_provider_limit" if limit else "hub_error", str(exc)
+                if limit:
+                    from app.hub_pool import alternative_model, provider_for_model
 
-                detail = (f"Hub {provider_for_model(self.model) or 'provider'} {limit}; "
-                          f"use model='{alternative_model(self.model)}' only; "
-                          "if Sol is unavailable, report the blocker or wait (no fallback)")
-                if self._bridge is not None:
-                    try:
-                        report = await self._bridge.run([
-                            {"tool": "send_message", "args": {"message": detail}}])
-                        if report.dropped:
+                    detail = (f"Hub {provider_for_model(self.model) or 'provider'} {limit}; "
+                              f"use model='{alternative_model(self.model)}' only; "
+                              "if Sol is unavailable, report the blocker or wait (no fallback)")
+                    if self._bridge is not None:
+                        try:
+                            report = await self._bridge.run([
+                                {"tool": "send_message", "args": {"message": detail}}])
+                            if report.dropped:
+                                detail += "; parent notification failed"
+                        except Exception:
+                            logger.exception("hub limit parent notification failed")
                             detail += "; parent notification failed"
-                    except Exception:
-                        logger.exception("hub limit parent notification failed")
-                        detail += "; parent notification failed"
-            yield AgentEvent("error", f"Hub worker turn failed: {detail}",
-                             metadata={"hub_provider_limit": bool(limit)})
+                yield AgentEvent("error", f"Hub worker turn failed: {detail}",
+                                 metadata={"hub_provider_limit": bool(limit)})
         finally:
             self._finalizing_turn = False
             self._turn_active = False
@@ -1151,8 +1172,11 @@ class HubBackend:
                 self._turn_active = self._finalizing_turn = False
         if self._abort:
             ok, stop_reason = False, "interrupted"
-        elif ok and HUB_MODELS[self.model][0] == "antigravity" and is_acp_error_banner(reply):
-            ok, stop_reason = False, "provider_error"
+        elif ok and HUB_MODELS[self.model][0] == "antigravity":
+            if is_request_too_large(banner="".join(segment)):
+                ok, stop_reason = False, REQUEST_TOO_LARGE
+            elif is_acp_error_banner(reply):
+                ok, stop_reason = False, "provider_error"
         yield self._turn_end(ok, stop_reason, detail, telemetry, ended=ended)
 
     async def _run_reattached_turn(self, ctx: dict) -> AsyncIterator[AgentEvent]:
@@ -1201,7 +1225,7 @@ class HubBackend:
                     )
                     self._watch_status = status
                     if waited is not None:
-                        evidence.failure(waited)
+                        evidence.provider_failure(waited)
                         self._watch_limit = self._watch_limit or _provider_limit(status) or _provider_limit(waited)
                     if phase != "finalizing":
                         for event in await self._poll(mc, thread_id, stream):
@@ -1246,6 +1270,10 @@ class HubBackend:
                 yield AgentEvent("text", text)
                 if sync and sync.strip():
                     yield AgentEvent("status", sync.strip())
+                if status == "failed" and (evidence.request_too_large or is_request_too_large(banner=reply)):
+                    if not sync_error:
+                        self._clear_sidecar(state, turn_id=turn_id)
+                    raise HubError("HTTP 413", invalid_params=True)
                 limit = self._watch_limit or evidence.limit or _provider_limit(reply, failed=status == "failed")
                 if not sync_error:
                     self._clear_sidecar(state, turn_id=turn_id)
@@ -1420,6 +1448,10 @@ class HubBackend:
                     yield AgentEvent("text", text)
                     if sync and sync.strip():
                         yield AgentEvent("status", sync.strip())
+                    if status == "failed" and (evidence.request_too_large or is_request_too_large(banner=reply)):
+                        if not sync_error:
+                            self._clear_sidecar(state, turn_id=turn_id)
+                        raise HubError("HTTP 413", invalid_params=True)
                     limit = self._watch_limit or evidence.limit or _provider_limit(reply, failed=status == "failed")
                     if limit:
                         if not sync_error:
@@ -1778,7 +1810,7 @@ class HubBackend:
                 yield event
             if terminal:
                 if self._run_evidence is not None:
-                    self._run_evidence.failure(waited)
+                    self._run_evidence.provider_failure(waited)
                 self._watch_limit = self._watch_limit or status_limit or _provider_limit(waited)
                 self._watch_status = status
                 return

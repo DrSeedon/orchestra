@@ -23,7 +23,10 @@ from pathlib import Path
 from app.acp_mux_client import (
     MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
-from app.antigravity_acp import AcpRelayOAuthError, is_acp_error_banner, orchestra_mcp_revision, request_prompt
+from app.antigravity_acp import (
+    REQUEST_TOO_LARGE, AcpRelayOAuthError, acp_stop_reason, is_acp_error_banner,
+    orchestra_mcp_revision, request_prompt,
+)
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
     atomic_private_write,
@@ -1738,6 +1741,23 @@ class AntigravityBackend:
             gaps.difference_update(("new", "tokens"))
         return deltas
 
+    def _terminal_outcome(self, result):
+        from app.provider_safety import is_antigravity_quota_banner, parse_antigravity_quota_cooldown
+
+        # Text before a tool or steer still belongs in the transcript. Only the
+        # final assistant segment can be the standalone size rejection.
+        reply = "".join(self._assistant_reply)
+        segment = "".join(self._assistant_reply[self._reply_start:]) if self._reply_start else reply
+        reason = acp_stop_reason(result, segment)
+        if reason == REQUEST_TOO_LARGE:
+            return reason, ""
+        reply = reply.strip()
+        if reason == "end_turn":
+            return reason, reply if not self._turn_tool_calls and is_antigravity_quota_banner(reply) else ""
+        candidate = reply or json.dumps(result, ensure_ascii=False)
+        is_quota, _, _ = parse_antigravity_quota_cooldown(candidate, model=self._quota_model)
+        return reason, candidate if is_quota else ""
+
     def _end(self, *, ok=False, reason="error", error=None, usage=None, terminal=None,
              context=None):
         self._flush_segment()
@@ -1955,6 +1975,7 @@ class AntigravityBackend:
 
         self._tools = ToolReducer()
         self._tool_step_index = step_index
+        self._reply_start = len(self._assistant_reply) if step_index else 0
         self._tool_idle_event = asyncio.Event()
         self._tool_idle_event.set()
         self._post_tool_phase_event = asyncio.Event()
@@ -2242,6 +2263,7 @@ class AntigravityBackend:
                 amount=_cumulative_value(cost.get("amount"),integer=False)
                 if amount is not None and self._owner is not None:self._cost_total=amount
         elif kind in {"tool_call","tool_call_update"}:
+            self._reply_start = len(self._assistant_reply)
             if kind == "tool_call":
                 self._turn_tool_calls = int(getattr(self, "_turn_tool_calls", 0) or 0) + 1
             flushed = self._flush_segment(emit_to_queue=(collect is None), turn_ref=turn_ref)
@@ -2616,7 +2638,6 @@ class AntigravityBackend:
 
     async def _run_attempt(self, message, *, explicit, event_id, origin, initial_batch, retry):
         from app.provider_safety import (
-            is_antigravity_quota_banner,
             parse_antigravity_quota_cooldown,
             record_provider_activity,
             trip_antigravity_cooldown,
@@ -2859,7 +2880,6 @@ class AntigravityBackend:
                 drain_timeout = _timeout_seconds("ORCHESTRA_ACP_STEER_TOOL_DRAIN_TIMEOUT_S", 600)
                 loop = asyncio.get_running_loop()
                 self._accepting_steer = True
-                last_reason = "error"
                 last_result = None
                 mux_logical_id = self._turn_id
                 steered = False
@@ -3146,7 +3166,6 @@ class AntigravityBackend:
                             raise
 
                         last_result = result
-                        last_reason = result.get("stopReason", "error")
                         counters = _acp_usage_snapshot(result, getattr(self, "_reported_usage", None))
                         measured_terminal = {**result, "usage": counters or {}} if (
                             counters is not None or "duration_seconds" in result or "num_turns" in result
@@ -3209,19 +3228,7 @@ class AntigravityBackend:
                         self._owner.permission_handlers.pop(self.session_id,None)
                     from app.native_requests import cancel_turn
                     cancel_turn(self._mux if external else self._owner, self._turn_id)
-                reply_text = "".join(self._assistant_reply).strip()
-                quota_text = ""
-                if last_reason != "end_turn":
-                    candidate = reply_text
-                    if not candidate and isinstance(last_result, dict):
-                        candidate = json.dumps(last_result, ensure_ascii=False)
-                    if candidate and parse_antigravity_quota_cooldown(candidate, model=self._quota_model)[0]:
-                        quota_text = candidate
-                elif (
-                    int(getattr(self, "_turn_tool_calls", 0) or 0) == 0
-                    and is_antigravity_quota_banner(reply_text)
-                ):
-                    quota_text = reply_text
+                last_reason, quota_text = self._terminal_outcome(last_result)
                 if quota_text:
                     _, until_ts, reset_s = parse_antigravity_quota_cooldown(quota_text, model=self._quota_model)
                     if self._relay_spec:
@@ -3812,7 +3819,6 @@ class AntigravityBackend:
         from app import db
         from app.antigravity_acp import AcpError, AcpSessionError, _timeout_seconds
         from app.provider_safety import (
-            is_antigravity_quota_banner,
             parse_antigravity_quota_cooldown,
             record_provider_activity,
             trip_antigravity_cooldown,
@@ -3825,7 +3831,6 @@ class AntigravityBackend:
         thinking_chars_at_step = 0
         all_steps_timed = True
         remote_cost = 0.0
-        last_reason = "error"
         last_result = None
         prompt_task = None
         prompt_max_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_MAX_TIMEOUT", 3600)
@@ -3852,9 +3857,8 @@ class AntigravityBackend:
 
         def _account_step(result: dict) -> None:
             nonlocal turn_deltas, last_measured_terminal, step_reasoning, thinking_chars_at_step
-            nonlocal all_steps_timed, remote_cost, last_result, last_reason
+            nonlocal all_steps_timed, remote_cost, last_result
             last_result = result
-            last_reason = result.get("stopReason", "error")
             counters = _acp_usage_snapshot(result, getattr(self, "_reported_usage", None))
             measured_terminal = {**result, "usage": counters or {}} if (
                 counters is not None or "duration_seconds" in result or "num_turns" in result
@@ -4109,14 +4113,7 @@ class AntigravityBackend:
                     mux_logical_id = uuid.uuid4().hex
 
             self._accepting_steer = False
-            reply_text = "".join(self._assistant_reply).strip()
-            quota_text = ""
-            if last_reason != "end_turn":
-                candidate = reply_text or (json.dumps(last_result, ensure_ascii=False) if isinstance(last_result, dict) else "")
-                if candidate and parse_antigravity_quota_cooldown(candidate, model=self._quota_model)[0]:
-                    quota_text = candidate
-            elif int(getattr(self, "_turn_tool_calls", 0) or 0) == 0 and is_antigravity_quota_banner(reply_text):
-                quota_text = reply_text
+            last_reason, quota_text = self._terminal_outcome(last_result)
             if quota_text:
                 _, until_ts, reset_s = parse_antigravity_quota_cooldown(quota_text, model=self._quota_model)
                 info = (
