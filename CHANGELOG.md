@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+- **Fixed** Gemini rejecting the MCP catalog when `spawn_worker` advertised
+  an empty effort option. Effort remains optional.
+- **Added** an offline check of compact, full and deferred MCP tool schemas
+  across roles and access modes. The restart preflight blocks incompatible
+  schemas and identifies the failing field without printing the schema
+  (V-1626, V-1627).
+
 - **Fixed** Hub Neon `xhigh` selection when Antigravity omits Neon from its catalog.
   A listed Neon family must advertise the requested level through `reasoningEffort`
   (V-1624).
