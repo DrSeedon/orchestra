@@ -3663,7 +3663,7 @@ class AgentSession:
                 generation = (self._turn_gen, self._turn_start_cancel_gen)
                 # The delayed continuation can submit while reconnect awaits
                 # the transport. It already owns the next prompt in that case.
-                pending_segment = self._turns.pending_native_segment
+                pending_segment = getattr(getattr(self, "_turns", None), "pending_native_segment", 0)
                 await self._reconnect_backend()
                 if generation != (self._turn_gen, self._turn_start_cancel_gen) or self._manually_interrupted:
                     continue
@@ -3680,7 +3680,7 @@ class AgentSession:
                     )
                     return
                 if (self.status == AgentStatus.RUNNING and not pending_segment
-                        and not self._turns.pending_native_segment):
+                        and not getattr(getattr(self, "_turns", None), "pending_native_segment", 0)):
                     await self.send(
                         "[system] " + platform_interruption_notice("backend disconnect", self.task_id),
                         provenance=MessageProvenance(
