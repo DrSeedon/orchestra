@@ -46,6 +46,8 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
   - **Mode B (2 rounds, Blind → Anonymous Cross-Critique)** only for simple, quick choices. Stop after the anonymous critique.
   - Do not run 3–5-round free-form chats.
 
+For evidence-heavy research verification, load `deep-research-swarm`.
+
 ### Local Codex Plus · $20/month (strictly crons & watchdogs only)
 
 - `luna`: **only for crons, watchdogs (`*-cron`, `*-watch*`), periodic digests and trivial alerts** (owner decision, 2026-12-08: do not spawn `luna` for complex, multi-step, engineering, analytical or creative tasks). Set `model_reason` to the cron or watchdog requirement.

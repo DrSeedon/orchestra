@@ -835,3 +835,39 @@ def test_council_workflow_run_and_two_round_protocol_contract():
     for idx, block in enumerate(blocks):
         wrapped = "async def _wf():\n" + textwrap.indent(block, "    ")
         ast.parse(wrapped, filename=f"orchestra-workflow.md#block{idx}")
+
+
+def test_deep_research_swarm_skill_delivery_and_budget(tmp_path):
+    import runpy
+
+    from app import prompting
+
+    name = "deep-research-swarm"
+    source = P.prompt_path(PIPELINE, f"skills/{name}.md")
+    audit = runpy.run_path(str(source.parent / "skill-craft/scripts/audit_skills.py"))
+    report = audit["scan_roots"]([source.parent], strict_triggers=True)
+    skill, = [item for item in report["skills"] if item["name"] == name]
+    assert not skill["errors"] and not skill["warnings"]
+    assert skill["size_bytes"] < 6144
+    meta, body = prompting.parse_role_frontmatter(source.read_text(encoding="utf-8"))
+    assert len(meta["description"]) <= 240
+
+    config = P.load_pipeline(PIPELINE)
+    assert name not in config.defaults.skills
+    allowed_roles = {"orchestrator", "sub-orchestrator", "full-cycle"}
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for role in config.roles:
+        skills = P.get_role(PIPELINE, role).skills
+        allowed = role in allowed_roles
+        assert (name in skills) == allowed
+        assembled = P.build_system_prompt(PIPELINE, role)
+        assert assembled.count(f"`{name}`") == int(allowed)
+        assert body.strip() not in assembled
+        index = prompting.build_codex_skills_index(PIPELINE, skills, str(tmp_path))
+        assert (f"- `{name}`" in index) == allowed
+        assert body.strip() not in index
+    prompting.inject_skills_to_worktree(P.get_role(PIPELINE, "worker").skills, str(tmp_path))
+    native_skill = tmp_path / ".claude" / "skills" / name / "SKILL.md"
+    assert not native_skill.exists()
+    prompting.inject_skills_to_worktree(P.get_role(PIPELINE, "full-cycle").skills, str(tmp_path))
+    assert native_skill.read_bytes() == source.read_bytes()

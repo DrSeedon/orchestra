@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ def request_data(folder):
 class WorkerAPI:
     def __init__(self):
         self.calls = []
+        self.spawns = []
         self.answers = ["hello"]
         self.states = ["SUBMITTED"]
         self.user_log_id = None
@@ -40,6 +42,7 @@ class WorkerAPI:
             payload = json.loads(request.content)
             assert payload["planned_initial_turn"] and payload["use_worktree"] and payload["initial_delivery_id"]
             self.spawn = payload
+            self.spawns.append(payload)
             data = dict(id="child", branch="task-V-1")
         elif path.endswith(("/initial-deliveries", "/send")):
             payload = json.loads(request.content)
@@ -324,3 +327,111 @@ async def test_old_success_marker_cannot_win_against_pending_recovery(api, monke
         await sdk.agent("work", model="worker")
     assert not error.value.result.ok and error.value.result.kept
     assert all(method != "DELETE" for method, _ in api.calls)
+
+
+@pytest.fixture
+def run_research_template(api, monkeypatch):
+    from app import mcp_stdio, pipeline
+    from app.routes.workflows import WorkflowRequest
+
+    path = pipeline.prompt_path("default", "skills/deep-research-swarm.md")
+    launch, evidence, grade = re.findall(r"```python\n(.*?)```", path.read_text(encoding="utf-8"), re.S)
+    folder = api.workflow.folder
+    receipt = {"run_id": sdk.RUN_ID, "bg_job_id": "job", "results_path": sdk.RESULTS_PATH}
+    post = AsyncMock(return_value=receipt)
+    monkeypatch.setattr(mcp_stdio, "_api", post)
+    monkeypatch.setattr(mcp_stdio, "ROLE", "orchestrator")
+    monkeypatch.setattr(mcp_stdio, "ACCESS_MODE", "full")
+    monkeypatch.setattr(mcp_stdio, "DISABLED_TOOLS", [])
+    monkeypatch.setattr(mcp_stdio, "LOOP_DETECT_ENABLED", False)
+    monkeypatch.setattr(sdk, "Workflow", lambda folder, request: api.workflow)
+    monkeypatch.setitem(sys.modules, "orchestra_wf", sdk)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.chdir(folder)
+
+    async def run(template, inputs, answers):
+        source, worker_limit = {"evidence": (evidence, 3), "grade": (grade, 1)}[template]
+        call = {}
+        exec(compile(launch, str(path), "exec"), dict(
+            source=source, inputs=inputs, worker_limit=worker_limit,
+            orchestra_tool_call=lambda **kwargs: call.update(kwargs),
+        ))
+        await mcp_stdio.mcp.orchestra_tool_call(**call)
+        post.assert_awaited_once()
+        assert post.await_args.args == ("POST", "/api/workflows/run")
+        request = WorkflowRequest.model_validate(post.await_args.kwargs["json"])
+        assert request.max_workers == worker_limit and request.args == inputs
+        api.workflow.request.update(request.model_dump(exclude={"cwd"}))
+        api.answers = answers.copy()
+        (folder / "script.py").write_text(request.script, encoding="utf-8")
+        (folder / "request.json").write_text(json.dumps(api.workflow.request), encoding="utf-8")
+        await workflow_runner.run(folder)
+        return json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+
+    return run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("decision", "options", "models", "complete"), [
+    ("continue", {}, ["hubhelium", "hubgrok", "hubastra"], True),
+    ("continue", {"grave_model": "hubneon", "measurement": ""}, ["hubhelium", "hubneon"], True),
+    ("covered", {}, ["hubhelium"], True),
+    ("blocked", {}, ["hubhelium"], False),
+    ("continue", {"grave_model": "hubopus"}, [], False),
+    ("continue", {"grave_model": "hub-grok-4.7"}, [], False),
+])
+async def test_deep_research_evidence_template(run_research_template, api, decision, options, models, complete):
+    brief = "Recompute the median from records.csv using the fixed cohort."
+    prior = "Earlier rejection and exact source"
+    manifest = await run_research_template("evidence", {
+        "question": "Did the latency improve?", "measurement": brief, "owned_dirs": ["evidence"], **options,
+    }, [json.dumps({"decision": decision, "evidence": prior}), "GRAVEYARD_CLEAN", "Median 5 from 11 rows"])
+    assert manifest["finished"] and manifest["complete"] is complete
+    assert [worker["model"] for worker in manifest["workers"]] == models
+    assert [worker["model"] for worker in api.spawns] == models
+    assert manifest["phases"] == (["step-zero-librarian"] if models else []) + (
+        ["independent-evidence"] if len(models) > 1 else [])
+    assert all(worker["owned_dirs"] == ["evidence"] for worker in api.spawns)
+    if not models:
+        assert "Supply hubgrok or hubneon as the grave_model alias" in manifest["error"]
+    if len(models) > 1:
+        assert prior in api.spawns[1]["initial_task_title"]
+        assert manifest["results"][1]["text"] == "GRAVEYARD_CLEAN"
+    if "hubastra" in models:
+        prompt = api.spawns[2]["initial_task_title"]
+        assert brief in prompt and prior not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "rejection"), [
+    ({}, None),
+    ({"author_models": ["hubsol", "hubhelium"]}, "different family"),
+    ({"author_models": ["hubastra62"], "grader_model": "hubastra"}, "different family"),
+    ({"author_models": ["hub-gemini-4-helium"]}, "Supply a known author_models alias"),
+    ({"author_models": ["unknown"]}, "Supply a known author_models alias"),
+    ({"author_models": []}, "Supply a known author_models alias"),
+    ({"grader_model": "hub-gemini-4-neon"}, "Supply a supported grader_model alias"),
+    ({"grader_model": "unknown"}, "Supply a supported grader_model alias"),
+    ({"blind_packet_reviewed": False}, "blind packet"),
+    ({"packet": {"task": "Task", "evidence": "Data", "submission": "Work", "answer_key": "KEY"}}, "blind packet"),
+])
+async def test_deep_research_mock_grading_template(run_research_template, api, overrides, rejection):
+    packet = {"task": "Estimate the median", "evidence": "3, 5, 9", "submission": "The median is 5."}
+    marks = {"correctness": 35, "evidence": 30, "limitations": 15, "reproducibility": 10, "rationale": "Limited detail"}
+    manifest = await run_research_template("grade", {
+        "grader_model": "hubneon", "author_models": ["hubsol", "hubgrok"],
+        "packet": packet, "blind_packet_reviewed": True, **overrides,
+    }, [json.dumps(dict(marks, correctness=36)), json.dumps(marks)])
+    if rejection:
+        assert not manifest["complete"] and rejection in manifest["error"]
+        assert not api.calls
+        return
+    assert manifest["complete"] and manifest["phases"] == ["blind-mock-grading"]
+    grader, = api.spawns
+    assert grader["model"] == "hubneon"
+    prompt = grader["initial_task_title"]
+    assert json.dumps(packet) in prompt
+    assert all(value not in prompt for value in ("hubsol", "hubgrok", "hubneon", "author_models", "answer_key"))
+    assert api.calls.count(("POST", "send")) == 1
+    assert manifest["results"][0]["data"] == marks
+    assert manifest["logs"][-1].endswith("Mock score (0–100) 90")
