@@ -58,6 +58,10 @@ class AcpSessionError(AcpError):
     """Refused operation, with no corruption of the shared profile transport."""
 
 
+class AcpMcpRefreshBusy(AcpSessionError):
+    """The transport still owns a turn that would be interrupted by MCP refresh."""
+
+
 class AcpAccountDisabledError(AcpError):
     """Confirmed account ban that closes the affected profile."""
 
@@ -193,8 +197,21 @@ def _timeout_seconds(name: str, default: float) -> float:
     return seconds if math.isfinite(seconds) and seconds > 0 else default
 
 
-def mcp_config_hash(cwd, servers):
-    return hashlib.sha256(json.dumps([str(cwd), servers], sort_keys=True).encode()).digest()
+_MCP_STDIO_PATH = Path(__file__).resolve().with_name("mcp_stdio.py")
+
+
+def orchestra_mcp_revision():
+    try:
+        return hashlib.sha256(_MCP_STDIO_PATH.read_bytes()).hexdigest()
+    except OSError:
+        raise AcpSessionError("Orchestra MCP source is unavailable") from None
+
+
+def mcp_config_hash(cwd, servers, *, revision=None):
+    config = [str(cwd), servers]
+    if revision is not None:
+        config.append(revision)
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).digest()
 
 
 _owners: dict[Path, "AcpProfile"] = {}
@@ -260,6 +277,7 @@ class AcpProfile:
         self.mux_leases = {}
         self.mux_config_hashes = {}
         self.mux_idle_tasks = {}
+        self.orchestra_mcp_revision = None
         self._client_tasks = set()
         self._client_request_ids = OrderedDict()
         self._client_responses = {}
@@ -520,6 +538,17 @@ class AcpProfile:
             require_residential_proxy=True,
         )
         return env
+
+    async def refresh_orchestra_mcp(self, revision, *, busy):
+        """Under the setup lock, retire the transport that owns stale MCP children."""
+        if (self.orchestra_mcp_revision not in (None, revision) and not self.failure
+                and self.process is not None and self.process.returncode is None):
+            if busy or self._pending or self._late_prompts:
+                raise AcpMcpRefreshBusy("Orchestra MCP refresh is waiting for active ACP turns")
+            # Idle sockets can rebind their native SID on the next explicit turn.
+            self.mux_leases.clear()
+            await self.close("Orchestra MCP source changed")
+        self.orchestra_mcp_revision = revision
 
     async def start(self, *, before_spawn=None, executable=None):
         from app import backend_antigravity as backend

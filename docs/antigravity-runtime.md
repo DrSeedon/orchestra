@@ -45,6 +45,30 @@ RPC result belongs to its native session. An unconfirmed timeout quarantines tha
 session and revokes its app grant. An explicit recovery can retire the transport when
 idle or replace the uncertain native session while siblings continue.
 
+### Local Orchestra MCP rollout
+
+The local ACP adapter identifies `app/mcp_stdio.py` by its file contents. When
+those contents change, the direct owner or the upgraded external mux retires its
+idle native ACP transport and resumes the same native conversation. The built-in
+server runs as a Python script, so its entrypoint is read from source. An active
+turn keeps its transport. A reattached turn on an earlier revision can finish
+or be stopped, and new inputs wait for a fresh lease.
+
+For the first deployment of revision checking, drain the old local mux's active
+runs and start the mux from the same release as the app before enabling new
+local turns that use Orchestra MCP. Restarting the app alone leaves the old
+external mux running. Its protocol cannot confirm which release its cached
+MCP child uses, so new prepares with Orchestra MCP are refused. Status,
+reattach, stop, and sessions without Orchestra MCP remain available.
+
+Before restarting the app, an authorized local mux peer can send
+`mux/hello` with `{"versions":[2],"mcpRevision":true}` on the profile socket.
+The response must include the `mcpRevision` feature and a `mcpRevision` SHA-256
+equal to the target release's `app/mcp_stdio.py`. This check starts no native
+session. If the mux uses a pinned release directory, bring that release forward
+whenever the app's MCP source differs. A mux already serving the same updated
+source refreshes its native child the next time it can prepare an idle profile.
+
 `ANTIGRAVITY_MAX_CONCURRENT_TURNS` defaults to `0` for unlimited active turns. A
 positive value sets the exact profile limit, including uncertain prompts until their
 terminal response or transport exit. `ANTIGRAVITY_PROMPT_START_INTERVAL` sets the

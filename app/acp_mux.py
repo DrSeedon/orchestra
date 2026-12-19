@@ -30,12 +30,13 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, SOCKET_NAME, external_acp_mux_enabled
+from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, MCP_REVISION_FEATURE, SOCKET_NAME, external_acp_mux_enabled
 from app.acp_mux_policy import ProfilePolicy, oauth_policy, verify_relay_boundary
 from app.backend_antigravity import _QuotaTurn, _acp_usage_snapshot, _context_reset, _cumulative_value, _observe_usage_step
 from app.antigravity_acp import (
     AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
-    AcpSessionError, cached_profile, get_profile, _timeout_seconds, mcp_config_hash, request_prompt, select_model,
+    AcpMcpRefreshBusy, AcpSessionError, cached_profile, get_profile, _timeout_seconds,
+    mcp_config_hash, orchestra_mcp_revision, request_prompt, select_model,
 )
 from app.native_requests import (
     acp_legacy_proof_available, acp_mcp_credential, bind_session, orchestra_mcp_name, profile_epoch,
@@ -1064,6 +1065,7 @@ class StepRun:
         self.lease_epoch = lease_epoch
         self.prompt_generation = prompt_generation
         self.grant_token = grant_token
+        self.mcp_revision = sink.mcp_revision
         self.allow_legacy_proof = allow_legacy_proof
         self.mux = mux
         self.standalone = standalone
@@ -1776,7 +1778,7 @@ def _mux_prompts(home):
             seen.add(run.task)
     for conn in list(_active_mux_connections):
         prompt = getattr(conn, "prompt", None)
-        if getattr(conn, "home", None) == home and prompt is not None and not prompt.done() and prompt not in seen:
+        if prompt is not None and not prompt.done() and _home_key(conn.home) == key and prompt not in seen:
             tasks.append(prompt)
             seen.add(prompt)
     return tasks
@@ -1825,6 +1827,8 @@ class Connection:
         self.client_info: dict = {}
         self.app_session_id = ""
         self.grant_token = None
+        self.mcp_revision = None
+        self.expected_mcp_revision = None
         self.allow_legacy_proof = False
         self.lease_epoch = None
         self.step = {}
@@ -1964,19 +1968,11 @@ class Connection:
         owner = self.owner = get_profile(self.home, relay_spec=self.policy.relay_spec)
         lock = owner.session_lock(sid) if self.version == 2 and sid is not None else nullcontext()
         async with lock, owner._setup_lock:
-            dead_transport = bool(owner.failure) or (
-                owner.process is not None and owner.process.returncode is not None
-            )
             if self.version == 2:
                 self._check_v2_ready(owner)
                 _attach_late_terminal_hook(owner)
-                if sid is not None:
-                    live_generation = None if dead_transport else owner.transport_generation
-                    _record_step(self.home, owner.epoch, sid, generation=live_generation)
             if sid is not None:
                 bind_session(owner, sid, owner_id, resume=True)
-                if not dead_transport and sid in owner.uncertain_sessions:
-                    raise AcpSessionError("uncertain_session")
                 if sid in owner.mux_leases:
                     raise AcpSessionError("ACP session busy")
             if self.version == 2:
@@ -1984,9 +1980,26 @@ class Connection:
                 servers, self.mcp_name = _orchestra_mcp_servers(
                     self.servers, owner_id, credential.token, replacement=credential.replacement,
                 )
+                if self.mcp_name is not None and not self.policy.is_hub_relay:
+                    self.mcp_revision = orchestra_mcp_revision()
+                if self.expected_mcp_revision is not None and self.expected_mcp_revision != self.mcp_revision:
+                    raise _MuxRpcError("Local app and mux MCP sources differ", code="mcp_revision")
+                if self.mcp_revision is not None:
+                    await owner.refresh_orchestra_mcp(
+                        self.mcp_revision, busy=owner.active_turn_count or bool(_mux_prompts(self.home)),
+                    )
             else:
                 credential = None
                 servers = self.servers
+            if sid is not None:
+                dead_transport = bool(owner.failure) or (
+                    owner.process is not None and owner.process.returncode is not None
+                )
+                if self.version == 2:
+                    live_generation = None if dead_transport else owner.transport_generation
+                    _record_step(self.home, owner.epoch, sid, generation=live_generation)
+                if not dead_transport and sid in owner.uncertain_sessions:
+                    raise AcpSessionError("uncertain_session")
             if self.policy.is_hub_relay:
                 from app.backend_antigravity import _ensure_relay_profile
                 _ensure_relay_profile(self.home)
@@ -1999,7 +2012,7 @@ class Connection:
             else:
                 await _check_egress_for_policy(self.policy)
                 await owner.start()
-            config_hash = mcp_config_hash(cwd, servers)
+            config_hash = mcp_config_hash(cwd, servers, revision=self.mcp_revision)
             status = "attached"
             if sid is None or sid not in owner.sessions or owner.mux_config_hashes.get(sid) != config_hash:
                 native_params = {"cwd": str(cwd), "mcpServers": servers}
@@ -2022,12 +2035,16 @@ class Connection:
                         last_turn_map.pop(sid, None)
                 else:
                     if (owner.capabilities.get("sessionCapabilities") or {}).get("resume") is None:
+                        if self.expected_mcp_revision is not None:
+                            raise _MuxRpcError("ACP resume unsupported", code="mcp_resume")
                         raise AcpSessionError("uncertain_session")
                     status = "resumed"
                     try:
                         result = await owner.request("session/resume", {**native_params, "sessionId": sid})
                     except AcpRPCRejected as error:
                         if error.code in (-32601, -32602):
+                            if self.expected_mcp_revision is not None:
+                                raise _MuxRpcError("ACP resume rejected", code="mcp_resume") from error
                             raise AcpSessionError("uncertain_session") from error
                         raise
                     if result.get("sessionId", sid) != sid:
@@ -2258,6 +2275,15 @@ class Connection:
         cwd = Path(params["cwd"]).resolve(strict=True)
         if not cwd.is_dir():
             raise AcpSessionError("Invalid ACP working directory")
+        revision = params.get("mcpRevision")
+        if revision is not None and (
+            self.policy.is_hub_relay or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+        ):
+            raise _MuxRpcError("Invalid local MCP revision", code="mcp_revision")
+        if revision is not None and revision != orchestra_mcp_revision():
+            raise _MuxRpcError("Local app and mux MCP sources differ", code="mcp_revision")
+        self.expected_mcp_revision = revision
+        self.mcp_revision = None
         self.session_id, self.app_session_id = sid, app_sid
         self.owner_id, self.cwd, self.servers = app_sid, cwd, params.get("mcpServers", [])
         self.origin = "orchestra"
@@ -2282,6 +2308,8 @@ class Connection:
             if self.minor >= 1:
                 result["detachEligible"] = bool(self.detach_grace_s > 0.0 and not self.allow_legacy_proof)
                 result["allowLegacyProof"] = self.allow_legacy_proof
+            if self.mcp_revision is not None:
+                result["mcpRevision"] = self.mcp_revision
             return result
         except BaseException as exc:
             if self.policy.is_hub_relay and isinstance(exc, AcpRelayOAuthError):
@@ -2300,6 +2328,8 @@ class Connection:
             self._check_v2_ready(owner)
             owner._check_settings()
             await _check_egress_for_policy(self.policy)
+            if not self._lease_current():
+                raise AcpSessionError("ACP session unavailable")
             selected = await select_model(owner, sid, model, effort)
         self.model, self.effort = selected, effort
         return {"model": selected, "selectedModel": selected, "effort": effort}
@@ -2399,6 +2429,7 @@ class Connection:
         except _FRAME_ERRORS as exc:
             logger.warning("ACP mux %s refused (%s): %s", method, type(exc).__name__, exc)
             code = (exc.code if isinstance(exc, _MuxRpcError) else
+                    "mcp_busy" if isinstance(exc, AcpMcpRefreshBusy) else
                     "quota_stop" if isinstance(exc, AcpMuxQuotaStop) else
                     "relay_oauth" if self.policy.is_hub_relay and isinstance(exc, AcpRelayOAuthError) else
                     "uncertain_session" if str(exc) == "uncertain_session" else "refused")
@@ -2474,6 +2505,7 @@ class Connection:
         self.lease_epoch = run.lease_epoch
         self.prompt_generation = run.prompt_generation
         self.grant_token = run.grant_token
+        self.mcp_revision = run.mcp_revision
         self.allow_legacy_proof = run.allow_legacy_proof
         self.model = run.model
         self.effort = run.effort
@@ -2532,6 +2564,7 @@ class Connection:
                 "epoch": run.lease_epoch,
                 "generation": run.prompt_generation,
                 "mcpGrantToken": run.grant_token,
+                **({"mcpRevision": run.mcp_revision} if run.mcp_revision is not None else {}),
                 "instanceId": _INSTANCE_ID,
                 "capabilities": run.owner.capabilities if run.owner else {},
                 "pendingPermissions": [
@@ -2587,11 +2620,21 @@ class Connection:
                 raise AcpSessionError("Unsupported ACP mux version")
             self.version = 2
             self.ready_to_write = params.get("readyToWrite") is True
+            mcp_feature = (MCP_REVISION_FEATURE,) if (
+                params.get(MCP_REVISION_FEATURE) is True and not self.policy.is_hub_relay
+            ) else ()
+            mcp_source = {}
+            if mcp_feature:
+                try:
+                    mcp_source["mcpRevision"] = orchestra_mcp_revision()
+                except AcpSessionError:
+                    # Attach, cancel and ack must remain available during rollout.
+                    pass
             has_v21_param = any(k in params for k in ("minor", "features", "detachGraceS"))
             if not has_v21_param:
                 self.minor = 0
                 self.detach_grace_s = 0.0
-                return {"version": 2, "instanceId": _INSTANCE_ID, "features": V2_FEATURES}
+                return {"version": 2, "instanceId": _INSTANCE_ID, "features": V2_FEATURES + mcp_feature, **mcp_source}
             req_minor = params.get("minor", 1)
             if type(req_minor) is not int or req_minor < 0:
                 raise AcpSessionError("Invalid ACP mux minor version")
@@ -2620,7 +2663,8 @@ class Connection:
                 "mode": self.policy.mode,
                 "instanceId": _INSTANCE_ID,
                 "build": _BUILD_REV,
-                "features": list(V21_FEATURES),
+                "features": list(V21_FEATURES + mcp_feature),
+                **mcp_source,
                 "detach": {
                     "graceS": self.detach_grace_s,
                     "terminalRetainS": int(TERMINAL_RETAIN_S),
@@ -2723,6 +2767,11 @@ class Connection:
                 and self.owner._relay_restart_after and params.get("sessionId") == self.session_id
                 and (self.owner.failure or self.prompt_generation != self.owner.transport_generation)):
             raise _MuxRpcError("Relay generation retired", code="relay_stale")
+        if (method in ("session/prompt", "session/setModel") and not self.policy.is_hub_relay and self.owner
+                and self.owner.orchestra_mcp_revision is not None and params.get("sessionId") == self.session_id
+                and (self.prompt_generation != self.owner.transport_generation
+                     or self.owner.mux_leases.get(self.session_id) is not self)):
+            raise _MuxRpcError("Local MCP generation retired", code="mcp_stale")
         if method == "session/close":
             return await self._close_v2(params)
         self._require_lease(params)
@@ -2743,6 +2792,8 @@ class Connection:
                 raise AcpSessionError("Invalid ACP steer step")
             if step_id == self.step.get("stepId") or (not steered and logical_id == self.step.get("logicalTurnId")):
                 raise AcpSessionError("Duplicate ACP turn or step")
+            if not steered and self.mcp_revision is not None and self.mcp_revision != orchestra_mcp_revision():
+                raise _MuxRpcError("Local MCP source changed after prepare", code="mcp_stale")
             home_key = _home_key(self.home)
             prev = _runs.get((home_key, self.app_session_id))
             if prev is not None:

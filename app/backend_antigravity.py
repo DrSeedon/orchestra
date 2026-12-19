@@ -23,7 +23,7 @@ from pathlib import Path
 from app.acp_mux_client import (
     MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
-from app.antigravity_acp import AcpRelayOAuthError, is_acp_error_banner, request_prompt
+from app.antigravity_acp import AcpRelayOAuthError, is_acp_error_banner, orchestra_mcp_revision, request_prompt
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
     atomic_private_write,
@@ -2447,14 +2447,22 @@ class AntigravityBackend:
                 "may have completed. Verify its effects before repeating anything.]\n"
                 + json.dumps(history[-10:], ensure_ascii=False))
 
+    def _local_mcp_revision(self):
+        if self._relay_spec is None and "orchestra" in self.mcp_servers:
+            return orchestra_mcp_revision()
+        return None
+
     async def _prepare_mux(self, *, new=False):
-        if self._mux.connected and self._mux_lease is not None and not new:
+        revision = self._local_mcp_revision()
+        if (self._mux.connected and self._mux_lease is not None and not new
+                and self._mux_lease.get("mcpRevision") == revision):
             return
         if self._mux_lease is not None:
             await self._disconnect_mux()
         await self._mux.connect(
             detach_grace_s=acp_detach_grace_seconds(),
             client_generation=_process_generation(),
+            **({"mcp_revision": True} if revision is not None else {}),
         )
         servers = []
         for name, config in self.mcp_servers.items():
@@ -2477,6 +2485,7 @@ class AntigravityBackend:
         lease = await self._mux.prepare_session(
             app_session_id=self.app_session_id, cwd=Path(self.cwd).resolve(), model=self.model,
             effort=self.effort, mcp_servers=servers, resume_session_id=requested_resume,
+            **({"mcp_revision": revision} if revision is not None else {}),
         )
         if self.model == HUB_NEON_XHIGH and lease.get("model") != self.model:
             from app.antigravity_acp import AcpSessionError
@@ -2570,6 +2579,10 @@ class AntigravityBackend:
             exc.code == "relay_oauth" or (exc.code == "relay_stale" and exc.submission == "none")
         )
 
+    def _local_mcp_rejection(self, exc):
+        return (self._relay_spec is None and isinstance(exc, MuxRefused)
+                and exc.code == "mcp_stale" and exc.submission == "none")
+
     async def _run(self, message, *, explicit=False, event_id="", origin="interactive", initial_entry=None):
         # Re-enter the normal setup path only after the old turn slot, grant,
         # listener and SID lock have been released. Keep one logical delivery.
@@ -2610,7 +2623,7 @@ class AntigravityBackend:
             verify_provider_egress,
         )
         from app.antigravity_acp import (
-            AcpAccountDisabledError, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpSessionError,
+            AcpAccountDisabledError, AcpError, AcpMcpRefreshBusy, AcpQuotaCooldownError, AcpRPCRejected, AcpSessionError,
         )
         from app.antigravity_acp import _timeout_seconds, mcp_config_hash
         from app.native_requests import acp_mcp_credential, bind_session, profile_epoch
@@ -2665,6 +2678,18 @@ class AntigravityBackend:
                     if not self._owner.active_turn_count and not self._owner.failure:
                         await self._owner.close("recovering uncertain ACP session")
             has_orchestra_mcp = bool(self.app_session_id and "orchestra" in self.mcp_servers)
+            revision = None if external else self._local_mcp_revision()
+            if revision is not None and revision != self._owner.orchestra_mcp_revision:
+                # Close revokes the old transport's grants. Reserve this turn's
+                # grant only after the previous generation has been retired.
+                async with self._owner._setup_lock:
+                    if self.session_id:
+                        bind_session(self._owner, self.session_id, self.app_session_id, resume=True)
+                    busy = self._owner.active_turn_count > 0
+                    if not self._isolated_account:
+                        from app.acp_mux import _mux_prompts
+                        busy = busy or bool(_mux_prompts(self.home))
+                    await self._owner.refresh_orchestra_mcp(revision, busy=busy)
             mcp_token = ""
             credential = None
             registered_mcp = False
@@ -2703,6 +2728,8 @@ class AntigravityBackend:
                                 if self.session_id:
                                     bind_session(self._owner,self.session_id,self.app_session_id,resume=True)
                                 await self._verify_turn_egress(verify_provider_egress)
+                                if revision is not None and revision != self._owner.orchestra_mcp_revision:
+                                    raise AcpMcpRefreshBusy("Orchestra MCP revision changed during ACP setup")
                                 await self._owner.start()
                                 self._record_personal_activity(record_provider_activity)
                                 replace_session = recovering and self.session_id in self._owner.uncertain_sessions
@@ -2718,7 +2745,7 @@ class AntigravityBackend:
                                     if mcp_token not in self._secrets:
                                         self._secrets.append(mcp_token)
                                 servers = self._acp_mcp_servers(mcp_token, replacement=bool(credential and credential.replacement))
-                                config_hash = mcp_config_hash(cwd, servers)
+                                config_hash = mcp_config_hash(cwd, servers, revision=revision)
                                 if (replace_session or self.session_id not in self._owner.sessions
                                         or (self.mcp_servers and self._owner.mux_config_hashes.get(self.session_id) != config_hash)):
                                     registered_mcp = has_orchestra_mcp
@@ -2751,7 +2778,7 @@ class AntigravityBackend:
                                                 mcp_token = credential.token
                                                 self._secrets.append(mcp_token)
                                                 params["mcpServers"] = self._acp_mcp_servers(mcp_token, replacement=credential.replacement)
-                                                config_hash = mcp_config_hash(cwd, params["mcpServers"])
+                                                config_hash = mcp_config_hash(cwd, params["mcpServers"], revision=revision)
                                             fresh_context = self._recovery_context(message, event_id)
                                             if owns_session_lock and held_session_lock is not None:
                                                 held_session_lock.release()
@@ -3103,7 +3130,7 @@ class AntigravityBackend:
                             result = prompt_task.result()
                             cancelled_step = True
                         except Exception as step_exc:
-                            if self._relay_rejection(step_exc):
+                            if self._relay_rejection(step_exc) or self._local_mcp_rejection(step_exc):
                                 # An unwritten batch is still pending during lease refresh.
                                 raise
                             err = step_exc if isinstance(step_exc, AcpError) else AcpError("ACP submission failed")
@@ -3273,7 +3300,8 @@ class AntigravityBackend:
             relay_failure = self._relay_rejection(exc)
             if relay_failure and not external:
                 await self._owner.recycle_relay_oauth(exc.generation)
-            if (relay_failure and not retry and not step_index and not self._interrupted
+            if ((relay_failure or self._local_mcp_rejection(exc))
+                    and not retry and not step_index and not self._interrupted
                     and not self._detached and not self._assistant_reply
                     and not self._turn_thinking_chars and not self._turn_tool_calls and not self._tools.states):
                 if external:
@@ -3436,10 +3464,17 @@ class AntigravityBackend:
         self._catalog_model = model
         try:
             if self._mux is not None and self._mux_lease and self._mux.connected:
-                result = await self._mux.set_model(self.session_id, self.model, self.effort)
-                if self.model == HUB_NEON_XHIGH and result.get("model") != self.model:
-                    raise AcpSessionError("Hub Neon xhigh was not confirmed by ACP mux")
-                self._selected_model = result["model"]
+                try:
+                    result = await self._mux.set_model(self.session_id, self.model, self.effort)
+                except MuxRefused as exc:
+                    if not self._local_mcp_rejection(exc):
+                        raise
+                    await self._disconnect_mux()
+                    await self._prepare_mux()
+                else:
+                    if self.model == HUB_NEON_XHIGH and result.get("model") != self.model:
+                        raise AcpSessionError("Hub Neon xhigh was not confirmed by ACP mux")
+                    self._selected_model = result["model"]
             elif self._owner and self.session_id in self._owner.sessions:
                 async with self._owner._setup_lock:
                     await self._select_model()  # ACK before publishing the switch.
@@ -3529,7 +3564,7 @@ class AntigravityBackend:
         via `commit_runtime_event_receipt`, and sends `step/ack` strictly after SQLite
         commit succeeds.
         """
-        from app.antigravity_acp import AcpError
+        from app.antigravity_acp import AcpError, AcpSessionError
 
         if self._isolated_account:
             # Mux reattach would open the shared mux socket; isolated accounts run
@@ -3570,11 +3605,17 @@ class AntigravityBackend:
         if self._mux is None or self._mux.home != mux_home:
             self._mux = AcpMuxClient(mux_home)
 
+        needs_revision = self._relay_spec is None and "orchestra" in self.mcp_servers
+        try:
+            revision = self._local_mcp_revision()
+        except AcpSessionError:
+            revision = None
         try:
             await asyncio.wait_for(
                 self._mux.connect(
                     detach_grace_s=acp_detach_grace_seconds(),
                     client_generation=_process_generation(),
+                    **({"mcp_revision": True} if needs_revision else {}),
                 ),
                 timeout=budget,
             )
@@ -3645,7 +3686,7 @@ class AntigravityBackend:
         self._steer_queue = []
         self._steer_event = asyncio.Event()
         self._reset_tool_step(0)
-        self._accepting_steer = (run_state != "terminal")
+        self._accepting_steer = run_state != "terminal" and not needs_revision
         self._segment = None
         self._segment_start_seq = None
         self._segment_index = 0
@@ -3676,6 +3717,7 @@ class AntigravityBackend:
                 "epoch": params.get("epoch") or payload.get("epoch"),
                 "generation": params.get("generation") or payload.get("generation"),
                 "mcpGrantToken": token,
+                "mcpRevision": params.get("mcpRevision"),
                 "instanceId": params.get("instanceId") or mux_instance_id,
                 "detachEligible": True,
                 "allowLegacyProof": False,
@@ -3684,6 +3726,13 @@ class AntigravityBackend:
             self._mux.epoch = self._mux_lease["epoch"]
             self._mux.transport_generation = self._mux_lease["generation"]
             self._instructions_sent = True
+            if needs_revision:
+                # The existing step can finish or be stopped on a legacy/stale mux.
+                # Defer new inputs to a later turn until they can get a fresh lease.
+                self._accepting_steer = (
+                    run_state != "terminal" and params.get("state") != "terminal"
+                    and revision is not None and params.get("mcpRevision") == revision
+                )
             attached_event.set()
 
         self._task = asyncio.create_task(

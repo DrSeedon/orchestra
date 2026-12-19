@@ -16,6 +16,7 @@ MAX_FRAME = 32 * 1024 * 1024
 MAX_TEXT_BLOCK = 256 * 1024
 CONTROL_TIMEOUT = 2.0
 SETUP_TIMEOUT = 90.0
+MCP_REVISION_FEATURE = "mcpRevision"
 
 
 def external_acp_mux_enabled() -> bool:
@@ -27,13 +28,20 @@ class MuxRefused(AcpSessionError):
         code = error.get("code") if isinstance(error, dict) else None
         self.code = (
             code
-            if code in ("cancelled", "uncertain_session", "quota_stop", "unknown_step", "busy", "relay_oauth", "relay_stale")
+            if code in ("cancelled", "uncertain_session", "quota_stop", "unknown_step", "busy",
+                        "relay_oauth", "relay_stale", "mcp_revision", "mcp_busy", "mcp_stale", "mcp_resume")
             else "refused"
         )
         submission = error.get("submission") if isinstance(error, dict) else None
         self.submission = submission if submission in ("none", "possible", "written") else "unknown"
         if self.code == "relay_oauth":
             super().__init__(AcpRelayOAuthError.message)
+        elif self.code == "mcp_revision":
+            super().__init__("Local ACP mux must serve the same Orchestra MCP revision as the app")
+        elif self.code == "mcp_busy":
+            super().__init__("Orchestra MCP refresh is waiting for active ACP turns")
+        elif self.code == "mcp_resume":
+            super().__init__("Local ACP mux could not resume the existing conversation")
         else:
             super().__init__(f"ACP mux request failed ({self.code}, submission={self.submission})")
 
@@ -80,7 +88,8 @@ class AcpMuxClient:
         return bool(self._writer and not self._writer.is_closing()
                     and self._reader_task and not self._reader_task.done())
 
-    async def connect(self, *, detach_grace_s: float = 0.0, client_generation: str | None = None):
+    async def connect(self, *, detach_grace_s: float = 0.0, client_generation: str | None = None,
+                      mcp_revision: bool = False):
         if self.connected:
             return
         await self.disconnect()
@@ -90,6 +99,8 @@ class AcpMuxClient:
                 reader, self._writer = await asyncio.open_unix_connection(self.path, limit=MAX_FRAME)
                 self._reader_task = asyncio.create_task(self._read(reader))
                 hello_params: dict = {"versions": [2], "readyToWrite": True}
+                if mcp_revision:
+                    hello_params[MCP_REVISION_FEATURE] = True
                 if detach_grace_s and detach_grace_s > 0:
                     hello_params["minor"] = 1
                     hello_params["features"] = ["detach", "attach", "listActive", "stepAck"]
@@ -261,10 +272,20 @@ class AcpMuxClient:
         timeout = 35.0 if refresh else CONTROL_TIMEOUT
         return await self._rpc("profile/quotaSnapshot", timeout=timeout, **params)
 
-    async def prepare_session(self, *, app_session_id, cwd, model, effort=None, mcp_servers=(), resume_session_id=None):
-        return await self._rpc("session/prepare", timeout=SETUP_TIMEOUT, appSessionId=app_session_id,
-                               cwd=str(cwd), model=model, effort=effort, mcpServers=list(mcp_servers),
-                               resumeSessionId=resume_session_id)
+    async def prepare_session(self, *, app_session_id, cwd, model, effort=None, mcp_servers=(),
+                              resume_session_id=None, mcp_revision=None):
+        revision_params = {}
+        if mcp_revision is not None:
+            if MCP_REVISION_FEATURE not in self.features:
+                raise AcpSessionError("Restart the local ACP mux on the app release to enable Orchestra MCP refresh")
+            revision_params["mcpRevision"] = mcp_revision
+        lease = await self._rpc("session/prepare", timeout=SETUP_TIMEOUT, appSessionId=app_session_id,
+                                cwd=str(cwd), model=model, effort=effort, mcpServers=list(mcp_servers),
+                                resumeSessionId=resume_session_id, **revision_params)
+        if mcp_revision is not None and lease.get("mcpRevision") != mcp_revision:
+            await self.disconnect()
+            raise AcpSessionError("Local ACP mux did not confirm the Orchestra MCP revision")
+        return lease
 
     async def set_model(self, session_id, model, effort=None):
         return await self._rpc("session/setModel", timeout=SETUP_TIMEOUT, sessionId=session_id,
