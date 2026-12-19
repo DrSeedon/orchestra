@@ -28,7 +28,7 @@ from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
     execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed,
-    PersistentModeError, require_persistent_worker,
+    PersistentModeError, require_persistent_worker, HUB_EFFORT_OVERRIDES,
     hub_worker_context, claude_profile_for_model, provider_account_for_model,
 )
 from app.prompting import (
@@ -608,6 +608,7 @@ class AgentSession:
     on_error: Optional[callable] = field(default=None, repr=False)
     backend_type: str = "claude"
     effort: str | None = None
+    effort_pinned: bool = field(default=False, kw_only=True)
     persistent_deadline_at: float | None = field(default=None, kw_only=True)
     _persistent_timer: asyncio.Task | None = field(default=None, init=False, repr=False)
     runtime_handoff: str = ""
@@ -3018,7 +3019,9 @@ class AgentSession:
         значении: сломанный манифест не должен веером пересобирать бэкенды всем живым
         агентам. Legacy-сессии без роли/пайплайна живут на значении из БД.
         """
-        if self.effort == "persistent" or self.status == AgentStatus.RUNNING or not self.pipeline or not self.role:
+        if self.effort_pinned or self.effort == "persistent" or self.status == AgentStatus.RUNNING:
+            return False
+        if not self.pipeline or not self.role:
             return False
         try:
             from app.pipeline import get_role, resolve_effort
@@ -6128,6 +6131,17 @@ class AgentSession:
                 result["model_reason"] = self.model_reason
             return result
 
+    def _hub_switch_effort(self, model: str, runtime: str) -> str | None:
+        """Resolve the target independently of an opt-in on the previous model."""
+        from app.hub_relay import relay_effort
+        from app.pipeline import get_role, resolve_effort
+
+        role = get_role(self.pipeline, self.role) if self.pipeline and self.role else None
+        effort = resolve_effort(role.effort, model, runtime) if role else None
+        if model.startswith("hub-") and runtime != "hub":
+            return relay_effort(model, effort)
+        return effort
+
     async def _change_runtime_chat_locked(
         self,
         new_model: str,
@@ -6136,6 +6150,12 @@ class AgentSession:
         *, clean_handoff: bool = False,
     ) -> dict:
         """Start a fresh runtime with a bounded, explicit handoff."""
+        new_runtime = execution_backend_for_model(new_model)
+        target_effort = self.effort
+        if (new_model.startswith("hub-") and new_runtime != "hub") or (
+            self.effort and self.effort == HUB_EFFORT_OVERRIDES.get(old_model)
+        ) or new_model in HUB_EFFORT_OVERRIDES:
+            target_effort = self._hub_switch_effort(new_model, new_runtime)
         tail = await self._build_runtime_handoff(clean_handoff=clean_handoff)
         handoff_mode = "clean_handoff_v1" if clean_handoff else "chat_history_v1"
 
@@ -6162,17 +6182,11 @@ class AgentSession:
             })
             new_history = new_history[-10:]
 
-        new_runtime = execution_backend_for_model(new_model)
-        target_effort = self.effort
-        if new_model.startswith("hub-") and new_runtime != "hub":
-            from app.hub_relay import relay_effort
-            from app.pipeline import get_role, resolve_effort
-            rr = get_role(self.pipeline, self.role) if self.pipeline and self.role else None
-            target_effort = relay_effort(new_model, resolve_effort(rr.effort, new_model, new_runtime) if rr else None)
         snapshot = self._to_db_dict()
         snapshot.update({
             "model": new_model,
             "effort": target_effort or "",
+            "effort_pinned": False,
             "backend_type": new_runtime,
             "session_id": "",
             "provider_cost_baseline_usd": 0.0,
@@ -6197,6 +6211,7 @@ class AgentSession:
 
         self.model = new_model
         self.effort = target_effort
+        self.effort_pinned = False
         self.backend_type = new_runtime
         self.session_id = ""
         self._last_cost = 0.0
@@ -6738,6 +6753,11 @@ class AgentSession:
                 },
             }
         target_effort = self.effort
+        hub_switch = runtime in {"hub", "antigravity"} and (
+            old_model in HUB_EFFORT_OVERRIDES or new_model in HUB_EFFORT_OVERRIDES
+        )
+        if hub_switch:
+            target_effort = self._hub_switch_effort(new_model, runtime)
         if runtime == "codex" and target_cli_model in {
             "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra",
             "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
@@ -6782,7 +6802,10 @@ class AgentSession:
         await self._drain_persist()
         if backend is not None:
             try:
-                retargeted = backend.retarget_model(new_model)
+                options = {}
+                if hub_switch and target_effort and target_effort == HUB_EFFORT_OVERRIDES.get(new_model):
+                    options["effort"] = target_effort
+                retargeted = backend.retarget_model(new_model, **options)
                 if inspect.isawaitable(retargeted):
                     await retargeted
                 if runtime == "codex" and target_effort is not None:
@@ -6805,6 +6828,7 @@ class AgentSession:
             "model": new_model,
             "backend_type": runtime,
             "effort": target_effort or "",
+            "effort_pinned": False,
         })
         try:
             await asyncio.get_running_loop().run_in_executor(
@@ -6814,7 +6838,10 @@ class AgentSession:
             rollback_failed = False
             if backend is not None:
                 try:
-                    rolled_back = backend.retarget_model(old_model)
+                    options = {}
+                    if hub_switch and self.effort and self.effort == HUB_EFFORT_OVERRIDES.get(old_model):
+                        options["effort"] = self.effort
+                    rolled_back = backend.retarget_model(old_model, **options)
                     if inspect.isawaitable(rolled_back):
                         await rolled_back
                     if runtime == "codex":
@@ -6840,6 +6867,7 @@ class AgentSession:
         self.model = new_model
         self.backend_type = runtime
         self.effort = target_effort
+        self.effort_pinned = False
         self._runtime_error = ""
         self._hibernated = False
         self._last_context = {
@@ -7165,6 +7193,7 @@ class AgentSession:
             "progress_status": self.progress_status,
             "backend_type": self.backend_type,
             "effort": self.effort or "",
+            "effort_pinned": self.effort_pinned,
             "persistent_deadline_at": self.persistent_deadline_at,
             "runtime_handoff": self.runtime_handoff,
             "history_import_source": self.history_import_source,
@@ -7274,6 +7303,7 @@ class AgentSession:
             "backend_type": self.backend_type,
             "runtime": self.backend_type,
             **codex_speed_view(self.backend_type, self.model, self.codex_speed),
+            **({"effort": self.effort} if self.effort_pinned else {}),
             **({"effort": self.effort, "persistent_deadline_at": self.persistent_deadline_at}
                if self.effort == "persistent" else {}),
             "provider": get_model_spec(self.model).provider,

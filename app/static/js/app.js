@@ -2384,6 +2384,7 @@ function _renderModels(data) {
         if (!select.dataset.modelSelectionBound) {
             select.addEventListener('change', () => {
                 select.dataset.userSelectedModel = select.value;
+                _renderOrchEffort(select.value);
             });
             select.dataset.modelSelectionBound = 'true';
         }
@@ -2414,8 +2415,20 @@ function _renderModels(data) {
         }
         const preferred = explicit ? selected : data.default_orchestrator_model;
         if (choices.some(model => model.id === preferred)) select.value = preferred;
+        _renderOrchEffort(select.value);
     }
     _updateProxyStatus(data.proxy_connected);
+}
+
+function _renderOrchEffort(model) {
+    const input = $('#orch-effort');
+    if (!input || input.type !== 'checkbox') return;
+    const level = _MODELS.find(item => item.id === model)?.orchestrator_effort || '';
+    if (input.dataset.model !== model || input.value !== level) input.checked = false;
+    input.dataset.model = model;
+    input.value = level;
+    $('#orch-effort-level').textContent = level;
+    $('#orch-effort-row').hidden = !level;
 }
 
 async function _loadModelsNow() {
@@ -2489,6 +2502,7 @@ function populateRoleDropdown() {
 
 // === Modal ===
 function closeModal() {
+    $('#orch-effort').checked = false;
     $('#new-orch-modal').classList.add('hidden');
     $('#new-orch-modal').classList.remove('flex');
     $('#orch-error').classList.add('hidden');
@@ -4345,7 +4359,10 @@ async function createOrchestrator() {
     const btn = $('#create-orch-btn');
     btn.disabled = true; btn.textContent = T('Creating...'); errEl.classList.add('hidden');
     try {
-        await api('/api/sessions', { method: 'POST', body: JSON.stringify({ name, cwd, model, profile, pipeline, role, is_orchestrator: true, model_reason: modelReason }) });
+        const body = { name, cwd, model, profile, pipeline, role, is_orchestrator: true, model_reason: modelReason };
+        const input = $('#orch-effort');
+        if (input?.checked && input.dataset.model === model && input.value) body.effort = input.value;
+        await api('/api/sessions', { method: 'POST', body: JSON.stringify(body) });
         closeModal(); $('#orch-name').value = ''; $('#orch-cwd').value = '';
         currentScope = null;
         await loadOrchestrators();

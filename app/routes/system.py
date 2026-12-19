@@ -638,6 +638,8 @@ async def list_models(response: Response):
     # килобайт JSON незачем. Тело маршрута при этом не меняется, старый клиент цел.
     response.headers["X-Orchestra-Build"] = build_id()
     from app.provider_accounts import get_provider_account, sanitized_accounts, sanitized_scope_policies
+    from app.hub_relay import is_hub_direct_enabled
+    from app.models import HUB_EFFORT_OVERRIDES
 
     models = []
     for mid, name in MODELS.items():
@@ -658,6 +660,8 @@ async def list_models(response: Response):
             "context_length": spec.context_length,
             "capabilities": get_runtime(spec.runtime).capabilities.to_dict(),
         }
+        if mid in HUB_EFFORT_OVERRIDES and is_hub_direct_enabled(mid):
+            entry["orchestrator_effort"] = HUB_EFFORT_OVERRIDES[mid]
         if spec.price_input is not None:
             entry["price_input"] = spec.price_input
         if spec.price_output is not None:

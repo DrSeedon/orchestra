@@ -32,9 +32,9 @@ from app.antigravity_auth import (
 from app.events import AgentEvent, InjectedMessage
 from app.mcp_proof import ACP_MCP_TOKEN_ENV
 from app.models import (
-    ANTIGRAVITY_CATALOG_PRICES,
+    ANTIGRAVITY_CATALOG_PRICES, ANTIGRAVITY_NEON_TOKEN_PRICES, HUB_NEON_XHIGH,
     ANTIGRAVITY_NEON_RAW_MODELS as ANTIGRAVITY_NEON_RAW_MODELS,
-    validate_helium_effort,
+    validate_model_effort,
 )
 from app.usage_contract import (
     AggregateUsage, KnownContext, TurnUsage, UnknownContext, current_context,
@@ -88,6 +88,7 @@ ANTIGRAVITY_CACHE_TTL_SEC = 3300.0
 # thinking_tokens, and usage.input_tokens excludes cache_read_tokens.
 ANTIGRAVITY_TOKEN_PRICES: dict[str, dict[str, float]] = {
     **ANTIGRAVITY_CATALOG_PRICES,
+    HUB_NEON_XHIGH: ANTIGRAVITY_NEON_TOKEN_PRICES,
     "gemini-4-carbon-high": {"input": 2.0, "cached": 0.10, "output": 10.0},
     "gemini-4-carbon-medium": {"input": 2.0, "cached": 0.10, "output": 10.0},
     "gemini-4-carbon-low": {"input": 2.0, "cached": 0.10, "output": 10.0},
@@ -1412,8 +1413,8 @@ class AntigravityBackend:
         # cooldown and egress pin; never the external mux or personal quota state.
         self._account_id = None if self._relay_spec else isolated_account_for_model(raw_model)
         if self._relay_spec:
-            self.model = relay_underlying_model(raw_model)
             self.effort = relay_effort(raw_model, getattr(context, "effort", None))
+            self.model = relay_underlying_model(raw_model, effort=self.effort)
         elif self._account_id:
             from app.models import account_underlying_model
 
@@ -1422,7 +1423,7 @@ class AntigravityBackend:
         else:
             self.model = raw_model.removeprefix("antigravity/")
             self.effort = getattr(context, "effort", None)
-        validate_helium_effort(self.model, self.effort)
+        validate_model_effort(raw_model if self._relay_spec else self.model, self.effort)
         self.home = mux_home_for_session(context)
         self.cwd = context.cwd
         self.system_prompt = context.system_prompt
@@ -2477,6 +2478,10 @@ class AntigravityBackend:
             app_session_id=self.app_session_id, cwd=Path(self.cwd).resolve(), model=self.model,
             effort=self.effort, mcp_servers=servers, resume_session_id=requested_resume,
         )
+        if self.model == HUB_NEON_XHIGH and lease.get("model") != self.model:
+            from app.antigravity_acp import AcpSessionError
+            await self._disconnect_mux()
+            raise AcpSessionError("Hub Neon xhigh was not confirmed by ACP mux")
         self.session_id = lease["sessionId"]
         self._selected_model = lease["model"]
         self._mux_lease = lease
@@ -3402,7 +3407,7 @@ class AntigravityBackend:
             self._cancelled_before_run(self._task)
         return True
 
-    async def retarget_model(self, model):
+    async def retarget_model(self, model, *, effort=None):
         from app.antigravity_acp import AcpSessionError
         if self._task is not None and not self._task.done():
             raise AcpSessionError("Cannot retarget an active ACP turn")
@@ -3418,20 +3423,22 @@ class AntigravityBackend:
             if isolated_account_for_model(model) != self._isolated_account:
                 raise AcpSessionError("Cannot retarget an isolated account runtime to another account")
             target_underlying = account_underlying_model(model)
-        self._catalog_model = model
         if self._relay_spec:
             from app.hub_relay import relay_effort, relay_underlying_model
-            self.model = relay_underlying_model(model)
-            self.effort = relay_effort(model, None)
+            self.effort = relay_effort(model, effort)
+            self.model = relay_underlying_model(model, effort=self.effort)
         elif self._isolated_account:
             self.model = target_underlying
             self.effort = None
         else:
             self.model = model.removeprefix("antigravity/")
             self.effort = None  # Exact target model suffix takes precedence on retarget.
+        self._catalog_model = model
         try:
             if self._mux is not None and self._mux_lease and self._mux.connected:
                 result = await self._mux.set_model(self.session_id, self.model, self.effort)
+                if self.model == HUB_NEON_XHIGH and result.get("model") != self.model:
+                    raise AcpSessionError("Hub Neon xhigh was not confirmed by ACP mux")
                 self._selected_model = result["model"]
             elif self._owner and self.session_id in self._owner.sessions:
                 async with self._owner._setup_lock:

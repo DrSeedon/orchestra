@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from difflib import get_close_matches
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
@@ -128,7 +128,7 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
-    "spawn_worker": "Spawn worktree worker. Pass task_id OR auto_task_title, owned_dirs array; retry with same delivery_id. Persistent effort needs hubastra + acceptance_command.",
+    "spawn_worker": "Spawn worktree worker with task_id OR auto_task_title and owned_dirs array. Reuse delivery_id on retry. Effort accepts max on hubopus/hubastra, xhigh on hubneon, persistent on hubastra with acceptance_command.",
     "send_message": "Wake agent. Reuse UUID delivery_id on retry. Quota queues. Steer via kind=blocked|out_of_scope|false_premise|urgent|interrupt.",
     "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
     "list_agents": "List orchestrators and workers in project.",
@@ -379,7 +379,7 @@ class OrchestraMCP(FastMCP):
                 continue
             if tool.name in descriptions:
                 tool = tool.model_copy(update={"description": descriptions[tool.name]})
-            if tool.name in _TIMER_TOOLS:
+            if tool.name in _TIMER_TOOLS or tool.name == "spawn_worker":
                 # Omit generated labels in the 16 KB compact catalog. Keep
                 # every argument, type, default and validation constraint.
                 tool = tool.model_copy(deep=True)
@@ -1752,14 +1752,15 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        auto_task_title: str = "",
                        auto_task_priority: int = 2,
                        auto_task_acceptance_command: str = "",
-                       effort: str = "",
+                       effort: Literal["", "max", "xhigh", "persistent"] = "",
                        persistent_deadline_seconds: int | None = None) -> str:
     """Spawn an isolated git worktree worker. Follow model-routing, with no paid fallback.
     Bind an existing task_id OR create auto_task_title (priority 0-3, orchestrator-only
     auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
     as exact names and mcp_servers as a JSON object. Empty base_branch uses pipeline policy.
     Retry ambiguous calls with the same delivery_id and inputs. Quota gates precede allocation.
-    Leave effort empty or opt in to persistent for hubastra workers only, with acceptance_command,
+    Leave effort empty for pipeline defaults. Choose max for hubopus or hubastra, xhigh for hubneon,
+    or persistent for hubastra workers only with acceptance_command,
     active Pro weekly usage <70%, one globally, persistent_deadline_seconds 600..21600 (default 7200).
     """
     if not model:
@@ -1801,6 +1802,12 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         "disabled_tools": parse_disabled_tools(disabled_tools),
     }
     if effort:
+        if effort != "persistent":
+            from app.models import validate_effort_override
+            try:
+                validate_effort_override(model, effort)
+            except ValueError as exc:
+                raise ApiToolError(code="invalid_argument", message=str(exc), details={"field": "effort"}) from exc
         body["effort"] = effort
     if persistent_deadline_seconds is not None:
         body["persistent_deadline_seconds"] = persistent_deadline_seconds

@@ -548,6 +548,8 @@ def init_db(path: Path | None = None) -> None:
             _ensure_session_model_reasons_schema(connection)
             _ensure_codex_speed_schema(connection)
             _ensure_persistent_worker_schema(connection)
+            if not any(row[1] == "effort_pinned" for row in connection.execute("PRAGMA table_info(sessions)")):
+                connection.execute("ALTER TABLE sessions ADD COLUMN effort_pinned INTEGER NOT NULL DEFAULT 0")
             _ensure_restart_cut_turns_schema(connection)
             _ensure_antigravity_quota_wakes_schema(connection)
             _ensure_runtime_sink_schema(connection)
@@ -836,6 +838,7 @@ def save_session(
     s.setdefault("tg_topic", 0)
     s.setdefault("session_id_history", "[]")
     s.setdefault("effort", "")
+    s.setdefault("effort_pinned", False)
     s.setdefault("persistent_deadline_at", None)
     s.setdefault("runtime_handoff", "")
     s.setdefault("history_import_source", None)
@@ -860,7 +863,7 @@ def save_session(
                 total_turns, total_input_tokens, total_output_tokens,
                 total_cache_read_tokens, total_cache_create_tokens, total_tool_calls,
                 template_hash, role, parent_id, parent_name, mcp_servers_custom, disabled_tools, pipeline,
-                profile, owned_dirs, tg_topic, session_id_history, effort, persistent_deadline_at, runtime_handoff,
+                profile, owned_dirs, tg_topic, session_id_history, effort, effort_pinned, persistent_deadline_at, runtime_handoff,
                 history_import_source, last_summary)
             VALUES (:id, :name, :scope, :cwd, :model, :system_prompt, :prompt_overlay,
                 :status, :session_id, :provider_cost_baseline_usd, :cost_usd, :worktree_path, :branch, :base_branch,
@@ -871,7 +874,7 @@ def save_session(
                 :total_turns, :total_input_tokens, :total_output_tokens,
                 :total_cache_read_tokens, :total_cache_create_tokens, :total_tool_calls,
                 :template_hash, :role, :parent_id, :parent_name, :mcp_servers_custom, :disabled_tools, :pipeline,
-                :profile, :owned_dirs, :tg_topic, :session_id_history, :effort, :persistent_deadline_at,
+                :profile, :owned_dirs, :tg_topic, :session_id_history, :effort, :effort_pinned, :persistent_deadline_at,
                 :runtime_handoff, :history_import_source, :last_summary)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
@@ -916,6 +919,7 @@ def save_session(
                 tg_topic=excluded.tg_topic,
                 session_id_history=excluded.session_id_history,
                 effort=excluded.effort,
+                effort_pinned=excluded.effort_pinned,
                 persistent_deadline_at=excluded.persistent_deadline_at,
                 runtime_handoff=excluded.runtime_handoff,
                 history_import_source=excluded.history_import_source,

@@ -58,7 +58,7 @@ from app.models import (
     get_model_spec,
     resolve_model,
     runtime_for_record,
-    scope_gate_kwargs,
+    scope_gate_kwargs, validate_effort_override, HUB_EFFORT_OVERRIDES,
 )
 from app.pipeline import (
     DEFAULT_PIPELINE,
@@ -865,11 +865,8 @@ class SessionManager:
             raise PersistentModeError("persistent_deadline_seconds requires persistent effort")
         if standalone and (parent_name or parent_id):
             raise ValueError("standalone sessions cannot have a parent")
-        if effort_override not in (None, "persistent") and (
-            not standalone or backend_for_model(model) != "codex"
-            or effort_override not in {"low", "medium", "high", "xhigh"}
-        ):
-            raise ValueError("effort override is only available for standalone Codex sessions")
+        if effort_override not in (None, "persistent"):
+            validate_effort_override(model, effort_override, standalone=standalone)
         from app.models import validate_model_reason
 
         route_context = dict(role=role, pipeline=pipeline or DEFAULT_PIPELINE, scope=scope, task_id=task_id)
@@ -1086,6 +1083,7 @@ class SessionManager:
             disabled_tools=parse_disabled_tools(disabled_tools),
             mcp_servers_custom=custom_mcp,
             backend_type=bt, effort=effort, task_id=task_id, description=description,
+            effort_pinned=effort_override is not None and effort_override == HUB_EFFORT_OVERRIDES.get(model),
             persistent_deadline_at=time.time() + persistent_deadline_seconds if persistent else None,
             base_branch=base_branch,
             owned_dirs=owned_dirs,
@@ -2134,6 +2132,7 @@ class SessionManager:
             owned_dirs=parse_owned_dirs(row.get("owned_dirs")),
             tg_topic=bool(row.get("tg_topic") or 0),
             effort=row.get("effort") or None,
+            effort_pinned=bool(row.get("effort_pinned")),
             persistent_deadline_at=row.get("persistent_deadline_at"),
             codex_speed="fast" if row.get("codex_speed") == "fast" else "standard",
             loaded=False,
@@ -2759,6 +2758,7 @@ class SessionManager:
             disabled_tools=parse_disabled_tools(db_row.get("disabled_tools")),
             mcp_servers_custom=custom_mcp,
             backend_type=stored_bt, effort=db_row.get("effort") or None,
+            effort_pinned=bool(db_row.get("effort_pinned")),
             persistent_deadline_at=db_row.get("persistent_deadline_at"),
             codex_speed="fast" if db_row.get("codex_speed") == "fast" else "standard",
             runtime_handoff=db_row.get("runtime_handoff") or "",

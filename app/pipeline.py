@@ -19,7 +19,7 @@ from typing import Literal, Union
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models import ALIASES, HUB_ASTRA_MODEL, MODELS, validate_helium_effort
+from app.models import ALIASES, HUB_ASTRA_MODEL, MODELS, validate_model_effort
 from app.tool_scoping import parse_disabled_tools
 
 logger = logging.getLogger(__name__)
@@ -339,6 +339,7 @@ class RoleSpec(BaseModel):
             if key == "default" or _is_runtime(key):
                 out[key] = val
             elif _model_is_known(key):
+                validate_model_effort(_canon_model(key), val)
                 out[_canon_model(key)] = val
             else:
                 # Незнакомый ключ НЕ выбрасываем: реестр моделей досоздаётся на старте
@@ -654,7 +655,7 @@ def resolve_effort(effort: EffortSpec | None, model: str, runtime: str, *,
     if isinstance(effort, str):
         if effort == "persistent":
             raise ValueError("persistent requires an exact model binding")
-        validate_helium_effort(_canon_model(model), effort)
+        validate_model_effort(_canon_model(model), effort)
         return effort or None
     if not isinstance(effort, dict):
         return None
@@ -666,7 +667,7 @@ def resolve_effort(effort: EffortSpec | None, model: str, runtime: str, *,
             # A reload or model switch cannot grant a new admission.
             if not at_spawn:
                 return None
-        validate_helium_effort(canonical, effort[canonical])
+        validate_model_effort(canonical, effort[canonical])
         return effort[canonical]
     if canonical in {
         "antigravity/gemini-pro-orchestrator-g1-pro",
@@ -685,7 +686,7 @@ def resolve_effort(effort: EffortSpec | None, model: str, runtime: str, *,
         if val == "persistent":
             raise ValueError("persistent requires an exact model binding")
         if val:
-            validate_helium_effort(canonical, val)
+            validate_model_effort(canonical, val)
             return val
     return None
 

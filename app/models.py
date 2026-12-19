@@ -1525,6 +1525,7 @@ HUB_SOL_ONLY_RULE = "hub_workers_require_sol"
 HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE = "hub_orchestrator_requires_direct_relay"
 HUB_SOL_MODEL = "hub-gpt-6.2-sol"
 HUB_NEON_MODEL = "hub-gemini-4-neon"
+HUB_NEON_XHIGH = "gemini-4-neon-xhigh"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
 HUB_SONNET_MODEL = "hub-claude-sonnet-5-5"
 HUB_OPUS_MODEL = "hub-claude-opus-5-5"
@@ -2712,6 +2713,40 @@ def validate_helium_effort(model: str, effort: str | None) -> None:
     if model == HUB_HELIUM_MODEL or model.removeprefix("antigravity/") in ANTIGRAVITY_HELIUM_RAW_MODELS:
         if effort is not None and effort not in HELIUM_EFFORTS:
             raise ValueError(f"model '{model}' does not support effort '{effort}'")
+
+
+# Only these exact pairs can override a role's effort at session creation.
+# Persistent workers have their own admission and deadline checks.
+HUB_EFFORT_OVERRIDES = {
+    HUB_OPUS_MODEL: "max",
+    HUB_ASTRA_MODEL: "max",
+    HUB_NEON_MODEL: "xhigh",
+}
+
+
+def validate_model_effort(model: str, effort: str | None) -> None:
+    """Check policy before a backend strips the Hub billing identity."""
+    model = model.lower().strip()
+    model = ALIASES.get(model, model)
+    validate_helium_effort(model, effort)
+    if effort in (None, "low", "medium", "high"):
+        return
+    if model in HUB_EFFORT_OVERRIDES:
+        if effort in ("xhigh", HUB_EFFORT_OVERRIDES[model]) or (model == HUB_ASTRA_MODEL and effort == "persistent"):
+            return
+        raise ValueError(f"model '{model}' does not support effort '{effort}'")
+    if model.removeprefix("antigravity/") in ANTIGRAVITY_NEON_RAW_MODELS and effort in ("max", "xhigh"):
+        raise ValueError(f"model '{model}' does not support effort '{effort}'")
+
+
+def validate_effort_override(model: str, effort: str, *, standalone: bool = False) -> None:
+    model = model.lower().strip()
+    model = ALIASES.get(model, model)
+    if HUB_EFFORT_OVERRIDES.get(model) == effort:
+        return
+    if standalone and backend_for_model(model) == "codex" and effort in ("low", "medium", "high", "xhigh"):
+        return
+    raise ValueError(f"model '{model}' does not support effort override '{effort}'")
 
 
 def validate_model_reason(model: str, reason: str = "", **context) -> str:

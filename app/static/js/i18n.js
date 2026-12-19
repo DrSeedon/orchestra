@@ -568,6 +568,7 @@
     'Microphone…': 'Микрофон…',
     'Minute': 'Минута',
     'Model': 'Модель',
+    'Reasoning effort': 'Глубина рассуждений',
     'Model Catalog': 'Каталог моделей',
     'Model catalog — availability for dashboard and agents': 'Каталог моделей — доступность для дашборда и для агентов',
     'Model mix': 'Состав моделей',

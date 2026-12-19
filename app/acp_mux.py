@@ -256,9 +256,11 @@ def _identity(value):
     return value
 
 
-def _model_request(model, effort):
-    from app.models import ANTIGRAVITY_RAW_MODELS
+def _model_request(model, effort, *, hub_relay=False):
+    from app.models import ANTIGRAVITY_RAW_MODELS, HUB_NEON_XHIGH
 
+    if hub_relay and model == HUB_NEON_XHIGH and effort in (None, "xhigh"):
+        return model, "xhigh"
     if effort not in (None, "low", "medium", "high"):
         raise AcpSessionError("Invalid ACP effort")
     model = _identity(model)
@@ -2252,7 +2254,7 @@ class Connection:
         sid = params.get("resumeSessionId")
         if sid is not None and (not isinstance(sid, str) or not sid or len(sid) > 256):
             raise AcpSessionError("Invalid ACP resume identity")
-        model, effort = _model_request(params.get("model"), params.get("effort"))
+        model, effort = _model_request(params.get("model"), params.get("effort"), hub_relay=self.policy.is_hub_relay)
         cwd = Path(params["cwd"]).resolve(strict=True)
         if not cwd.is_dir():
             raise AcpSessionError("Invalid ACP working directory")
@@ -2726,7 +2728,7 @@ class Connection:
         self._require_lease(params)
         if method == "session/setModel":
             self._admit()
-            model, effort = _model_request(params.get("model"), params.get("effort"))
+            model, effort = _model_request(params.get("model"), params.get("effort"), hub_relay=self.policy.is_hub_relay)
             self.setup = asyncio.create_task(self._v2_setup(rpc_id, method, self._set_model(model, effort)))
             return None
         if method == "session/prompt":
@@ -2750,7 +2752,7 @@ class Connection:
                 _runs.pop((home_key, self.app_session_id), None)
             model = params.get("model", self.model)
             effort = params.get("effort", self.effort if model == self.model else None)
-            model, effort = _model_request(model, effort)
+            model, effort = _model_request(model, effort, hub_relay=self.policy.is_hub_relay)
             self.step = {"logicalTurnId": logical_id, "stepId": step_id}
             self.origin = origin
             run = StepRun(

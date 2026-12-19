@@ -1330,13 +1330,17 @@ async def request_prompt(owner, params, *, relay: bool, **kwargs):
 
 
 async def select_model(owner, sid, model, effort=None):
-    from app.models import ANTIGRAVITY_HELIUM_RAW_MODELS, HELIUM_FAMILY
+    from app.models import ANTIGRAVITY_HELIUM_RAW_MODELS, HELIUM_FAMILY, HUB_NEON_XHIGH
 
     state = owner.model_states[sid]
     suffix = re.search(r"-(xhigh|high|medium|low)$", model)
     wanted = effort or (suffix.group(1) if suffix else None)
     base = re.sub(r"-(?:xhigh|high|medium|low)$", "", model)
     requested = base + "-" + wanted if wanted else model
+    if HUB_NEON_XHIGH in (model, requested) and (
+        getattr(owner, "relay_spec", None) is None or requested != HUB_NEON_XHIGH
+    ):
+        raise AcpSessionError("Neon xhigh requires the Hub relay")
     if model.startswith((HELIUM_FAMILY, "gemini-4-helium")) and (
         (model != HELIUM_FAMILY and model not in ANTIGRAVITY_HELIUM_RAW_MODELS)
         or requested not in ANTIGRAVITY_HELIUM_RAW_MODELS
@@ -1380,7 +1384,7 @@ async def select_model(owner, sid, model, effort=None):
             else:
                 selected = await owner.request("session/set_model", {"sessionId":sid,"modelId":requested})
                 confirmed = owner.model_state(selected)
-                if confirmed["current"] is not None and confirmed["current"] != requested:
+                if (requested == HUB_NEON_XHIGH or confirmed["current"] is not None) and confirmed["current"] != requested:
                     owner.remember_model_state(sid, selected)
                     raise AcpSessionError("ACP model selection mismatch; prompt refused")
                 state["current"] = requested  # Legacy empty success is its advertised contract.

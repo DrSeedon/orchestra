@@ -46,8 +46,11 @@ def is_hub_direct_enabled(model_id: str) -> bool:
     return direct_backend_type(model_id) is not None
 
 
-def relay_underlying_model(model_id: str) -> str:
-    from app.models import HELIUM_FAMILY, HUB_HELIUM_MODEL
+def relay_underlying_model(model_id: str, *, effort: str | None = None) -> str:
+    from app.models import HELIUM_FAMILY, HUB_HELIUM_MODEL, HUB_NEON_MODEL, HUB_NEON_XHIGH
+
+    if model_id == HUB_NEON_MODEL and effort == "xhigh":
+        return HUB_NEON_XHIGH
 
     if model_id not in _MODELS:
         return model_id
@@ -56,9 +59,9 @@ def relay_underlying_model(model_id: str) -> str:
 
 
 def relay_effort(model_id: str, effort: str | None) -> str:
-    from app.models import validate_helium_effort
+    from app.models import validate_model_effort
 
-    validate_helium_effort(model_id, effort)
+    validate_model_effort(model_id, effort)
     return effort or ("xhigh" if model_id == "hub-claude-opus-5-5" else "high")
 
 

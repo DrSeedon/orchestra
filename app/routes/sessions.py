@@ -46,7 +46,7 @@ from app.backend_protocol import CodexWriterConflictError
 from app.errtext import err_text
 from app.events import MessageProvenance
 from app.models import (
-    PersistentModeError, require_persistent_worker,
+    PersistentModeError, require_persistent_worker, validate_effort_override,
     ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS,
     get_model_spec, scope_gate_kwargs,
 )
@@ -279,7 +279,7 @@ class CreateSessionRequest(BaseModel):
     base_branch: str = ""
     parent_name: str = ""
     standalone: bool = False
-    effort: Literal["low", "medium", "high", "xhigh", "persistent"] | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "max", "persistent"] | None = None
     persistent_deadline_seconds: StrictInt | None = None
     mcp_servers: dict = {}
     pipeline: str = ""
@@ -343,6 +343,8 @@ class CreateSessionRequest(BaseModel):
                 raise ValueError(str(error)) from error
             if role is not None and role.is_orchestrator:
                 self.model = resolve_model(role.model)
+        if self.effort not in (None, "persistent"):
+            validate_effort_override(self.model, self.effort, standalone=self.standalone)
         return self
 
 
@@ -2662,6 +2664,8 @@ async def change_model(name: str, req: dict, request: Request = None):
         return error_response
     if req.get("effort") == "persistent" or req.get("persistent_deadline_seconds") is not None:
         return JSONResponse({"error": "persistent mode requires a new worker admission"}, status_code=400)
+    if req.get("effort") is not None:
+        return JSONResponse({"error": "effort overrides require a new session"}, status_code=400)
     new_model = req.get("model", "").strip()
     # #366: the level depends on WHO changes. MCP tool calls act as an agent and
     # are gated by the `agents` level; UI calls by the `dashboard` level.

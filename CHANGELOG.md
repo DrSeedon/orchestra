@@ -17,6 +17,9 @@
   exact level. Usage estimates use $1.50 per million fresh input tokens,
   $0.075 per million cached input tokens and $7.50 per million output tokens (V-1604).
 
+- **Added** optional `max` effort for `hubopus` and `hubastra`, and `xhigh` for
+  `hubneon`. Session defaults and persistent worker requirements are unchanged (V-1621).
+
 - **Changed** shortened the repository guide. When root `AGENTS.md` or `CLAUDE.md`
   links to its counterpart, Hub bundles include the target contents under both
   names for transfer only. Source symlinks and repository rules stay unchanged.
