@@ -178,8 +178,13 @@ async def test_sigkilled_generation_run_is_adopted_with_its_exit_code(
         new = BgJobManager()
         new.set_session_manager(manager)
         await new.restore_from_db()
+        adopter = new._tasks[job_id]
         gate.touch()
         row = await _settled(job_id)
+        # A failed row is visible before the adopter delivers its notification.
+        done, _pending = await asyncio.wait({adopter}, timeout=30)
+        assert done, "adopting task never completed"
+        await adopter
 
         assert len(sent) == 1 and "finished-919" in sent[0]
         if exit_code == 0:
@@ -209,7 +214,11 @@ async def test_run_killed_during_restart_is_reported_interrupted_not_rerun(targe
     new = BgJobManager()
     new.set_session_manager(manager)
     await new.restore_from_db()
+    adopter = new._tasks[created["id"]]
     row = await _settled(created["id"])
+    done, _pending = await asyncio.wait({adopter}, timeout=30)
+    assert done, "adopting task never completed"
+    await adopter
 
     assert row["status"] == "failed"
     assert len(sent) == 1 and "INTERRUPTED" in sent[0]
