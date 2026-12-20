@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Added** an opt-in agentic compact shadow comparison with private rotated
+  records and an offline report for timings, omission warnings and optional
+  blinded Astra scores. The live summary is committed independently (V-1653).
+
 - **Fixed** Antigravity and Hub turns reporting success after HTTP 413, including
   after tool calls and reconnects. Sessions now explain the request size limit
   without echoing the rejected body, retrying automatically or applying a quota
