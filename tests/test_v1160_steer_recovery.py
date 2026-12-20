@@ -133,12 +133,8 @@ async def _deferred_interrupt(h, *, expect_redelivery: bool = True) -> None:
     await h.backend._notifications.put({"method": "turn/completed", "params": {
         "threadId": THREAD, "turn": {"id": TURN, "status": "interrupted", "items": []}}})
     await asyncio.wait_for(listener, timeout=10)
-    # Bounded polls end on success; the budget only matters on a loaded host.
-    for _ in range(200 if expect_redelivery else 10):
-        if sum(method == "turn/start" for method, _ in h.requests) >= 2:
-            break
-        await asyncio.sleep(0.05)
     if expect_redelivery:
+        await _wait_for(lambda: len(_turn_inputs(h)) >= 2)
         await _wait_for(lambda: not mailbox.pending(NAME, SCOPE))
 
 
@@ -562,27 +558,43 @@ def test_a_redelivered_receipt_is_not_requeued_by_a_repeat_terminal(tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_unavailable_database_at_turn_end_is_retried_in_process(harness, monkeypatch):
+    from app import session_turns
+
     h = harness
     await _start_turn(h)
     _insert_steered_delivery("d-later", "[from:worker-1160] later", 1)
     real = message_deliveries.requeue_failed_turn
+    run_write = session_turns.run_write
+    retry_started = asyncio.get_running_loop().create_future()
     calls = []
+    results = []
 
     def flaky(session_id, turn_id):
-        calls.append(turn_id)
         if len(calls) == 1:
             raise RuntimeError("database is locked")  # before the intent is durable
-        return real(session_id, turn_id)
+        recovered = real(session_id, turn_id)
+        results.append(recovered)
+        return recovered
+
+    async def observe_write(operation, /, *args, **kwargs):
+        # Count turn recovery attempts. SQLite may retry a busy write within one attempt.
+        if operation is flaky:
+            calls.append(args[1])
+            if len(calls) == 2:
+                retry_started.set_result(asyncio.current_task())
+        return await run_write(operation, *args, **kwargs)
 
     monkeypatch.setattr(message_deliveries, "requeue_failed_turn", flaky)
-    monkeypatch.setattr("app.session_turns.STEER_RECOVERY_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(session_turns, "run_write", observe_write)
+    monkeypatch.setattr(session_turns, "STEER_RECOVERY_RETRY_DELAYS", (0.0,))
     await _deferred_interrupt(h, expect_redelivery=False)
-    for _ in range(200):
-        if message_deliveries._row("d-later")["state"] != "SUBMITTED":
-            break
-        await asyncio.sleep(0.05)
+    async with asyncio.timeout(10):
+        retry_task = await retry_started
+        await retry_task
 
     assert calls == [TURN, TURN]
+    assert results == [1]
+    assert len(_turn_inputs(h)) == 1
     assert message_deliveries._row("d-later")["state"] == "WAITING_NEXT_TURN"
     assert [m["body"] for m in mailbox.pending(NAME, SCOPE)] == ["later"]
 
