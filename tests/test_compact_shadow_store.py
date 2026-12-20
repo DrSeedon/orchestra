@@ -125,6 +125,57 @@ def test_checker_preserves_exact_tokens_and_latest_states_as_warnings_only(state
     assert row["shadow_ok"] is True
 
 
+def test_status_facts_score_latest_matches_contradictions_and_omissions(state):
+    files = {
+        "chunk_002.md": (
+            "[#3 2026-01-01T10:01] ASSISTANT:\n"
+            "V-101 WAITING -> DONE\nV-102: cancelled\nV-103: blocked\nV-104: done\n"
+        ),
+        "chunk_001.md": (
+            "[#1 2026-01-01T10:00] ASSISTANT:\nV-101 WAITING\nV-102 IN PROGRESS\n"
+            "[#2 2026-01-01T10:01] TOOL_RESULT:\nV-105 DONE\n"
+        ),
+    }
+    save(
+        files=files,
+        prod_summary="**V-101: completed**\n- Canceled #V-102\nV-103: waiting",
+        shadow_summary="V-101: waiting\nV-102: done\nV-103: blocked\nV-104: not done",
+        astra={"prod": 10, "shadow": 90},
+    )
+    row, = read(state)
+    expected = {
+        "prod": {"denominator": 4, "sum": 1, "mean": 0.25, "false_facts": 1},
+        "shadow": {"denominator": 4, "sum": -1, "mean": -0.25, "false_facts": 2},
+    }
+    assert row["status_facts"] == expected
+    assert row["astra"] == {"prod": 10, "shadow": 90}
+    assert row["checker_warnings_shadow"]["missing_last_status"] == 1
+    assert store.report()["successful_pairs"]["status_facts"] == expected
+
+
+def test_ambiguous_and_negated_journal_statuses_leave_no_reference_facts(state):
+    files = {"USER_MESSAGES.md": (
+        "## [#1 2026-01-01T10:00 user]\n"
+        "V-201, V-202: DONE\nV-203 DONE and V-204 BLOCKED\n"
+        "V-205: not done\nNot done V-206\nV-207: DONE?\n"
+        "Please mark V-208 done\nV-209: DONE or WAITING\nFor example, e.g. V-210 DONE.\n"
+    )}
+    save(files=files, prod_summary="V-201: DONE\nV-205: DONE")
+    row, = read(state)
+    no_facts = {"denominator": 0, "sum": 0, "mean": None, "false_facts": 0}
+    assert row["status_facts"] == {"prod": no_facts, "shadow": no_facts}
+    assert all(f"V-{task}" not in json.dumps(row) for task in (202, 203, 204, 206, 207, 208, 209, 210))
+    assert store.report()["successful_pairs"]["status_facts"] == row["status_facts"]
+
+
+def test_all_omissions_score_zero_with_reference_facts(state):
+    save(files={"USER_MESSAGES.md": "## [#1 2026-01-01T10:00 user]\nV-301: done\n"})
+    row, = read(state)
+    omissions = {"denominator": 1, "sum": 0, "mean": 0, "false_facts": 0}
+    assert row["status_facts"] == {"prod": omissions, "shadow": omissions}
+    assert "V-301" not in json.dumps(row)
+
+
 @pytest.mark.parametrize("astra", [
     {"prod": True, "shadow": 75}, {"prod": 55.0, "shadow": 75},
     {"prod": -1, "shadow": 75}, {"prod": 55, "shadow": 101},
@@ -149,7 +200,28 @@ def test_failures_have_safe_categories_and_no_shadow_text(state, summary, error,
     assert row["shadow_summary"] is None
     assert row["checker_warnings_shadow"] is None
     assert row["shadow_chars"] == 0
+    assert row["status_facts"] is None
     assert "astra" not in row
+
+
+def test_legacy_and_invalid_status_facts_keep_other_pair_metrics(state):
+    files = {"USER_MESSAGES.md": "## [#1 2026-01-01T10:00 user]\nV-401: done\n"}
+    save(files=files, astra={"prod": 40, "shadow": 80})
+    save(files=files)
+    legacy, invalid = sorted(state.glob("*.json"))
+    row = json.loads(legacy.read_text())
+    del row["status_facts"]
+    legacy.write_text(json.dumps(row))
+    row = json.loads(invalid.read_text())
+    row["status_facts"]["prod"]["denominator"] = 2
+    invalid.write_text(json.dumps(row))
+
+    result = store.report()
+    assert result["unreadable_records"] == 0
+    assert result["astra"]["pairs"] == 1
+    assert result["successful_pairs"]["count"] == 2
+    no_facts = {"denominator": 0, "sum": 0, "mean": None, "false_facts": 0}
+    assert result["successful_pairs"]["status_facts"] == {"prod": no_facts, "shadow": no_facts}
 
 
 def test_offline_cli_separates_attempts_successful_pairs_and_cached_judgments(state, monkeypatch):
@@ -158,11 +230,14 @@ def test_offline_cli_separates_attempts_successful_pairs_and_cached_judgments(st
         clock.setattr(store.time, "time_ns", lambda: real_now - 73 * 3600 * 10**9)
         save(prod_duration_s=1000)
     files = {"EXTRACTED_CANDIDATES.md": "- V-123  (#1..#1 ×1)\n"}
-    save(files=files, prod_duration_s=1, shadow_duration_s=4, astra={"prod": 30, "shadow": 90})
+    status_files = {"USER_MESSAGES.md": "## [#1 2026-01-01T10:00 user]\nV-123: cancelled\n"}
+    save(files=status_files, prod_duration_s=1, shadow_duration_s=4, astra={"prod": 30, "shadow": 90},
+         prod_summary="V-123 cancelled", shadow_summary="V-123 waiting")
     save(files=files, prod_duration_s=5, shadow_duration_s=8, astra={"prod": 50, "shadow": 50})
     save(files=files, prod_duration_s=9, shadow_duration_s=2, astra={"prod": 90, "shadow": 30})
-    save(files=files, prod_duration_s=7, shadow_duration_s=6, shadow_summary="Retains V-123.")
-    save(files=files, prod_duration_s=3, shadow_duration_s=5, shadow_summary=None, shadow_error="timeout")
+    save(files=status_files, prod_duration_s=7, shadow_duration_s=6, shadow_summary="V-123 DONE")
+    save(files=status_files, prod_duration_s=3, shadow_duration_s=5, prod_summary="V-123 failed",
+         shadow_summary=None, shadow_error="timeout")
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "compact_shadow_report.py"
     completed = subprocess.run(
@@ -179,13 +254,18 @@ def test_offline_cli_separates_attempts_successful_pairs_and_cached_judgments(st
     assert result["shadow_errors"] == {"timeout": 1}
     assert result["prod_mean_duration_s"] == 5
     assert result["shadow_mean_duration_s"] == 5
-    assert result["checker_warnings_prod"]["task_ids"] == 5
+    assert result["checker_warnings_prod"]["task_ids"] == 3
     pairs = result["successful_pairs"]
     assert pairs["count"] == 4
     assert pairs["prod_median_duration_s"] == 6
     assert pairs["shadow_median_duration_s"] == 5
-    assert pairs["checker_warnings_prod"]["task_ids"] == 4
-    assert pairs["checker_warnings_shadow"]["task_ids"] == 3
+    assert pairs["checker_warnings_prod"]["task_ids"] == 3
+    assert pairs["checker_warnings_shadow"]["task_ids"] == 2
+    assert pairs["status_facts"] == {
+        "prod": {"denominator": 2, "sum": 1, "mean": 0.5, "false_facts": 0},
+        "shadow": {"denominator": 2, "sum": -2, "mean": -1, "false_facts": 2},
+    }
+    assert sum(row["status_facts"]["shadow"]["sum"] == -1 for row in read(state) if row["status_facts"]) == 2
     assert result["astra"] == {
         "pairs": 3, "eligible": 4, "coverage": 0.75,
         "prod_wins": 1, "shadow_wins": 1, "ties": 1,
@@ -196,7 +276,10 @@ def test_offline_cli_separates_attempts_successful_pairs_and_cached_judgments(st
 
 
 def test_missing_store_report_is_read_only(state):
-    assert store.report()["records"] == 0
+    result = store.report()
+    assert result["records"] == 0
+    no_facts = {"denominator": 0, "sum": 0, "mean": None, "false_facts": 0}
+    assert result["successful_pairs"]["status_facts"] == {"prod": no_facts, "shadow": no_facts}
     assert not state.exists()
 
 

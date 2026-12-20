@@ -14,11 +14,12 @@ has a cumulative deadline of 115 seconds. The whole job has a best-effort
 120-second limit. The real summary is committed independently and the shadow
 job never edits it or fills in omissions.
 
-Astra sees a pair in randomized order with the source labels concealed. Orchestra
-maps the two scores back before saving them with the observation. The judging
-step can be absent, including when it times out. Both the deterministic warnings
-and Astra scores are experimental measures. They do not trigger promotion or
-affect subsequent compaction.
+Astra sees a pair in randomized order with the source labels concealed. Each
+summary receives a blind preference score from 0 to 100. Orchestra maps the
+two scores back before saving them with the observation. The judging step can
+be absent, including when it times out. The preference, status facts, and
+warnings are experimental measures with no effect on promotion or subsequent
+compaction.
 
 ## Read the comparison offline
 
@@ -46,15 +47,33 @@ missing or conflicting latest statuses separately. Warnings can include
 historical details, and the deterministic checker can miss paraphrases or
 changes it cannot associate with a task.
 
+The separate `status_facts` section under `successful_pairs` compares the latest
+explicit task status found in the sanitized journal with each summary's latest
+explicit status for that task. A match adds 1, an omission adds 0, and a
+contradiction subtracts 1. Each side reports a signed `sum`, a `false_facts`
+count, the number of reference statuses as `denominator`, and signed `mean`
+equal to the sum divided by that denominator. A negative mean is possible.
+The denominator includes omissions and is shared by the two sides. The mean is
+`null` when there are no reference statuses. Aggregation pools reference statuses
+from successful pairs, including pairs without an Astra score. Older observations
+without status counts still contribute to the other report metrics.
+
+The status check recognizes explicit task-status assertions and transitions.
+Ambiguous groupings, negations, and unrecognized phrasing can leave a status
+unscored. The journal supplies the reference, so the measure covers agreement
+on the extracted statuses only. The omission warnings and blind preference
+score measure different properties of the summaries.
+
 ## Local retention
 
 The service writes atomic JSON observations to `compact_shadow/` beside the
 configured database path, using directory mode `0700` and file mode `0600`.
 An observation contains the two credential-masked summaries when both are
-available, character counts, durations, warning counts, and a fixed error
-category on failure. Journal files and warning excerpts are kept out of the
-observation. Treat the directory as private operational data because even masked
-summaries contain session content.
+available, character counts, durations, warning counts, aggregate status facts
+for successful pairs, and a fixed error category on failure. Status facts
+contain counts and scores only. Journal files and warning excerpts are kept
+out of the observation. Treat the directory as private operational data because
+even masked summaries contain session content.
 
 Rotation on writes keeps at most 256 records and removes records older than
 seven days. A busy instance can reach the count limit within the 72-hour report

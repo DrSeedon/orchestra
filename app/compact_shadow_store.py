@@ -63,14 +63,17 @@ _CHUNK_ROW = re.compile(
     re.M,
 )
 _STATUS = (
-    r"backlog|new|in[ _-]progress|wip|waiting|blocked|stopped|done|completed|cancelled|paid|failed"
+    r"backlog|new|in[ _-]progress|wip|waiting|blocked|stopped|done|completed|cancell?ed|paid|failed"
 )
-_TRANSITION = re.compile(rf"\b({_STATUS})\b\s*(?:→|->|\bto\b)\s*\b({_STATUS})\b", re.I)
-_STANDALONE_STATUS = re.compile(
-    rf"(?P<first>{_TASK_ID.pattern})[ \t:—-]+(?:(?i:status[:=]?|is)[ \t]+)?(?P<after>(?i:{_STATUS}))\b"
-    rf"|\b(?P<before>(?i:{_STATUS}))[ \t:—-]+#?(?P<last>{_TASK_ID.pattern})"
+_STATUS_CLAUSE = re.compile(
+    rf"[ \t]*(?:(?:[-+•]|[0-9]+[.)]|#{{1,6}})[ \t]+)?"
+    rf"(?:(?:(?i:task)[ \t]+)?#?(?P<first>{_TASK_ID.pattern})[ \t:—–-]+"
+    rf"(?:(?i:status)[ \t]*[:=][ \t]*|(?i:status|is)[ \t]+)?(?P<old>(?i:{_STATUS}))"
+    rf"(?:[ \t]*(?:→|->|(?i:\bto\b))[ \t]*(?P<new>(?i:{_STATUS})))?"
+    rf"|(?:(?i:status|outcome):[ \t]*)?(?P<before>(?i:{_STATUS}))[ \t:—-]+"
+    rf"#?(?P<last>{_TASK_ID.pattern}))[.!]?[ \t]*"
 )
-_STATUS_ALIASES = {"wip": "in_progress", "completed": "done"}
+_STATUS_ALIASES = {"wip": "in_progress", "completed": "done", "canceled": "cancelled"}
 _MARKUP = str.maketrans("", "", "*`")
 
 
@@ -100,17 +103,16 @@ def _statuses(text: str) -> tuple[set[tuple[str, str, str]], dict[str, str]]:
     changes = set()
     latest = {}
     for line in text.splitlines():
-        line = line.translate(_MARKUP)
-        for match in _STANDALONE_STATUS.finditer(line):
+        for clause in re.split(r"(?<=\.)[ \t]+", line.translate(_MARKUP)):
+            # A complete assertion ties the status to one task and excludes
+            # negations, questions, instructions and ambiguous lists. Stop
+            # at prose so a fragment after an abbreviation cannot be scored.
+            if not (match := _STATUS_CLAUSE.fullmatch(clause)):
+                break
             task = match["first"] or match["last"]
-            latest[task] = _status(match["after"] or match["before"])
-        # Logs can mention several tasks together. Associate only unambiguous rows.
-        tasks = set(_TASK_ID.findall(line))
-        if len(tasks) == 1:
-            task, = tasks
-            for old, new in _TRANSITION.findall(line):
-                latest[task] = _status(new)
-                changes.add((task, _status(old), latest[task]))
+            latest[task] = _status(match["new"] or match["old"] or match["before"])
+            if match["new"]:
+                changes.add((task, _status(match["old"]), latest[task]))
     return changes, latest
 
 
@@ -182,9 +184,11 @@ def _expected(files: dict[str, str]) -> dict:
     }
 
 
-def _warnings(expected: dict, summary: str) -> dict[str, int]:
+def _warnings(
+    expected: dict, summary: str, statuses: tuple[set[tuple[str, str, str]], dict[str, str]],
+) -> dict[str, int]:
     normalized = _normalized(summary)
-    transitions, latest = _statuses(summary)
+    transitions, latest = statuses
     expected_statuses = expected["last_statuses"]
     return {
         "task_ids": len(expected["task_ids"] - set(_TASK_ID.findall(summary))),
@@ -197,6 +201,39 @@ def _warnings(expected: dict, summary: str) -> dict[str, int]:
             latest[task] != expected_statuses[task] for task in expected_statuses.keys() & latest.keys()
         ),
     }
+
+
+def _fact_totals(denominator: int = 0, score: int = 0, false_facts: int = 0) -> dict:
+    return {
+        "denominator": denominator, "sum": score,
+        "mean": score / denominator if denominator else None, "false_facts": false_facts,
+    }
+
+
+def _status_facts(reference: dict[str, str], latest: dict[str, str]) -> dict:
+    correct = false_facts = 0
+    for task in reference.keys() & latest.keys():
+        if latest[task] == reference[task]:
+            correct += 1
+        else:
+            false_facts += 1
+    return _fact_totals(len(reference), correct - false_facts, false_facts)
+
+
+def _fact_pair(value: object) -> dict | None:
+    if not isinstance(value, dict) or value.keys() != {"prod", "shadow"}:
+        return None
+    for facts in value.values():
+        if not isinstance(facts, dict):
+            return None
+        denominator, score, false_facts = (facts.get(key) for key in ("denominator", "sum", "false_facts"))
+        if not all(type(count) is int for count in (denominator, score, false_facts)):
+            return None
+        # A match adds one, a contradiction subtracts one, an omission adds zero.
+        if not (0 <= denominator <= _MAX_INPUT_BYTES and 0 <= false_facts
+                and 0 <= score + false_facts <= denominator - false_facts):
+            return None
+    return value if value["prod"]["denominator"] == value["shadow"]["denominator"] else None
 
 
 def _private(st: os.stat_result, mode: int) -> bool:
@@ -315,6 +352,8 @@ def record(
     safe_error = shadow_error if isinstance(shadow_error, str) and shadow_error in _ERRORS else "failed"
     ok = bool(shadow and shadow.strip()) and shadow_error is None
     expected = _expected(files)
+    prod_statuses = _statuses(prod)
+    shadow_statuses = _statuses(shadow) if ok else None
     stamp = time.time_ns()
     result = {
         "ts": stamp / 1_000_000_000,
@@ -327,8 +366,12 @@ def record(
         "shadow_chars": len(shadow_summary) if ok else 0,
         "shadow_ok": ok,
         "shadow_error": None if ok else safe_error,
-        "checker_warnings_prod": _warnings(expected, prod),
-        "checker_warnings_shadow": _warnings(expected, shadow) if ok else None,
+        "checker_warnings_prod": _warnings(expected, prod, prod_statuses),
+        "checker_warnings_shadow": _warnings(expected, shadow, shadow_statuses) if ok else None,
+        "status_facts": {
+            "prod": _status_facts(expected["last_statuses"], prod_statuses[1]),
+            "shadow": _status_facts(expected["last_statuses"], shadow_statuses[1]),
+        } if ok else None,
         "prod_summary": prod,
         "shadow_summary": shadow if ok else None,
     }
@@ -424,6 +467,7 @@ def report(*, hours: float = DEFAULT_HOURS) -> dict:
             "count": 0, "prod_median_duration_s": None, "shadow_median_duration_s": None,
             "checker_warnings_prod": dict.fromkeys(_WARNING_FIELDS, 0),
             "checker_warnings_shadow": dict.fromkeys(_WARNING_FIELDS, 0),
+            "status_facts": {"prod": _fact_totals(), "shadow": _fact_totals()},
         },
         "astra": {
             "pairs": 0, "eligible": 0, "coverage": None,
@@ -456,6 +500,10 @@ def report(*, hours: float = DEFAULT_HOURS) -> dict:
             result["checker_warnings_shadow"][field] += row["checker_warnings_shadow"][field]
             pairs["checker_warnings_prod"][field] += row["checker_warnings_prod"][field]
             pairs["checker_warnings_shadow"][field] += row["checker_warnings_shadow"][field]
+        if (facts := _fact_pair(row.get("status_facts"))) is not None:
+            for side, totals in pairs["status_facts"].items():
+                for field in ("denominator", "sum", "false_facts"):
+                    totals[field] += facts[side][field]
         if (scores := _score(row.get("astra"))) is not None:
             astra["pairs"] += 1
             astra_prod += scores["prod"]
@@ -473,6 +521,9 @@ def report(*, hours: float = DEFAULT_HOURS) -> dict:
     if pairs["count"]:
         pairs["prod_median_duration_s"] = median(paired_prod)
         pairs["shadow_median_duration_s"] = median(paired_shadow)
+    for totals in pairs["status_facts"].values():
+        if denominator := totals["denominator"]:
+            totals["mean"] = totals["sum"] / denominator
     if astra["eligible"]:
         astra["coverage"] = astra["pairs"] / astra["eligible"]
     if astra["pairs"]:
