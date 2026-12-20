@@ -104,8 +104,8 @@ def alternative_model(model: str) -> str:
     return "hubsol"
 
 
-async def hub_admission(model: str):
-    """Share the dashboard cache and the session admission/error contract."""
+async def hub_admission(model: str, *, loopback_only: bool = False):
+    """Use shared dashboard capacity by default. Isolated checks never use SSH or the cache."""
     from dataclasses import replace
     from app.quota_gate import evaluate_worker_admission
 
@@ -113,7 +113,10 @@ async def hub_admission(model: str):
     provider = provider_for_model(model)
     if provider is None:
         return base
-    pool = await get_hub_pool()
+    if loopback_only:
+        pool = await _fetch_relay_limits_http("http://127.0.0.1:18180")
+    else:
+        pool = await get_hub_pool()
     block = pool.get("providers", {}).get(provider)
     if not pool.get("available") or block is None:
         reason = f"Hub {provider} pool unavailable; capacity was not checked (turn allowed)"
@@ -208,7 +211,7 @@ def summarize_relay_limits(raw: object) -> dict | None:
 async def _fetch_relay_limits_http(relay_base: str) -> dict:
     url = f"{relay_base}/relay/limits"
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=FETCH_TIMEOUT) as client:
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=FETCH_TIMEOUT) as client:
             resp = await client.get(url)
     except (httpx.HTTPError, asyncio.TimeoutError, OSError) as exc:
         logger.warning("hub pool http fetch failed: %s", type(exc).__name__)
