@@ -5176,6 +5176,7 @@ class AgentSession:
         backend,
         compact_id: str,
         provenance: MessageProvenance | None = None,
+        capture: dict[str, str] | None = None,
     ) -> tuple[str, bool, float]:
         """Run AUDIT and FINAL as subsequent turns in the draft's backend session."""
         if not agentic_compact.enabled():
@@ -5287,7 +5288,10 @@ class AgentSession:
             sandbox_root = agentic_compact.sandbox_root()
             sandbox_root.mkdir(parents=True, exist_ok=True)
             directory = Path(tempfile.mkdtemp(prefix="compact-", dir=sandbox_root))
-            journal_dir = await agentic_compact.prepare_journal(self.id, directory)
+            if capture is None:
+                journal_dir = await agentic_compact.prepare_journal(self.id, directory)
+            else:
+                journal_dir = await agentic_compact.prepare_journal(self.id, directory, capture=capture)
             summary_path = directory / "summary.md"
             summary_path.write_text(draft)
             deadline = started + float(os.getenv("AGENTIC_COMPACT_TIMEOUT", "900"))
@@ -5378,6 +5382,24 @@ class AgentSession:
         pre_compact_context = dict(self._last_context)
         compact_id = str(uuid.uuid4())
         compact_started = time.monotonic()
+        # Snapshot provenance before an import can be retired or history rotated.
+        # The optional observer never gets a session, backend, or sandbox path.
+        shadow_origin = None
+        shadow_files = None
+        if os.getenv("ORCHESTRA_COMPACT_SHADOW_ENABLED") == "1":
+            try:
+                from app.compact_shadow import Origin
+
+                shadow_origin = Origin.snapshot(
+                    scope=self.scope, repo_path=self._spawn_repo_path or self.cwd,
+                    cwd=self.cwd, worktree=self.worktree_path, model=self.model,
+                    profile=self.profile, imported=self.history_import_source,
+                    history=self.session_id_history,
+                )
+                if shadow_origin is not None:
+                    shadow_files = {}
+            except Exception:
+                logger.warning("compact shadow: snapshot_failed")
         compact_cost = 0.0
         self._log_compact_event(
             compact_id,
@@ -5590,7 +5612,7 @@ class AgentSession:
             try:
                 summary, audit_fallback, audit_cost = await self._agentic_audit_summary(
                     summary, compact_stop_gen, backend, compact_id,
-                    provenance=provenance,
+                    provenance=provenance, capture=shadow_files,
                 )
                 compact_cost += audit_cost
             except _CompactRequestTooLarge as error:
@@ -5689,6 +5711,9 @@ class AgentSession:
                 self._turns.publish_turn_finished()
                 return {"ok": False, "error": "ack turn did not complete", "before_pct": before_pct}
             ack_oversized = not self._last_turn_ok and self._last_stop_reason == REQUEST_TOO_LARGE
+            shadow_ack = (self._last_turn_ok is True and not self._manually_interrupted
+                          and self._turn_gen == self._compact_ack_gen
+                          and self._last_stop_reason != REQUEST_TOO_LARGE)
             if ack_oversized or (self.backend_type in {"antigravity", "hub"} and not self._last_turn_ok):
                 try:
                     await self._disconnect_backend()
@@ -5815,6 +5840,22 @@ class AgentSession:
             f"(pre {pre_tokens} → post {post_tokens} tokens, dropped {dropped}, "
             f"summary {len(summary)} chars)",
         )
+        if (shadow_files and shadow_origin and keep_backend_open and not audit_fallback
+                and shadow_ack and self._turn_start_cancel_gen == compact_stop_gen):
+            try:
+                from app.compact_shadow import schedule
+
+                if (self.scope, self._spawn_repo_path or self.cwd, self.cwd, self.worktree_path,
+                    self.model, self.profile) == (
+                    shadow_origin.scope, shadow_origin.repo_path, shadow_origin.cwd,
+                    shadow_origin.worktree, shadow_origin.model, "",
+                ):
+                    schedule(
+                        origin=shadow_origin, session_id=self.id, journal=tuple(shadow_files.items()),
+                        prod_duration_s=time.monotonic() - compact_started, prod_summary=summary,
+                    )
+            except Exception:
+                logger.warning("compact shadow: schedule_failed")
         return {
             "ok": True, "before_pct": before_pct, "after_pct": after_pct,
             "pre_tokens": pre_tokens, "post_tokens": post_tokens,

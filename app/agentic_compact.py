@@ -228,10 +228,18 @@ def _user_messages(rows: list[dict]) -> str:
     return "\n".join(out) + "\n"
 
 
-def write_journal(rows: list[dict], directory: Path) -> int:
+def write_journal(
+    rows: list[dict], directory: Path, *, capture: dict[str, str] | None = None,
+) -> int:
     """Write ordered chunks, JSONL and recall aids for in-session python/grep inspection."""
     journal = directory / "journal"
     journal.mkdir(parents=True)
+
+    def write_markdown(name: str, text: str) -> None:
+        (journal / name).write_text(text)
+        if capture is not None:
+            capture[name] = text
+
     chunks, current, size = [], [], 0
     for entry in _render(rows):
         current.append(entry)
@@ -245,7 +253,7 @@ def write_journal(rows: list[dict], directory: Path) -> int:
     for number, chunk in enumerate(chunks, 1):
         text = "\n\n".join(chunk)
         name = f"chunk_{number:03d}.md"
-        (journal / name).write_text(text)
+        write_markdown(name, text)
         first = re.match(r"\[#(\d+) ([^\]]+)\]", text)
         index.append(f"{name}\t{len(text)} chars\tfrom #{first.group(1)} {first.group(2)}" if first else name)
     index.append("USER_MESSAGES.md\tevery user_message in full")
@@ -265,16 +273,18 @@ def write_journal(rows: list[dict], directory: Path) -> int:
                 "origin": origin or None, "senders": senders, "subtype": subtype or None,
                 "content": content,
             }, ensure_ascii=False) + "\n")
-    (journal / "USER_MESSAGES.md").write_text(_user_messages(rows))
-    (journal / "EXTRACTED_CANDIDATES.md").write_text(_candidates(rows))
+    write_markdown("USER_MESSAGES.md", _user_messages(rows))
+    write_markdown("EXTRACTED_CANDIDATES.md", _candidates(rows))
     return len(chunks)
 
 
-async def prepare_journal(session_id: str, directory: Path) -> Path:
+async def prepare_journal(
+    session_id: str, directory: Path, *, capture: dict[str, str] | None = None,
+) -> Path:
     rows = await asyncio.to_thread(db.get_compact_segment, session_id)
     if not rows:
         raise RuntimeError("empty journal segment")
-    await asyncio.to_thread(write_journal, rows, directory)
+    await asyncio.to_thread(write_journal, rows, directory, capture=capture)
     return directory / "journal"
 
 
