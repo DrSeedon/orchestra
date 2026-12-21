@@ -2756,7 +2756,7 @@ function _resetViewerImageCache() {
     _clearViewerImageCache();
 }
 
-window.addEventListener('pagehide', _resetViewerImageCache);
+window.addEventListener?.('pagehide', _resetViewerImageCache);
 
 function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
     const screen = _imageScreenUrl(src);
