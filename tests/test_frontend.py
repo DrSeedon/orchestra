@@ -4645,7 +4645,7 @@ def test_agent_result_summarizes_statuses_and_keeps_raw_details(
 
 
 @pytest.mark.browser
-def test_chat_rich_markdown_tables_keep_inline_pipes_offline():
+def test_chat_rich_markdown_tables_keep_inline_pipes_offline(dashboard_browser: Browser):
     static = Path(__file__).resolve().parent.parent / "app/static"
     markdown = """\
 > [!info] Metrics
@@ -4663,8 +4663,9 @@ def test_chat_rich_markdown_tables_keep_inline_pipes_offline():
 ~~~
 """
 
-    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
-        page = browser.new_page(offline=True)
+    context = dashboard_browser.new_context(offline=True)
+    try:
+        page = context.new_page()
         page.set_content('<main id="chat" class="markdown-body"></main>')
         for script in (
             "css/vendor/marked.min.js",
@@ -4699,6 +4700,8 @@ def test_chat_rich_markdown_tables_keep_inline_pipes_offline():
         }""")
         expect(page.locator("#chat > table tbody td")).to_have_text([":other[A | B]", "plain"])
         expect(page.locator("#chat > table strong")).to_have_text("plain")
+    finally:
+        context.close()
 
 
 def test_task_card_uses_real_long_description_and_shared_expandable_body(
