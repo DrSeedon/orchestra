@@ -13,7 +13,6 @@ from typing import BinaryIO, NamedTuple
 
 from fastapi import Request, Response
 from fastapi.responses import FileResponse
-from PIL import Image, ImageOps
 
 from app.errtext import err_text
 
@@ -52,6 +51,8 @@ class _Preview(NamedTuple):
 
 
 def _render(stream: BinaryIO, size: int, edge: int) -> _Preview | None:
+    from PIL import Image, ImageOps
+
     hd = edge == _HD_EDGE
     with Image.open(stream, formats=("JPEG", "PNG", "BMP", "WEBP")) as source:
         if getattr(source, "is_animated", False):
@@ -118,9 +119,11 @@ class _PreviewCache:
         with path.open("rb") as stream:
             if _version(os.fstat(stream.fileno())) != version:
                 raise _SourceChanged
+            from PIL.Image import DecompressionBombError
+
             try:
                 preview = _render(stream, info.st_size, edge)
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+            except (OSError, ValueError, SyntaxError, DecompressionBombError) as error:
                 raise _PreviewFailed(err_text(error)) from error
             finally:
                 if _version(os.fstat(stream.fileno())) != version or _version(path.lstat()) != version:
