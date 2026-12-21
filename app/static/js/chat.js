@@ -2752,16 +2752,16 @@ function _renderRichLabel(label, allowBadges = true) {
 }
 
 function _tokenizeRichTable(src) {
-    const table = this.rules.block.table.exec(src);
-    if (!table || !this.rules.other.tableDelimiter.test(table[2])) return;
+    const tableMatch = this.rules.block.table.exec(src);
+    if (!tableMatch || !this.rules.other.tableDelimiter.test(tableMatch[2])) return;
 
     // Marked splits cells before inline parsing and strips one backslash from
     // escaped pipes. Add that escape only where the inline label needs it.
-    const escaped = table[0].replace(_RICH_TABLE_INLINE, span => span.replace(/\\+\|?|\|/g, match => (
+    const escaped = tableMatch[0].replace(_RICH_TABLE_INLINE, span => span.replace(/\\+\|?|\|/g, match => (
         match.endsWith('|') && match.length % 2 === 1 ? '\\' + match : match
     )));
     const token = marked.Tokenizer.prototype.table.call(this, escaped);
-    if (token) token.raw = table[0];
+    if (token) token.raw = tableMatch[0];
     return token;
 }
 
