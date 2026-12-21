@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Added** an opt-in auto-compaction threshold for the local personal Antigravity
+  ACP profile. The local mux accepts `80K` through `750K` via
+  `ORCHESTRA_AGY_AUTO_COMPACT_OVERRIDE` (V-1688).
+
 - **Fixed** chat switches showing an offline snapshot during ordinary online
   requests. Recent chats open from memory while the server validates history
   and reconnects the live stream. The dashboard prefetches small updates for

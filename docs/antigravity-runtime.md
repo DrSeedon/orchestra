@@ -76,6 +76,30 @@ minimum seconds between ACP prompt writes per profile. Its default is 0.30 secon
 with up to another 0.10 seconds of jitter. Setting it to `0` disables the pacing.
 Setups, cancellation and client replies can write during the pacing wait.
 
+### Local personal ACP auto-compaction
+
+With `agy` 1.5.32 or newer and the updated Orchestra IPC launcher installed, an
+operator can set the native auto-compaction threshold in a systemd drop-in for
+the local personal `agy-acp-mux.service`.
+
+```ini
+[Service]
+Environment=ORCHESTRA_AGY_AUTO_COMPACT_OVERRIDE=750K
+```
+
+Scope the drop-in to the mux serving the intended personal profile. The setting
+is process-wide. A mux serving multiple personal profiles applies the override
+to each personal ACP child it starts. The mux forwards the validated value as
+`AGY_CLI_AUTO_COMPACT_OVERRIDE`. Accepted values are ASCII decimal integers from
+`80K` through `750K` inclusive, with an uppercase `K` and no leading zeros, spaces
+or signs. `K` equals 1,000 tokens. Unset or invalid values leave the CLI default
+in effect. Hub relay, isolated accounts and tool subprocesses are outside the
+scope. Automated Orchestra prompts are unaffected.
+
+The new setting takes effect when the mux receives the updated environment and
+spawns a new ACP child. Installing the drop-in and restarting processes are
+separate rollout steps. No restart was performed for this change.
+
 ## Passive observation and credentials
 
 Readiness, usage API polls, forced refresh and background usage collection never run

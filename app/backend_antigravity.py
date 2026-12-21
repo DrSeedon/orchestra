@@ -69,6 +69,8 @@ ANTIGRAVITY_CLEAN_SHELL = os.environ.get(
 ANTIGRAVITY_BASH_ENV = os.environ.get(
     "ANTIGRAVITY_BASH_ENV", str(Path.home() / ".local/share/orchestra/agy-bash-clean-env.sh")
 )
+_OPERATOR_AUTO_COMPACT_ENV = "ORCHESTRA_AGY_AUTO_COMPACT_OVERRIDE"
+_VENDOR_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
 _CLEAN_SHELL_SNIPPET = (
     "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY GRPC_PROXY "
     "http_proxy https_proxy all_proxy grpc_proxy NO_PROXY no_proxy NO_GRPC_PROXY no_grpc_proxy "
@@ -612,11 +614,17 @@ def _ensure_clean_bash_env(home: Path) -> str:
 
 
 def cli_environment(home: Path) -> dict:
-    """Keep the OAuth route explicit and strip proxy vars from child bash tools."""
+    """Build the local personal ACP environment with the existing OAuth route."""
     from app.provider_safety import build_provider_env
 
     home = Path(home)
     env = build_provider_env("antigravity")
+    env.pop(_OPERATOR_AUTO_COMPACT_ENV, None)
+    env.pop(_VENDOR_AUTO_COMPACT_ENV, None)
+    override = os.environ.get(_OPERATOR_AUTO_COMPACT_ENV, "")
+    if re.fullmatch(r"[1-9][0-9]{1,2}K", override) and 80 <= int(override[:-1]) <= 750:
+        env[_VENDOR_AUTO_COMPACT_ENV] = override
+
     bash_env_path = _ensure_clean_bash_env(home)
     env.update({
         "HOME": str(home),
@@ -1125,6 +1133,7 @@ async def _run_antigravity_quota_probe(probe_home: Path) -> tuple[dict, dict]:
     from app.provider_safety import verify_provider_egress
 
     env = cli_environment(probe_home)
+    env.pop(_VENDOR_AUTO_COMPACT_ENV, None)  # Compaction applies only to ACP.
     await verify_provider_egress("antigravity", env=env)
     # Print mode has no ACP-only directory/telemetry flags. It reads the
     # legacy location, which must resolve to the same canonical token.
