@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** chat switches showing an offline snapshot during ordinary online
+  requests. Recent chats open from memory while the server validates history
+  and reconnects the live stream. The dashboard prefetches small updates for
+  recent and unread orchestrators and when a tab is hovered or focused (V-1682).
+
 - **Changed** image previews in chat and the file viewer to load screen-sized
   images. The viewer displays a loaded thumbnail while the screen image loads
   and offers Original and Download actions for the untouched file (V-1672).
