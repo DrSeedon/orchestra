@@ -48,6 +48,12 @@ _UNESCAPED_DOUBLE_STAR_RE = re.compile(r"\\.|(\*\*)")
 _UNESCAPED_STAR_RE = re.compile(r"\\.|(\*)")
 _UNDERSCORE_ITALIC_RE = re.compile(r"(?<!\w)_([^\r\n_]+?)_(?!\w)")
 _ESCAPED_PIPE_RE = re.compile(r"\\\|")
+# Table boundaries also respect literal (unknown or escaped) :name[...] tokens.
+# Keep the label on one line and allow code spans and Markdown links inside it.
+_TABLE_INLINE = re.compile(
+    rb":[A-Za-z][A-Za-z0-9_-]*\[(?:[^`\[\]\r\n]++|`[^`\r\n]+`|"
+    rb"\[[^\[\]\r\n]+\]\((?:[^\s()<>]++|\([^\s()<>]*\))++\))++\]"
+)
 
 
 def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -271,11 +277,10 @@ def _format_table_for_telegram(
     return joined
 
 
-def _rewrite_tables_for_telegram(text: str) -> str:
+def _rewrite_tables_for_telegram(source: bytes, table_source: bytes) -> str:
     """Rewrite Markdown tables outside code blocks into mobile-friendly Telegram lists/cards."""
-    if "|" not in text:
-        return text
-    source = text.encode("utf-8")
+    if b"|" not in table_source:
+        return source.decode()
     opts = pyromark.Options.ENABLE_TABLES | pyromark.Options.ENABLE_STRIKETHROUGH
     edits: list[tuple[int, int, bytes]] = []
     bq_depth = 0
@@ -286,7 +291,7 @@ def _rewrite_tables_for_telegram(text: str) -> str:
     headers: list[str] = []
     rows: list[list[str]] = []
     cur_row: list[str] | None = None
-    for event, span in pyromark.events_with_range(text, options=opts):
+    for event, span in pyromark.events_with_range(table_source.decode(), options=opts):
         if not isinstance(event, dict):
             continue
         start_ev = event.get("Start")
@@ -326,12 +331,18 @@ def _rewrite_tables_for_telegram(text: str) -> str:
                 if table_end > table_start and source[table_end - 1:table_end] == b"\n":
                     rendered += "\n"
                 edits.append((table_start, table_end, rendered.encode("utf-8")))
+            elif source[table_start:table_end] != table_source[table_start:table_end]:
+                # The converter parses retained tables again. Escape only the
+                # hidden separators that aren't already escaped in Markdown.
+                for pos in range(table_start, table_end):
+                    if source[pos] != table_source[pos] and source[pos - 1] != ord("\\"):
+                        edits.append((pos, pos, b"\\"))
             in_table = False
             in_head = False
             cur_row = None
 
     if not edits:
-        return text
+        return source.decode()
     parts: list[bytes] = []
     offset = 0
     for start, end, replacement in sorted(edits):
@@ -486,11 +497,10 @@ def _rewrite_callout_title(title_bytes: bytes) -> str:
     return "".join(out)
 
 
-def _rewrite_semantic_markup(text: str) -> str:
-    """Rewrite semantic tokens in prose while keeping the original code bytes."""
-    source = text.encode("utf-8")
+def _semantic_edits(text: str, source: bytes) -> list[tuple[int, int, bytes]]:
+    """Find semantic tokens in prose while keeping the original code bytes."""
     if not _INLINE_START.search(source) and b"[!" not in source:
-        return text
+        return []
 
     edits: list[tuple[int, int, bytes]] = []
     protected: list[tuple[int, int]] = []
@@ -559,19 +569,31 @@ def _rewrite_semantic_markup(text: str) -> str:
         replacement = _badge(kind, label, bold >= 0 and c_end <= bold_ends[bold])
         edits.append((c_start, c_end, replacement.encode()))
 
-    parts = []
-    offset = 0
-    for start, end, replacement in sorted(edits):
-        parts.extend((source[offset:start], replacement))
-        offset = end
-    parts.append(source[offset:])
-    return b"".join(parts).decode()
+    return edits
 
 
 def telegram_rich_fallback(text: str) -> str:
     """Rewrite semantic markup and wide Markdown tables before Telegram entity conversion."""
-    rewritten = _rewrite_semantic_markup(text)
-    return _rewrite_tables_for_telegram(rewritten)
+    source = text.encode()
+    edits = _semantic_edits(text, source)
+    if not edits and b"|" not in source:
+        return text
+
+    # Only the table parser sees the mask. One ASCII byte per pipe keeps its
+    # UTF-8 ranges valid for slicing the real text, including inline code.
+    table_source = source
+    if b"|" in source and b":" in source:
+        table_source = _TABLE_INLINE.sub(lambda m: m[0].replace(b"|", b"x"), source)
+    parts = []
+    table_parts = []
+    offset = 0
+    for start, end, replacement in sorted(edits):
+        parts.extend((source[offset:start], replacement))
+        table_parts.extend((table_source[offset:start], replacement.replace(b"|", b"x")))
+        offset = end
+    parts.append(source[offset:])
+    table_parts.append(table_source[offset:])
+    return _rewrite_tables_for_telegram(b"".join(parts), b"".join(table_parts))
 
 
 def utf16_len(text: str) -> int:

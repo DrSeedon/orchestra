@@ -153,6 +153,59 @@ def test_bold_inside_badges_and_callout_titles_never_leaks_asterisks():
     assert "🟢 46/46 PASS" in text
 
 
+@pytest.mark.parametrize(
+    ("token", "value"),
+    [
+        (":bar[4.3% | 7d]", "4.3% · 7d"),
+        ("`:bar[4.3% | 7d]`", "4.3% · 7d"),
+        (r":bar[4.3% \| 7d]", "4.3% · 7d"),
+        (":ok[A | B]", "🟢 A | B"),
+        (":badge[A | B]", ":badge[A | B]"),
+        (":Other_2-x[A|B|C]", ":Other_2-x[A|B|C]"),
+        (r"\:ok[A | B]", ":ok[A | B]"),
+        (r":badge[A \| B]", ":badge[A | B]"),
+        ("`literal :ok[A | B]`", "literal :ok[A | B]"),
+        (":ok[`A | B`]", "🟢 A | B"),
+        (":bar[4.3% | `7d | 1d`]", "4.3% · 7d | 1d"),
+    ],
+)
+def test_table_inline_pipes_keep_the_following_cell_and_entity_offsets(token, value):
+    source = f"| Key | Value | Last |\n|---|---|---|\n| 🚀 | {token} | **Итог** |"
+    text, entities = convert(telegram_rich_fallback(source))
+    assert f"Value: {value}\n" in text
+    assert text.endswith("Last: Итог")
+    encoded = text.encode("utf-16-le")
+    spans = [
+        (e.type, encoded[2 * e.offset:2 * (e.offset + e.length)].decode("utf-16-le"))
+        for e in entities
+    ]
+    assert ("bold", "Итог") in spans
+    if "`" in token and " | " in value:
+        assert ("code", token.split("`")[1]) in spans
+
+
+def test_table_literal_header_keeps_compact_numeric_layout():
+    source = "Key | :badge[A | B] | Last\n--- | --- | ---\nx | 1 | 2"
+    escaped = source.replace("A | B", r"A \| B")
+    assert telegram_rich_fallback(source) == telegram_rich_fallback(escaped) == escaped
+    text, entities = convert(escaped)
+    assert ":badge[A | B]" in text and [e.type for e in entities] == ["pre"]
+
+
+def test_table_literal_link_label_keeps_internal_pipes():
+    source = "| Key | Value |\n| --- | --- |\n| 🔧 | :badge[[L | R](https://example.test/a_(b)) | x] |\n"
+    text, entities = convert(telegram_rich_fallback(source))
+    assert "🔧: :badge[L | R | x]" in text
+    assert any(e.type == "text_link" and e.url == "https://example.test/a_(b)" for e in entities)
+
+
+def test_table_inline_pipe_protection_is_local_to_complete_tokens():
+    literal = ":badge[A | B]\n\n```md\n| K | V |\n|---|---|\n| x | :ok[A | B] |\n```\n\n"
+    assert telegram_rich_fallback(literal) == literal
+    source = "| K | V |\n|---|---|\n| :badge[open | next |\n| plain | a \\| b |"
+    assert telegram_rich_fallback(source) == "• **:badge[open:** next\n• **plain:** a | b"
+
+
 def test_two_column_table_renders_as_bold_key_value_list_without_pre():
     source = (
         "| Параметр | Значение |\n"
