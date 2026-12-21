@@ -53,6 +53,65 @@ def test_inbox_white_tab_scope_and_dwell_no_echo_then_new_local_ack(open_reader)
     assert calls == [_expected("beta", BETA, 21)]
 
 
+def test_exact_inbox_receipt_clears_stale_badge_without_changing_seen_or_scroll(open_reader):
+    page, _ = open_reader(enabled=False)
+    state = page.evaluate("""() => {
+        const scope = '/example/beta';
+        const row = {...orchData.find(o => o.scope === scope), last_assistant_log_id: 20};
+        const rows = orchData.map(o => o.scope === scope ? row : o);
+        _renderOrchestrators(rows);
+        _saveSeenActivity({..._loadSeenActivity(), [scope]: {lastLogId: 20, lastAssistantLogId: 20}});
+        _unreadTabs.add(scope);
+        _saveUnreadScopes();
+        updateOrchTabDots();
+        const before = _chatReadReceipts();
+        const seen = _loadSeenActivity()[scope];
+        const tabUnread = () => $('#orch-tabs .orch-tab[data-orch-name="beta"]').dataset.unread;
+        const badges = [tabUnread()];
+        for (const receipt of [
+            {...row, id: 'retired', tg_read_log_id: 20},
+            {...row, last_assistant_log_id: 19, tg_read_log_id: 19},
+            {...row, tg_read_log_id: 19},
+            {...row, tg_read_log_id: 21},
+            {...row, tg_read_log_id: 20},
+        ]) {
+            _markUnreadTurns(rows, [receipt]);
+            updateOrchTabDots();
+            badges.push(tabUnread());
+        }
+        return {badges, before, after: _chatReadReceipts(), seen, seenAfter: _loadSeenActivity()[scope],
+                storedUnread: _loadUnreadScopes().includes(scope)};
+    }""")
+    assert state["badges"] == ["1", "1", "1", "1", "1", "0"]
+    assert state["seenAfter"] == state["seen"]
+    assert state["after"] == state["before"]
+    assert not state["storedUnread"]
+
+
+def test_periodic_refresh_tracks_replacement_before_clearing_badge(open_reader):
+    page, _ = open_reader(enabled=False)
+    agents = page.evaluate("""() => {
+        _pollStop('sessions');
+        _pollStop('orchestrators');
+        const old = orchData.map(o => o.name === 'beta' ? {...o, last_assistant_log_id: 20} : o);
+        _renderOrchestrators(old);
+        _unreadTabs.add('/example/beta');
+        updateOrchTabDots();
+        return old.map(o => o.name === 'beta'
+            ? {...o, id: 'replacement', last_assistant_log_id: 30, tg_read_log_id: 30}
+            : o);
+    }""")
+    page.route("**/api/orchestrators", lambda route: route.fulfill(json=agents))
+    tab = page.locator('#orch-tabs .orch-tab[data-orch-name="beta"]')
+    refresh = "async () => { _orchFreshAt = 0; await refreshSessions({force: true}); }"
+    assert tab.get_attribute("data-unread") == "1"
+    page.evaluate(refresh)
+    assert page.evaluate("orchData.find(o => o.name === 'beta').id") == "replacement"
+    assert tab.get_attribute("data-unread") == "1"
+    page.evaluate(refresh)
+    assert tab.get_attribute("data-unread") == "0"
+
+
 def test_both_list_paths_signal_only_active_visible_owner(open_reader):
     page, (_, calls, *_) = open_reader(enabled=False)
     headers = []

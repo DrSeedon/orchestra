@@ -4398,6 +4398,9 @@ async function restartServer() {
 
 // === Orchestrator Picker ===
 let orchData = [];
+// Full and incremental list requests can overlap.
+let _orchListRequest = 0;
+let _orchListApplied = 0;
 const _SEEN_ACTIVITY_KEY = 'orchestra_seen_activity_v1';
 const _UNREAD_SCOPES_KEY = 'orchestra_unread_scopes_v1';
 
@@ -4667,11 +4670,15 @@ function _markUnreadTurns(previous, current) {
             if (_tgReadPending?.key === key && _tgReadPending.frontier <= through) _cancelTgReadAck();
             if (remote >= latest) {
                 const seen = seenMap[fresh.scope];
-                if (latest > (_seenReplyLogId(seen) || 0) && (!old || (old.id === fresh.id
-                    && !(old.last_assistant_log_id > latest)))) {
+                const seenReply = _seenReplyLogId(seen) || 0;
+                const sameCurrentSession = old?.id === fresh.id && !(old.last_assistant_log_id > latest);
+                if (latest > seenReply && (!old || sameCurrentSession)) {
                     // A trailing service log is outside the proof. Leave local scroll anchors alone.
                     seenMap[fresh.scope] = _buildSeenEntry(null, seen, latest, latest);
                     seenDirty = true;
+                    if (_unreadTabs.delete(fresh.scope)) unreadDirty = true;
+                } else if (remote === latest && latest === seenReply && sameCurrentSession) {
+                    // The persisted badge can outlive an already recorded seen watermark.
                     if (_unreadTabs.delete(fresh.scope)) unreadDirty = true;
                 }
                 continue;
@@ -4822,11 +4829,14 @@ function _renderOrchestrators(allOrchs) {
 }
 
 async function _loadOrchestratorsNow() {
+    const request = ++_orchListRequest;
     try {
         const allOrchs = await api('/api/orchestrators', {
             pollKey: 'orchestrators',
             priority: 'critical',
         });
+        if (request <= _orchListApplied) return;
+        _orchListApplied = request;
         // Данные только что получены. Без этой отметки дроссель в refreshSessions считает
         // их протухшими и через полсекунды тянет тот же список второй раз (#71).
         _orchFreshAt = Date.now();
@@ -7921,24 +7931,30 @@ async function refreshSessions(opts = {}) {
         // канале 15–80 КБ/с. Метка, опоздавшая на десяток секунд, никому не мешает.
         if (Date.now() - _orchFreshAt >= _ORCH_REFRESH_MS) try {
             _orchFreshAt = Date.now();
+            const request = ++_orchListRequest;
             const allFreshOrchs = await api('/api/orchestrators', { signal });
-            const freshOrchs = allFreshOrchs.filter(o => !o.parent_name);
-            _markUnreadTurns(orchData, freshOrchs);
-            for (const fo of freshOrchs) {
-                _noteChatSession(fo.scope, fo.name, fo.id);
-                const existing = orchData.find(o => o.name === fo.name && o.scope === fo.scope) || orchData.find(o => o.name === fo.name);
-                if (existing) {
-                    existing.status = fo.status;
-                    existing.cost_usd = fo.cost_usd;
-                    existing.any_running = fo.any_running;
-                    existing.any_waiting = fo.any_waiting;
-                    existing.last_turn_ts = fo.last_turn_ts;
-                    if ('last_log_id' in fo) existing.last_log_id = fo.last_log_id;
-                    if ('last_assistant_log_id' in fo) existing.last_assistant_log_id = fo.last_assistant_log_id;
-                    if ('total_turns' in fo) existing.total_turns = fo.total_turns;
+            if (capturedScope !== currentScope || gen !== _refreshGeneration || signal.aborted) return;
+            if (request > _orchListApplied) {
+                _orchListApplied = request;
+                const freshOrchs = allFreshOrchs.filter(o => !o.parent_name);
+                _markUnreadTurns(orchData, freshOrchs);
+                for (const fo of freshOrchs) {
+                    _noteChatSession(fo.scope, fo.name, fo.id);
+                    const existing = orchData.find(o => o.name === fo.name && o.scope === fo.scope) || orchData.find(o => o.name === fo.name);
+                    if (existing) {
+                        if (existing.scope === fo.scope && fo.id) existing.id = fo.id;
+                        existing.status = fo.status;
+                        existing.cost_usd = fo.cost_usd;
+                        existing.any_running = fo.any_running;
+                        existing.any_waiting = fo.any_waiting;
+                        existing.last_turn_ts = fo.last_turn_ts;
+                        if ('last_log_id' in fo) existing.last_log_id = fo.last_log_id;
+                        if ('last_assistant_log_id' in fo) existing.last_assistant_log_id = fo.last_assistant_log_id;
+                        if ('total_turns' in fo) existing.total_turns = fo.total_turns;
+                    }
                 }
+                updateOrchTabDots();
             }
-            updateOrchTabDots();
         } catch (e) {
             // Метки непрочитанного — украшение, но их пропажа не должна быть немой:
             // юзер иначе решит, что чужие вкладки молчат, а они просто не доехали.
