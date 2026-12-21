@@ -2732,6 +2732,32 @@ function _loadedImagePlaceholder(sourceEl) {
     return canvas;
 }
 
+const _VIEWER_IMAGE_REUSE_MS = 30_000;
+const _VIEWER_IMAGE_REUSE_BYTES = 8 * 1024 * 1024;
+let _viewerImageCache = null;
+let _viewerImageEpoch = 0;
+
+function _releaseViewerImageBlob(resource) {
+    if (!resource.users && resource !== _viewerImageCache) URL.revokeObjectURL(resource.url);
+}
+
+function _clearViewerImageCache() {
+    const resource = _viewerImageCache;
+    if (!resource) return;
+    _viewerImageCache = null;
+    clearTimeout(resource.timer);
+    resource.keeper.removeAttribute('src');
+    resource.keeper = null;
+    _releaseViewerImageBlob(resource);
+}
+
+function _resetViewerImageCache() {
+    ++_viewerImageEpoch;
+    _clearViewerImageCache();
+}
+
+window.addEventListener('pagehide', _resetViewerImageCache);
+
 function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
     const screen = _imageScreenUrl(src);
     const placeholder = _loadedImagePlaceholder(sourceEl);
@@ -2739,7 +2765,10 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
     const {signal} = events;
     let originalSrc = src;
     try { originalSrc = new URL(src, window.location.href).href; } catch {}
-    let screenBlobUrl = '';
+    const epoch = _viewerImageEpoch;
+    const isCurrent = () => !signal.aborted && epoch === _viewerImageEpoch;
+    let resource = null;
+    let retainOnLoad = false;
     let expectedSrc = originalSrc;
     if (placeholder) {
         img.before(placeholder);
@@ -2748,36 +2777,88 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
 
     img.addEventListener('load', () => {
         if (img.currentSrc !== expectedSrc) return;
+        if (retainOnLoad && isCurrent() && img.naturalWidth && img.naturalHeight
+            && Math.max(img.naturalWidth, img.naturalHeight) <= 2560) {
+            retainOnLoad = false;
+            _clearViewerImageCache();
+            // Hold the loaded image resource in the browser across viewer cleanups.
+            resource.keeper = new Image();
+            resource.keeper.src = resource.url;
+            resource.expires = Date.now() + _VIEWER_IMAGE_REUSE_MS;
+            resource.timer = setTimeout(_clearViewerImageCache, _VIEWER_IMAGE_REUSE_MS);
+            _viewerImageCache = resource;
+        }
         placeholder?.remove();
         delete img.dataset.previewPending;
         onLoad?.();
     }, {signal});
+    const releaseScreen = () => {
+        if (!resource) return;
+        --resource.users;
+        _releaseViewerImageBlob(resource);
+        resource = null;
+        retainOnLoad = false;
+    };
     const showOriginal = () => {
         expectedSrc = originalSrc;
         img.removeAttribute('srcset');
     };
     img.addEventListener('error', () => {
         if (img.currentSrc !== expectedSrc) return;
-        if (screenBlobUrl && expectedSrc === screenBlobUrl) showOriginal();
-        else onError?.();
+        if (resource && expectedSrc === resource.url) {
+            if (resource === _viewerImageCache) _clearViewerImageCache();
+            showOriginal();
+            releaseScreen();
+        } else onError?.();
     }, {signal});
 
     if (screen) {
         // Select an inert candidate while fetch revalidates the screen image.
         // Setting srcset first prevents speculative requests for the original.
         img.srcset = 'data:, 1x';
-        fetch(screen, {cache: 'no-cache', mode: 'same-origin', signal})
-            .then(response => {
-                if (!response.ok) throw new Error('Image preview unavailable');
-                return response.blob();
-            })
-            .then(blob => {
-                if (signal.aborted) return;
-                screenBlobUrl = URL.createObjectURL(blob);
-                expectedSrc = screenBlobUrl;
-                img.srcset = `${screenBlobUrl} 1x`;
-            })
-            .catch(() => { if (!signal.aborted) showOriginal(); });
+        if (_viewerImageCache?.expires <= Date.now()) _clearViewerImageCache();
+        const cached = _viewerImageCache?.screen === screen ? _viewerImageCache : null;
+        const canStore = response => !response.redirected
+            && !/(?:^|,)\s*no-store\s*(?:[=,]|$)/i.test(response.headers.get('Cache-Control') || '');
+        const showScreen = next => {
+            resource = next;
+            ++resource.users;
+            expectedSrc = resource.url;
+            img.srcset = `${resource.url} 1x`;
+        };
+        const loadScreen = async () => {
+            const options = {cache: 'no-cache', mode: 'same-origin', signal};
+            // Bypass the HTTP cache on this request so fetch exposes the actual 304.
+            let response = await fetch(screen, cached ? {
+                ...options, cache: 'no-store', headers: {'If-None-Match': cached.etag},
+            } : options);
+            if (!isCurrent()) return;
+            if (cached) {
+                if (response.status === 304 && cached === _viewerImageCache && Date.now() < cached.expires
+                    && canStore(response) && response.headers.get('ETag') === cached.etag) {
+                    showScreen(cached);
+                    return;
+                }
+                if (cached === _viewerImageCache) _clearViewerImageCache();
+                // The slot may expire or change while validation is in flight.
+                if (response.status === 304) {
+                    response = await fetch(screen, {...options, cache: 'no-store'});
+                    if (!isCurrent()) return;
+                }
+            }
+            if (!response.ok) throw new Error('Image preview unavailable');
+            const blob = await response.blob();
+            if (!isCurrent()) return;
+            const etag = response.headers.get('ETag');
+            retainOnLoad = response.status === 200 && canStore(response)
+                && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag) && blob.size <= _VIEWER_IMAGE_REUSE_BYTES;
+            showScreen({screen, etag, url: URL.createObjectURL(blob), users: 0});
+        };
+        loadScreen().catch(() => {
+            if (!isCurrent()) return;
+            if (cached && cached === _viewerImageCache) _clearViewerImageCache();
+            showOriginal();
+        });
     }
     img.src = src;
     return () => {
@@ -2786,7 +2867,7 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
         delete img.dataset.previewPending;
         img.removeAttribute('src');
         img.removeAttribute('srcset');
-        if (screenBlobUrl) URL.revokeObjectURL(screenBlobUrl);
+        releaseScreen();
     };
 }
 
@@ -6421,6 +6502,7 @@ function _disposeParkedChat() {
 
 function _resetChatAuth(error = null) {
     ++_chatAuthEpoch;
+    _resetViewerImageCache();
     _chatLoadController?.abort();
     ++_chatLoadGeneration;
     _closeEventSource();
