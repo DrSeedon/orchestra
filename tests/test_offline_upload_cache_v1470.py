@@ -592,7 +592,7 @@ def test_v1470_pending_send_queue_photo_and_text_recovers_once_and_reconciles(da
 
 
 def test_v1470_offline_chat_snapshot_fallback_and_authoritative_refresh(dashboard_browser: Browser):
-    """Offline / failed / slow (>500ms) /logs renders bounded offline snapshot + subtle banner
+    """Offline / failed / stalled (>8s) /logs renders bounded offline snapshot + subtle banner
     instead of blank 'Ожидаю восстановления'; online refresh replaces it cleanly and preserves V-1464 read receipts."""
     scope = "/proj/alpha"
     orch = {"id": "sa", "name": "alpha-orchestrator", "scope": scope, "status": "idle", "role": "orchestrator", "model": "gpt-6.3-astra"}
@@ -683,7 +683,8 @@ def test_v1470_offline_chat_snapshot_fallback_and_authoritative_refresh(dashboar
         next_id = page.evaluate("() => Number(document.querySelector('#chat > .chat-unread-divider')?.nextElementSibling?.dataset?.chatLogId || 0)")
         assert next_id == 109
 
-        # 4) Slow (>500ms) /logs stall online: zero stale flash <500ms, shows offline snapshot >500ms, then replaces on resolve!
+        # 4) Ordinary online latency must not flash the offline banner. A genuine
+        # stall still shows the cached reply until authoritative history arrives.
         slow_res = page.evaluate(
             """async () => {
                 let releaseLogs;
@@ -708,11 +709,14 @@ def test_v1470_offline_chat_snapshot_fallback_and_authoritative_refresh(dashboar
                         hasLoadState: Boolean($('#chat').querySelector('.chat-load-state')),
                     };
                     await new Promise(r => setTimeout(r, 520));
-                    const at600ms = {
+                    const snapshotState = () => ({
                         offlineFlag: $('#chat').dataset.offlineSnapshot || '',
                         bannerVisible: Boolean(document.getElementById('chat-offline-banner') && !document.getElementById('chat-offline-banner').classList.contains('hidden')),
                         hasCachedMsg: $('#chat').textContent.includes('Fresh authoritative server reply #109'),
-                    };
+                    });
+                    const at600ms = snapshotState();
+                    await new Promise(r => setTimeout(r, 7900));
+                    const at8500ms = snapshotState();
                     releaseLogs();
                     await p;
                     const afterResolve = {
@@ -720,14 +724,15 @@ def test_v1470_offline_chat_snapshot_fallback_and_authoritative_refresh(dashboar
                         bannerHidden: !document.getElementById('chat-offline-banner') || document.getElementById('chat-offline-banner').classList.contains('hidden'),
                         hasFreshMsg: $('#chat').textContent.includes('Slow network finally arrived #110'),
                     };
-                    return { at80ms, at600ms, afterResolve };
+                    return { at80ms, at600ms, at8500ms, afterResolve };
                 } finally {
                     _fetchHistory = origFetchHistory;
                 }
             }"""
         )
         assert slow_res["at80ms"] == {"offlineFlag": "", "bannerHidden": True, "hasLoadState": True}
-        assert slow_res["at600ms"] == {"offlineFlag": "1", "bannerVisible": True, "hasCachedMsg": True}
+        assert slow_res["at600ms"] == {"offlineFlag": "", "bannerVisible": False, "hasCachedMsg": False}
+        assert slow_res["at8500ms"] == {"offlineFlag": "1", "bannerVisible": True, "hasCachedMsg": True}
         assert slow_res["afterResolve"] == {"offlineFlag": "", "bannerHidden": True, "hasFreshMsg": True}
         assert page_errors == []
     finally:
