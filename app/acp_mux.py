@@ -1724,6 +1724,8 @@ class StepRun:
                 diag_reason = "sqlite_error"
             elif isinstance(exc, AcpSessionError) and "cancellation unconfirmed" in str(exc):
                 diag_reason = "cancel_unconfirmed"
+            elif isinstance(exc, AcpError) and exc.stream_reason:
+                diag_reason = exc.stream_reason
             elif isinstance(exc, AcpError) and (
                 "EOF" in str(exc) or "stream ended" in str(exc) or "transport" in str(exc).lower()
             ):
@@ -2916,6 +2918,8 @@ class Connection:
             self.peer_pid = _get_peer_pid(self.writer)
             self.reader = reader
             while line := await reader.readline():
+                if not line.endswith(b"\n"):
+                    break  # EOF cannot complete a request or permission decision.
                 if not self.audio_allowed and len(line) > 1024 * 1024:
                     raise ValueError("ACP mux frame exceeds negotiated capacity")
                 msg = json.loads(line)

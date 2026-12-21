@@ -168,6 +168,8 @@ class AcpMuxClient:
     async def _read(self, reader):
         try:
             while line := await reader.readline():
+                if not line.endswith(b"\n"):
+                    break  # A terminal or permission request must be complete.
                 frame = json.loads(line)
                 if not isinstance(frame, dict):
                     raise ValueError("Invalid mux frame")

@@ -27,6 +27,14 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Keep pipe backpressure and ordinary update / client RPC budgets independent
+# from complete tool snapshots (e.g. both sides of an edit) and RPC results.
+_STDIO_LIMIT = 1024 * 1024
+MAX_STDOUT_FRAME = 8 * _STDIO_LIMIT  # bytes before LF
+_DIAGNOSTIC = re.compile(
+    rb"(?:\[(?:DEBUG|INFO|WARN|WARNING|ERROR)\]|(?:DEBUG|INFO|WARN|WARNING|ERROR):?)[ \t]+([\x20-\x7e]+)"
+)
+
 _TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _OPEN_TOOL_STATUSES = frozenset({"in_progress", "pending"})
 REQUEST_TOO_LARGE = "request_too_large"
@@ -106,6 +114,84 @@ def _sid_hash(sid: str | None) -> str:
 
 class AcpError(RuntimeError):
     """Locally authored, safe-to-display protocol failure (never a raw RPC body)."""
+
+    stream_reason: str | None = None
+
+
+async def _stdout_frames(reader: asyncio.StreamReader):
+    """Split only at LF. Check each chunk even if the writer never terminates a line."""
+    prefix = bytearray()
+    while chunk := await reader.read(64 * 1024):
+        start = 0
+        while start < len(chunk):
+            end = chunk.find(b"\n", start)
+            stop = len(chunk) if end < 0 else end
+            if len(prefix) + stop - start > MAX_STDOUT_FRAME:
+                raise asyncio.LimitOverrunError("ACP frame too large", MAX_STDOUT_FRAME + 1)
+            prefix.extend(chunk[start:stop])
+            if end < 0:
+                break
+            yield prefix
+            prefix = bytearray()
+            start = end + 1
+    raise asyncio.IncompleteReadError(prefix, None)
+
+
+def _stdout_noise(line: bytearray) -> bool:
+    if len(line) > 4096:
+        return False
+    body = line.strip(b" \t\r")
+    if not body:
+        return True
+    diagnostic = _DIAGNOSTIC.fullmatch(body)
+    if not diagnostic:
+        return False
+    text = diagnostic[1]
+    return not any(marker in text for marker in (b"{", b"}", b"[", b"]", b'"', b"jsonrpc"))
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise AcpError("Duplicate ACP field")
+    return fields
+
+
+def _invalid_constant(_):
+    raise AcpError("Invalid ACP number")
+
+
+def _validate_envelope(message, size):
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        raise AcpError("Invalid ACP envelope")
+    if "id" in message:
+        rpc_id = message["id"]
+        if type(rpc_id) not in (str, int) or len(str(rpc_id)) > 256:
+            raise AcpError("Invalid ACP RPC identity")
+    if "method" not in message:
+        if ("id" not in message or ("result" in message) == ("error" in message)
+                or "params" in message
+                or ("result" in message and not isinstance(message["result"], dict))
+                or ("error" in message and not isinstance(message["error"], (dict, str)))):
+            raise AcpError("Invalid ACP response")
+        return
+    method = message["method"]
+    if not isinstance(method, str) or not method or "result" in message or "error" in message:
+        raise AcpError("Invalid ACP method")
+    params = message.get("params", {})
+    if method == "session/request_permission" and "id" not in message:
+        raise AcpError("Missing ACP permission identity")
+    if "id" not in message and not isinstance(params, dict):
+        raise AcpError("Invalid ACP notification")
+    if method == "session/update":
+        update = params.get("update") if isinstance(params, dict) else None
+        if ("id" in message or not isinstance(update, dict) or not isinstance(params.get("sessionId"), str)
+                or not isinstance(update.get("sessionUpdate"), str)):
+            raise AcpError("Invalid ACP update")
+        if update["sessionUpdate"] in ("tool_call", "tool_call_update"):
+            return
+    if size > _STDIO_LIMIT:
+        raise asyncio.LimitOverrunError("ACP control or update too large", size)
 
 
 class AcpSessionError(AcpError):
@@ -383,6 +469,7 @@ class AcpProfile:
         self._next_id = 0
         self._pending = {}
         self._pending_sessions = {}
+        self._started_prompts: dict[asyncio.Future, str] = {}
         self._late_prompts = {}
         self.listeners = {}
         self.sessions = set()
@@ -729,7 +816,7 @@ class AcpProfile:
                     cwd=str(self.home), env=env,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, start_new_session=True,
-                    limit=1024 * 1024,
+                    limit=_STDIO_LIMIT,
                 )
                 self._reader = asyncio.create_task(self._read())
                 self._stderr = asyncio.create_task(self._drain_stderr())
@@ -903,6 +990,7 @@ class AcpProfile:
             nonlocal started
             started = True
             if prompt:
+                self._started_prompts[future] = sid
                 self._open_tools.pop(sid, None)
             if start_interval:
                 self._next_prompt_start = self.loop.time() + start_interval + random.uniform(0, start_interval / 3)
@@ -1018,6 +1106,7 @@ class AcpProfile:
                 self._open_tools.pop(sid, None)
             self._pending.pop(request_id, None)
             self._pending_sessions.pop(request_id, None)
+            self._started_prompts.pop(future, None)
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
@@ -1072,18 +1161,32 @@ class AcpProfile:
                 watchdog.reschedule(min(hard_deadline, self.loop.time() + self.prompt_idle_timeout))
 
     async def _read(self):
-        eof = False
+        noise = 0
+        phase, size = "read", 0
         try:
-            while line := await self.process.stdout.readline():
-                message = json.loads(line)
-                if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-                    raise AcpError("Invalid ACP envelope")
-                if "id" in message:
-                    rpc_id=message["id"]
-                    if isinstance(rpc_id,bool) or not isinstance(rpc_id,(str,int)) or len(str(rpc_id))>256:
-                        raise AcpError("Invalid ACP RPC identity")
+            frames = _stdout_frames(self.process.stdout)
+            while True:
+                phase, size = "read", 0
+                line = await anext(frames)
+                size = len(line)
+                phase = "noise"
+                if _stdout_noise(line):
+                    noise += 1
+                    if noise > 8:
+                        raise AcpError("Excessive ACP stdout diagnostics")
+                    if noise == 1:
+                        logger.warning("ACP profile reader reason=stdout_noise phase=noise bytes=%d", size)
+                    continue
+                noise = 0
+                phase = "decode"
+                message = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_fields,
+                                     parse_constant=_invalid_constant)
+                del line
+                phase = "envelope"
+                _validate_envelope(message, size)
+                phase = "dispatch"
                 if "method" in message:
-                    method, params = message["method"], message.get("params") or {}
+                    method, params = message["method"], message.get("params", {})
                     if isinstance(params, dict) and method.startswith("session/"):
                         self._note_prompt_activity(params.get("sessionId"), method, params)
                     if "id" in message:
@@ -1136,7 +1239,7 @@ class AcpProfile:
                             callback(update)
                 else:
                     late = self._late_prompts.get(message.get("id"))
-                    if late is not None and ("error" in message or isinstance(message.get("result"), dict)):
+                    if late is not None:
                         self._late_prompts.pop(message.get("id"))
                         if "error" in message:
                             from app import backend_antigravity as backend
@@ -1190,6 +1293,9 @@ class AcpProfile:
                         else:
                             raw_err = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
                             code = error.get("code") if isinstance(error, dict) else None
+                            # The mux and cancellation diagnostics may print this value.
+                            if type(code) is not int or not -(2**31) <= code < 2**31:
+                                code = None
                             req_sid = self._pending_sessions.get(message.get("id"))
                             req_model = (
                                 (self.model_states.get(req_sid) or {}).get("current")
@@ -1223,24 +1329,32 @@ class AcpProfile:
                         if banned:
                             await self.close("ACP confirmed account-disabled/Terms-of-Service refusal")
                             return
-                    elif isinstance(message.get("result"), dict):
-                        future.set_result(message["result"])
                     else:
-                        raise AcpError("Invalid ACP response")
-            eof = True
-            raise AcpError("ACP daemon EOF; operator recovery required")
+                        future.set_result(message["result"])
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            reason = "stream_invalid"
+            length_field = "bytes"
+            if isinstance(exc, asyncio.IncompleteReadError) and phase == "read":
+                size = len(exc.partial)
+                if size:
+                    phase = "truncated"
+                else:
+                    reason = "transport_eof"
+            elif isinstance(exc, asyncio.LimitOverrunError):
+                if phase == "read":
+                    size = exc.consumed
+                    length_field = "bytes_at_least"
+                phase = "bounds"
             pending_sids = sorted({_sid_hash(s) for s in self._pending_sessions.values()})
             logger.warning(
-                "ACP profile reader exit reason=%s err=%s gen=%s sid_hash=%s",
-                "transport_eof" if eof else "stream_invalid",
-                type(exc).__name__,
+                "ACP profile reader exit reason=%s err=%s phase=%s %s=%d gen=%s sid_hash=%s",
+                reason, type(exc).__name__, phase, length_field, size,
                 self.transport_generation[:12],
                 ",".join(pending_sids) or "none",
             )
-            await self.close("ACP stream ended/invalid; operator recovery required")
+            await self.close("ACP stream ended/invalid; operator recovery required", stream_reason=reason)
 
     async def _relay_fs(self, relay, message):
         try:
@@ -1352,15 +1466,17 @@ class AcpProfile:
         while await self.process.stderr.read(4096):
             pass
 
-    async def close(self, reason):
+    async def close(self, reason, *, stream_reason=None):
         if not self.failure:
             self.failure = reason
+            if stream_reason:
+                # Account before waking waiters. Setup, queued writes and terminal
+                # replies still awaiting their caller are not uncertain prompts.
+                for future, sid in self._started_prompts.items():
+                    if not future.done():
+                        self.quarantine_session(sid)
             pending_sids = sorted({_sid_hash(s) for s in self._pending_sessions.values()})
-            close_reason = (
-                "transport_eof"
-                if ("EOF" in str(reason) or "stream ended" in str(reason))
-                else "close"
-            )
+            close_reason = stream_reason or ("transport_eof" if "EOF" in str(reason) else "close")
             logger.warning(
                 "ACP profile close reason=%s detail=%s gen=%s sid_hash=%s uncertain_count=%d",
                 close_reason, reason, self.transport_generation[:12],
@@ -1376,7 +1492,9 @@ class AcpProfile:
         self.mux_idle_tasks.clear()
         for future in list(self._pending.values()):
             if not future.done():
-                future.set_exception(AcpError(self.failure))
+                error = AcpError(self.failure)
+                error.stream_reason = stream_reason
+                future.set_exception(error)
         if self._cleanup_task is None:
             self._cleanup_task = asyncio.create_task(self._cleanup())
         await asyncio.shield(self._cleanup_task)

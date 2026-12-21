@@ -24,6 +24,11 @@
   cooldown. Try manual compaction if feasible, or start a fresh context. Send
   media in smaller batches (V-1637).
 
+- **Fixed** shared ACP sessions disconnecting on large tool diffs, large
+  responses and short diagnostic lines. Incomplete frames now fail closed,
+  and diagnostics distinguish invalid input from EOF and count unresolved
+  prompts without replaying them (V-1668).
+
 - **Fixed** worker creation on nested source branches with a tracked knowledge
   base and no personal memory layout. Definite layout conflicts on the selected
   branch now return HTTP 409 before task or worktree allocation (V-1636).
