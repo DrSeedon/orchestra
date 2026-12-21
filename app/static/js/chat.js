@@ -263,8 +263,12 @@ function _updatePendingSendBubble(item) {
                 thumb.className = 'chat-pending-thumb';
                 thumb.dataset.uploadId = att.id;
                 const img = document.createElement('img');
-                img.src = att.objectUrl || att.url;
+                img.src = _imageCardUrl(att.url || att.objectUrl);
                 img.alt = att.filename;
+                if (att.url) {
+                    img.style.cursor = 'pointer';
+                    img.addEventListener('click', () => _openAttachmentImage(att.url, att.path, img));
+                }
                 thumb.appendChild(img);
                 if (att.status !== 'uploaded') {
                     const st = document.createElement('span');
@@ -1844,7 +1848,7 @@ function _showUploadingChip(file, filename = file.name || 'file') {
         img.alt = cardFilename;
         img.title = cardFilename;
         img.addEventListener('click', () => {
-            if (wrap.dataset.filePath) openFilePreview(wrap.dataset.filePath);
+            if (wrap.dataset.fileUrl) _openAttachmentImage(wrap.dataset.fileUrl, wrap.dataset.filePath, img);
         });
         wrap.appendChild(img);
         preview = img;
@@ -2026,7 +2030,7 @@ function _showUploadingChip(file, filename = file.name || 'file') {
         wrap.dataset.uploadStatus = 'uploaded';
         download.href = url;
         download.download = cardFilename;
-        if (preview) preview.src = url;
+        if (preview) preview.src = _imageCardUrl(url);
         wrap.classList.remove('is-uploading', 'is-waiting-network', 'is-error');
         wrap.classList.add('is-uploaded');
         progress.value = 100;
@@ -2087,23 +2091,36 @@ function _updateUploadScrollHint(container) {
     );
 }
 
+function _openAttachmentImage(url, filePath, img) {
+    const route = _localImageRoute(url);
+    if (route) {
+        openFilePreview(filePath || _localMediaPath(route), {imageSrc: url, sourceEl: img});
+    } else if (filePath && !/^(?:data|blob):/i.test(url)) {
+        openFilePreview(filePath, {sourceEl: img});
+    } else {
+        openImageLightbox(url, {sourceEl: img});
+    }
+}
+
 function showImagePreview(url, filePath) {
     const container = _pastePreviewContainer();
     const wrap = document.createElement('div');
     wrap.className = 'relative';
     wrap.dataset.url = url;
     wrap.dataset.filePath = filePath || url;
-    const isImage = /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(filePath || url);
+    const route = _localImageRoute(url);
+    const isImage = /^data:image\/|^blob:/i.test(url)
+        || _FILE_PREVIEW_IMAGE_RE.test(route ? _localMediaPath(route) : (filePath || url).split(/[?#]/)[0]);
     if (isImage) {
         const img = document.createElement('img');
-        img.src = url;
         img.className = 'paste-preview-image rounded border border-slate-700';
         img.width = 64;
         img.height = 64;
         img.alt = (filePath || url).split('/').pop() || T('Image preview');
         img.loading = 'lazy';
         img.style.cursor = 'pointer';
-        img.addEventListener('click', () => openFilePreview(filePath || url));
+        img.addEventListener('click', () => _openAttachmentImage(url, filePath, img));
+        img.src = _imageCardUrl(url);
         wrap.appendChild(img);
     } else {
         const name = (filePath || url).split('/').pop();
@@ -2213,16 +2230,18 @@ function _renderNativeVoiceBadges(container, items) {
 }
 
 function renderImages(el, content) {
-    const re = /(\/\S+\.(png|jpe?g|gif|webp|svg|mp4|webm|mov))/gi;
-    const matches = content.match(re);
-    if (!matches) return;
+    const re = /(?:^|[\s:=\[("'`])(?:file:\/\/)?(\/(?!\/)[^\s<>"'`]+?\.(?:png|jpe?g|gif|webp|bmp|ico|svg|mp4|webm|mov|m4v))(?=$|[\s<>"'`,.;:!?)}\]])/gi;
+    const mediaUrl = (path) => path.startsWith('/uploads/') ? path : _sendFileRawUrl(path);
+    const inlineImages = new Set(
+        [...el.querySelectorAll('img[src]')].map(img => _fullQualityMediaUrl(img.getAttribute('src'))),
+    );
+    const matches = Array.from(content.matchAll(re), match => match[1])
+        .filter(path => !inlineImages.has(mediaUrl(path)));
+    if (!matches.length) return;
 
-    const imageUrl = (path, preview = false) =>
-        `/api/files/raw?path=${encodeURIComponent(path)}${preview ? '&preview=640' : ''}`;
-    const mediaUrl = (path, preview = false) => imageUrl(path, preview && !isVideoMedia(path));
     const makeImage = (path, className = '', openOnClick = true) => {
         const previewClass = isVideoMedia(path) && className === 'chat-inline-image' ? 'chat-inline-video' : className;
-        const media = createMediaPreview(mediaUrl(path, true), {className: previewClass, alt: path.split('/').pop() || '', openOnClick});
+        const media = createMediaPreview(mediaUrl(path), {className: previewClass, alt: path.split('/').pop() || '', openOnClick});
         media.fetchPriority = 'low';
         return media;
     };
@@ -3762,12 +3781,12 @@ function _completeImageGenerationTool(host, data) {
     }
     host.querySelectorAll('.codex-tool-image, .codex-image-prompt').forEach(el => el.remove());
     if (projected.saved_path) {
-        const img = document.createElement('img');
-        img.src = `/api/files/raw?path=${encodeURIComponent(projected.saved_path)}&t=${Date.now()}`;
-        img.loading = 'lazy';
-        img.className = 'codex-tool-image';
-        img.dataset.lightbox = '1';
-        img.addEventListener('click', () => openImageLightbox(img.src, { sourceEl: img }));
+        const raw = _sendFileRawUrl(projected.saved_path);
+        const img = createMediaPreview(`${raw}&t=${Date.now()}`, {
+            className: 'codex-tool-image',
+            alt: _sendFileName(projected.saved_path),
+            fullSrc: raw,
+        });
         host.appendChild(img);
     }
     if (projected.revised_prompt) {
@@ -5959,8 +5978,7 @@ function _renderFullToolCall(content, payload, div) {
             const data = JSON.parse(body);
             const path = data.file_path || '';
             header.textContent = `🖼 ${T('Viewing')} ${(path.split('/').pop() || T('image'))}`;
-            const mediaUrl = `/api/files/raw?path=${encodeURIComponent(path)}${isVideoMedia(path) ? '' : '&preview=640'}`;
-            const media = createMediaPreview(mediaUrl, {
+            const media = createMediaPreview(_sendFileRawUrl(path), {
                 className: 'codex-tool-image', alt: path.split('/').pop() || T('Viewed image'),
             });
             media.addEventListener('error', () => {
@@ -6477,10 +6495,8 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
             const fp = lastTool.dataset.filePath;
             if (!hasError && fp) {
                 // Media preview above the buttons opens in the lightbox.
-                if (/\.(png|jpe?g|gif|webp|svg|mp4|webm|mov)$/i.test(fp) && !lastTool.querySelector('.sf-thumb')) {
-                    const rawUrl = `/api/files/raw?path=${encodeURIComponent(fp)}`;
-                    const previewUrl = isVideoMedia(fp) ? rawUrl : `${rawUrl}&preview=640`;
-                    const media = createMediaPreview(previewUrl, {
+                if ((_FILE_PREVIEW_IMAGE_RE.test(fp) || _isFilePreviewVideoPath(fp)) && !lastTool.querySelector('.sf-thumb')) {
+                    const media = createMediaPreview(_sendFileRawUrl(fp), {
                         className: 'sf-thumb', alt: fp.split('/').pop() || '',
                         style: 'display:block;margin-top:6px;max-height:200px;max-width:100%;border-radius:8px;cursor:pointer;border:1px solid rgba(99,102,241,0.2)',
                     });
@@ -7206,10 +7222,8 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                     addTimestamp(lastTool, ts);
                     return;
                 }
-                if (/\.(png|jpe?g|gif|webp|svg|mp4|webm|mov)$/i.test(readPath)) {
-                    const rawUrl = `/api/files/raw?path=${encodeURIComponent(readPath)}`;
-                    const mediaUrl = isVideoMedia(readPath) ? rawUrl : `${rawUrl}&preview=640`;
-                    const media = createMediaPreview(mediaUrl, {
+                if (_FILE_PREVIEW_IMAGE_RE.test(readPath) || _isFilePreviewVideoPath(readPath)) {
+                    const media = createMediaPreview(_sendFileRawUrl(readPath), {
                         style: 'max-height:200px;max-width:100%;border-radius:8px;cursor:pointer;margin-top:6px;display:block',
                     });
                     readContainer.appendChild(media);

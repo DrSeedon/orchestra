@@ -206,9 +206,7 @@ async function _restoreToolResultImage(img, payload) {
 
 async function _loadToolResultImage(img, origPath, inlineSrc, payload) {
     if (origPath) {
-        const preview = /\.(png|jpe?g|gif|bmp|webp)$/i.test(origPath) ? '&preview=640' : '';
-        const rawSrc = `/api/files/raw?path=${encodeURIComponent(origPath)}${preview}`;
-        if (await _loadImageSrc(img, rawSrc)) return true;
+        if (await _loadImageSrc(img, _imageCardUrl(_sendFileRawUrl(origPath)))) return true;
     }
     if (await _loadImageSrc(img, inlineSrc)) return true;
     return _restoreToolResultImage(img, payload);
@@ -220,8 +218,8 @@ function _sendFileName(path) {
     return String(path || '').split('/').pop() || '?';
 }
 
-function _sendFileRawUrl(path, download = false, preview = false) {
-    return `/api/files/raw?path=${encodeURIComponent(path)}${download ? '&download=1' : preview ? '&preview=640' : ''}`;
+function _sendFileRawUrl(path, download = false) {
+    return `/api/files/raw?path=${encodeURIComponent(path)}${download ? '&download=1' : ''}`;
 }
 
 // Форматы, которые браузер ОТКРЫВАЕТ, а не предлагает сохранить. Картинки сюда не входят:
@@ -242,10 +240,10 @@ function _isSendFilePreviewable(filePath) {
     return _SEND_FILE_SPECIAL_TEXT_NAME.test(_sendFileName(p));
 }
 
-function _openSendFilePreview(filePath) {
+function _openSendFilePreview(filePath, sourceEl) {
     if (!filePath) return;
     if (typeof openFilePreview === 'function') {
-        openFilePreview(filePath);
+        openFilePreview(filePath, {sourceEl});
     } else {
         _openSendFile(filePath);
     }
@@ -264,7 +262,7 @@ function _createSendFileNameEl(filePath) {
             if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
-            _openSendFilePreview(filePath);
+            _openSendFilePreview(filePath, link.closest('.sf-file-item')?.querySelector('img.sf-thumb'));
         });
         return link;
     }
@@ -323,13 +321,11 @@ function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
         row.style.cssText = 'display:flex;align-items:flex-start;gap:7px;flex-wrap:wrap;padding:3px 0';
         if (index >= SEND_FILES_VISIBLE_LIMIT) row.style.display = 'none';
 
-        if (downloads && /\.(png|jpe?g|gif|webp|svg|mp4|webm|mov)$/i.test(path)) {
+        if (downloads && (_FILE_PREVIEW_IMAGE_RE.test(path) || _isFilePreviewVideoPath(path))) {
             const rawUrl = _sendFileRawUrl(path);
-            const previewUrl = isVideoMedia(path) ? rawUrl : _sendFileRawUrl(path, false, true);
-            const media = createMediaPreview(previewUrl, {
+            const media = createMediaPreview(rawUrl, {
                 className: 'sf-thumb', alt: _sendFileName(path),
                 style: 'display:block;width:44px;height:44px;object-fit:cover;border-radius:6px;cursor:pointer;border:1px solid rgba(99,102,241,0.2)',
-                fullSrc: rawUrl,
             });
             media.onerror = () => media.remove();
             row.appendChild(media);
@@ -2666,18 +2662,132 @@ function isVideoMedia(src) {
     }
 }
 
-function _fullQualityMediaUrl(src) {
-    if (typeof src !== 'string' || !src) return src;
-    if (/^(?:data|blob):/i.test(src)) return src;
+function _localImageRoute(src) {
+    if (typeof src !== 'string' || !src) return null;
     try {
         const url = new URL(src, window.location.href);
-        if (url.origin !== window.location.origin) return src;
-        if (url.pathname !== '/api/files/raw' || !url.searchParams.has('preview')) return src;
-        url.searchParams.delete('preview');
-        return `${url.pathname}${url.search}${url.hash}`;
+        if (url.origin !== window.location.origin || !/^https?:$/.test(url.protocol)) return null;
+        if (url.pathname === '/api/files/raw' || url.pathname.startsWith('/uploads/')) return url;
     } catch {
-        return src;
+        // The native image loader owns invalid and non-local URLs.
     }
+    return null;
+}
+
+function _localMediaPath(url) {
+    if (url.pathname === '/api/files/raw') return url.searchParams.get('path') || '';
+    const path = url.pathname.slice('/uploads/'.length);
+    try { return decodeURIComponent(path); } catch { return path; }
+}
+
+function _mediaRouteHref(url) {
+    return `${url.pathname}${url.search}${url.hash}`;
+}
+
+function _fullQualityMediaUrl(src) {
+    const url = _localImageRoute(src);
+    if (!url?.searchParams.has('preview')) return src;
+    url.searchParams.delete('preview');
+    return _mediaRouteHref(url);
+}
+
+function _imageCardUrl(src) {
+    const url = _localImageRoute(src);
+    if (!url || url.searchParams.has('download')) return src;
+    if (!/\.(png|jpe?g|gif|bmp|webp)$/i.test(_localMediaPath(url))) return src;
+    url.searchParams.set('preview', '640');
+    return _mediaRouteHref(url);
+}
+
+function _imageScreenUrl(src) {
+    const url = _localImageRoute(src);
+    if (!url || url.searchParams.has('download')) return '';
+    if (!/\.(png|jpe?g|bmp|webp)$/i.test(_localMediaPath(url))) return '';
+    url.searchParams.set('preview', '2560');
+    return _mediaRouteHref(url);
+}
+
+function _imageOriginalDownloadUrl(src) {
+    const url = _localImageRoute(src);
+    if (!url || url.pathname !== '/api/files/raw') return src;
+    url.searchParams.set('download', '1');
+    return _mediaRouteHref(url);
+}
+
+function _loadedImagePlaceholder(sourceEl) {
+    if (!sourceEl?.naturalWidth || !sourceEl.naturalHeight) return null;
+    const scale = Math.min(1, 640 / Math.max(sourceEl.naturalWidth, sourceEl.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.className = 'image-preview-placeholder';
+    canvas.setAttribute('aria-hidden', 'true');
+    canvas.width = Math.max(1, Math.round(sourceEl.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(sourceEl.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    try {
+        ctx.drawImage(sourceEl, 0, 0, canvas.width, canvas.height);
+    } catch {
+        return null;
+    }
+    return canvas;
+}
+
+function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
+    const screen = _imageScreenUrl(src);
+    const placeholder = _loadedImagePlaceholder(sourceEl);
+    const events = new AbortController();
+    const {signal} = events;
+    let originalSrc = src;
+    try { originalSrc = new URL(src, window.location.href).href; } catch {}
+    let screenBlobUrl = '';
+    let expectedSrc = originalSrc;
+    if (placeholder) {
+        img.before(placeholder);
+        img.dataset.previewPending = 'true';
+    }
+
+    img.addEventListener('load', () => {
+        if (img.currentSrc !== expectedSrc) return;
+        placeholder?.remove();
+        delete img.dataset.previewPending;
+        onLoad?.();
+    }, {signal});
+    const showOriginal = () => {
+        expectedSrc = originalSrc;
+        img.removeAttribute('srcset');
+    };
+    img.addEventListener('error', () => {
+        if (img.currentSrc !== expectedSrc) return;
+        if (screenBlobUrl && expectedSrc === screenBlobUrl) showOriginal();
+        else onError?.();
+    }, {signal});
+
+    if (screen) {
+        // Select an inert candidate while fetch revalidates the screen image.
+        // Setting srcset first prevents speculative requests for the original.
+        img.srcset = 'data:, 1x';
+        fetch(screen, {cache: 'no-cache', mode: 'same-origin', signal})
+            .then(response => {
+                if (!response.ok) throw new Error('Image preview unavailable');
+                return response.blob();
+            })
+            .then(blob => {
+                if (signal.aborted) return;
+                screenBlobUrl = URL.createObjectURL(blob);
+                expectedSrc = screenBlobUrl;
+                img.srcset = `${screenBlobUrl} 1x`;
+            })
+            .catch(() => { if (!signal.aborted) showOriginal(); });
+    }
+    img.src = src;
+    return () => {
+        events.abort();
+        placeholder?.remove();
+        delete img.dataset.previewPending;
+        img.removeAttribute('src');
+        img.removeAttribute('srcset');
+        if (screenBlobUrl) URL.revokeObjectURL(screenBlobUrl);
+    };
 }
 
 const _videoPreviewResume = (() => {
@@ -2835,7 +2945,6 @@ function _releaseVideoPreview(video) {
 function createMediaPreview(src, {className = '', alt = '', style = '', openOnClick = true, fullSrc = ''} = {}) {
     const video = isVideoMedia(src);
     const media = document.createElement(video ? 'video' : 'img');
-    media.src = src;
     media.className = className;
     if (video) {
         media.muted = true;
@@ -2860,6 +2969,7 @@ function createMediaPreview(src, {className = '', alt = '', style = '', openOnCl
             media.addEventListener('click', () => openImageLightbox(targetSrc));
         }
     }
+    media.src = video ? src : _imageCardUrl(src);
     return media;
 }
 
@@ -2881,17 +2991,18 @@ function openImageLightbox(src, opts = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'img-lightbox';
     const video = isVideoMedia(fullSrc);
-    const media = document.createElement(video ? 'video' : 'img');
     const closeBtn = _mobileCloseButton();
+    let media = null;
+    let hud = null;
     let zoomCtrl = null;
-    let galleryItems = [fullSrc];
+    let releaseImage = null;
+    let galleryItems = [];
     let currentIndex = 0;
     let prevBtn = null;
     let nextBtn = null;
-    let counterEl = null;
-    let openLinkEl = null;
 
     if (video) {
+        media = document.createElement('video');
         media.style.cssText = 'max-width:92vw;max-height:92vh;width:auto;height:auto;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.6);object-fit:contain';
         _prepareVideoPreview(media, fullSrc);
         overlay.append(media, closeBtn);
@@ -2899,22 +3010,7 @@ function openImageLightbox(src, opts = {}) {
         const resolved = _resolveLightboxGallery(fullSrc, opts);
         galleryItems = resolved.items;
         currentIndex = resolved.index;
-        const activeSrc = galleryItems[currentIndex] || fullSrc;
-        media.src = activeSrc;
-        media.style.cssText = 'max-width:92vw;max-height:92vh;width:auto;height:auto;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.6);object-fit:contain';
-        media.decoding = 'async';
-        zoomCtrl = attachImageZoomPan(overlay, media, { keyboard: true });
-        const hud = zoomCtrl.createControls({ variant: 'hud', openHref: activeSrc });
-        openLinkEl = hud.querySelector('.img-zoom-open');
-
         if (galleryItems.length > 1) {
-            counterEl = document.createElement('span');
-            counterEl.className = 'img-lightbox-counter';
-            const sep = document.createElement('span');
-            sep.className = 'img-zoom-sep';
-            sep.setAttribute('aria-hidden', 'true');
-            hud.prepend(counterEl, sep);
-
             prevBtn = document.createElement('button');
             prevBtn.type = 'button';
             prevBtn.className = 'img-lightbox-nav img-lightbox-prev';
@@ -2929,29 +3025,52 @@ function openImageLightbox(src, opts = {}) {
             nextBtn.setAttribute('aria-label', T('Next image'));
             nextBtn.title = T('Next image');
 
-            overlay.append(prevBtn, media, nextBtn, hud, closeBtn);
-        } else {
-            overlay.append(media, hud, closeBtn);
+            overlay.append(prevBtn, nextBtn);
         }
+        overlay.append(closeBtn);
     }
 
     const syncGallery = () => {
-        if (galleryItems.length <= 1) return;
-        const nextSrc = _fullQualityMediaUrl(galleryItems[currentIndex]);
-        if (media.getAttribute('src') !== nextSrc) {
-            media.src = nextSrc;
+        const {src: activeSrc, sourceEl} = galleryItems[currentIndex];
+        releaseImage?.();
+        zoomCtrl?.destroy();
+        media?.remove();
+        hud?.remove();
+        media = document.createElement('img');
+        media.style.cssText = 'max-width:92vw;max-height:92vh;width:auto;height:auto;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.6);object-fit:contain';
+        media.decoding = 'async';
+        media.alt = sourceEl?.alt || '';
+        zoomCtrl = attachImageZoomPan(overlay, media, { keyboard: true });
+        const local = _localImageRoute(activeSrc);
+        hud = zoomCtrl.createControls({
+            variant: 'hud',
+            openHref: activeSrc,
+            downloadHref: local ? _imageOriginalDownloadUrl(activeSrc) : '',
+        });
+        if (galleryItems.length > 1) {
+            const counter = document.createElement('span');
+            counter.className = 'img-lightbox-counter';
+            counter.textContent = `${currentIndex + 1} / ${galleryItems.length}`;
+            const sep = document.createElement('span');
+            sep.className = 'img-zoom-sep';
+            sep.setAttribute('aria-hidden', 'true');
+            hud.prepend(counter, sep);
         }
-        if (openLinkEl) openLinkEl.href = nextSrc;
-        if (counterEl) counterEl.textContent = `${currentIndex + 1} / ${galleryItems.length}`;
         if (prevBtn) prevBtn.disabled = currentIndex <= 0;
         if (nextBtn) nextBtn.disabled = currentIndex >= galleryItems.length - 1;
+        overlay.insertBefore(media, closeBtn);
+        overlay.insertBefore(hud, closeBtn);
+        const image = media;
+        releaseImage = _loadViewerImage(image, activeSrc, {
+            sourceEl,
+            onError: () => { image.alt = T('Image unavailable'); },
+        });
     };
 
     const goToIndex = (nextIdx) => {
         if (video || galleryItems.length <= 1) return;
         if (nextIdx < 0 || nextIdx >= galleryItems.length || nextIdx === currentIndex) return;
         currentIndex = nextIdx;
-        if (zoomCtrl) zoomCtrl.reset({ animate: false });
         syncGallery();
     };
 
@@ -2967,7 +3086,7 @@ function openImageLightbox(src, opts = {}) {
             goToIndex(currentIndex + 1);
         });
     }
-    syncGallery();
+    if (!video) syncGallery();
 
     document.body.appendChild(overlay);
     let closed = false;
@@ -2975,6 +3094,7 @@ function openImageLightbox(src, opts = {}) {
         if (closed) return;
         closed = true;
         _closeActiveLightbox = null;
+        releaseImage?.();
         if (zoomCtrl) zoomCtrl.destroy();
         if (video) _releaseVideoPreview(media);
         overlay.remove();
@@ -3012,20 +3132,23 @@ function openImageLightbox(src, opts = {}) {
 }
 
 function _resolveLightboxGallery(fullSrc, opts = {}) {
+    const sourceEl = opts?.sourceEl instanceof Element ? opts.sourceEl : null;
     if (opts && Array.isArray(opts.items) && opts.items.length > 0) {
-        const items = opts.items
+        const urls = opts.items
             .map((item) => _fullQualityMediaUrl(String(item || '')))
             .filter((u) => u && !isVideoMedia(u));
-        if (items.length > 0) {
-            let index = Number.isInteger(opts.index) ? opts.index : items.indexOf(fullSrc);
-            if (index < 0 || index >= items.length) index = 0;
+        if (urls.length > 0) {
+            let index = Number.isInteger(opts.index) ? opts.index : urls.indexOf(fullSrc);
+            if (index < 0 || index >= urls.length) index = 0;
+            const items = urls.map((src, i) => ({src, sourceEl: i === index ? sourceEl : null}));
             return { items, index };
         }
     }
-    const sourceEl = opts && opts.sourceEl instanceof Element ? opts.sourceEl : null;
     const chatRoot = sourceEl ? (sourceEl.closest('#chat') || sourceEl.closest('.chat-scroller')) : null;
     if (chatRoot) {
-        const nodes = Array.from(chatRoot.querySelectorAll('img[data-lightbox="1"], img[data-lightbox-src]'));
+        const nodes = Array.from(chatRoot.querySelectorAll(
+            'img[data-lightbox="1"], img[data-lightbox-src], img[data-markdown-image-preview="1"]',
+        ));
         const items = [];
         let index = -1;
         for (const el of nodes) {
@@ -3037,18 +3160,18 @@ function _resolveLightboxGallery(fullSrc, opts = {}) {
             if (!raw || isVideoMedia(raw)) continue;
             const normalized = _fullQualityMediaUrl(raw);
             if (el === sourceEl) index = items.length;
-            items.push(normalized);
+            items.push({src: normalized, sourceEl: el});
         }
         if (items.length > 0) {
-            if (index < 0) index = items.indexOf(fullSrc);
+            if (index < 0) index = items.findIndex(item => item.src === fullSrc);
             if (index < 0) {
-                items.push(fullSrc);
+                items.push({src: fullSrc, sourceEl});
                 index = items.length - 1;
             }
             return { items, index };
         }
     }
-    return { items: [fullSrc], index: 0 };
+    return { items: [{src: fullSrc, sourceEl}], index: 0 };
 }
 
 function attachImageZoomPan(viewportEl, imgEl, options = {}) {
@@ -3443,7 +3566,7 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
         _applyTransform(false);
     };
 
-    function createControls({ variant = 'hud', openHref = '' } = {}) {
+    function createControls({ variant = 'hud', openHref = '', downloadHref = '' } = {}) {
         const wrap = document.createElement('div');
         wrap.className = variant === 'inline' ? 'img-zoom-inline' : 'img-zoom-hud';
         wrap.setAttribute('role', 'toolbar');
@@ -3492,11 +3615,19 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
             openLink.href = openHref;
             openLink.target = '_blank';
             openLink.rel = 'noopener';
-            openLink.textContent = '↗';
+            openLink.textContent = downloadHref ? _t('Original') : '↗';
             openLink.title = _t('Open in new tab');
-            openLink.setAttribute('aria-label', _t('Open in new tab'));
+            if (!downloadHref) openLink.setAttribute('aria-label', _t('Open in new tab'));
             openLink.addEventListener('click', (e) => e.stopPropagation());
             wrap.append(sep, openLink);
+        }
+        if (downloadHref) {
+            const download = document.createElement('a');
+            download.className = 'img-zoom-btn img-zoom-download';
+            download.href = downloadHref;
+            download.download = '';
+            download.textContent = _t('⬇ Download');
+            wrap.appendChild(download);
         }
 
         controlSets.push({ outBtn, pctBtn, inBtn, resetBtn });
@@ -3622,6 +3753,7 @@ function _loadAmbientThemes() {
 
 const _FILE_PREVIEW_WIDE_RE = /\.(xlsx|xlsm|csv|tsv|pptx|docx|pdf|html?|ipynb|zip|aab|apk|whl|jar|epub)$/i;
 const _FILE_PREVIEW_RENDERER_RE = /\.(xlsx|xlsm|docx|pptx|zip|aab|apk|whl|jar|epub|pdf|mp4|webm|mov|m4v|ogg|oga|mp3|wav|m4a|opus|flac|png|jpe?g|webp|gif|bmp|ico|svg|html?|csv|tsv|ipynb|jsonl|ndjson)$/i;
+const _FILE_PREVIEW_IMAGE_RE = /\.(png|jpe?g|webp|gif|bmp|ico|svg)$/i;
 
 function _revokeFilePreviewBlobs() {
     if (!_filePreviewState.blobUrls.length) return;
@@ -3639,7 +3771,7 @@ function _runFilePreviewCleanups() {
     }
 }
 
-function _renderFallbackPreviewImage(contentEl, rawUrl, altText) {
+function _renderFallbackPreviewImage(contentEl, rawUrl, altText, sourceEl) {
     contentEl.className = 'flex-1 text-xs fp-container-rich';
     contentEl.style.cssText = 'overflow:hidden;display:flex;flex-direction:column;max-height:calc(86vh - 54px)';
     const shell = document.createElement('div');
@@ -3651,7 +3783,6 @@ function _renderFallbackPreviewImage(contentEl, rawUrl, altText) {
     const img = document.createElement('img');
     img.className = 'fp-preview-img';
     img.decoding = 'async';
-    img.src = rawUrl;
     img.alt = altText || '';
     stage.appendChild(img);
     const ctrl = attachImageZoomPan(stage, img, { keyboard: true });
@@ -3661,7 +3792,11 @@ function _renderFallbackPreviewImage(contentEl, rawUrl, altText) {
     bar.appendChild(actions);
     shell.append(bar, stage);
     contentEl.replaceChildren(shell);
-    _filePreviewState.cleanups.push(() => ctrl.destroy());
+    const release = _loadViewerImage(img, rawUrl, {
+        sourceEl,
+        onError: () => { img.alt = T('Image unavailable'); },
+    });
+    _filePreviewState.cleanups.push(release, () => ctrl.destroy());
 }
 
 function _loadFilePreviewRenderers() {
@@ -3783,9 +3918,9 @@ function _rewriteRelativeMarkdownImages(md, dir) {
         }
         if (fence) return line;
         return line.replace(/!\[([^\]]*)\]\(([^)\s]+)([^)]*)\)/g, (full, alt, href, tail) => {
-            if (/^(?:https?:|data:|file:|\/)/i.test(href)) return full;
+            if (/^(?:https?:|data:|blob:|file:|\/)/i.test(href)) return full;
             const resolved = _resolvePosixPath(dir, href);
-            return `![${alt}](/api/files/raw?path=${encodeURIComponent(resolved)}${tail})`;
+            return `![${alt}](${_imageCardUrl(_sendFileRawUrl(resolved))}${tail})`;
         });
     }).join('\n');
 }
@@ -3859,11 +3994,8 @@ function _renderMarkdownPreview(contentEl, rawMd, cleanPath) {
     contentEl.querySelectorAll('img').forEach((img) => {
         img.loading = 'lazy';
         img.style.cursor = 'pointer';
-        const src = img.getAttribute('src') || '';
-        const m = /[?&]path=([^&]+)/.exec(src);
-        if (m) {
-            try { img.dataset.previewPath = decodeURIComponent(m[1]); } catch {}
-        }
+        const route = _localImageRoute(img.getAttribute('src'));
+        if (route) img.dataset.previewPath = _localMediaPath(route);
     });
     contentEl.querySelectorAll('a[href]').forEach((a) => {
         if (a.classList.contains('file-ref-link')) return;
@@ -4016,8 +4148,13 @@ async function openFilePreview(path, opts = {}) {
     const ui = _ensureFilePreviewControls();
     if (!ui) return;
     const { modal, pathEl, linesBadge, contentEl, openBtn, dlBtn, copyBtn } = ui;
-    const { cleanPath, lineRange } = _splitFilePathAndLines(path, opts);
-    if (!cleanPath) return;
+    const {cleanPath: reference, lineRange} = _splitFilePathAndLines(path, opts);
+    if (!reference) return;
+    const directRoute = /^(?:\/uploads\/|https?:\/\/)/i.test(reference)
+        ? _localImageRoute(reference)
+        : null;
+    const directUpload = directRoute?.pathname.startsWith('/uploads/');
+    const cleanPath = directUpload ? `/uploads/${_localMediaPath(directRoute)}` : reference;
 
     _closeActiveLightbox?.();
     const reqSeq = ++_filePreviewState.reqSeq;
@@ -4060,7 +4197,11 @@ async function openFilePreview(path, opts = {}) {
     modal.classList.remove('hidden');
     modal.classList.add('flex');
 
-    const rawUrl = `/api/files/raw?path=${encodeURIComponent(cleanPath)}`;
+    const isImage = _FILE_PREVIEW_IMAGE_RE.test(cleanPath);
+    const imageSrc = opts.imageSrc || (directUpload ? reference : '');
+    const rawUrl = isImage && _localImageRoute(imageSrc)
+        ? _fullQualityMediaUrl(imageSrc)
+        : _sendFileRawUrl(cleanPath);
     const contentUrl = `/api/files/content?path=${encodeURIComponent(cleanPath)}`;
     const fileName = cleanPath.split('/').pop() || 'file';
     const ext = (fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.') + 1) : '').toLowerCase();
@@ -4069,6 +4210,7 @@ async function openFilePreview(path, opts = {}) {
     dlBtn.classList.remove('hidden');
     // Anything the browser renders natively gets "open in a new tab", not only HTML.
     openBtn.href = rawUrl;
+    openBtn.textContent = isImage ? T('Original') : T('🌐 Open');
     openBtn.classList.toggle('hidden', !(_SEND_FILE_OPENABLE.test(cleanPath) || _FILE_MEDIA_OPENABLE.test(cleanPath)));
 
     if (_FILE_PREVIEW_RENDERER_RE.test(cleanPath)) {
@@ -4102,6 +4244,12 @@ async function openFilePreview(path, opts = {}) {
                     },
                     prettyJsonText: (raw) => (typeof _prettyJsonText === 'function' ? _prettyJsonText(raw) : raw),
                     createVideo: _createFilePreviewVideo,
+                    loadImage: (img, handlers) => {
+                        _filePreviewState.cleanups.push(_loadViewerImage(img, rawUrl, {
+                            sourceEl: opts.sourceEl,
+                            ...handlers,
+                        }));
+                    },
                     T: (key) => (typeof T === 'function' ? T(key) : key),
                 });
                 if (handled) return;
@@ -4118,6 +4266,11 @@ async function openFilePreview(path, opts = {}) {
             }
             // Otherwise fall through gracefully to built-in fallback below.
         }
+    }
+
+    if (isImage) {
+        _renderFallbackPreviewImage(contentEl, rawUrl, fileName, opts.sourceEl);
+        return;
     }
 
     if (_isFilePreviewVideoPath(cleanPath)) {
@@ -4152,11 +4305,7 @@ async function openFilePreview(path, opts = {}) {
         if (reqSeq !== _filePreviewState.reqSeq) return;
         if (data.error) {
             const sizeStr = data.size ? ` (${(data.size / 1024).toFixed(1)} KB)` : '';
-            if (data.error === 'binary file' && /\.(png|jpg|jpeg|gif|webp|bmp|ico|svg)$/i.test(cleanPath)) {
-                _renderFallbackPreviewImage(contentEl, rawUrl, fileName);
-            } else {
-                contentEl.textContent = `⚠ ${data.error}${sizeStr}`;
-            }
+            contentEl.textContent = `⚠ ${data.error}${sizeStr}`;
         } else if (/\.(md|markdown)$/i.test(cleanPath)) {
             _filePreviewState.isMarkdown = true;
             _filePreviewState.rawContent = String(data.content ?? '');
@@ -4167,8 +4316,6 @@ async function openFilePreview(path, opts = {}) {
             } else {
                 _renderMarkdownPreview(contentEl, _filePreviewState.rawContent, cleanPath);
             }
-        } else if (/\.svg$/i.test(cleanPath)) {
-            _renderFallbackPreviewImage(contentEl, rawUrl, fileName);
         } else {
             const LANG_MAP = {
                 py:'python',js:'javascript',mjs:'javascript',cjs:'javascript',
@@ -4265,13 +4412,23 @@ function initFilePreviewModal() {
         openFilePreview(filePath, { lines: link.dataset.fileLines || '' });
     });
 
+    document.addEventListener('click', (e) => {
+        const img = e.target?.closest?.('#chat img[data-markdown-image-preview="1"]');
+        if (!img || img.closest('a')) return;
+        const src = img.getAttribute('src');
+        const route = _localImageRoute(src);
+        if (route && _FILE_PREVIEW_IMAGE_RE.test(_localMediaPath(route))) {
+            openImageLightbox(src, {sourceEl: img});
+        }
+    });
+
     // Handle relative file links and inline preview images inside #file-preview-content.
     contentEl?.addEventListener('click', (e) => {
         const img = e.target?.closest?.('img[data-preview-path]');
         if (img && !e.target.closest('a')) {
             e.preventDefault();
             e.stopPropagation();
-            openFilePreview(img.dataset.previewPath);
+            openFilePreview(img.dataset.previewPath, { imageSrc: img.getAttribute('src'), sourceEl: img });
             return;
         }
         const a = e.target?.closest?.('a[href]');

@@ -1418,6 +1418,23 @@ select { appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmln
     -webkit-user-drag: none;
     will-change: transform;
 }
+img[data-markdown-image-preview="1"] { cursor: zoom-in; }
+.image-preview-placeholder {
+    display: block;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    pointer-events: none;
+}
+.img-lightbox .image-preview-placeholder {
+    max-width: 92vw;
+    max-height: 92vh;
+    border-radius: 8px;
+}
+img[data-preview-pending="true"] {
+    position: absolute;
+    visibility: hidden;
+}
 .img-lightbox[data-zoomed="true"],
 .img-lightbox img[data-zoomed="true"] {
     cursor: grab;
@@ -3718,6 +3735,11 @@ ol.fp-docx-list { list-style: decimal; }
     -webkit-user-drag: none;
     will-change: transform;
 }
+.fp-img-stage .image-preview-placeholder {
+    max-width: 100%;
+    max-height: calc(86vh - 125px);
+    border-radius: 6px;
+}
 .fp-preview-img.fp-preview-img-zoomed,
 .fp-preview-img[data-zoomed="true"] {
     cursor: grab;
@@ -4307,6 +4329,9 @@ a.sf-file-name-link:focus-visible {
     .img-lightbox .img-zoom-hud {
         bottom: max(10px, env(safe-area-inset-bottom));
         padding: 3px 5px;
+        width: max-content;
+        flex-wrap: wrap;
+        justify-content: center;
     }
     .img-lightbox .img-zoom-hud .img-zoom-btn {
         height: 30px;
@@ -4319,7 +4344,7 @@ a.sf-file-name-link:focus-visible {
     }
     .img-lightbox-prev { left: max(8px, env(safe-area-inset-left)); }
     .img-lightbox-next { right: max(8px, env(safe-area-inset-right)); }
-    .img-lightbox :is(img, video) { max-height: 92dvh !important; }
+    .img-lightbox :is(img, video, .image-preview-placeholder) { max-height: 92dvh !important; }
     #file-preview-modal > .file-preview-card, #file-preview-modal > .file-preview-card.fp-card-wide {
         width: calc(100vw - 12px); max-width: 100vw; max-height: 92dvh;
     }

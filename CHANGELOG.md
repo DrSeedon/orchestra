@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Changed** image previews in chat and the file viewer to load screen-sized
+  images. The viewer displays a loaded thumbnail while the screen image loads
+  and offers Original and Download actions for the untouched file (V-1672).
+
 - **Fixed** chat Markdown tables splitting progress bars, badges and literal
   inline markers at pipes inside their labels (V-1666).
 

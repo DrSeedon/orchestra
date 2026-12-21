@@ -283,6 +283,8 @@
     'Click to preview': 'Нажмите для просмотра',
     'File inside archive is too large for inline preview ({size})': 'Файл внутри архива слишком большой для просмотра ({size})',
     'Download file': 'Скачать файл',
+    'Original': 'Оригинал',
+    'Toggle the displayed image between fit and actual size': 'Переключить между вписыванием и фактическим размером превью',
     'Drawing': 'Рисует',
     'Error': 'Ошибка',
     'Error: {message}': 'Ошибка: {message}',

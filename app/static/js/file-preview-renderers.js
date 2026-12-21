@@ -1898,8 +1898,6 @@
     }
 
     async function _renderImage(ctx) {
-        const primarySrc = ctx.rawUrl;
-
         ctx.contentEl.className = 'flex-1 text-xs fp-container-rich';
         ctx.contentEl.style.cssText = 'overflow:hidden;display:flex;flex-direction:column;max-height:calc(86vh - 54px)';
 
@@ -1920,6 +1918,7 @@
         zoomHint.type = 'button';
         zoomHint.className = 'fp-header-btn fp-zoom-toggle';
         zoomHint.textContent = _t(ctx, 'Fit');
+        zoomHint.title = _t(ctx, 'Toggle the displayed image between fit and actual size');
         zoomHint.setAttribute('aria-pressed', 'false');
 
         const stage = document.createElement('div');
@@ -1928,7 +1927,6 @@
         const img = document.createElement('img');
         img.className = 'fp-preview-img';
         img.decoding = 'async';
-        img.src = primarySrc;
         img.alt = _baseName(ctx.path);
 
         function _syncZoomClass(isZoomed) {
@@ -1990,18 +1988,25 @@
 
         bar.append(dimBadge, actions);
 
-        img.addEventListener('load', () => {
+        const onLoad = () => {
             if (img.naturalWidth && img.naturalHeight) {
                 dimBadge.textContent = `${img.naturalWidth} × ${img.naturalHeight} px · ${ctx.ext.toUpperCase()}`;
             }
-        });
-        img.addEventListener('error', () => {
+        };
+        const onError = () => {
             dimBadge.textContent = `${ctx.ext.toUpperCase()} · ${_t(ctx, 'Failed to load')}`;
-        });
+        };
 
         stage.appendChild(img);
         shell.append(bar, stage);
         ctx.contentEl.replaceChildren(shell);
+        if (ctx.loadImage) {
+            ctx.loadImage(img, {onLoad, onError});
+        } else {
+            img.addEventListener('load', onLoad);
+            img.addEventListener('error', onError);
+            img.src = ctx.rawUrl;
+        }
     }
 
     async function _renderSvg(ctx) {

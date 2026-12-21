@@ -359,7 +359,16 @@ const _SAFE_IMG_SRC_RE = /^(?:\/(?:uploads|charts|api|static)\/|data:image\/(?:p
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     if (node.tagName === 'IMG' && node.hasAttribute('src')) {
         const src = (node.getAttribute('src') || '').trim();
-        if (!_SAFE_IMG_SRC_RE.test(src)) node.removeAttribute('src');
+        if (!_SAFE_IMG_SRC_RE.test(src)) {
+            node.removeAttribute('src');
+        } else if (typeof _localImageRoute === 'function') {
+            const route = _localImageRoute(src);
+            if (route && _FILE_PREVIEW_IMAGE_RE.test(_localMediaPath(route))) {
+                node.setAttribute('src', _imageCardUrl(src));
+                node.setAttribute('loading', 'lazy');
+                node.setAttribute('data-markdown-image-preview', '1');
+            }
+        }
     }
 });
 
