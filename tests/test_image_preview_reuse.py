@@ -18,7 +18,7 @@ const source = fs.readFileSync(process.argv[2], 'utf8');
 const origin = 'https://viewer.example.test';
 const raw = '/api/files/raw?path=%2Fa.png';
 const upload = '/uploads/b.webp';
-const inert = 'data:, 1x';
+const inert = 'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%220%22%20height=%220%22/%3E 1x';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 class Image extends EventTarget {

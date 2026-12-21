@@ -2815,7 +2815,7 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
     if (screen) {
         // Select an inert candidate while fetch revalidates the screen image.
         // Setting srcset first prevents speculative requests for the original.
-        img.srcset = 'data:, 1x';
+        img.srcset = 'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%220%22%20height=%220%22/%3E 1x';
         if (_viewerImageCache?.expires <= Date.now()) _clearViewerImageCache();
         const cached = _viewerImageCache?.screen === screen ? _viewerImageCache : null;
         const canStore = response => !response.redirected
