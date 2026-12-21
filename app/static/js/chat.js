@@ -2231,12 +2231,14 @@ function _renderNativeVoiceBadges(container, items) {
 
 function renderImages(el, content) {
     const re = /(?:^|[\s:=\[("'`])(?:file:\/\/)?(\/(?!\/)[^\s<>"'`]+?\.(?:png|jpe?g|gif|webp|bmp|ico|svg|mp4|webm|mov|m4v))(?=$|[\s<>"'`,.;:!?)}\]])/gi;
+    const paths = Array.from(content.matchAll(re), match => match[1]);
+    if (!paths.length) return;
+
     const mediaUrl = (path) => path.startsWith('/uploads/') ? path : _sendFileRawUrl(path);
     const inlineImages = new Set(
         [...el.querySelectorAll('img[src]')].map(img => _fullQualityMediaUrl(img.getAttribute('src'))),
     );
-    const matches = Array.from(content.matchAll(re), match => match[1])
-        .filter(path => !inlineImages.has(mediaUrl(path)));
+    const matches = paths.filter(path => !inlineImages.has(mediaUrl(path)));
     if (!matches.length) return;
 
     const makeImage = (path, className = '', openOnClick = true) => {
@@ -7222,7 +7224,7 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                     addTimestamp(lastTool, ts);
                     return;
                 }
-                if (_FILE_PREVIEW_IMAGE_RE.test(readPath) || _isFilePreviewVideoPath(readPath)) {
+                if (typeof createMediaPreview === 'function' && /\.(png|jpe?g|gif|webp|bmp|ico|svg|mp4|webm|mov|m4v)$/i.test(readPath)) {
                     const media = createMediaPreview(_sendFileRawUrl(readPath), {
                         style: 'max-height:200px;max-width:100%;border-radius:8px;cursor:pointer;margin-top:6px;display:block',
                     });
