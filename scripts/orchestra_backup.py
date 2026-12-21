@@ -81,6 +81,7 @@ ZERO_SHA = "0" * 40
 LAPTOP = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_HOST", "backup-host")
 LAPTOP_PORT = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_PORT", "2222")
 LAPTOP_KEY = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_KEY", str(Path.home() / ".ssh/orchestra_backup"))
+LAPTOP_MOUNT = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_MOUNT", "/mnt/data")
 LAPTOP_DIR = _backup_cfg("ORCHESTRA_BACKUP_LAPTOP_DIR", "/var/backups/orchestra")
 SEEDON_DIR = Path(_backup_cfg("ORCHESTRA_BACKUP_EXTRA_DIR", str(Path.home() / ".local/share/orchestra/extra-backups")))
 PRIVATE_PATTERN = "orchestra-private-????-??-??.tar.zst"
@@ -456,12 +457,32 @@ def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
 
 
 def _ssh(remote_command: str) -> str:
+    remaining = JOB_BUDGET_SECONDS - (time.monotonic() - _JOB_STARTED) - 5
+    if remaining <= 0:
+        raise RuntimeError("laptop command budget exhausted")
     return _run([
         "ssh", "-i", LAPTOP_KEY, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes",
         "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
         "-p", LAPTOP_PORT, LAPTOP, remote_command,
-    ])
+    ], timeout=remaining)
+
+
+def _prepare_destination(directory: Path, *, auxiliary: bool = False) -> None:
+    if not directory.is_absolute() or ".." in directory.parts or directory == Path("/"):
+        raise RuntimeError("unsafe backup directory")
+    guard = ""
+    if auxiliary or directory.is_relative_to(LAPTOP_MOUNT):
+        guard = f"mountpoint -q {shlex.quote(LAPTOP_MOUNT)} && "
+    check = """
+import sys
+from pathlib import Path
+directory = Path(sys.argv[1])
+if directory.resolve() != directory:
+    raise ValueError('unsafe backup directory')
+directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+"""
+    _ssh(guard + shlex.join(["python3", "-c", check, str(directory)]))
 
 
 def _rsync_to_laptop(source: Path, remote_partial: Path, slice_seconds: int) -> bool:
@@ -476,7 +497,7 @@ def _rsync_to_laptop(source: Path, remote_partial: Path, slice_seconds: int) -> 
         [
             "timeout", "--signal=TERM", "--kill-after=5s",
             f"{slice_seconds}s", "rsync", "--quiet", "--partial",
-            "--append-verify", "-e", ssh, str(source), f"{LAPTOP}:{remote_partial}",
+            "--append-verify", "--protect-args", "-e", ssh, str(source), f"{LAPTOP}:{remote_partial}",
         ],
         capture_output=True,
         text=True,
@@ -490,10 +511,9 @@ def _rsync_to_laptop(source: Path, remote_partial: Path, slice_seconds: int) -> 
 
 
 def _remote_size(path: Path) -> int:
-    try:
-        return int(_ssh(f"stat -c %s -- {shlex.quote(str(path))}").strip())
-    except RuntimeError:
-        return 0
+    quoted = shlex.quote(str(path))
+    result = _ssh(f"stat -c %s -- {quoted} 2>/dev/null || test ! -e {quoted}")
+    return int(result.strip() or 0)
 
 
 _UNREACHABLE_MARKERS = (
@@ -529,17 +549,19 @@ def _laptop_tunnel_available() -> bool:
 
 
 def _latest_laptop_backup_created_at() -> datetime | None:
-    remote_script = """import json
+    remote_script = f"""import json
 from pathlib import Path
-p=Path('/mnt/data/orchestra-backups')
+p=Path({LAPTOP_DIR!r})
 try:
     files = sorted(p.iterdir(), reverse=True)
 except FileNotFoundError:
     files = []
 for archive in files:
-    if not archive.match('orchestra-db-????-??-??.sqlite.zst'):
+    if archive.is_symlink() or not archive.is_file() or not archive.match('orchestra-db-????-??-??.sqlite.zst'):
         continue
     manifest = archive.with_name(archive.name[:-len('.sqlite.zst')] + '.json')
+    if manifest.is_symlink():
+        continue
     try:
         contents = manifest.read_text(encoding='utf-8')
     except FileNotFoundError:
@@ -560,14 +582,19 @@ for archive in files:
     return created_at.astimezone(timezone.utc)
 
 
-def _laptop_manifest_contents(archive: Path, manifest: Path) -> str | None:
-    destination = Path(LAPTOP_DIR)
+def _laptop_manifest_contents(
+    archive: Path, manifest: Path, destination: Path | None = None,
+) -> str | None:
+    destination = destination or Path(LAPTOP_DIR)
     remote_archive = destination / archive.name
     remote_manifest = destination / manifest.name
     missing = "__ORCHESTRA_BACKUP_MISSING__"
     command = (
-        f"if test -f {shlex.quote(str(remote_archive))} "
-        f"&& test -f {shlex.quote(str(remote_manifest))}; "
+        f"if test ! -L {shlex.quote(str(remote_archive))} "
+        f"&& test ! -L {shlex.quote(str(remote_manifest))} "
+        f"&& test -f {shlex.quote(str(remote_archive))} "
+        f"&& test -f {shlex.quote(str(remote_manifest))} "
+        f'&& test "$(stat -c %s -- {shlex.quote(str(remote_archive))})" = {archive.stat().st_size}; '
         f"then cat -- {shlex.quote(str(remote_manifest))}; "
         f"else printf '%s\\n' {shlex.quote(missing)}; fi"
     )
@@ -577,62 +604,155 @@ def _laptop_manifest_contents(archive: Path, manifest: Path) -> str | None:
     return result
 
 
+# Refuse unsafe paths before append-verify (which modifies the receiver in place).
+# A bounded sample confirms that an interrupted writer actually reached this offset.
+_REMOTE_UPLOAD_CHECK = """
+import hashlib, sys
+from pathlib import Path
+final = Path(sys.argv[1])
+partial = final.with_name(final.name + '.partial')
+if final.parent.resolve() != final.parent:
+    raise ValueError('unsafe backup directory')
+for path in (final, partial):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError('unsafe upload path')
+if partial.exists() and partial.stat().st_nlink != 1:
+    raise ValueError('shared partial')
+if len(sys.argv) > 2:
+    size, length = map(int, sys.argv[2:])
+    with partial.open('rb') as stream:
+        stream.seek(size - length)
+        data = stream.read(length + 1)
+    if len(data) != length:
+        raise ValueError('partial size changed')
+    print(hashlib.sha256(data).hexdigest())
+elif final.is_file():
+    print('exists')
+"""
+
+
+def _matches_offset(source: Path, final: Path, size: int) -> bool:
+    length = min(size, 64 * 1024)
+    with source.open("rb") as stream:
+        stream.seek(size - length)
+        sample = stream.read(length)
+    result = _ssh(shlex.join([
+        "python3", "-c", _REMOTE_UPLOAD_CHECK, str(final), str(size), str(length),
+    ]))
+    if not re.fullmatch("[0-9a-f]{64}", result.strip()) or len(sample) != length:
+        raise RuntimeError(f"unable to verify partial offset: {source.name}")
+    return hashlib.sha256(sample).hexdigest() == result.strip()
+
+
 def _upload_verified(
     source: Path, final: Path, *, local_hash: str | None = None,
-    integrity_test: str | None = None,
+    integrity_test: str | None = None, resumable: bool = False,
+    published_manifest: Path | None = None,
 ) -> str | None:
     if local_hash is None:
         local_hash = _sha256(source)
+    before = source.stat()
+    total = before.st_size
     quoted_final = shlex.quote(str(final))
-    try:
-        remote_hash = _ssh(f"sha256sum -- {quoted_final}").split()[0]
-    except RuntimeError:
-        remote_hash = ""
-    if remote_hash != local_hash:
-        slice_seconds = _transfer_slice_seconds()
-        if slice_seconds < MIN_TRANSFER_SLICE_SECONDS:
+    exists = _ssh(shlex.join(["python3", "-c", _REMOTE_UPLOAD_CHECK, str(final)])).strip()
+    if exists and _ssh(f"sha256sum -- {quoted_final}").split()[0] == local_hash:
+        if integrity_test and (
+            published_manifest is None
+            or _laptop_manifest_contents(source, published_manifest, final.parent)
+            != published_manifest.read_text(encoding="utf-8")
+        ):
+            _ssh(f"nice -n 15 {integrity_test} -t -- {quoted_final}")
+        return local_hash
+
+    partial = final.with_name(final.name + ".partial")
+    quoted_partial = shlex.quote(str(partial))
+    previous = _remote_size(partial)
+    if resumable and previous and previous != total and (
+        previous > total or not _matches_offset(source, final, previous)
+    ):
+        # Same-day rebuild or interrupted corrupt transfer. Only this upload's
+        # private, regular scratch file is disposable. Never touch the final.
+        _ssh(f"unlink -- {quoted_partial}")
+        raise RuntimeError(f"laptop transfer checksum mismatch: {source.name}")
+
+    if not (resumable and previous == total and total):
+        seconds = _transfer_slice_seconds()
+        if seconds < MIN_TRANSFER_SLICE_SECONDS:
+            print(f"LAPTOP_DEFERRED budget {source.name}", flush=True)
             return None
-        remote_partial = Path(str(final) + ".partial")
-        quoted_partial = shlex.quote(str(remote_partial))
-        previous_size = _remote_size(remote_partial)
-        if not _rsync_to_laptop(source, remote_partial, slice_seconds):
-            uploaded_size = _remote_size(remote_partial)
-            if uploaded_size <= previous_size:
+        complete = _rsync_to_laptop(source, partial, seconds)
+        after = source.stat()
+        if (after.st_ino, after.st_mtime_ns, after.st_size) != (
+            before.st_ino, before.st_mtime_ns, total,
+        ):
+            raise RuntimeError(f"source changed during upload: {source.name}")
+        if not complete:
+            uploaded = _remote_size(partial)
+            if uploaded <= previous:
                 raise RuntimeError(f"laptop transfer made no progress: {source.name}")
-            raise BackupError(
-                "laptop",
-                f"incomplete, {uploaded_size} из {source.stat().st_size} байт",
-            )
-        uploaded_hash = _ssh(f"sha256sum -- {quoted_partial}").split()[0]
-        if uploaded_hash != local_hash:
-            # A full-length partial can be skipped by append-verify. Restart it next time.
-            _ssh(f"unlink -- {quoted_partial}")
-            raise RuntimeError(f"laptop transfer checksum mismatch: {source.name}")
-        if integrity_test:
-            _ssh(f"nice -n 15 {integrity_test} -t -- {quoted_partial}")
-        _ssh(f"mv -f -- {quoted_partial} {quoted_final}")
+            if not resumable or uploaded > total or not _matches_offset(source, final, uploaded):
+                raise BackupError("laptop", f"incomplete, {uploaded} из {total} байт")
+            print(f"LAPTOP_DEFERRED progress {source.name} bytes={uploaded}/{total}", flush=True)
+            return None
+
+    if resumable and _transfer_slice_seconds() < MIN_TRANSFER_SLICE_SECONDS:
+        print(f"LAPTOP_DEFERRED verification {source.name}", flush=True)
+        return None
+    if _ssh(f"sha256sum -- {quoted_partial}").split()[0] != local_hash:
+        _ssh(f"unlink -- {quoted_partial}")
+        raise RuntimeError(f"laptop transfer checksum mismatch: {source.name}")
+    if integrity_test:
+        _ssh(f"nice -n 15 {integrity_test} -t -- {quoted_partial}")
+    _ssh(f"mv -f -- {quoted_partial} {quoted_final}")
     return local_hash
 
 
-def _copy_to_laptop(archive: Path, manifest_path: Path) -> None:
+def _copy_to_laptop(archive: Path, manifest_path: Path) -> bool:
     destination = Path(LAPTOP_DIR)
-    _ssh(f"mkdir -p -m 700 {shlex.quote(str(destination))}")
-    remote_archive = destination / archive.name
-    for source in (archive, manifest_path):
-        if _upload_verified(source, destination / source.name) is None:
-            return  # budget spent; the next hourly run resumes via append-verify
-    _ssh(f"zstd -q -t {shlex.quote(str(remote_archive))}")
-    remote_script = """from pathlib import Path
-p=Path('/mnt/data/orchestra-backups')
-files=sorted(p.glob('orchestra-db-????-??-??.sqlite.zst'), reverse=True)
-for f in files[2:]:
-    f.unlink()
-    m=f.with_name(f.name[:-len('.sqlite.zst')] + '.json')
-    m.unlink(missing_ok=True)
-for f in p.glob('*.partial'):
-    f.unlink()
+    _prepare_destination(destination)
+    # _verify_archive has already checked the digest under the same backup lock.
+    metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
+    digest = metadata.get("sha256_zstd")
+    trusted = (
+        isinstance(digest, str) and bool(re.fullmatch("[0-9a-f]{64}", digest))
+        and bool(metadata.get("created_at_utc"))
+    )
+    if _upload_verified(
+        archive, destination / archive.name, local_hash=digest if trusted else None,
+        integrity_test="zstd", resumable=trusted,
+    ) is None:
+        return False
+    if _upload_verified(
+        manifest_path, destination / manifest_path.name, resumable=trusted,
+    ) is None:
+        return False
+    if trusted:
+        _laptop_retention("db", {archive.name: digest}, [
+            path.name for path in archive.parent.glob("orchestra-db-????-??-??.sqlite.zst")
+        ])
+    return True
+
+
+def _resume_candidate(archives: list[Path], destination: Path) -> Path:
+    """Finish the retained previous day's upload before opening a new generation."""
+    if len(archives) < 2:
+        return archives[0]
+    prior = archives[1]
+    manifest = _manifest_path(prior) if prior.name.endswith(".sqlite.zst") else _aux_manifest(prior)
+    script = """
+import sys
+from pathlib import Path
+archive, manifest = map(Path, sys.argv[1:])
+def regular(path):
+    return not path.is_symlink() and path.is_file()
+partial = archive.with_name(archive.name + '.partial')
+if not regular(manifest) and (regular(archive) or (regular(partial) and partial.stat().st_size)):
+    print('pending')
 """
-    _ssh(f"python3 -c {shlex.quote(remote_script)}")
+    result = _ssh(shlex.join([
+        "python3", "-c", script, str(destination / prior.name), str(destination / manifest.name),
+    ]))
+    return prior if result.strip() == "pending" else archives[0]
 
 
 def _sync_latest_laptop_backup(db_path: Path) -> None:
@@ -654,10 +774,26 @@ def _sync_latest_laptop_backup(db_path: Path) -> None:
         if not archives:
             raise BackupError("local-database", "no local database backup exists")
 
-        archive = archives[0]
+        try:
+            archive = _resume_candidate(archives, Path(LAPTOP_DIR))
+        except RuntimeError as error:
+            raise BackupError("laptop", str(error)) from error
         manifest_path = _manifest_path(archive)
         try:
+            if archive.is_symlink() or manifest_path.is_symlink():
+                raise RuntimeError("unsafe local database backup")
             local_manifest = manifest_path.read_text(encoding="utf-8")
+            metadata = json.loads(local_manifest)
+            size = archive.stat().st_size
+            if metadata.get("compressed_bytes", size) != size:
+                raise RuntimeError("local database backup size mismatch")
+            created = metadata.get("created_at_utc")
+            local_stale = False
+            if created is not None:
+                created_at = datetime.fromisoformat(created)
+                if created_at.tzinfo is None:
+                    raise ValueError("backup manifest timestamp has no timezone")
+                local_stale = datetime.now(timezone.utc) - created_at > timedelta(days=3)
         except Exception as error:
             raise BackupError("local-database", str(error)) from error
 
@@ -667,19 +803,9 @@ def _sync_latest_laptop_backup(db_path: Path) -> None:
             raise BackupError("laptop", str(error)) from error
 
         if remote_manifest == local_manifest:
-            try:
-                created_at = datetime.fromisoformat(
-                    json.loads(local_manifest)["created_at_utc"]
-                )
-            except Exception as error:
-                raise BackupError("local-database", str(error)) from error
-            if created_at.tzinfo is None:
-                raise BackupError("local-database", "backup manifest timestamp has no timezone")
-            stale = (
-                datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)
-                > timedelta(days=3)
-            )
-            if stale:
+            if created is None:
+                raise BackupError("local-database", "missing backup manifest timestamp")
+            if local_stale:
                 raise BackupError("laptop", "laptop copy is older than 3 days")
             return
 
@@ -693,17 +819,18 @@ def _sync_latest_laptop_backup(db_path: Path) -> None:
             stale = remote_created_at is not None and (
                 datetime.now(timezone.utc) - remote_created_at > timedelta(days=3)
             )
-            _copy_to_laptop(archive, manifest_path)
+            complete = _copy_to_laptop(archive, manifest_path)
         except BackupError:
             raise
         except Exception as error:
             raise BackupError("laptop", str(error)) from error
 
+        if local_stale:
+            raise BackupError("local-database", "database snapshot is older than 3 days")
         if stale:
-            raise BackupError(
-                "laptop",
-                f"laptop copy was older than 3 days; refreshed from {archive.name}",
-            )
+            if not complete:
+                raise BackupError("laptop", "laptop copy is older than 3 days; transfer pending")
+            raise BackupError("laptop", f"laptop copy was older than 3 days; refreshed from {archive.name}")
 
 
 PRIVATE_REL = ".orchestra/private"
@@ -764,56 +891,114 @@ def _backup_private(root: Path, directory: Path) -> Path | None:
     return archive
 
 
-def _latest_seedon(directory: Path) -> list[Path]:
-    latest: dict[str, tuple[str, Path]] = {}
+def _extra_generations(directory: Path) -> list[list[Path]]:
+    families: dict[str, list[Path]] = {}
     for archive in directory.glob("*.gz"):
         match = SEEDON_PATTERN.fullmatch(archive.name)
         if not match or archive.is_symlink() or not archive.is_file():
             continue
-        family, stamp = match["family"], match["date"]
-        if family not in latest or stamp > latest[family][0]:
-            latest[family] = stamp, archive
-    return [archive for _, archive in sorted(latest.values(), reverse=True)]
+        families.setdefault(match["family"], []).append(archive)
+    return [sorted(families[name], reverse=True)[:2] for name in sorted(families)]
 
 
-# Runs on the restore host. Only complete archive/manifest pairs participate in retention.
+# Only complete archive/manifest pairs participate in retention. Partial cleanup
+# additionally requires a newer verified pair from this invocation in the same family.
 _REMOTE_AUX_RETENTION = """
 import json
 import re
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
-directory, kind, seedon_pattern = sys.argv[1:]
+directory, kind, extra_pattern, *args = sys.argv[1:]
 directory = Path(directory)
+if not directory.is_absolute() or directory.resolve() != directory:
+    raise ValueError('unsafe retention directory')
+verified, protected = json.loads(args[0]) if args else ({}, [])
 private = kind == 'private'
-pattern = re.compile(r'orchestra-private-(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[.]tar[.]zst'
-                     if private else seedon_pattern)
+db = kind == 'db'
+pattern = re.compile({
+    'private': r'orchestra-private-(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[.]tar[.]zst',
+    'db': r'orchestra-db-(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[.]sqlite[.]zst',
+}.get(kind, extra_pattern))
+
+def identify(name):
+    match = pattern.fullmatch(name)
+    if not match:
+        return None
+    date = match['date']
+    try:
+        datetime.strptime(date, '%Y-%m-%d' if db or private else '%Y%m%d-%H%M%S')
+    except ValueError:
+        return None
+    return (kind if db or private else match['family'], date)
+
 pairs = []
 for archive in directory.iterdir():
-    match = pattern.fullmatch(archive.name)
-    if not match or archive.is_symlink() or not archive.is_file():
+    key = identify(archive.name)
+    if not key or archive.is_symlink() or not archive.is_file():
         continue
-    manifest = archive.with_name(archive.name + '.json')
-    if manifest.is_symlink():
+    base = archive.name.removesuffix('.sqlite.zst') if db else archive.name
+    manifest = archive.with_name(base + '.json')
+    if manifest.is_symlink() or not manifest.is_file():
         continue
     try:
         meta = json.loads(manifest.read_text())
     except (FileNotFoundError, ValueError):
         continue
-    if isinstance(meta, dict) and meta.get('archive') == archive.name:
-        digest = meta.get('sha256')
-        if isinstance(digest, str) and re.fullmatch('[a-f0-9]{64}', digest):
-            pairs.append((match['date'], archive, manifest, digest))
+    if not isinstance(meta, dict):
+        continue
+    if db:
+        if meta.get('compressed_bytes') != archive.stat().st_size or not meta.get('created_at_utc'):
+            continue
+    elif meta.get('archive') != archive.name:
+        continue
+    digest = meta.get('sha256_zstd' if db else 'sha256')
+    if isinstance(digest, str) and re.fullmatch('[a-f0-9]{64}', digest):
+        pairs.append((key[1], archive, manifest, digest, key[0]))
+if args and not any(verified.get(p[1].name) == p[3] for p in pairs):
+    sys.exit(0)
 kept = set()
+replacements = {}
 count = 0
-for _, archive, manifest, digest in sorted(pairs, reverse=True):
-    if count >= (2 if private else 7) or (private and digest in kept):
+for date, archive, manifest, digest, family in sorted(pairs, reverse=True):
+    if count >= (2 if private or db else 7) or (private and digest in kept):
         archive.unlink()
         manifest.unlink()
         continue
     kept.add(digest)
     count += 1
+    if verified.get(archive.name) == digest:
+        replacements.setdefault(family, date)
+
+cutoff = time.time() - 7 * 86400
+for path in directory.iterdir():
+    if not path.name.endswith('.partial'):
+        continue
+    name = path.name.removesuffix('.partial')
+    if name.endswith('.json'):
+        name = name.removesuffix('.json') + ('.sqlite.zst' if db else '')
+    key = identify(name)
+    if not key or name in protected or name in verified:
+        continue
+    family, date = key
+    if date >= replacements.get(family, '') or path.is_symlink() or not path.is_file():
+        continue
+    info = path.lstat()
+    if info.st_nlink == 1 and info.st_mtime < cutoff:
+        path.unlink()
 """
+
+
+def _laptop_retention(kind: str, verified: dict[str, str], protected: list[str]) -> None:
+    directory = Path(LAPTOP_DIR)
+    if kind != "db":
+        directory /= kind
+    _ssh(shlex.join([
+        "python3", "-c", _REMOTE_AUX_RETENTION, str(directory), kind,
+        SEEDON_PATTERN.pattern, json.dumps([verified, protected]),
+    ]))
 
 
 _REMOTE_PRIVATE_REUSE = """
@@ -824,13 +1009,18 @@ from pathlib import Path
 
 destination, expected, pattern = sys.argv[1:]
 destination = Path(destination)
+if destination.parent.resolve() != destination.parent or destination.is_symlink():
+    raise ValueError('unsafe private destination')
 if destination.exists():
     sys.exit(0)  # Normal upload path verifies the existing destination.
 for archive in sorted(destination.parent.glob(pattern), reverse=True):
     if archive.is_symlink() or not archive.is_file():
         continue
+    sidecar = archive.with_name(archive.name + '.json')
+    if sidecar.is_symlink() or not sidecar.is_file():
+        continue
     try:
-        manifest = json.loads(archive.with_name(archive.name + '.json').read_text())
+        manifest = json.loads(sidecar.read_text())
     except (FileNotFoundError, ValueError):
         continue
     if manifest != {'archive': archive.name, 'sha256': expected}:
@@ -846,20 +1036,24 @@ for archive in sorted(destination.parent.glob(pattern), reverse=True):
 """
 
 
-def _copy_auxiliary(archive: Path, manifest: Path, digest: str, kind: str) -> None:
+def _copy_auxiliary(archive: Path, manifest: Path, digest: str, kind: str) -> bool:
     directory = Path(LAPTOP_DIR) / kind
     destination = directory / archive.name
     reused = kind == "private" and _ssh(shlex.join([
         "nice", "-n", "15", "python3", "-c", _REMOTE_PRIVATE_REUSE,
         str(destination), digest, PRIVATE_PATTERN,
     ])).strip() == digest
-    if not reused and _upload_verified(
-        archive, destination, local_hash=digest, integrity_test="zstd" if kind == "private" else "gzip",
+    if reused:
+        _ssh(f"nice -n 15 zstd -t -- {shlex.quote(str(destination))}")
+    elif _upload_verified(
+        archive, destination, local_hash=digest, resumable=True, published_manifest=manifest,
+        integrity_test="zstd" if kind == "private" else "gzip",
     ) is None:
-        raise BackupError("laptop", f"transfer budget spent before {archive.name}")
-    if _upload_verified(manifest, directory / manifest.name) is None:
-        raise BackupError("laptop", f"transfer budget spent before {manifest.name}")
+        return False
+    if _upload_verified(manifest, directory / manifest.name, resumable=True) is None:
+        return False
     print(f"LAPTOP_VERIFIED {kind}/{archive.name} sha256={digest}", flush=True)
+    return True
 
 
 def _sync_auxiliary_laptop(db_path: Path) -> None:
@@ -873,32 +1067,52 @@ def _sync_auxiliary_laptop(db_path: Path) -> None:
         except BlockingIOError as error:
             raise BackupError("laptop", "backup lock is busy") from error
         _remove_stale_temps(directory)
-        private = next((
+        private = [
             path for path in sorted(directory.glob(PRIVATE_PATTERN), reverse=True)
             if not path.is_symlink() and path.is_file()
-        ), None)
-        seedon = _latest_seedon(SEEDON_DIR)
+        ]
+        extras = _extra_generations(SEEDON_DIR)
         failures = []
+        work = []
+        protected = {}
+        for kind, families in (("seedon", extras), ("private", [private] if private else [])):
+            if not families:
+                failures.append(f"no local {kind} archive found")
+                continue
+            destination = Path(LAPTOP_DIR) / kind
+            try:
+                _prepare_destination(destination, auxiliary=True)
+                protected[kind] = [path.name for paths in families for path in paths]
+                for paths in families:
+                    work.append((kind, _resume_candidate(paths, destination)))
+            except RuntimeError as error:
+                failures.append(f"{kind}: {error}")
+
+        # Rotate the first slot across families. A slow or stalled family cannot
+        # monopolize each hourly slice, even if it gets a new file every day.
+        first = int(time.time() // 3600) % max(1, len(work))
+        verified: dict[str, dict[str, str]] = {}
         with tempfile.TemporaryDirectory(prefix=".replication-", dir=directory) as temp:
-            for kind, archives in (("seedon", seedon), ("private", [private] if private else [])):
+            for kind, archive in work[first:] + work[:first]:
+                if _transfer_slice_seconds() < MIN_TRANSFER_SLICE_SECONDS:
+                    print(f"LAPTOP_DEFERRED budget {archive.name}", flush=True)
+                    break
                 try:
-                    if not archives:
-                        raise BackupError("laptop", f"no local {kind} archive found")
-                    destination = Path(LAPTOP_DIR) / kind
-                    _ssh(f"mountpoint -q /mnt/data && mkdir -p -m 700 -- {shlex.quote(str(destination))}")
-                    for archive in archives:
-                        digest = _sha256(archive)
-                        manifest = _aux_manifest(archive)
-                        if kind == "seedon":
-                            manifest = Path(temp) / manifest.name
-                        _write_json_atomic(manifest, {"archive": archive.name, "sha256": digest})
-                        _copy_auxiliary(archive, manifest, digest, kind)
-                    _ssh(shlex.join([
-                        "python3", "-c", _REMOTE_AUX_RETENTION,
-                        str(destination), kind, SEEDON_PATTERN.pattern,
-                    ]))
+                    digest = _sha256(archive)
+                    manifest = _aux_manifest(archive)
+                    if kind != "private":
+                        manifest = Path(temp) / manifest.name
+                    _write_json_atomic(manifest, {"archive": archive.name, "sha256": digest})
+                    if not _copy_auxiliary(archive, manifest, digest, kind):
+                        break
+                    verified.setdefault(kind, {})[archive.name] = digest
                 except (OSError, RuntimeError) as error:
                     failures.append(f"{kind}: {error}")
+        for kind, digests in verified.items():
+            try:
+                _laptop_retention(kind, digests, protected[kind])
+            except RuntimeError as error:
+                failures.append(f"{kind}: {error}")
         if failures:
             raise BackupError("laptop-auxiliary", "; ".join(failures))
 
@@ -950,21 +1164,34 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--push-task-store", action="store_true")
+    action.add_argument("--sync-database-laptop", action="store_true")
     action.add_argument("--daily", action="store_true")
     action.add_argument("--sync-auxiliary-laptop", action="store_true")
     action.add_argument("--restore-drill", nargs=2, metavar=("ARCHIVE", "MANIFEST"))
     parser.add_argument("--temp-root", type=Path, default=Path("/mnt/data"))
     args = parser.parse_args()
     step = "task-store-push" if args.push_task_store else "daily-backup"
+    if args.sync_database_laptop or args.sync_auxiliary_laptop:
+        step = "laptop" if args.sync_database_laptop else "laptop-auxiliary"
     global _TERMINATING
     _TERMINATING = False
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, _handle_termination)
     try:
-        if args.push_task_store:
+        if args.push_task_store or args.sync_database_laptop:
             db_path, task_repo = _service_paths()
-            _scan_and_push_tasks(task_repo)
+            push_failed = False
+            if args.push_task_store:
+                try:
+                    _scan_and_push_tasks(task_repo)
+                except Exception as error:
+                    print(f"BACKUP_FAILURE step=task-store-push {type(error).__name__}: {error}",
+                          file=sys.stderr)
+                    push_failed = True
+            step = "laptop"
             _sync_latest_laptop_backup(db_path)
+            if push_failed:
+                return 1
         elif args.daily:
             _daily()
         elif args.sync_auxiliary_laptop:

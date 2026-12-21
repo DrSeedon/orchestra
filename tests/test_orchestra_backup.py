@@ -312,7 +312,7 @@ def _run_task_push(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _run_laptop_lookup(command: str, directory: Path) -> str:
     program, flag, script = shlex.split(command)
     assert (program, flag) == ("python3", "-c")
-    script = script.replace(repr("/mnt/data/orchestra-backups"), repr(str(directory)))
+    assert repr(str(directory)) in script
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(result.stderr)
@@ -322,6 +322,7 @@ def _run_laptop_lookup(command: str, directory: Path) -> str:
 @pytest.mark.parametrize("older_manifest", [None, "valid", "malformed", "blank", "directory"])
 def test_laptop_lookup_skips_only_missing_manifests(tmp_path, monkeypatch, older_manifest):
     (tmp_path / "orchestra-db-2026-11-26.sqlite.zst").touch()
+    monkeypatch.setattr(backup, "LAPTOP_DIR", str(tmp_path))
     monkeypatch.setattr(backup, "_ssh", lambda command: _run_laptop_lookup(command, tmp_path))
 
     if older_manifest is None:
@@ -377,11 +378,18 @@ def test_hourly_task_push_repairs_orphan_by_uploading_only_manifest(
         args = shlex.split(command)
         if args[0] == "python3" and "iterdir()" in args[2]:
             return _run_laptop_lookup(command, laptop)
+        if args[0] == "python3" and args[2] == backup._REMOTE_UPLOAD_CHECK:
+            return subprocess.check_output(args, text=True)
+        if args[0] == "nice":
+            assert args == ["nice", "-n", "15", "zstd", "-t", "--", str(remote_archive)]
+            return ""
         if args[0] == "if":
             assert not remote_manifest.exists()
             return "__ORCHESTRA_BACKUP_MISSING__"
         if args[0] in ("sha256sum", "stat"):
             path = Path(args[-1])
+            if args[0] == "stat" and not path.exists() and "|| test ! -e" in command:
+                return ""
             if not path.exists():
                 raise RuntimeError("remote file missing")
             if args[0] == "stat":
@@ -439,6 +447,7 @@ def test_hourly_task_push_syncs_latest_local_archive_when_laptop_has_none(
 ):
     db_path = _run_task_push(tmp_path, monkeypatch)
     latest = _write_local_archives(db_path, "2026-10-08", "2026-10-09")
+    monkeypatch.setattr(backup, "_ssh", lambda _command: "")
     copied: list[Path] = []
     monkeypatch.setattr(backup, "_laptop_tunnel_available", lambda: True, raising=False)
     monkeypatch.setattr(backup, "_laptop_manifest_contents", lambda *_args: None)

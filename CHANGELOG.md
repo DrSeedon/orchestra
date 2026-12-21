@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** hourly laptop backups resuming large snapshots across daily
+  rollover. Verified progress now defers without an alarm. Stalls, stale
+  copies and failed task pushes still alert. Added a [DB-only retry and
+  recovery guide](docs/backup-resume.md) (V-1662).
+
 - **Added** an opt-in agentic compact shadow comparison with private rotated
   records and an offline report for timings, omission warnings and optional
   blinded Astra scores. The live summary is committed independently (V-1653).
