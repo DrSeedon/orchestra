@@ -441,7 +441,8 @@ class FanMemberTerminalRequest(BaseModel):
     summary: str = ""
 
 
-def _conditional(request: Request, payload, cache_control: str = "no-cache") -> Response:
+def _conditional(request: Request, payload, cache_control: str = "no-cache", *,
+                 max_body_bytes: int | None = None) -> Response:
     """Отдать payload с ETag, а при совпадении If-None-Match — пустой 304.
 
     Дашборд опрашивает `/api/sessions` каждые 3 секунды, и ответ весит 48.8 КБ даже когда
@@ -452,6 +453,8 @@ def _conditional(request: Request, payload, cache_control: str = "no-cache") -> 
     браузер не пришлёт If-None-Match.
     """
     body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    if max_body_bytes is not None and len(body) > max_body_bytes:
+        return Response(status_code=204, headers={"Cache-Control": cache_control})
     # A weak validator covers both HTTP content encodings of the same JSON.
     tag = 'W/"' + hashlib.md5(body).hexdigest() + '"'
     headers = {"ETag": tag, "Cache-Control": cache_control, "Vary": "Accept-Encoding"}
@@ -1258,6 +1261,41 @@ async def acknowledge_session_read(name: str, request: Request):
     return {"ok": True}
 
 
+_CHAT_PREFETCH_MAX_BYTES = 256 * 1024
+_CHAT_PREFETCH_TAIL_LIMIT = 100
+_CHAT_PREFETCH_FORWARD_LIMIT = 33
+
+
+def _read_chat_prefetch(session_id: str, after_id: int, limit: int | None,
+                        *, forward: bool) -> list[dict] | None:
+    from app.db import _conn
+
+    max_rows = _CHAT_PREFETCH_FORWARD_LIMIT if forward else _CHAT_PREFETCH_TAIL_LIMIT
+    page_limit = max_rows if limit is None else min(limit, max_rows)
+    if forward:
+        page = "WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?"
+        params = (session_id, after_id, page_limit)
+    else:
+        page = "WHERE session_id = ? ORDER BY id DESC LIMIT ?"
+        params = (session_id, page_limit)
+
+    # On modern SQLite, octet_length reads the size of TEXT from record metadata.
+    # Unprojected content is a lower bound. JSON escaping, annotations and other
+    # fields are accounted for when encoding the response.
+    size = "octet_length(content)" if sqlite3.sqlite_version_info >= (3, 43) else "length(content)"
+    with _conn() as conn:
+        conn.execute("BEGIN")
+        content_bytes = conn.execute(
+            f"SELECT COALESCE(SUM(size), 0) FROM (SELECT {size} AS size FROM logs {page})",
+            params,
+        ).fetchone()[0]
+        if content_bytes > _CHAT_PREFETCH_MAX_BYTES:
+            return None
+        if forward:
+            return get_logs_forward(session_id, after_id, page_limit, conn=conn)
+        return get_logs(session_id, limit=page_limit, conn=conn)
+
+
 @router.get("/api/sessions/{name}/logs")
 async def get_session_logs(name: str, request: Request, scope: str,
                            after_id: int = 0, before_id: int = 0,
@@ -1280,6 +1318,7 @@ async def get_session_logs(name: str, request: Request, scope: str,
             return JSONResponse({"error": "workflow target changed"}, status_code=403)
         if not session_id:
             return JSONResponse({"error": "not found"}, status_code=404)
+        prefetch = request.headers.get("x-orchestra-chat-prefetch") == "1"
 
         def annotate(log: dict) -> dict:
             result = annotate_user_message(log)
@@ -1293,9 +1332,20 @@ async def get_session_logs(name: str, request: Request, scope: str,
             }
 
         if before_id > 0:
-            logs = get_logs_before(session_id, before_id, limit,
-                                   max(0, min(max_bytes, 1 << 20)),
+            page_limit = min(limit, _CHAT_PREFETCH_TAIL_LIMIT) if prefetch else limit
+            byte_budget = max(0, min(max_bytes, 1 << 20))
+            logs = get_logs_before(session_id, before_id, page_limit,
+                                   0 if prefetch else byte_budget,
                                    max(0, min(cap, 1 << 20)))
+            if prefetch and byte_budget and sum(
+                len((log.get("content") or "").encode()) for log in logs
+            ) > byte_budget:
+                return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        elif prefetch:
+            forward = after_id > 0 or (after_id == 0 and "after_id" in request.query_params)
+            logs = _read_chat_prefetch(session_id, after_id, limit, forward=forward)
+            if logs is None:
+                return Response(status_code=204, headers={"Cache-Control": "no-store"})
         elif after_id > 0:
             if limit is None:
                 logs = get_logs(session_id, after_id=after_id)
@@ -1308,7 +1358,10 @@ async def get_session_logs(name: str, request: Request, scope: str,
         if compact_tools and before_id > 0:
             _compact_chat_tools(logs)
         payload = [annotate(log) for log in logs]
-        return _conditional(request, payload, cache_control="no-store")
+        return _conditional(
+            request, payload, cache_control="no-store",
+            max_body_bytes=_CHAT_PREFETCH_MAX_BYTES if prefetch else None,
+        )
 
     return await asyncio.to_thread(snapshot)
 
