@@ -23,10 +23,8 @@ import uuid
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from email.utils import formatdate, parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache, partial
-from io import BytesIO
+from functools import partial
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -69,6 +67,7 @@ from app.usage_profiles import (
     profile_windows, window_data, window_label as _usage_window_label,
 )
 from app.workspace import WORKTREE_ROOT, _slugify
+from app.routes.image_preview import IMAGE_EXTENSIONS, image_response, request_not_modified
 from app.runtime_registry import get_runtime
 
 logger = logging.getLogger("orchestra.system")
@@ -397,46 +396,8 @@ BINARY_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.ico', '.bmp', '.webp',
                      '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.mp3', '.mp4',
                      '.wav', '.avi', '.mov', '.webm', '.ttf', '.otf', '.woff', '.woff2'}
 
-_IMAGE_PREVIEW_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}
 _VIDEO_EXTENSIONS = {'.mp4', '.webm', '.mov'}
 _ACTIVE_XML_EXTENSIONS = {'.svg', '.svgz', '.xml', '.xhtml', '.xht', '.xsl', '.xslt'}
-_IMAGE_PREVIEW_MIN_EDGE = 64
-_IMAGE_PREVIEW_MAX_EDGE = 1600
-
-
-@lru_cache(maxsize=256)
-def _render_image_preview(path: str, mtime_ns: int, size: int, edge: int) -> tuple[bytes, int, int]:
-    """Render a bounded WebP; stat values are cache-key invalidators."""
-    del mtime_ns, size
-    from PIL import Image, ImageOps
-
-    with Image.open(path) as source:
-        # JPEG decoders can discard high-resolution DCT layers before allocating the
-        # full image. The wedding originals are ~24 MP, while dashboard cards are tiny.
-        source.draft("RGB", (edge, edge))
-        image = ImageOps.exif_transpose(source)
-        image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
-        if image.mode not in {"RGB", "RGBA"}:
-            image = image.convert("RGBA" if "transparency" in image.info else "RGB")
-        output = BytesIO()
-        image.save(output, "WEBP", quality=82, method=4)
-        return output.getvalue(), image.width, image.height
-
-
-def _request_not_modified(request: Request, etag: str, mtime: float) -> bool:
-    if_none_match = request.headers.get("if-none-match")
-    if if_none_match is not None:
-        return any(
-            tag.strip() == "*" or tag.strip().removeprefix("W/") == etag
-            for tag in if_none_match.split(",")
-        )
-    if_modified_since = request.headers.get("if-modified-since")
-    if if_modified_since:
-        try:
-            return int(mtime) <= int(parsedate_to_datetime(if_modified_since).timestamp())
-        except (TypeError, ValueError, OverflowError):
-            pass
-    return False
 
 
 @router.get("/api/files/raw")
@@ -453,37 +414,6 @@ async def get_file_raw(path: str, request: Request, download: bool = False, prev
             return JSONResponse({"error": "not found"}, status_code=404)
         target = fallback
     suffix = Path(name).suffix.lower()
-    if preview > 0 and not download and suffix in _IMAGE_PREVIEW_EXTENSIONS:
-        edge = max(_IMAGE_PREVIEW_MIN_EDGE, min(preview, _IMAGE_PREVIEW_MAX_EDGE))
-        stat_result = target.stat()
-        try:
-            body, width, height = await asyncio.to_thread(
-                _render_image_preview,
-                str(target),
-                stat_result.st_mtime_ns,
-                stat_result.st_size,
-                edge,
-            )
-        except (OSError, ValueError) as error:
-            logger.warning("image preview failed for %s: %s", target, err_text(error))
-        else:
-            etag = hashlib.sha256(
-                f"{target}:{stat_result.st_mtime_ns}:{stat_result.st_size}:{edge}".encode()
-            ).hexdigest()[:24]
-            headers = {
-                "Cache-Control": "no-cache",
-                "ETag": f'"{etag}"',
-                "Last-Modified": formatdate(stat_result.st_mtime, usegmt=True),
-                "X-Preview-Width": str(width),
-                "X-Preview-Height": str(height),
-            }
-            if _request_not_modified(request, headers["ETag"], stat_result.st_mtime):
-                return Response(status_code=304, headers=headers)
-            return Response(
-                body,
-                media_type="image/webp",
-                headers=headers,
-            )
     headers = {"X-Content-Type-Options": "nosniff"}
     media_type, _ = mimetypes.guess_type(name)
     if media_type == "text/html" or suffix in {".html", ".htm"}:
@@ -498,8 +428,7 @@ async def get_file_raw(path: str, request: Request, download: bool = False, prev
         headers["Content-Security-Policy"] = (
             "sandbox; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'"
         )
-    is_media = suffix in _IMAGE_PREVIEW_EXTENSIONS | _VIDEO_EXTENSIONS | {'.svg'}
-    if is_media:
+    if suffix in _VIDEO_EXTENSIONS:
         headers["Cache-Control"] = "no-cache"
     # download=1 forces a save dialog (Content-Disposition: attachment); default lets
     # the browser render HTML inline under the sandbox CSP.
@@ -507,7 +436,9 @@ async def get_file_raw(path: str, request: Request, download: bool = False, prev
     stat_result = target.stat()
     response = FileResponse(str(target), filename=filename, media_type=media_type or "text/plain",
                             headers=headers, stat_result=stat_result)
-    if is_media and _request_not_modified(request, response.headers["etag"], stat_result.st_mtime):
+    if suffix in IMAGE_EXTENSIONS:
+        return await image_response(request, response, 0 if download else preview)
+    if suffix in _VIDEO_EXTENSIONS and request_not_modified(request, response.headers["etag"], stat_result.st_mtime):
         return Response(status_code=304, headers={
             **headers,
             "ETag": response.headers["etag"],

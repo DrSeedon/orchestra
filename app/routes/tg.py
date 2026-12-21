@@ -19,6 +19,7 @@ from app.models import supports_native_audio_input
 from app.native_voice import convert_to_ogg_opus, format_native_voice_tag
 from app.charts import CHART_DIR
 from app.routes.errors import keyed_auth_required
+from app.routes.image_preview import IMAGE_EXTENSIONS, image_response
 from app.upload_limits import MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 
 router = APIRouter()
@@ -391,16 +392,18 @@ async def upload_file(file: UploadFile):
 
 
 @router.get("/uploads/{filename:path}")
-async def serve_upload(filename: str):
-    from starlette.responses import FileResponse
-    path = (UPLOADS_DIR / filename).resolve()
+async def serve_upload(filename: str, request: Request, preview: int = 0, download: bool = False):
     try:
+        path = (UPLOADS_DIR / filename).resolve()
         path.relative_to(UPLOADS_DIR.resolve())
-    except ValueError:
+    except (ValueError, RuntimeError, OSError):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     if not path.exists() or not path.is_file():
         return JSONResponse({"error": "not found"}, status_code=404)
-    return FileResponse(path, headers={"Content-Disposition": f'attachment; filename="{path.name}"'})
+    if path.suffix.lower() in IMAGE_EXTENSIONS:
+        response = FileResponse(path, filename=path.name, stat_result=path.stat())
+        return await image_response(request, response, 0 if download else preview)
+    return FileResponse(path, filename=path.name)
 
 
 @router.get("/charts/{filename:path}")
