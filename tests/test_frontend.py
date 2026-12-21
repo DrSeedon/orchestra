@@ -4644,6 +4644,63 @@ def test_agent_result_summarizes_statuses_and_keeps_raw_details(
     assert "ctx:42%" in rendered["raw"]
 
 
+@pytest.mark.browser
+def test_chat_rich_markdown_tables_keep_inline_pipes_offline():
+    static = Path(__file__).resolve().parent.parent / "app/static"
+    markdown = """\
+> [!info] Metrics
+>
+> | Metric | :info[Current | live] | Notes |
+> | --- | :---: | ---: |
+> | Usage | :bar[4.3% | 7d] | **tracked** |
+> | Limit | `:bar[64.5% | 1d]` | :ok[`A | B`] |
+> | Literal | :badge[A | B] | Done |
+> | Escaped | \\:ok[A | B] | [docs](https://example.test/) |
+
+~~~md
+| :bar[4.3% | 7d] | code |
+| --- | --- |
+~~~
+"""
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page(offline=True)
+        page.set_content('<main id="chat" class="markdown-body"></main>')
+        for script in (
+            "css/vendor/marked.min.js",
+            "css/vendor/purify.min.js",
+            "js/utils.js",
+            "js/live-activity.js",
+            "js/chat.js",
+        ):
+            page.add_script_tag(path=str(static / script))
+        page.evaluate("text => { document.querySelector('#chat').innerHTML = renderRichMarkdown(text); }", markdown)
+
+        table = page.locator(".rich-callout-body table")
+        expect(table.locator("thead th")).to_have_text(["Metric", "Current | live", "Notes"])
+        expect(table.locator("thead th").nth(1)).to_have_attribute("align", "center")
+        expect(table.locator("tbody td")).to_have_text([
+            "Usage", "4.3% · 7d", "tracked",
+            "Limit", "64.5% · 1d", "A | B",
+            "Literal", ":badge[A | B]", "Done",
+            "Escaped", ":ok[A | B]", "docs",
+        ])
+        expect(table.locator(".rich-bar progress[value='4.3']")).to_have_count(1)
+        expect(table.locator(".rich-bar progress[value='64.5']")).to_have_count(1)
+        expect(table.locator(".rich-badge code")).to_have_text("A | B")
+        expect(table.locator("strong")).to_have_text("tracked")
+        expect(table.locator("a")).to_have_attribute("href", "https://example.test/")
+        expect(page.locator("#chat > pre code")).to_contain_text("| :bar[4.3% | 7d] | code |")
+
+        page.evaluate("""() => {
+            document.querySelector('#chat').innerHTML = renderRichMarkdown(
+                '| Literal | Notes |\\n| --- | --- |\\n| :other[A | B] | **plain** |'
+            );
+        }""")
+        expect(page.locator("#chat > table tbody td")).to_have_text([":other[A | B]", "plain"])
+        expect(page.locator("#chat > table strong")).to_have_text("plain")
+
+
 def test_task_card_uses_real_long_description_and_shared_expandable_body(
     dashboard_browser: Browser,
 ):

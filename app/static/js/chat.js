@@ -2581,7 +2581,10 @@ const _RICH_CALLOUTS = {
     caution: ['err', '!', 'Caution'],
 };
 const _RICH_INLINE_START = new RegExp(':(?:' + [...Object.keys(_RICH_BADGES), 'bar'].join('|') + ')\\[');
-const _RICH_INLINE = /^:([a-z]+)\[((?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/;
+const _RICH_INLINE_LABEL = /(?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()<>]|\([^\s()<>]*\))+\)|[^\[\]\r\n`])+/;
+const _RICH_INLINE = new RegExp(String.raw`^:([a-z]+)\[(${_RICH_INLINE_LABEL.source})\]`);
+const _RICH_TABLE_INLINE = new RegExp(String.raw`:[A-Za-z][\w-]*\[${_RICH_INLINE_LABEL.source}\]`, 'g');
+const _RICH_TABLE_INLINE_START = /:[A-Za-z][\w-]*\[/;
 const _RICH_INLINE_IN_LABEL = /(\\*):([a-z]+)\[((?:\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/g;
 const _RICH_BAR = /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*%?(?:\s*\|\s*(.*))?$/;
 const _RICH_CALLOUT = new RegExp(
@@ -2748,9 +2751,26 @@ function _renderRichLabel(label, allowBadges = true) {
     return escaped.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
 }
 
+function _tokenizeRichTable(src) {
+    const table = this.rules.block.table.exec(src);
+    if (!table || !this.rules.other.tableDelimiter.test(table[2])) return;
+
+    // Marked splits cells before inline parsing and strips one backslash from
+    // escaped pipes. Add that escape only where the inline label needs it.
+    const escaped = table[0].replace(_RICH_TABLE_INLINE, span => span.replace(/\\+\|?|\|/g, match => (
+        match.endsWith('|') && match.length % 2 === 1 ? '\\' + match : match
+    )));
+    const token = marked.Tokenizer.prototype.table.call(this, escaped);
+    if (token) token.raw = table[0];
+    return token;
+}
+
 function renderRichMarkdown(text) {
     if (!_RICH_INLINE_START.test(text) && !text.includes('[!')) {
-        const parsed = marked.parse(text);
+        const options = text.includes('|') && _RICH_TABLE_INLINE_START.test(text)
+            ? {tokenizer: Object.assign(new marked.Tokenizer(), {table: _tokenizeRichTable})}
+            : undefined;
+        const parsed = marked.parse(text, options);
         return typeof _sanitizeHtmlForMarkdown === 'function'
             ? _sanitizeHtmlForMarkdown(parsed)
             : DOMPurify.sanitize(parsed);
@@ -2775,6 +2795,7 @@ function renderRichMarkdown(text) {
             },
         }],
         tokenizer: {
+            table: _tokenizeRichTable,
             blockquote(src) {
                 const header = _RICH_CALLOUT.exec(src);
                 if (!header) return false;

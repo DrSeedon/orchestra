@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** chat Markdown tables splitting progress bars, badges and literal
+  inline markers at pipes inside their labels (V-1666).
+
 - **Fixed** hourly laptop backups resuming large snapshots across daily
   rollover. Verified progress now defers without an alarm. Stalls, stale
   copies and failed task pushes still alert. Added a [DB-only retry and

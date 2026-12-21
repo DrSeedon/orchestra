@@ -282,6 +282,58 @@ test('fenced, indented, mixed, escaped, multiline and incomplete backticked badg
     }
 });
 
+test('GFM tables retain every column around semantic and literal inline markup', () => {
+    const table = render([
+        '| Metric | :info[Reading | live] | Tail |',
+        '| :--- | :---: | ---: |',
+        '| Bare | :bar[4.3% | 7d] | **first** |',
+        '| Backticked | `:bar[4.3% | 7d]` | **second** |',
+        '| Code label | :ok[`A | B`] | **third** |',
+        '| Mixed code | `literal :ok[A | B]` | **fourth** |',
+        String.raw`| Escaped marker | \:ok[A | B] | **fifth** |`,
+        String.raw`| Escaped pipe | :bar[4.3% \| 7d] | **sixth** |`,
+        '| Link label | :ok[[A | B](https://example.test/a_(b))] | **seventh** |',
+        '| Invalid bar | :bar[invalid | label] | **eighth** |',
+        '| Empty segment | :info[x || y] | **ninth** |',
+        String.raw`| Double slash | :ok[A \\| B] | **tenth** |`,
+        '',
+        'After the table.',
+    ].join('\n'));
+    const bar = '<span class="rich-bar rich-ok"><progress max="100" value="4.3" aria-hidden="true"></progress><span>4.3% · 7d</span></span>';
+    const body = table.match(/<tbody>([\s\S]+)<\/tbody>/)[1];
+    const rows = [...body.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(([, row]) => row);
+    const cells = rows.map(row => [...row.matchAll(/<td align="(left|center|right)">(.*?)<\/td>/g)]);
+    assert.match(table, /<th align="center"><span class="rich-badge rich-info">Reading \| live<\/span><\/th>/);
+    assert.ok(cells.every(row => row.map(cell => cell[1]).join() === 'left,center,right'));
+    assert.deepEqual(cells.map(row => row[1][2]), [
+        bar, bar, '<span class="rich-badge rich-ok"><code>A | B</code></span>',
+        '<code>literal :ok[A | B]</code>', ':ok[A | B]', bar,
+        '<span class="rich-badge rich-ok"><a href="https://example.test/a_(b)" target="_blank" rel="noopener">A | B</a></span>',
+        'invalid | label', '<span class="rich-badge rich-info">x || y</span>',
+        String.raw`<span class="rich-badge rich-ok">A \\| B</span>`,
+    ]);
+    const tails = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+    assert.deepEqual(cells.map(row => row[2][2]), tails.map(tail => `<strong>${tail}</strong>`));
+    assert.match(table, /<\/table>\n<p>After the table\.<\/p>/);
+});
+
+test('literal table markup keeps plain Markdown and respects block boundaries', () => {
+    const table = [
+        '| Item | :badge[A | B] | Tail |',
+        '| --- | --- | --- |',
+        '| Plain | :other-1[A | B] | [end](https://example.test/) |',
+        '| Incomplete | :other[A | end |',
+        '| Escaped | \\:badge[A | B] | `A \\| B` |',
+    ].join('\n');
+    const expectedInsideTable = table.replaceAll('A | B]', String.raw`A \| B]`);
+    assert.equal(render(table), marked.parse(expectedInsideTable));
+    const fence = `~~~md\n${table}\n~~~`;
+    const paragraph = ':badge[A | B] and `:other[A | B]`';
+    assert.equal(render(`${fence}\n\n${paragraph}`), marked.parse(`${fence}\n\n${paragraph}`));
+    const ordinary = '| Item | Value | Tail |\n| --- | --- | --- |\n| A | `one | two` | Tail |';
+    assert.ok(render(`:ok[Ready]\n\n${ordinary}`).endsWith(marked.parse(ordinary)));
+});
+
 test('empirical badge aliases render in tables, callout titles and backticks without leaking raw syntax', () => {
     const md = [
         '> [!warn] Статус :bad[ACTIVE — жжёт в минус] · `:warning[check]` · :good[OK]',
