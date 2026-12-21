@@ -71,10 +71,15 @@ def primary_topic(name: str) -> tuple[int, int] | None:
     return chat, topic
 
 
+def _acp_cursor(c, dest):
+    # A released lease can still have unknown sends. Even zero parts do not
+    # prove a dropped delivery on this separate resumable stream.
+    return (c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_tg_cursor'").fetchone()
+            and c.execute("SELECT 1 FROM acp_tg_cursor WHERE destination=?",
+                          (":".join(map(str, dest)),)).fetchone())
+
+
 def _primary_streams(c):
-    # ACP has its own resumable cursor and unknown-send handling. Even a
-    # zero-part ACP delivery may be awaiting a retry or reconciliation.
-    acp = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_tg_cursor'").fetchone()
     for row in c.execute("""SELECT r.session_id,r.chat_id,r.topic_id,s.name FROM tg_read_streams r
                             JOIN sessions s ON s.id=r.session_id AND s.status!='archived'
                             WHERE NOT EXISTS (SELECT 1 FROM sessions other WHERE other.name=s.name
@@ -82,10 +87,86 @@ def _primary_streams(c):
         dest = tuple(row[:3])
         if primary_topic(row["name"]) != dest[1:]:
             continue
-        if acp and c.execute("SELECT 1 FROM acp_tg_cursor WHERE destination=?",
-                             (":".join(map(str, dest)),)).fetchone():
-            continue
-        yield dest
+        if not _acp_cursor(c, dest):
+            yield dest
+
+
+def _attention_reference(c, row):
+    """Require the same explicit call or durable notification as stream_logs."""
+    bridge = sys.modules.get("app.tg_bridge")
+    if not bridge or row["ack_type"] not in ("tool", "tool_update", "tool_result"):
+        return False
+    log = c.execute("""SELECT tool_name,tool_is_error,content FROM logs WHERE id=? AND session_id=?""",
+                    (row["ack_id"], row["session_id"])).fetchone()
+    if log["tool_is_error"]:
+        return False
+    if row["ack_type"] == "tool_result":
+        if log["tool_name"] != bridge.TG_NOTIFY_TOOL:
+            return False
+        receipt = bridge._attention_from_tool_result(log["content"])
+        return bool(receipt and c.execute("""SELECT 1 FROM attention_events
+                                             WHERE id=? AND source_session_id=?""",
+                                          (receipt["event_id"], row["session_id"])).fetchone())
+    from app.acp_tg_delivery import parts
+
+    tool, _ = bridge._unwrap_orchestra_tool_call(*parts(dict(log)))
+    return tool == bridge.TG_NOTIFY_TOOL
+
+
+def _terminal_reference(c, row, direct):
+    """Verify stream_logs' fallback when the turn produced no answer."""
+    sid, ack, end = row["session_id"], row["ack_id"], row["log_id"]
+    if not direct and not (ack == row["attention_id"] and ack < end and _attention_reference(c, row)):
+        return False
+
+    # A previous answer would own the anchor. Bound the backward walk and
+    # fail closed if the turn boundary or the referenced action is uncertain.
+    found = direct
+    update = row["ack_type"] == "tool_update"
+    open_action = False
+    previous = c.execute("""SELECT id,type,
+                             CASE WHEN type IN ('tool','tool_result') THEN tool_use_id END AS tool_use_id,
+                             CASE WHEN type='status' THEN instr(content,'turn ended') END AS ended
+                             FROM logs WHERE session_id=? AND id<? ORDER BY id DESC LIMIT ?""",
+                          (sid, end, _MAX_WINDOW + 1))
+    for index, event in enumerate(previous):
+        if index == _MAX_WINDOW:
+            return False
+        if event["type"] == "text":
+            text = c.execute("SELECT origin,origin_detail FROM logs WHERE id=?", (event["id"],)).fetchone()
+            if not internal_text(text):
+                return False
+        if event["ended"]:
+            break
+        if event["id"] == ack:
+            found = True
+        elif update and found and not open_action:
+            if event["type"] == "tool_result" and event["tool_use_id"] in (None, "", row["tool_use_id"]):
+                return False
+            if event["type"] == "tool" and event["tool_use_id"] == row["tool_use_id"]:
+                open_action = True
+    return found and (not update or bool(row["tool_use_id"] and open_action))
+
+
+def _retirable(c, row):
+    direct = row["ack_id"] == row["log_id"] and row["attention_id"] == 0
+    if row["type"] in ("text", "user_message"):
+        return direct
+    if row["turn_end"] and row["ack_id"] < row["log_id"] and row["ack_type"] == "text":
+        return True
+
+    # Legacy rows lack the failure metadata needed for non-answer sends.
+    if (row["attempt_state"] != "open" or not isinstance(row["owner_epoch"], str)
+            or not re.fullmatch("[0-9a-f]{32}", row["owner_epoch"])
+            or 0 < row["first_msg_id"] <= row["before_msg_id"]):
+        return False
+    kinds = {part[0] for part in c.execute("SELECT kind FROM tg_read_parts WHERE delivery_id=?", (row["id"],))}
+    if row["error_send"]:
+        return direct and kinds <= {"text", "split", "teaser", "document"}
+    if not row["terminal"]:
+        return False
+    allowed = {"anchor"} if direct else {"anchor", "notify"}
+    return kinds <= allowed and _terminal_reference(c, row, direct)
 
 
 def reconcile_startup():
@@ -97,18 +178,19 @@ def reconcile_startup():
         c.execute("BEGIN IMMEDIATE")
         streams = set(_primary_streams(c))
         for dest in streams:
-            # Canonical stream rows only. Legacy rows have neither owner nor
-            # failure metadata. A terminal anchor must refer to a real answer.
-            c.execute("""UPDATE tg_read_deliveries AS d SET attempt_state='interrupted'
-                         WHERE session_id=? AND chat_id=? AND topic_id=? AND complete=0
+            candidates = c.execute("""
+                         SELECT d.*,l.type,a.type AS ack_type,a.tool_use_id,
+                           CASE WHEN l.type='status' THEN instr(l.content,'turn ended') END AS turn_end,
+                           CASE WHEN l.type='status' THEN
+                             l.content='turn ended' OR l.content GLOB 'turn ended (*' END AS terminal,
+                           CASE WHEN l.type='error' THEN l.content NOT LIKE 'compact attempt %' END AS error_send
+                         FROM tg_read_deliveries d
+                         JOIN logs l ON l.id=d.log_id AND l.session_id=d.session_id
+                         LEFT JOIN logs a ON a.id=d.ack_id AND a.session_id=d.session_id
+                         WHERE d.session_id=? AND chat_id=? AND topic_id=? AND complete=0
                          AND covered=0 AND ack_id>0 AND source='log:'||log_id AND generation>0
                          AND ((attempt_state='legacy' AND owner_epoch='') OR
                               (attempt_state='open' AND owner_epoch<>'' AND owner_epoch<>?))
-                         AND EXISTS (SELECT 1 FROM logs l WHERE l.id=d.log_id AND l.session_id=d.session_id
-                            AND ((l.type IN ('text','user_message') AND d.ack_id=d.log_id AND d.attention_id=0)
-                              OR (l.type='status' AND instr(l.content,'turn ended')>0 AND d.ack_id<d.log_id
-                                  AND EXISTS (SELECT 1 FROM logs a WHERE a.id=d.ack_id
-                                              AND a.session_id=d.session_id AND a.type='text'))))
                          AND before_msg_id BETWEEN 0 AND ?
                          AND ((first_msg_id=0 AND last_msg_id=0) OR
                               (first_msg_id>0 AND last_msg_id BETWEEN first_msg_id AND ?))
@@ -119,7 +201,9 @@ def reconcile_startup():
                          AND NOT EXISTS (SELECT 1 FROM tg_read_parts WHERE delivery_id=d.id
                              AND (message_id<=0 OR kind NOT IN
                                   ('text','split','teaser','document','media','preview','anchor','notify')))""",
-                      (*dest, _EPOCH, _MAX_ID, _MAX_ID))
+                         (*dest, _EPOCH, _MAX_ID, _MAX_ID))
+            retired = [(row["id"],) for row in candidates if _retirable(c, row)]
+            c.executemany("UPDATE tg_read_deliveries SET attempt_state='interrupted' WHERE id=?", retired)
     _startup_streams.update((*key, *dest) for dest in streams)
     _started.add(key)
 
@@ -567,6 +651,23 @@ def start_inbox(c, dest, first_after):
                      ORDER BY ack_id LIMIT 1),?)))""", (*dest, first_after, *dest, first_after))
 
 
+def internal_text(row, *, strict=False):
+    """Match the primary bridge's progress-only messages using provenance alone."""
+    if not strict and row["origin"] in ("unknown", "user"):
+        return False
+    bridge = sys.modules.get("app.tg_bridge")
+    if bridge is None:
+        return False
+    try:
+        log = db._decode_log_provenance(dict(row))
+    except (TypeError, ValueError):
+        if strict:
+            raise
+        return False
+    return (bridge._is_platform_text_message(log) and
+            bridge._is_internal_chatter(log, bridge._incoming_message_parts(log, "")[0]))
+
+
 def _checkpoint(dest, last_id, recover):
     key = (db.DB_PATH, _EPOCH, *dest)
     with db._conn() as c:
@@ -588,17 +689,13 @@ def _checkpoint(dest, last_id, recover):
                 # The bridge attaches at the tail after a restart. Account for
                 # text it skipped, without replaying it or scanning old history.
                 rows = c.execute("""SELECT id,type,origin,origin_detail,tool_name,tool_is_error,
-                                           substr(content,1,4096) AS content
+                                           CASE WHEN type='tool_result' THEN substr(content,1,4096) END AS content
                                     FROM logs WHERE session_id=? AND id>? AND id<=?
                                     ORDER BY id LIMIT ?""",
                                  (dest[0], stream[0], last_id, _MAX_WINDOW + 1)).fetchall()
                 for row in rows[:_MAX_WINDOW]:
                     if row["type"] == "text":
-                        bridge = sys.modules["app.tg_bridge"]
-                        log = db._decode_log_provenance(dict(row))
-                        if (bridge._is_platform_text_message(log) and
-                                bridge._is_internal_chatter(log, bridge._incoming_message_parts(
-                                    log, "")[0])):
+                        if internal_text(row, strict=True):
                             continue
                         state = "interrupted" if row["id"] > skipped_after else "gap"
                         _begin(c, dest, f"log:{row['id']}", row["id"], row["id"], state=state)

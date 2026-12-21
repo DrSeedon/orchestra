@@ -82,6 +82,10 @@
   The model receives a placeholder while the saved conversation keeps the
   original reference (V-1584).
 
+- **Fixed** read positions stalling after an interrupted end-of-turn notice
+  or error message. The dashboard can also advance past internal progress
+  messages once a later reply is confirmed read (V-1664).
+
 - **Fixed** Telegram and dashboard read positions getting stuck after a bridge
   restart interrupted a reply. Later confirmed replies can advance both
   positions while known message parts still limit reads (V-1580).

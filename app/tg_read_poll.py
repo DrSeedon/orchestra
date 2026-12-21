@@ -143,7 +143,10 @@ def _prefix(c, target, checked, watermark):
     sid = target.dest[0]
     if _unbound(c, target):
         return checked, 0
-    logs = c.execute("""SELECT id,type FROM logs WHERE session_id=? AND id>? AND id<=?
+    logs = c.execute("""SELECT id,type,CASE WHEN type='text' THEN origin END AS origin,
+                        CASE WHEN type='text' AND origin NOT IN ('unknown','user')
+                             THEN origin_detail END AS origin_detail
+                        FROM logs WHERE session_id=? AND id>? AND id<=?
                         ORDER BY id LIMIT ?""", (sid, checked, target.latest, registry._MAX_WINDOW)).fetchall()
     if not logs:
         return checked, 0
@@ -174,12 +177,24 @@ def _prefix(c, target, checked, watermark):
         if direct and row["log_id"] == ack and 0 < row["first_msg_id"] <= row["last_msg_id"]:
             confirmed.add(ack)
     cursor = 0
+    stream_through = None
     for row in logs:
         if row["id"] > through:
             break
         if row["type"] == "text":
             if row["id"] in interrupted:
                 continue
+            if registry.internal_text(row):
+                # The primary stream folds internal chatter into progress. It
+                # proves no read and cannot excuse any earlier delivery barrier.
+                if stream_through is None:
+                    stream = c.execute("""SELECT through_id FROM tg_read_streams
+                                          WHERE session_id=? AND chat_id=? AND topic_id=?""", target.dest).fetchone()
+                    stream_through = stream[0] if stream and not registry._acp_cursor(c, target.dest) else 0
+                if row["id"] <= stream_through:
+                    continue
+                through = row["id"] - 1
+                break
             if row["id"] not in confirmed:
                 through = row["id"] - 1
                 break
