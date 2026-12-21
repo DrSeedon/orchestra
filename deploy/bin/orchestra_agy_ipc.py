@@ -26,6 +26,7 @@ import ipaddress
 import json
 import os
 import pwd
+import re
 import signal
 import socket
 import struct
@@ -102,6 +103,8 @@ TOOL_STRIP_EXACT = frozenset({
     "ENV",
     "GEMINI_CLI_HOME",
     "ANTIGRAVITY_CLI_HOME",
+    "ORCHESTRA_AGY_AUTO_COMPACT_OVERRIDE",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
     "ANTIGRAVITY_PROXY_URL",
     "CODEX_PROXY_URL",
     "CLAUDE_PROXY_URL",
@@ -375,6 +378,16 @@ def _handle_spawner_conn(conn: socket.socket, kesha_uid: int, agy_gid: int) -> N
             ks = str(k)
             if ks in SPAWNER_ENV_EXACT_ALLOWLIST:
                 clean_env[ks] = str(v)
+
+        # The caller selects the profile. Revalidate the translated ACP option before forwarding.
+        compact = caller_env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+        if (
+            argv[1:2] == ["acp"]
+            and isinstance(compact, str)
+            and re.fullmatch(r"[1-9][0-9]{1,2}K", compact)
+            and 80 <= int(compact[:-1]) <= 750
+        ):
+            clean_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = compact
 
         safe_np = sanitize_no_proxy_strict(str(caller_env.get("NO_PROXY") or caller_env.get("no_proxy") or ""))
         if not allow_dc:
