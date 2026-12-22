@@ -9132,6 +9132,7 @@ async function api(url, opts = {}) {
         }
         let data;
         let error;
+        let observation;
         try {
             try {
                 const timeout = AbortSignal.timeout(opts.timeoutMs ?? (isGet ? _API_TIMEOUT_MS : _API_MUTATION_TIMEOUT_MS));
@@ -9145,18 +9146,16 @@ async function api(url, opts = {}) {
                     }
                 }
                 const resp = await fetch(url, { headers, ...requestOpts, signal });
-                Connection.observe(resp, url);
+                observation = Connection.observe(resp, url);
                 onResponse?.(resp);
                 if (resp.status === 304) {
                     data = null;
-                    _pollNoteSuccess(pollKey);
-                    Connection.ok(url);
                 } else if (!resp.ok) {
                     const text = await resp.text();
                     // Отказ на время перезапуска — штатный и повторяемый: вызов отклонён ДО
                     // побочного эффекта. Юзер до этого получал в чат сырой служебный JSON.
                     if (Connection.restartFromBody(resp.status, text)) {
-                        Connection.setRestarting(true);
+                        if (!observation?.stale) Connection.setRestarting(true);
                         const refused = new Error(T('Orchestra is restarting — call rejected before changes. Retry in a few seconds.'));
                         refused.name = 'RestartPendingError';
                         throw refused;
@@ -9164,9 +9163,10 @@ async function api(url, opts = {}) {
                     const serverError = new Error(`${resp.status}: ${text}`);
                     serverError.status = resp.status;
                     throw serverError;
-                }
-                else {
+                } else {
                     data = await resp.json();
+                }
+                if (!observation?.stale) {
                     _pollNoteSuccess(pollKey);
                     Connection.ok(url);
                 }
@@ -9200,6 +9200,7 @@ async function api(url, opts = {}) {
         const broken = error.name === 'TimeoutError' || error.name === 'TypeError';
         const transient = broken || (Number(error.status) >= 500 && Number(error.status) < 600);
         if (!broken || attempt >= attempts) {
+            if (observation?.stale) throw error;
             if (transient) _pollNoteFailure(pollKey, error);
             if (broken && attempts > 1) {
                 // Background polls report 1 logical slow failure so Connection's SLOW_FAILS_TO_WARN

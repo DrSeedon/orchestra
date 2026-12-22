@@ -14,6 +14,9 @@
   lists and usage reports do less repeated work, and static assets reuse
   compressed responses (V-1775).
 
+- **Fixed** Late responses from an older server process no longer trigger
+  false restart or update notices on the dashboard (V-1784).
+
 - **Changed** Hub Opus and Sonnet 5.5 and 5.6 require a designated studio
   project, including direct owner requests and Triplet or Quartet councils
   (V-1771, reversing V-1746).

@@ -23,6 +23,7 @@ window.Connection = (() => {
     let pendingTransient = null;
     let suppressTransientUntil = 0;
     let lastGenerationRecoverAt = 0;
+    let generationStart = null;
     const GENERATION_RECOVER_COOLDOWN_MS = 30000;
     let lastDegradedHealAt = 0;
     let degradedHealTimer = null;
@@ -501,6 +502,26 @@ window.Connection = (() => {
         }
     }
 
+    function parseGenerationStart(generation, startedAt) {
+        // Only a pair from one response can establish process order. Require a
+        // zone and reject normalized dates (e.g. February 30) and loose JS dates.
+        if (!generation || !startedAt) return null;
+        const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$/.exec(startedAt);
+        if (!parts) return null;
+        const [, wall, fraction = '', zone] = parts;
+        const utc = Date.parse(wall + zone);
+        if (!Number.isFinite(utc) || new Date(wall + 'Z').toISOString().slice(0, 19) !== wall) return null;
+        // Date.parse loses sub-millisecond precision. Compare fractional digits
+        // separately so equivalent offsets and trailing zeros still tie.
+        return {generation, utc, fraction: fraction.replace(/0+$/, '')};
+    }
+
+    function olderThanCurrent(start) {
+        return Boolean(start && generationStart?.generation === state.generation
+            && (start.utc < generationStart.utc
+                || (start.utc === generationStart.utc && start.fraction < generationStart.fraction)));
+    }
+
     function observe(response, url = '') {
         if ((response?.status === 401 || isLoginRedirect(response))
             && typeof _resetChatAuth === 'function') _resetChatAuth(new Error('401: Unauthorized'));
@@ -512,10 +533,11 @@ window.Connection = (() => {
         const serverBuild = header('X-Orchestra-Build');
         const previous = state.generation || storageGet(GENERATION_KEY);
         const changed = Boolean(previous && generation && previous !== generation);
-        const startedMs = Date.parse(startedAt);
-        // Первый визит без сохранённого поколения — не рестарт: ничего не перезагружаем.
-        const recentFirstStart = false;
+        const start = parseGenerationStart(generation, startedAt);
+        if (olderThanCurrent(start)) return {stale: true};
         if (generation) {
+            // A generation change without a usable time invalidates the old pair.
+            if (start || changed) generationStart = start;
             state.generation = generation;
             storageSet(GENERATION_KEY, generation);
         }
@@ -555,8 +577,9 @@ window.Connection = (() => {
                 });
             } catch {}
         }
-        if (restarting === '1') return setRestarting(true);
-        if ((changed || recentFirstStart) && Date.now() - lastGenerationRecoverAt > GENERATION_RECOVER_COOLDOWN_MS) {
+        if (restarting === '1') {
+            setRestarting(true);
+        } else if (changed && Date.now() - lastGenerationRecoverAt > GENERATION_RECOVER_COOLDOWN_MS) {
             lastGenerationRecoverAt = Date.now();
             wasDown = true;
             restartPending = false;
@@ -565,6 +588,8 @@ window.Connection = (() => {
             restartPending = false;
             set('recovering', {reason: 'restart', path: pathOf(url)});
         }
+        // The API may still be reading the body when another process takes over.
+        return {get stale() { return olderThanCurrent(start); }};
     }
 
     function restartFromBody(status, text) {
@@ -698,7 +723,7 @@ window.Connection = (() => {
                 if (sequence < lastSettledHeartbeat) return;
             }
             lastSettledHeartbeat = sequence;
-            observe(response, '/api/models');
+            if (observe(response, '/api/models').stale) return;
             if (response.headers.get('X-Orchestra-Restarting') === null
                 && restartPending && Date.now() - restartPendingSince > RESTART_MAX_MS) {
                 setRestarting(false);
@@ -714,8 +739,6 @@ window.Connection = (() => {
             if (response.status < 502) {
                 _pollNoteSuccess('heartbeat');
                 ok('/api/models');
-                const build = response.headers.get('X-Orchestra-Build');
-                if (build) showBuildBanner(build);
             } else {
                 _pollNoteFailure('heartbeat', {name: 'TypeError'});
                 fail('/api/models', {name: 'TypeError', status: response.status});
@@ -769,6 +792,7 @@ window.Connection = (() => {
             slowCounts.clear();
             consecutiveFailures = 0;
             lastGenerationRecoverAt = 0;
+            generationStart = null;
         },
     };
 })();
