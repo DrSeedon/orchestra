@@ -2735,7 +2735,7 @@ function _loadedImagePlaceholder(sourceEl) {
 const _VIEWER_IMAGE_REUSE_MS = 30_000;
 const _VIEWER_IMAGE_REUSE_BYTES = 8 * 1024 * 1024;
 let _viewerImageCache = null;
-let _viewerImageEpoch = 0;
+let _viewerImageSession = null;
 
 function _releaseViewerImageBlob(resource) {
     if (!resource.users && resource !== _viewerImageCache) URL.revokeObjectURL(resource.url);
@@ -2752,32 +2752,87 @@ function _clearViewerImageCache() {
 }
 
 function _resetViewerImageCache() {
-    ++_viewerImageEpoch;
+    _viewerImageSession?.abort();
+    _viewerImageSession = null;
     _clearViewerImageCache();
 }
 
 window.addEventListener?.('pagehide', _resetViewerImageCache);
 
-function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
+function _viewerOriginalSize(response) {
+    if (response.redirected || response.headers.get('X-Preview-Downscaled') !== '1') return null;
+    const width = Number(response.headers.get('X-Original-Width'));
+    const height = Number(response.headers.get('X-Original-Height'));
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) return null;
+    return {width, height};
+}
+
+function _loadViewerImage(img, src, {sourceEl, zoomCtrl, onLoad, onError} = {}) {
     const screen = _imageScreenUrl(src);
     const placeholder = _loadedImagePlaceholder(sourceEl);
     const events = new AbortController();
     const {signal} = events;
     let originalSrc = src;
     try { originalSrc = new URL(src, window.location.href).href; } catch {}
-    const epoch = _viewerImageEpoch;
-    const isCurrent = () => !signal.aborted && epoch === _viewerImageEpoch;
+    _viewerImageSession ??= new AbortController();
+    const session = _viewerImageSession.signal;
+    const isCurrent = () => !signal.aborted && !session.aborted;
     let resource = null;
     let retainOnLoad = false;
     let expectedSrc = originalSrc;
+    let originalUrl = null;
+    let decoder = null;
+    let badge = null;
     if (placeholder) {
         img.before(placeholder);
         img.dataset.previewPending = 'true';
     }
 
+    const finishPending = () => {
+        badge?.remove();
+        badge = null;
+        decoder?.removeAttribute('src');
+        decoder = null;
+    };
+    const releaseOriginal = () => {
+        finishPending();
+        if (originalUrl) URL.revokeObjectURL(originalUrl);
+        originalUrl = null;
+    };
+    const loadOriginal = async () => {
+        if (!isCurrent()) return;
+        badge = document.createElement('span');
+        badge.className = 'img-original-pending';
+        badge.setAttribute('role', 'status');
+        badge.textContent = T('Loading original…');
+        img.after(badge);
+        try {
+            const response = await fetch(src, {cache: 'no-store', mode: 'same-origin', redirect: 'error', signal});
+            if (!isCurrent()) return;
+            if (!response.ok) throw new Error('Original image unavailable');
+            const blob = await response.blob();
+            if (!isCurrent()) return;
+            originalUrl = URL.createObjectURL(blob);
+            decoder = new Image();
+            decoder.src = originalUrl;
+            await decoder.decode();
+            if (!isCurrent()) return;
+            // Replace only the selected source. The live element owns the latest
+            // zoom and pan, animation, pointer handlers and responsive fit geometry.
+            expectedSrc = originalUrl;
+            img.srcset = `${originalUrl} 1x`;
+        } catch {
+            releaseOriginal();
+        }
+    };
+
     img.addEventListener('load', () => {
-        if (img.currentSrc !== expectedSrc) return;
-        if (retainOnLoad && isCurrent() && img.naturalWidth && img.naturalHeight
+        if (!isCurrent() || img.currentSrc !== expectedSrc) return;
+        if (expectedSrc === originalUrl) {
+            finishPending();
+            return;
+        }
+        if (retainOnLoad && img.naturalWidth && img.naturalHeight
             && Math.max(img.naturalWidth, img.naturalHeight) <= 2560) {
             retainOnLoad = false;
             _clearViewerImageCache();
@@ -2790,7 +2845,15 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
         }
         placeholder?.remove();
         delete img.dataset.previewPending;
-        onLoad?.();
+        const size = resource?.original;
+        if (size) {
+            // Preserve fit even on wide screens and when the preview rounded
+            // its short edge to the nearest pixel.
+            img.style.aspectRatio = `${size.width} / ${size.height}`;
+            img.style.maxWidth = `min(${img.style.maxWidth || '100%'}, ${img.naturalWidth}px)`;
+        }
+        onLoad?.(size);
+        zoomCtrl?.imageReady(size, size ? loadOriginal : null);
     }, {signal});
     const releaseScreen = () => {
         if (!resource) return;
@@ -2804,8 +2867,12 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
         img.removeAttribute('srcset');
     };
     img.addEventListener('error', () => {
-        if (img.currentSrc !== expectedSrc) return;
-        if (resource && expectedSrc === resource.url) {
+        if (!isCurrent() || img.currentSrc !== expectedSrc) return;
+        if (expectedSrc === originalUrl) {
+            expectedSrc = resource.url;
+            img.srcset = `${expectedSrc} 1x`;
+            releaseOriginal();
+        } else if (resource && expectedSrc === resource.url) {
             if (resource === _viewerImageCache) _clearViewerImageCache();
             showOriginal();
             releaseScreen();
@@ -2852,7 +2919,7 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
             const etag = response.headers.get('ETag');
             retainOnLoad = response.status === 200 && canStore(response)
                 && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag) && blob.size <= _VIEWER_IMAGE_REUSE_BYTES;
-            showScreen({screen, etag, url: URL.createObjectURL(blob), users: 0});
+            showScreen({screen, etag, original: _viewerOriginalSize(response), url: URL.createObjectURL(blob), users: 0});
         };
         loadScreen().catch(() => {
             if (!isCurrent()) return;
@@ -2861,14 +2928,19 @@ function _loadViewerImage(img, src, {sourceEl, onLoad, onError} = {}) {
         });
     }
     img.src = src;
-    return () => {
+    const release = () => {
         events.abort();
         placeholder?.remove();
         delete img.dataset.previewPending;
         img.removeAttribute('src');
-        img.removeAttribute('srcset');
+        // A session ending before the first response can leave the inert
+        // candidate selected. No URL from the previous session survives.
+        if (!session.aborted || resource) img.removeAttribute('srcset');
+        releaseOriginal();
         releaseScreen();
     };
+    session.addEventListener('abort', release, {signal});
+    return release;
 }
 
 const _videoPreviewResume = (() => {
@@ -3125,6 +3197,7 @@ function openImageLightbox(src, opts = {}) {
         const local = _localImageRoute(activeSrc);
         hud = zoomCtrl.createControls({
             variant: 'hud',
+            actualLabel: '1:1',
             openHref: activeSrc,
             downloadHref: local ? _imageOriginalDownloadUrl(activeSrc) : '',
         });
@@ -3144,6 +3217,7 @@ function openImageLightbox(src, opts = {}) {
         const image = media;
         releaseImage = _loadViewerImage(image, activeSrc, {
             sourceEl,
+            zoomCtrl,
             onError: () => { image.alt = T('Image unavailable'); },
         });
     };
@@ -3257,7 +3331,7 @@ function _resolveLightboxGallery(fullSrc, opts = {}) {
 
 function attachImageZoomPan(viewportEl, imgEl, options = {}) {
     const minScale = Number.isFinite(options.minScale) ? options.minScale : 1;
-    const maxScale = Number.isFinite(options.maxScale) ? options.maxScale : 8;
+    let maxScale = Number.isFinite(options.maxScale) ? options.maxScale : 8;
     const stepFactor = Number.isFinite(options.stepFactor) ? options.stepFactor : 1.35;
     const dblClickScale = Number.isFinite(options.dblClickScale) ? options.dblClickScale : 2.5;
     const dblClickToggle = options.dblClickToggle !== false;
@@ -3268,6 +3342,10 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
     let tx = 0;
     let ty = 0;
     let destroyed = false;
+    let imageSize = null;
+    let pendingActual = null;
+    let wantsOriginal = false;
+    let loadOriginal = null;
 
     const activePointers = new Map();
     let isDragging = false;
@@ -3344,8 +3422,42 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
         }
     }
 
+    function _requestOriginal() {
+        wantsOriginal = true;
+        const start = loadOriginal;
+        loadOriginal = null;
+        start?.();
+    }
+
+    function imageReady(size, load) {
+        if (destroyed || imageSize) return;
+        imageSize = size || {width: imgEl.naturalWidth, height: imgEl.naturalHeight};
+        loadOriginal = load;
+        if (pendingActual) showActualSize(pendingActual);
+        else if (wantsOriginal) _requestOriginal();
+    }
+
+    function showActualSize(opts = {}) {
+        if (destroyed) return;
+        _requestOriginal();
+        if (!imageSize) {
+            pendingActual = opts;
+            return;
+        }
+        // The fit box can have fractional CSS pixels. object-fit:contain uses
+        // the limiting axis, including on an EXIF-oriented portrait.
+        const style = getComputedStyle(imgEl);
+        const width = parseFloat(style.width) || imgEl.offsetWidth;
+        const height = parseFloat(style.height) || imgEl.offsetHeight;
+        if (!width || !height) return;
+        const ratio = Math.max(imageSize.width / width, imageSize.height / height);
+        const target = opts.toggle && ratio <= 1.05 ? 2 : ratio;
+        maxScale = Math.max(maxScale, target);
+        setScale(target, {animate: true, ...opts, actual: true});
+    }
+
     function _applyTransform(animate = false) {
-        if (scale <= minScale + 0.01) {
+        if (scale <= minScale) {
             scale = minScale;
             tx = 0;
             ty = 0;
@@ -3373,14 +3485,16 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
         imgEl.dataset.zoomTy = String(Math.round(ty * 100) / 100);
         _syncControls();
         if (onScaleChange) onScaleChange(scale, { tx, ty, isZoomed });
+        if (scale > minScale * 1.05 && !wantsOriginal) _requestOriginal();
     }
 
-    function setScale(targetScale, { clientX = null, clientY = null, animate = false } = {}) {
+    function setScale(targetScale, { clientX = null, clientY = null, animate = false, actual = false } = {}) {
         if (destroyed) return;
+        pendingActual = null;
         const metrics = _getBaseMetrics();
         const oldScale = scale;
         const nextScale = Math.max(minScale, Math.min(maxScale, targetScale));
-        if (nextScale <= minScale + 0.01) {
+        if (!actual && nextScale <= minScale + 0.01) {
             scale = minScale;
             tx = 0;
             ty = 0;
@@ -3420,6 +3534,7 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
 
     function reset({ animate = true } = {}) {
         if (destroyed) return;
+        pendingActual = null;
         scale = minScale;
         tx = 0;
         ty = 0;
@@ -3533,6 +3648,7 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
             activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         }
         if (pinchState && activePointers.size >= 2) {
+            pendingActual = null;
             const pts = Array.from(activePointers.values());
             const [a, b] = pts;
             const dist = Math.hypot(b.x - a.x, b.y - a.y);
@@ -3605,6 +3721,7 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
 
     const onDblClick = (e) => {
         if (destroyed || !dblClickToggle) return;
+        if (e.target !== imgEl && !e.target.classList.contains('image-preview-placeholder')) return;
         e.preventDefault();
         e.stopPropagation();
         if (scale > minScale + 0.05) {
@@ -3647,7 +3764,7 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
         _applyTransform(false);
     };
 
-    function createControls({ variant = 'hud', openHref = '', downloadHref = '' } = {}) {
+    function createControls({ variant = 'hud', openHref = '', downloadHref = '', actualLabel = '' } = {}) {
         const wrap = document.createElement('div');
         wrap.className = variant === 'inline' ? 'img-zoom-inline' : 'img-zoom-hud';
         wrap.setAttribute('role', 'toolbar');
@@ -3685,7 +3802,18 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
         resetBtn.title = _t('Reset zoom');
         resetBtn.addEventListener('click', (e) => { e.stopPropagation(); reset(); });
 
-        wrap.append(outBtn, pctBtn, inBtn, resetBtn);
+        wrap.append(outBtn, pctBtn, inBtn);
+        if (actualLabel) {
+            const actualBtn = document.createElement('button');
+            actualBtn.type = 'button';
+            actualBtn.className = 'img-zoom-btn img-zoom-actual';
+            actualBtn.textContent = actualLabel;
+            actualBtn.title = _t('Actual size (1:1)');
+            actualBtn.setAttribute('aria-label', actualBtn.title);
+            actualBtn.addEventListener('click', () => showActualSize());
+            wrap.appendChild(actualBtn);
+        }
+        wrap.appendChild(resetBtn);
 
         if (openHref) {
             const sep = document.createElement('span');
@@ -3739,7 +3867,7 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
         viewportEl.removeEventListener('wheel', onWheel);
         viewportEl.removeEventListener('pointerdown', onPointerDown);
         imgEl.removeEventListener('dragstart', onDragStart);
-        imgEl.removeEventListener('dblclick', onDblClick);
+        viewportEl.removeEventListener('dblclick', onDblClick);
         window.removeEventListener('pointerdown', onWindowPointerDownCapture, true);
         window.removeEventListener('click', onWindowClickCapture, true);
         window.removeEventListener('resize', onResize);
@@ -3759,7 +3887,7 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
     viewportEl.addEventListener('wheel', onWheel, { passive: false });
     viewportEl.addEventListener('pointerdown', onPointerDown);
     imgEl.addEventListener('dragstart', onDragStart);
-    imgEl.addEventListener('dblclick', onDblClick);
+    viewportEl.addEventListener('dblclick', onDblClick);
     window.addEventListener('pointerdown', onWindowPointerDownCapture, true);
     window.addEventListener('click', onWindowClickCapture, true);
     window.addEventListener('resize', onResize);
@@ -3769,6 +3897,8 @@ function attachImageZoomPan(viewportEl, imgEl, options = {}) {
 
     return {
         setScale,
+        imageReady,
+        showActualSize,
         zoomBy,
         zoomIn,
         zoomOut,
@@ -3869,12 +3999,13 @@ function _renderFallbackPreviewImage(contentEl, rawUrl, altText, sourceEl) {
     const ctrl = attachImageZoomPan(stage, img, { keyboard: true });
     const actions = document.createElement('div');
     actions.className = 'fp-img-bar-actions';
-    actions.appendChild(ctrl.createControls({ variant: 'inline' }));
+    actions.appendChild(ctrl.createControls({ variant: 'inline', actualLabel: '1:1' }));
     bar.appendChild(actions);
     shell.append(bar, stage);
     contentEl.replaceChildren(shell);
     const release = _loadViewerImage(img, rawUrl, {
         sourceEl,
+        zoomCtrl: ctrl,
         onError: () => { img.alt = T('Image unavailable'); },
     });
     _filePreviewState.cleanups.push(release, () => ctrl.destroy());

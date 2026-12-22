@@ -48,15 +48,18 @@ class _Preview(NamedTuple):
     body: bytes
     width: int
     height: int
+    original_width: int
+    original_height: int
 
 
 def _render(stream: BinaryIO, size: int, edge: int) -> _Preview | None:
-    from PIL import Image, ImageOps
+    from PIL import ExifTags, Image, ImageOps
 
     hd = edge == _HD_EDGE
     with Image.open(stream, formats=("JPEG", "PNG", "BMP", "WEBP")) as source:
         if getattr(source, "is_animated", False):
             return None
+        original_width, original_height = source.size
         fits = max(source.size) <= edge
         # Small, lossless UI captures can be wide. Keep their exact pixels.
         area = source.width * source.height
@@ -77,6 +80,11 @@ def _render(stream: BinaryIO, size: int, edge: int) -> _Preview | None:
         if image.mode in {"P", "LA"} or "transparency" in image.info:
             image = image.convert("RGBA")
         image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+        # PNG may load EXIF after the pixel data. Read it after the decode limit
+        # check and before exif_transpose removes the orientation tag.
+        image.load()
+        if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):
+            original_width, original_height = original_height, original_width
         ImageOps.exif_transpose(image, in_place=True)
         if image.mode not in {"RGB", "RGBA"}:
             image = image.convert("RGB")
@@ -87,7 +95,7 @@ def _render(stream: BinaryIO, size: int, edge: int) -> _Preview | None:
         )
         if hd and output.tell() >= size:
             return None
-        return _Preview(output.getvalue(), image.width, image.height)
+        return _Preview(output.getvalue(), image.width, image.height, original_width, original_height)
 
 
 class _SourceChanged(Exception):
@@ -149,7 +157,9 @@ async def image_response(request: Request, original: FileResponse, preview: int)
     edge = max(64, min(preview, _HD_EDGE)) if preview > 0 else 0
     if path.suffix.lower() in {".gif", ".svg"} or info.st_size > _MAX_INPUT_BYTES:
         edge = 0
-    key = repr((path, _version(info), edge, "webp-v2")).encode()
+    # Refresh browser-cached HD previews so they receive the original dimensions.
+    variant = "webp-v3" if edge == _HD_EDGE else "webp-v2"
+    key = repr((path, _version(info), edge, variant)).encode()
     etag = '"' + hashlib.sha256(key).hexdigest()[:32] + '"'
     headers = {
         "Cache-Control": "no-cache",
@@ -183,6 +193,10 @@ async def image_response(request: Request, original: FileResponse, preview: int)
             if rendered:
                 headers["X-Preview-Width"] = str(rendered.width)
                 headers["X-Preview-Height"] = str(rendered.height)
+                headers["X-Original-Width"] = str(rendered.original_width)
+                headers["X-Original-Height"] = str(rendered.original_height)
+                downscaled = rendered.width < rendered.original_width or rendered.height < rendered.original_height
+                headers["X-Preview-Downscaled"] = "1" if downscaled else "0"
                 return Response(rendered.body, media_type="image/webp", headers=headers)
     original.headers.update(headers)
     return original

@@ -1424,12 +1424,26 @@ img[data-markdown-image-preview="1"] { cursor: zoom-in; }
     width: auto;
     height: auto;
     object-fit: contain;
-    pointer-events: none;
+    cursor: zoom-in;
 }
 .img-lightbox .image-preview-placeholder {
     max-width: 92vw;
     max-height: 92vh;
     border-radius: 8px;
+}
+.img-original-pending {
+    position: absolute;
+    top: max(12px, env(safe-area-inset-top));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 1;
+    pointer-events: none;
+    padding: 4px 10px;
+    border-radius: 100px;
+    background: rgba(15, 23, 42, 0.8);
+    color: #e2e8f0;
+    font-size: 12px;
+    white-space: nowrap;
 }
 img[data-preview-pending="true"] {
     position: absolute;
@@ -3702,6 +3716,9 @@ ol.fp-docx-list { list-style: decimal; }
     gap: 8px;
     flex-wrap: wrap;
     justify-content: flex-end;
+}
+.fp-img-bar, .fp-img-bar .img-zoom-inline {
+    flex-wrap: wrap;
 }
 .fp-img-stage {
     flex: 1 1 auto;

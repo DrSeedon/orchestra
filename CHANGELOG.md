@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Changed** The lightbox and file viewer keep the fast HD preview on
+  first open. Zooming in on a downscaled image loads the original once
+  without interrupting panning. A new 1:1 button shows the image at its
+  original pixel size, even beyond 8× zoom (V-1743).
+
 - **Changed** `sonnet`, `hubsonnet` and `hub` now select Sonnet 5.6. Hub
   requires a designated studio project and direct Claude relay for Sonnet 5.6.
   Profiles declaring both versions use 5.6 for Sonnet and upgrade a 5.5

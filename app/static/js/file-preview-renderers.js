@@ -1929,14 +1929,16 @@
         img.decoding = 'async';
         img.alt = _baseName(ctx.path);
 
+        let ctrl = null;
+        let downscaled = false;
         function _syncZoomClass(isZoomed) {
             img.classList.toggle('fp-preview-img-zoomed', isZoomed);
             zoomHint.setAttribute('aria-pressed', isZoomed ? 'true' : 'false');
-            zoomHint.textContent = isZoomed ? '1:1' : _t(ctx, 'Fit');
+            zoomHint.textContent = isZoomed && !downscaled ? '1:1' : _t(ctx, 'Fit');
         }
 
         if (typeof window.attachImageZoomPan === 'function') {
-            const ctrl = window.attachImageZoomPan(stage, img, {
+            ctrl = window.attachImageZoomPan(stage, img, {
                 keyboard: true,
                 dblClickToggle: false,
                 t: (k) => _t(ctx, k),
@@ -1950,21 +1952,16 @@
                 if (ctrl.getState().scale > 1.01) {
                     ctrl.reset({ animate: true });
                 } else {
-                    const baseW = img.offsetWidth || 0;
-                    const baseH = img.offsetHeight || 0;
-                    const natRatio = (baseW > 0 && baseH > 0 && img.naturalWidth && img.naturalHeight)
-                        ? Math.max(img.naturalWidth / baseW, img.naturalHeight / baseH)
-                        : 2;
-                    const targetScale = natRatio > 1.05 ? Math.min(8, natRatio) : 2;
-                    ctrl.setScale(targetScale, {
-                        clientX: anchorEvent ? anchorEvent.clientX : null,
-                        clientY: anchorEvent ? anchorEvent.clientY : null,
-                        animate: true,
+                    ctrl.showActualSize({
+                        clientX: anchorEvent?.clientX,
+                        clientY: anchorEvent?.clientY,
+                        toggle: !downscaled,
                     });
                 }
             }
 
-            img.addEventListener('click', (e) => {
+            stage.addEventListener('click', (e) => {
+                if (e.target !== img && !e.target.classList.contains('image-preview-placeholder')) return;
                 if (ctrl.consumeSuppressClick()) return;
                 _toggleZoom(e);
             });
@@ -1973,7 +1970,7 @@
                 _toggleZoom(null);
             });
 
-            actions.append(ctrl.createControls({ variant: 'inline' }), zoomHint);
+            actions.append(ctrl.createControls({ variant: 'inline', actualLabel: _t(ctx, 'Actual size') }), zoomHint);
         } else {
             let zoomed = false;
             function _toggleZoomFallback() {
@@ -1988,9 +1985,13 @@
 
         bar.append(dimBadge, actions);
 
-        const onLoad = () => {
-            if (img.naturalWidth && img.naturalHeight) {
-                dimBadge.textContent = `${img.naturalWidth} × ${img.naturalHeight} px · ${ctx.ext.toUpperCase()}`;
+        const onLoad = (size) => {
+            downscaled = Boolean(size);
+            if (ctrl) _syncZoomClass(ctrl.getState().scale > 1.01);
+            const width = size?.width || img.naturalWidth;
+            const height = size?.height || img.naturalHeight;
+            if (width && height) {
+                dimBadge.textContent = `${width} × ${height} px · ${ctx.ext.toUpperCase()}`;
             }
         };
         const onError = () => {
@@ -2001,9 +2002,12 @@
         shell.append(bar, stage);
         ctx.contentEl.replaceChildren(shell);
         if (ctx.loadImage) {
-            ctx.loadImage(img, {onLoad, onError});
+            ctx.loadImage(img, {zoomCtrl: ctrl, onLoad, onError});
         } else {
-            img.addEventListener('load', onLoad);
+            img.addEventListener('load', () => {
+                onLoad();
+                ctrl?.imageReady();
+            });
             img.addEventListener('error', onError);
             img.src = ctx.rawUrl;
         }
