@@ -126,6 +126,7 @@ async def test_personal_quota_launch_omits_compact_settings(personal_home, monke
     acp_token = personal_home / ".gemini/antigravity-acp/antigravity-oauth-token"
     cli_token = personal_home / agy.TOKEN_RELATIVE_PATH
     acp_token.parent.mkdir(parents=True)
+    acp_token.write_bytes(b"synthetic-token")
     cli_token.parent.mkdir(parents=True, exist_ok=True)
     cli_token.symlink_to(acp_token)
     output = (

@@ -8,8 +8,10 @@ another app process, rather than creating competing daemons for the same account
 from __future__ import annotations
 
 import asyncio
+import builtins
 from collections import OrderedDict
 from contextlib import asynccontextmanager, nullcontext
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -116,6 +118,32 @@ class AcpError(RuntimeError):
     """Locally authored, safe-to-display protocol failure (never a raw RPC body)."""
 
     stream_reason: str | None = None
+
+
+_TOKEN_STORE_ERRORS = (
+    "ACP credential must be the canonical regular file",
+    "CLI credential link points outside canonical ACP store",
+    "Unresolved legacy credential backup; operator action required",
+    "Antigravity private directory cannot be a symlink",
+    "Antigravity credential generations differ",
+    "Invalid Antigravity credential evidence",
+)
+
+
+def _warn_startup_failure(stage: str, exc: Exception) -> None:
+    # Even class names can be supplied dynamically. Log only trusted types and
+    # constants, never the exception, its traceback, or a formatted argument.
+    kind = next(cls for cls in type(exc).__mro__
+                if cls is json.JSONDecodeError or getattr(builtins, cls.__name__, None) is cls)
+    reason = stage
+    if stage in ("token_store", "account_prepare") and type(exc) is ValueError:
+        if len(exc.args) == 1 and type(exc.args[0]) is str:
+            reason = next((msg for msg in _TOKEN_STORE_ERRORS if msg == exc.args[0]), stage)
+    elif isinstance(exc, OSError):
+        number = OSError.errno.__get__(exc)
+        if type(number) is int and number in errno.errorcode:
+            reason = f"{stage} errno={number} ({errno.errorcode[number]})"
+    logger.warning("ACP startup failed type=%s reason=%s", kind.__name__, reason)
 
 
 async def _stdout_frames(reader: asyncio.StreamReader):
@@ -751,17 +779,22 @@ class AcpProfile:
                 self._client_responses.clear()
             if self.process is not None:
                 return
+            stage = "profile_setup"
             try:
                 if self.relay_spec is not None:
+                    stage = "relay_setup"
                     if self.home.resolve() == Path(backend.ANTIGRAVITY_AUTH_HOME).resolve():
                         raise AcpError("ACP relay profile must not use personal auth home")
                     backend._ensure_relay_profile(self.home)
                     self._check_settings()
+                    stage = "profile_lock"
                     self._lock_fd = os.open(self.home / ".orchestra-acp.lock",
                                             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
                     fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if before_spawn is not None:
+                        stage = "before_spawn"
                         await before_spawn()
+                    stage = "relay_environment"
                     env = backend.relay_cli_environment(self.home, self.relay_spec)
                     target_bin = executable or self.relay_spec["binary_path"]
                     use_par_server = Path(target_bin).name.endswith(".par")
@@ -786,6 +819,7 @@ class AcpProfile:
                         else {"name": "orchestra", "version": "1"}
                     )
                 elif self.account_id is not None:
+                    stage = "account_prepare"
                     env = await self._prepare_account_spawn(backend, before_spawn)
                     if not os.environ.get("PYTEST_CURRENT_TEST"):
                         launcher = Path.home() / ".local/bin/agy.real"
@@ -807,14 +841,18 @@ class AcpProfile:
                     if not backend._has_cached_credentials(self.home):
                         raise AcpError("ACP requires an existing cached login; interactive login is not supported")
                     # Lifetime lock; no polling, busy wait, token locks or token copies.
+                    stage = "profile_lock"
                     self._lock_fd = os.open(self.home / ".orchestra-acp.lock",
                                             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
                     fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if before_spawn is not None:
+                        stage = "before_spawn"
                         await before_spawn()
+                    stage = "token_store"
                     from app.antigravity_auth import prepare_acp_token_store
                     prepare_acp_token_store(self.home)
                     # One Go tokenSource/mutex, not independently refreshing subprocesses.
+                    stage = "environment"
                     from app.provider_safety import verify_provider_egress
                     env = backend.cli_environment(self.home)
                     if not os.environ.get("PYTEST_CURRENT_TEST"):
@@ -823,8 +861,10 @@ class AcpProfile:
                             raise AcpError("ACP IPC launcher unavailable")
                         env.update(ALLOW_DATACENTER_OAUTH_EGRESS="0", AGY_ALLOW_WHEN_DISABLED="0",
                                    ORCHESTRA_AGY_SPAWNER_SOCK="/run/orchestra-agy/spawner.sock")
+                        stage = "egress"
                         await verify_provider_egress("antigravity", env=env, enforce_in_tests=True)
                         executable = str(launcher)
+                    stage = "command"
                     cmd = [executable or backend.ANTIGRAVITY_BIN, "acp", "--disable-telemetry"]
                     if auto_approve_enabled():
                         cmd.append("--dangerously-skip-permissions")
@@ -834,6 +874,7 @@ class AcpProfile:
                     ])
                     use_par_server = False
                     client_info = {"name": "orchestra", "version": "1"}
+                stage = "spawn"
                 self.process = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(self.home), env=env,
@@ -841,6 +882,7 @@ class AcpProfile:
                     stderr=asyncio.subprocess.PIPE, start_new_session=True,
                     limit=_STDIO_LIMIT,
                 )
+                stage = "initialize"
                 self._reader = asyncio.create_task(self._read())
                 self._stderr = asyncio.create_task(self._drain_stderr())
                 initialized = await self.request("initialize", {
@@ -853,6 +895,7 @@ class AcpProfile:
                 self.capabilities = initialized.get("agentCapabilities") or {}
                 methods = initialized.get("authMethods") or []
                 if methods:
+                    stage = "authenticate"
                     if self.relay_spec is not None and use_par_server:
                         chosen = (
                             next((m for m in methods if m.get("id") == "gateway"), None)
@@ -866,6 +909,8 @@ class AcpProfile:
                             raise AcpError("ACP cached personal OAuth method unavailable; no auth fallback")
                     await self.request("authenticate", {"methodId": chosen["id"]})
             except BaseException as exc:
+                if isinstance(exc, Exception) and not isinstance(exc, AcpError):
+                    _warn_startup_failure(stage, exc)
                 reason = str(exc) if isinstance(exc, AcpError) else "ACP startup failed; operator recovery required"
                 if self.relay_spec is not None and isinstance(exc, AcpRelayOAuthError):
                     self._note_relay_failure()

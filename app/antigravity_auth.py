@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import grp
 import hashlib
 import json
 import os
@@ -83,46 +84,112 @@ def _parse_token_identity_and_expiry(token: bytes) -> tuple[str | None, datetime
 
 def prepare_acp_token_store(home: Path) -> None:
     gemini = Path(home) / ".gemini"
-    fd = os.open(gemini / ".orchestra-vendor-writer.lock", os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW, 0o600)
+    if gemini.is_symlink():
+        raise ValueError("Antigravity private directory cannot be a symlink")
+    fd = os.open(gemini / ".orchestra-vendor-writer.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _prepare_acp_token_store(home)
     finally:
         os.close(fd)
 
 
-def _prepare_acp_token_store(home: Path) -> None:
-    """Called under the profile lifetime lock, before the sole vendor writer starts.
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
-    ACP is authoritative; retain a legacy snapshot privately before linking CLI.
-    No refresh, token introspection, account detection or login is performed.
-    Atomic application writes resolve this link to the canonical target.
-    """
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Invalid Antigravity credential evidence")
+    return fields
+
+
+def _repair_group(canonical_gid: int, candidate_gid: int) -> int:
+    if candidate_gid != canonical_gid:
+        try:
+            if grp.getgrnam("agy_oauth").gr_gid == candidate_gid:
+                return candidate_gid
+        except KeyError:
+            pass
+    return canonical_gid
+
+
+def _reconcile_cli_token(canonical: Path, legacy: Path, backup: Path) -> None:
+    """A CLI refresh can atomically replace the link with a regular file."""
+    current, candidate = canonical.read_bytes(), legacy.read_bytes()
+    current_id, current_exp = _parse_token_identity_and_expiry(current)
+    candidate_id, candidate_exp = _parse_token_identity_and_expiry(candidate)
+    if current_id is None or candidate_id is None:
+        # Only the original migration accepts two opaque, non-JSON credentials.
+        if backup.exists():
+            raise ValueError("Unresolved legacy credential backup; operator action required")
+        if not all(re.fullmatch(rb"[A-Za-z0-9._~-]+", raw) for raw in (current, candidate)):
+            raise ValueError("Invalid Antigravity credential evidence")
+        legacy.chmod(0o600)
+        os.replace(legacy, backup)
+        return
+    if derive_auth_generation(current) != derive_auth_generation(candidate) or current_id != candidate_id:
+        raise ValueError("Antigravity credential generations differ")
+    if current_exp is None or candidate_exp is None:
+        raise ValueError("Invalid Antigravity credential evidence")
+    # Both documents parsed above. Reject ambiguous fields before changing either name.
+    json.loads(current, object_pairs_hook=_unique_fields)
+    document = json.loads(candidate, object_pairs_hook=_unique_fields)
+    # Equal expiries retain ACP bytes, even if the CLI wrote a different access token.
+    if candidate_exp > current_exp:
+        access = document["token"].get("access_token")
+        if not isinstance(access, str) or not access.strip():
+            raise ValueError("Invalid Antigravity credential evidence")
+        group = _repair_group(canonical.stat().st_gid, legacy.stat().st_gid)
+        _replace_private_file(canonical, candidate, group=group)
+    # A previous attempt may have committed the file but failed its directory sync.
+    _fsync_directory(canonical.parent)
+
+
+def _prepare_acp_token_store(home: Path) -> None:
+    """Reconcile the two names under the profile and vendor writer locks."""
     home = Path(home)
     canonical = home / ".gemini/antigravity-acp/antigravity-oauth-token"
     legacy = home / TOKEN_RELATIVE_PATH
-    if not canonical.is_file():
+    backup = legacy.with_name(legacy.name + ".pre-acp-link")
+    if canonical.parent.is_symlink() or legacy.parent.is_symlink():
+        raise ValueError("Antigravity private directory cannot be a symlink")
+    if canonical.is_symlink() or (
+        canonical.exists() and (not canonical.is_file() or canonical.stat().st_nlink != 1)
+    ):
+        raise ValueError("ACP credential must be the canonical regular file")
+    if backup.is_symlink() or (
+        backup.exists() and (not backup.is_file() or backup.stat().st_nlink != 1)
+    ):
+        raise ValueError("Unresolved legacy credential backup; operator action required")
+    if not canonical.exists():
+        if legacy.is_symlink() or legacy.exists() or backup.exists():
+            raise ValueError("ACP credential must be the canonical regular file")
         return  # synthetic credential-free profiles
     private_directory(canonical.parent)
     private_directory(legacy.parent)
-    if canonical.is_symlink():
-        raise ValueError("ACP credential must be the canonical regular file")
-    canonical.chmod(0o600)
+    target = os.path.relpath(canonical, legacy.parent)
     if legacy.is_symlink():
-        if legacy.resolve() != canonical.resolve():
+        if os.readlink(legacy) not in (target, str(canonical.absolute())):
             raise ValueError("CLI credential link points outside canonical ACP store")
+        canonical.chmod(0o600)
         return
-    # Keep opaque legacy bytes without interpreting or losing account state.
     if legacy.exists():
-        backup = legacy.with_name(legacy.name + ".pre-acp-link")
-        if backup.exists():
-            raise ValueError("Unresolved legacy credential backup; operator action required")
-        os.replace(legacy, backup)
-        backup.chmod(0o600)
+        if not legacy.is_file() or legacy.stat().st_nlink != 1:
+            raise ValueError("Invalid Antigravity credential evidence")
+        _reconcile_cli_token(canonical, legacy, backup)
+    canonical.chmod(0o600)
     temporary = legacy.with_name(".oauth-link-" + uuid.uuid4().hex)
     try:
-        temporary.symlink_to(os.path.relpath(canonical, legacy.parent))
+        temporary.symlink_to(target)
         os.replace(temporary, legacy)
+        _fsync_directory(legacy.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -145,13 +212,22 @@ def atomic_private_write(path: Path, content: bytes) -> None:
     if path.is_symlink():
         path = path.resolve(strict=True)
     private_directory(path.parent)
+    _replace_private_file(path, content)
+
+
+def _replace_private_file(path: Path, content: bytes, *, group: int | None = None) -> None:
     fd, temporary = tempfile.mkstemp(prefix=".orchestra-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
             stream.flush()
+            if group is not None:
+                try:
+                    os.fchown(stream.fileno(), -1, group)
+                except PermissionError:
+                    pass  # The writer may lack membership in the canonical group.
+            os.fchmod(stream.fileno(), 0o600)
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o600)
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -337,11 +413,7 @@ def promote_staged_token(auth_home: Path, staged_token: Path) -> str:
         with staged_token.open("rb") as stream:
             os.fsync(stream.fileno())
         os.replace(staged_token, target)
-        directory_fd = os.open(target.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        _fsync_directory(target.parent)
     return derive_auth_generation(snapshot)
 
 

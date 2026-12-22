@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** Antigravity startup recovers a newer same-account CLI refresh
+  and restores the credential link without replacing the original backup (V-1789).
+
 - **Fixed** Messages deferred while a turn ends keep their place in the queue
   and resume without duplicate chat entries. Startup and session restart also
   recover earlier confirmed deferrals (V-1777).

@@ -16,7 +16,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from contextlib import aclosing, closing, nullcontext
+from contextlib import aclosing, asynccontextmanager, closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,6 +30,7 @@ from app.antigravity_acp import (
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
     atomic_private_write,
+    prepare_acp_token_store,
     private_directory,
 )
 from app.events import AgentEvent, InjectedMessage
@@ -853,6 +854,10 @@ async def _run_isolated_antigravity_quota_probe(account, probe_home: Path) -> di
         verify_provider_egress,
     )
 
+    source_home = Path(account.auth_home).expanduser().resolve()
+    probe_home = probe_home.resolve()
+    if probe_home.is_relative_to(source_home):
+        raise RuntimeError("Isolated Antigravity quota requires a separate temporary profile")
     account_id = account.account_id
     try:
         proxy = resolve_account_proxy_url(account)
@@ -875,57 +880,19 @@ async def _run_isolated_antigravity_quota_probe(account, probe_home: Path) -> di
         "BROWSER": "/usr/bin/true",
         "AGY_ACP_FORCE_FILE_STORAGE": "1",
     })
-    await verify_provider_egress(
-        "antigravity",
-        account_id=account_id,
-        env=env,
-        proxy_url=proxy,
-        require_residential_proxy=True,
-    )
-    acp_token = probe_home / ".gemini/antigravity-acp/antigravity-oauth-token"
-    cli_token = probe_home / TOKEN_RELATIVE_PATH
-    if not acp_token.is_file() or cli_token.resolve() != acp_token.resolve():
-        raise RuntimeError("Isolated Antigravity quota requires the shared CLI/ACP token store")
-    agy_bin = _resolve_antigravity_bin(env)
-    proc = await asyncio.create_subprocess_exec(
-        agy_bin, "--print", "/quota", "--output-format", "json",
-        cwd=str(probe_home), env=env, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    try:
-        output, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
-    finally:
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2)
-            except TimeoutError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
-    if len(output) > 1024 * 1024:
-        raise RuntimeError("Isolated Antigravity quota report exceeds size limit")
-    if proc.returncode and not output.strip():
-        raise RuntimeError("Isolated Antigravity quota command returned no report")
-    raw = json.loads(output)
-    if _is_account_disabled_payload(raw):
-        _trip_antigravity_circuit_breaker(
-            "Isolated Antigravity quota confirmed account-disabled/Terms-of-Service refusal",
+    async with _quota_token_store(probe_home):
+        await verify_provider_egress(
+            "antigravity",
             account_id=account_id,
+            env=env,
+            proxy_url=proxy,
+            require_residential_proxy=True,
         )
-        raise RuntimeError("Isolated Antigravity account disabled")
-    if proc.returncode:
-        raise RuntimeError("Isolated Antigravity quota command failed")
-    normalized = normalize_isolated_antigravity_quota(raw)
-    if not normalized:
-        raise ValueError("Isolated Antigravity quota report contains no recognized windows")
-    return normalized
+        raw = await _read_quota_report(probe_home, env, account_id=account_id)
+        normalized = normalize_isolated_antigravity_quota(raw)
+        if not normalized:
+            raise ValueError("Isolated Antigravity quota report contains no recognized windows")
+        return normalized
 
 
 async def probe_isolated_antigravity_quota(account) -> dict | None:
@@ -934,7 +901,7 @@ async def probe_isolated_antigravity_quota(account) -> dict | None:
     Never reads personal Antigravity credentials, never mutates `account.auth_home`,
     never touches `.orchestra-acp.lock`, and routes strictly through `account.proxy_url`.
     """
-    from app.provider_accounts import is_provider_account_disabled
+    from app.provider_accounts import is_provider_account_disabled, resolve_isolated_auth_home
     from app.provider_safety import ProviderDisabledError
 
     if (
@@ -947,15 +914,13 @@ async def probe_isolated_antigravity_quota(account) -> dict | None:
         raise ProviderDisabledError(
             f"Isolated Antigravity account is not configured or disabled"
         )
-    home = Path(account.auth_home).expanduser().resolve()
+    home = resolve_isolated_auth_home(account.auth_home)
     if not home.is_dir() or not _has_cached_credentials(home):
         return None
     acp_token = home / ".gemini/antigravity-acp/antigravity-oauth-token"
     cli_token = home / TOKEN_RELATIVE_PATH
     if not acp_token.is_file() or not cli_token.exists():
         return None
-    if cli_token.resolve() != acp_token.resolve():
-        raise RuntimeError("Isolated Antigravity quota requires the shared CLI/ACP token store")
     with tempfile.TemporaryDirectory(prefix="orch-agy-iso-quota-") as tmp_name:
         isolated_home = Path(tmp_name)
         _prepare_isolated_quota_home(home, isolated_home)
@@ -1104,8 +1069,20 @@ def _resolve_antigravity_bin(env: dict[str, str]) -> str:
     )
 
 
+def _require_quota_token_link(home: Path) -> Path:
+    canonical = home / ".gemini/antigravity-acp/antigravity-oauth-token"
+    if (
+        not canonical.is_file()
+        or canonical.resolve() != canonical
+        or (home / TOKEN_RELATIVE_PATH).resolve() != canonical
+    ):
+        raise RuntimeError("Antigravity quota requires the shared CLI/ACP token store")
+    return canonical
+
+
 def _prepare_isolated_quota_home(home: Path, iso_home: Path) -> None:
     """Copy only auth/config files into a 0700 temp home without touching .orchestra-acp.lock."""
+    src_token = _require_quota_token_link(home)
     os.chmod(iso_home, 0o700)
     for rel_dir in (
         ".gemini",
@@ -1116,7 +1093,6 @@ def _prepare_isolated_quota_home(home: Path, iso_home: Path) -> None:
         d = iso_home / rel_dir
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
-    src_token = home / ".gemini/antigravity-acp/antigravity-oauth-token"
     dst_token = iso_home / ".gemini/antigravity-acp/antigravity-oauth-token"
     shutil.copy2(src_token, dst_token)
     os.chmod(dst_token, 0o600)
@@ -1126,62 +1102,155 @@ def _prepare_isolated_quota_home(home: Path, iso_home: Path) -> None:
     for rel_file in _ISOLATED_QUOTA_FILES:
         src = home / rel_file
         if src.is_file():
+            if not src.resolve().is_relative_to(home):
+                raise RuntimeError("Antigravity quota config path escapes its source profile")
             dst = iso_home / rel_file
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             os.chmod(dst, 0o600)
 
 
-async def _run_antigravity_quota_probe(probe_home: Path) -> tuple[dict, dict]:
-    from app.provider_safety import verify_provider_egress
+async def _finish_quota_cleanup(cleanup) -> None:
+    """Keep the caller's profile lock held until cleanup finishes."""
+    task = asyncio.create_task(cleanup)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
-    env = cli_environment(probe_home)
-    env.pop(_VENDOR_AUTO_COMPACT_ENV, None)  # Compaction applies only to ACP.
-    await verify_provider_egress("antigravity", env=env)
-    # Print mode has no ACP-only directory/telemetry flags. It reads the
-    # legacy location, which must resolve to the same canonical token.
-    acp_token = probe_home / ".gemini/antigravity-acp/antigravity-oauth-token"
-    cli_token = probe_home / TOKEN_RELATIVE_PATH
-    if cli_token.resolve() != acp_token.resolve():
-        raise RuntimeError("Antigravity quota requires the shared CLI/ACP token store")
-    agy_bin = _resolve_antigravity_bin(env)
-    proc = await asyncio.create_subprocess_exec(
-        agy_bin, "--print", "/quota", "--output-format", "json",
+
+async def _stop_quota_command(proc) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2)
+    except TimeoutError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+
+
+async def _stop_starting_quota_command(launch) -> None:
+    try:
+        proc = await launch
+    except OSError:
+        return  # The cancelled launch never created a process.
+    await _stop_quota_command(proc)
+
+
+_QUOTA_COMMAND_TIMEOUT = 12
+
+
+async def _run_quota_command(probe_home: Path, env: dict) -> tuple[bytes, int]:
+    launch = asyncio.create_task(asyncio.create_subprocess_exec(
+        _resolve_antigravity_bin(env), "--print", "/quota", "--output-format", "json",
         cwd=str(probe_home), env=env, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         start_new_session=True,
-    )
+    ))
     try:
-        output, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+        proc = await asyncio.shield(launch)
+    except asyncio.CancelledError:
+        await _finish_quota_cleanup(_stop_starting_quota_command(launch))
+        raise
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(), timeout=_QUOTA_COMMAND_TIMEOUT)
     finally:
         if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2)
-            except TimeoutError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
+            await _finish_quota_cleanup(_stop_quota_command(proc))
+    return output, proc.returncode
+
+
+async def _read_quota_report(probe_home: Path, env: dict, *, account_id: str | None = None) -> object:
+    provider = "Isolated Antigravity" if account_id is not None else "Antigravity"
+    _require_quota_token_link(probe_home)
+    output, returncode = await _run_quota_command(probe_home, env)
     if len(output) > 1024 * 1024:
-        raise RuntimeError("Antigravity quota report exceeds size limit")
-    if proc.returncode and not output.strip():
-        raise RuntimeError("Antigravity quota command returned no report")
+        raise RuntimeError(f"{provider} quota report exceeds size limit")
+    if returncode and not output.strip():
+        raise RuntimeError(f"{provider} quota command returned no report")
     raw = json.loads(output)
     if _is_account_disabled_payload(raw):
-        _trip_antigravity_circuit_breaker("Antigravity quota confirmed account-disabled/Terms-of-Service refusal")
-        raise RuntimeError("Antigravity account disabled")
-    if proc.returncode:
-        raise RuntimeError("Antigravity quota command failed")
-    weekly = normalize_antigravity_quota(raw)
-    short = normalize_antigravity_five_hour_quota(raw)
-    if not any(value is not None for value in (*weekly.values(), *short.values())):
-        raise ValueError("Antigravity quota report contains no recognized windows")
-    return weekly, short
+        _trip_antigravity_circuit_breaker(
+            f"{provider} quota confirmed account-disabled/Terms-of-Service refusal",
+            account_id=account_id,
+        )
+        raise RuntimeError(f"{provider} account disabled")
+    if returncode:
+        raise RuntimeError(f"{provider} quota command failed")
+    return raw
+
+
+async def _repair_quota_token_store(home: Path) -> None:
+    # The IPC client can exit before the spawner drops the vendor writer lock,
+    # especially when disconnecting a cancelled or timed-out command.
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        try:
+            prepare_acp_token_store(home)
+            return
+        except BlockingIOError:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise
+            await asyncio.sleep(0.05)
+
+
+@asynccontextmanager
+async def _quota_token_store(home: Path):
+    # Each prepare call holds the vendor writer lock only during repair. The
+    # spawner acquires it independently for the child.
+    prepare_acp_token_store(home)
+    _require_quota_token_link(home)
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        try:
+            await _finish_quota_cleanup(_repair_quota_token_store(home))
+        except (OSError, ValueError):
+            if not failed:
+                raise
+            logger.warning("Antigravity quota token store repair failed after an unsuccessful probe")
+
+
+async def _run_antigravity_quota_probe(
+    probe_home: Path, *, hold_acp_lock: bool = True,
+) -> tuple[dict, dict]:
+    from app.provider_safety import verify_provider_egress
+
+    probe_home = probe_home.resolve()
+    lock_fd = None
+    try:
+        if hold_acp_lock:
+            lock_fd = os.open(
+                probe_home / ".orchestra-acp.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600,
+            )
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        async with _quota_token_store(probe_home):
+            env = cli_environment(probe_home)
+            env.pop(_VENDOR_AUTO_COMPACT_ENV, None)  # Compaction applies only to ACP.
+            await verify_provider_egress("antigravity", env=env)
+            raw = await _read_quota_report(probe_home, env)
+            weekly = normalize_antigravity_quota(raw)
+            short = normalize_antigravity_five_hour_quota(raw)
+            if not any(value is not None for value in (*weekly.values(), *short.values())):
+                raise ValueError("Antigravity quota report contains no recognized windows")
+            return weekly, short
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 
 async def probe_antigravity_quota(*, allow_external: bool = False) -> tuple[dict, dict] | None:
@@ -1203,10 +1272,6 @@ async def probe_antigravity_quota(*, allow_external: bool = False) -> tuple[dict
             if is_provider_disabled("antigravity"):
                 return None
             owner._check_settings()
-            acp_token = home / ".gemini/antigravity-acp/antigravity-oauth-token"
-            cli_token = home / TOKEN_RELATIVE_PATH
-            if cli_token.resolve() != acp_token.resolve():
-                raise RuntimeError("Antigravity quota requires the shared CLI/ACP token store")
             lock_fd: int | None = None
             isolated = owner.process is not None and owner.process.returncode is None
             if not isolated:
@@ -1221,19 +1286,22 @@ async def probe_antigravity_quota(*, allow_external: bool = False) -> tuple[dict
                     os.close(lock_fd)
                     lock_fd = None
                     isolated = True
+                except BaseException:
+                    os.close(lock_fd)
+                    raise
             if isolated:
                 tmp_dir = tempfile.TemporaryDirectory(prefix="orch-agy-quota-")
                 isolated_home = Path(tmp_dir.name)
                 _prepare_isolated_quota_home(home, isolated_home)
             else:
                 try:
-                    return await _run_antigravity_quota_probe(home)
+                    return await _run_antigravity_quota_probe(home, hold_acp_lock=False)
                 finally:
                     if lock_fd is not None:
                         os.close(lock_fd)
         # Isolated mode: _start_lock and .orchestra-acp.lock are both free; run against temp copy.
         assert isolated_home is not None
-        return await _run_antigravity_quota_probe(isolated_home)
+        return await _run_antigravity_quota_probe(isolated_home, hold_acp_lock=False)
     finally:
         if tmp_dir is not None:
             tmp_dir.cleanup()
