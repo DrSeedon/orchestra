@@ -100,7 +100,9 @@ class UsageProfiles:
         self.labels: dict[str, str] = {}
         self.legacy: dict[str, list[str]] = {}
         seen = set()
-        for pid, account in load_provider_accounts().accounts.items():
+        snapshot = load_provider_accounts()
+        self.account_view_complete = not (snapshot.file_broken or snapshot.errors)
+        for pid, account in snapshot.accounts.items():
             # Count hidden/latched accounts too. A colliding historic slug can
             # never be reassigned to the one remaining visible account.
             self.legacy.setdefault(pid.replace("-", "_"), []).append(pid)

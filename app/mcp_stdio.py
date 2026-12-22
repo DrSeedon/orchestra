@@ -17,6 +17,8 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from difflib import get_close_matches
@@ -646,8 +648,59 @@ class OrchestraMCP(FastMCP):
         )
 
 
+class _LoopbackTransport(httpx.AsyncBaseTransport):
+    """Clients borrow this adapter. Only the MCP lifespan closes its pool."""
+
+    def __init__(self, base_url: str):
+        self.base_url = base_url
+        self.pid = os.getpid()
+        self.loop = asyncio.get_running_loop()
+        self.pool: httpx.AsyncHTTPTransport | None = None
+        self.closed = False
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.pool is None:
+            self.pool = httpx.AsyncHTTPTransport(
+                trust_env=False,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=4, keepalive_expiry=5),
+            )
+        return await self.pool.handle_async_request(request)
+
+
+_loopback_transport: ContextVar[_LoopbackTransport | None] = ContextVar("loopback_transport", default=None)
+
+
+@asynccontextmanager
+async def _mcp_lifespan(server):
+    # Only the configured literal HTTP loopback origin. No DNS, userinfo or proxy.
+    if not re.fullmatch(r"http://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?/?", ORCHESTRA_URL):
+        yield {}
+        return
+    transport = _LoopbackTransport(ORCHESTRA_URL)
+    token = _loopback_transport.set(transport)
+    try:
+        yield {}
+    finally:
+        _loopback_transport.reset(token)
+        transport.closed = True
+        if transport.pool is not None:
+            await transport.pool.aclose()
+
+
+def _transport_options(path: str) -> dict:
+    transport = _loopback_transport.get()
+    if (
+        transport is not None and not transport.closed
+        and transport.pid == os.getpid() and transport.loop is asyncio.get_running_loop()
+        and transport.base_url == ORCHESTRA_URL
+        and path.startswith("/") and not path.startswith("//")
+    ):
+        return {"transport": transport}
+    return {}
+
+
 _access_filtered_tools: set[str] = set()
-mcp = OrchestraMCP("orchestra")
+mcp = OrchestraMCP("orchestra", lifespan=_mcp_lifespan)
 
 
 async def _require_active_acp_turn(*, timeout: float = 5) -> None:
@@ -1135,8 +1188,6 @@ async def _api(method: str, path: str, **kwargs) -> dict | list | None:
     json_payload = kwargs.get("json")
     params_payload = kwargs.get("params")
     is_keyed = _is_keyed_mutation(method, path, json_payload, idempotency_key)
-    base_headers = _auth_headers()
-    base_headers["X-Request-ID"] = request_id
     effective_idem_key = idempotency_key
     if (
         not effective_idem_key
@@ -1146,8 +1197,6 @@ async def _api(method: str, path: str, **kwargs) -> dict | list | None:
         and _nonempty_key(json_payload.get("request_key"))
     ):
         effective_idem_key = str(json_payload["request_key"]).strip()
-    if effective_idem_key:
-        base_headers["Idempotency-Key"] = effective_idem_key
 
     retry_budget_s = _restart_retry_budget_seconds()
     started = time.monotonic()
@@ -1173,7 +1222,10 @@ async def _api(method: str, path: str, **kwargs) -> dict | list | None:
                     else 30.0
                 )
             deadline_epoch = time.time() + read_s
-        attempt_headers = dict(base_headers)
+        attempt_headers = _auth_headers()
+        attempt_headers["X-Request-ID"] = request_id
+        if effective_idem_key:
+            attempt_headers["Idempotency-Key"] = effective_idem_key
         attempt_headers[CLIENT_DEADLINE_HEADER] = f"{deadline_epoch:.3f}"
 
         try:
@@ -1184,6 +1236,7 @@ async def _api(method: str, path: str, **kwargs) -> dict | list | None:
                 timeout=attempt_timeout,
                 headers=attempt_headers,
                 trust_env=False,
+                **_transport_options(path),
             ) as client:
                 if method == "GET":
                     response = await client.get(path, params=params_payload)

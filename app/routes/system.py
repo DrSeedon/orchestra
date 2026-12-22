@@ -1993,31 +1993,49 @@ def _cost_cached_for(r) -> float:
     ) or 0.0
 
 
-def _get_agents_cost() -> dict:
-    """Get per-agent cost breakdown from DB."""
+def _get_agents_cost(*, include_agents: bool = True) -> dict:
+    """Stream signed totals and count positive sessions before rounding."""
+    from array import array
+
     from app.db import _conn
 
+    # Preserve both ordered Python sums at rounding boundaries. A packed
+    # column of SQLite REALs avoids retaining rows or sorting sessions twice.
+    costs = array("d")
+    agents = []
+    count = 0
     with _conn() as c:
+        columns = "name, " if include_agents else ""
         rows = c.execute(
-            "SELECT id, name, model, cost_usd, cost_usd_cached, "
+            f"SELECT {columns}model, cost_usd, cost_usd_cached, "
             "total_input_tokens, total_output_tokens, "
             "total_cache_read_tokens, total_cache_create_tokens "
             "FROM sessions ORDER BY cost_usd DESC"
-        ).fetchall()
-        total = sum(r["cost_usd"] for r in rows)
-        cached_by_row = [_cost_cached_for(r) for r in rows]
-        total_cached = sum(cached_by_row)
-        agents = [
-            {"name": r["name"], "cost_usd": round(r["cost_usd"], 4),
-             "cost_usd_cached": round(cc, 4), "model": r["model"]}
-            for r, cc in zip(rows, cached_by_row) if r["cost_usd"] > 0
-        ]
-        return {
-            "total_cost_usd": round(total, 4),
-            "total_cost_usd_cached": round(total_cached, 4),
-            "agents_count": len(agents),
-            "agents": agents,
-        }
+        )
+
+        def cached_costs():
+            nonlocal count
+            for row in rows:
+                cached = _cost_cached_for(row)
+                cost = row["cost_usd"]
+                if cost is not None:
+                    costs.append(cost)
+                if cost is not None and cost > 0:
+                    count += 1
+                    if include_agents:
+                        agents.append({
+                            "name": row["name"], "cost_usd": round(cost, 4),
+                            "cost_usd_cached": round(cached, 4), "model": row["model"],
+                        })
+                yield cached
+
+        total_cached = sum(cached_costs())
+    return {
+        "total_cost_usd": round(sum(costs), 4),
+        "total_cost_usd_cached": round(total_cached, 4),
+        "agents_count": count,
+        **({"agents": agents} if include_agents else {}),
+    }
 
 
 def _get_voice_cost_usd() -> float:
@@ -2388,7 +2406,7 @@ def _profile_dashboard_data(account, cache: dict, now: float) -> dict | None:
     }
 
 
-async def _dashboard_profile_usage(required: str, force: bool) -> dict:
+async def _dashboard_profile_usage(required: str, force: bool) -> tuple[dict, UsageProfiles]:
     await _refresh_dashboard_profiles(force=force, required=required)
     if not required and is_owner_mode():
         await _load_profile_history(UsageProfiles())
@@ -2417,11 +2435,12 @@ async def _dashboard_profile_usage(required: str, force: bool) -> dict:
                            key + "_error": cache["error"], key + "_label": profiles.labels[pid]})
             if account.provider == "antigravity":
                 result["isolated_antigravity_observed_at"] = cache["ts"] or None
-    return result
+    return result, profiles
 
 
 async def _get_usage_data(
     *,
+    projection: Literal["full", "header", "card"] = "full",
     force_refresh: bool = False,
     required_provider: str = "",
 ) -> dict:
@@ -2571,7 +2590,7 @@ async def _get_usage_data(
     if not grok_disabled and required_provider == "grok" and not grok_fetched:
         raise RuntimeError("fresh Grok usage is unavailable")
 
-    profile_fields = await _dashboard_profile_usage(required_provider, force_refresh)
+    profile_fields, profiles = await _dashboard_profile_usage(required_provider, force_refresh)
 
     if not claude_disabled:
         anthropic_data = _latest_claude_data(anthropic_data)
@@ -2602,23 +2621,41 @@ async def _get_usage_data(
         if isinstance(agy_5h, dict)
         else None
     )
+
+    def read_local_usage():
+        cooldown = None if agy_disabled else get_antigravity_cooldown()
+        fields = {
+            "openrouter": None if required_provider or is_provider_disabled("harness") else _get_openrouter_usage(),
+            "disabled_providers": list_disabled_providers(),
+            "quota_headroom": None if claude_disabled else _quota_headroom(anthropic_data),
+            "orchestra": None,
+            "voice_cost_usd": None,
+        }
+        # Provider observations and limit cards need no session billing history.
+        if not required_provider and projection != "card":
+            fields["orchestra"] = (
+                _get_agents_cost(include_agents=False) if projection == "header" else _get_agents_cost()
+            )
+            fields["voice_cost_usd"] = round(_get_voice_cost_usd(), 4)
+        return cooldown, fields
+
+    agy_observed_at = None if agy_disabled else _antigravity_usage_cache.get("ts")
+    cooldown, local = await asyncio.to_thread(read_local_usage)
+    if projection == "card" and profiles.account_view_complete:
+        # Keep the cache identity with the exact account view used for the payload.
+        local["_card_profile_refs"] = tuple(sorted(profile_ref(account) for account in profiles.accounts.values()))
     return {
         "antigravity": {key: _enrich_agy_window((agy or {}).get(key), 10080) for key in QUOTA_KEYS},
         **({"antigravity_5h": enriched_5h} if isinstance(enriched_5h, dict) else {}),
-        "antigravity_observed_at": None if agy_disabled else _antigravity_usage_cache.get("ts"),
-        "antigravity_cooldown": None if agy_disabled else get_antigravity_cooldown(),
+        "antigravity_observed_at": agy_observed_at,
+        "antigravity_cooldown": cooldown,
         "anthropic": anthropic_data,
         "anthropic_error": None if claude_disabled else _usage_cache.get("error"),
         **profile_fields,
         "codex": codex_data,
         "codex_error": None,
         "grok": grok_data,
-        "openrouter": None if required_provider or is_provider_disabled("harness") else _get_openrouter_usage(),
-        "disabled_providers": list_disabled_providers(),
-        "quota_headroom": None if claude_disabled else _quota_headroom(anthropic_data),
-        # A provider-scoped quota observation has no dependency on the accounting DB.
-        "orchestra": None if required_provider else _get_agents_cost(),
-        "voice_cost_usd": None if required_provider else round(_get_voice_cost_usd(), 4),
+        **local,
         # Единственное РЕАЛЬНОЕ число в этой панели (остальные — API-эквивалент).
         # Свободная строка, потому что тариф не выражается одним числом: "$200+$20/мес".
         # Не задано → фронт строку не рисует, чтобы не показывать устаревшую цену.
@@ -2677,15 +2714,19 @@ def _quota_headroom(anthropic: dict | None) -> dict | None:
 
 
 @router.get("/api/usage")
-async def get_usage(force_refresh: bool = False):
+async def get_usage(force_refresh: bool = False, request: Request = None, response: Response = None):
+    """The dashboard header opts out of per-session rows. Details are the default."""
+    if response is not None:
+        response.headers.add_vary_header("X-Usage-Projection")
     if not is_owner_mode():
         return None
     await _refresh_antigravity_usage(force_refresh=force_refresh)
-    data = await _get_usage_data()
+    header = request is not None and request.headers.get("X-Usage-Projection") == "header"
+    data = await _get_usage_data(projection="header") if header else await _get_usage_data()
     from app.harness.gemini_web import pool_usage
     from app.quota_gate import quota_policy
 
-    observation = _quota_observation_from_cache()
+    observation = await asyncio.to_thread(_quota_observation_from_cache)
     agy_status = {
         key: {"state": decision.state, "headroom_pp": _antigravity_headroom(decision)}
         for _, _, key, _, decision in _antigravity_quota_decisions(
@@ -2730,6 +2771,19 @@ async def get_usage_hub_pool():
     return await get_hub_pool()
 
 
+async def _read_card_usage() -> tuple[dict, tuple[str, ...] | None]:
+    data = dict(await _get_usage_data(projection="card"))
+    refs = data.pop("_card_profile_refs", None)
+    if "quota_headroom" not in data:
+        data["quota_headroom"] = await asyncio.to_thread(_quota_headroom, data.get("anthropic"))
+    return data, refs
+
+
+async def _get_card_usage() -> dict:
+    data, _ = await _read_card_usage()
+    return data
+
+
 @router.get("/api/usage/card")
 async def get_usage_card():
     """Render the canonical `/limits` PNG for trusted local clients.
@@ -2740,11 +2794,14 @@ async def get_usage_card():
     """
     if not is_owner_mode():
         raise HTTPException(status_code=404, detail="not found")
-    data = await _get_usage_data()
-    usage = {**data, "quota_headroom": _quota_headroom(data.get("anthropic"))}
-    from app.limits_card import render_limits_card
+    usage, refs = await _read_card_usage()
+    from app.limits_card import limits_card_cache_scope, render_limits_card
 
-    path = await render_limits_card(usage)
+    scope = limits_card_cache_scope.set(None if refs is None else ("http-usage-card", "owner", *refs))
+    try:
+        path = await render_limits_card(usage)
+    finally:
+        limits_card_cache_scope.reset(scope)
     return FileResponse(path, media_type="image/png", filename="limits.png")
 
 

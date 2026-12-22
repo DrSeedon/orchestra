@@ -24,6 +24,9 @@
 - **Changed** Dashboard uploads batch small multipart chunks to reduce
   temporary-file writes (V-1756).
 
+- **Changed** Usage headers load a smaller summary, limits cards reuse PNG
+  renders, and MCP reuses local HTTP connections.
+
 - **Changed** Hub Opus 5.6 and the 5.5 compatibility route default to
   `high`. For Hub Opus 5.6, `spawn_worker` and `change_worker_model` accept
   explicit `xhigh` and `max` choices that persist across restarts.

@@ -15,6 +15,8 @@ import html
 import logging
 import math
 from bisect import bisect_right
+from collections import OrderedDict
+from contextvars import ContextVar
 from pathlib import Path
 
 
@@ -632,9 +634,49 @@ def build_html(data: dict) -> str:
     )
 
 
+# Set by a caller after authorization, with non-secret site and account identifiers.
+# A caller without a stable authorization scope uses the regular renderer.
+limits_card_cache_scope: ContextVar[tuple[str, ...] | None] = ContextVar(
+    "limits_card_cache_scope", default=None,
+)
+_PNG_CACHE_ENTRIES = 16
+_PNG_CACHE_BYTES = 8 * 1024 * 1024
+_PNG_IN_FLIGHT = 4
+_PNG_CACHE_MAX_HTML_BYTES = 512 * 1024
+_PNG_RENDER_REVISION = 1
+_PngKey = tuple[tuple[str, ...], tuple[int, int, int], dt.datetime, bytes]
+
+
+class _CardRendererLock(asyncio.Lock):
+    """Keep PNGs within the lifetime of the renderer's event loop and browser."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: dict[_PngKey, asyncio.Task[bytes]] = {}
+        self.completed: OrderedDict[_PngKey, bytes] = OrderedDict()
+        self.completed_bytes = 0
+        self.browser = None
+
+    def sync_browser(self, browser) -> None:
+        if self.browser is not browser or (browser is not None and not browser.is_connected()):
+            self.completed.clear()
+            self.completed_bytes = 0
+            self.browser = browser
+
+    def store(self, key: _PngKey, png: bytes) -> None:
+        size = len(key[-1]) + len(png)
+        if size > _PNG_CACHE_BYTES:
+            return
+        self.completed[key] = png
+        self.completed_bytes += size
+        while len(self.completed) > _PNG_CACHE_ENTRIES or self.completed_bytes > _PNG_CACHE_BYTES:
+            oldest, removed = self.completed.popitem(last=False)
+            self.completed_bytes -= len(oldest[-1]) + len(removed)
+
+
 async def render_limits_card(usage: dict, *, now: dt.datetime | None = None,
                              history: dict | None = None) -> str:
-    """HTML → PNG. Путь к файлу. Кидает наружу — вызывающий откатывается на текст."""
+    """Render a PNG at a new path. Errors let the caller use its delivery fallback."""
     from playwright.async_api import async_playwright
 
     from app.charts import new_chart_path, prune_charts
@@ -650,44 +692,100 @@ async def render_limits_card(usage: dict, *, now: dt.datetime | None = None,
         except Exception as error:
             logger.warning("limits history unavailable: %s", type(error).__name__)
             history = {"unavailable": True}
+    data = collect(usage, now=now, history=history)
+    minute = data["now"].astimezone(LOCAL_TZ).replace(second=0, microsecond=0)
+    source = build_html(data).encode("utf-8")
+    loop = asyncio.get_running_loop()
+    if _renderer_loop is not None and _renderer_loop is not loop:
+        _release_renderer_from_previous_loop(_renderer_loop)
+        _renderer_lock = None
+    if _renderer_lock is None:
+        _renderer_loop = loop
+        _renderer_lock = _CardRendererLock()
+    lock = _renderer_lock
+    viewport = {"width": CARD_WIDTH, "height": 1200}
     path = new_chart_path()
-    html_path = path.with_suffix(".html")
-    html_path.write_text(build_html(collect(usage, now=now, history=history)), encoding="utf-8")
-    try:
-        loop = asyncio.get_running_loop()
-        if _renderer_loop is not None and _renderer_loop is not loop:
-            _release_renderer_from_previous_loop(_renderer_loop)
-            _renderer_lock = None
-        if _renderer_lock is None:
-            _renderer_loop = loop
-            _renderer_lock = asyncio.Lock()
-        async with _renderer_lock:
-            for attempt in range(2):
-                page = None
-                try:
-                    if (_renderer_browser is None
-                            or not _renderer_browser.is_connected()):
-                        if _renderer_playwright is None:
-                            _renderer_playwright = await async_playwright().start()
-                        _renderer_browser = await _renderer_playwright.chromium.launch()
-                    page = await _renderer_browser.new_page(
-                        viewport={"width": CARD_WIDTH, "height": 1200},
-                    )
-                    page.set_default_timeout(RENDER_TIMEOUT_MS)
-                    await page.goto(html_path.as_uri())
-                    await page.screenshot(path=str(path), full_page=True)
-                    break
-                except Exception:
-                    await _close_renderer()
-                    if attempt:
-                        raise
-                finally:
-                    if page is not None:
-                        try:
-                            await page.close()
-                        except Exception:
-                            pass
-    finally:
-        html_path.unlink(missing_ok=True)
+
+    async def screenshot(key: _PngKey | None = None) -> bytes:
+        global _renderer_playwright, _renderer_browser
+        html_path = path.with_suffix(".html")
+        try:
+            async with lock:
+                if lock is not _renderer_lock:
+                    raise RuntimeError("limits card renderer stopped")
+                html_path.write_bytes(source)
+                for attempt in range(2):
+                    page = None
+                    try:
+                        if (_renderer_browser is None
+                                or not _renderer_browser.is_connected()):
+                            if _renderer_playwright is None:
+                                playwright = await async_playwright().start()
+                                if lock is not _renderer_lock:
+                                    await _close_renderer_resources(None, playwright)
+                                    raise RuntimeError("limits card renderer stopped")
+                                _renderer_playwright = playwright
+                            browser = await _renderer_playwright.chromium.launch()
+                            if lock is not _renderer_lock:
+                                await _close_renderer_resources(browser, None)
+                                raise RuntimeError("limits card renderer stopped")
+                            _renderer_browser = browser
+                        page = await _renderer_browser.new_page(viewport=viewport)
+                        page.set_default_timeout(RENDER_TIMEOUT_MS)
+                        await page.goto(html_path.as_uri())
+                        if key is None:
+                            return await page.screenshot(path=str(path), full_page=True)
+                        png = await page.screenshot(full_page=True)
+                        if not png:
+                            raise RuntimeError("limits card renderer returned an empty PNG")
+                        if lock is _renderer_lock and _renderer_browser.is_connected():
+                            lock.sync_browser(_renderer_browser)
+                            lock.store(key, png)
+                        return png
+                    except Exception:
+                        if lock is not _renderer_lock:
+                            raise
+                        await _close_renderer()
+                        if attempt or lock is not _renderer_lock:
+                            raise
+                    finally:
+                        if page is not None:
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+        finally:
+            html_path.unlink(missing_ok=True)
+
+    scope = limits_card_cache_scope.get()
+    if scope and len(source) <= _PNG_CACHE_MAX_HTML_BYTES and isinstance(lock, _CardRendererLock):
+        # CSS and SVG assets, the displayed clock, reset countdowns and history
+        # are inline. The browser generation owns the installed font environment.
+        key = (scope, (_PNG_RENDER_REVISION, viewport["width"], viewport["height"]), minute, source)
+        lock.sync_browser(_renderer_browser)
+        png = lock.completed.get(key)
+        if png is not None:
+            lock.completed.move_to_end(key)
+        else:
+            pending = lock.pending.get(key)
+            if pending is None and len(lock.pending) < _PNG_IN_FLIGHT:
+                pending = loop.create_task(screenshot(key))
+                lock.pending[key] = pending
+
+                def complete(task: asyncio.Task[bytes]) -> None:
+                    del lock.pending[key]
+                    # The task may outlive every caller after cancellation.
+                    if not task.cancelled():
+                        task.exception()
+
+                pending.add_done_callback(complete)
+            if pending is not None:
+                png = await asyncio.shield(pending)
+        if png is not None:
+            path.write_bytes(png)
+            prune_charts()
+            return str(path)
+
+    await screenshot()
     prune_charts()
     return str(path)

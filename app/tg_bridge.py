@@ -4921,8 +4921,7 @@ async def _get_limits_usage() -> dict:
     from app.routes.system import (
         _antigravity_headroom,
         _antigravity_quota_decisions,
-        _get_usage_data,
-        _quota_headroom,
+        _get_card_usage,
         _quota_observation_from_cache,
     )
 
@@ -4940,7 +4939,7 @@ async def _get_limits_usage() -> dict:
             except Exception as exc:
                 logger.warning("Antigravity quota refresh skipped (%s)", type(exc).__name__)
 
-    data = await _get_usage_data()
+    data = await _get_card_usage()
     agy_gate = {}
     if not is_provider_disabled("antigravity"):
         obs = _quota_observation_from_cache()
@@ -4954,7 +4953,6 @@ async def _get_limits_usage() -> dict:
         }
     return {
         **data,
-        "quota_headroom": _quota_headroom(data.get("anthropic")),
         "antigravity_gate": agy_gate,
         "antigravity_cooldown": get_antigravity_cooldown(),
     }

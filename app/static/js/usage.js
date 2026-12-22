@@ -134,6 +134,9 @@ function _antigravityCompactBucket(bucket, primary = false) {
 }
 
 let _usageFetchPromise = null;
+let _usageHeaderFlight = null;
+let _quotaMapEpoch = 0;
+let _quotaMapRead = null;
 let _usageLastSuccessAt = 0;
 let _usageLastFetchStartedAt = 0;
 let _usageConsecutiveFails = 0;
@@ -455,7 +458,7 @@ function _usageProviderWindows(providerId, capacity) {
 
 function _usageFreshnessHtml() {
     if (Connection.ownsErrors()) return '';
-    if (_usageFetchPromise) {
+    if (_usageHeaderFlight) {
         return `<span id="usage-freshness" style="color:var(--accent-alt)">${T('updating…')}</span>`;
     }
     if (!_usageLastSuccessAt) return '';
@@ -1363,76 +1366,100 @@ function _restoreUsageSnapshot() {
     _usageLastSuccessAt = snapshot.ts;
 }
 
+function _invalidateQuotaMap() {
+    _quotaMapEpoch += 1;
+}
+
+async function _reconcileQuotaMap() {
+    while (true) {
+        if (!_quotaMapRead) {
+            const epoch = _quotaMapEpoch;
+            const usage = _usageData;
+            const read = async () => {
+                // A shared read already on the wire may predate this epoch.
+                const pending = typeof _quotaMapFetchPromise !== 'undefined' && _quotaMapFetchPromise;
+                if (pending) await Promise.allSettled([pending]);
+                if (epoch !== _quotaMapEpoch) return;
+                const raw = await (typeof _fetchQuotaMapShared === 'function'
+                    ? _fetchQuotaMapShared()
+                    : api('/api/usage/quota-map'));
+                if (epoch !== _quotaMapEpoch) return;
+                const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                if (!data) throw new Error('quota-map request failed');
+                if (usage === _usageData && (data.data_available !== false || data.error === 'owner_mode_only')) {
+                    _quotaMapData = data;
+                    renderUsageBar();
+                }
+                return data;
+            };
+            const promise = read().finally(() => { _quotaMapRead = null; });
+            _quotaMapRead = {epoch, promise};
+        }
+        const {epoch, promise} = _quotaMapRead;
+        try {
+            const data = await promise;
+            if (epoch === _quotaMapEpoch) return {epoch, data};
+        } catch (error) {
+            if (epoch === _quotaMapEpoch) throw error;
+        }
+    }
+}
+
 async function fetchUsage({manual = false} = {}) {
     if (_usageFetchPromise) return _usageFetchPromise;
     _usageLastFetchStartedAt = Date.now();
-    _usageFetchPromise = (async () => {
+    const header = Promise.resolve().then(async () => {
         try {
-            const [usage] = await Promise.allSettled([
-                // Provider refresh may legitimately spend up to 10s each on Anthropic,
-                // Codex and Grok. Cached values stay visible while this single request
-                // runs; the generic 2s×3 retry policy only multiplies the same refresh.
-                api('/api/usage', {timeoutMs: 30000}),
-            ]);
-            // `/api/usage` — единственный владелец provider refresh. Карта читает уже
-            // обновлённый кеш, иначе два параллельных GET снова увидят старую точку.
-            const [quotaMap] = await Promise.allSettled([
-                typeof _fetchQuotaMapShared === 'function'
-                    ? _fetchQuotaMapShared()
-                    : api('/api/usage/quota-map'),
-            ]);
-            // Keep last valid quotaMap on transient failure so #usage-bar chips do not flash/jump.
-            if (quotaMap.status === 'fulfilled' && quotaMap.value) {
-                _quotaMapData = quotaMap.value;
-            }
-            if (usage.status === 'fulfilled') {
-                _usageData = usage.value;
-                _usageError = false;
-                _usageConsecutiveFails = 0;
-                _usageEverSucceeded = true;
-                _usageLastSuccessAt = Date.now();
-                snapshotSave('usage', _usageData);
-                Connection.clear('usage');
-            } else {
-                _usageError = true;
-                _usageConsecutiveFails += 1;
-                if (!_usageData) _restoreUsageSnapshot();
-                if (_usageData && (manual || !_usageEverSucceeded || _usageConsecutiveFails >= 2)) {
-                    Connection.stale('usage', _usageLastSuccessAt);
-                }
-            }
-            if (!_usageError && quotaMap.status !== 'fulfilled') {
-                console.error(`quota-map fetch failed: ${quotaMap.reason && quotaMap.reason.message || 'unknown'}`);
-            }
-            if (_usageError) {
-                const reason = usage.reason || null;
-                const detail = reason instanceof Error
-                    ? `${reason.name}: ${reason.message || '(no message)'}`
-                    : String(reason);
-                console.error(`Usage fetch failed: ${detail}`);
-            }
+            // Provider refresh owns the long timeout and must precede the cache-only map.
+            const data = await api('/api/usage', {
+                timeoutMs: 30000,
+                headers: {'X-Usage-Projection': 'header'},
+            });
+            if (_usageFetchPromise !== flight) return;
+            _usageData = data;
+            _usageError = false;
+            _usageConsecutiveFails = 0;
+            _usageEverSucceeded = true;
+            _usageLastSuccessAt = Date.now();
+            snapshotSave('usage', data);
+            Connection.clear('usage');
         } catch (error) {
+            if (_usageFetchPromise !== flight) return;
             _usageError = true;
             _usageConsecutiveFails += 1;
             const detail = error instanceof Error
                 ? `${error.name}: ${error.message || '(no message)'}`
                 : String(error);
             console.error(`Usage fetch failed: ${detail}`);
-            // Своих данных ещё нет — показываем прошлые с меткой возраста вместо пустоты.
             _restoreUsageSnapshot();
             if (_usageData && (manual || !_usageEverSucceeded || _usageConsecutiveFails >= 2)) {
                 Connection.stale('usage', _usageLastSuccessAt);
             }
         }
-    })();
+        _invalidateQuotaMap();
+        _usageHeaderFlight = null;
+        renderUsageBar();
+    });
+    const flight = header.then(async () => {
+        if (_usageFetchPromise !== flight) return;
+        try {
+            await _reconcileQuotaMap();
+        } catch (error) {
+            // Map failure leaves both the previous chips and the usage timestamp intact.
+            if (!_usageError && _usageFetchPromise === flight) {
+                console.error(`quota-map fetch failed: ${error?.message || 'unknown'}`);
+            }
+        }
+    });
+    _usageHeaderFlight = header;
+    _usageFetchPromise = flight;
     // Only flash "updating…" immediately on explicit user click or when bar is empty;
     // silent background 2m polls update in-place on completion to avoid width/wrap flicker.
     if (manual || !_usageData) renderUsageBar();
     try {
-        await _usageFetchPromise;
+        await flight;
     } finally {
-        _usageFetchPromise = null;
-        renderUsageBar();
+        if (_usageFetchPromise === flight) _usageFetchPromise = null;
     }
 }
 

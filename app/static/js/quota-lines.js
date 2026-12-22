@@ -115,6 +115,7 @@ let _quotaLinesData = null;
 let _quotaLinesError = '';
 let _quotaLinesOpen = false;
 let _quotaLinesLast = null;  // last good quota map: the gate chip must not fall to «no data» on one failed refresh
+let _quotaLinesFetchId = 0;
 let _quotaPopoverAnchor = null;
 let _quotaLinesTimer = null;
 let _quotaResetHistory = null, _quotaResetHistoryAt = 0, _quotaResetHistoryPending = null;
@@ -1126,8 +1127,13 @@ function renderQuotaLines() {
         } catch (error) {
             errorText = error && error.message ? error.message : T('request failed');
         } finally {
-            // State redraws from server response, not from our intent.
-            _quotaMapData = null;
+            // The server may apply an override even when its reply is lost.
+            if (typeof _invalidateQuotaMap === 'function') {
+                _invalidateQuotaMap();
+            } else if (_quotaMapFetchPromise) {
+                ++_quotaLinesFetchId;
+                await Promise.allSettled([_quotaMapFetchPromise]);
+            }
             await fetchQuotaLines();
             if (errorText) {
                 const errorNode = root.querySelector('#quota-gate-error');
@@ -1160,31 +1166,36 @@ function renderQuotaLines() {
 }
 
 async function fetchQuotaLines() {
+    const request = ++_quotaLinesFetchId;
+    const sharedWithUsage = typeof _reconcileQuotaMap === 'function';
     try {
-        const usageInFlight = typeof _usageFetchPromise !== 'undefined'
-            ? _usageFetchPromise
-            : null;
-        let dataRaw;
-        if (usageInFlight) {
-            await usageInFlight;
-            if (!_quotaMapData) throw new Error('quota-map request failed');
-            dataRaw = _quotaMapData;
-        } else {
-            dataRaw = await _fetchQuotaMapShared();
-        }
-        const data = typeof dataRaw === 'string' ? JSON.parse(dataRaw) : dataRaw;
-        const resetHistory = await _qlLoadResetHistory();
-        _qlApplyWindowResetHistory(data, resetHistory);
-        _quotaLinesOwnerOnly = !!data && data.data_available === false && data.error === 'owner_mode_only';
-        if (data && data.data_available === false) {
-            _quotaLinesData = null;
-            _quotaLinesError = T('no data — {error}', {error: data.error || T('server did not send quota map')});
-        } else {
-            _quotaLinesData = data;
-            _quotaLinesLast = data;
-            _quotaLinesError = '';
+        while (request === _quotaLinesFetchId) {
+            if (sharedWithUsage && _usageHeaderFlight) await _usageHeaderFlight;
+            if (request !== _quotaLinesFetchId) return;
+            const map = sharedWithUsage
+                ? await _reconcileQuotaMap()
+                : {data: await _fetchQuotaMapShared()};
+            if (request !== _quotaLinesFetchId) return;
+            const data = typeof map.data === 'string' ? JSON.parse(map.data) : map.data;
+            if (!data) throw new Error('quota-map request failed');
+            const resetHistory = await _qlLoadResetHistory();
+            if (request !== _quotaLinesFetchId) return;
+            if (sharedWithUsage && map.epoch !== _quotaMapEpoch) continue;
+            _qlApplyWindowResetHistory(data, resetHistory);
+            _quotaLinesOwnerOnly = data.data_available === false && data.error === 'owner_mode_only';
+            if (data.data_available === false) {
+                _quotaLinesData = null;
+                if (_quotaLinesOwnerOnly) _quotaLinesLast = null;
+                _quotaLinesError = T('no data — {error}', {error: data.error || T('server did not send quota map')});
+            } else {
+                _quotaLinesData = data;
+                _quotaLinesLast = data;
+                _quotaLinesError = '';
+            }
+            break;
         }
     } catch (e) {
+        if (request !== _quotaLinesFetchId) return;
         _quotaLinesData = null;
         _quotaLinesError = T('no data — {error}', {error: e && e.message ? e.message : T('request failed')});
     }
