@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** recovery after HTTP 413 treating archived requests as new tasks.
+  The handoff asks for an acknowledgement only. Tool activity still cancels
+  the turn, and rollback diagnostics identify the failed check without
+  recording provider messages (V-1706).
+
 - **Fixed** text disappearing when the dashboard selected its first chat.
   The composer now accepts input once the chat is selected and its saved
   draft is restored, even while history is loading (V-1705).

@@ -365,10 +365,10 @@ def is_compact_recovery_session(app_session_id: str | None) -> bool:
     ) is not None
 
 
-def native_session_params(cwd, servers, app_session_id: str | None) -> dict:
+def native_session_params(cwd, servers, app_session_id: str | None, *, compact_ack=False) -> dict:
     """Apply the same restrictions on creation and on a relay's internal resume."""
     params = {"cwd": str(cwd), "mcpServers": servers}
-    if is_compact_recovery_session(app_session_id):
+    if compact_ack or is_compact_recovery_session(app_session_id):
         # Recovery receives journal text directly and needs no file or MCP access.
         from app.compact_shadow_relay import _DISABLED_TOOLS
 
@@ -376,6 +376,8 @@ def native_session_params(cwd, servers, app_session_id: str | None) -> dict:
             *_DISABLED_TOOLS, "read_file", "call_mcp_tool", "list_resources", "read_resource",
             "send_message", "manage_task", "write_to_file", "replace_file_content", "multi_replace_file_content",
         ]}}
+        if compact_ack:
+            params["_meta"]["antigravity"]["disabledTools"].append("ask_question")
     return params
 
 

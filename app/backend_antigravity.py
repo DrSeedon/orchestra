@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 #: hits `ACP setup request timed out` (strictly `submission=none`; never quota/429).
 _SETUP_TIMEOUT_RETRY_DELAY_S = 1.5
 
+# Distinct from every ordinary MCP digest, including an empty server list.
+_COMPACT_ACK_CONFIG = b"compact-ack"
+
 
 def _is_pre_submit_setup_timeout(exc: BaseException) -> bool:
     """Match ONLY a pre-submission ACP setup timeout (never RPC/quota/429/cancel errors)."""
@@ -1471,6 +1474,8 @@ class AntigravityBackend:
         self._cost_total = None
         self._cost_baseline = None
         self._instructions_sent = False
+        self._compact_ack = False
+        self._compact_role_pending = False
         self._submission = None
         self._pending_submissions = []
         self._submission_acks = {}
@@ -2038,6 +2043,14 @@ class AntigravityBackend:
             return
         self._steer_queue.append({"text": message})
         self._steer_event.set()
+
+    def set_compact_ack(self, enabled: bool) -> None:
+        """Restrict the fresh recovery candidate until its ACK terminal is verified."""
+        if enabled:
+            if self.session_id:
+                raise ValueError("Compact ACK requires a fresh ACP session")
+            self._compact_role_pending = True
+        self._compact_ack = enabled
 
     async def send(self, message, *, before_submit=None, on_submitted=None):
         from app.antigravity_acp import AcpSessionError, ensure_interactive_input
@@ -2667,6 +2680,7 @@ class AntigravityBackend:
         all_steps_timed = True
         remote_cost = 0.0
         external = self._mux is not None
+        compact_ack = self._compact_ack
         step_index = 0
         batch_ref = initial_batch
         try:
@@ -2707,8 +2721,8 @@ class AntigravityBackend:
                     # sibling runs. Retire that transport on the next idle explicit turn.
                     if not self._owner.active_turn_count and not self._owner.failure:
                         await self._owner.close("recovering uncertain ACP session")
-            has_orchestra_mcp = bool(self.app_session_id and "orchestra" in self.mcp_servers)
-            revision = None if external else self._local_mcp_revision()
+            has_orchestra_mcp = bool(not compact_ack and self.app_session_id and "orchestra" in self.mcp_servers)
+            revision = None if external or compact_ack else self._local_mcp_revision()
             if revision is not None and revision != self._owner.orchestra_mcp_revision:
                 # Close revokes the old transport's grants. Reserve this turn's
                 # grant only after the previous generation has been retired.
@@ -2766,7 +2780,9 @@ class AntigravityBackend:
                                 if self._relay_spec is not None and self._relay_generation is not None:
                                     recovering |= self._relay_generation != self._owner.transport_generation
                                 cwd = Path(self.cwd).resolve()
-                                if has_orchestra_mcp:
+                                # Pin a fresh proof and replacement name with the binding. Deferring
+                                # until resume would incorrectly enroll the SID as a legacy client.
+                                if has_orchestra_mcp or (compact_ack and self.app_session_id):
                                     credential_sid = None if replace_session else self.session_id or None
                                     credential = acp_mcp_credential(
                                         self._owner, credential_sid, self.app_session_id,
@@ -2774,12 +2790,20 @@ class AntigravityBackend:
                                     mcp_token = credential.token
                                     if mcp_token not in self._secrets:
                                         self._secrets.append(mcp_token)
-                                servers = self._acp_mcp_servers(mcp_token, replacement=bool(credential and credential.replacement))
-                                config_hash = mcp_config_hash(cwd, servers, revision=revision)
-                                if (replace_session or self.session_id not in self._owner.sessions
-                                        or (self.mcp_servers and self._owner.mux_config_hashes.get(self.session_id) != config_hash)):
+                                servers = [] if compact_ack else self._acp_mcp_servers(
+                                    mcp_token, replacement=bool(credential and credential.replacement),
+                                )
+                                config_hash = _COMPACT_ACK_CONFIG if compact_ack else mcp_config_hash(
+                                    cwd, servers, revision=revision,
+                                )
+                                previous_config = self._owner.mux_config_hashes.get(self.session_id)
+                                restoring_ack = previous_config == _COMPACT_ACK_CONFIG and not compact_ack
+                                if restoring_ack:
+                                    self._compact_role_pending = True
+                                if (replace_session or restoring_ack or self.session_id not in self._owner.sessions
+                                        or (self.mcp_servers and previous_config != config_hash)):
                                     registered_mcp = has_orchestra_mcp
-                                    params = native_session_params(cwd, servers, self.app_session_id)
+                                    params = native_session_params(cwd, servers, self.app_session_id, compact_ack=compact_ack)
                                     method = "session/new"
                                     if self.session_id and not replace_session:
                                         caps = self._owner.capabilities.get("sessionCapabilities", {})
@@ -2840,7 +2864,7 @@ class AntigravityBackend:
                                     )
                                     self.session_id = session_id
                                     self._owner.sessions.add(session_id)
-                                    if self.mcp_servers:
+                                    if self.mcp_servers or compact_ack or restoring_ack:
                                         self._owner.mux_config_hashes[session_id] = config_hash
                                     self._owner.remember_model_state(session_id, result)
                                     if method == "session/new":
@@ -2864,7 +2888,9 @@ class AntigravityBackend:
                                 if self._relay_spec is not None:
                                     self._relay_generation = self._owner.transport_generation
                                 self._owner.listeners[self.session_id] = self._update
-                                self._owner.permission_handlers[self.session_id] = self
+                                # Missing handler cancels native requests even with auto-approval.
+                                if not compact_ack:
+                                    self._owner.permission_handlers[self.session_id] = self
                             break
                         except AcpSessionError as setup_exc:
                             if setup_attempt == 0 and _is_pre_submit_setup_timeout(setup_exc):
@@ -2878,7 +2904,11 @@ class AntigravityBackend:
                                 await asyncio.sleep(_SETUP_TIMEOUT_RETRY_DELAY_S)
                                 continue
                             raise
-                    mcp_server_name = self._orchestra_mcp_name(mcp_token, replacement=credential.replacement) if credential else None
+                    mcp_server_name = self._orchestra_mcp_name(
+                        mcp_token, replacement=credential.replacement,
+                    ) if has_orchestra_mcp else None
+                if self._compact_role_pending:
+                    self._instructions_sent = False
                 if self._steer_event is None:
                     self._steer_event = asyncio.Event()
                 prompt_max_timeout = _timeout_seconds("ANTIGRAVITY_PROMPT_MAX_TIMEOUT", 3600)
@@ -2904,12 +2934,12 @@ class AntigravityBackend:
                         blocks = [{"type": "text", "text": step_text}]
                         caps = self._mux_lease.get("capabilities") if external else getattr(self._owner, "capabilities", None)
                         prompt_caps = (caps or {}).get("promptCapabilities") or {}
-                        if (prompt_caps.get("audio") and self.model.startswith("gemini-")
+                        if (not compact_ack and prompt_caps.get("audio") and self.model.startswith("gemini-")
                                 and not is_compact_recovery_session(self.app_session_id)):
                             from app.native_voice import build_inline_audio_blocks
                             uploads_dir = Path(__file__).resolve().parent.parent / "data" / "uploads"
                             blocks.extend(build_inline_audio_blocks(step_text, uploads_dir))
-                        if step_index == 0:
+                        if step_index == 0 and not compact_ack:
                             if fresh_context:
                                 blocks.insert(0, {"type": "text", "text": fresh_context})
                             if not self._instructions_sent:
@@ -2968,7 +2998,9 @@ class AntigravityBackend:
                             if batch_written.done():
                                 return
                             batch_written.set_result(loop.time())
-                            self._instructions_sent = True
+                            if not compact_ack:
+                                self._instructions_sent = True
+                                self._compact_role_pending = False
                             for item in items:
                                 callback = item.get("on_submitted")
                                 if callback is not None:
@@ -3317,7 +3349,8 @@ class AntigravityBackend:
             relay_failure = self._relay_rejection(exc)
             if relay_failure and not external:
                 await self._owner.recycle_relay_oauth(exc.generation)
-            if ((relay_failure or self._local_mcp_rejection(exc))
+            # A compact ACK must never replay after its one-shot admission callback.
+            if (not compact_ack and (relay_failure or self._local_mcp_rejection(exc))
                     and not retry and not step_index and not self._interrupted
                     and not self._detached and not self._assistant_reply
                     and not self._turn_thinking_chars and not self._turn_tool_calls and not self._tools.states):
