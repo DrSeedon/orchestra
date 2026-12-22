@@ -114,6 +114,16 @@ def test_periodic_refresh_tracks_replacement_before_clearing_badge(open_reader):
 
 def test_both_list_paths_signal_only_active_visible_owner(open_reader):
     page, (_, calls, *_) = open_reader(enabled=False)
+
+    def stop_background_polls():
+        # A visibility wake can refresh the list while the explicit refresh awaits sessions.
+        page.evaluate("_pollStop('sessions'); _pollStop('orchestrators')")
+        page.wait_for_function("""() => !refreshInProgress
+            && !_pollInFlight.has('orchestrators-request')
+            && !_pollInFlight.has('poller:orchestrators')
+            && !_pollInFlight.has('poller:sessions')""")
+
+    stop_background_polls()
     headers = []
     agents = page.evaluate("orchData")
 
@@ -132,11 +142,14 @@ def test_both_list_paths_signal_only_active_visible_owner(open_reader):
     page.route(tf._DASHBOARD_ORIGIN + "/", enable_poll)
     page.reload(wait_until="domcontentloaded")
     _ready(page, "alpha")
+    stop_background_polls()
     assert headers[-1] == "1"
     page.evaluate("setTestVisibility('hidden'); _loadOrchestratorsNow()")
     assert headers[-1] is None
     page.evaluate("setTestFocus(false); setTestVisibility('visible'); _loadOrchestratorsNow()")
     assert headers[-1] is None
+    before_refresh = len(headers)
     page.evaluate("setTestFocus(true); _orchFreshAt = 0; refreshSessions({force: true})")
+    assert len(headers) == before_refresh + 1
     assert headers[-1] == "1"
     assert not calls
