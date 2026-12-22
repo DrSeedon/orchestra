@@ -7023,18 +7023,20 @@ def test_v1322_slow_responses_do_not_flash_unstable_banner(dashboard_browser: Br
 def test_v1322_generation_header_never_reloads_page(dashboard_browser: Browser):
     page = dashboard_browser.new_page()
     _pin_english(page)
-    _goto_dashboard(page)
+    # Late bootstrap replies must agree with the first observed generation.
+    g1 = _goto_dashboard(page).header_value("X-Orchestra-Generation")
+    assert g1
     page.evaluate("window.__v1322_marker = 'alive'; Connection.resetForTest();")
 
     def headers(gen, started=""):
-        return ("({headers: {get: n => ({'X-Orchestra-Generation': '%s', 'X-Orchestra-Started-At': '%s'})[n] || null}})"
-                % (gen, started))
+        values = {"X-Orchestra-Generation": gen, "X-Orchestra-Started-At": started}
+        return f"({{headers: new Headers({json.dumps(values)})}})"
 
     started = datetime.now(timezone.utc).isoformat()
     page.evaluate(
         "() => { Connection.state.generation = '';"
         " try { localStorage.removeItem('orchestra_server_generation'); } catch (e) {}"
-        f" Connection.observe({headers('g1', started)}, '/api/models'); }}"
+        f" Connection.observe({headers(g1, started)}, '/api/models'); }}"
     )
     assert page.evaluate("Connection.state.phase") == "online"  # first visit is not a restart
     page.evaluate(f"Connection.observe({headers('g2')}, '/api/models'); Connection.observe({headers('g3')}, '/api/models')")
@@ -7046,7 +7048,9 @@ def test_v1322_quota_pill_click_opens_focused_popover(dashboard_browser: Browser
     page = dashboard_browser.new_page(viewport={"width": 1440, "height": 900})
     _pin_english(page)
     _goto_dashboard(page)
-    page.evaluate("""() => {
+    page.evaluate("""async () => {
+        // Let the initial usage and quota-map renders finish before seeding the pill.
+        await _usageFetchPromise;
         _usageData = {anthropic: {five_hour: {utilization: 12, resets_at: new Date(Date.now()+3600e3).toISOString(), window_minutes: 300},
                                    seven_day: {utilization: 30, resets_at: new Date(Date.now()+86400e3).toISOString(), window_minutes: 10080}},
                       codex: {}, orchestra: {}};
