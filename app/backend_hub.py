@@ -477,6 +477,8 @@ class HubBackend:
         self._bridge = bridge        # hub_outbox.HubBridge: the worker's identity and its outbox executor
         self._scope = scope
         self._state: Optional[hw.WorkspaceState] = None
+        self.compact_recovery_phase = ""
+        self._deferred_archive_skip: frozenset[str] | None = None
         self._mc: Optional[HubClient] = None
         self._ssh: Optional[hw.HubSsh] = None
         self._pending: Optional[str] = None
@@ -521,7 +523,7 @@ class HubBackend:
 
     def _notify_attachment(self, action: str, *, turn_id: str, phase: str, payload: dict) -> None:
         hook = self._attachment_hook
-        if not callable(hook):
+        if self.compact_recovery_phase or not callable(hook):
             return
         try:
             hook(
@@ -594,8 +596,18 @@ class HubBackend:
         context = self._worker_context()
         ensure_hub_worker_allowed(target, **context)
 
+    def _check_compact_recovery(self, *, starting_turn: bool = False) -> None:
+        if self.compact_recovery_phase:
+            if self.compact_recovery_phase not in ("scratch", "ack"):
+                raise hw.HubWorkspaceError("unknown Hub compact recovery phase")
+            if self._resume or self._state is not None or (self._turn_active and not starting_turn):
+                raise hw.HubWorkspaceError("Hub compact recovery requires a fresh backend per phase")
+        elif self._state is not None and self._state.compact_recovery in ("scratch", "ack"):
+            raise hw.HubWorkspaceError("unfinished Hub compact recovery workspace cannot be resumed")
+
     async def connect(self) -> None:
         self._ensure_model_allowed()
+        self._check_compact_recovery()
         problem = hub_configured()
         if problem:
             raise RuntimeError(problem)
@@ -606,6 +618,7 @@ class HubBackend:
             raise hw.HubWorkspaceError("Hub resume blocked: persisted workspace record is unreadable")
         if self._state and os.path.realpath(self._state.worktree) != os.path.realpath(self.cwd):
             self._state = None
+        self._check_compact_recovery()
         logger.info("HubBackend connected: model=%s workspace=%s", self.model, self.session_id)
 
     async def _client(self) -> HubClient:
@@ -660,6 +673,7 @@ class HubBackend:
 
     async def send(self, message: str) -> None:
         self._ensure_model_allowed()
+        self._check_compact_recovery()
         if self._ssh is None:
             raise RuntimeError("HubBackend not connected")
         if not self._turn_active:
@@ -767,6 +781,9 @@ class HubBackend:
             payload = attachment.get("payload") if isinstance(attachment.get("payload"), dict) else {}
             ws_id = str(payload.get("ws_id") or attachment.get("ws_id") or "")
         if not hw._WS_ID.fullmatch(ws_id or ""):
+            return None
+        state = hw.WorkspaceState.load(ws_id)
+        if self.compact_recovery_phase or (state and state.compact_recovery in ("scratch", "ack")):
             return None
         sidecar = hw.read_active_run(ws_id)
         if sidecar is None:
@@ -927,8 +944,11 @@ class HubBackend:
             ws_id = self._state.ws_id
         if not ws_id and self._resume:
             ws_id = self._resume
+        persisted = hw.WorkspaceState.load(ws_id)
+        if self.compact_recovery_phase or (persisted and persisted.compact_recovery in ("scratch", "ack")):
+            return {"reattached": False, "status": "absent", "ws_id": ws_id}
         if self._state is None and hw._WS_ID.fullmatch(ws_id or ""):
-            self._state = hw.WorkspaceState.load(ws_id)
+            self._state = persisted
 
         disk_sidecar = hw.read_active_run(ws_id) if hw._WS_ID.fullmatch(ws_id or "") else None
         if disk_sidecar is not None:
@@ -1116,6 +1136,7 @@ class HubBackend:
         self._prompt_chars = 0
         self._response_chars = 0
         self._sync_changed_files = 0
+        self._deferred_archive_skip = None
         ok, stop_reason, detail = True, "end_turn", ""
         reply = ""
         segment = []
@@ -1148,7 +1169,7 @@ class HubBackend:
                     detail = (f"Hub {provider_for_model(self.model) or 'provider'} {limit}; "
                               f"use model='{alternative_model(self.model)}' only; "
                               "if Sol is unavailable, report the blocker or wait (no fallback)")
-                    if self._bridge is not None:
+                    if self._bridge is not None and not self.compact_recovery_phase:
                         try:
                             report = await self._bridge.run([
                                 {"tool": "send_message", "args": {"message": detail}}])
@@ -1177,6 +1198,32 @@ class HubBackend:
                 ok, stop_reason = False, REQUEST_TOO_LARGE
             elif is_acp_error_banner(reply):
                 ok, stop_reason = False, "provider_error"
+        if ok and self._state is not None:
+            if self.compact_recovery_phase == "ack":
+                self._state.compact_recovery = "acknowledged"
+                try:
+                    self._state.save()
+                except OSError as exc:
+                    self._state.compact_recovery = "ack"
+                    ok, stop_reason, detail = False, "hub_error", str(exc)
+                    yield AgentEvent("error", f"Hub compact acknowledgement could not be saved: {exc}")
+                else:
+                    self._resume = self._state.ws_id
+            elif self._deferred_archive_skip is not None:
+                # The provider and sync have already succeeded. Retain the deferral
+                # when cleanup needs another attempt; never replay the user request.
+                self._turn_active = self._finalizing_turn = True
+                try:
+                    await archive_for_worktree(
+                        self.cwd, keep_ws_id=self._state.ws_id, ssh=self._ssh, mc=await self._client(),
+                        skip=self._deferred_archive_skip)
+                    if self._state.compact_recovery == "acknowledged":
+                        dataclasses.replace(self._state, compact_recovery="").save()
+                        self._state.compact_recovery = ""
+                except (hw.HubWorkspaceError, HubError, OSError) as exc:
+                    yield AgentEvent("status", f"hub: deferred workspace archive pending: {exc}")
+                finally:
+                    self._turn_active = self._finalizing_turn = False
         yield self._turn_end(ok, stop_reason, detail, telemetry, ended=ended)
 
     async def _run_reattached_turn(self, ctx: dict) -> AsyncIterator[AgentEvent]:
@@ -1192,6 +1239,11 @@ class HubBackend:
             state = self._state = hw.WorkspaceState.load(ws_id)
         if state is None:
             raise hw.HubWorkspaceError(f"Hub reattach failed: workspace record {ws_id or '(unknown)'} is unavailable")
+        if state.compact_recovery in ("scratch", "ack"):
+            raise hw.HubWorkspaceError("unfinished Hub compact recovery workspace cannot be resumed")
+        if state.compact_recovery == "acknowledged":
+            self._deferred_archive_skip = frozenset(self._quarantine(
+                hw.project_options(self._scope), hw.states_for_worktree(self.cwd)))
         thread_id = str(ctx.get("thread_id") or state.thread_id or "")
         run_id = str(ctx.get("run_id") or "")
         turn_id = str(ctx.get("turn_id") or "")
@@ -1292,6 +1344,8 @@ class HubBackend:
         from app.quota_gate import QuotaGateError
 
         self._ensure_model_allowed()
+        self._check_compact_recovery(starting_turn=True)
+        recovery_phase = self.compact_recovery_phase
         # Check retained evidence before replacing a released record or cleaning
         # up an older workspace. A new thread must not erase the incident trail.
         options = hw.project_options(self._scope)
@@ -1330,21 +1384,27 @@ class HubBackend:
             state = self._state = None
         if state is None or not state.remote_dir:
             state = hw.WorkspaceState(
-                ws_id=hw.WorkspaceState.new_id(), worktree=str(root.resolve()), remote_dir="")
+                ws_id=hw.WorkspaceState.new_id(), worktree=str(root.resolve()), remote_dir="",
+                compact_recovery=recovery_phase)
+            if recovery_phase and os.path.lexists(state.path()):
+                raise hw.HubWorkspaceError("Hub compact recovery workspace id already exists")
             state.remote_dir = await ssh.dir_for(state.ws_id)
+            if recovery_phase or quarantined or options.clean_start:
+                await ssh.assert_fresh_target(state.remote_dir)
             if quarantined or options.clean_start:
                 # Owner-requested clean start: a new generation that never reads the warm base, beside
                 # untouched records (if any). Also a brand-new worktree with only a poisoned base.
-                await ssh.assert_fresh_target(state.remote_dir)
                 state.clean_start, state.clean_start_of = True, sorted(quarantined)
                 yield AgentEvent("status", "hub: clean start - a new workspace is created; earlier "
                                            "records and the persistent base are not reused or touched")
             self._state = state
             state.save()   # before any Hub write, retaining provenance across a crash
-        # Every retry must finish old-generation archival before a new provider
-        # turn. Never swallow an unresolved report, privacy or remote failure.
-        await archive_for_worktree(self.cwd, keep_ws_id=state.ws_id, ssh=ssh, mc=mc,
-                                   skip=frozenset(quarantined))
+        if not recovery_phase:
+            if any(old.compact_recovery == "acknowledged" and not old.archived for old in retained):
+                self._deferred_archive_skip = frozenset(quarantined)
+            else:
+                await archive_for_worktree(self.cwd, keep_ws_id=state.ws_id, ssh=ssh, mc=mc,
+                                           skip=frozenset(quarantined))
         # A record exists from the first attempt on, but the workspace only from the first upload that
         # reached the hub: a turn that failed before it (e.g. tree too large) must retry as a first upload.
         fresh = not (state.uploaded or state.manifest)
@@ -1353,6 +1413,8 @@ class HubBackend:
             # Never the warm base (it descends from the contaminated copy), and always an explicit scope.
             options = dataclasses.replace(options, persistent=False)
         hw.require_scope(state.paths, options)
+        if recovery_phase:
+            options = dataclasses.replace(options, persistent=False)
         if state.pending_sync:
             recovery = hw.local_scratch()
             self._recovering_sync = True
@@ -1363,13 +1425,17 @@ class HubBackend:
             finally:
                 self._recovering_sync = False
                 hw.rmtree_quiet(recovery)
-        if self._bridge is not None:
+        if self._bridge is not None and not recovery_phase:
             identity = self._bridge.identity()
             if identity.base_branch:
                 note = await asyncio.to_thread(hw.refresh_source, root, identity.branch, identity.base_branch)
                 if note:
                     yield AgentEvent("status", note)
-        plan = await asyncio.to_thread(hw.plan_upload, root, state.paths or None, known, options)
+        if recovery_phase == "scratch":
+            state.input_manifest = {}
+            plan = hw.UploadPlan()
+        else:
+            plan = await asyncio.to_thread(hw.plan_upload, root, state.paths or None, known, options)
         yield AgentEvent("status", self._upload_note(fresh, plan))
         scratch = hw.local_scratch()
         try:
@@ -1377,7 +1443,7 @@ class HubBackend:
                 yield AgentEvent("status", note)
             steer_count = len(self._early_steer)
             first = not state.thread_id
-            prompt = self._prompt(message, first=first)
+            prompt = message if recovery_phase == "scratch" else self._prompt(message, first=first)
             self._prompt_chars += len(prompt)
             turn_id = f"hubturn-{uuid4().hex[:16]}"
             async with _turn_slots():
@@ -1385,7 +1451,7 @@ class HubBackend:
                     await hw.check_workspace_file_policy(ssh, state)
                     run_id = await self._start(mc, state, prompt, turn_id=turn_id)
                 except HubError as exc:
-                    if not _workspace_lost(exc):
+                    if recovery_phase or not _workspace_lost(exc):
                         raise
                     # The hub project (or its copy) no longer exists: build the workspace again, once.
                     logger.warning("hub refused to start in %s (%s); recreating the project and re-uploading",
@@ -1433,10 +1499,15 @@ class HubBackend:
                     )
                     sync_error = None
                     try:
-                        sync = await self._sync_back(ssh, state, root, scratch)
-                        sync_error = self._sync_failure or None
+                        sync = ""
+                        if not recovery_phase:
+                            sync = await self._sync_back(ssh, state, root, scratch)
+                            sync_error = self._sync_failure or None
+                        elif recovery_phase == "ack" and status == "completed" and not self._abort:
+                            await self._verify_compact_ack(ssh, state, plan, scratch)
                     except (hw.HubWorkspaceError, OSError, tarfile.TarError) as exc:
-                        sync = f"[hub sync FAILED: {exc}] the hub copy {state.ws_id} is kept for a retry"
+                        sync = (f"[hub compact ACK FAILED: {exc}]" if recovery_phase
+                                else f"[hub sync FAILED: {exc}] the hub copy {state.ws_id} is kept for a retry")
                         sync_error = sync
                     failure = f"hub thread ended with status {status}; {evidence.description()}"
                     text = reply or f"(hub thread ended with status {status} without a reply)"
@@ -1461,7 +1532,7 @@ class HubBackend:
                         if not state.pending_sync:
                             self._clear_sidecar(state, turn_id=turn_id)
                         raise hw.HubWorkspaceError(sync_error)
-                    if (status in {"failed", "cancelled"} and not reply and not self._abort
+                    if (not recovery_phase and status in {"failed", "cancelled"} and not reply and not self._abort
                             and not evidence.tool_activity and evidence.activity_complete
                             and self._sync_no_work and attempt < NO_WORK_RETRIES):
                         delay = attempt + 1
@@ -1514,12 +1585,23 @@ class HubBackend:
                         )
                         continue
                     self._clear_sidecar(state, turn_id=turn_id)
-                    if status in {"failed", "cancelled", "interrupted", "rolled_back"}:
+                    if (status in {"failed", "cancelled", "interrupted", "rolled_back"}
+                            or (recovery_phase and status != "completed")):
                         raise hw.HubWorkspaceError(failure)
                     break
         finally:
             self._run_id = None
             hw.rmtree_quiet(scratch)
+
+    async def _verify_compact_ack(self, ssh: hw.HubSsh, state: hw.WorkspaceState,
+                                  plan: hw.UploadPlan, scratch: Path) -> None:
+        # A command left here could run on the next regular sync. Discard it
+        # without parsing and check the remaining tree before allowing reuse.
+        await hw.check_workspace_file_policy(ssh, state)
+        await ssh.delete_files(state.remote_dir, [OUTBOX_NAME])
+        snapshot = scratch / "ack.tar"
+        await ssh.get(state.remote_dir, snapshot)
+        await asyncio.to_thread(hw.verify_unchanged_snapshot, snapshot, plan)
 
     def _may_quarantine(self, options: hw.ProjectOptions, old: hw.WorkspaceState) -> bool:
         """Refused records may be stepped around only for a clean start: the owner's project option, or the
@@ -1622,7 +1704,8 @@ class HubBackend:
     def _preamble(self) -> str:
         task = _branch_task_ref(self.cwd).lstrip("#")
         who = self._bridge.identity() if self._bridge is not None else None
-        return hub_preamble(who, task if task != "hub" else "", has_link=self._bridge is not None,
+        return hub_preamble(who, task if task != "hub" else "",
+                            has_link=self._bridge is not None and not self.compact_recovery_phase,
                             specialist_context=self._worker_context())
 
     def _worker_title(self) -> str | None:

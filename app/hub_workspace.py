@@ -1087,6 +1087,29 @@ def _snapshot_members(archive: tarfile.TarFile):
         yield member
 
 
+def verify_unchanged_snapshot(snapshot: Path, plan: UploadPlan) -> None:
+    """Prove that a compact acknowledgement left the uploaded project files unchanged."""
+    seen: set[str] = set()
+    with tarfile.open(snapshot, "r:") as archive:
+        for member in _snapshot_members(archive):
+            if member.isdir() and member.name in (".", "./"):
+                continue
+            rel = _member_path(member.name)
+            if rel and (blocked_reason(rel) or "").startswith("directory"):
+                continue  # Excluded by HubSsh.get; local fixtures retain these entries.
+            if member.isdir() and rel and rel not in plan.manifest and rel != OUTBOX_NAME:
+                continue
+            if (not member.isreg() or rel not in plan.manifest
+                    or rel in seen or member.size != plan.sizes[rel]):
+                raise HubWorkspaceError("Hub compact ACK changed the workspace")
+            with archive.extractfile(member) as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != plan.manifest[rel]:
+                    raise HubWorkspaceError("Hub compact ACK changed the workspace")
+            seen.add(rel)
+    if seen != plan.manifest.keys():
+        raise HubWorkspaceError("Hub compact ACK changed the workspace")
+
+
 def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
                   known: list[str] | None = None,
                   inputs: dict[str, str] | None = None) -> SyncResult:
@@ -1554,6 +1577,9 @@ class WorkspaceState:
     remote_released: bool = False
     ephemeral_project: bool | None = None
     artifact_warnings: list[list[str]] = field(default_factory=list)
+    # Scratch and unfinished ACK copies cannot become regular sessions.
+    # An acknowledged copy defers archival until a regular turn succeeds.
+    compact_recovery: str = ""
 
     def assert_file_policy(self) -> None:
         assert_file_policy(self.manifest, self.input_manifest or {}, self.hub_made)
@@ -1569,6 +1595,7 @@ class WorkspaceState:
         payload = {
             k: v for k, v in self.__dict__.items()
             if not (k == "ephemeral_project" and v is None)
+            and not (k == "compact_recovery" and v == "")
         }
         _atomic_write_json(self.path(), payload)
 

@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** legacy Hub compaction recovery archiving the previous workspace
+  before a regular request succeeds on the recovered session (V-1696).
+
 - **Added** an opt-in auto-compaction threshold for the local personal Antigravity
   ACP profile. The local mux accepts `80K` through `750K` via
   `ORCHESTRA_AGY_AUTO_COMPACT_OVERRIDE` (V-1688).
