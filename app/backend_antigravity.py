@@ -2796,7 +2796,7 @@ class AntigravityBackend:
                                 config_hash = _COMPACT_ACK_CONFIG if compact_ack else mcp_config_hash(
                                     cwd, servers, revision=revision,
                                 )
-                                previous_config = self._owner.mux_config_hashes.get(self.session_id)
+                                previous_config = getattr(self._owner, "mux_config_hashes", {}).get(self.session_id)
                                 restoring_ack = previous_config == _COMPACT_ACK_CONFIG and not compact_ack
                                 if restoring_ack:
                                     self._compact_role_pending = True
