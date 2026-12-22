@@ -738,9 +738,8 @@ class HubBackend:
         if self._effort == "persistent" or (scoped and model == self.model):
             effort = self._effort
         elif effort is None:
-            # A different model's effort is not a default for a recovered Opus thread.
-            entering_opus = model in HUB_OPUS_MODELS and model != self.model
-            effort = None if scoped or entering_opus else self._effort
+            opus_switch = model != self.model and (self.model in HUB_OPUS_MODELS or model in HUB_OPUS_MODELS)
+            effort = None if scoped or opus_switch else self._effort
             if self._pipeline and self._role:
                 from app.pipeline import get_role, resolve_effort
                 role = get_role(self._pipeline, self._role)

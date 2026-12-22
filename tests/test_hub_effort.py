@@ -33,8 +33,8 @@ class Hub:
         return {"threadId": "thread", "runId": "run"}
 
 
-def setup(effort="high", **kwargs):
-    backend = HubBackend("hub-gpt-6.2-sol", ".", effort=effort, **kwargs)
+def setup(effort="high", *, model="hub-gpt-6.2-sol", **kwargs):
+    backend = HubBackend(model, ".", effort=effort, **kwargs)
     hub = Hub()
     backend._mc = hub
     state = hw.WorkspaceState("workspace", ".", "/synthetic/copy", project_id="project")
@@ -160,6 +160,26 @@ async def test_retarget_to_legacy_opus_without_role_uses_its_own_default():
     await backend.retarget_model("hub-claude-opus-5-5")
     assert backend._effort == "high"
     assert hub.calls[-1][1]["modelSelection"]["options"] == {"effort": "high"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_effort,pipeline,role,override,expected", [
+    (None, "", "", None, None),
+    ("low", "default", "worker", None, "high"),
+    (None, "default", "worker", "medium", "medium"),
+])
+async def test_retarget_from_legacy_opus_uses_destination_effort(source_effort, pipeline, role, override, expected):
+    backend, hub, state = setup(source_effort, model="hub-claude-opus-5-5", pipeline=pipeline, role=role)
+    state.thread_id = "original"
+    await backend.retarget_model("hub-gpt-6.2-sol", effort=override)
+    selection = {"instanceId": "codex", "model": "gpt-6.2-sol"}
+    calls = []
+    if expected is not None:
+        selection["options"] = {"reasoningEffort": expected}
+        calls.append(("orchestrator_capabilities", {}))
+    calls.append(("t3_thread_configure", {"threadId": "original", "modelSelection": selection}))
+    assert hub.calls == calls
+    assert backend._effort == expected
 
 
 @pytest.mark.asyncio
