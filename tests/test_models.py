@@ -79,13 +79,14 @@ def test_create_session_request_resolves_model_alias(alias: str, expected: str) 
     assert req.model == expected
 
 
-def test_sonnet_aliases_and_retired_ids_resolve_to_sonnet_55():
+def test_sonnet_alias_selects_56_and_explicit_legacy_ids_keep_55():
     model_id = "claude-sonnet-5-5[1m]"
-    assert resolve_model("sonnet") == model_id
+    assert resolve_model("sonnet") == DEFAULT_MODEL == "claude-sonnet-5-6[1m]"
     with pytest.raises(ValueError, match="unknown model"):
         resolve_model("claude-sonnet-5[1m]")
     assert resolve_model("claude-sonnet-4-6") == model_id
     assert resolve_model("claude-sonnet-4-5") == model_id
+    assert resolve_model("claude-sonnet-5-1m") == model_id
     assert resolve_model("sonnet5") == model_id
     assert resolve_model("sonnet5.5") == model_id
     assert resolve_model("claude-sonnet-5-5") == model_id
@@ -96,7 +97,10 @@ def test_sonnet_aliases_and_retired_ids_resolve_to_sonnet_55():
     assert TOKEN_PRICES[model_id]["input"] == 2.0
     assert TOKEN_PRICES[model_id]["output"] == 10.0
     assert BACKENDS[model_id] == "claude"
-    assert DEFAULT_MODEL == model_id
+    _enable_stale_flags(model_id)
+    assert get_model_flags(model_id) == {"dashboard": False, "agents": False}
+    with pytest.raises(ValueError, match="disabled for agents"):
+        ensure_spawn_allowed(model_id, billing="api_credit")
 
 
 def test_selectable_models_match_the_curated_catalog():
@@ -323,6 +327,7 @@ def test_studio_file_requires_exact_project_and_boolean_and_reloads(flag, tmp_pa
 
     config = tmp_path / "hub-projects.json"
     monkeypatch.delenv("ORCHESTRA_HUB_PROJECTS_FILE", raising=False)
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     monkeypatch.setattr(hub_workspace, "DATA_DIR", tmp_path)
     scope = str(tmp_path / "ordinary")
     for contents in ("{", "[]", "null", json.dumps({"*": {flag: True}}),
@@ -344,10 +349,16 @@ def test_studio_admission_checks_aliases_and_worker_recovery(monkeypatch, route)
     from app import models, backend_hub
 
     scope = "/studio-alpha"
-    backend = backend_hub.HubBackend(models.HUB_SONNET_MODEL, scope, scope=scope)
+    backend = backend_hub.HubBackend(models.HUB_SONNET55_MODEL, scope, scope=scope)
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     models.ensure_hub_worker_allowed(route, scope=scope)
     backend._ensure_model_allowed()
+    _enable_stale_flags(models.HUB_SONNET55_MODEL)
+    with pytest.raises(ValueError, match="hidden"):
+        models.ensure_dashboard_visible(models.HUB_SONNET55_MODEL, scope=scope)
+    with pytest.raises(ValueError, match="disabled for agents"):
+        models.ensure_spawn_allowed(models.HUB_SONNET55_MODEL, scope=scope)
     monkeypatch.delenv("ORCHESTRA_STUDIO_PATH_TOKENS")
     with pytest.raises(ValueError, match="designated studio project"):
         models.ensure_hub_worker_allowed(route, scope=scope)

@@ -97,11 +97,11 @@ def test_our_local_claude_55_is_admitted_outside_studio(catalog,mid):
 @pytest.mark.parametrize("model",["hubopus","hubsonnet","hub-claude-opus-5-5","hub-claude-sonnet-5-5",
     "claude-opus-5-5[1m]","claude-sonnet-5-5[1m]","antigravity/claude-opus-4-6-thinking",
     "antigravity/claude-sonnet-4-6","antigravity/claude-opus-5-5-unreviewed"])
-def test_claude_project_admission(catalog, model, monkeypatch):
+def test_claude_project_admission(model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
-    if model == "hubopus":
+    if model in {"hubopus", "hubsonnet"}:
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
-    if model in {"hubopus", "hubsonnet", models.HUB_SONNET_MODEL}:
+    if model in {"hubopus", "hubsonnet", "hub-claude-sonnet-5-5"}:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_project_model_allowed(model, "/home/exampleuser/projects/seedon")
     else:

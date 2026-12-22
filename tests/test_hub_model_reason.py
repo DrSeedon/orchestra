@@ -26,7 +26,7 @@ def test_claude_reason_cannot_authorize_a_forbidden_model(model):
 @pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubastra', 'hubneon', 'hubsonnet', 'hubgrok', 'hub-grok-4.7', 'hub-gpt-6.2-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
 def test_default_hub_and_own_models_need_no_reason(model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
-    if model == 'hubopus':
+    if model in {'hubopus', 'hubsonnet'}:
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     assert validate_model_reason(model, scope="/studio-alpha") == ''
 
@@ -103,6 +103,8 @@ async def test_spawn_reason_survives_database_reload_and_both_dashboard_lists(
     manager, tmp_path, model, reason, monkeypatch,
 ):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    if model == 'hubsonnet':
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     tmp_path = tmp_path / "studio-alpha"
     tmp_path.mkdir()
     from app import db
@@ -173,6 +175,7 @@ async def test_sonnet_uses_claude_pool_admission_even_with_named_reason(manager,
             'usable': 0, 'accounts': 10, 'threshold_pct': 100}}}
     monkeypatch.setattr(hub_pool, 'get_hub_pool', pool)
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     tmp_path = tmp_path / "studio-alpha"
     tmp_path.mkdir()
     if operation == 'spawn':
@@ -183,7 +186,7 @@ async def test_sonnet_uses_claude_pool_admission_even_with_named_reason(manager,
     else:
         worker = AgentSession(id='worker', name='worker', cwd=str(tmp_path), scope=str(tmp_path),
                               model='hub-gpt-6.2-sol', backend_type='hub')
-        result = await worker.change_model('hub-claude-sonnet-5-5', REASON)
+        result = await worker.change_model('hub-claude-sonnet-5-6', REASON)
         assert result['ok'] is False and result['error_code'] == 'hub_pool_exhausted'
         assert worker.model_reason == ''
 
@@ -223,6 +226,7 @@ async def test_change_model_api_admits_sonnet_with_or_without_reason(manager, mo
     from app.session import AgentSession
 
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     worker = AgentSession(id='worker', name='worker', scope='/studio-alpha', cwd='/studio-alpha',
                           model='hub-gpt-6.2-sol', backend_type='hub')
     monkeypatch.setattr(routes.manager, 'ensure_loaded', AsyncMock(return_value=worker))
@@ -233,5 +237,5 @@ async def test_change_model_api_admits_sonnet_with_or_without_reason(manager, mo
     monkeypatch.setattr(worker, '_change_model_locked', change_mock)
     response = await routes.change_model('worker', {'scope': worker.scope, 'model': 'hubsonnet', 'model_reason': reason})
     assert response['ok'] is True
-    change_mock.assert_awaited_once_with('hub-claude-sonnet-5-5')
-    assert worker.model == 'hub-claude-sonnet-5-5' and worker.model_reason == ''
+    change_mock.assert_awaited_once_with('hub-claude-sonnet-5-6')
+    assert worker.model == 'hub-claude-sonnet-5-6' and worker.model_reason == ''

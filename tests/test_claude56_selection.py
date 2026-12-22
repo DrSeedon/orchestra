@@ -45,7 +45,7 @@ async def test_hub_opus_cannot_launch_or_spawn_for_existing_workflow(site, model
 @pytest.mark.parametrize("model,canonical", [
     ("hubopus", "hub-claude-opus-5-6"),
     ("hubopus5.6", "hub-claude-opus-5-6"),
-    ("hubsonnet5.6", "hub-claude-sonnet-5-6"),
+    ("hubsonnet", "hub-claude-sonnet-5-6"),
 ])
 async def test_workflow_child_keeps_model_policy_and_rejects_overrides(
     site, direct, refusal, model, canonical, monkeypatch,
@@ -86,19 +86,20 @@ const window = { alert(message) { alerts.push(message); } };
 const T = message => message;
 eval(require('node:fs').readFileSync(0, 'utf8'));
 for (const model of [
-    'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5', 'hub-claude-haiku-5-5',
+    'hub-claude-opus-5-5', 'hub-claude-haiku-5-5',
     'hub-claude-opus-5-6', 'hub-claude-sonnet-5-6',
 ]) {
     assert.equal(_modelReasonForSelection(model), '', model);
 }
 assert.equal(alerts.length, 0);
 for (const model of [
+    'hub-claude-sonnet-5-5',
     'hub-claude-haiku-5-6', 'hub-claude-opus-5-7', 'hub-claude-sonnet-5-7',
     'hub-grok-4.7', 'hub-gpt-6-luna', 'hub-gpt-6.1-terra',
 ]) {
     assert.equal(_modelReasonForSelection(model), null, model);
 }
-assert.equal(alerts.length, 6);
+assert.equal(alerts.length, 7);
 """
     result = subprocess.run([node, "-e", script], input=helper, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr

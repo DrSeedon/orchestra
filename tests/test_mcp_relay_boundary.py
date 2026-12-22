@@ -24,6 +24,7 @@ API_URL = "http://api.example.invalid"
 BASE_MODEL = "gpt-6.3-astra"
 CLAUDE_MODELS = [
     ("hubopus5.6", "hub-claude-opus-5-6"),
+    ("hubsonnet", "hub-claude-sonnet-5-6"),
     ("hubsonnet5.6", "hub-claude-sonnet-5-6"),
 ]
 

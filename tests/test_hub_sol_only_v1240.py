@@ -70,7 +70,8 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
 
 
 @pytest.mark.parametrize('model_request', [
-    'hubopus', 'hubopus55', 'hubsol', 'hubastra', 'hubneon', 'hubsonnet', *sorted(models.ALLOWED_HUB_WORKER_MODELS),
+    'hubopus', 'hubopus55', 'hubsol', 'hubastra', 'hubneon', 'hubsonnet', 'hubsonnet55',
+    *sorted(models.ALLOWED_HUB_WORKER_MODELS),
 ])
 @pytest.mark.parametrize('context', [
     {},
@@ -79,16 +80,18 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
 ])
 def test_allowed_hub_models_pass_existing_config_and_catalog_gates(admission, model_request, context, monkeypatch):
     model = models.resolve_model(model_request)
-    if model == models.HUB_OPUS55_MODEL:
-        models.ensure_hub_worker_allowed(model, **context)
-        with pytest.raises(ValueError, match="disabled for agents"):
-            models.ensure_spawn_allowed(model, **context)
-        return
-    if model == models.HUB_SONNET_MODEL or model in models.HUB_CLAUDE56_MODELS:
+    if model in models.HUB_CLAUDE56_MODELS or model == models.HUB_SONNET55_MODEL:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_spawn_allowed(model, **context)
         monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
         context = dict(context, scope="/studio-alpha")
+    if model in {models.HUB_OPUS55_MODEL, models.HUB_SONNET55_MODEL}:
+        models.ensure_hub_worker_allowed(model, **context)
+        with pytest.raises(ValueError, match="disabled for agents"):
+            models.ensure_spawn_allowed(model, **context)
+        with pytest.raises(ValueError, match="hidden"):
+            models.ensure_dashboard_visible(model, scope=context.get("scope"))
+        return
     if model in models.HUB_CLAUDE56_MODELS:
         with pytest.raises(ValueError, match="direct Claude relay"):
             models.ensure_spawn_allowed(model, **context)
@@ -305,7 +308,7 @@ def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(tmp_path, mon
         spec.id for spec in models.SELECTABLE_MODEL_SPECS
         if spec.runtime == 'hub' and models.get_model_flags(spec.id)['agents']
     }
-    assert enabled == models.ALLOWED_HUB_WORKER_MODELS - {models.HUB_OPUS55_MODEL}
+    assert enabled == models.ALLOWED_HUB_WORKER_MODELS - {models.HUB_OPUS55_MODEL, models.HUB_SONNET55_MODEL}
     assert models.ALLOWED_HUB_WORKER_MODELS == {
         'hub-claude-opus-5-6', 'hub-claude-sonnet-5-6',
         'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5',

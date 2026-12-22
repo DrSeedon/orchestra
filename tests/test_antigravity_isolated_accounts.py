@@ -428,7 +428,8 @@ def test_scope_policy_pins_project_to_its_accounts(acct):
         models.ensure_dashboard_visible(ACCOUNT_MEDIUM, scope=scope)
         models.ensure_spawn_allowed(ACCOUNT_HIGH, scope=scope)
         models.ensure_spawn_allowed(f"{CLAUDE_ACCOUNT}/{cp.OPUS56_MODEL}", scope=scope)
-        for refused in (PERSONAL, HUB_NEON, OTHER_MEDIUM, CLAUDE_OPUS, cp.OPUS56_MODEL):
+        for refused in (PERSONAL, HUB_NEON, models.resolve_model("hubsonnet"), OTHER_MEDIUM,
+                        CLAUDE_OPUS, cp.OPUS56_MODEL):
             with pytest.raises(ValueError, match="scope_pinned"):
                 models.ensure_dashboard_visible(refused, scope=scope)
             with pytest.raises(ValueError, match="scope_pinned"):
@@ -1005,6 +1006,9 @@ async def test_account_models_never_use_personal_quota_bucket(acct):
     }]}}
     assert quota_gate._model_target(ACCOUNT) == (ACCOUNT_MEDIUM, None, "antigravity")
     assert quota_gate.quota_bucket_for_model(ACCOUNT_MEDIUM) is None
+    for alias, level in (("agy-sonnet", "medium"), ("agy-sonnet-high", "high")):
+        assert models.resolve_model(alias) == f"antigravity/claude-sonnet-5-5-{level}"
+        assert quota_gate.quota_bucket_for_model(alias) == "antigravity_3p"
     decision = quota_gate.evaluate_worker_admission(
         ACCOUNT_MEDIUM, exhausted, {"antigravity_gemini": now}, now=now,
     )

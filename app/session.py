@@ -27,6 +27,7 @@ from app import agentic_compact, background_turns, db, temp_rules, timers
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
+    DEFAULT_MODEL,
     execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed,
     PersistentModeError, require_persistent_worker, HUB_EFFORT_OVERRIDES,
     hub_worker_context, claude_profile_for_model, provider_account_for_model,
@@ -644,7 +645,7 @@ class AgentSession:
     name: str
     scope: str
     cwd: str
-    model: str = "claude-sonnet-5-5[1m]"
+    model: str = DEFAULT_MODEL
     model_reason: str = field(default="", kw_only=True)
     codex_speed: CodexSpeed = field(default="standard", kw_only=True)
     _pending_model_reason: tuple[str, str] | None = field(default=None, init=False, repr=False)

@@ -75,8 +75,9 @@ def test_catalog_flag_still_gates_luna_and_hub_outage_never_opens_it(admission, 
         models.ensure_spawn_allowed('grok-4.6')
 
 
-def test_reason_metadata_is_kept_for_luna_and_optional_for_manual_selection(admission, monkeypatch):
+def test_reason_metadata_is_kept_for_luna_and_optional_for_manual_selection(monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     assert models.validate_model_reason('luna', f' {REASON} ') == REASON
     assert models.validate_model_reason('luna') == ''
     assert models.validate_model_reason('sol', REASON) == ''

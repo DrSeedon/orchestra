@@ -19,6 +19,9 @@ from fastapi.testclient import TestClient
 from fastapi.responses import JSONResponse
 
 
+SONNET = "claude-sonnet-5-6[1m]"
+
+
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     db_path = tmp_path / "test.db"
@@ -362,16 +365,18 @@ class TestTaskProjectIdentity:
 
 
 class TestCreateSession:
-    def test_201(self, client):
+    @pytest.mark.parametrize("model", [SONNET, "sonnet"])
+    def test_201(self, client, model):
         r = client.post("/api/sessions", json={
             "name": "worker-1",
             "scope": "/tmp",
             "cwd": "/tmp",
-            "model": "claude-sonnet-5-5[1m]",
+            "model": model,
         })
         assert r.status_code == 201
         data = r.json()
         assert data["name"] == "worker-1"
+        assert data["model"] == SONNET
         assert "id" in data
 
     def test_422_bad_name(self, client):
@@ -379,7 +384,7 @@ class TestCreateSession:
             "name": "worker/bad",
             "scope": "/tmp",
             "cwd": "/tmp",
-            "model": "claude-sonnet-5-5[1m]",
+            "model": SONNET,
         })
         assert r.status_code == 422
 
@@ -388,12 +393,12 @@ class TestCreateSession:
             "name": "",
             "scope": "/tmp",
             "cwd": "/tmp",
-            "model": "claude-sonnet-5-5[1m]",
+            "model": SONNET,
         })
         assert r.status_code == 422
 
     def test_409_duplicate(self, client):
-        body = {"name": "w1", "scope": "/tmp", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"}
+        body = {"name": "w1", "scope": "/tmp", "cwd": "/tmp", "model": SONNET}
         r1 = client.post("/api/sessions", json=body)
         assert r1.status_code == 201
         r2 = client.post("/api/sessions", json=body)
@@ -404,7 +409,7 @@ class TestCreateSession:
             "name": "w1",
             "scope": "/tmp",
             "cwd": "/nonexistent/path",
-            "model": "claude-sonnet-5-5[1m]",
+            "model": SONNET,
         })
         assert r.status_code == 422
 
@@ -417,8 +422,8 @@ class TestGetSessions:
         assert isinstance(r.json(), list)
 
     def test_list_with_scope(self, client):
-        client.post("/api/sessions", json={"name": "w1", "scope": "/a", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"})
-        client.post("/api/sessions", json={"name": "w2", "scope": "/b", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"})
+        client.post("/api/sessions", json={"name": "w1", "scope": "/a", "cwd": "/tmp", "model": SONNET})
+        client.post("/api/sessions", json={"name": "w2", "scope": "/b", "cwd": "/tmp", "model": SONNET})
         r = client.get("/api/sessions", params={"scope": "/a"})
         assert r.status_code == 200
         data = r.json()
@@ -426,7 +431,7 @@ class TestGetSessions:
         assert data[0]["name"] == "w1"
 
     def test_get_by_name(self, client):
-        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"})
+        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": SONNET})
         r = client.get("/api/sessions/w1", params={"scope": "/s"})
         assert r.status_code == 200
         assert r.json()["name"] == "w1"
@@ -805,7 +810,7 @@ class TestBugReports:
 class TestSendMessage:
     def test_send(self, client, monkeypatch):
         monkeypatch.setattr("app.auth.validate_session", lambda _cookie: True)
-        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"})
+        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": SONNET})
         r = client.post("/api/sessions/w1/send", json={"message": "hello", "scope": "/s"})
         assert r.status_code == 200
 
@@ -817,14 +822,14 @@ class TestSendMessage:
 
 class TestInterrupt:
     def test_interrupt(self, client):
-        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"})
+        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": SONNET})
         r = client.post("/api/sessions/w1/interrupt", json={"scope": "/s"})
         assert r.status_code == 200
 
 
 class TestDeleteSession:
     def test_delete(self, client):
-        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"})
+        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": SONNET})
         r = client.delete("/api/sessions/w1", params={"scope": "/s"})
         assert r.status_code == 200
         r2 = client.get("/api/sessions/w1", params={"scope": "/s"})
@@ -837,7 +842,7 @@ class TestDeleteSession:
 
 class TestLogs:
     def test_logs_empty(self, client):
-        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": "claude-sonnet-5-5[1m]"})
+        client.post("/api/sessions", json={"name": "w1", "scope": "/s", "cwd": "/tmp", "model": SONNET})
         r = client.get("/api/sessions/w1/logs", params={"scope": "/s"})
         assert r.status_code == 200
         assert isinstance(r.json(), list)
@@ -920,7 +925,7 @@ class TestOrchestrators:
 
 def test_create_request_accepts_base_branch():
     from app.routes.sessions import CreateSessionRequest
-    req = CreateSessionRequest(name="w1", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+    req = CreateSessionRequest(name="w1", cwd="/tmp", model=SONNET,
                                use_worktree=True, repo_path="/tmp",
                                base_branch="feature/auth")
     assert req.base_branch == "feature/auth"
@@ -930,7 +935,7 @@ def test_create_request_base_branch_default_empty():
     # Sentinel "" = авто-резолв базовой ветки по стратегии пайплайна (DESIGN §10).
     # Резолв в "main" происходит в manager/workspace, а не в дефолте запроса.
     from app.routes.sessions import CreateSessionRequest
-    req = CreateSessionRequest(name="w1", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+    req = CreateSessionRequest(name="w1", cwd="/tmp", model=SONNET)
     assert req.base_branch == ""
 
 
@@ -2981,7 +2986,7 @@ async def test_create_session_passes_pipeline_and_profile(monkeypatch):
     monkeypatch.setattr(sysmod, "_is_safe_path", lambda p: True)
 
     req = sessmod.CreateSessionRequest(
-        name="w1", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+        name="w1", cwd="/tmp", model=SONNET,
         pipeline="default", profile="work",
     )
     await sessmod.create_session(req)
@@ -3099,7 +3104,7 @@ class TestDeleteOrphanGuard:
 
     def _mk(self, client, name, parent_name="", role="full-cycle"):
         body = {"name": name, "scope": "/tmp", "cwd": "/tmp",
-                "model": "claude-sonnet-5-5[1m]", "role": role}
+                "model": SONNET, "role": role}
         if parent_name:
             # `worker` is terminal (can_spawn: []), so the parent must be a
             # fan-out role; the orphan guard itself is role-agnostic.

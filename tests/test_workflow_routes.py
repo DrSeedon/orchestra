@@ -265,18 +265,24 @@ async def test_hubopus_workflow_child_honors_explicit_project_grant(site, model,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("site,expected", [("ordinary", 403), ("studio-alpha", 201)], indirect=["site"])
-@pytest.mark.parametrize("model", ["hubsonnet", "hub-claude-sonnet-5-5"])
-async def test_hubsonnet_still_requires_studio_scope(site, expected, model, monkeypatch):
+@pytest.mark.parametrize("site,direct,reason", [
+    ("ordinary", "claude", "designated studio project"),
+    ("studio-alpha", "codex", "direct Claude relay"),
+    ("studio-alpha", "claude", None),
+], indirect=["site"])
+@pytest.mark.parametrize("model", ["hubsonnet", "hub-claude-sonnet-5-6"])
+async def test_hubsonnet_requires_studio_scope_and_direct_relay(site, direct, reason, model, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", direct)
     await site.launch()
     monkeypatch.setattr(manager, "create_session", site.fake_create)
     response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
-    assert response.status_code == expected, response.text
-    if expected == 403:
-        assert "designated studio project" in response.text and not site.created
+    if reason:
+        assert response.status_code == 403, response.text
+        assert reason in response.text and not site.created
     else:
-        assert site.created[0]["model"] == "hub-claude-sonnet-5-5"
-        assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-sonnet-5-5"
+        assert response.status_code == 201, response.text
+        assert site.created[0]["model"] == "hub-claude-sonnet-5-6"
+        assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-sonnet-5-6"
 
 
 @pytest.mark.asyncio
@@ -391,6 +397,7 @@ def test_skill_strict_triggers():
 
 @pytest.mark.asyncio
 async def test_studio_grant_applies_to_project_with_nested_repo(site, tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     config = tmp_path / "hub-projects.json"
     monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(config))
     config.write_text(json.dumps({site.scope: {"allow_hub_claude": True}}))
@@ -401,7 +408,7 @@ async def test_studio_grant_applies_to_project_with_nested_repo(site, tmp_path, 
     response = await site.client.post("/api/sessions", headers=site.grant,
                                       json=child(site, model="hubsonnet", repo_path=str(repo)))
     assert response.status_code == 201, response.text
-    assert site.created[0]["model"] == "hub-claude-sonnet-5-5"
+    assert site.created[0]["model"] == "hub-claude-sonnet-5-6"
 
 
 @pytest.mark.asyncio

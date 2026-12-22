@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+- **Changed** `sonnet`, `hubsonnet` and `hub` now select Sonnet 5.6. Hub
+  requires a designated studio project and direct Claude relay for Sonnet 5.6.
+  Profiles declaring both versions use 5.6 for Sonnet and upgrade a 5.5
+  Sonnet default. Existing sessions keep their 5.5 IDs and accounting.
+  `sonnet5.5` and `hubsonnet55` remain available for recovery only.
+  Antigravity routes are unchanged (V-1729).
+
 - **Fixed** Telegram read synchronization stalling after an Antigravity file
   or album send returned an empty result. Orchestra now retries delayed native
   receipts and checks recent results on startup. It links a delivery only

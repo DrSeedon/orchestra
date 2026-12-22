@@ -5244,6 +5244,16 @@ LIVE_EDIT = (
 
 
 class TestTurnFold:
+    @pytest.mark.parametrize(("model", "label"), [
+        ("claude-sonnet-5-6[1m]", "sonnet-5.6-1M"),
+        ("claude-sonnet-5-5[1m]", "sonnet-5.5-1M"),
+        ("claude-sonnet-4-6", "sonnet-5.5-1M"),
+        ("antigravity/claude-sonnet-5-5-medium", "antigravity/claude-sonnet-5-5-medium"),
+    ])
+    def test_spawn_worker_preserves_sonnet_version(self, tb, model, label):
+        body = json.dumps({"name": "worker", "model": model})
+        assert tb._tool_target("spawn_worker", body) == f"worker ({label})"
+
     def test_bash_line_shows_command_without_shell_escaping(self, tb):
         name, body = LIVE_BASH_SED.split(":", 1)
         line = tb._tool_line(name.strip(), body.strip())
@@ -5435,7 +5445,7 @@ class TestTurnFoldStream:
         persisted = []
         session = AgentSession(
             id="sid", name="orch", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]", system_prompt="test",
+            system_prompt="test",
         )
         monkeypatch.setattr(
             session, "_log",

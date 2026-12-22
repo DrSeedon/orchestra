@@ -14,6 +14,7 @@ from app.events import MessageProvenance
 
 
 USER_PROVENANCE = MessageProvenance(origin="user", senders=("user",))
+SONNET = "claude-sonnet-5-6[1m]"
 
 
 @pytest.fixture
@@ -63,7 +64,7 @@ class TestCreateSession:
 
         session = await mgr.create_session(
             name="idle-worker", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]", planned_initial_turn=False,
+            model=SONNET, planned_initial_turn=False,
         )
 
         assert session.name == "idle-worker"
@@ -78,7 +79,7 @@ class TestCreateSession:
 
         session = await mgr.create_session(
             name="root-orchestrator", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]", role="orchestrator",
+            model=SONNET, role="orchestrator",
             is_orchestrator=True, planned_initial_turn=True,
         )
 
@@ -95,7 +96,7 @@ class TestCreateSession:
 
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "codex")
         root = await mgr.create_session(
-            name="ceo", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]", role="orchestrator",
+            name="ceo", scope="/s", cwd="/tmp", model=SONNET, role="orchestrator",
         )
         child = await mgr.create_session(
             name="cto", scope=root.scope, cwd="/tmp", model="hubsol",
@@ -135,7 +136,7 @@ class TestCreateSession:
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
                 name="sub-orch-task", scope="/s", cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True,
+                model=SONNET, use_worktree=True,
                 repo_path=str(repo), role="sub-orchestrator", task_id="V-558",
                 planned_initial_turn=True,
             )
@@ -151,7 +152,7 @@ class TestCreateSession:
 
         parent = AgentSession(
             id="parent-id", name="exact-parent", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]", role="orchestrator",
+            model=SONNET, role="orchestrator",
         )
         parent.is_orchestrator = True
         worker = AgentSession(
@@ -212,7 +213,7 @@ class TestCreateSession:
                 name="worker-1",
                 scope="/test/scope",
                 cwd="/tmp",
-                model="claude-sonnet-5-5[1m]",
+                model=SONNET,
             )
         assert session.name == "worker-1"
         assert session.id is not None
@@ -222,8 +223,8 @@ class TestCreateSession:
     async def test_generates_uuid(self, mgr):
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            s1 = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
-            s2 = await mgr.create_session(name="w2", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            s1 = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model=SONNET)
+            s2 = await mgr.create_session(name="w2", scope="/s", cwd="/tmp", model=SONNET)
         assert s1.id != s2.id
 
     @pytest.mark.asyncio
@@ -245,26 +246,35 @@ class TestCreateSession:
     async def test_validates_cwd(self, mgr):
         with pytest.raises(ValueError, match="does not exist"):
             await mgr.create_session(
-                name="w", scope="/s", cwd="/nonexistent/path", model="claude-sonnet-5-5[1m]"
+                name="w", scope="/s", cwd="/nonexistent/path", model=SONNET
             )
 
     @pytest.mark.asyncio
     async def test_duplicate_name_scope_raises(self, mgr):
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model=SONNET)
             with pytest.raises(ValueError, match="already exists"):
-                await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+                await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model=SONNET)
 
     @pytest.mark.asyncio
     async def test_persists_to_db(self, mgr):
         from app.db import get_session_by_name
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="sonnet")
         db_row = get_session_by_name("w1", "/s")
         assert db_row is not None
         assert db_row["id"] == session.id
+        assert db_row["model"] == session.model == SONNET
+
+    @pytest.mark.asyncio
+    async def test_legacy_sonnet_cannot_create_new_session(self, mgr):
+        from app.db import get_session_by_name
+
+        with pytest.raises(ValueError, match="hidden from the dashboard"):
+            await mgr.create_session(name="legacy", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+        assert get_session_by_name("legacy", "/s") is None
 
     @pytest.mark.asyncio
     async def test_with_worktree(self, mgr, tmp_path):
@@ -283,7 +293,7 @@ class TestCreateSession:
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
                 name="w1", scope="/s", cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True, repo_path=str(repo),
+                model=SONNET, use_worktree=True, repo_path=str(repo),
             )
         assert session.worktree_path is not None
         assert session.branch is not None
@@ -310,7 +320,7 @@ class TestCreateSession:
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
                 name="w1", scope=str(tmp_path), cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True,
+                model=SONNET, use_worktree=True,
                 repo_path=str(repo),
             )
 
@@ -330,7 +340,7 @@ class TestCreateSession:
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
                 name="root-worker", scope=str(scope), cwd=str(scope),
-                model="claude-sonnet-5-5[1m]",
+                model=SONNET,
             )
 
         assert marker in session.system_prompt
@@ -350,7 +360,7 @@ class TestCreateSession:
         ) as publish:
             with pytest.raises(ValueError, match="must be the Git repository root"):
                 await mgr.create_session(
-                    name="w1", scope="/s", cwd=str(nested), model="claude-sonnet-5-5[1m]",
+                    name="w1", scope="/s", cwd=str(nested), model=SONNET,
                     use_worktree=True, repo_path=str(nested),
                 )
 
@@ -367,7 +377,7 @@ class TestCreateSession:
                 ValueError, match="repo_path required when use_worktree=True",
             ):
                 await mgr.create_session(
-                    name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                    name="w1", scope="/s", cwd="/tmp", model=SONNET,
                     use_worktree=True, repo_path=repo_path,
                 )
 
@@ -395,7 +405,7 @@ class TestAtomicSpawnLifecycle:
         monkeypatch.setattr(manager_module, "create_worktree", blocked_create)
         spawn = asyncio.create_task(mgr.create_session(
             name="hidden", scope="/s", cwd=str(repo),
-            model="claude-sonnet-5-5[1m]", use_worktree=True,
+            model=SONNET, use_worktree=True,
             repo_path=str(repo),
         ))
         assert await asyncio.to_thread(entered.wait, 2)
@@ -442,7 +452,7 @@ class TestAtomicSpawnLifecycle:
         )
         spawn = asyncio.create_task(mgr.create_session(
             name="cancelled", scope="/s", cwd=str(repo),
-            model="claude-sonnet-5-5[1m]", use_worktree=True,
+            model=SONNET, use_worktree=True,
             repo_path=str(repo),
         ))
         assert await asyncio.to_thread(entered.wait, 2)
@@ -494,7 +504,7 @@ class TestAtomicSpawnLifecycle:
         monkeypatch.setattr(manager_module, "publish_ready_session", blocked_publish)
         spawn = asyncio.create_task(mgr.create_session(
             name="finalized", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]",
+            model=SONNET,
         ))
         assert await asyncio.to_thread(entered.wait, 2)
         spawn.cancel()
@@ -528,7 +538,7 @@ class TestAtomicSpawnLifecycle:
         with pytest.raises(asyncio.CancelledError):
             await mgr.create_session(
                 name="internally-cancelled", scope="/s", cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True,
+                model=SONNET, use_worktree=True,
                 repo_path=str(repo),
             )
 
@@ -588,7 +598,7 @@ class TestAtomicSpawnLifecycle:
         with pytest.raises(RuntimeError, match="final publish failed"):
             await mgr.create_session(
                 name="publish-failure", scope="/s", cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True,
+                model=SONNET, use_worktree=True,
                 repo_path=str(repo),
             )
 
@@ -623,13 +633,13 @@ class TestAtomicSpawnLifecycle:
         monkeypatch.setattr(manager_module, "create_worktree", blocked_create)
         first = asyncio.create_task(mgr.create_session(
             name="same", scope="/s", cwd=str(repo),
-            model="claude-sonnet-5-5[1m]", use_worktree=True,
+            model=SONNET, use_worktree=True,
             repo_path=str(repo),
         ))
         assert await asyncio.to_thread(entered.wait, 2)
         second = asyncio.create_task(mgr.create_session(
             name="same", scope="/s", cwd=str(repo),
-            model="claude-sonnet-5-5[1m]", use_worktree=True,
+            model=SONNET, use_worktree=True,
             repo_path=str(repo),
         ))
         await asyncio.sleep(0)
@@ -657,12 +667,12 @@ class TestAtomicSpawnLifecycle:
         results = await asyncio.gather(
             mgr.create_session(
                 name="repo-shared", scope="/a", cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True,
+                model=SONNET, use_worktree=True,
                 repo_path=str(repo), task_id="1",
             ),
             mgr.create_session(
                 name="repo-shared", scope="/b", cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True,
+                model=SONNET, use_worktree=True,
                 repo_path=str(repo), task_id="2",
             ),
             return_exceptions=True,
@@ -700,7 +710,7 @@ class TestAtomicSpawnLifecycle:
         with pytest.raises(ValueError, match="not found in session project"):
             await mgr.create_session(
                 name="history", scope="/s", cwd="/tmp",
-                model="claude-sonnet-5-5[1m]", task_id="999",
+                model=SONNET, task_id="999",
             )
 
         assert get_session("archived-worker")["status"] == "archived"
@@ -724,7 +734,7 @@ class TestAtomicSpawnLifecycle:
 
         session = await mgr.create_session(
             name="respawn", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]",
+            model=SONNET,
         )
 
         assert get_session("old-worker") is None
@@ -751,7 +761,7 @@ class TestAtomicSpawnLifecycle:
 
         session = await mgr.create_session(
             name="scoped-task", scope="/lower", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]", task_id="93",
+            model=SONNET, task_id="93",
         )
 
         with tm._conn() as conn:
@@ -773,7 +783,7 @@ class TestAtomicSpawnLifecycle:
             task = seed_task(conn, "project", "next", par_number=93)
         session = await mgr.create_session(
             name="warning", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]", task_id="93",
+            model=SONNET, task_id="93",
         )
 
         assert session._spawn_warning == ""
@@ -826,7 +836,7 @@ class TestAtomicSpawnLifecycle:
         with pytest.raises(RuntimeError, match=failure_stage):
             await mgr.create_session(
                 name=f"fail-{failure_stage}", scope="/s", cwd=str(repo),
-                model="claude-sonnet-5-5[1m]", use_worktree=True,
+                model=SONNET, use_worktree=True,
                 repo_path=str(repo), task_id="93",
             )
 
@@ -867,7 +877,7 @@ class TestWorktreeBaseBranch:
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="w1", scope="/s", cwd=str(repo), model="claude-sonnet-5-5[1m]",
+                name="w1", scope="/s", cwd=str(repo), model=SONNET,
                 use_worktree=True, repo_path=str(repo), base_branch="feature/auth",
             )
         head = subprocess.run(["git", "rev-parse", "feature/auth"], cwd=repo,
@@ -888,7 +898,7 @@ class TestWorktreeBaseBranch:
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="master-worker", scope="/s", cwd=str(repo), model="claude-sonnet-5-5[1m]",
+                name="master-worker", scope="/s", cwd=str(repo), model=SONNET,
                 use_worktree=True, repo_path=str(repo),
             )
 
@@ -1517,7 +1527,7 @@ class TestSendAndControl:
     async def test_send_routes(self, mgr):
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model=SONNET)
             session.send = AsyncMock()
             await mgr.send(session.id, "hello", provenance=USER_PROVENANCE)
         session.send.assert_awaited_once_with("hello", provenance=USER_PROVENANCE)
@@ -1534,7 +1544,7 @@ class TestSendAndControl:
         import app.manager as manager_module
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.branch = "task-90/w"
@@ -1579,7 +1589,7 @@ class TestSendAndControl:
         import app.manager as manager_module
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.branch = "task-90/w"
@@ -1625,7 +1635,7 @@ class TestSendAndControl:
         from app.session import AgentStatus
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.needs_switch = True
@@ -1648,7 +1658,7 @@ class TestSendAndControl:
         import app.manager as manager_module
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.base_branch = "main"
@@ -1678,7 +1688,7 @@ class TestSendAndControl:
         import app.manager as manager_module
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.branch = "task-90/w"
@@ -1717,7 +1727,7 @@ class TestSendAndControl:
         import app.manager as manager_module
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.branch = "task-90/w"
@@ -1758,7 +1768,7 @@ class TestSendAndControl:
         import app.manager as manager_module
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.base_branch = "main"
@@ -1795,7 +1805,7 @@ class TestSendAndControl:
         import app.manager as manager_module
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.worktree_path = "/wt"
         session.branch = "task-90/w"
@@ -1856,7 +1866,7 @@ class TestSendAndControl:
         from app.session import AgentStatus
 
         session = await mgr.create_session(
-            name="w", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+            name="w", scope="/s", cwd="/tmp", model=SONNET,
         )
         session.status = AgentStatus.RUNNING
         session.needs_switch = False
@@ -1870,7 +1880,7 @@ class TestSendAndControl:
     async def test_remove_cancels_pending_precompact_timer(self, mgr, monkeypatch):
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model=SONNET)
             session.loaded = False
             sleeping = asyncio.Event()
             release_sleep = asyncio.Event()
@@ -1900,7 +1910,7 @@ class TestSendAndControl:
         from app.db import get_session
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model=SONNET)
             await mgr.remove(session.id)
         # v2.16: remove() — мягкое удаление (archive), а не DELETE. Сессия уходит
         # из runtime-словаря, а в БД помечается status='archived' (история жива).
@@ -1923,7 +1933,7 @@ class TestSendAndControl:
                 name="loaded-stuck",
                 scope=str(tmp_path),
                 cwd=str(tmp_path),
-                model="claude-sonnet-5-5[1m]",
+                model=SONNET,
             )
         wt = tmp_path / "loaded-stuck-worktree"
         wt.mkdir()
@@ -2035,7 +2045,7 @@ class TestRemoveCliHome:
     async def create(self, mgr, home_root):
         session = await mgr.create_session(
             name="home-owner", scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]",
+            model=SONNET,
         )
         home = home_root / session.id
         home.mkdir()
@@ -2173,7 +2183,7 @@ class TestListSessions:
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                name="w1", scope="/s", cwd="/tmp", model=SONNET,
                 system_prompt=self._realistic_prompt(1),
             )
         session.last_summary = self._realistic_prompt(2)
@@ -2196,7 +2206,7 @@ class TestListSessions:
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             for i in range(self.AGENTS_THAT_MUST_FIT):
                 await mgr.create_session(
-                    name=f"w{i}", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                    name=f"w{i}", scope="/s", cwd="/tmp", model=SONNET,
                     system_prompt=self._realistic_prompt(i),
                 )
         mgr.sessions.clear()          # теперь список соберётся из строк БД
@@ -2234,8 +2244,8 @@ class TestListSessions:
     async def test_scope_filter(self, mgr):
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            await mgr.create_session(name="w1", scope="/a", cwd="/tmp", model="claude-sonnet-5-5[1m]")
-            await mgr.create_session(name="w2", scope="/b", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            await mgr.create_session(name="w1", scope="/a", cwd="/tmp", model=SONNET)
+            await mgr.create_session(name="w2", scope="/b", cwd="/tmp", model=SONNET)
         result = mgr.list_sessions(scope="/a")
         assert len(result) == 1
         assert result[0]["name"] == "w1"
@@ -2244,7 +2254,7 @@ class TestListSessions:
     async def test_merges_active_and_db(self, mgr):
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            session = await mgr.create_session(name="w1", scope="/s", cwd="/tmp", model=SONNET)
         result = mgr.list_sessions()
         assert len(result) >= 1
 
@@ -2254,7 +2264,7 @@ class TestListSessions:
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             claude = await mgr.create_session(
                 name="claude-cache", scope="/s", cwd="/tmp",
-                model="claude-sonnet-5-5[1m]",
+                model=SONNET,
             )
             codex = await mgr.create_session(
                 name="codex-cache", scope="/s", cwd="/tmp",
@@ -2405,6 +2415,7 @@ class TestAutoResume:
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr._load_from_db(row)  # must NOT raise ValueError
         assert session.name == "oldw"
+        assert session.model == "claude-sonnet-5-5[1m]"
         assert session.system_prompt  # prompt built from default pipeline
         # #167: нормализация обязана доехать и до объекта сессии, а не только до
         # промпта. Пока здесь оставалось '', _refresh_skills падал на «pipeline name
@@ -2775,7 +2786,7 @@ class TestCustomMcp:
         custom = {"playwright": {"command": "npx", "args": ["-y", "@playwright/mcp"]}}
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="w24a", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                name="w24a", scope="/s", cwd="/tmp", model=SONNET,
                 role="worker", mcp_servers=custom,
             )
         assert session.mcp_servers_custom == custom
@@ -2790,7 +2801,7 @@ class TestCustomMcp:
         custom = {"playwright": {"command": "npx"}}
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             await mgr.create_session(
-                name="w24b", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                name="w24b", scope="/s", cwd="/tmp", model=SONNET,
                 role="worker", mcp_servers=custom,
             )
         row = get_session_by_name("w24b", "/s")
@@ -3132,7 +3143,7 @@ class TestIsOrchestratorDenormalization:
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="orch-fb", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                name="orch-fb", scope="/s", cwd="/tmp", model=SONNET,
                 role="orchestrator", is_orchestrator=True,
             )
         assert session.is_orchestrator is True
@@ -3168,7 +3179,7 @@ class TestPipelineInheritance:
         from app.pipeline import DEFAULT_PIPELINE
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="root-orch", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                name="root-orch", scope="/s", cwd="/tmp", model=SONNET,
                 role="orchestrator", is_orchestrator=True,
             )
         assert session.pipeline == DEFAULT_PIPELINE
@@ -3206,7 +3217,7 @@ class TestProfileInheritance:
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="root-orch", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                name="root-orch", scope="/s", cwd="/tmp", model=SONNET,
                 role="orchestrator", is_orchestrator=True, profile="work",
             )
         assert session.profile == "work"
@@ -3260,7 +3271,7 @@ class TestProfileInheritance:
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
             session = await mgr.create_session(
-                name="w-noprof", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                name="w-noprof", scope="/s", cwd="/tmp", model=SONNET,
                 role="orchestrator", is_orchestrator=True,
             )
         assert session.profile == ""
@@ -3289,7 +3300,7 @@ class TestSystemPromptAppend:
         with patch("app.manager.ROLE_SYSTEM_PROMPT", return_value="ROLE_BASE"):
             with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
                 session = await mgr.create_session(
-                    name="w-sp1", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                    name="w-sp1", scope="/s", cwd="/tmp", model=SONNET,
                     role="worker", system_prompt="CUSTOM", owned_dirs=["app/prompting"],
                 )
         expected_overlay = "\n\nCUSTOM" + SessionManager._ownership_prompt(["app/prompting"])
@@ -3305,7 +3316,7 @@ class TestSystemPromptAppend:
         with patch("app.manager.ROLE_SYSTEM_PROMPT", return_value="ROLE_BASE"):
             with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
                 session = await mgr.create_session(
-                    name="w-sp2", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                    name="w-sp2", scope="/s", cwd="/tmp", model=SONNET,
                     role="orchestrator", system_prompt="CUSTOM",
                 )
         assert "ROLE_BASE" in session.system_prompt
@@ -3318,7 +3329,7 @@ class TestSystemPromptAppend:
         with patch("app.manager.ROLE_SYSTEM_PROMPT", return_value="ROLE_BASE"):
             with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
                 session = await mgr.create_session(
-                    name="w-sp3", scope="/s", cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                    name="w-sp3", scope="/s", cwd="/tmp", model=SONNET,
                     role="orchestrator",
                 )
         assert session.system_prompt == "ROLE_BASE"
@@ -3340,7 +3351,7 @@ class TestChangeOrchestratorScope:
     async def _make_worker(self, mgr, name="w1", scope="/old/proj"):
         from tests.conftest import make_backend_mock
         with patch("app.session.AgentSession._make_backend", return_value=make_backend_mock()):
-            s = await mgr.create_session(name=name, scope=scope, cwd="/tmp", model="claude-sonnet-5-5[1m]")
+            s = await mgr.create_session(name=name, scope=scope, cwd="/tmp", model=SONNET)
         from app.session import AgentStatus
         s.status = AgentStatus.IDLE
         return s
@@ -3572,7 +3583,7 @@ class TestIdentityRefreshOnRename:
         monkeypatch.setattr("app.session.add_log", MagicMock(return_value=1))
         session = AgentSession(
             id="rn-1", name=name, scope="/s", cwd="/tmp",
-            model="claude-sonnet-5-5[1m]", system_prompt="p", role="worker",
+            model=SONNET, system_prompt="p", role="worker",
         )
         session.loaded = True
         session._backend = backend

@@ -18,11 +18,11 @@ from app.models import (
 
 
 @pytest.fixture
-def isolated_catalog(tmp_path, monkeypatch):
+def isolated_catalog(tmp_path, monkeypatch, configured_hub):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "catalog.db")
     db.init_db()
-    monkeypatch.setattr(models, "is_provider_disabled", lambda _: False)
-    monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+    monkeypatch.delenv("ORCHESTRA_DISABLED_PROVIDERS", raising=False)
+    monkeypatch.setenv("ORCHESTRA_DISABLED_PROVIDERS_FILE", str(tmp_path / "disabled.json"))
 
 
 def test_acp_mux_model_regex_admits_all_3_pools_and_bans_xhigh():
@@ -168,16 +168,15 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     with monkeypatch.context() as direct:
         direct.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
-        ensure_dashboard_visible("hub-claude-opus-5-6", scope="/studio-alpha")
-        ensure_spawn_allowed("hub-claude-opus-5-6", role="worker", scope="/studio-alpha")
+        for mid in ("hub-claude-opus-5-6", "hub-claude-sonnet-5-6"):
+            ensure_dashboard_visible(mid, scope="/studio-alpha")
+            ensure_spawn_allowed(mid, role="worker", scope="/studio-alpha")
     for mid in (
-        "hub-claude-sonnet-5-5",
         "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
         "hub-gemini-4-neon", "hub-gemini-4-hydrogen",
     ):
         ensure_dashboard_visible(mid)
-        scope = "/studio-alpha" if mid == models.HUB_SONNET_MODEL else "/home/exampleuser/projects/seedon"
-        ensure_spawn_allowed(mid, role="worker", scope=scope)
+        ensure_spawn_allowed(mid, role="worker", scope="/home/exampleuser/projects/seedon")
 
     for banned_hub in ("hubluna", "hub-gpt-6-luna", "hub-gpt-6.1-terra"):
         with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE):
@@ -198,6 +197,6 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
     with pytest.raises(ValueError, match=models.AGENT_HUB_ROUTE_RULE):
         ensure_spawn_allowed("claude-sonnet-5-5[1m]", billing="subscription")
 
-    monkeypatch.setattr(models, "is_provider_disabled", lambda p: p in {"codex", "openai"})
+    monkeypatch.setenv("ORCHESTRA_DISABLED_PROVIDERS", "codex,openai")
     with pytest.raises(ValueError, match="locally disabled"):
         ensure_spawn_allowed("gpt-6-luna")

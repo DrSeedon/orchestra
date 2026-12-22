@@ -28,7 +28,7 @@ def api(monkeypatch):
 @pytest.mark.parametrize("operation", ["spawn", "change"])
 @pytest.mark.parametrize("studio_visible", [False, True])
 @pytest.mark.parametrize("model", [
-    "hubopus5.6", "hubsonnet5.6", " HUB-CLAUDE-OPUS-5-6 ", "hub-claude-sonnet-5-6",
+    "hubopus5.6", "hubsonnet5.6", "hubsonnet", "hub", " HUB-CLAUDE-OPUS-5-6 ", "hub-claude-sonnet-5-6",
 ])
 async def test_sanitized_client_forwards_studio_routes_and_propagates_refusal(
     api, operation, model, studio_visible, monkeypatch,
@@ -55,7 +55,7 @@ async def test_sanitized_client_forwards_studio_routes_and_propagates_refusal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["spawn", "change"])
-@pytest.mark.parametrize("model", ["hubsonnet", "hubluna", "hubhaiku", "hub-unknown", "hub-gpt-6-astra"])
+@pytest.mark.parametrize("model", ["hubsonnet55", "hubluna", "hubhaiku", "hub-unknown", "hub-gpt-6-astra"])
 async def test_unrelated_hub_refusals_still_fail_locally(api, operation, model):
     with pytest.raises(mcp.ApiToolError) as caught:
         if operation == "spawn":
@@ -67,9 +67,10 @@ async def test_unrelated_hub_refusals_still_fail_locally(api, operation, model):
 
 
 @pytest.mark.asyncio
-async def test_direct_model_effort_is_checked_before_dispatch(api):
+@pytest.mark.parametrize("alias", ["hubsonnet", "hubsonnet5.6"])
+async def test_direct_model_effort_is_checked_before_dispatch(api, alias):
     with pytest.raises(mcp.ApiToolError, match="effort") as caught:
-        await mcp.spawn_worker("worker", "task", "/repo", "hubsonnet5.6", effort="max")
+        await mcp.spawn_worker("worker", "task", "/repo", alias, effort="max")
     assert caught.value.code == "invalid_argument"
     api.assert_not_awaited()
 
@@ -109,7 +110,7 @@ async def test_studio_routes_still_respect_local_scope_pins(api, pinned_paths, o
     api.assert_not_awaited()
 
 
-@pytest.mark.parametrize("alias", ["hubopus5.6", "hubsonnet5.6"])
+@pytest.mark.parametrize("alias", ["hubopus5.6", "hubsonnet5.6", "hubsonnet", "hub"])
 @pytest.mark.parametrize("providers", ["all", "claude"])
 def test_server_requires_both_studio_and_direct_claude(alias, providers, monkeypatch):
     db.init_db()
@@ -128,7 +129,7 @@ def test_server_requires_both_studio_and_direct_claude(alias, providers, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pinned_paths", ["scope", "repo"], indirect=True)
-@pytest.mark.parametrize("alias", ["hubopus5.6", "hubsonnet5.6"])
+@pytest.mark.parametrize("alias", ["hubopus5.6", "hubsonnet5.6", "hubsonnet"])
 async def test_server_rejects_cross_repo_pins_before_allocation(pinned_paths, alias, monkeypatch):
     from app.manager import SessionManager
 

@@ -12,11 +12,11 @@ from tests.test_model_picker_v1205 import browser  # noqa: F401
 
 OPUS56 = "hub-claude-opus-5-6"
 OPUS55_IDS = ("hub-claude-opus-5-5", "claude-opus-5-5[1m]", "shared/claude-opus-5-5[1m]")
-SONNET55 = "hub-claude-sonnet-5-5"
+SONNET56 = "hub-claude-sonnet-5-6"
 DASHBOARD_MODELS = [
     {"id": OPUS56, "name": "Hub: Opus 5.6", "runtime": "hub", "provider": "hub",
      "orchestrator_effort": "max"},
-    {"id": SONNET55, "name": "Hub: Sonnet 5.5", "runtime": "hub", "provider": "hub"},
+    {"id": SONNET56, "name": "Hub: Sonnet 5.6", "runtime": "hub", "provider": "hub"},
 ]
 
 
@@ -27,7 +27,7 @@ def test_spawning_prompts_deliver_the_direct_opus_and_rollback_policy(role):
     rows = dict(re.findall(r"^\| `([^`]+)` \| (.+) \|$", routing, re.MULTILINE))
     assert all(term in rows["hubopus"] for term in ("Opus 5.6", "Direct Relay", "`xhigh`", "`deny_hub`"))
     assert all(term in rows["hubopus55"] for term in ("Opus 5.5", "rollback"))
-    assert all(term in rows["hubsonnet"] for term in ("Sonnet 5.5", "`high`", "studio"))
+    assert all(term in rows["hubsonnet"] for term in ("Sonnet 5.6", "Direct Relay", "`high`", "studio"))
     assert "3p-5h < 70%" in routing and "3p-weekly < 70%" in routing
     assert "nested workflows" in rows["hubopus"]
 
@@ -50,7 +50,7 @@ def test_manifest_effort_keeps_versioned_opus_ids_and_sonnet(role):
     effort = pipeline.get_role("default", role).effort
     for model in (OPUS56, *OPUS55_IDS[:2]):
         assert pipeline.resolve_effort(effort, model, "hub" if model.startswith("hub-") else "claude") == "xhigh"
-    assert pipeline.resolve_effort(effort, SONNET55, "hub") == "high"
+    assert pipeline.resolve_effort(effort, SONNET56, "hub") == "high"
 
 
 @pytest.mark.browser
@@ -63,7 +63,7 @@ def test_picker_keeps_the_historical_current_id_and_selects_opus56(browser, monk
         assert heading.text_content() == current
         assert heading.get_attribute("title") == current
         choices = page.locator("button.model-picker-row")
-        assert choices.evaluate_all("items => items.map(item => item.title)") == [OPUS56, SONNET55]
+        assert choices.evaluate_all("items => items.map(item => item.title)") == [OPUS56, SONNET56]
         page.locator(f'button[title="{OPUS56}"]').click()
         assert page.evaluate("window.requests") == [
             {"url": "/api/sessions/w/change-model", "body": {"model": OPUS56, "scope": "synthetic"}},
@@ -82,10 +82,10 @@ def test_new_orchestrator_offers_the_56_effort_only_for_56(browser):
             _renderModels({models: catalog, default_orchestrator_model: catalog[0].id});
         }""", DASHBOARD_MODELS)
         selector = page.locator("#orch-model")
-        assert selector.locator("option").evaluate_all("items => items.map(item => item.value)") == [OPUS56, SONNET55]
+        assert selector.locator("option").evaluate_all("items => items.map(item => item.value)") == [OPUS56, SONNET56]
         assert page.locator("#orch-effort").input_value() == "max"
         page.locator("#orch-effort").check()
-        selector.select_option(SONNET55)
+        selector.select_option(SONNET56)
         assert page.locator("#orch-effort-row").is_hidden()
         selector.select_option(OPUS56)
         assert page.locator("#orch-effort").input_value() == "max"

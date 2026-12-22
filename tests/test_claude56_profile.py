@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from app import claude_profiles, models, quota_gate
+from app import claude_profiles, db, models, quota_gate
 from app.backend_claude import ClaudeBackend
 
 
@@ -74,8 +74,7 @@ def test_versioned_profile_alias_keeps_exact_backend_id_and_rates(
     underlying = f"claude-{family}-5-6[1m]"
     scoped = f"{ACCOUNT}/{underlying}"
     assert models.resolve_model(alias) == models.resolve_model(scoped) == scoped
-    expected = scoped if family == "opus" else f"{ACCOUNT}/claude-sonnet-5-5[1m]"
-    assert models.resolve_model(f"{ACCOUNT}-{family}") == expected
+    assert models.resolve_model(f"{ACCOUNT}-{family}") == scoped
     assert models.claude_profile_for_model(alias) == models.provider_account_for_model(scoped) == ACCOUNT
     assert models.account_underlying_model(alias) == underlying
     assert models.backend_for_model(scoped) == "claude"
@@ -131,12 +130,12 @@ def test_removing_versioned_entries_preserves_defaults_and_personal_aliases(prof
     assert models.resolve_model(ACCOUNT) == f"{ACCOUNT}/claude-opus-5-6[1m]"
     register(V55)
     assert models.resolve_model(ACCOUNT) == f"{ACCOUNT}/claude-opus-5-5[1m]"
-    assert models.DEFAULT_MODEL == "claude-sonnet-5-5[1m]"
+    assert models.DEFAULT_MODEL == "claude-sonnet-5-6[1m]"
     for family in ("opus", "sonnet"):
         previous = f"claude-{family}-5-5[1m]"
         current = f"claude-{family}-5-6[1m]"
         assert models.resolve_model(f"{ACCOUNT}-{family}") == f"{ACCOUNT}/{previous}"
-        assert models.resolve_model(family) == (current if family == "opus" else previous)
+        assert models.resolve_model(family) == current
         assert models.resolve_model(f"{family}5.5") == previous
         assert models.resolve_model(f"{family}5.6") == current
         assert models.provider_account_for_model(current) is None
@@ -148,8 +147,6 @@ def test_removing_versioned_entries_preserves_defaults_and_personal_aliases(prof
 
 @pytest.mark.parametrize("suffix", ["", "[1m]"])
 def test_implicit_suffixes_and_old_profile_visibility(profile, suffix):
-    from app import db
-
     scope, register = profile
     old = "claude-opus-5-5" + suffix
     current = "claude-opus-5-6" + suffix
@@ -172,10 +169,26 @@ def test_implicit_suffixes_and_old_profile_visibility(profile, suffix):
     assert models.get_model_flags(legacy) == {"dashboard": False, "agents": False}
 
 
-def test_dual_version_profile_preserves_non_opus_default_and_custom_aliases(profile):
-    _, register = profile
-    register([*V56, {"suffix": "archive", "underlying": V55[0]["underlying"]}, V55[1]],
-             default="claude-sonnet-5-5[1m]")
-    assert models.resolve_model(ACCOUNT) == models.resolve_model(f"{ACCOUNT}-sonnet") == f"{ACCOUNT}/claude-sonnet-5-5[1m]"
+def test_dual_version_profile_upgrades_sonnet_default_and_preserves_custom_aliases(profile):
+    scope, register = profile
+    old = "claude-sonnet-5-5[1m]"
+    current = "claude-sonnet-5-6[1m]"
+    register([V56[0], {"underlying": current}, {"suffix": "archive", "underlying": V55[0]["underlying"]},
+              {"underlying": old}], default=old)
+    scoped = f"{ACCOUNT}/{current}"
+    assert models.resolve_model(ACCOUNT) == scoped
+    assert models.resolve_model(f"{ACCOUNT}-sonnet") == scoped
+    assert models.resolve_model(f"{ACCOUNT}-sonnet-56") == scoped
     assert models.resolve_model(f"{ACCOUNT}-archive") == f"{ACCOUNT}/claude-opus-5-5[1m]"
     assert models.resolve_model(f"{ACCOUNT}-opus") == f"{ACCOUNT}/claude-opus-5-6[1m]"
+    legacy = f"{ACCOUNT}/{old}"
+    assert models.resolve_model(f"{ACCOUNT}-sonnet-55") == models.resolve_model(legacy) == legacy
+    assert models.account_underlying_model(legacy) == old
+    assert models.TOKEN_PRICES[legacy] == models.TOKEN_PRICES[scoped] == models.TOKEN_PRICES[old]
+    db.init_db()
+    db.kv_set(models.MODEL_FLAGS_KV_KEY, json.dumps({legacy: {"dashboard": True, "agents": True}}))
+    assert models.get_model_flags(legacy, scope=scope) == {"dashboard": False, "agents": False}
+    with pytest.raises(ValueError, match="hidden"):
+        models.ensure_dashboard_visible(legacy, scope=scope)
+    with pytest.raises(ValueError, match="disabled for agents"):
+        models.ensure_spawn_allowed(legacy, scope=scope)

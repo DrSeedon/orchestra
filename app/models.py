@@ -17,7 +17,10 @@ from pathlib import Path
 
 import httpx
 
-from app.claude_profiles import OPUS55_IDS, OPUS55_MODEL, OPUS56_MODEL, profile_opus_upgrade
+from app.claude_profiles import (
+    OPUS55_IDS, OPUS55_MODEL, OPUS56_MODEL,
+    SONNET55_IDS, SONNET55_MODEL, SONNET56_MODEL, profile_family_upgrades,
+)
 from app.gemini_web_auth import MODELS as _GEMINI_WEB_MODELS
 
 logger = logging.getLogger(__name__)
@@ -91,7 +94,7 @@ _OPUS56 = ModelSpec(
     cache_read_multiplier=0.05,
 )
 _SONNET56 = ModelSpec(
-    id="claude-sonnet-5-6[1m]", name="Sonnet 5.6 (1M)",
+    id=SONNET56_MODEL, name="Sonnet 5.6 (1M)",
     runtime="claude", provider="anthropic",
     context_length=1_000_000, price_input=2.0, price_output=10.0,
     cache_read_multiplier=0.05,
@@ -100,7 +103,10 @@ HUB_OPUS55_MODEL = "hub-claude-opus-5-5"
 HUB_OPUS56_MODEL = "hub-claude-opus-5-6"
 HUB_OPUS_MODEL = HUB_OPUS56_MODEL
 HUB_OPUS_MODELS = frozenset({HUB_OPUS55_MODEL, HUB_OPUS56_MODEL})
+HUB_SONNET55_MODEL = "hub-claude-sonnet-5-5"
 HUB_SONNET56_MODEL = "hub-claude-sonnet-5-6"
+HUB_SONNET_MODEL = HUB_SONNET56_MODEL
+LEGACY_CLAUDE55_IDS = OPUS55_IDS | SONNET55_IDS
 HUB_CLAUDE56_MODELS = frozenset({HUB_OPUS56_MODEL, HUB_SONNET56_MODEL})
 _CLAUDE_ALIASES = {
     "opus": OPUS56_MODEL,
@@ -110,6 +116,12 @@ _CLAUDE_ALIASES = {
     "hubopus55": HUB_OPUS55_MODEL,
     "opus5.6": _OPUS56.id,
     "claude-opus-5-6": _OPUS56.id,
+    "sonnet": SONNET56_MODEL,
+    "sonnet5.5": SONNET55_MODEL,
+    "claude-sonnet-5-5": SONNET55_MODEL,
+    "hub": HUB_SONNET_MODEL,
+    "hubsonnet": HUB_SONNET_MODEL,
+    "hubsonnet55": HUB_SONNET55_MODEL,
     "sonnet5.6": _SONNET56.id,
     "claude-sonnet-5-6": _SONNET56.id,
     "hubopus5.6": HUB_OPUS56_MODEL,
@@ -143,7 +155,8 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         cache_read_multiplier=0.05,
     ),
     ModelSpec(
-        id="claude-sonnet-5-5[1m]", name="Sonnet 5.5 (1M)",
+        id=SONNET55_MODEL, name="Sonnet 5.5 (1M)",
+        default_dashboard=False, default_agents=False,
         runtime="claude", provider="anthropic",
         context_length=1000000, price_input=2.0, price_output=10.0,
         cache_read_multiplier=0.05,
@@ -205,8 +218,8 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         runtime="hub", provider="hub", default_agents=False,
     ),
     ModelSpec(
-        id="hub-claude-sonnet-5-5", name="Hub: Sonnet 5.5",
-        runtime="hub", provider="hub", default_agents=True,
+        id=HUB_SONNET55_MODEL, name="Hub: Sonnet 5.5",
+        runtime="hub", provider="hub", default_dashboard=False, default_agents=False,
     ),
     # Hub Opus uses xhigh; Hub Sonnet uses high.
     ModelSpec(
@@ -515,13 +528,10 @@ ALIASES = {
     "claude-opus-4-8": "claude-opus-5-5[1m]",
     # Only the 1M Opus 4.6 model remains selectable.
     "claude-opus-4-6[1m]": "claude-opus-4-6[1m]",
-    "sonnet": "claude-sonnet-5-5[1m]",
-    "sonnet5.5": "claude-sonnet-5-5[1m]",
-    "claude-sonnet-5-5": "claude-sonnet-5-5[1m]",
-    "claude-sonnet-5-1m": "claude-sonnet-5-5[1m]",
-    "sonnet5": "claude-sonnet-5-5[1m]",
-    "claude-sonnet-4-6": "claude-sonnet-5-5[1m]",
-    "claude-sonnet-4-5": "claude-sonnet-5-5[1m]",
+    "claude-sonnet-5-1m": SONNET55_MODEL,
+    "sonnet5": SONNET55_MODEL,
+    "claude-sonnet-4-6": SONNET55_MODEL,
+    "claude-sonnet-4-5": SONNET55_MODEL,
     "haiku": "claude-haiku-5-5",
     "spark": "gpt-5.3-codex-spark",
     "codexspark": "gpt-5.3-codex-spark",
@@ -544,8 +554,6 @@ ALIASES = {
     "codex": "gpt-6.2-sol",
     "grok": "grok-4.6",
     "grok4.6": "grok-4.6",
-    "hub": "hub-claude-sonnet-5-5",
-    "hubsonnet": "hub-claude-sonnet-5-5",
     "hubhaiku": "hub-claude-haiku-5-5",
     "hubluna": "hub-gpt-6-luna",
     "hubsol": "hub-gpt-6.2-sol",
@@ -849,7 +857,7 @@ def _token_prices_for(spec: ModelSpec) -> dict[str, float]:
         })
     return prices
 
-DEFAULT_MODEL = "claude-sonnet-5-5[1m]"
+DEFAULT_MODEL = SONNET56_MODEL
 MODEL_SPECS: dict[str, ModelSpec] = {}
 
 # These exact ids occur in persisted sessions but are no longer selectable.
@@ -1460,18 +1468,18 @@ def get_model_flags(model_id: str, *, scope: str | None = None) -> dict[str, boo
     return flags
 
 
-def _is_legacy_opus(model_id: str) -> bool:
+def _is_legacy_claude55(model_id: str) -> bool:
     """Keep 5.5 registered for recovery and accounting, including isolated profiles."""
     model_id = ALIASES.get(model_id, model_id)
     spec = MODEL_SPECS.get(model_id)
     if spec is not None and spec.claude_profile is not None:
-        return spec.underlying_model in OPUS55_IDS
-    return model_id == HUB_OPUS55_MODEL or model_id in OPUS55_IDS
+        return spec.underlying_model in LEGACY_CLAUDE55_IDS
+    return model_id in {HUB_OPUS55_MODEL, HUB_SONNET55_MODEL} or model_id in LEGACY_CLAUDE55_IDS
 
 
 def _model_flags(model_id: str) -> dict[str, bool]:
     # A persisted opt-in cannot restore a historical model to new selections.
-    if _is_legacy_opus(model_id):
+    if _is_legacy_claude55(model_id):
         return {"dashboard": False, "agents": False}
     spec = MODEL_SPECS.get(model_id)
     manifest = next(
@@ -1537,7 +1545,7 @@ def set_model_flags(
 
     flags_store = _load_model_flags()
     entry = flags_store.get(model_id) or {}
-    if _is_legacy_opus(model_id):
+    if _is_legacy_claude55(model_id):
         entry = {"dashboard": False, "agents": False}
     else:
         if dashboard is not None:
@@ -1578,8 +1586,7 @@ HUB_SOL_MODEL = "hub-gpt-6.2-sol"
 HUB_NEON_MODEL = "hub-gemini-4-neon"
 HUB_NEON_XHIGH = "gemini-4-neon-xhigh"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
-HUB_SONNET_MODEL = "hub-claude-sonnet-5-5"
-_STUDIO_HUB_MODELS = HUB_CLAUDE56_MODELS | {HUB_SONNET_MODEL}
+_STUDIO_HUB_MODELS = HUB_CLAUDE56_MODELS | {HUB_SONNET55_MODEL}
 HUB_ASTRA_MODEL = "hub-gpt-6.3-astra"
 HUB_ASTRA62_MODEL = "hub-gpt-6.2-astra"
 HUB_ASTRA63_MODEL = HUB_ASTRA_MODEL
@@ -1593,7 +1600,7 @@ NATIVE_CODEX_AGENT_MODELS = frozenset({
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
     *HUB_CLAUDE56_MODELS,
-    HUB_OPUS55_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL, HUB_HELIUM_MODEL,
+    HUB_OPUS55_MODEL, HUB_SONNET55_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL, HUB_HELIUM_MODEL,
     HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_ASTRA62_MODEL, HUB_GROK_MODEL,
 })
 HUB_SPECIALIST_ROLE = "specialist"
@@ -2048,8 +2055,8 @@ def _claude_profile_model_spec(profile, model) -> ModelSpec:
         name=f"{profile.display_name} · {label}",
         runtime="claude",
         provider="anthropic",
-        default_dashboard=profile.allow_dashboard and model.underlying not in OPUS55_IDS,
-        default_agents=profile.allow_agents and model.underlying not in OPUS55_IDS,
+        default_dashboard=profile.allow_dashboard and model.underlying not in LEGACY_CLAUDE55_IDS,
+        default_agents=profile.allow_agents and model.underlying not in LEGACY_CLAUDE55_IDS,
         claude_profile=profile.profile_id,
         underlying_model=model.underlying,
         provider_account=profile.profile_id,
@@ -2124,11 +2131,11 @@ def reload_claude_profile_models() -> dict:
         profile_aliases = {f"{profile_id}-{model.suffix}": f"{profile_id}/{model.underlying}"
                            for model in profile.models}
         profile_aliases[profile_id] = f"{profile_id}/{profile.default_model}"
-        current_opus = profile_opus_upgrade({model.underlying for model in profile.models})
-        if current_opus:
-            alias = f"{profile_id}-opus"
-            if alias not in profile_aliases or profile_aliases[alias].partition("/")[2] in OPUS55_IDS:
-                profile_aliases[alias] = f"{profile_id}/{current_opus}"
+        upgrades = profile_family_upgrades({model.underlying for model in profile.models})
+        for family, (legacy, current) in upgrades.items():
+            alias = f"{profile_id}-{family}"
+            if alias not in profile_aliases or profile_aliases[alias].partition("/")[2] in legacy:
+                profile_aliases[alias] = f"{profile_id}/{current}"
         conflicts = _claude_profile_registry_conflicts(profile, specs, profile_aliases)
         if conflicts:
             message = f"profile {profile_id}: " + "; ".join(conflicts)
@@ -2628,7 +2635,6 @@ async def fetch_models_from_proxy(enterprise_mode: bool = False) -> bool:
 
 # Semantic alias patterns: short name → match first model containing substring
 _SEMANTIC_PATTERNS = [
-    ("sonnet", "sonnet"),
     ("haiku", "haiku"),
     ("fable", "fable"),
     ("gemini", "gemini"),
@@ -2731,7 +2737,7 @@ def recommend_task_route(task_text: str, role: str, current_model: str, *, scope
     except ValueError:
         result.update(recommended_model=None, reason="route_not_admitted")
         return result
-    if current in MANUAL_ONLY_MODEL_IDS or _is_legacy_opus(current):
+    if current in MANUAL_ONLY_MODEL_IDS or _is_legacy_claude55(current):
         result.update(recommended_model=None, reason="route_not_admitted")
         return result
     if provider_account_for_model(current) or not simple or role in {"orchestrator", "sub-orchestrator"}:

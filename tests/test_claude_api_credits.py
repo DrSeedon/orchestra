@@ -147,7 +147,7 @@ async def test_session_admission_never_switches_to_api_credits(credit_db, monkey
         }
 
     decision = await quota_gate.get_worker_admission(
-        "claude-sonnet-5-5[1m]", observation_loader=observation,
+        "sonnet", observation_loader=observation,
     )
     assert decision.state == "blocked"
     with pytest.raises(quota_gate.QuotaGateError):
@@ -169,11 +169,11 @@ def test_claude_session_cli_never_receives_credit_key(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-api-key-must-be-cleared")
 
     subscription = backend_module.ClaudeBackend(
-        model="claude-sonnet-5-5[1m]", cwd="/tmp", is_orchestrator=False,
+        model="claude-sonnet-5-6[1m]", cwd="/tmp", is_orchestrator=False,
     )._make_client()
     captured["subscription"] = subscription.options.env
     orchestrator = backend_module.ClaudeBackend(
-        model="claude-sonnet-5-5[1m]", cwd="/tmp", is_orchestrator=True,
+        model="claude-sonnet-5-6[1m]", cwd="/tmp", is_orchestrator=True,
     )._make_client()
     captured["orchestrator"] = orchestrator.options.env
 

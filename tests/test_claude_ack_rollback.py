@@ -12,7 +12,7 @@ from claude_agent_sdk.types import ServerToolUseBlock
 from app import db, hub_pool
 from app.backend_claude import ClaudeBackend
 from app.events import MessageProvenance
-from app.models import HUB_CLAUDE56_MODELS, HUB_OPUS_MODEL, HUB_SONNET_MODEL
+from app.models import HUB_CLAUDE56_MODELS, HUB_OPUS_MODEL, HUB_SONNET55_MODEL
 from app.quota_gate import QuotaGateError
 from app.session import AgentSession, AgentStatus
 
@@ -120,7 +120,7 @@ async def journal(session):
     return [json.loads(row["content"]) for row in logs if row["type"] == "compact_event"]
 
 
-@pytest.mark.parametrize("model", [HUB_OPUS_MODEL, HUB_SONNET_MODEL, *sorted(HUB_CLAUDE56_MODELS)])
+@pytest.mark.parametrize("model", [HUB_OPUS_MODEL, HUB_SONNET55_MODEL, *sorted(HUB_CLAUDE56_MODELS)])
 async def test_timer_fallback_commits_silent_ack_then_resumes_normal_client(scenario, model):
     session, clients, _, _ = scenario
     session.model = model

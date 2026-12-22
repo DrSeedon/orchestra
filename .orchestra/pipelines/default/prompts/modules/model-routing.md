@@ -24,7 +24,10 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubgrok` | Admitted Hub Grok worker (owner decision, 2026-12-04). |
 | `hubopus` | Opus 5.6 via Direct Relay, `xhigh`. The route requires a designated studio project and honors `deny_hub`. Use it in the designated studio or on explicit owner order where admitted. **No internal subagent swarms or nested workflows** (owner decision, 2026-12-05). Work directly in a single thread. |
 | `hubopus55` | Opus 5.5 compatibility route for explicit rollback. Keep the same owner authorization and single-thread limits. |
-| `hubsonnet` | Sonnet 5.5, `high`. Designated studio projects only. Direct Anthropic is also restricted to designated studio projects. |
+| `hubsonnet` | Sonnet 5.6 via Direct Relay, `high`. Designated studio projects only. |
+
+Direct Anthropic `sonnet` uses Sonnet 5.6 at `high` in designated studio projects.
+Hub and direct Anthropic Sonnet 5.5 IDs are retained for historical lookup only.
 
 Only a regular `hubastra` worker may opt in to `effort="persistent"` (owner decision, 2026-12-14).
 Bind a task with `acceptance_command` or set `auto_task_acceptance_command` at spawn.

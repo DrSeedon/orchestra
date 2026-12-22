@@ -277,22 +277,25 @@ async def test_mcp_and_harness_pagination_tools_do_not_collide(monkeypatch):
     assert {'read_tool_result_page', 'read_log_result_page'} <= names
 
 
-def test_route_recommendation_is_advisory_and_rejects_disabled_candidates(monkeypatch):
-    from app import models
-    monkeypatch.setattr(models, 'ensure_spawn_allowed', lambda *args, **kwargs: None)
-    result = models.recommend_task_route('Sort these paths alphabetically', 'worker', 'hubsol')
-    assert result['recommended_model'] == models.resolve_model('hubsonnet')
+def test_route_recommendation_is_advisory_and_rejects_disabled_candidates(tmp_path, monkeypatch):
+    from app import db, models
+
+    monkeypatch.setattr(db, 'DB_PATH', tmp_path / 'routes.db')
+    db.init_db()
+    monkeypatch.setenv('ORCHESTRA_STUDIO_PATH_TOKENS', 'studio-alpha')
+    monkeypatch.setenv('ORCHESTRA_HUB_DIRECT_PROVIDERS', 'claude')
+    scope = str(tmp_path / 'studio-alpha')
+    sonnet = models.resolve_model('hubsonnet')
+    result = models.recommend_task_route('Sort these paths alphabetically', 'worker', 'hubsol', scope=scope)
+    assert result['recommended_model'] == sonnet
     assert result['selected_model'] == 'hubsol' and result['advisory_only']
     assert result['quota_check_required']
-    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
-    assert models.recommend_task_route('Count paths', 'worker', 'hubsonnet', scope='/studio-alpha')['recommended_model'] == 'hubsonnet'
+    assert models.recommend_task_route('Count paths', 'worker', 'hubsonnet', scope=scope)['recommended_model'] == 'hubsonnet'
     for task in ('Fix bug in Python', 'List architecture risks', 'Отладь код', 'Format SQL code'):
-        assert models.recommend_task_route(task, 'worker', 'hubsol')['recommended_model'] == 'hubsol'
-    def refuse(*args, **kwargs):
-        raise ValueError('disabled route')
-    monkeypatch.setattr(models, 'ensure_spawn_allowed', refuse)
-    assert models.recommend_task_route('Count paths', 'worker', 'hubsol')['recommended_model'] == 'hubsol'
-    assert models.recommend_task_route('Count paths', 'orchestrator', 'hubsol')['recommended_model'] == 'hubsol'
+        assert models.recommend_task_route(task, 'worker', 'hubsol', scope=scope)['recommended_model'] == 'hubsol'
+    models.set_model_flags(sonnet, agents=False)
+    assert models.recommend_task_route('Count paths', 'worker', 'hubsol', scope=scope)['recommended_model'] == 'hubsol'
+    assert models.recommend_task_route('Count paths', 'orchestrator', 'hubsol', scope=scope)['recommended_model'] == 'hubsol'
 
 
 def test_role_profiles_preserve_unknown_roles_and_result_pagination():

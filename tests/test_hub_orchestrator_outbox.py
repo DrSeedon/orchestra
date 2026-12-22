@@ -279,7 +279,7 @@ async def test_finalizing_turn_defers_incoming_child_report():
     (True, "", "direct Claude relay"),
     (True, "all", None),
 ])
-async def test_spawn_worker_enforces_opus_scope_relay_and_role(
+async def test_spawn_worker_enforces_claude_scope_relay_and_role(
     isolated_db, tmp_path, monkeypatch, studio, direct, reason,
 ):
     scope = str(tmp_path / "hydrogen-sandbox")
@@ -320,9 +320,9 @@ async def test_spawn_worker_enforces_opus_scope_relay_and_role(
         orch_who,
         fake_api,
     )
-    if studio:
-        assert len(calls) == 2 and calls[0][2]["model"] == "hub-claude-sonnet-5-5"
-        assert len(sonnet.done) == 1 and not sonnet.rejected
-    else:
+    if reason:
         assert not calls and not sonnet.done
-        assert "designated studio project" in sonnet.rejected[0]
+        assert len(sonnet.rejected) == 1 and reason in sonnet.rejected[0]
+    else:
+        assert len(calls) == 2 and calls[0][2]["model"] == "hub-claude-sonnet-5-6"
+        assert len(sonnet.done) == 1 and not sonnet.rejected

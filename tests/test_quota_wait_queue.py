@@ -386,7 +386,7 @@ async def test_model_change_rechecks_held_delivery_with_new_route_policy(
     from app.session import AgentSession
 
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", SCOPE.lstrip("/"))
-    if new_model == "hubopus":
+    if new_model in {"hubopus", "hubsonnet"}:
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     worker = AgentSession(
         id=TARGET_ID, name=TARGET_NAME, scope=SCOPE, cwd="/tmp",

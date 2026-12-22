@@ -395,7 +395,7 @@ def test_seedon_kb_remains_in_role_prompt_with_owner_hub_permission(tmp_path, ro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["hubneon", "hubsol", "hubastra", "hubsonnet"])
+@pytest.mark.parametrize("alias", ["hubneon", "hubsol", "hubastra", "hubsonnet55"])
 async def test_seedon_kb_company_records_reach_hub_and_resume_old_blocked_record(tmp_path, monkeypatch, alias):
     from app import hub_pool, hub_workspace as hw
     from app.manager import ROLE_SYSTEM_PROMPT
@@ -437,5 +437,6 @@ async def test_seedon_kb_company_records_reach_hub_and_resume_old_blocked_record
     events = await _turn(resumed, prompt)
     assert events[-1].metadata["ok"], events[-1].content
     assert resumed._state.ws_id == state.ws_id
-    assert any(name == "t3_thread_send" for name, _ in resumed_mc.calls)
+    assert any(name == "t3_thread_send" and args["threadId"] == state.thread_id
+               for name, args in resumed_mc.calls)
     assert hw.WorkspaceState.load(state.ws_id).file_policy_blocked  # preserve historical evidence

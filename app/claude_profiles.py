@@ -43,6 +43,9 @@ DEFAULT_PROXY_ENV = "ORCHESTRA_RESIDENTIAL_PROXY_URL"
 OPUS55_MODEL = "claude-opus-5-5[1m]"
 OPUS56_MODEL = "claude-opus-5-6[1m]"
 OPUS55_IDS = frozenset({OPUS55_MODEL, OPUS55_MODEL.removesuffix("[1m]")})
+SONNET55_MODEL = "claude-sonnet-5-5[1m]"
+SONNET56_MODEL = "claude-sonnet-5-6[1m]"
+SONNET55_IDS = frozenset({SONNET55_MODEL, SONNET55_MODEL.removesuffix("[1m]")})
 DEFAULT_PROFILE_MODEL = OPUS56_MODEL
 LATCH_PREFIX = "claude-profile:"
 
@@ -330,11 +333,20 @@ def _derive_suffix(underlying: str) -> str:
     return next((hint for hint in _SUFFIX_HINTS if hint in underlying), "default")
 
 
-def profile_opus_upgrade(declared: set[str]) -> str | None:
-    """Prefer a declared 5.6 id only when the profile also contains 5.5."""
-    if declared.isdisjoint(OPUS55_IDS):
-        return None
-    return next((mid for mid in (OPUS56_MODEL, OPUS56_MODEL.removesuffix("[1m]")) if mid in declared), None)
+def profile_family_upgrades(declared: set[str]) -> dict[str, tuple[frozenset[str], str]]:
+    """Map each dual-version family to its legacy IDs and preferred declared 5.6 ID."""
+    upgrades = {}
+    for family, legacy, current in (
+        ("opus", OPUS55_IDS, OPUS56_MODEL),
+        ("sonnet", SONNET55_IDS, SONNET56_MODEL),
+    ):
+        if declared.isdisjoint(legacy):
+            continue
+        for candidate in (current, current.removesuffix("[1m]")):
+            if candidate in declared:
+                upgrades[family] = (legacy, candidate)
+                break
+    return upgrades
 
 
 def _validate_models(raw: object, default_model: str | None) -> tuple[tuple[ClaudeProfileModel, ...], str]:
@@ -344,7 +356,7 @@ def _validate_models(raw: object, default_model: str | None) -> tuple[tuple[Clau
         raise ClaudeProfileError("models must be a list")
     # A profile may declare both generations in either order. Keep explicit
     # suffixes intact, including the versioned ones used by existing sessions.
-    current_opus = profile_opus_upgrade({
+    upgrades = profile_family_upgrades({
         item["underlying"] for item in raw
         if isinstance(item, Mapping) and isinstance(item.get("underlying"), str)
     })
@@ -359,11 +371,12 @@ def _validate_models(raw: object, default_model: str | None) -> tuple[tuple[Clau
         if not isinstance(underlying, str) or not UNDERLYING_MODEL_RE.fullmatch(underlying):
             raise ClaudeProfileError(f"models[{index}].underlying must be a Claude model id")
         suffix = item.get("suffix", _derive_suffix(underlying))
-        if current_opus and "suffix" not in item:
-            if underlying in OPUS55_IDS:
-                suffix = "opus-55"
-            elif underlying == current_opus:
-                suffix = "opus-56"
+        if "suffix" not in item and suffix in upgrades:
+            legacy, current = upgrades[suffix]
+            if underlying in legacy:
+                suffix += "-55"
+            elif underlying == current:
+                suffix += "-56"
         if not isinstance(suffix, str) or not MODEL_SUFFIX_RE.fullmatch(suffix):
             raise ClaudeProfileError(f"models[{index}].suffix must match ^[a-z0-9][a-z0-9-]{{0,31}}$")
         name = _require_str(item, "name", underlying, max_len=96) or underlying
@@ -382,8 +395,9 @@ def _validate_models(raw: object, default_model: str | None) -> tuple[tuple[Clau
     resolved_default = default_model or models[0].underlying
     if resolved_default not in {m.underlying for m in models}:
         raise ClaudeProfileError("default_model must be one of models[].underlying")
-    if current_opus and resolved_default in OPUS55_IDS:
-        resolved_default = current_opus
+    for legacy, current in upgrades.values():
+        if resolved_default in legacy:
+            resolved_default = current
     return tuple(models), resolved_default
 
 

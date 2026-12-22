@@ -13,6 +13,7 @@ from app.events import MessageProvenance
 
 
 USER_PROVENANCE = MessageProvenance(origin="user", senders=("user",))
+SONNET = "claude-sonnet-5-6[1m]"
 
 
 @pytest.fixture
@@ -44,9 +45,13 @@ def session(mock_db):
     from app.session import AgentSession
     return AgentSession(
         id="test-001", name="w1", scope="/studio-alpha/test", cwd="/tmp",
-        model="claude-sonnet-5-5[1m]", system_prompt="test",
+        system_prompt="test",
         created_at=datetime.now(timezone.utc),
     )
+
+
+def test_default_session_uses_current_sonnet(session):
+    assert session.model == SONNET
 
 
 # ── MockBackend для lifecycle тестов ──────────────────────────────────────
@@ -121,7 +126,7 @@ class _OversizedResumeBackend(_MockBackend):
         self.has_owned_processes = False
 
 
-def _quota_decision(state="available", model="claude-sonnet-5-5[1m]", *, valid_for=60):
+def _quota_decision(state="available", model=SONNET, *, valid_for=60):
     import time
     from app.quota_gate import QuotaDecision
 
@@ -3180,7 +3185,7 @@ class TestRateLimitClassification:
             session_id="test-001",
             scope="/studio-alpha/test",
             runtime="claude",
-            model="claude-sonnet-5-5[1m]",
+            model=SONNET,
             billing_mode="subscription",
             codex_speed=None,
             task_id="",
@@ -3903,7 +3908,7 @@ class TestManifestEffortAtTurnBoundary:
             model=model, system_prompt="test", pipeline="eff", role=role,
             effort=effort, created_at=datetime.now(timezone.utc),
         )
-        s._admission_service = AsyncMock(return_value=_quota_decision())
+        s._admission_service = AsyncMock(return_value=_quota_decision(model=model))
         return s
 
     async def _turn(self, session, backend, message):
@@ -5187,7 +5192,7 @@ class TestWeeklyQuotaAdmission:
 
         await session.send("new work", provenance=USER_PROVENANCE)
 
-        session._admission_service.assert_awaited_once_with("claude-sonnet-5-5[1m]")
+        session._admission_service.assert_awaited_once_with(SONNET)
         backend.send.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -5273,7 +5278,7 @@ class TestWeeklyQuotaAdmission:
 
         await task
 
-        assert calls == ["claude-sonnet-5-5[1m]", "gpt-5.6-sol"]
+        assert calls == [SONNET, "gpt-5.6-sol"]
         backend.send.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -5306,7 +5311,7 @@ class TestWeeklyQuotaAdmission:
         from app.quota_gate import QuotaGateError
         with pytest.raises(QuotaGateError):
             await task
-        assert calls == ["claude-sonnet-5-5[1m]", "claude-sonnet-5-5[1m]"]
+        assert calls == [SONNET, SONNET]
         session._ensure_backend.assert_not_awaited()
 
     @pytest.mark.asyncio

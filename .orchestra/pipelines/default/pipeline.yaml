@@ -57,8 +57,9 @@ defaults:
 #                               +1.0 пункта при +47% цены) этим решением заменено; max не брать.
 #   hub-claude-opus-5-6 → xhigh — текущий `hubopus` через Direct Relay. Ключи 5.5 оставлены
 #                               для сохранённых сессий и явного отката на `hubopus55`.
-#   claude-sonnet-5-5[1m] / hub-claude-sonnet-5-5 → high — 09.11.2026: на medium код в 2.4 раза хуже
-#                               (FrontierCode 2.0 26% против 11%).
+#   claude-sonnet-5-6[1m] / hub-claude-sonnet-5-6 → high — текущие `sonnet` и `hubsonnet`.
+#                               Ключи 5.5 оставлены для сохранённых сессий.
+#                               Для 5.5 замер от 09.11.2026: FrontierCode 2.0 26% на high, 11% на medium.
 #   gpt-6-astra       → medium — собственное колено Astra: coding ≈65/$2.19; high добавляет около
 #                               0.5 пункта за +32%.
 #   gpt-6-luna        → high  — действующее семейство Luna

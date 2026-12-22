@@ -31,9 +31,9 @@ const alerts = [];
 const window = { alert(message) { alerts.push(message); }, prompt() { throw Error('No reason may admit a forbidden hub model'); } };
 eval(parts.helpers);
 assert.equal(_modelReasonForSelection('hub-gpt-6.2-sol'), '');
-assert.equal(_modelReasonForSelection('claude-sonnet-5-5[1m]'), '');
+assert.equal(_modelReasonForSelection('claude-sonnet-5-6[1m]'), '');
 for (const model of [
-    'hub-claude-sonnet-5-5', 'hub-claude-opus-5-5', 'hub-claude-haiku-5-5',
+    'hub-claude-sonnet-5-6', 'hub-claude-opus-5-5', 'hub-claude-haiku-5-5',
     'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra', 'hub-gpt-6.3-astra',
     'hub-gemini-4-neon', 'hub-gemini-4-argon', 'hub-gemini-4-carbon', 'hub-gemini-4-hydrogen',
     'hub-gemini-4-helium',
@@ -41,11 +41,12 @@ for (const model of [
     assert.equal(_modelReasonForSelection(model), '');
 }
 assert.equal(_modelReasonForSelection('hub-grok-4.7'), null);
+assert.equal(_modelReasonForSelection('hub-claude-sonnet-5-5'), null);
 assert.equal(_modelReasonForSelection('hub-gpt-6-luna'), null);
 assert.equal(_modelReasonForSelection('hub-gpt-6.1-terra'), null);
 assert.equal(_modelReasonForSelection('hub-gpt-6.1-sol'), null);
 assert.equal(_modelReasonForSelection('hub-gemini-4-helium-xhigh'), null);
-assert.equal(alerts.length, 5);
+assert.equal(alerts.length, 6);
 const reason = '<img src=x onerror=alert(1)> creative direction';
 const badge = _modelReasonBadge(reason);
 assert.equal(badge.textContent, reason);
@@ -56,7 +57,7 @@ const appended = [];
 const modelElement = {style:{}, after(node) { appended.push(node); }};
 function $(selector) { assert.equal(selector,'#ai-model'); return modelElement; }
 function modelColorVar() { return 'color'; }
-const session = {model:'hub-claude-sonnet-5-5', model_reason:reason};
+const session = {model:'hub-claude-sonnet-5-6', model_reason:reason};
 eval(parts.header);
 assert.equal(modelElement.textContent, session.model);
 assert.equal(appended.length, 1);

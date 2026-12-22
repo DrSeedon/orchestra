@@ -31,11 +31,11 @@ def test_claude56_selection_and_accounting(family, input_price, output_price):
     ) == pytest.approx((218_500 * input_price + 10_000 * output_price) / 1_000_000)
     for alias in (f"{family}5.5", f"claude-{family}-5-5"):
         assert models.resolve_model(alias) == old
-    assert models.resolve_model(family) == (model if family == "opus" else old)
-    assert models.resolve_model(f"hub{family}") == (hub if family == "opus" else "hub-claude-sonnet-5-5")
-    assert models.resolve_model("hubopus55") == "hub-claude-opus-5-5"
-    assert models.resolve_model("hub") == "hub-claude-sonnet-5-5"
-    assert models.DEFAULT_MODEL == "claude-sonnet-5-5[1m]"
+    assert models.resolve_model(family) == model
+    assert models.resolve_model(f"hub{family}") == hub
+    assert models.resolve_model(f"hub{family}55") == f"hub-claude-{family}-5-5"
+    assert models.resolve_model("hub") == "hub-claude-sonnet-5-6"
+    assert models.DEFAULT_MODEL == "claude-sonnet-5-6[1m]"
     models.validate_model_registry()
 
 
@@ -45,7 +45,7 @@ def test_proxy_refresh_preserves_versioned_aliases_and_defaults(old_first):
 
     with _registry_snapshot():
         ids = ("hubopus5.6", "sonnet5.6", "opus5.6", "hubsonnet5.6", "opus", "sonnet",
-               "hubopus", "hubopus55", "opus5.5")
+               "hubopus", "hubsonnet", "hub", "hubopus55", "opus5.5", "hubsonnet55", "sonnet5.5")
         if old_first:
             ids = ids[::-1]
         specs = {alias: models.get_model_spec(models.resolve_model(alias)) for alias in ids}
@@ -57,25 +57,28 @@ def test_proxy_refresh_preserves_versioned_aliases_and_defaults(old_first):
             assert models.resolve_model(alias) == spec.id
 
 
-def test_proxy_without_opus56_keeps_only_explicit_legacy_routes():
+def test_proxy_without_claude56_keeps_only_explicit_legacy_routes():
     from tests.test_claude_isolated_profiles import _registry_snapshot
 
     with _registry_snapshot():
-        old = [models.get_model_spec(models.resolve_model(alias)) for alias in ("opus5.5", "hubopus55")]
+        old = {
+            alias: models.get_model_spec(models.resolve_model(alias))
+            for alias in ("opus5.5", "hubopus55", "sonnet5.5", "hubsonnet55")
+        }
         models._clear_selectable_models()
-        for spec in old:
+        for spec in old.values():
             models.register_model(spec)
         models._generate_semantic_aliases()
-        assert models.resolve_model("opus5.5") == old[0].id
-        assert models.resolve_model("hubopus55") == old[1].id
-        for alias in ("opus", "hubopus"):
+        for alias, spec in old.items():
+            assert models.resolve_model(alias) == spec.id
+        for alias in ("opus", "hubopus", "sonnet", "hubsonnet", "hub"):
             with pytest.raises(ValueError, match="unknown model"):
                 models.resolve_model(alias)
 
 
 @pytest.mark.parametrize("family", ["opus", "sonnet"])
 def test_claude56_personal_agent_requires_explicit_billing(family, monkeypatch):
-    model = models.resolve_model(f"{family}5.6")
+    model = models.resolve_model(family)
     models.ensure_dashboard_visible(model)
     with pytest.raises(ValueError, match=models.AGENT_HUB_ROUTE_RULE):
         models.ensure_spawn_allowed(model, model_reason="requested by owner")
@@ -111,7 +114,7 @@ def test_hub56_project_and_relay_are_both_required(family, monkeypatch, configur
     for check in (models.ensure_dashboard_visible, models.ensure_spawn_allowed, models.ensure_hub_worker_allowed):
         with pytest.raises(ValueError, match="direct Claude relay"):
             check(model, scope=studio)
-    legacy = "hubopus55" if family == "opus" else "hubsonnet"
+    legacy = f"hub{family}55"
     assert models.execution_backend_for_model(models.resolve_model(legacy)) == "hub"
 
 
@@ -144,10 +147,11 @@ def test_hub56_effort_is_version_and_family_specific():
     for alias in ("hubopus", "hubopus5.6", "hubopus55"):
         models.validate_model_effort(alias, "xhigh")
         models.validate_effort_override(alias, "max")
-    models.validate_model_effort("hubsonnet5.6", "high")
-    for effort in ("xhigh", "max", "persistent"):
-        with pytest.raises(ValueError, match="effort"):
-            models.validate_model_effort("hubsonnet5.6", effort)
+    for alias in ("hub", "hubsonnet", "hubsonnet5.6"):
+        models.validate_model_effort(alias, "high")
+        for effort in ("xhigh", "max", "persistent"):
+            with pytest.raises(ValueError, match="effort"):
+                models.validate_model_effort(alias, effort)
     for alias in ("hubsonnet5.6", "opus5.6", "sonnet5.6"):
         with pytest.raises(ValueError, match="effort override"):
             models.validate_effort_override(alias, "max")

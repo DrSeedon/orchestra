@@ -69,7 +69,7 @@ Use the session API with a stable name, project root, role, and a first task:
 create_session(
     name='<worker-name>',
     role='full-cycle',
-    model='sonnet',
+    model='hubsol',
     repo_path='/path/to/project',
     description='lifecycle=persistent | one-sentence role',
     task='<first task>',

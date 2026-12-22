@@ -624,17 +624,19 @@ def _repo_scope():
     return str(Path(common).parent)
 
 
+@pytest.mark.browser
 @pytest.mark.parametrize("target_model, reason", [
-    ("claude-sonnet-5-5[1m]", None),
+    ("claude-sonnet-5-6[1m]", None),
     ("hub-gpt-6.1-sol", None),
-    ("hub-claude-sonnet-5-5", "Creative scene direction"),
+    ("hub-claude-sonnet-5-6", "Creative scene direction"),
 ])
 def test_model_picker_preserves_same_runtime_dialog_and_surfaces_transfer_result(
-    dashboard_browser: Browser, target_model, reason,
+    browser: Browser, target_model, reason,
 ):
     scripts = Path(__file__).parent.parent / "app/static/js"
-    page = dashboard_browser.new_page()
+    page = browser.new_page()
     try:
+        page.route("**/*", lambda route: route.abort())
         _set_harness_document(page, "<button id='anchor'>Models</button><span id='ai-model'></span>")
         _load_i18n(page)
         for script in ("theme.js", "utils.js", "app.js"):
@@ -5429,6 +5431,31 @@ def test_codex_web_search_renders_queries_without_transport_json(
     assert '"action"' not in text
     assert '"queries"' not in text
     page.close()
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("model,displayed", [
+    (None, "claude-sonnet-5-6[1m]"),
+    ("claude-sonnet-5-5[1m]", "claude-sonnet-5-5[1m]"),
+    ("hub-claude-sonnet-5-5", "hub-claude-sonnet-5-5"),
+])
+def test_spawn_worker_card_defaults_missing_model_but_keeps_saved_id(browser: Browser, model, displayed):
+    scripts = Path(__file__).parent.parent / "app/static/js"
+    page = browser.new_page()
+    try:
+        page.route("**/*", lambda route: route.abort())
+        _set_harness_document(page, '<div id="card"></div>')
+        _load_i18n(page)
+        for script in ("theme.js", "utils.js", "tool-renderers.js", "live-activity.js", "chat.js", "app.js"):
+            page.add_script_tag(path=str(scripts / script))
+        page.evaluate("""model => {
+            const payload = {name: 'sample-worker'};
+            if (model) payload.model = model;
+            _renderFullToolCall(`mcp__orchestra__spawn_worker: ${JSON.stringify(payload)}`, {}, $('#card'));
+        }""", model)
+        expect(page.locator("#card .ds-model")).to_have_attribute("title", displayed)
+    finally:
+        page.close()
 
 
 def test_codex_spawn_worker_renders_task_model_and_completion(

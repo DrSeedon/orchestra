@@ -1,9 +1,10 @@
 """V-1119: exercise agent refusal, manual/recovery boundaries and opt-in billing."""
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 
-from app import models
+from app import db, models
 from scripts import wf_adapters
 
 NATIVE = [spec.id for spec in models.SELECTABLE_MODEL_SPECS if spec.runtime not in ('hub', 'codex', 'antigravity') or spec.id in models.MANUAL_ONLY_MODEL_IDS or (spec.runtime == 'antigravity' and spec.id not in models.ANTIGRAVITY_G1_AGENT_MODELS)]
@@ -11,14 +12,11 @@ HUB = ['hubsol', 'hubastra', 'hubneon', 'hubsonnet']
 
 
 @pytest.fixture
-def admission(monkeypatch):
-    from app import backend_hub
-
+def admission(configured_hub):
     # Deliberately enable every stored flag: policy must survive old catalog data.
     stored = {model: {'agents': True, 'dashboard': True} for model in models.MODELS}
-    monkeypatch.setattr(models, '_load_model_flags', lambda: stored)
-    monkeypatch.setattr(backend_hub, 'hub_configured', lambda: None)
-    return stored
+    db.init_db()
+    db.kv_set(models.MODEL_FLAGS_KV_KEY, json.dumps(stored))
 
 
 @pytest.mark.parametrize('model', NATIVE)
@@ -31,16 +29,21 @@ def test_native_agent_admission_refuses_even_with_enabled_catalog_flags(admissio
 @pytest.mark.parametrize('alias', HUB)
 def test_hub_agent_routes_are_permitted(admission, alias, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    if alias == "hubsonnet":
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+        assert models.resolve_model(alias) == "hub-claude-sonnet-5-6"
     models.ensure_spawn_allowed(models.resolve_model(alias), scope="/studio-alpha" if alias == "hubsonnet" else "")
 
 
 @pytest.mark.parametrize('model', NATIVE)
 def test_manual_selection_and_old_route_lookup_survive(admission, model):
     spec = models.get_model_spec(model)
-    if model == 'claude-opus-5-5[1m]':
+    if model in {'claude-opus-5-5[1m]', 'claude-sonnet-5-5[1m]'}:
         assert models.resolve_model(model) == model
         with pytest.raises(ValueError, match='hidden'):
             models.ensure_dashboard_visible(model)
+        with pytest.raises(ValueError, match='disabled for agents'):
+            models.ensure_spawn_allowed(model, billing='api_credit')
     elif spec.runtime != 'harness':
         models.ensure_dashboard_visible(model)
     assert models.backend_for_model(model) == spec.runtime
@@ -56,12 +59,14 @@ def test_legacy_route_lookup_survives_but_new_agent_use_refuses(admission):
 @pytest.mark.parametrize('alias', ['sonnet', 'opus', 'haiku'])
 def test_opt_in_credit_admission_remains_available(admission, alias):
     model = models.resolve_model(alias)
+    if alias == "sonnet":
+        assert model == models.DEFAULT_MODEL == "claude-sonnet-5-6[1m]"
     if alias == "haiku":
         with pytest.raises(ValueError, match="disabled for agents"):
             models.ensure_spawn_allowed(model, billing="api_credit")
     else:
         models.ensure_spawn_allowed(model, billing="api_credit")
-    admission[model]['agents'] = False
+    models.set_model_flags(model, agents=False)
     with pytest.raises(ValueError, match='disabled for agents'):
         models.ensure_spawn_allowed(model, billing='api_credit')
 
@@ -81,7 +86,7 @@ def test_hub_configuration_and_catalog_gates_remain_effective(admission, monkeyp
     with pytest.raises(ValueError, match='test hub unavailable'):
         models.ensure_spawn_allowed(model)
     monkeypatch.setattr(backend_hub, 'hub_configured', lambda: None)
-    admission[model]['agents'] = False
+    models.set_model_flags(model, agents=False)
     with pytest.raises(ValueError, match='disabled for agents'):
         models.ensure_spawn_allowed(model)
 
@@ -125,6 +130,8 @@ async def test_hub_change_dispatches_and_preserves_reason_metadata(admission, mo
     monkeypatch.setattr(sessions.manager, 'ensure_loaded', AsyncMock(return_value=worker))
     reason = 'A small creative scene'
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    if alias == "hubsonnet":
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     result = await sessions.change_model('worker', {
         'model': alias, 'via': 'mcp', 'model_reason': reason, 'scope': '/studio-alpha',
     })

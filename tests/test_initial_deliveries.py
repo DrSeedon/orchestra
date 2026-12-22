@@ -439,7 +439,7 @@ async def test_v797_spawn_receipt_reports_quota_gate_closed_at_acceptance(
         and "POST" in getattr(item, "methods", set())
     )
     decision = SimpleNamespace(
-        state="blocked", model="claude-sonnet-5-5[1m]", provider="anthropic",
+        state="blocked", model="claude-sonnet-5-6[1m]", provider="anthropic",
         provider_label="Claude", lane="claude", gated=True, utilization=47.0,
         progress=31.49, tolerance_pp=7.166, limit_pct=38.65,
         observed_at=None, valid_until=None, reset_at=None, window_starts_at=None,
@@ -454,7 +454,7 @@ async def test_v797_spawn_receipt_reports_quota_gate_closed_at_acceptance(
         session_routes.manager, "get_by_name",
         lambda name, scope: SimpleNamespace(
             id=SESSION_ID, name=name, scope=scope,
-            model="claude-sonnet-5-5[1m]", is_orchestrator=False,
+            model=decision.model, is_orchestrator=False,
         ),
     )
     monkeypatch.setattr(session_routes.manager, "preflight_message_delivery", blocked)

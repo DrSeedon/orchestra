@@ -13,12 +13,12 @@ SHOTS = os.environ.get("MODEL_PICKER_SHOTS")
 
 CATALOG = [
     {"id": "claude-opus-5-5[1m]", "name": "Opus 5.5 (1M)", "runtime": "claude", "provider": "anthropic", "context_length": 1000000},
-    {"id": "claude-sonnet-5-5[1m]", "name": "Sonnet 5.5 (1M)", "runtime": "claude", "provider": "anthropic", "context_length": 1000000},
+    {"id": "claude-sonnet-5-6[1m]", "name": "Sonnet 5.6 (1M)", "runtime": "claude", "provider": "anthropic", "context_length": 1000000},
     {"id": "claude-haiku-5-5", "name": "Haiku 5.5", "runtime": "claude", "provider": "anthropic", "context_length": 200000},
     {"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "runtime": "codex", "provider": "openai", "context_length": 258400},
     {"id": "gpt-6-luna", "name": "GPT-6 Luna", "runtime": "codex", "provider": "openai", "context_length": 258400},
     {"id": "grok-4.6", "name": "Grok 4.6", "runtime": "grok", "provider": "x-ai", "context_length": 500000},
-    {"id": "hub-claude-sonnet-5-5", "name": "Hub: Sonnet 5.5", "runtime": "hub", "provider": "hub"},
+    {"id": "hub-claude-sonnet-5-6", "name": "Hub: Sonnet 5.6", "runtime": "hub", "provider": "hub"},
     {"id": "GigaChat-2-Max", "name": "GigaChat 2 Max", "runtime": "harness", "provider": "gigachat", "context_length": 128000},
     {"id": "GigaChat-3-Pro", "name": "GigaChat 3 Pro", "runtime": "harness", "provider": "gigachat", "context_length": 128000},
 ] + [
@@ -161,14 +161,14 @@ def test_arrow_keys_move_focus_and_enter_selects(browser):
         first = page.evaluate("document.activeElement.title")
         page.keyboard.press("ArrowDown")
         second = page.evaluate("document.activeElement.title")
-        assert first == "claude-sonnet-5-5[1m]" and second == "claude-haiku-5-5"
+        assert first == "claude-sonnet-5-6[1m]" and second == "claude-haiku-5-5"
         page.keyboard.press("ArrowUp")
         page.keyboard.press("ArrowUp")  # wraps to the last row
-        assert page.evaluate("document.activeElement.title") == "hub-claude-sonnet-5-5"
+        assert page.evaluate("document.activeElement.title") == "hub-claude-sonnet-5-6"
         page.keyboard.press("Home")
         page.keyboard.press("Enter")
         assert page.evaluate("window.requests") == [
-            {"url": "/api/sessions/w/change-model", "body": {"model": "claude-sonnet-5-5[1m]", "scope": "synthetic"}},
+            {"url": "/api/sessions/w/change-model", "body": {"model": "claude-sonnet-5-6[1m]", "scope": "synthetic"}},
         ]
         assert page.locator("#model-picker-dd").count() == 0
     finally:
@@ -215,10 +215,10 @@ def _open_orchestrator_selector(browser):
     ("GigaChat-2-Max", None, "claude-opus-5-5[1m]"),
     (None, None, "claude-opus-5-5[1m]"),
     ("removed-model", None, "claude-opus-5-5[1m]"),
-    ("gpt-6.1-sol", "claude-sonnet-5-5[1m]", "claude-sonnet-5-5[1m]"),
+    ("gpt-6.1-sol", "claude-sonnet-5-6[1m]", "claude-sonnet-5-6[1m]"),
     ("gpt-6.1-sol", "GigaChat-2-Max", "gpt-6.1-sol"),
     ("gpt-6.1-sol", "removed-model", "gpt-6.1-sol"),
-    ("GigaChat-2-Max", "claude-sonnet-5-5[1m]", "claude-sonnet-5-5[1m]"),
+    ("GigaChat-2-Max", "claude-sonnet-5-6[1m]", "claude-sonnet-5-6[1m]"),
 ])
 def test_new_orchestrator_selector_skips_gigachat_but_keeps_catalog(browser, preferred, selected, expected):
     page = _open_orchestrator_selector(browser)
@@ -249,11 +249,11 @@ def test_orchestrator_selector_recovers_when_explicit_choice_becomes_hidden(brow
         page.locator("#orch-model").select_option("gpt-6.1-sol")
         assert page.locator("#orch-model").get_attribute("data-user-selected-model") == "gpt-6.1-sol"
         hidden = [{**m, "provider": "gigachat"} if m["id"] == "gpt-6.1-sol" else m for m in CATALOG]
-        page.evaluate("catalog => _renderModels({models: catalog, default_orchestrator_model: 'claude-sonnet-5-5[1m]'})", hidden)
-        assert page.locator("#orch-model").input_value() == "claude-sonnet-5-5[1m]"
+        page.evaluate("catalog => _renderModels({models: catalog, default_orchestrator_model: 'claude-sonnet-5-6[1m]'})", hidden)
+        assert page.locator("#orch-model").input_value() == "claude-sonnet-5-6[1m]"
         assert page.locator("#orch-model").get_attribute("data-user-selected-model") is None
-        page.evaluate("catalog => _renderModels({models: catalog, default_orchestrator_model: 'claude-sonnet-5-5[1m]'})", CATALOG)
-        assert page.locator("#orch-model").input_value() == "claude-sonnet-5-5[1m]"
+        page.evaluate("catalog => _renderModels({models: catalog, default_orchestrator_model: 'claude-sonnet-5-6[1m]'})", CATALOG)
+        assert page.locator("#orch-model").input_value() == "claude-sonnet-5-6[1m]"
     finally:
         page.close()
 
@@ -271,7 +271,7 @@ def test_orchestrator_selector_handles_catalog_without_visible_choices(browser):
         assert page.locator("#orch-model").input_value() == ""
         assert page.locator("#orch-model").get_attribute("data-user-selected-model") is None
         assert page.evaluate("_MODELS.map(m => m.id)") == ["GigaChat-2-Max"]
-        page.evaluate("catalog => _renderModels({models: catalog, default_orchestrator_model: 'claude-sonnet-5-5[1m]'})", CATALOG)
-        assert page.locator("#orch-model").input_value() == "claude-sonnet-5-5[1m]"
+        page.evaluate("catalog => _renderModels({models: catalog, default_orchestrator_model: 'claude-sonnet-5-6[1m]'})", CATALOG)
+        assert page.locator("#orch-model").input_value() == "claude-sonnet-5-6[1m]"
     finally:
         page.close()
