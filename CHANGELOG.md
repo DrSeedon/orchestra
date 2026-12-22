@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** text disappearing when the dashboard selected its first chat.
+  The composer now accepts input once the chat is selected and its saved
+  draft is restored, even while history is loading (V-1705).
+
 - **Added** Claude Opus and Sonnet 5.6 with a 1M context window. Select
   `opus5.6` or `sonnet5.6` locally. The `hubopus5.6` and `hubsonnet5.6`
   routes require a designated studio project and direct Claude relay.

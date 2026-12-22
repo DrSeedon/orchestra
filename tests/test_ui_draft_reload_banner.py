@@ -150,6 +150,42 @@ def _install_pr1e_routes(
         )
 
 
+def test_composer_waits_for_first_target_and_keeps_edits_during_history_load(dashboard_browser: Browser):
+    page = dashboard_browser.new_page()
+    try:
+        held = []
+        page.route("**/api/orchestrators", lambda route: held.append(route), times=1)
+        history = "**/api/sessions/fe-orch/logs?*"
+        page.route(history, lambda route: held.append(route), times=1)
+        with page.expect_request("**/api/orchestrators"):
+            _goto_dashboard(page)
+
+        composer = page.locator("#chat-input")
+        assert page.evaluate("() => !selectedAgent && !currentScope")
+        expect(composer).to_be_disabled()
+        page.evaluate("""() => {
+            _setStoredDraft('/tmp/fe-scope', 'fe-orch', {text: 'saved'});
+            _setStoredDraft('/other', 'fe-orch', {text: 'unrelated'});
+        }""")
+
+        with page.expect_request(history):
+            held.pop().continue_()
+        page.wait_for_function("() => selectedAgent === 'fe-orch' && currentScope === '/tmp/fe-scope'")
+        expect(composer).to_be_editable()
+        expect(composer).to_have_value("saved")
+        composer.press("End")
+        page.keyboard.type(" hello-snow")
+        held.pop().continue_()
+        page.wait_for_function("() => _chatSnapshotReady")
+        expect(composer).to_have_value("saved hello-snow")
+
+        page.reload(wait_until="domcontentloaded")
+        expect(composer).to_have_value("saved hello-snow")
+        assert page.evaluate("() => _readDraftStore()[_draftStorageKey('/other', 'fe-orch')].text") == "unrelated"
+    finally:
+        page.close()
+
+
 def test_pr1e_draft_survives_build_change_reload_and_clears_after_send(dashboard_browser: Browser):
     """Unsent composer drafts survive X-Orchestra-Build change + clicking Reload via sessionStorage,
     and clear cleanly after send or manual emptying.
