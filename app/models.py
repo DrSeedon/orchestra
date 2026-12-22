@@ -14,6 +14,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 
 import httpx
 
@@ -1477,7 +1478,67 @@ def _is_legacy_claude55(model_id: str) -> bool:
     return model_id in {HUB_OPUS55_MODEL, HUB_SONNET55_MODEL} or model_id in LEGACY_CLAUDE55_IDS
 
 
-def _model_flags(model_id: str) -> dict[str, bool]:
+@dataclass(frozen=True)
+class DisplayProviders:
+    disabled: tuple[str, ...]
+    disabled_profiles: frozenset[str]
+    disabled_accounts: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ModelDisplaySnapshot:
+    """Effective unscoped flags for one list response. Never used for admission."""
+
+    flags: Mapping[str, Mapping[str, bool]]
+    providers: DisplayProviders
+
+
+def model_display_snapshot() -> ModelDisplaySnapshot:
+    from app.claude_profiles import is_claude_profile_disabled
+    from app.provider_accounts import is_provider_account_disabled
+
+    stored = _load_model_flags()
+    # Read each isolated latch through its owner, including process bans and
+    # fail-closed handling. Claude profiles also carry a provider account ID.
+    profiles = {s.claude_profile for s in MODEL_SPECS.values() if s.claude_profile is not None}
+    accounts = {
+        s.provider_account for s in MODEL_SPECS.values()
+        if s.claude_profile is None and s.provider_account is not None
+    }
+    providers = DisplayProviders(
+        disabled=tuple(list_disabled_providers()),
+        disabled_profiles=frozenset(pid for pid in profiles if is_claude_profile_disabled(pid)),
+        disabled_accounts=frozenset(aid for aid in accounts if is_provider_account_disabled(aid)),
+    )
+    flags = {
+        mid: MappingProxyType(_model_flags(mid, stored_flags=stored, providers=providers))
+        for mid in MODEL_SPECS
+    }
+    return ModelDisplaySnapshot(MappingProxyType(flags), providers)
+
+
+def model_provider_disabled(spec: ModelSpec, providers: DisplayProviders | None = None) -> bool:
+    """Isolated accounts answer to their own latch, never the personal provider one."""
+    if spec.claude_profile is not None:
+        if providers is not None:
+            return spec.claude_profile in providers.disabled_profiles
+        from app.claude_profiles import is_claude_profile_disabled
+
+        return is_claude_profile_disabled(spec.claude_profile)
+    if spec.provider_account is not None:
+        if providers is not None:
+            return spec.provider_account in providers.disabled_accounts
+        from app.provider_accounts import is_provider_account_disabled
+
+        return is_provider_account_disabled(spec.provider_account)
+    if providers is not None:
+        return any(normalize_provider_key(key) in providers.disabled for key in (spec.runtime, spec.provider))
+    return is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider)
+
+
+def _model_flags(
+    model_id: str, *, stored_flags: dict | None = None, providers: DisplayProviders | None = None,
+) -> dict[str, bool]:
     # A persisted opt-in cannot restore a historical model to new selections.
     if _is_legacy_claude55(model_id):
         return {"dashboard": False, "agents": False}
@@ -1486,14 +1547,16 @@ def _model_flags(model_id: str) -> dict[str, bool]:
         (spec for spec in (*SELECTABLE_MODEL_SPECS, *FREE_POOL_MODEL_SPECS) if spec.id == model_id),
         None,
     )
-    stored = _load_model_flags().get(model_id) or {}
+    if stored_flags is None:
+        stored_flags = _load_model_flags()
+    stored = stored_flags.get(model_id) or {}
     if spec is not None and spec.claude_profile is not None:
         # Isolated profiles are governed by their own latch and config ceiling, never
         # by the personal `claude` provider latch; stored flags can only narrow them.
-        from app.claude_profiles import get_claude_profile, is_claude_profile_disabled
+        from app.claude_profiles import get_claude_profile
 
         profile = get_claude_profile(spec.claude_profile)
-        if profile is None or is_claude_profile_disabled(spec.claude_profile):
+        if profile is None or model_provider_disabled(spec, providers):
             return {"dashboard": False, "agents": False}
         return {
             "dashboard": profile.allow_dashboard and bool(stored.get("dashboard", True)),
@@ -1506,11 +1569,11 @@ def _model_flags(model_id: str) -> dict[str, bool]:
     if spec is not None and spec.provider_account is not None:
         # Isolated provider account (e.g. Antigravity): own latch and config ceiling,
         # never the personal `antigravity` provider latch; stored flags only narrow.
-        from app.provider_accounts import get_provider_account, is_provider_account_disabled
+        from app.provider_accounts import get_provider_account
 
         account = get_provider_account(spec.provider_account)
         if (account is None or not account.runtime_supported
-                or is_provider_account_disabled(spec.provider_account)):
+                or model_provider_disabled(spec, providers)):
             return {"dashboard": False, "agents": False}
         return {
             "dashboard": account.allow_dashboard and bool(stored.get("dashboard", True)),
@@ -1521,9 +1584,7 @@ def _model_flags(model_id: str) -> dict[str, bool]:
             ),
         }
     if model_id in BLOCKED_HARNESS_ROUTES or (
-        spec is not None and (
-            is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider)
-        )
+        spec is not None and model_provider_disabled(spec, providers)
     ):
         return {"dashboard": False, "agents": False}
     return {

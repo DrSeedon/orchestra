@@ -30,6 +30,8 @@ window.Connection = (() => {
     let wasDown = false;
     let reconnecting = false;
     let recovering = false;
+    let heartbeatSequence = 0;
+    let lastSettledHeartbeat = 0;
 
     function _clearDegradedHealTimer() {
         if (degradedHealTimer) {
@@ -140,6 +142,7 @@ window.Connection = (() => {
 
     const ownsErrors = () => state.phase !== 'online';
     const pathOf = url => String(url || '').split('?')[0];
+    const isLoginRedirect = response => response?.redirected && pathOf(response.url).endsWith('/login');
 
     function clearPendingTransient() {
         if (transientBannerTimer) {
@@ -499,7 +502,7 @@ window.Connection = (() => {
     }
 
     function observe(response, url = '') {
-        if ((response?.status === 401 || (response?.redirected && pathOf(response.url).endsWith('/login')))
+        if ((response?.status === 401 || isLoginRedirect(response))
             && typeof _resetChatAuth === 'function') _resetChatAuth(new Error('401: Unauthorized'));
         const header = name => response?.headers?.get?.(name) || '';
         const restarting = header('X-Orchestra-Restarting');
@@ -671,11 +674,30 @@ window.Connection = (() => {
         }
     }
 
+    function needsHeartbeatGet(response) {
+        const headers = response.headers;
+        if (isLoginRedirect(response)
+            || headers.get('X-Orchestra-Restarting') === '1'
+            || headers.get('X-Orchestra-Restart-Error')
+            || headers.get('X-Orchestra-Drain')) return false;
+        // Existing servers or proxies may reject HEAD or return a headerless success.
+        return [404, 405, 501].includes(response.status)
+            || (response.ok && !headers.get('X-Orchestra-Build'));
+    }
+
     async function heartbeat() {
+        const sequence = ++heartbeatSequence;
         try {
-            const response = await fetch('/api/models', {
+            const options = {
                 cache: 'no-store', signal: AbortSignal.timeout(8000),
-            });
+            };
+            let response = await fetch('/api/models', {...options, method: 'HEAD'});
+            if (sequence < lastSettledHeartbeat) return;
+            if (needsHeartbeatGet(response)) {
+                response = await fetch('/api/models', {...options, method: 'GET'});
+                if (sequence < lastSettledHeartbeat) return;
+            }
+            lastSettledHeartbeat = sequence;
             observe(response, '/api/models');
             if (response.headers.get('X-Orchestra-Restarting') === null
                 && restartPending && Date.now() - restartPendingSince > RESTART_MAX_MS) {
@@ -699,6 +721,8 @@ window.Connection = (() => {
                 fail('/api/models', {name: 'TypeError', status: response.status});
             }
         } catch (error) {
+            if (sequence < lastSettledHeartbeat) return;
+            lastSettledHeartbeat = sequence;
             _pollNoteFailure('heartbeat', error);
             if (error.name !== 'AbortError') fail('/api/models', error);
         }
@@ -722,6 +746,7 @@ window.Connection = (() => {
         restartAttempt, stale, clear, recover, heartbeat, init, beginSwitch,
         showBuildBanner, hideBuildBanner, reloadPreservingDrafts, parseDrainHeader,
         resetForTest() {
+            lastSettledHeartbeat = ++heartbeatSequence;
             clearPendingTransient();
             _clearDegradedHealTimer();
             suppressTransientUntil = 0;

@@ -494,6 +494,19 @@ def _ensure_merge_recovery_index(connection: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_message_delivery_indexes(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE INDEX IF NOT EXISTS idx_message_deliveries_unknown_target
+           ON message_deliveries(target_session_id)
+           WHERE state='DELIVERY_UNKNOWN'"""
+    )
+    connection.execute(
+        """CREATE INDEX IF NOT EXISTS idx_message_deliveries_pending_source
+           ON message_deliveries(source_session_id)
+           WHERE state IN ('WAITING_QUOTA','QUEUED')"""
+    )
+
+
 def _ensure_runtime_attachments_schema(connection: sqlite3.Connection) -> None:
     connection.execute(
         """CREATE TABLE IF NOT EXISTS runtime_attachments (
@@ -558,6 +571,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_skillcache_schema(connection)
             _ensure_dashboard_sessions_schema(connection)
             _ensure_merge_recovery_index(connection)
+            _ensure_message_delivery_indexes(connection)
             _ensure_runtime_attachments_schema(connection)
             return
         if version or connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
@@ -577,6 +591,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_tool_raw_input_schema(connection)
         _ensure_skillcache_schema(connection)
         _ensure_dashboard_sessions_schema(connection)
+        _ensure_message_delivery_indexes(connection)
         _ensure_runtime_attachments_schema(connection)
         _ensure_runtime_sink_schema(connection)
         connection.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
@@ -2419,6 +2434,8 @@ def get_logs_sync(after_id: int = 0, tail: int = 20, cap: int = 16384) -> dict:
                 f"SELECT {_SYNC_COLS} FROM logs WHERE id > ? ORDER BY id ASC",
                 (after_id,),
             ).fetchall()
+        elif tail == 0:
+            rows = []
         else:
             rows = c.execute(
                 f"""WITH ranked AS (

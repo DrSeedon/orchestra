@@ -11,13 +11,11 @@ import uuid
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, quote
+from urllib.parse import quote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.middleware.gzip import GZipMiddleware
 
 from app.auth import BrowserBoundaryMiddleware, is_auth_enabled, validate_session, requires_auth, check_internal_token
 from app.db import init_db
@@ -29,6 +27,7 @@ from app.deps import manager
 from app.initial_deliveries import recover_initial_deliveries
 from app.message_deliveries import recover_message_deliveries
 from app import restart_guard
+from app.static_gzip import COMPRESS_LEVEL, MINIMUM_SIZE, GZipMiddleware, VersionedStatic
 
 logger = logging.getLogger("orchestra")
 # Uvicorn настраивает только свои логгеры, рутовый остаётся без хендлера → всё, что Orchestra
@@ -931,6 +930,9 @@ async def lifespan(app: FastAPI):
                 manager.schedule_deferred_restart_wakes()
                 if canary:
                     canary.start()
+                static_files = getattr(app.state, "static_files", None)
+                if static_files is not None:
+                    always_on_tasks.append(asyncio.create_task(static_files.prewarm()))
                 yield
             finally:
                 if canary:
@@ -964,29 +966,9 @@ async def lifespan(app: FastAPI):
             await canary.alarm("startup_failed")
 
 
-class VersionedStatic(StaticFiles):
-    """Есть ?v= в URL → кешируем навсегда, нет → обязательная ревалидация.
-
-    Версию проставляет static_url() из app/deps.py. Ошибиться здесь можно только
-    в безопасную сторону: забыли версию — юзер платит лишним 304, а не сидит
-    неделю со старым кодом, как было без Cache-Control вовсе (задача #9).
-    """
-
-    async def get_response(self, path, scope):
-        response = await super().get_response(path, scope)
-        # Только 200: закешировать навечно 404 по версионному URL — значит спрятать
-        # файл от юзера до конца жизни профиля браузера
-        versioned = b"v" in parse_qs(scope.get("query_string", b""))
-        response.headers["Cache-Control"] = (
-            "public, max-age=31536000, immutable"
-            if versioned and response.status_code == 200
-            else "no-cache"
-        )
-        return response
-
-
 app = FastAPI(title="Orchestra", lifespan=lifespan)
-app.mount("/static", VersionedStatic(directory="app/static"), name="static")
+app.state.static_files = VersionedStatic(directory="app/static")
+app.mount("/static", app.state.static_files, name="static")
 
 from app.routes.tm import router as tm_router
 from app.routes.bg import router as bg_router
@@ -1139,4 +1121,4 @@ app.add_middleware(BrowserBoundaryMiddleware)
 # поток от обычного ответа. Стой gzip внутри — счётчик дренажа узнавал бы о потоке с
 # опозданием. Снаружи он сжимает уже посчитанный ответ и ничего не сдвигает.
 # SSE не сжимается: DEFAULT_EXCLUDED_CONTENT_TYPES в Starlette 1.1.0 — ('text/event-stream',).
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(GZipMiddleware, minimum_size=MINIMUM_SIZE, compresslevel=COMPRESS_LEVEL)

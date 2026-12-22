@@ -571,11 +571,12 @@ async def list_models(response: Response):
     response.headers["X-Orchestra-Build"] = build_id()
     from app.provider_accounts import get_provider_account, sanitized_accounts, sanitized_scope_policies
     from app.hub_relay import is_hub_direct_enabled
-    from app.models import HUB_EFFORT_OVERRIDES
+    from app.models import HUB_EFFORT_OVERRIDES, model_display_snapshot
 
+    display = model_display_snapshot()
     models = []
     for mid, name in MODELS.items():
-        if not get_model_flags(mid)["dashboard"]:
+        if not display.flags[mid]["dashboard"]:
             continue  # #366: hidden by the user on the catalog screen
         spec = get_model_spec(mid)
         if spec.runtime == "harness":
@@ -617,7 +618,7 @@ async def list_models(response: Response):
         logger.warning("Default orchestrator model unavailable from pipeline")
     return {
         "models": models,
-        "disabled_providers": list_disabled_providers(),
+        "disabled_providers": list(display.providers.disabled),
         "default_orchestrator_model": (
             preferred if any(model["id"] == preferred for model in models) else None
         ),
@@ -657,17 +658,10 @@ async def refresh_models_endpoint():
     return {"ok": True, "proxy_connected": is_proxy_connected(), "model_count": len(MODELS)}
 
 
-def _catalog_provider_disabled(spec) -> bool:
-    """Isolated accounts answer to their own latch, never the personal provider one."""
-    if spec.claude_profile is not None:
-        from app.claude_profiles import is_claude_profile_disabled
+def _catalog_provider_disabled(spec, providers=None) -> bool:
+    from app.models import model_provider_disabled
 
-        return is_claude_profile_disabled(spec.claude_profile)
-    if spec.provider_account is not None:
-        from app.provider_accounts import is_provider_account_disabled
-
-        return is_provider_account_disabled(spec.provider_account)
-    return is_provider_disabled(spec.runtime) or is_provider_disabled(spec.provider)
+    return model_provider_disabled(spec, providers)
 
 
 @router.get("/api/models/catalog")
@@ -678,10 +672,11 @@ async def get_models_catalog():
     declared spec, OpenRouter cache entries carry normalized catalog fields;
     cache entries that failed registration stay invisible (dropped counter)."""
     from app.model_catalog import catalog_cache_payload
-    from app.models import MODEL_SPECS
+    from app.models import MODEL_SPECS, model_display_snapshot
 
     payload = catalog_cache_payload()
     cached = {entry.get("id"): entry for entry in payload["models"]}
+    display = model_display_snapshot()
     catalog = []
     for model_id, spec in MODEL_SPECS.items():
         entry = cached.get(model_id, {})
@@ -732,14 +727,14 @@ async def get_models_catalog():
             "available": entry.get("available", spec.available),
             "runtime": spec.runtime,
             "provider": spec.provider,
-            "flags": get_model_flags(model_id),
-            "provider_disabled": _catalog_provider_disabled(spec),
+            "flags": dict(display.flags[model_id]),
+            "provider_disabled": _catalog_provider_disabled(spec, display.providers),
             **({"claude_profile": spec.claude_profile} if spec.claude_profile is not None else {}),
             **({"account_id": spec.provider_account} if spec.provider_account is not None else {}),
         })
     return {
         "catalog": catalog, "fetched_at": payload["fetched_at"],
-        "disabled_providers": list_disabled_providers(),
+        "disabled_providers": list(display.providers.disabled),
     }
 
 
@@ -4310,7 +4305,7 @@ async def list_orchestrators(request: Request = None, response: Response = None)
         all_ids = [o["id"] for o in active if o.get("id")] + [
             o["id"] for o in db_orchs if o.get("id")
         ]
-        turn_map = get_last_turn_map()
+        turn_map = get_last_turn_map(all_ids)
         reply_map = get_last_assistant_log_map(all_ids)
         marks = safe_limit_wake_marks()
         inbox, pending = tg_read_poll.dashboard_state(request, active + db_orchs, reply_map)

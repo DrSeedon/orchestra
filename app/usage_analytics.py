@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from statistics import median
 
@@ -67,7 +68,7 @@ _STATUS_TAIL = "SUBSTR(l.content, INSTR(l.content, '$') + 1)"
 _STATUS_AMOUNT = f"SUBSTR({_STATUS_TAIL}, 1, INSTR({_STATUS_TAIL}, ' turn') - 1)"
 
 _OBSERVED_TURNS_CTE = f"""
-WITH observed_turns AS (
+WITH observed_turns AS MATERIALIZED (
     SELECT u.ts,
            u.session_id,
            COALESCE(s.name, u.session_id) AS name,
@@ -111,6 +112,7 @@ WITH observed_turns AS (
           l.event_id = ''
           OR l.id = (
               SELECT MIN(l2.id) FROM logs l2 WHERE l2.event_id = l.event_id
+                AND l2.event_id <> ''
           )
       )
 )
@@ -147,11 +149,14 @@ def _collector_coverage(
     }
 
 
-def _daily_usage(conn: sqlite3.Connection, days: int) -> list[dict]:
-    since = _calendar_since(days)
-    cost_rows = conn.execute(
-        _OBSERVED_TURNS_CTE
-        + """
+def _observed_rollups(
+    conn: sqlite3.Connection, since: str, *, breakdowns: bool
+) -> dict[str, list[sqlite3.Row]]:
+    # Materialize once within this statement. Keep each ordered aggregation
+    # separate so cost sums retain their input order independently of LAG.
+    ttl_case, ttl_params = _cache_ttl_case()
+    sql = _OBSERVED_TURNS_CTE + f"""
+    , daily_cost AS (
         SELECT date(ts) AS day, provider,
                COUNT(*) AS turns,
                COUNT(cost_usd) AS priced_turns,
@@ -159,21 +164,13 @@ def _daily_usage(conn: sqlite3.Connection, days: int) -> list[dict]:
         FROM observed_turns
         GROUP BY day, provider
         ORDER BY day, provider
-        """,
-        (since, since),
-    ).fetchall()
-
-    ttl_case, ttl_params = _cache_ttl_case()
-    cache_rows = conn.execute(
-        _OBSERVED_TURNS_CTE
-        + f"""
-        , turns AS (
-            SELECT ts, date(ts) AS day, provider,
-                   LAG(ts) OVER (
-                       PARTITION BY session_id ORDER BY ts
-                   ) AS prev_ts
-            FROM observed_turns
-        )
+    ), turns AS (
+        SELECT ts, date(ts) AS day, provider,
+               LAG(ts) OVER (
+                   PARTITION BY session_id ORDER BY ts
+               ) AS prev_ts
+        FROM observed_turns
+    ), daily_cache AS (
         SELECT day, provider,
                COUNT(*) FILTER (WHERE prev_ts IS NOT NULL) AS comparable,
                COUNT(*) FILTER (
@@ -183,12 +180,55 @@ def _daily_usage(conn: sqlite3.Connection, days: int) -> list[dict]:
         FROM turns
         GROUP BY day, provider
         ORDER BY day, provider
-        """,
-        (since, since) + ttl_params,
-    ).fetchall()
+    )
+    SELECT 'cost' AS kind, day, provider, turns, priced_turns, cost_usd,
+           NULL AS comparable, NULL AS cold, NULL AS id, NULL AS name,
+           NULL AS scope, NULL AS model, NULL AS last_turn
+    FROM daily_cost
+    UNION ALL
+    SELECT 'cache', day, provider, NULL, NULL, NULL,
+           comparable, cold, NULL, NULL, NULL, NULL, NULL
+    FROM daily_cache
+    """
+    if breakdowns:
+        sql += """
+    UNION ALL
+    SELECT 'agent', NULL, provider, turns, priced_turns, cost_usd,
+           NULL, NULL, id, name, scope, model, last_turn
+    FROM (
+        SELECT session_id AS id, name, scope, model, provider,
+               COUNT(*) AS turns,
+               COUNT(cost_usd) AS priced_turns,
+               ROUND(SUM(cost_usd), 4) AS cost_usd,
+               MAX(ts) AS last_turn
+        FROM observed_turns
+        GROUP BY session_id, name, scope, model, provider
+        ORDER BY cost_usd DESC
+    )
+    UNION ALL
+    SELECT 'model', NULL, provider, turns, priced_turns, cost_usd,
+           NULL, NULL, NULL, NULL, NULL, model, NULL
+    FROM (
+        SELECT model, provider,
+               COUNT(*) AS turns,
+               COUNT(cost_usd) AS priced_turns,
+               ROUND(SUM(cost_usd), 4) AS cost_usd
+        FROM observed_turns
+        GROUP BY model, provider
+        ORDER BY cost_usd DESC
+    )
+    """
+    groups: dict[str, list[sqlite3.Row]] = {"cost": [], "cache": [], "agent": [], "model": []}
+    for row in conn.execute(sql, (since, since) + ttl_params):
+        groups[row["kind"]].append(row)
+    return groups
 
+
+def _daily_usage(
+    conn: sqlite3.Connection, since: str, rollups: dict[str, list[sqlite3.Row]]
+) -> list[dict]:
     by_day: dict[str, dict] = {}
-    for row in cost_rows:
+    for row in rollups["cost"]:
         day = row["day"]
         provider = row["provider"]
         entry = by_day.setdefault(
@@ -228,7 +268,7 @@ def _daily_usage(conn: sqlite3.Connection, days: int) -> list[dict]:
             **policy,
         }
 
-    for row in cache_rows:
+    for row in rollups["cache"]:
         entry = by_day.get(row["day"])
         if not entry:
             continue
@@ -374,10 +414,10 @@ def _claude_history_comparison(conn: sqlite3.Connection, since: str) -> list[dic
 def daily_usage(days: int = 30, conn: sqlite3.Connection | None = None) -> list[dict]:
     """Return legacy daily totals plus provider-aware cache details."""
     days = max(1, min(int(days), 9999))
-    if conn is not None:
-        return _daily_usage(conn, days)
-    with _conn() as owned:
-        return _daily_usage(owned, days)
+    since = _calendar_since(days)
+    with nullcontext(conn) if conn is not None else _conn() as connection:
+        rollups = _observed_rollups(connection, since, breakdowns=False)
+        return _daily_usage(connection, since, rollups)
 
 
 def _provider_rollup(daily: list[dict]) -> dict:
@@ -520,21 +560,7 @@ def _model_speed_analytics(
     }
 
 
-def _agent_rows(conn: sqlite3.Connection, since: str) -> list[dict]:
-    rows = conn.execute(
-        _OBSERVED_TURNS_CTE
-        + """
-        SELECT session_id AS id, name, scope, model, provider,
-               COUNT(*) AS turns,
-               COUNT(cost_usd) AS priced_turns,
-               ROUND(SUM(cost_usd), 4) AS cost_usd,
-               MAX(ts) AS last_turn
-        FROM observed_turns
-        GROUP BY session_id, name, scope, model, provider
-        ORDER BY cost_usd DESC
-        """,
-        (since, since),
-    ).fetchall()
+def _agent_rows(rows: list[sqlite3.Row]) -> list[dict]:
     agents = []
     comparable_costs = []
     for row in rows:
@@ -577,20 +603,7 @@ def _agent_rows(conn: sqlite3.Connection, since: str) -> list[dict]:
     return agents
 
 
-def _model_rows(conn: sqlite3.Connection, since: str) -> list[dict]:
-    rows = conn.execute(
-        _OBSERVED_TURNS_CTE
-        + """
-        SELECT model, provider,
-               COUNT(*) AS turns,
-               COUNT(cost_usd) AS priced_turns,
-               ROUND(SUM(cost_usd), 4) AS cost_usd
-        FROM observed_turns
-        GROUP BY model, provider
-        ORDER BY cost_usd DESC
-        """,
-        (since, since),
-    ).fetchall()
+def _model_rows(rows: list[sqlite3.Row]) -> list[dict]:
     total = sum(
         float(row["cost_usd"])
         for row in rows
@@ -876,11 +889,12 @@ def build_usage_analytics(
     with _conn() as conn:
         conn.execute("BEGIN")
         try:
-            daily = _daily_usage(conn, days)
+            rollups = _observed_rollups(conn, since, breakdowns=True)
+            daily = _daily_usage(conn, since, rollups)
             claude_history_comparison = _claude_history_comparison(conn, since)
             providers = _provider_rollup(daily)
-            agents = _agent_rows(conn, since)
-            models = _model_rows(conn, since)
+            agents = _agent_rows(rollups["agent"])
+            models = _model_rows(rollups["model"])
             model_speeds = _model_speed_analytics(conn, days=days, now=now)
             tasks = _task_summary(conn, since)
             lifetime = _lifetime_summary(conn)

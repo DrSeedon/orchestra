@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Changed** Dashboard heartbeats use HEAD when available. Model and session
+  lists and usage reports do less repeated work, and static assets reuse
+  compressed responses (V-1775).
+
 - **Changed** Hub Opus and Sonnet 5.5 and 5.6 require a designated studio
   project, including direct owner requests and Triplet or Quartet councils
   (V-1771, reversing V-1746).
