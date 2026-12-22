@@ -711,6 +711,7 @@ class AgentSession:
     _pending_post_compact_rehydrate: dict | None = field(default=None, repr=False)
     _compact_ack_event: Optional[asyncio.Event] = field(default=None, repr=False)
     _compact_ack_gen: int = field(default=-1, repr=False)
+    _compact_recovery_task: asyncio.Task | None = field(default=None, repr=False)
     _last_cost: float = field(default=0.0, repr=False)
     _turn_cost: float = field(default=0.0, repr=False)
     _context_cost: float = field(default=0.0, repr=False)
@@ -1149,9 +1150,12 @@ class AgentSession:
         config_dir_override: str | None = None,
         model_override: str | None = None,
         resume_session_id: str | None = None,
+        scratch: bool = False,
     ):
         model = model_override or self.model
         runtime = execution_backend_for_model(model)
+        if scratch and (not force_fresh or runtime not in {"antigravity", "hub"}):
+            raise ValueError("compact recovery requires a fresh supported backend")
         spec = get_model_spec(model)
         system_prompt = self.system_prompt
         from app.pipeline import provider_prompt_overlay
@@ -1168,7 +1172,7 @@ class AgentSession:
         project_doc_instruction = getattr(self, "_codex_project_doc_instruction", "")
         if runtime == "codex" and project_doc_instruction:
             system_prompt = f"{system_prompt}\n\n{project_doc_instruction}"
-        if not validation_profile and self.mcp_servers.get("orchestra"):
+        if not (validation_profile or scratch) and self.mcp_servers.get("orchestra"):
             from app.prompting import skillcache_hints
 
             hints = skillcache_hints(self.scope, self.id, self.role, runtime, self.disabled_tools)
@@ -1187,7 +1191,7 @@ class AgentSession:
                 None if force_fresh
                 else (self.session_id if resume_session_id is None else resume_session_id)
             ),
-            mcp_servers={} if validation_profile else self.mcp_servers,
+            mcp_servers={} if validation_profile or scratch else self.mcp_servers,
             is_orchestrator=self.is_orchestrator,
             scope=self.scope,
             pipeline=self.pipeline,
@@ -1204,7 +1208,7 @@ class AgentSession:
             validation_profile=validation_profile,
             owned_dirs=tuple(self.owned_dirs or ()),
             owned_dirs_source=lambda: tuple(self.owned_dirs or ()),
-            hub_bridge=self._hub_bridge() if runtime == "hub" else None,
+            hub_bridge=self._hub_bridge() if runtime == "hub" and not scratch else None,
             hub_context_source=lambda: hub_worker_context(self),
             config_dir_override=(
                 self._handoff_config_dir
@@ -1214,10 +1218,12 @@ class AgentSession:
         )
         backend = build_backend(runtime, context)
         if runtime in ("antigravity", "hub", "codex", "grok"):
-            backend.app_session_id = self.id
+            # ACP persists output directly for known app sessions and uses a DB
+            # fallback when the attachment hook is None. Isolate both writes.
+            backend.app_session_id = f"compact-recovery-{uuid.uuid4().hex}" if scratch else self.id
             set_hook = getattr(backend, "set_attachment_hook", None)
             if callable(set_hook):
-                set_hook(self._on_runtime_attachment_change)
+                set_hook((lambda *a, **kw: None) if scratch else self._on_runtime_attachment_change)
         if runtime in ("claude", "codex") and not validation_profile:
             # ClaudeBackend (--append-system-prompt-file) and CodexBackend
             # (developerInstructions on thread/start and thread/resume) both hand this
@@ -3362,6 +3368,7 @@ class AgentSession:
         exclude_history_users: tuple[str, ...] = (),
         activate: bool = True,
         _allow_codex_oversize_retry: bool = True,
+        compact_guard: Callable[[], None] | None = None,
     ):
         ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
         if self._backend is not None:
@@ -3407,6 +3414,8 @@ class AgentSession:
         if self._restart_recovery_turn:
             require_target(db.get_session(self.id))
         require_target(self)
+        if compact_guard is not None:
+            compact_guard()
         if history_import is None:
             self._backend = self._make_backend(
                 force_fresh=force_fresh,
@@ -3417,6 +3426,8 @@ class AgentSession:
                 history_import=history_import,
             )
         candidate = self._backend
+        if compact_guard is not None and self.backend_type == "hub":
+            candidate.compact_recovery_phase = "ack"
         try:
             await candidate.connect()
         except NativeHistoryImportError as error:
@@ -3427,6 +3438,9 @@ class AgentSession:
             self._finish_failed_running_turn("native history import failed")
             raise
         except Exception as e:
+            if compact_guard is not None:
+                # The compact transaction owns cleanup and sanitized diagnostics.
+                raise
             self._runtime_error = err_text(e)
             logger.error(f"[{self.name}] backend connect failed: {err_text(e)}")
             self._log("error", f"connect failed: {err_text(e)}")
@@ -4824,6 +4838,10 @@ class AgentSession:
                 from app.db import clear_antigravity_quota_wake
                 clear_antigravity_quota_wake(self.id)
             self._log("status", "interrupt requested")
+            if self._compact_recovery_task is not None:
+                self._compact_recovery_task.cancel()
+                # Recovery owns both the private stream and its transport cleanup.
+                backend = None
             self._persist()
 
             if self._turns.pending_native_segment:
@@ -4854,7 +4872,7 @@ class AgentSession:
                         self._finish_failed_running_turn(
                             "interrupt was not acknowledged; backend disconnected"
                         )
-            elif was_running:
+            elif was_running and self._compact_recovery_task is None:
                 self._finish_failed_running_turn(
                     "running turn had no backend during interrupt"
                 )
@@ -5240,6 +5258,7 @@ class AgentSession:
                         continue
                     if event.type == "turn_end":
                         end_event = event
+                        await self._ack_compact_step(backend)
                         if is_request_too_large(event):
                             self._cost.apply_turn_result(
                                 {**event.metadata, "session_id": None}, event.usage,
@@ -5337,6 +5356,65 @@ class AgentSession:
             if directory is not None:
                 shutil.rmtree(directory, ignore_errors=True)
 
+    async def _ack_compact_step(self, backend) -> None:
+        """Private compact readers, like the regular reader, own the mux step ACK."""
+        if getattr(backend, "has_pending_step_ack", False) is not True:
+            return
+        writes = tuple(self._log_futures)
+        if writes:
+            done, pending = await asyncio.wait(writes, timeout=_LOG_FUTURES_DRAIN_BUDGET_S)
+            if pending or any(f.cancelled() or f.exception() for f in done):
+                return
+        try:
+            await backend.ack_committed_step()
+        except Exception:
+            logger.warning("Compact step acknowledgement failed")
+
+    async def _read_compact_recovery(self, backend, stop_gen: int) -> tuple[str, AgentEvent]:
+        """Consume one private turn. Never forward provider payloads to the session log."""
+        async def read():
+            parts = []
+            size = 0
+            failed = False
+            async for event in backend.events():
+                if self._turn_start_cancel_gen != stop_gen:
+                    raise RuntimeError("stopped")
+                if event.type == "text":
+                    size += len(event.content)
+                    if size > agentic_compact.max_chars():
+                        raise ValueError("compact response too long")
+                    parts.append(event.content)
+                elif event.type.startswith(("tool", "subagent")) or event.type == "file_change":
+                    raise ValueError("tool activity during compact recovery")
+                elif event.type == "error" or (
+                    event.type == "provider_limit" and event.metadata.get("status") == "rejected"
+                ):
+                    failed = True
+                elif event.type == "turn_end":
+                    if failed or event.metadata.get("ok") is not True:
+                        return "", replace(event, metadata={**event.metadata, "ok": False})
+                    return "".join(parts), event
+            raise RuntimeError("missing compact terminal event")
+
+        task = self._compact_recovery_task = asyncio.create_task(read())
+        try:
+            return await task
+        except (asyncio.CancelledError, Exception) as error:
+            # Closing the event iterator alone need not interrupt a remote turn.
+            interrupt = getattr(backend, "interrupt", None)
+            if callable(interrupt):
+                try:
+                    async with asyncio.timeout(5):
+                        await interrupt()
+                except Exception:
+                    logger.warning("Compact recovery interrupt failed")
+            if (isinstance(error, asyncio.CancelledError) and self._turn_start_cancel_gen != stop_gen
+                    and not asyncio.current_task().cancelling()):
+                raise RuntimeError("stopped") from None
+            raise
+        finally:
+            self._compact_recovery_task = None
+
     async def compact(self, *, provenance: MessageProvenance | None = None) -> dict:
         if self.backend_type == "antigravity":
             from app.antigravity_acp import ensure_interactive_input
@@ -5346,6 +5424,19 @@ class AgentSession:
                 return {"ok": False, "error": str(error)}
         if self.backend_type == "codex":
             return await self._compact_codex_context()
+
+        def route():
+            return (self.backend_type, self.model, self.profile, self.scope, self.cwd,
+                    self.worktree_path, self._spawn_repo_path, self._handoff_config_dir,
+                    tuple(self.owned_dirs or ()))
+
+        original_route = route()
+        recoverable = self.backend_type in {"antigravity", "hub"}
+        if recoverable:
+            try:
+                ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
+            except ValueError:
+                return {"ok": False, "error": "compact route unavailable"}
 
         # #106 Q6: hot_state_ledger bundle. Bounded promotion replaces the old
         # unconditional CLAUDE.md/TODO.md/BUGS.md presave, which drove 218
@@ -5380,13 +5471,14 @@ class AgentSession:
         max_tokens = self._last_context.get("max_tokens", 0) or 0
         pre_compact_session_id = self.session_id
         pre_compact_context = dict(self._last_context)
+
         compact_id = str(uuid.uuid4())
         compact_started = time.monotonic()
         # Snapshot provenance before an import can be retired or history rotated.
         # The optional observer never gets a session, backend, or sandbox path.
         shadow_origin = None
         shadow_files = None
-        if os.getenv("ORCHESTRA_COMPACT_SHADOW_ENABLED") == "1":
+        if not self._request_too_large and os.getenv("ORCHESTRA_COMPACT_SHADOW_ENABLED") == "1":
             try:
                 from app.compact_shadow import Origin
 
@@ -5440,13 +5532,152 @@ class AgentSession:
             try:
                 await self._listen_task
             except asyncio.CancelledError:
-                pass
+                if asyncio.current_task().cancelling():
+                    abort_compact("compaction cancelled", flush_pending=False)
+                    raise
             except Exception as e:
                 logger.warning(f"[{self.name}] listen task failed during compact: {e}")
 
+        scratch_id = None
+        recovered = False
+        oversized = False
+        keep_backend_open = False
         summary = ""
+
+        def authorize_recovery() -> None:
+            from app import compact_recovery
+
+            if (self._turn_start_cancel_gen != compact_stop_gen or route() != original_route
+                    or self.session_id != pre_compact_session_id or not self._request_too_large):
+                raise RuntimeError("compact target changed")
+            self._check_persistent_deadline()
+            require_target(self)
+            compact_recovery.authorize(self)
+
+        async def send_recovery(backend, message) -> None:
+            async def before_submit():
+                authorize_recovery()
+
+            if self.backend_type == "antigravity" and "before_submit" in inspect.signature(backend.send).parameters:
+                # ACP can await lease setup after send() returns.
+                await backend.send(message, before_submit=before_submit)
+            else:
+                await backend.send(message)
+
+        def charge_private_turn(event: AgentEvent) -> None:
+            # A fresh thread's first bill is a delta. Never adopt its id, cumulative
+            # baseline, or context (including on a rejected ACK).
+            nonlocal compact_cost
+            context_cost = self._context_cost
+            self._cost.apply_turn_result(
+                {**event.metadata, "session_id": None, "cost_is_delta": True},
+                event.usage, estimated=True,
+            )
+            self._context_cost = context_cost
+            compact_cost += self._turn_cost
+
+        async def rollback_recovery(reason: str = "rejected") -> dict:
+            self._log_compact_event(
+                compact_id, action="step_failed", phase="ack" if recovered else "journal",
+                error="stopped" if self._turn_start_cancel_gen != compact_stop_gen else reason,
+            )
+            try:
+                await self._ack_compact_step(self._backend)
+            finally:
+                try:
+                    await self._disconnect_backend()
+                except Exception:
+                    self._backend = None
+            self._cancel_checklist_reminder()
+            self._turn_start = 0
+            self.status = AgentStatus.IDLE
+            self.session_id = pre_compact_session_id
+            self._last_context = dict(pre_compact_context)
+            self._request_too_large = True
+            self._last_turn_ok = False
+            self._last_stop_reason = REQUEST_TOO_LARGE
+            self._turns.publish_turn_finished()
+            self._persist()
+            await self._drain_persist()
+            return abort_oversized_compact(_REQUEST_TOO_LARGE_MESSAGE)
+
+        async def recover() -> dict | None:
+            nonlocal summary, recovered, scratch_id
+            try:
+                from app import compact_recovery
+
+                writes = tuple(self._log_futures)
+                await self._await_log_futures()
+                if any(not future.done() for future in writes):
+                    return await rollback_recovery("journal timeout")
+                prompt = await compact_recovery.prepare(self.id, pending=tuple(self._pending_messages))
+                if self._turn_start_cancel_gen != compact_stop_gen or route() != original_route:
+                    return await rollback_recovery()
+                if not prompt and not oversized:
+                    return None  # Manual compact can still draft on an empty journal.
+                if not prompt:
+                    return await rollback_recovery("empty journal")
+                self._log_compact_event(compact_id, action="step_start", phase="journal")
+                authorize_recovery()
+                await self._disconnect_backend()
+                permit = await self._compaction_permit()
+                scratch = None
+
+                async def start_scratch():
+                    nonlocal scratch
+                    authorize_recovery()
+                    admit_execution(self, kind="substep")
+                    scratch = self._make_backend(force_fresh=True, scratch=True)
+                    if self.backend_type == "hub":
+                        scratch.compact_recovery_phase = "scratch"
+                    await scratch.connect()
+                    if pre_compact_session_id and getattr(scratch, "session_id", None) == pre_compact_session_id:
+                        raise ValueError("scratch resumed previous session")
+                    authorize_recovery()
+                    message = (InjectedMessage(prompt, provenance, "")
+                               if self.backend_type == "antigravity" else prompt)
+                    record_provider_start("substep")
+                    await send_recovery(scratch, message)
+
+                try:
+                    async with asyncio.timeout(self._compact_ack_timeout()):
+                        await self._run_compaction_start(permit, start_scratch)
+                        text, event = await self._read_compact_recovery(scratch, compact_stop_gen)
+                        charge_private_turn(event)
+                        scratch_id = event.metadata.get("session_id") or getattr(scratch, "session_id", None)
+                        if (not text or (scratch_id and scratch_id == pre_compact_session_id)
+                                or event.metadata.get("stop_reason") not in (None, "end_turn")):
+                            raise ValueError("invalid scratch turn")
+                        summary = compact_recovery.validate(text)
+                finally:
+                    if scratch is not None:
+                        try:
+                            await self._ack_compact_step(scratch)
+                            if (original_route[0] == "antigravity" and hasattr(scratch, "release")
+                                    and getattr(scratch, "session_id", None) != pre_compact_session_id
+                                    and scratch_id != pre_compact_session_id):
+                                await scratch.release()
+                        finally:
+                            await scratch.disconnect()
+                authorize_recovery()
+                recovered = True
+                self._log_compact_event(compact_id, action="step_done", phase="journal")
+            except TimeoutError:
+                return await rollback_recovery("timeout")
+            except (asyncio.CancelledError, QuotaGateError):
+                await rollback_recovery("cancelled")
+                raise
+            except Exception:
+                return await rollback_recovery()
+
+        if recoverable and self._request_too_large:
+            failure = await recover()
+            if failure:
+                return failure
         last_error = ""
         for attempt in range(1, COMPACT_MAX_RETRIES + 1):
+            if recovered:
+                break
             if attempt > 1:
                 if self._turn_start_cancel_gen != compact_stop_gen:
                     return abort_compact("compaction cancelled by stop", flush_pending=False)
@@ -5519,8 +5750,11 @@ class AgentSession:
                         self._last_turn_api_calls = max(
                             1, int(event.metadata.get("num_turns") or 1),
                         )
-                        if persistent_stream:
+                        if persistent_stream or is_request_too_large(event):
                             break
+            except asyncio.CancelledError:
+                abort_compact("compaction cancelled", flush_pending=False)
+                raise
             except QuotaGateError:
                 abort_compact("weekly quota blocked compact summary", flush_pending=False)
                 raise
@@ -5551,6 +5785,8 @@ class AgentSession:
                     and not terminal_limit
                     and "".join(summary_parts).strip()
                 )
+                if summary_turn is not None:
+                    await self._ack_compact_step(backend)
                 if backend is not None and not keep_backend_open:
                     try:
                         await backend.disconnect()
@@ -5559,7 +5795,8 @@ class AgentSession:
                     self._backend = None
 
             if summary_turn is not None and is_request_too_large(summary_turn):
-                return abort_oversized_compact(self._record_request_too_large())
+                oversized = True
+                break
 
             if self._turn_start_cancel_gen != compact_stop_gen:
                 if keep_backend_open:
@@ -5615,6 +5852,9 @@ class AgentSession:
                     provenance=provenance, capture=shadow_files,
                 )
                 compact_cost += audit_cost
+            except asyncio.CancelledError:
+                abort_compact("compaction cancelled", flush_pending=False)
+                raise
             except _CompactRequestTooLarge as error:
                 compact_cost += error.cost
                 audit_oversized = True
@@ -5624,8 +5864,17 @@ class AgentSession:
                 except Exception:
                     logger.warning("[%s] backend disconnect failed after compact audit", self.name)
                 self._backend = None
-            if audit_oversized:
-                return abort_oversized_compact(self._record_request_too_large())
+            oversized = audit_oversized
+        if oversized:
+            self._record_request_too_large()
+            if not recoverable:
+                return abort_oversized_compact(_REQUEST_TOO_LARGE_MESSAGE)
+            self.session_id = pre_compact_session_id
+            self._last_context = dict(pre_compact_context)
+            keep_backend_open = False
+            failure = await recover()
+            if failure:
+                return failure
         if self._turn_start_cancel_gen != compact_stop_gen:
             return abort_compact("compaction cancelled by stop", flush_pending=False)
         tail = _preserved_tail(
@@ -5633,6 +5882,13 @@ class AgentSession:
             COMPACT_TAIL_CHARS,
             exclude_user_messages=tuple(self._pending_messages),
         )
+        if recovered:
+            from app import compact_recovery
+
+            try:
+                tail = compact_recovery.clean_text(tail)
+            except Exception:
+                return await rollback_recovery()
         preamble = PREAMBLE.format(
             summary=summary,
             tail=(
@@ -5645,7 +5901,14 @@ class AgentSession:
             return abort_compact("compaction cancelled by stop", flush_pending=False)
         try:
             permit = await self._compaction_permit()
+        except asyncio.CancelledError:
+            if recovered:
+                await rollback_recovery()
+            raise
         except QuotaGateError as error:
+            if recovered:
+                await rollback_recovery()
+                raise
             self.last_summary = _bounded_summary(summary)
             self._persist()
             await self._drain_persist()
@@ -5657,6 +5920,10 @@ class AgentSession:
                 "summary": summary,
                 "quota_error": error.envelope()["error"],
             }
+        except Exception:
+            if recovered:
+                return await rollback_recovery()
+            raise
         if permit[2] != compact_stop_gen:
             return abort_compact("compaction cancelled by stop", flush_pending=False)
         # `_last_context` после ack-хода СТАРОЕ: свежая сессия отдаёт DeferredContext,
@@ -5670,23 +5937,64 @@ class AgentSession:
         ack_event = self._compact_ack_event
         ack_deferred = False
         ack_oversized = False
+        ack_committed = False
+
+        def log_ack() -> None:
+            self._log(
+                "user_message", preamble + "Acknowledge briefly.",
+                provenance=MessageProvenance(
+                    origin="platform", senders=("Orchestra",), subtype="compact",
+                ),
+            )
+
+        def publish_compact() -> None:
+            self._request_too_large = False
+            self.last_summary = _bounded_summary(summary)
+            self.history_import_source = None
+            # compact() hands the session a NEW native session_id, and every later
+            # reconnect resumes it — a resumed CLI is never given system_prompt, so the
+            # role would only survive in whatever the summary happened to mention.
+            # Re-arm the injector so the next turn re-delivers it. Success path only:
+            # on the abort branches the pre-compact session is restored and its prompt
+            # is still live, so resetting there would buy a needless full re-inject.
+            self._prompt_injected = False
+            self._delivered_prompt_native_id = ""
+            _clear_persisted_prompt_state(self.id)
+            self._discard_post_compact_rehydrate()
+            if pre_compact_session_id:
+                self.session_id_history.append({
+                    "session_id": pre_compact_session_id,
+                    "runtime": self.backend_type,
+                    "model": self.model,
+                    "compacted_at": datetime.now(timezone.utc).isoformat(),
+                    "context_pct": before_pct,
+                })
+                self.session_id_history = self.session_id_history[-10:]
+            self._persist()
+
         try:
             async def start_ack_turn():
+                if recovered:
+                    authorize_recovery()
                 admit_execution(self, kind="substep")  # bounded substep of already-reserved compaction
                 self._start_turn_state(compact_ack=True, owner_initiated=(
                     self.backend_type == "antigravity" and provenance is not None
                     and provenance.origin == "user"))
-                backend = await self._ensure_backend(force_fresh=True)
-                self._log(
-                    "user_message", preamble + "Acknowledge briefly.",
-                    provenance=MessageProvenance(
-                        origin="platform", senders=("Orchestra",),
-                        subtype="compact",
-                    ),
-                )
+                if recovered:
+                    backend = await self._ensure_backend(force_fresh=True, compact_guard=authorize_recovery)
+                    authorize_recovery()
+                    connected_id = getattr(backend, "session_id", None)
+                    if connected_id and connected_id in (pre_compact_session_id, scratch_id):
+                        raise ValueError("compact ACK resumed a prior session")
+                else:
+                    backend = await self._ensure_backend(force_fresh=True)
+                    log_ack()
                 acknowledgement = preamble + "Acknowledge briefly."
                 if self.backend_type == "antigravity":
                     acknowledgement = InjectedMessage(acknowledgement, provenance, "")
+                if recovered:
+                    await send_recovery(backend, acknowledgement)
+                    return backend
                 await backend.send(acknowledgement)
                 if self.backend_type in {"antigravity", "hub"}:
                     # These runtimes need a reader after submission. _ensure_backend
@@ -5694,11 +6002,33 @@ class AgentSession:
                     self._listen_task = asyncio.create_task(self._turn_event_loop())
                     self._listen_task.add_done_callback(self._on_task_done)
 
-            await self._run_compaction_start(permit, start_ack_turn)
-
             ack_timeout = self._compact_ack_timeout()
+            if recovered:
+                async with asyncio.timeout(ack_timeout):
+                    candidate = await self._run_compaction_start(permit, start_ack_turn)
+                    _, event = await self._read_compact_recovery(candidate, compact_stop_gen)
+                    native_id = event.metadata.get("session_id")
+                    if (not isinstance(native_id, str) or not native_id.strip()
+                            or native_id in (pre_compact_session_id, scratch_id)
+                            or event.metadata.get("ok") is not True
+                            or event.metadata.get("stop_reason") not in (None, "end_turn")
+                            or self._turn_gen != self._compact_ack_gen
+                            or candidate is not self._backend):
+                        charge_private_turn(event)
+                        return await rollback_recovery()
+                    authorize_recovery()
+                    if self.backend_type == "hub":
+                        candidate.compact_recovery_phase = ""
+                    self._handle_event(event)
+                    if not ack_event.is_set() or self.session_id != native_id:
+                        raise RuntimeError("compact ACK did not settle")
+                    compact_cost += self._turn_cost
+            else:
+                await self._run_compaction_start(permit, start_ack_turn)
+
             try:
-                await asyncio.wait_for(ack_event.wait(), timeout=ack_timeout)
+                if not recovered:
+                    await asyncio.wait_for(ack_event.wait(), timeout=ack_timeout)
             except asyncio.TimeoutError:
                 self._log("error", f"compact ack turn did not complete ({ack_timeout:.0f}s)")
                 # stop the still-running ack turn so it can't interleave with the next send
@@ -5757,7 +6087,17 @@ class AgentSession:
                     known=bool(post_tokens and max_tokens),
                 )
             self._cancel_precompact_timer("compact_complete")
+            if recovered:
+                # The preamble starts a new journal segment. Publish only after a
+                # verified ACK and commit the complete handoff before retiring the
+                # previous lease. Cancellation after this point cannot undo it.
+                log_ack()
+                publish_compact()
+                ack_committed = True
+                await asyncio.shield(self._drain_persist())
+                await self._ack_compact_step(candidate)
             if (self.backend_type == "antigravity" and self._backend is not None
+                    and not (recovered and self._persist_dirty)
                     and pre_compact_session_id and pre_compact_session_id != self.session_id):
                 # Finish cleanup before waking queued sends on the new lease.
                 release_fn = getattr(self._backend, "release_native_session", None)
@@ -5765,7 +6105,15 @@ class AgentSession:
                     release_fn = getattr(getattr(self._backend, "_owner", None), "release_session", None)
                 if release_fn is not None:
                     await release_fn(pre_compact_session_id)
+        except asyncio.CancelledError:
+            if recovered and not ack_committed:
+                await rollback_recovery("cancelled")
+            raise
         except QuotaGateError as error:
+            if recovered:
+                if not ack_committed:
+                    await rollback_recovery("quota")
+                raise
             ack_deferred = True
             self.last_summary = _bounded_summary(summary)
             self._persist()
@@ -5778,39 +6126,24 @@ class AgentSession:
                 "summary": summary,
                 "quota_error": error.envelope()["error"],
             }
+        except Exception as error:
+            if not recovered:
+                raise
+            if not ack_committed:
+                return await rollback_recovery("timeout" if isinstance(error, TimeoutError) else "rejected")
+            logger.warning("Compact cleanup failed after handoff")
         finally:
             self._compact_ack_event = None
             self._compact_ack_gen = -1
             self._compacting = False
             notify_drain_settled()
-            if self._pending_messages and not (ack_deferred or ack_oversized):
+            if self._pending_messages and not (ack_deferred or ack_oversized) and (not recovered or ack_committed):
                 self._spawn_bg(self._flush_pending())
             self._wake_durable_message_deliveries()
 
-        self._request_too_large = False
-        self.last_summary = _bounded_summary(summary)
-        self.history_import_source = None
-        # compact() hands the session a NEW native session_id, and every later
-        # reconnect resumes it — a resumed CLI is never given system_prompt, so the
-        # role would only survive in whatever the summary happened to mention.
-        # Re-arm the injector so the next turn re-delivers it. Success path only:
-        # on the abort branches the pre-compact session is restored and its prompt
-        # is still live, so resetting there would buy a needless full re-inject.
-        self._prompt_injected = False
-        self._delivered_prompt_native_id = ""
-        _clear_persisted_prompt_state(self.id)
-        self._discard_post_compact_rehydrate()
-        if pre_compact_session_id:
-            self.session_id_history.append({
-                "session_id": pre_compact_session_id,
-                "runtime": self.backend_type,
-                "model": self.model,
-                "compacted_at": datetime.now(timezone.utc).isoformat(),
-                "context_pct": before_pct,
-            })
-            self.session_id_history = self.session_id_history[-10:]
-        self._persist()
-        await self._drain_persist()
+        if not recovered:
+            publish_compact()
+            await self._drain_persist()
         if LOG_COMPACT_SUMMARY:
             self._log(
                 "text",

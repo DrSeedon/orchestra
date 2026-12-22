@@ -8,6 +8,9 @@
 
 - **Fixed** legacy Hub compaction recovery archiving the previous workspace
   before a regular request succeeds on the recovered session (V-1696).
+- **Fixed** manual compaction after an HTTP 413 on Antigravity and Hub. A fresh
+  session can summarize the text journal without resending media. The previous
+  context stays available until a separate session confirms the handoff (V-1690).
 
 - **Added** an opt-in auto-compaction threshold for the local personal Antigravity
   ACP profile. The local mux accepts `80K` through `750K` via
