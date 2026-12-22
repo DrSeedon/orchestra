@@ -53,7 +53,9 @@ from app.upload_limits import (
     MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, photo_geometry_valid, send_as_photo,
     send_as_video,
 )
-from app.tg_video import send_group_with_video_fallback, send_video_or_document, video_kwargs
+from app.tg_video import (
+    send_group_with_video_fallback, send_video_or_document, video_input_file, video_kwargs,
+)
 
 logger = logging.getLogger("tg-bridge")
 logger.setLevel(logging.DEBUG)
@@ -3288,8 +3290,10 @@ async def _submit_file_group_once(
         safe_items = [{**item, "kind": "document"} for item in safe_items]
 
     def _media(item: dict, video_meta):
-        tg_file = FSInputFile(
-            item["snapshot_path"], filename=item["original_name"],
+        tg_file = (
+            video_input_file(item["snapshot_path"], item["original_name"])
+            if item["kind"] == "video"
+            else FSInputFile(item["snapshot_path"], filename=item["original_name"])
         )
         common = {"media": tg_file, "caption": item.get("caption") or None, "parse_mode": None}
         if item["kind"] == "photo":

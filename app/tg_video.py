@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import FSInputFile
 
 logger = logging.getLogger("orchestra.tg_video")
 
@@ -99,8 +100,6 @@ async def video_meta(path: str):
 
 
 def video_kwargs(meta: VideoMeta) -> dict:
-    from aiogram.types import FSInputFile
-
     kwargs: dict = {"supports_streaming": True}
     if meta.duration:
         kwargs["duration"] = meta.duration
@@ -112,6 +111,12 @@ def video_kwargs(meta: VideoMeta) -> dict:
     return kwargs
 
 
+def video_input_file(path: str, filename: str) -> FSInputFile:
+    # Each aiogram file read takes an executor round trip. Keep reads bounded
+    # and open a fresh stream for each upload, including document fallback.
+    return FSInputFile(path, filename=filename, chunk_size=512 * 1024)
+
+
 def is_rejection(exc: BaseException) -> bool:
     return isinstance(exc, (TelegramBadRequest, TelegramForbiddenError))
 
@@ -121,13 +126,11 @@ async def send_video_or_document(
     thread_id: int | None,
 ):
     """Одно видеосообщение; при отказе Telegram — тот же файл документом."""
-    from aiogram.types import FSInputFile
-
     async with video_meta(path) as meta:
         try:
             return await bot.send_video(
                 chat_id,
-                FSInputFile(path, filename=filename),
+                video_input_file(path, filename),
                 caption=caption,
                 message_thread_id=thread_id,
                 **video_kwargs(meta),
@@ -138,7 +141,7 @@ async def send_video_or_document(
             logger.warning(f"tg_video: send_video rejected, sending document: {exc}")
     return await bot.send_document(
         chat_id,
-        FSInputFile(path, filename=filename),
+        video_input_file(path, filename),
         caption=caption,
         message_thread_id=thread_id,
     )

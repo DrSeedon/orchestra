@@ -11,7 +11,9 @@ from pathlib import Path
 
 from fastapi import APIRouter, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import Message, Receive, Scope, Send
 
 from app.events import MessageProvenance
 from app.tg_project_channels import Label, Slug
@@ -360,7 +362,41 @@ async def transcribe_upload(
             Path(temp_path).unlink(missing_ok=True)
 
 
-@router.post("/api/upload")
+# Larger frames already amortize the spool write. Pass them through unchanged.
+_UPLOAD_BATCH_BYTES = 256 * 1024
+
+
+def _upload_receiver(receive: Receive) -> Receive:
+    """Bound both bytes and frame count when batching small multipart writes."""
+    pending: Message | None = None
+
+    async def receive_batch() -> Message:
+        nonlocal pending
+        parts = []
+        size = 0
+        while True:
+            message = pending if pending is not None else await receive()
+            pending = None
+            if message["type"] != "http.request":
+                return message
+            body = message.get("body", b"")
+            if parts and size + len(body) > _UPLOAD_BATCH_BYTES:
+                pending = message
+                return {"type": "http.request", "body": b"".join(parts), "more_body": True}
+            parts.append(body)
+            size += len(body)
+            if not message.get("more_body") or size >= _UPLOAD_BATCH_BYTES or len(parts) >= 32:
+                return message if len(parts) == 1 else {**message, "body": b"".join(parts)}
+
+    return receive_batch
+
+
+class _UploadRoute(APIRoute):
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Starlette dispatches one threadpool write per frame after spool rollover.
+        await super().handle(scope, _upload_receiver(receive), send)
+
+
 async def upload_file(file: UploadFile):
     ext = Path(file.filename or "image.png").suffix or ".png"
     if ext.lower() in _BLOCKED_UPLOAD_EXTS:
@@ -389,6 +425,9 @@ async def upload_file(file: UploadFile):
     from app.tg_bridge import _cleanup_uploads
     await asyncio.to_thread(_cleanup_uploads)
     return {"path": str(path), "url": f"/uploads/{name}"}
+
+
+router.add_api_route("/api/upload", upload_file, methods=["POST"], route_class_override=_UploadRoute)
 
 
 @router.get("/uploads/{filename:path}")

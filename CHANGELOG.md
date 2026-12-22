@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Changed** Telegram streams outgoing videos in larger chunks to reduce
+  local read overhead for single files, albums and document fallback (V-1755).
+- **Changed** Dashboard uploads batch small multipart chunks to reduce
+  temporary-file writes (V-1756).
+
 - **Changed** Hub Opus 5.6 and the 5.5 compatibility route default to
   `high`. For Hub Opus 5.6, `spawn_worker` and `change_worker_model` accept
   explicit `xhigh` and `max` choices that persist across restarts.
