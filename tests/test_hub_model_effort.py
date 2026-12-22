@@ -314,7 +314,7 @@ def test_additive_column_defaults_to_manifest_on_existing_rows():
 async def test_dashboard_only_offers_direct_opt_ins_and_resets_on_model_change(monkeypatch):
     catalog = (await system.list_models(Response()))["models"]
     choices = {m["id"]: m["orchestrator_effort"] for m in catalog if "orchestrator_effort" in m}
-    assert choices == {model: level for _, model, level, _ in PAIRS}
+    assert choices == {model: level for _, model, level, _ in PAIRS} | {"hub-claude-opus-5-6": "max"}
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
     assert not any("orchestrator_effort" in m for m in (await system.list_models(Response()))["models"])
     source = (Path(__file__).resolve().parents[1] / "app/static/js/app.js").read_text()

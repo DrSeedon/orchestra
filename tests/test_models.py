@@ -86,6 +86,8 @@ def test_sonnet_aliases_and_retired_ids_resolve_to_sonnet_55():
 
 def test_selectable_models_match_the_curated_catalog():
     expected = {
+        "claude-opus-5-6[1m]", "claude-sonnet-5-6[1m]",
+        "hub-claude-opus-5-6", "hub-claude-sonnet-5-6",
         "claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]", "gpt-6-luna",
         "gpt-5.3-codex-spark", "grok-4.6", "claude-opus-4-6[1m]",
         "claude-haiku-5-5", "claude-fable-5-1[1m]",

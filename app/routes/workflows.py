@@ -18,7 +18,7 @@ from app.mcp_proof import (
     ACP_MCP_TOKEN_HEADER, PROOF_HEADER, WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER,
     check_mcp_proof, issue_workflow_token,
 )
-from app.models import ALIASES, HUB_OPUS_MODEL, ensure_project_model_allowed
+from app.models import ALIASES, HUB_OPUS_MODELS, ensure_project_model_allowed
 from app.pipeline import get_role
 from app.routes import bg
 from app.routes.system import _safe_file_target
@@ -50,7 +50,7 @@ def parent_role(parent):
         raise PermissionError("inactive parent")
     role = parent.get("role") or ("orchestrator" if parent.get("is_orchestrator") else "worker")
     model = parent["model"].lower()
-    if (role not in WORKFLOW_ROLES or ALIASES.get(model, model) == HUB_OPUS_MODEL
+    if (role not in WORKFLOW_ROLES or ALIASES.get(model, model) in HUB_OPUS_MODELS
             or "workflow_run" in parse_disabled_tools(parent.get("disabled_tools"))
             or db.kv_get(f"workflow_child:{parent['id']}")):
         raise PermissionError("workflows forbidden for this parent")

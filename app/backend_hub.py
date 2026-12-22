@@ -32,7 +32,7 @@ from app.hub_outbox import OUTBOX_NAME, OutboxReport, is_orchestrator_identity, 
 from app.events import AgentEvent
 from app.models import (
     ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec,
-    require_persistent_worker, HUB_EFFORT_OVERRIDES, HUB_NEON_MODEL,
+    require_persistent_worker, HUB_CLAUDE56_MODELS, HUB_EFFORT_OVERRIDES, HUB_NEON_MODEL,
     HELIUM_EFFORTS, HELIUM_FAMILY, HUB_HELIUM_MODEL, validate_model_effort,
 )
 from app.hub_client import HubClient, HubError, _last_assistant_text
@@ -56,6 +56,17 @@ HUB_MODELS: dict[str, tuple[str, str]] = {
     HUB_HELIUM_MODEL: ("antigravity", HELIUM_FAMILY),
     "hub-grok-4.7": ("grok", "grok-4.7"),
 }
+
+
+def _t3_model_route(model: str) -> tuple[str, str]:
+    if model in HUB_CLAUDE56_MODELS:
+        raise ValueError(f"Hub model {model!r} requires the direct Claude relay")
+    route = HUB_MODELS.get(model)
+    if route is None:
+        raise ValueError(f"unknown hub model '{model}'")
+    return route
+
+
 # Live Antigravity ACP models whose family options are not yet in T3's static catalog.
 HUB_UNLISTED_EFFORT_OPTIONS: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {
     HUB_MODELS[HUB_NEON_MODEL]: ("reasoningEffort", ("low", "medium", "high", "xhigh")),
@@ -456,8 +467,7 @@ class HubBackend:
                  resume_session_id: str | None = None, effort: str | None = None,
                  paths: list[str] | None = None, scope: str = "", paths_source=None, bridge=None,
                  pipeline: str = "", role: str = "", task_id: str = "", context_source=None):
-        if model not in HUB_MODELS:
-            raise ValueError(f"unknown hub model '{model}'")
+        _t3_model_route(model)
         if effort == "persistent":
             require_persistent_worker(model, is_orchestrator=False, role=role)
         validate_model_effort(model, effort)
@@ -593,6 +603,7 @@ class HubBackend:
 
     def _ensure_model_allowed(self, model: str | None = None) -> None:
         target = self.model if model is None else model
+        _t3_model_route(target)
         context = self._worker_context()
         ensure_hub_worker_allowed(target, **context)
 
@@ -630,7 +641,7 @@ class HubBackend:
 
     async def _model_selection(self, mc: HubClient, model: str,
                                effort: str | None) -> dict:
-        instance, hub_model = HUB_MODELS[model]
+        instance, hub_model = _t3_model_route(model)
         selection = {"instanceId": instance, "model": hub_model}
         validate_model_effort(model, effort)
         if effort is None:
@@ -703,8 +714,7 @@ class HubBackend:
         """Switch the hub model of this worker: the workspace stays, and the live hub thread is
         re-configured so its own history is kept. If the hub refuses (e.g. across providers), the
         next turn opens a new thread and says so, instead of failing the switch."""
-        if model not in HUB_MODELS:
-            raise ValueError(f"unknown hub model '{model}'")
+        _t3_model_route(model)
         if effort == "persistent":
             raise ValueError("persistent mode requires a new worker admission")
         if self._effort == "persistent":

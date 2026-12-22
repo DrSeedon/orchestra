@@ -21,6 +21,12 @@ _MODELS = {
 }
 
 
+def _relay_provider(model_id: str) -> str | None:
+    from app.models import HUB_CLAUDE56_MODELS
+
+    return "claude" if model_id in HUB_CLAUDE56_MODELS else _MODELS.get(model_id)
+
+
 def enabled_providers() -> frozenset[str]:
     enabled = {p.strip().lower() for p in
                os.environ.get("ORCHESTRA_HUB_DIRECT_PROVIDERS", "").split(",")}
@@ -36,7 +42,7 @@ def relay_base_url() -> str:
 
 def direct_backend_type(model_id: str) -> str | None:
     enabled = enabled_providers()
-    provider = _MODELS.get(model_id)
+    provider = _relay_provider(model_id)
     if provider in enabled:
         return provider
     return None
@@ -52,17 +58,18 @@ def relay_underlying_model(model_id: str, *, effort: str | None = None) -> str:
     if model_id == HUB_NEON_MODEL and effort == "xhigh":
         return HUB_NEON_XHIGH
 
-    if model_id not in _MODELS:
+    provider = _relay_provider(model_id)
+    if provider is None:
         return model_id
     model = HELIUM_FAMILY if model_id == HUB_HELIUM_MODEL else model_id.removeprefix("hub-")
-    return model + "-high" if _MODELS[model_id] == "antigravity" else model
+    return model + "-high" if provider == "antigravity" else model
 
 
 def relay_effort(model_id: str, effort: str | None) -> str:
-    from app.models import validate_model_effort
+    from app.models import HUB_OPUS_MODELS, validate_model_effort
 
     validate_model_effort(model_id, effort)
-    return effort or ("xhigh" if model_id == "hub-claude-opus-5-5" else "high")
+    return effort or ("xhigh" if model_id in HUB_OPUS_MODELS else "high")
 
 
 def relay_root() -> Path:

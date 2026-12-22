@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Added** Claude Opus and Sonnet 5.6 with a 1M context window. Select
+  `opus5.6` or `sonnet5.6` locally. The `hubopus5.6` and `hubsonnet5.6`
+  routes require a designated studio project and direct Claude relay.
+  Existing aliases and defaults stay on 5.5 (V-1700).
+
 - **Fixed** legacy Hub compaction recovery archiving the previous workspace
   before a regular request succeeds on the recovered session (V-1696).
 - **Fixed** manual compaction after an HTTP 413 on Antigravity and Hub. A fresh

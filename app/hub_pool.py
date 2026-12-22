@@ -83,15 +83,18 @@ def _usable(account: dict, threshold: float, provider: str | None = None) -> boo
 
 def provider_for_model(model: str) -> str | None:
     from app.backend_hub import HUB_MODELS
-    from app.models import resolve_model
+    from app.models import HUB_CLAUDE56_MODELS, resolve_model
 
     try:
-        instance = HUB_MODELS.get(resolve_model(model), (None, None))[0]
+        model = resolve_model(model)
     except (AttributeError, TypeError, ValueError):
         return None
+    if model in HUB_CLAUDE56_MODELS:
+        return "claude"
+    instance = HUB_MODELS.get(model, (None, None))[0]
     if instance == "grok":
         from app.hub_relay import is_hub_direct_enabled
-        if is_hub_direct_enabled(resolve_model(model)):
+        if is_hub_direct_enabled(model):
             return "grok"
     return {"claudeAgent": "claude", "codex": "codex", "antigravity": "antigravity"}.get(instance)
 

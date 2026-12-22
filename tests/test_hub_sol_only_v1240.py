@@ -73,11 +73,15 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
 ])
 def test_allowed_hub_models_pass_existing_config_and_catalog_gates(admission, model_request, context, monkeypatch):
     model = models.resolve_model(model_request)
-    if model == models.HUB_SONNET_MODEL:
+    if model == models.HUB_SONNET_MODEL or model in models.HUB_CLAUDE56_MODELS:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_spawn_allowed(model, **context)
         monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
         context = dict(context, scope="/studio-alpha")
+    if model in models.HUB_CLAUDE56_MODELS:
+        with pytest.raises(ValueError, match="direct Claude relay"):
+            models.ensure_spawn_allowed(model, **context)
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     models.ensure_spawn_allowed(model, **context)
 
 
@@ -291,6 +295,7 @@ def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(tmp_path, mon
         if spec.runtime == 'hub' and models.get_model_flags(spec.id)['agents']
     }
     assert enabled == models.ALLOWED_HUB_WORKER_MODELS == {
+        'hub-claude-opus-5-6', 'hub-claude-sonnet-5-6',
         'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5',
         'hub-gemini-4-neon', 'hub-gemini-4-hydrogen', 'hub-gemini-4-helium',
         'hub-gpt-6.2-sol', 'hub-gpt-6.2-astra', 'hub-gpt-6.3-astra',

@@ -7448,6 +7448,7 @@ function _showHistoryTransfer(transfer) {
 function _modelReasonForSelection(model) {
     const allowedHubModels = new Set([
         "hub-claude-haiku-5-5", "hub-claude-sonnet-5-5", "hub-claude-opus-5-5",
+        "hub-claude-sonnet-5-6", "hub-claude-opus-5-6",
         "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
         "hub-gemini-4-neon", "hub-gemini-4-argon", "hub-gemini-4-carbon", "hub-gemini-4-hydrogen",
         "hub-gemini-4-helium",

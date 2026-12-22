@@ -1148,14 +1148,16 @@ class ClaudeBackend:
                  history_import: object | None = None,
                  validation_profile: bool = False):
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
+        from app.models import HUB_CLAUDE56_MODELS
 
         self._relay_spec = relay_cli_spec("claude") if direct_backend_type(model) == "claude" else None
+        if model in HUB_CLAUDE56_MODELS and self._relay_spec is None:
+            raise ValueError(f"Hub model {model!r} requires the direct Claude relay")
+        # Keep the catalog identity alongside the model passed to the CLI.
+        self._catalog_model = model
         if self._relay_spec:
             effort = relay_effort(model, effort)
             model = relay_underlying_model(model)
-        # Catalog identity (context window, prices, profile boundary); `self.model` is
-        # what the CLI receives. They differ only for isolated Claude profiles.
-        self._catalog_model = model
         self._profile_spec = None
         if not self._relay_spec:
             from app.models import claude_profile_for_model
@@ -1258,9 +1260,12 @@ class ClaudeBackend:
 
     async def retarget_model(self, model: str) -> None:
         """Switch the persistent SDK conversation at a native turn boundary."""
-        from app.models import claude_profile_for_model
+        from app.hub_relay import is_hub_direct_enabled
+        from app.models import HUB_CLAUDE56_MODELS, claude_profile_for_model
 
         catalog_model = model
+        if model in HUB_CLAUDE56_MODELS and (not self._relay_spec or not is_hub_direct_enabled(model)):
+            raise ValueError(f"Hub model {model!r} requires the direct Claude relay")
         current_profile = self._profile_spec.profile_id if self._profile_spec else None
         # CLAUDE_CONFIG_DIR and the proxy are fixed at spawn: a profile boundary can
         # never be crossed in place (the session layer starts a fresh runtime instead).
@@ -1299,9 +1304,9 @@ class ClaudeBackend:
         return total if total < previous else total - previous
 
     def _price_model(self, model: str) -> str:
-        from app.models import resolve_model
+        from app.models import HUB_CLAUDE56_MODELS, resolve_model
 
-        if self._profile_spec and model == self.model:
+        if model == self.model and (self._profile_spec or self._catalog_model in HUB_CLAUDE56_MODELS):
             return self._catalog_model
         try:
             return resolve_model(model)
@@ -1309,9 +1314,9 @@ class ClaudeBackend:
             return model
 
     def _window_model_id(self) -> str:
-        from app.models import resolve_model
+        from app.models import HUB_CLAUDE56_MODELS, resolve_model
 
-        if self._profile_spec is not None:
+        if self._profile_spec is not None or self._catalog_model in HUB_CLAUDE56_MODELS:
             return self._catalog_model
         return resolve_model(self.model) if self._relay_spec else self.model
 
@@ -2493,8 +2498,7 @@ class ClaudeBackend:
                 from app.models import CONTEXT_LIMITS, calculate_cached_cost_usd
                 max_tokens = CONTEXT_LIMITS.get(self.model, 200000)
                 if self._relay_spec:
-                    from app.models import resolve_model
-                    max_tokens = CONTEXT_LIMITS.get(resolve_model(self.model), max_tokens)
+                    max_tokens = CONTEXT_LIMITS.get(self._window_model_id(), max_tokens)
                 cache_hit = round(cache_read * 100 / cache_total, 2) if cache_total else None
                 from app.models import TOKEN_PRICES
                 prices = TOKEN_PRICES.get(price_model) or {}

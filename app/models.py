@@ -82,6 +82,31 @@ RETIRED_SELECTABLE_MODEL_IDS = frozenset({
     "grok-4.5", "claude-opus-5[1m]", "claude-sonnet-5[1m]", "claude-opus-4-6",
 })
 
+# Direct Hub reports the same token usage and cache tiers as local Claude.
+_OPUS56 = ModelSpec(
+    id="claude-opus-5-6[1m]", name="Opus 5.6 (1M)",
+    runtime="claude", provider="anthropic",
+    context_length=1_000_000, price_input=4.0, price_output=20.0,
+    cache_read_multiplier=0.05,
+)
+_SONNET56 = ModelSpec(
+    id="claude-sonnet-5-6[1m]", name="Sonnet 5.6 (1M)",
+    runtime="claude", provider="anthropic",
+    context_length=1_000_000, price_input=2.0, price_output=10.0,
+    cache_read_multiplier=0.05,
+)
+HUB_OPUS56_MODEL = "hub-claude-opus-5-6"
+HUB_SONNET56_MODEL = "hub-claude-sonnet-5-6"
+HUB_CLAUDE56_MODELS = frozenset({HUB_OPUS56_MODEL, HUB_SONNET56_MODEL})
+_CLAUDE56_ALIASES = {
+    "opus5.6": _OPUS56.id,
+    "claude-opus-5-6": _OPUS56.id,
+    "sonnet5.6": _SONNET56.id,
+    "claude-sonnet-5-6": _SONNET56.id,
+    "hubopus5.6": HUB_OPUS56_MODEL,
+    "hubsonnet5.6": HUB_SONNET56_MODEL,
+}
+
 # Helium's public Hub ID is versioned, but the ACP family is not.
 HUB_HELIUM_MODEL = "hub-gemini-4-helium"
 HELIUM_FAMILY = "gemini-helium"
@@ -113,6 +138,8 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         context_length=1000000, price_input=2.0, price_output=10.0,
         cache_read_multiplier=0.05,
     ),
+    _OPUS56,
+    _SONNET56,
     ModelSpec(
         id="claude-haiku-5-5", name="Haiku 5.5",
         runtime="claude", provider="anthropic",
@@ -176,6 +203,8 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         id="hub-claude-opus-5-5", name="Hub: Opus 5.5",
         runtime="hub", provider="hub", default_agents=True,
     ),
+    replace(_SONNET56, id=HUB_SONNET56_MODEL, name="Hub: Sonnet 5.6", runtime="hub", provider="hub"),
+    replace(_OPUS56, id=HUB_OPUS56_MODEL, name="Hub: Opus 5.6", runtime="hub", provider="hub"),
     ModelSpec(
         id="hub-gpt-6.2-astra", name="Hub: GPT-6.2 Astra",
         runtime="hub", provider="hub", default_agents=True,
@@ -473,6 +502,7 @@ ALIASES = {
     "mythos": "claude-fable-5-1[1m]",
     "opus": "claude-opus-5-5[1m]",
     "opus5.5": "claude-opus-5-5[1m]",
+    **_CLAUDE56_ALIASES,
     "claude-opus-5-5": "claude-opus-5-5[1m]",
     "claude-opus-4-8[1m]": "claude-opus-5-5[1m]",
     "claude-opus-4-8": "claude-opus-5-5[1m]",
@@ -803,7 +833,7 @@ def _token_prices_for(spec: ModelSpec) -> dict[str, float]:
         "input": float(spec.price_input or 0),
         "output": float(spec.price_output or 0),
     }
-    if spec.runtime == "claude":
+    if spec.runtime == "claude" or spec.id in HUB_CLAUDE56_MODELS:
         prices.update({
             "cache_read_multiplier": spec.cache_read_multiplier,
             "cache_write_5m_multiplier": spec.cache_write_5m_multiplier,
@@ -1529,6 +1559,8 @@ HUB_NEON_XHIGH = "gemini-4-neon-xhigh"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
 HUB_SONNET_MODEL = "hub-claude-sonnet-5-5"
 HUB_OPUS_MODEL = "hub-claude-opus-5-5"
+HUB_OPUS_MODELS = frozenset({HUB_OPUS_MODEL, HUB_OPUS56_MODEL})
+_STUDIO_HUB_MODELS = HUB_CLAUDE56_MODELS | {HUB_SONNET_MODEL}
 HUB_ASTRA_MODEL = "hub-gpt-6.3-astra"
 HUB_ASTRA62_MODEL = "hub-gpt-6.2-astra"
 HUB_ASTRA63_MODEL = HUB_ASTRA_MODEL
@@ -1541,6 +1573,7 @@ NATIVE_CODEX_AGENT_MODELS = frozenset({
     "gpt-5.3-codex-spark",
 })
 ALLOWED_HUB_WORKER_MODELS = frozenset({
+    *HUB_CLAUDE56_MODELS,
     HUB_OPUS_MODEL, HUB_SONNET_MODEL, HUB_NEON_MODEL, HUB_HYDROGEN_MODEL, HUB_HELIUM_MODEL,
     HUB_SOL_MODEL, HUB_ASTRA_MODEL, HUB_ASTRA62_MODEL, HUB_GROK_MODEL,
 })
@@ -1590,8 +1623,10 @@ def ensure_project_model_allowed(model: str, scope: str, *, repo_path: str = "")
         enforce_scope_policy(model, path)
         if spec and spec.provider_account and spec.runtime == "codex":
             ensure_provider_account_admitted(spec, surface="project", scope=path)
-    if model_id == HUB_SONNET_MODEL and not is_studio_scope(scope):
+    if model_id in _STUDIO_HUB_MODELS and not is_studio_scope(scope):
         raise ValueError(f"{model_id} requires a designated studio project")
+    if model_id in HUB_CLAUDE56_MODELS:
+        execution_backend_for_model(model_id)  # Reject before allocating a worker or changing models.
 
 
 def ensure_hub_orchestrator_allowed(
@@ -1873,7 +1908,7 @@ def scope_gate_kwargs(model_id: str, scope: str | None) -> dict:
     """
     if not scope:
         return {}
-    if model_id == HUB_SONNET_MODEL or provider_account_for_model(model_id):
+    if model_id in _STUDIO_HUB_MODELS or provider_account_for_model(model_id):
         return {"scope": scope}
     from app.provider_accounts import scope_policy_for
 
@@ -1884,7 +1919,10 @@ def ensure_dashboard_visible(model_id: str, *, scope: str | None = None) -> None
     """Hard gate for user-side actions (UI session creation, change-model from UI)."""
     _ensure_model_not_retired(model_id)
     spec = get_model_spec(model_id)
-    enforce_scope_policy(spec.id, scope)
+    if spec.id in HUB_CLAUDE56_MODELS:
+        ensure_project_model_allowed(spec.id, scope or "")
+    else:
+        enforce_scope_policy(spec.id, scope)
     if spec.provider_account is not None and spec.claude_profile is None:
         ensure_provider_account_admitted(spec, surface="dashboard", scope=scope)
         if not get_model_flags(model_id)["dashboard"]:
@@ -2560,10 +2598,17 @@ _SEMANTIC_PATTERNS = [
 
 def _generate_semantic_aliases():
     """Generate standard short aliases (opus, sonnet, etc.) from loaded models."""
+    # A proxy refresh can reorder models or clear aliases. Keep 5.6 explicit
+    # even when it is the first (or only) version advertised.
+    for alias, target in _CLAUDE56_ALIASES.items():
+        if target in MODEL_SPECS:
+            ALIASES[alias] = target
     for alias, pattern in _SEMANTIC_PATTERNS:
         if alias in ALIASES:
             continue
         for mid in MODELS:
+            if mid in _CLAUDE56_ALIASES.values():
+                continue
             spec = MODEL_SPECS.get(mid)
             if spec is not None and (spec.claude_profile is not None or spec.provider_account is not None):
                 # A generic alias such as `opus`/`gemini` must never land on an isolated account.
@@ -2675,6 +2720,8 @@ def execution_backend_for_model(model: str) -> str:
 
     runtime = backend_for_model(model)
     direct = direct_backend_type(model) if runtime == "hub" else None
+    if model in HUB_CLAUDE56_MODELS and direct != "claude":
+        raise ValueError(f"{model} requires direct Claude relay (ORCHESTRA_HUB_DIRECT_PROVIDERS)")
     return direct if direct in {"codex", "claude", "grok", "antigravity"} else runtime
 
 
@@ -2718,7 +2765,7 @@ def validate_helium_effort(model: str, effort: str | None) -> None:
 # Only these exact pairs can override a role's effort at session creation.
 # Persistent workers have their own admission and deadline checks.
 HUB_EFFORT_OVERRIDES = {
-    HUB_OPUS_MODEL: "max",
+    **dict.fromkeys(HUB_OPUS_MODELS, "max"),
     HUB_ASTRA_MODEL: "max",
     HUB_NEON_MODEL: "xhigh",
 }
@@ -2731,6 +2778,8 @@ def validate_model_effort(model: str, effort: str | None) -> None:
     validate_helium_effort(model, effort)
     if effort in (None, "low", "medium", "high"):
         return
+    if model == HUB_SONNET56_MODEL:
+        raise ValueError(f"model '{model}' does not support effort '{effort}'")
     if model in HUB_EFFORT_OVERRIDES:
         if effort in ("xhigh", HUB_EFFORT_OVERRIDES[model]) or (model == HUB_ASTRA_MODEL and effort == "persistent"):
             return

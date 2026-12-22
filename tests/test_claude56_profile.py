@@ -1,0 +1,139 @@
+"""Offline Claude 5.6 opt-in through the unified provider account registry."""
+import json
+
+import pytest
+
+from app import claude_profiles, models, quota_gate
+from app.backend_claude import ClaudeBackend
+
+
+ACCOUNT = "test-profile"
+V55 = [
+    {"suffix": "opus", "underlying": "claude-opus-5-5[1m]"},
+    {"suffix": "sonnet", "underlying": "claude-sonnet-5-5[1m]"},
+]
+V56 = [
+    {"suffix": "opus-56", "underlying": "claude-opus-5-6[1m]"},
+    {"suffix": "sonnet-56", "underlying": "claude-sonnet-5-6[1m]"},
+]
+
+
+@pytest.fixture
+def profile(tmp_path, monkeypatch, isolated_hub_env):
+    config = tmp_path / "provider_accounts.json"
+    scope = str(tmp_path / "project")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(config))
+    monkeypatch.setenv("ORCHESTRA_CLAUDE_PROFILES_FILE", str(tmp_path / "legacy.json"))
+    monkeypatch.setenv("ORCHESTRA_DISABLED_PROVIDERS_FILE", str(tmp_path / "disabled.json"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("ORCHESTRA_DISABLED_PROVIDERS", raising=False)
+
+    def register(entries):
+        account = {
+            "provider": "claude",
+            "display_name": "Test Profile",
+            "auth_home": str(tmp_path / "isolated"),
+            "allowed_scopes": [scope],
+            "default_model": "claude-opus-5-5[1m]",
+            "models": entries,
+        }
+        config.write_text(json.dumps({
+            "accounts": {ACCOUNT: account},
+            "scope_policies": {
+                scope: {"allowed_accounts": [ACCOUNT], "deny_personal": True, "deny_hub": True},
+            },
+        }), encoding="utf-8")
+        assert models.reload_claude_profile_models() == {
+            "profiles": 1, "models": len(entries), "errors": [],
+        }
+
+    try:
+        register(V55 + V56)
+        yield scope, register
+    finally:
+        config.write_text("{}", encoding="utf-8")
+        claude_profiles.reset_claude_profiles_cache_for_tests()
+        models.reload_claude_profile_models()
+
+
+@pytest.mark.parametrize(("family", "price_in", "price_out"), [
+    ("opus", 4.0, 20.0),
+    ("sonnet", 2.0, 10.0),
+])
+def test_versioned_profile_alias_keeps_exact_backend_id_and_rates(
+    profile, tmp_path, family, price_in, price_out,
+):
+    scope, _ = profile
+    alias = f"{ACCOUNT}-{family}-56"
+    underlying = f"claude-{family}-5-6[1m]"
+    scoped = f"{ACCOUNT}/{underlying}"
+    assert models.resolve_model(alias) == models.resolve_model(scoped) == scoped
+    assert models.resolve_model(f"{ACCOUNT}-{family}") == f"{ACCOUNT}/claude-{family}-5-5[1m]"
+    assert models.claude_profile_for_model(alias) == models.provider_account_for_model(scoped) == ACCOUNT
+    assert models.account_underlying_model(alias) == underlying
+    assert models.backend_for_model(scoped) == "claude"
+    assert models.get_model_spec(scoped).provider == "anthropic"
+    assert models.CONTEXT_LIMITS[scoped] == 1_000_000
+    prices = models.TOKEN_PRICES[scoped]
+    assert (prices["input"], prices["output"]) == (price_in, price_out)
+    assert prices == models.TOKEN_PRICES[underlying]
+    assert models.resolve_model(f"{family}5.6") == underlying
+    assert models.resolve_model(f"claude-{family}-5-6") == underlying
+
+    backend = ClaudeBackend(model=alias, cwd=scope)
+    assert backend.model == underlying
+    assert backend._config_dir == str(tmp_path / "isolated")
+    assert backend._price_model(backend.model) == backend._window_model_id() == scoped
+    assert quota_gate.quota_bucket_for_model(alias) is None
+    assert quota_gate.quota_bucket_for_model(underlying) == "anthropic"
+
+
+@pytest.mark.parametrize("family", ["opus", "sonnet"])
+def test_profile_scope_subscription_and_latches(profile, monkeypatch, family):
+    scope, _ = profile
+    scoped = models.resolve_model(f"{ACCOUNT}-{family}-56")
+    personal = f"claude-{family}-5-6[1m]"
+    with pytest.raises(ValueError, match="scope_pinned"):
+        models.ensure_project_model_allowed(f"{family}5.6", scope)
+    with pytest.raises(ValueError, match="scope_pinned"):
+        models.ensure_project_model_allowed(f"hub{family}", scope)
+    monkeypatch.setenv("ORCHESTRA_DISABLED_PROVIDERS", "claude")
+    assert models.is_provider_disabled("claude")
+    for gate in (models.ensure_dashboard_visible, models.ensure_spawn_allowed):
+        gate(scoped, scope=scope)
+        with pytest.raises(ValueError, match="not allowed in scope"):
+            gate(scoped, scope=scope + "-other")
+        with pytest.raises(ValueError, match="not allowed in scope"):
+            gate(scoped)
+        with pytest.raises(ValueError, match="scope_pinned"):
+            gate(personal, scope=scope)
+    with pytest.raises(ValueError, match="subscription"):
+        models.ensure_spawn_allowed(scoped, scope=scope, billing="api_credit")
+
+    monkeypatch.delenv("ORCHESTRA_DISABLED_PROVIDERS")
+    monkeypatch.setenv("ORCHESTRA_DISABLED_CLAUDE_PROFILES", ACCOUNT)
+    assert not models.is_provider_disabled("claude")
+    for gate in (models.ensure_dashboard_visible, models.ensure_spawn_allowed):
+        with pytest.raises(ValueError, match="disabled"):
+            gate(scoped, scope=scope)
+
+
+def test_removing_versioned_entries_preserves_defaults_and_personal_aliases(profile):
+    _, register = profile
+    assert claude_profiles.DEFAULT_PROFILE_MODEL == "claude-opus-5-5[1m]"
+    assert models.resolve_model(ACCOUNT) == f"{ACCOUNT}/claude-opus-5-5[1m]"
+    register(V55)
+    assert models.resolve_model(ACCOUNT) == f"{ACCOUNT}/claude-opus-5-5[1m]"
+    assert models.DEFAULT_MODEL == "claude-sonnet-5-5[1m]"
+    for family in ("opus", "sonnet"):
+        previous = f"claude-{family}-5-5[1m]"
+        current = f"claude-{family}-5-6[1m]"
+        assert models.resolve_model(f"{ACCOUNT}-{family}") == f"{ACCOUNT}/{previous}"
+        assert models.resolve_model(family) == models.resolve_model(f"{family}5.5") == previous
+        assert models.resolve_model(f"{family}5.6") == current
+        assert models.provider_account_for_model(current) is None
+        for removed in (f"{ACCOUNT}-{family}-56", f"{ACCOUNT}/{current}"):
+            with pytest.raises(ValueError, match="unknown model"):
+                models.resolve_model(removed)
+    models.validate_model_registry()
