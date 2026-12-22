@@ -135,9 +135,9 @@ for (const [lang, label] of [
 
 
 @pytest.fixture
-def dashboard_browser(tmp_path_factory):
+def dashboard_browser(tmp_path_factory, browser: Browser):
     # Close sync Playwright's loop before the async Telegram fixture runs.
-    yield from test_frontend.dashboard_browser.__wrapped__(tmp_path_factory)
+    yield from test_frontend.dashboard_browser.__wrapped__(tmp_path_factory, browser)
 
 
 @pytest.mark.parametrize("lang,label", [

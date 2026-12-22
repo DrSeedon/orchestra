@@ -10,8 +10,8 @@ from tests.test_frontend import _goto_dashboard, _route_frontend_sources
 
 
 @pytest.fixture(scope="module")
-def dashboard_browser(tmp_path_factory):
-    yield from test_frontend.dashboard_browser.__wrapped__(tmp_path_factory)
+def dashboard_browser(tmp_path_factory, browser: Browser):
+    yield from test_frontend.dashboard_browser.__wrapped__(tmp_path_factory, browser)
 
 
 def test_live_stream_completion_refreshes_selected_agent_context(
