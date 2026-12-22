@@ -27,6 +27,12 @@
 
 - **Fixed** legacy Hub compaction recovery archiving the previous workspace
   before a regular request succeeds on the recovered session (V-1696).
+
+- **Fixed** ordinary Hub Claude compaction running archived requests during
+  acknowledgement. The tool-free acknowledgement now starts a new journal
+  segment only after verification. A failed attempt preserves the previous
+  handoff and session (V-1716).
+
 - **Fixed** manual compaction after an HTTP 413 on Antigravity and Hub. A fresh
   session can summarize the text journal without resending media. The previous
   context stays available until a separate session confirms the handoff (V-1690).

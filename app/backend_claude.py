@@ -37,7 +37,7 @@ from claude_agent_sdk import (
     StreamEvent,
 )
 from claude_agent_sdk.types import (
-    ToolResultBlock, ServerToolResultBlock, UserMessage,
+    ToolResultBlock, ServerToolResultBlock, ServerToolUseBlock, UserMessage,
 )
 
 try:
@@ -1196,6 +1196,7 @@ class ClaudeBackend:
             raise TypeError("history_import must be ClaudeHistoryImport")
         self._history_import = history_import
         self._validation_profile = validation_profile
+        self._validation_tool_denied = False
         self._client: Optional[ClaudeSDKClient] = None
         self._connect_lock = asyncio.Lock()
         self._session_id: str | None = resume_session_id
@@ -1741,6 +1742,14 @@ class ClaudeBackend:
             options.tools = []
             options.allowed_tools = []
             options.disallowed_tools = ["*"]
+            async def deny_tool(tool_name, tool_input, context=None):
+                self._validation_tool_denied = True
+                return PermissionResultDeny(message="Tools are disabled during validation.")
+
+            options.can_use_tool = deny_tool
+            options.hooks = None
+            # An empty MCP map alone still permits CLI discovery from local configuration.
+            options.strict_mcp_config = True
         thinking = _thinking_config(self.model, self._effort)
         if self._relay_spec and self._effort == "max" and not thinking:
             thinking = {"type": "adaptive"}
@@ -1770,7 +1779,7 @@ class ClaudeBackend:
             **self._scope_mcp_servers,
             **self._mcp_servers,
         }
-        if merged_mcp:
+        if merged_mcp and not self._validation_profile:
             # #224: dict SDK сериализует прямо в argv (subprocess_cli.py:384-390), а str/Path
             # отдаёт как путь (391-393). Значения секретов в argv читает процесс ЛЮБОГО uid —
             # hidepid не включён. Отдаём путь к файлу 600.
@@ -2252,7 +2261,9 @@ class ClaudeBackend:
                 getattr(msg, "parent_tool_use_id", None)
             )
             for block in msg.content:
-                if isinstance(block, TextBlock) and block.text:
+                if self._validation_profile and isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
+                    events.append(AgentEvent("tool_use"))
+                elif isinstance(block, TextBlock) and block.text:
                     events.append(self._tag_sub(AgentEvent("text", block.text), sub_id))
                 elif isinstance(block, ThinkingBlock) and block.thinking:
                     events.append(self._tag_sub(AgentEvent("thinking", block.thinking), sub_id))
@@ -2405,6 +2416,9 @@ class ClaudeBackend:
                 self._result_ids.add(event_id)
             sr = getattr(msg, "stop_reason", None) or "unknown"
             nt = getattr(msg, "num_turns", 0) or 0
+            # A validation result must confirm its own ID. Keep the init ID
+            # independent until the ACK reader can compare both observations.
+            init_id = self._session_id
             if msg.session_id:
                 self._session_id = msg.session_id
 
@@ -2650,7 +2664,11 @@ class ClaudeBackend:
             )
             events.append(AgentEvent("turn_end", f"stop_reason={sr}, num_turns={nt}", metadata={
                 "event_id": event_id,
-                "session_id": self._session_id,
+                "session_id": msg.session_id if self._validation_profile else self._session_id,
+                **({
+                    "validation_id_mismatch": bool(init_id and init_id != msg.session_id),
+                    "validation_tool_denied": bool(denials or self._validation_tool_denied),
+                } if self._validation_profile else {}),
                 "ok": not is_err,
                 "is_error": is_err,
                 "errors": err_list,

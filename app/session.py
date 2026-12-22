@@ -5495,8 +5495,9 @@ class AgentSession:
                     tuple(self.owned_dirs or ()))
 
         original_route = route()
+        direct_claude = self.backend_type == "claude" and self.model.startswith("hub-claude-")
         recoverable = self.backend_type in {"antigravity", "hub"}
-        if recoverable:
+        if recoverable or direct_claude:
             try:
                 ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
             except ValueError:
@@ -5534,6 +5535,7 @@ class AgentSession:
         pre_tokens = self._last_context.get("total_tokens", 0) or 0
         max_tokens = self._last_context.get("max_tokens", 0) or 0
         pre_compact_session_id = self.session_id
+        pre_compact_status = self.status
         pre_compact_context = dict(self._last_context)
 
         compact_id = str(uuid.uuid4())
@@ -5568,7 +5570,7 @@ class AgentSession:
 
         def abort_compact(error: str, *, flush_pending: bool = True) -> dict:
             self.session_id = pre_compact_session_id
-            if self.backend_type == "antigravity":
+            if self.backend_type == "antigravity" or direct_claude:
                 self._last_context = dict(pre_compact_context)
             self._compacting = False
             notify_drain_settled()
@@ -5605,23 +5607,30 @@ class AgentSession:
         scratch_id = None
         recovered = False
         ack = _CompactAckDiagnostics()
+        claude_candidate = None
+        claude_result = None
         oversized = False
         keep_backend_open = False
         summary = ""
 
         def authorize_recovery() -> None:
-            from app import compact_recovery
-
             if self._turn_start_cancel_gen != compact_stop_gen:
                 raise _CompactRecoveryRejected("ack_stopped")
             if route() != original_route:
                 raise _CompactRecoveryRejected("ack_route_changed")
             if self.session_id != pre_compact_session_id:
                 raise _CompactRecoveryRejected("ack_session_changed")
-            if not self._request_too_large:
-                raise _CompactRecoveryRejected("ack_recovery_cleared")
             self._check_persistent_deadline()
             require_target(self)
+            if direct_claude:
+                ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
+                if execution_backend_for_model(self.model) != "claude":
+                    raise _CompactRecoveryRejected("ack_route_changed")
+                return
+            from app import compact_recovery
+
+            if not self._request_too_large:
+                raise _CompactRecoveryRejected("ack_recovery_cleared")
             compact_recovery.authorize(self)
 
         async def send_recovery(backend, message) -> None:
@@ -5648,32 +5657,62 @@ class AgentSession:
             self._context_cost = context_cost
             compact_cost += self._turn_cost
 
+        async def retire_claude_candidate() -> None:
+            nonlocal claude_candidate
+            backend, claude_candidate = claude_candidate, None
+            if backend is None:
+                return
+            # Raw task cancellation can skip SDK transport teardown. Retain
+            # ownership through disconnect even if the ACK deadline fires.
+            disconnect = asyncio.create_task(backend.disconnect())
+            try:
+                await asyncio.shield(disconnect)
+            except asyncio.CancelledError:
+                await asyncio.gather(disconnect, return_exceptions=True)
+                raise
+            finally:
+                if self._backend is backend:
+                    self._backend = None
+
         async def rollback_recovery(reason: str = "rejected") -> dict:
+            is_ack = recovered or direct_claude
             if self._turn_start_cancel_gen != compact_stop_gen:
-                reason = "ack_stopped" if recovered else "stopped"
+                reason = "ack_stopped" if is_ack else "stopped"
             self._log_compact_event(
-                compact_id, action="step_failed", phase="ack" if recovered else "journal",
-                error=reason, **(vars(ack) if recovered else {}),
+                compact_id, action="step_failed", phase="ack" if is_ack else "journal",
+                error=reason, **(vars(ack) if is_ack else {}),
             )
             try:
                 await self._ack_compact_step(self._backend)
             finally:
                 try:
-                    await self._disconnect_backend()
+                    if direct_claude:
+                        await retire_claude_candidate()
+                    else:
+                        await self._disconnect_backend()
                 except Exception:
-                    self._backend = None
+                    if not direct_claude:
+                        self._backend = None
+                    logger.warning("Compact rollback disconnect failed")
             self._cancel_checklist_reminder()
             self._turn_start = 0
-            self.status = AgentStatus.IDLE
+            self.status = pre_compact_status if direct_claude else AgentStatus.IDLE
             self.session_id = pre_compact_session_id
             self._last_context = dict(pre_compact_context)
-            self._request_too_large = True
+            if claude_result is not None:
+                # Even a rejected transaction can have a billable terminal.
+                charge_private_turn(claude_result)
+            if not direct_claude or reason == "ack_request_too_large":
+                self._request_too_large = True
             self._last_turn_ok = False
-            self._last_stop_reason = REQUEST_TOO_LARGE
+            self._last_stop_reason = REQUEST_TOO_LARGE if self._request_too_large else reason
             self._turns.publish_turn_finished()
             self._persist()
             await self._drain_persist()
-            return abort_oversized_compact(_REQUEST_TOO_LARGE_MESSAGE)
+            if self._request_too_large:
+                return abort_oversized_compact(_REQUEST_TOO_LARGE_MESSAGE)
+            # Once the ACK has started its finally block owns pending delivery.
+            return abort_compact(reason, flush_pending=self._compact_ack_event is None)
 
         async def recover() -> dict | None:
             nonlocal summary, recovered, scratch_id
@@ -5968,7 +6007,8 @@ class AgentSession:
             f"{tail}\n\n[END OF TAIL]\n"
             if tail else ""
         )
-        if recovered:
+        private_ack = recovered or direct_claude
+        if private_ack:
             # Keep the leading journal marker for get_compact_segment. The archive
             # may contain requests to act, including previous compact instructions.
             acknowledgement = (
@@ -5982,9 +6022,13 @@ class AgentSession:
             return abort_compact("compaction cancelled by stop", flush_pending=False)
         ack.stage = "permit"
         try:
+            if direct_claude:
+                # The draft client is gone, but its heartbeat would reconnect and
+                # replay a turn when it sees RUNNING without a persistent reader.
+                await self._disconnect_backend()
             permit = await self._compaction_permit()
         except asyncio.CancelledError:
-            if recovered:
+            if private_ack:
                 await rollback_recovery("ack_cancelled")
             raise
         except QuotaGateError as error:
@@ -6003,7 +6047,7 @@ class AgentSession:
                 "quota_error": error.envelope()["error"],
             }
         except Exception as error:
-            if recovered:
+            if private_ack:
                 return await rollback_recovery(_compact_ack_exception(error))
             raise
         if permit[2] != compact_stop_gen:
@@ -6020,17 +6064,43 @@ class AgentSession:
         ack_deferred = False
         ack_oversized = False
         ack_committed = False
+        cancelled_after_commit = False
         set_compact_ack = None
 
-        def log_ack() -> None:
-            self._log(
-                "user_message", acknowledgement,
-                provenance=MessageProvenance(
-                    origin="platform", senders=("Orchestra",), subtype="compact",
-                ),
-            )
+        ack_provenance = MessageProvenance(
+            origin="platform", senders=("Orchestra",), subtype="compact",
+        )
 
-        def publish_compact() -> None:
+        def log_ack() -> None:
+            self._log("user_message", acknowledgement, provenance=ack_provenance)
+
+        def persist_claude_ack(snapshot: dict) -> None:
+            # One transaction: a journal reader can never see just half the handoff.
+            with db._conn() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT session_id, status FROM sessions WHERE id=?", (snapshot["id"],),
+                ).fetchone()
+                if not row or row["status"] == "archived" or row["session_id"] != pre_compact_session_id:
+                    raise _CompactRecoveryRejected("ack_session_changed")
+                save_session(snapshot, _connection=connection)
+                add_log(snapshot["id"], datetime.now(timezone.utc), "user_message", acknowledgement,
+                        provenance=ack_provenance, _connection=connection)
+
+        def compact_history() -> list:
+            history = list(self.session_id_history)
+            if pre_compact_session_id:
+                history.append({
+                    "session_id": pre_compact_session_id,
+                    "runtime": self.backend_type,
+                    "model": self.model,
+                    "compacted_at": datetime.now(timezone.utc).isoformat(),
+                    "context_pct": before_pct,
+                })
+                history = history[-10:]
+            return history
+
+        def publish_compact(history=None) -> None:
             self._request_too_large = False
             self.last_summary = _bounded_summary(summary)
             self.history_import_source = None
@@ -6052,30 +6122,32 @@ class AgentSession:
             else:
                 _clear_persisted_prompt_state(self.id)
             self._discard_post_compact_rehydrate()
-            if pre_compact_session_id:
-                self.session_id_history.append({
-                    "session_id": pre_compact_session_id,
-                    "runtime": self.backend_type,
-                    "model": self.model,
-                    "compacted_at": datetime.now(timezone.utc).isoformat(),
-                    "context_pct": before_pct,
-                })
-                self.session_id_history = self.session_id_history[-10:]
-            self._persist()
+            self.session_id_history = compact_history() if history is None else history
+            if not direct_claude:
+                self._persist()
 
+        # Only the disposable Claude turn needs a staged accounting snapshot.
+        target = self
         try:
             async def start_ack_turn():
-                nonlocal set_compact_ack
-                if recovered:
+                nonlocal set_compact_ack, claude_candidate
+                if private_ack:
                     ack.stage = "authorize"
                     authorize_recovery()
                 admit_execution(self, kind="substep")  # bounded substep of already-reserved compaction
                 self._start_turn_state(compact_ack=True, owner_initiated=(
                     self.backend_type == "antigravity" and provenance is not None
                     and provenance.origin == "user"))
-                if recovered:
+                if private_ack:
                     ack.stage = "connect"
-                    backend = await self._ensure_backend(force_fresh=True, compact_guard=authorize_recovery)
+                    if direct_claude:
+                        # No persistent reader, role, skills refresh or automatic continuation.
+                        backend = self._make_backend(force_fresh=True, validation_profile=True)
+                        backend.system_prompt = _RECOVERY_ACK_INSTRUCTION
+                        self._backend = claude_candidate = backend
+                        await backend.connect()
+                    else:
+                        backend = await self._ensure_backend(force_fresh=True, compact_guard=authorize_recovery)
                     authorize_recovery()
                     connected_id = getattr(backend, "session_id", None)
                     if connected_id and connected_id == pre_compact_session_id:
@@ -6093,7 +6165,7 @@ class AgentSession:
                     log_ack()
                 message = (InjectedMessage(acknowledgement, provenance, "")
                            if self.backend_type == "antigravity" else acknowledgement)
-                if recovered:
+                if private_ack:
                     ack.stage = "send"
                     await send_recovery(backend, message)
                     return backend
@@ -6105,11 +6177,13 @@ class AgentSession:
                     self._listen_task.add_done_callback(self._on_task_done)
 
             ack_timeout = self._compact_ack_timeout()
-            if recovered:
+            if private_ack:
                 async with asyncio.timeout(ack_timeout):
                     candidate = await self._run_compaction_start(permit, start_ack_turn)
                     ack.stage = "stream"
-                    _, event = await self._read_compact_recovery(candidate, compact_stop_gen, ack=ack)
+                    reply, event = await self._read_compact_recovery(candidate, compact_stop_gen, ack=ack)
+                    if direct_claude:
+                        claude_result = event
                     ack.stage = "verify"
                     native_id = event.metadata.get("session_id")
                     failure = ack.terminal_failure(event, pre_compact_session_id, scratch_id)
@@ -6117,27 +6191,60 @@ class AgentSession:
                         failure = "ack_turn_changed"
                     if not failure and candidate is not self._backend:
                         failure = "ack_backend_changed"
+                    if direct_claude and not failure:
+                        if event.metadata.get("validation_tool_denied"):
+                            failure = "ack_tool_activity"
+                        elif (event.metadata.get("validation_id_mismatch") or native_id != native_id.strip()
+                              or getattr(candidate, "session_id", None) != native_id):
+                            failure = "ack_session_id_mismatch"
+                        elif any(item.get("session_id") == native_id for item in self.session_id_history):
+                            failure = "ack_same_session_id"
+                        elif not re.fullmatch(r"ack[.!]?", reply.strip(), re.IGNORECASE):
+                            failure = "ack_bad_reply"
                     if failure:
-                        charge_private_turn(event)
-                        return await rollback_recovery(failure)
+                        if recovered:
+                            charge_private_turn(event)
+                            return await rollback_recovery(failure)
+                        ack_oversized = is_request_too_large(event)
+                        raise _CompactRecoveryRejected(failure)
                     authorize_recovery()
+                    if direct_claude:
+                        # Retire the restricted transport before adopting its ID.
+                        # The next real turn resumes with the normal role and MCP.
+                        ack.stage = "disconnect"
+                        await retire_claude_candidate()
+                        authorize_recovery()
+                        if self._turn_gen != self._compact_ack_gen or self._backend is not None:
+                            raise _CompactRecoveryRejected("ack_turn_changed")
                     ack.stage = "settle"
                     if set_compact_ack is not None:
                         set_compact_ack(False)
                     if self.backend_type == "hub":
                         candidate.compact_recovery_phase = ""
-                    self._handle_event(event)
-                    if not ack_event.is_set():
-                        raise _CompactRecoveryRejected("ack_not_settled")
-                    if self.session_id != native_id:
+                    if direct_claude:
+                        # Keep the live ID, history and cost baseline untouched until commit.
+                        # A normal turn end would auto-report and replay the mailbox.
+                        from copy import copy
+                        target = copy(self)
+                        target._last_context = dict(pre_compact_context)
+                        target._cost = CostTracker(target)
+                        target._last_turn_api_calls = max(1, int(event.metadata.get("num_turns") or 1))
+                        target._cost.apply_turn_result(event.metadata, event.usage)
+                        target._cost.update_context_from_turn(event.metadata, event.usage)
+                    else:
+                        self._handle_event(event)
+                        if not ack_event.is_set():
+                            raise _CompactRecoveryRejected("ack_not_settled")
+                    if target.session_id != native_id:
                         raise _CompactRecoveryRejected("ack_session_id_mismatch")
                     ack.stage = "commit"
-                    compact_cost += self._turn_cost
+                    if recovered:
+                        compact_cost += self._turn_cost
             else:
                 await self._run_compaction_start(permit, start_ack_turn)
 
             try:
-                if not recovered:
+                if not private_ack:
                     await asyncio.wait_for(ack_event.wait(), timeout=ack_timeout)
             except asyncio.TimeoutError:
                 self._log("error", f"compact ack turn did not complete ({ack_timeout:.0f}s)")
@@ -6150,10 +6257,10 @@ class AgentSession:
                 self._persist()
                 self._turns.publish_turn_finished()
                 return {"ok": False, "error": "ack turn did not complete", "before_pct": before_pct}
-            ack_oversized = not self._last_turn_ok and self._last_stop_reason == REQUEST_TOO_LARGE
-            shadow_ack = (self._last_turn_ok is True and not self._manually_interrupted
+            ack_oversized = not target._last_turn_ok and target._last_stop_reason == REQUEST_TOO_LARGE
+            shadow_ack = (target._last_turn_ok is True and not self._manually_interrupted
                           and self._turn_gen == self._compact_ack_gen
-                          and self._last_stop_reason != REQUEST_TOO_LARGE)
+                          and target._last_stop_reason != REQUEST_TOO_LARGE)
             if ack_oversized or (self.backend_type in {"antigravity", "hub"} and not self._last_turn_ok):
                 try:
                     await self._disconnect_backend()
@@ -6187,15 +6294,56 @@ class AgentSession:
                 max_tokens = self._last_context.get("max_tokens", 0)
                 after_pct = self._last_context.get("percentage", 0) if context_known else None
             else:
-                ack_calls = max(1, getattr(self, "_last_turn_api_calls", 1))
-                post_tokens = max(0, self._context_token_total() - tokens_before_ack) // ack_calls
-                max_tokens = self._last_context.get("max_tokens", 0) or max_tokens
+                ack_calls = max(1, getattr(target, "_last_turn_api_calls", 1))
+                post_tokens = max(0, target._context_token_total() - tokens_before_ack) // ack_calls
+                max_tokens = target._last_context.get("max_tokens", 0) or max_tokens
                 after_pct = round(post_tokens * 100 / max_tokens) if max_tokens else 0
-                self._last_context.update(
+                target._last_context.update(
                     percentage=after_pct if post_tokens else 0,
                     total_tokens=post_tokens,
                     known=bool(post_tokens and max_tokens),
                 )
+            if direct_claude:
+                async with self._lifecycle_lock:
+                    from app.bg_jobs import bg_manager
+
+                    await asyncio.shield(self._drain_persist())
+                    authorize_recovery()
+                    if self._turn_gen != self._compact_ack_gen or self._backend is not None:
+                        raise _CompactRecoveryRejected("ack_turn_changed")
+                    history = compact_history()
+                    # Mirror finish_turn_status in the atomic snapshot. A waiting
+                    # worker still needs its background job's completion wake.
+                    if bg_manager and bg_manager.has_active_jobs(self.id):
+                        target.status = AgentStatus.WAITING
+                    else:
+                        target.status = AgentStatus.IDLE
+                        target.progress_pct = 0
+                        target.progress_status = ""
+                    snapshot = target._to_db_dict()
+                    snapshot.update(last_summary=_bounded_summary(summary), history_import_source=None,
+                                    session_id_history=json.dumps(history))
+                    commit = asyncio.create_task(db.run_write(persist_claude_ack, snapshot))
+                    try:
+                        await asyncio.shield(commit)
+                    except asyncio.CancelledError:
+                        # Once SQLite has the transaction, finish the corresponding
+                        # in-memory transition before propagating cancellation.
+                        cancelled_after_commit = True
+                        await commit
+                    ack_committed = True
+                    self._cost.apply_turn_result(event.metadata, event.usage)
+                    compact_cost += self._turn_cost
+                    self._last_context = target._last_context
+                    self._last_turn_api_calls = target._last_turn_api_calls
+                    publish_compact(history)
+                    self._cancel_checklist_reminder()
+                    self._turn_start = 0
+                    self.status = target.status
+                    self.progress_pct = target.progress_pct
+                    self.progress_status = target.progress_status
+                    self._turns.publish_turn_finished()
+                    ack_event.set()
             self._cancel_precompact_timer("compact_complete")
             if recovered:
                 # The preamble starts a new journal segment. Publish only after a
@@ -6216,7 +6364,7 @@ class AgentSession:
                 if release_fn is not None:
                     await release_fn(pre_compact_session_id)
         except asyncio.CancelledError:
-            if recovered and not ack_committed:
+            if private_ack and not ack_committed:
                 await rollback_recovery("ack_cancelled")
             raise
         except QuotaGateError as error:
@@ -6225,6 +6373,15 @@ class AgentSession:
                     await rollback_recovery("ack_quota")
                 raise
             ack_deferred = True
+            if direct_claude:
+                try:
+                    await retire_claude_candidate()
+                except Exception:
+                    logger.warning("Deferred compact acknowledgement disconnect failed")
+                self._cancel_checklist_reminder()
+                self._turn_start = 0
+                self.status = pre_compact_status
+                self._turns.publish_turn_finished()
             self.last_summary = _bounded_summary(summary)
             self._persist()
             await self._drain_persist()
@@ -6237,7 +6394,7 @@ class AgentSession:
                 "quota_error": error.envelope()["error"],
             }
         except Exception as error:
-            if not recovered:
+            if not private_ack:
                 raise
             if not ack_committed:
                 return await rollback_recovery(_compact_ack_exception(error))
@@ -6251,7 +6408,7 @@ class AgentSession:
                 self._spawn_bg(self._flush_pending())
             self._wake_durable_message_deliveries()
 
-        if not recovered:
+        if not private_ack:
             publish_compact()
             await self._drain_persist()
         if LOG_COMPACT_SUMMARY:
@@ -6299,6 +6456,8 @@ class AgentSession:
                     )
             except Exception:
                 logger.warning("compact shadow: schedule_failed")
+        if cancelled_after_commit:
+            raise asyncio.CancelledError
         return {
             "ok": True, "before_pct": before_pct, "after_pct": after_pct,
             "pre_tokens": pre_tokens, "post_tokens": post_tokens,

@@ -1317,6 +1317,7 @@ def add_log(
     tool_raw_input=None,
     invocation_id: str | None = None,
     invocation_seq: int | None = None,
+    _connection: sqlite3.Connection | None = None,
 ) -> int:
     """ИНВАРИАНТ: строки logs неизменяемы — только этот INSERT и оптовый DELETE по
     возрасту в cleanup_old_logs. Ни одного UPDATE. На этом стоит зеркало журнала в
@@ -1342,7 +1343,7 @@ def add_log(
     insert_verb = "INSERT OR IGNORE" if is_runtime_event else "INSERT"
 
     def _insert_log() -> int:
-        with _conn() as c:
+        with (nullcontext(_connection) if _connection is not None else _conn()) as c:
             cur = c.execute(
                 f"""{insert_verb} INTO logs (
                        session_id, ts, type, content, event_id,
@@ -1371,7 +1372,8 @@ def add_log(
                 )
             return int(cur.lastrowid)
 
-    return _run_sqlite_write_with_lock_retry(_insert_log)
+    # A borrower must leave both commit and retry to the enclosing transaction.
+    return _insert_log() if _connection is not None else _run_sqlite_write_with_lock_retry(_insert_log)
 
 
 def dashboard_voice_enqueue(
