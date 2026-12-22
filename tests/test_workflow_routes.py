@@ -259,6 +259,12 @@ async def test_hubopus_workflow_child_with_or_without_studio_grant(site, model, 
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")
     monkeypatch.setattr(manager, "create_session", site.fake_create)
     response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
+    if not granted:
+        assert response.status_code == 403, response.text
+        assert "designated studio project" in response.text
+        assert site.created == []
+        assert runs.workers(site.run_id) == {}
+        return
     assert response.status_code == 201, response.text
     assert site.created[0]["model"] == "hub-claude-opus-5-6"
     assert site.created[0]["disabled_tools"] == ["workflow_run"]
@@ -268,11 +274,19 @@ async def test_hubopus_workflow_child_with_or_without_studio_grant(site, model, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("site,direct,reason", [
     ("ordinary", "claude", "designated studio project"),
+    ("ordinary", "codex", "designated studio project"),
     ("studio-alpha", "codex", "direct Claude relay"),
     ("studio-alpha", "claude", None),
 ], indirect=["site"])
-@pytest.mark.parametrize("model", ["hubsonnet", "hub-claude-sonnet-5-6"])
-async def test_hubsonnet_requires_studio_scope_and_direct_relay(site, direct, reason, model, monkeypatch):
+@pytest.mark.parametrize("model,canonical", [
+    ("hubsonnet", "hub-claude-sonnet-5-6"),
+    ("hub-claude-sonnet-5-6", "hub-claude-sonnet-5-6"),
+    ("hubopus", "hub-claude-opus-5-6"),
+    ("hub-claude-opus-5-6", "hub-claude-opus-5-6"),
+])
+async def test_hub_claude_requires_studio_scope_and_direct_relay(
+    site, direct, reason, model, canonical, monkeypatch,
+):
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", direct)
     await site.launch()
     monkeypatch.setattr(manager, "create_session", site.fake_create)
@@ -280,10 +294,11 @@ async def test_hubsonnet_requires_studio_scope_and_direct_relay(site, direct, re
     if reason:
         assert response.status_code == 403, response.text
         assert reason in response.text and not site.created
+        assert runs.workers(site.run_id) == {}
     else:
         assert response.status_code == 201, response.text
-        assert site.created[0]["model"] == "hub-claude-sonnet-5-6"
-        assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-sonnet-5-6"
+        assert site.created[0]["model"] == canonical
+        assert runs.workers(site.run_id)["probe"]["model"] == canonical
 
 
 @pytest.mark.asyncio
@@ -295,7 +310,7 @@ async def test_pinned_scope_and_manual_model_refusals(site, tmp_path, monkeypatc
     accounts = tmp_path / "accounts.json"
     accounts.write_text(json.dumps({"accounts": {}, "scope_policies": {site.scope: {"deny_hub": True}}}))
     monkeypatch.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(accounts))
-    for model in ["hubastra", "hubopus", "hubopus55", "hub-claude-opus-5-5"]:
+    for model in ["hubastra", "hubopus", "hubopus55", "hub-claude-opus-5-5", "hubsonnet", "hubsonnet55"]:
         response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
         assert response.status_code == 403 and "denies Relay Hub" in response.text, (model, response.text)
 
@@ -397,7 +412,11 @@ def test_skill_strict_triggers():
 
 
 @pytest.mark.asyncio
-async def test_studio_grant_applies_to_project_with_nested_repo(site, tmp_path, monkeypatch):
+@pytest.mark.parametrize("model,canonical", [
+    ("hubsonnet", "hub-claude-sonnet-5-6"),
+    ("hubopus", "hub-claude-opus-5-6"),
+])
+async def test_studio_grant_applies_to_project_with_nested_repo(site, tmp_path, monkeypatch, model, canonical):
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     config = tmp_path / "hub-projects.json"
     monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(config))
@@ -407,9 +426,9 @@ async def test_studio_grant_applies_to_project_with_nested_repo(site, tmp_path, 
     await site.launch()
     monkeypatch.setattr(manager, "create_session", site.fake_create)
     response = await site.client.post("/api/sessions", headers=site.grant,
-                                      json=child(site, model="hubsonnet", repo_path=str(repo)))
+                                      json=child(site, model=model, repo_path=str(repo)))
     assert response.status_code == 201, response.text
-    assert site.created[0]["model"] == "hub-claude-sonnet-5-6"
+    assert site.created[0]["model"] == canonical
 
 
 @pytest.mark.asyncio

@@ -81,7 +81,7 @@ def test_context_windows_follow_the_owner_decision():
     assert models.get_model_spec("antigravity/gemini-3.6-flash-low").context_length == 128_000
 
 
-def test_hub_opus_is_admitted_and_haiku_stays_closed(tmp_path, monkeypatch):
+def test_hub_claude_requires_studio_and_haiku_stays_closed(tmp_path, monkeypatch):
     studio = str(tmp_path / "sample-studio")
     other = str(tmp_path / "other")
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "sample-studio")
@@ -89,13 +89,10 @@ def test_hub_opus_is_admitted_and_haiku_stays_closed(tmp_path, monkeypatch):
 
     assert models.resolve_model("hubopus") == "hub-claude-opus-5-6"
     assert models.resolve_model("hubopus55") == "hub-claude-opus-5-5"
-    models.ensure_hub_worker_allowed("hubopus", scope=studio)
-    models.ensure_hub_worker_allowed("hubopus55", scope=studio)
-    models.ensure_hub_worker_allowed("hubopus", scope=other)
-    models.ensure_hub_worker_allowed("hubopus55", scope=other)
-    models.ensure_hub_worker_allowed("hubsonnet", scope=studio)
-    with pytest.raises(ValueError, match="designated studio"):
-        models.ensure_hub_worker_allowed("hubsonnet", scope=other)
+    for route in ("hubopus", "hubopus55", "hubsonnet", "hubsonnet55"):
+        models.ensure_hub_worker_allowed(route, scope=studio)
+        with pytest.raises(ValueError, match="designated studio"):
+            models.ensure_hub_worker_allowed(route, scope=other)
     with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE) as denied:
         models.ensure_hub_worker_allowed("hub-claude-haiku-5-5", scope=studio)
     assert "hubopus" in str(denied.value)
@@ -110,4 +107,4 @@ def test_hub_opus_is_admitted_and_haiku_stays_closed(tmp_path, monkeypatch):
 
     monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS")
     with pytest.raises(ValueError, match="direct Claude relay"):
-        models.ensure_hub_worker_allowed("hubopus", scope=other)
+        models.ensure_hub_worker_allowed("hubopus", scope=studio)

@@ -94,19 +94,27 @@ def test_our_local_claude_55_is_admitted_outside_studio(catalog,mid):
     models.ensure_spawn_allowed(mid,scope="/home/exampleuser/projects/seedon",role="worker")
     assert models.get_model_flags(mid)["agents"]
 
-@pytest.mark.parametrize("model",["hubopus","hubsonnet","hub-claude-opus-5-5","hub-claude-sonnet-5-5",
-    "claude-opus-5-5[1m]","claude-sonnet-5-5[1m]","antigravity/claude-opus-4-6-thinking",
-    "antigravity/claude-sonnet-4-6","antigravity/claude-opus-5-5-unreviewed"])
-def test_claude_project_admission(model, monkeypatch):
+@pytest.mark.parametrize("model", [
+    "hubopus", "hubsonnet", "hubopus55", "hubsonnet55",
+    "hub-claude-opus-5-6", "hub-claude-sonnet-5-6",
+    "hub-claude-opus-5-5", "hub-claude-sonnet-5-5",
+])
+def test_hub_claude_project_admission(model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
-    if model in {"hubopus", "hubsonnet"}:
-        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
-    if model in {"hubsonnet", "hub-claude-sonnet-5-5"}:
-        with pytest.raises(ValueError, match="designated studio project"):
-            models.ensure_project_model_allowed(model, "/home/exampleuser/projects/seedon")
-    else:
-        models.ensure_project_model_allowed(model, "/home/exampleuser/projects/seedon")
-    models.ensure_project_model_allowed(model,"/home/exampleuser/projects/studio-alpha")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+    with pytest.raises(ValueError, match="designated studio project"):
+        models.ensure_project_model_allowed(model, "/projects/ordinary")
+    models.ensure_project_model_allowed(model, "/projects/studio-alpha")
+
+
+@pytest.mark.parametrize("model", [
+    "claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]", "antigravity/claude-opus-4-6-thinking",
+    "antigravity/claude-sonnet-4-6", "antigravity/claude-opus-5-5-unreviewed",
+])
+def test_local_claude_project_admission(model, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    models.ensure_project_model_allowed(model, "/projects/ordinary")
+    models.ensure_project_model_allowed(model, "/projects/studio-alpha")
 
 @pytest.mark.parametrize("subtype",["dreaming","scheduler","limit_wake","rate_limit_retry","server_error_retry"])
 def test_new_agent_flag_does_not_admit_automatic_retries_or_unclassified_wakes(catalog,subtype):

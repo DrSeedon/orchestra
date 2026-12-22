@@ -52,7 +52,8 @@ async def test_mcp_switches_studio_sub_orchestrator_to_direct_claude56(boundary,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias,canonical", [("hubopus", OPUS56), ("hubsonnet", SONNET56)])
-async def test_studio_sub_orchestrator_can_call_change_worker_model(boundary, monkeypatch, alias, canonical):
+@pytest.mark.parametrize("boundary,status", [(STUDIO, 200), ("ordinary-projects", 409)], indirect=["boundary"])
+async def test_sub_orchestrator_model_change_respects_studio_scope(boundary, monkeypatch, alias, canonical, status):
     sub = await boundary.manager.create_session(
         "sub", boundary.scope, boundary.scope, BASE_MODEL,
         role="sub-orchestrator", parent_name=mcp_stdio.WORKER_NAME,
@@ -70,6 +71,14 @@ async def test_studio_sub_orchestrator_can_call_change_worker_model(boundary, mo
         "orchestra_tool_call",
         {"tool": "change_worker_model", "arguments": {"name": child.name, "model": alias}},
     )
+
+    [(method, path, actual_status, result)] = boundary.calls
+    assert (method, path, actual_status) == ("POST", f"/api/sessions/{child.name}/change-model", status)
+    if status == 409:
+        assert reply.isError
+        assert f"{canonical} requires a designated studio project" in result["error"]
+        assert child.model == db.get_session(child.id)["model"] == BASE_MODEL
+        return
 
     assert not reply.isError, reply.structuredContent
     assert f"→ {canonical}" in reply.structuredContent["result"]
@@ -117,10 +126,9 @@ async def test_old_claude55_row_hydrates_without_changing_model(
 ):
     db.init_db()
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", direct)
-    if model == SONNET55:
-        monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", STUDIO)
-        tmp_path = tmp_path / STUDIO
-        tmp_path.mkdir()
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", STUDIO)
+    tmp_path = tmp_path / STUDIO
+    tmp_path.mkdir()
     with db._conn() as conn:
         conn.execute(
             "INSERT INTO sessions(id,name,scope,cwd,model,backend_type,session_id,created_at,effort,"

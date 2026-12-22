@@ -476,6 +476,7 @@ async def test_antigravity_direct_pool_and_spawn_do_not_require_t3(monkeypatch):
 @pytest.mark.parametrize("alias,model_id,provider", [
     ("hubneon", "hub-gemini-4-neon", "antigravity"),
     ("hubopus", "hub-claude-opus-5-6", "claude"),
+    ("hubsonnet", "hub-claude-sonnet-5-6", "claude"),
     ("hubsol", "hub-gpt-6.2-sol", "codex"),
 ])
 async def test_orchestrator_hub_model_requires_direct_relay_enabled(
@@ -486,9 +487,6 @@ async def test_orchestrator_hub_model_requires_direct_relay_enabled(
     db.init_db()
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "t3-vps"))
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", tmp_path.name)
-    monkeypatch.setattr(models, "is_provider_disabled", lambda *_: False)
-    monkeypatch.setattr(models, "get_model_flags", lambda *_: {"agents": True, "dashboard": True})
-    monkeypatch.setattr("app.hub_pool.require_hub_capacity", AsyncMock())
     monkeypatch.setattr(AgentSession, "start", AsyncMock())
     monkeypatch.setattr(mm, "get_active_pipeline", lambda *a, **k: "default")
     monkeypatch.setattr(mm.SessionManager, "_role_is_orchestrator", lambda *a, **k: True)
@@ -537,6 +535,20 @@ async def test_orchestrator_hub_model_requires_direct_relay_enabled(
     monkeypatch.setattr(orch, "_persist", lambda: None)
     allowed = await orch.change_model(model_id)
     assert allowed["ok"] is True
+
+    if model_id in models.HUB_CLAUDE56_MODELS:
+        monkeypatch.delenv("ORCHESTRA_STUDIO_PATH_TOKENS")
+        with pytest.raises(ValueError, match="designated studio project"):
+            await mgr.create_session(
+                name="ordinary-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
+                model=alias, is_orchestrator=True, role="orchestrator",
+                model_policy_override_reason="Owner approved specialist review",
+            )
+        orch._change_model_locked.reset_mock()
+        refused = await orch.change_model(model_id, model_reason="Council specialist review")
+        assert refused["ok"] is False
+        assert "designated studio project" in refused["error"]
+        orch._change_model_locked.assert_not_awaited()
 
     # Forbidden hub models remain refused for orchestrators even when all direct providers are enabled.
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")

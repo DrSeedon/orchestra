@@ -18,6 +18,7 @@ def _stable_worker_quota():
 @pytest.fixture
 def claude_relay(tmp_path, monkeypatch):
     root = tmp_path / "relay"
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", tmp_path.name)
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     monkeypatch.setenv("T3_VPS_ROOT", str(root))
     monkeypatch.setenv("ORCHESTRA_CAPTURE_THINKING", "0")
@@ -58,7 +59,10 @@ def test_hub_opus56_cannot_fall_back_to_local_claude_or_t3(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_legacy_relay_opus55_retains_saved_max(tmp_path, claude_relay):
+@pytest.mark.parametrize("studio", [False, True])
+async def test_legacy_relay_opus55_retains_saved_max(tmp_path, claude_relay, studio, monkeypatch):
+    if not studio:
+        monkeypatch.delenv("ORCHESTRA_STUDIO_PATH_TOKENS")
     session = AgentSession(
         id="persisted", name="worker", scope=str(tmp_path), cwd=str(tmp_path),
         model="hub-claude-opus-5-5", backend_type="claude", session_id="saved-thread",
@@ -68,8 +72,18 @@ async def test_legacy_relay_opus55_retains_saved_max(tmp_path, claude_relay):
     restored = SessionManager().get_by_name(session.name, session.scope)
     assert not await restored._apply_manifest_effort()
 
-    options = restored._make_backend()._make_client().options
-    assert (options.model, options.effort, options.resume) == ("claude-opus-5-5", "max", "saved-thread")
+    if studio:
+        await restored.preflight_delivery_admission()
+        options = restored._make_backend()._make_client().options
+        assert (options.model, options.effort, options.resume) == ("claude-opus-5-5", "max", "saved-thread")
+    else:
+        with pytest.raises(ValueError, match="designated studio project"):
+            await restored.preflight_delivery_admission()
+    row = db.get_session(session.id)
+    assert (row["model"], row["effort"], row["session_id"]) == (
+        "hub-claude-opus-5-5", "max", "saved-thread",
+    )
+    assert row["effort_pinned"]
 
 
 @pytest.mark.asyncio

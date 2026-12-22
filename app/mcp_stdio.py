@@ -130,9 +130,8 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 _COMPACT_TOOL_DESCRIPTIONS = {
     "spawn_worker": (
         "Spawn worktree worker with task_id OR auto_task_title and owned_dirs array. Reuse delivery_id on retry. "
-        "The default pipeline uses high for all Hub aliases. Hub Opus 5.6 (hubopus, hubopus5.6) "
-        "accepts explicit xhigh/max in any project. "
-        "Hub Sonnet requires a designated studio. Both require Direct Relay and respect deny_hub. "
+        "Default pipeline Hub effort is high. Hub Opus and Sonnet require a designated studio and "
+        "Direct Relay, and respect deny_hub. Hub Opus 5.6 (hubopus, hubopus5.6) accepts explicit xhigh/max. "
         "hubneon accepts xhigh, hubastra max or persistent with acceptance_command."
     ),
     "send_message": "Wake agent. Reuse UUID delivery_id on retry. Quota queues. Steer via kind=blocked|out_of_scope|false_premise|urgent|interrupt.",
@@ -1765,9 +1764,9 @@ async def spawn_worker(name: str, task: str, repo_path: str,
     auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
     as exact names and mcp_servers as a JSON object. Empty base_branch uses pipeline policy.
     Retry ambiguous calls with the same delivery_id and inputs. Quota gates precede allocation.
-    Omit effort to follow the pipeline (high for all Hub aliases in the default pipeline). Hub Opus 5.6 (hubopus,
-    hubopus5.6) accepts explicit xhigh or max in any project. Hub Sonnet (hubsonnet)
-    requires a designated studio project. Both require Direct Relay and respect deny_hub.
+    Omit effort to follow the pipeline (high for all Hub aliases in the default pipeline).
+    Hub Opus (hubopus, hubopus5.6) and Hub Sonnet (hubsonnet) require a designated studio
+    project and Direct Relay, and respect deny_hub. Hub Opus 5.6 accepts explicit xhigh or max.
     Choose xhigh for hubneon, max for hubastra, or persistent for hubastra workers only with acceptance_command,
     active Pro weekly usage <70%, one globally, persistent_deadline_seconds 600..21600 (default 7200).
     """
@@ -3135,10 +3134,10 @@ async def change_worker_model(name: str, model: str, model_reason: str = "", cle
     bounded recent dialogue (chat_history_v1). Explicitly pass clean_handoff=True for
     a fresh task-only handoff with git state and failure evidence (clean_handoff_v1).
     A refused transfer returns an error. Refused while the worker is
-    running or compacting. The default pipeline uses high for all Hub aliases. Only Hub Opus 5.6 (hubopus,
-    hubopus5.6) accepts explicit effort xhigh or max on change, in any project.
-    Hub Sonnet (hubsonnet) requires a designated studio project. Both require Direct Relay
-    and respect deny_hub. Hub Codex admits only hubsol and hubastra. Hub Gemini workers
+    running or compacting. The default pipeline uses high for all Hub aliases.
+    Hub Opus (hubopus, hubopus5.6) and Hub Sonnet (hubsonnet) require a designated studio
+    project and Direct Relay, and respect deny_hub. Only Hub Opus 5.6 accepts explicit xhigh
+    or max on change. Hub Codex admits only hubsol and hubastra. Hub Gemini workers
     use hubneon or hubhelium. Protected local luna retains its reason requirement.
     Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
     from app.models import HUB_SOL_ONLY_RULE, preflight_mcp_worker_model, resolve_model

@@ -1558,9 +1558,10 @@ def set_model_flags(
 
 
 _HUB_CLAUDE_HINT = (
-    "Use model='hubopus' (high effort) for specialist tasks in any project, subject to "
-    "deny_hub, Direct Relay availability and quotas. Keep routine work on ordinary routes. "
-    "Reserve model='hubsonnet' (high) for designated studios. "
+    "Both model='hubopus' (high effort) and model='hubsonnet' (high) require a designated studio "
+    "project. Direct owner orders and Triplet/Quartet councils "
+    "cannot override studio scope, deny_hub, Direct Relay or quota checks. "
+    "Reserve Hub Opus for specialist tasks. Keep routine work on ordinary routes. "
 )
 
 
@@ -1593,7 +1594,7 @@ HUB_SOL_MODEL = "hub-gpt-6.2-sol"
 HUB_NEON_MODEL = "hub-gemini-4-neon"
 HUB_NEON_XHIGH = "gemini-4-neon-xhigh"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
-_STUDIO_HUB_MODELS = frozenset({HUB_SONNET55_MODEL, HUB_SONNET56_MODEL})
+_STUDIO_HUB_MODELS = HUB_OPUS_MODELS | {HUB_SONNET55_MODEL, HUB_SONNET56_MODEL}
 HUB_ASTRA_MODEL = "hub-gpt-6.3-astra"
 HUB_ASTRA62_MODEL = "hub-gpt-6.2-astra"
 HUB_ASTRA63_MODEL = HUB_ASTRA_MODEL

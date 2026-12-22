@@ -80,7 +80,7 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
 ])
 def test_allowed_hub_models_pass_existing_config_and_catalog_gates(admission, model_request, context, monkeypatch):
     model = models.resolve_model(model_request)
-    if model in {models.HUB_SONNET55_MODEL, models.HUB_SONNET56_MODEL}:
+    if model in {*models.HUB_CLAUDE56_MODELS, models.HUB_OPUS55_MODEL, models.HUB_SONNET55_MODEL}:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_spawn_allowed(model, **context)
         monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")

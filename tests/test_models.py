@@ -34,7 +34,7 @@ def test_hub_alternative_hint_is_available_for_native_subscription_routes(model,
     for route in ("hubopus' (high effort)", "hubsonnet' (high)", "model='hubneon'",
                   "model='hubhelium'", "model='hubsol'", "model='hubastra'"):
         assert route in hint
-    assert all(term in hint for term in ("specialist", "any project", "deny_hub", "Direct Relay", "quota"))
+    assert all(term in hint for term in ("specialist", "designated studio", "deny_hub", "Direct Relay", "quota"))
     assert all(route not in hint for route in ("hubluna", "hubargon", "hubcarbon", "hubhaiku"))
 
 
@@ -345,21 +345,27 @@ def test_studio_file_requires_exact_project_and_boolean_and_reloads(flag, tmp_pa
     assert not models.is_studio_scope(scope)
 
 
-@pytest.mark.parametrize("route", ["hub", "hubsonnet", "HUB-CLAUDE-SONNET-5-5"])
-def test_studio_admission_checks_aliases_and_worker_recovery(monkeypatch, route):
+@pytest.mark.parametrize("route,legacy", [
+    ("hub", "hub-claude-sonnet-5-5"),
+    ("hubsonnet", "hub-claude-sonnet-5-5"),
+    ("HUB-CLAUDE-SONNET-5-5", "hub-claude-sonnet-5-5"),
+    ("hubopus", "hub-claude-opus-5-5"),
+    ("HUB-CLAUDE-OPUS-5-5", "hub-claude-opus-5-5"),
+])
+def test_studio_admission_checks_aliases_and_worker_recovery(monkeypatch, route, legacy):
     from app import models, backend_hub
 
     scope = "/studio-alpha"
-    backend = backend_hub.HubBackend(models.HUB_SONNET55_MODEL, scope, scope=scope)
+    backend = backend_hub.HubBackend(legacy, scope, scope=scope)
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     models.ensure_hub_worker_allowed(route, scope=scope)
     backend._ensure_model_allowed()
-    _enable_stale_flags(models.HUB_SONNET55_MODEL)
+    _enable_stale_flags(legacy)
     with pytest.raises(ValueError, match="hidden"):
-        models.ensure_dashboard_visible(models.HUB_SONNET55_MODEL, scope=scope)
+        models.ensure_dashboard_visible(legacy, scope=scope)
     with pytest.raises(ValueError, match="disabled for agents"):
-        models.ensure_spawn_allowed(models.HUB_SONNET55_MODEL, scope=scope)
+        models.ensure_spawn_allowed(legacy, scope=scope)
     monkeypatch.delenv("ORCHESTRA_STUDIO_PATH_TOKENS")
     with pytest.raises(ValueError, match="designated studio project"):
         models.ensure_hub_worker_allowed(route, scope=scope)

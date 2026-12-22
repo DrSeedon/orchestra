@@ -22,12 +22,14 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhelium` | High. Default fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` | Admitted Hub Grok worker (owner decision, 2026-12-04). |
-| `hubopus` | Opus 5.6 via Direct Relay, `high` by default. Reserve for 3D and model work, UI/UX, complex architecture, hard bugs and councils. |
-| `hubopus55` | Opus 5.5 legacy fallback at `high` for existing sessions only. Use `hubopus` for new Opus appointments. |
+| `hubopus` | Opus 5.6 via Direct Relay, `high` by default. Reserve for 3D and model work, UI/UX, complex architecture, hard bugs and councils in designated studio projects only. |
+| `hubopus55` | Opus 5.5 legacy fallback at `high` for existing studio sessions only. Use `hubopus` for new Opus appointments. |
 | `hubsonnet` | Sonnet 5.6 via Direct Relay, `high`. Designated studio projects only. |
 
-Hub Opus is eligible in any project when Direct Relay, `deny_hub` and quota gates
-admit it. Each Opus worker runs in a single thread without subagents or nested
+Hub Opus and Sonnet 5.5 and 5.6 require a designated studio project.
+Direct owner orders and Triplet/Quartet councils cannot override studio scope,
+Direct Relay, `deny_hub` or quota checks.
+Each Opus worker runs in a single thread without subagents or nested
 workflows. Launch larger batches in waves of four or five. Count all active Opus
 workers toward the five-worker limit and use smaller waves as needed.
 
@@ -55,7 +57,7 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.6 via Direct Relay) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok`.
 - **No family duplication:** use at most one Gemini in any council, across all variants and routes.
-- Apply the same Hub Opus admission to councils. Report any blocker, including disabled Direct Relay, `deny_hub` or quota.
+- Run these councils only in designated studio projects. Report any blocker, including missing studio access, disabled Direct Relay, `deny_hub` or quota.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
   - **Mode C (3-round Red-Team council)** is the default whenever a Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Reassign reviewers as adversaries of the frozen hybrid. Each reports new evidenced defects or returns exactly `NO_NEW_DEFECTS_FOUND`. Stop after round three.
   - **Mode A (1 round, blind)** when asked for blind review or independent parallel coverage of different files, modules or areas.

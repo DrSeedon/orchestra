@@ -47,7 +47,7 @@ def _deny_external_call(*args, **kwargs):
 
 
 @pytest.fixture
-def boundary(tmp_path, monkeypatch, isolated_hub_env):
+def boundary(tmp_path, monkeypatch, isolated_hub_env, request):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -62,7 +62,7 @@ def boundary(tmp_path, monkeypatch, isolated_hub_env):
     monkeypatch.setattr(system, "_ALLOWED_ROOTS", [str(tmp_path)])
     monkeypatch.setattr(initial_deliveries, "ensure_delivery_runner", lambda delivery_id: None)
 
-    repo = tmp_path / STUDIO / "project"
+    repo = tmp_path / getattr(request, "param", STUDIO) / "project"
     repo.mkdir(parents=True)
     subprocess.run(["git", "init", "-qb", "main", str(repo)], check=True)
     subprocess.run(
@@ -130,22 +130,18 @@ async def _call_tool(boundary, operation, alias):
     return await mcp_stdio.change_worker_model("test-worker", alias, scope=boundary.scope)
 
 
-async def _seed_worker(boundary):
+async def _seed_worker(boundary, model=BASE_MODEL):
     return await boundary.manager.create_session(
-        "test-worker", boundary.scope, boundary.scope, BASE_MODEL,
+        "test-worker", boundary.scope, boundary.scope, model,
         role="worker", parent_name=mcp_stdio.WORKER_NAME,
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias,canonical,studio", [
-    *((alias, canonical, STUDIO) for alias, canonical in CLAUDE_MODELS),
-    (*OPUS, ""),
-])
+@pytest.mark.parametrize("alias,canonical", CLAUDE_MODELS)
 @pytest.mark.parametrize("direct", ["all", "claude"])
 @pytest.mark.parametrize("operation", ["spawn", "change"])
-async def test_mcp_calls_accept_canonical_model(boundary, alias, canonical, studio, direct, operation):
-    boundary.studio = studio
+async def test_mcp_calls_accept_canonical_model(boundary, alias, canonical, direct, operation):
     boundary.direct = direct
     if operation == "change":
         await _seed_worker(boundary)
@@ -176,7 +172,7 @@ async def test_mcp_calls_accept_canonical_model(boundary, alias, canonical, stud
 ])
 @pytest.mark.parametrize("alias,canonical,policy,message", [
     *((a, m, "relay-disabled", "direct Claude relay") for a, m in CLAUDE_MODELS),
-    *((a, m, "studio-revoked", "designated studio project") for a, m in SONNET_MODELS),
+    *((a, m, "studio-revoked", "designated studio project") for a, m in CLAUDE_MODELS),
     *((a, m, "agent-disabled", "disabled for agents") for a, m in CLAUDE_MODELS),
 ])
 async def test_server_refuses_mcp_call_after_dispatch(boundary, alias, canonical, operation, path, policy, message):

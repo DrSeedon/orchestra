@@ -45,7 +45,8 @@ def offline(isolated_hub_env, tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias,model,level,selector,direct", [
-    ("hubopus", "hub-claude-opus-5-6", "xhigh", "effort", True),
+    ("hubopus", "hub-claude-opus-5-6", level, "effort", True)
+    for level in ("xhigh", "max")
 ] + [
     (*pair, True) for pair in PAIRS
 ] + [
@@ -188,10 +189,10 @@ async def test_native_cli_cold_and_warm(tmp_path, monkeypatch, resume, capture):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias,model,level,selector", LEGACY_PAIRS)
-async def test_legacy_requires_fresh_capabilities_and_exact_selector(alias, model, level, selector):
+async def test_legacy_requires_fresh_capabilities_and_exact_selector(alias, model, level, selector, tmp_path):
     _, hub, state = setup()
     assert models.resolve_model(alias) == model
-    backend = HubBackend(model, ".", effort=level)
+    backend = HubBackend(model, str(tmp_path), scope=str(tmp_path), effort=level)
     with pytest.raises(ValueError, match="unsupported"):
         HubBackend(model, ".", effort="unsupported")
     with pytest.raises(ValueError, match="unsupported"):

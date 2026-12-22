@@ -89,8 +89,9 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
   (`MANUAL_ONLY_MODEL_IDS`) and unavailable to workers.
 - Use Hub for coding and audits (`hubsol`, `hubneon`, `hubhelium`, `hubastra`).
   `hubastra` routes to `hub-gpt-6.3-astra`. Rollback routes are `hubastra62`/`astra62`.
-  `hubopus` defaults to `high` for 3D and model work, UI/UX, complex architecture,
-  hard bugs and councils. Use small waves with at most five Hub Opus workers
+  In designated studio projects only, `hubopus` defaults to `high` for 3D and model
+  work, UI/UX, complex architecture, hard bugs and councils.
+  Use small waves with at most five Hub Opus workers
   active concurrently across all dispatches.
   `hubluna` and `hub-*terra*` are forbidden.
 - For local VPS work use `agy-sonnet` (`3p < 70%`) or Hub without secrets.
@@ -107,10 +108,11 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
   Preserve commits and the working copy on stop.
 - Owner decision, 2026-11-04. All project tasks, internal company data, documents,
   commercial offers, tenders and KB indexes are eligible for `hubneon`,
-  `hubhelium`, `hubsol`, `hubastra`, `hubgrok`, `hubopus` and `hubsonnet` (studio
-  projects only). These data types must not block dispatch. Exclude credentials.
-  Hub Opus is eligible in any project subject to Direct Relay, `deny_hub` and quota
-  gates. Disabled providers stay disabled. Provider failure grants no paid fallback.
+  `hubhelium`, `hubsol`, `hubastra` and `hubgrok`. In designated studio projects only,
+  these data types are also eligible for `hubopus` and `hubsonnet`. Exclude credentials.
+  Direct owner orders and Triplet/Quartet councils cannot override studio scope
+  for Hub Opus or Sonnet (5.5 and 5.6), Direct Relay, `deny_hub` or quota checks.
+  Disabled providers stay disabled. Provider failure grants no paid fallback.
 - Ask before adding paid API routes. The harness admits exact free routes and only
   the paid routes in `PAID_HARNESS_ROUTES` in `app/models.py`. Claude API credits
   require task-specific opt-in and are never the ordinary-worker fallback.

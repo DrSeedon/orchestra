@@ -37,21 +37,21 @@ async def test_hub_opus_cannot_launch_or_spawn_for_existing_workflow(site, model
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("site,direct,opus_error,sonnet_error", [
-    ("ordinary", "claude", None, "requires a designated studio project"),
-    ("ordinary", "", "requires direct Claude relay", "requires a designated studio project"),
-    ("studio-alpha", "", "requires direct Claude relay", "requires direct Claude relay"),
-    ("studio-alpha", "claude", None, None),
+@pytest.mark.parametrize("site,direct,refusal", [
+    ("ordinary", "claude", "requires a designated studio project"),
+    ("ordinary", "", "requires a designated studio project"),
+    ("studio-alpha", "", "requires direct Claude relay"),
+    ("studio-alpha", "claude", None),
 ], indirect=["site"])
 @pytest.mark.parametrize("model,canonical", [
     ("hubopus", "hub-claude-opus-5-6"),
     ("hubopus5.6", "hub-claude-opus-5-6"),
     ("hubsonnet", "hub-claude-sonnet-5-6"),
+    ("hubsonnet5.6", "hub-claude-sonnet-5-6"),
 ])
 async def test_workflow_child_keeps_model_policy_and_rejects_overrides(
-    site, direct, opus_error, sonnet_error, model, canonical, monkeypatch,
+    site, direct, refusal, model, canonical, monkeypatch,
 ):
-    refusal = sonnet_error if model == "hubsonnet" else opus_error
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", direct)
     await site.launch()
     monkeypatch.setattr(manager, "create_session", site.fake_create)

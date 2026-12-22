@@ -23,16 +23,16 @@ def isolated_db(tmp_path, monkeypatch):
     return tmp_path
 
 
-@pytest.mark.parametrize("scope", ["orchestra", "seedon", "katya-work", "University",
-                                   "VPN-Service", "kesha-tg-bot", "comfy-image-pipeline",
-                                   "cog-second-brain", "Claude-Code-Game-Master", "dnd-game-master",
+@pytest.mark.parametrize("scope", ["ordinary", "client-project", "work-project", "University",
+                                   "sample-service", "sample-bot", "image-pipeline",
+                                   "notes-repo", "game-project", "game-tools",
                                    "not-studio-alpha", "studio-alpha-personal"])
 @pytest.mark.parametrize("model", ["hubopus", "hubopus55", "hubsonnet", "hubsonnet55", "claude-opus-5-5", "agy-opus"])
 def test_claude_project_gate(scope, model, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
-    if model in {"hubsonnet", "hubsonnet55"}:
+    if model in {"hubopus", "hubopus55", "hubsonnet", "hubsonnet55"}:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_project_model_allowed(model, "/home/exampleuser/" + scope)
     else:
@@ -55,19 +55,19 @@ def test_studio_allowed(project, monkeypatch):
     models.ensure_project_model_allowed("hubsonnet", "/projects/" + project)
 
 
-def test_gate_override_and_astra(monkeypatch):
+@pytest.mark.parametrize("model", ["hubopus", "hubopus55", "hubsonnet", "hubsonnet55"])
+def test_legacy_override_cannot_grant_studio_access(model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_ALLOW_CLAUDE_ALL", "1")
-    models.ensure_project_model_allowed("hubopus55", "/projects/orchestra")
-    with pytest.raises(ValueError, match="direct Claude relay"):
-        models.ensure_project_model_allowed("hubopus", "/projects/orchestra")
-    with pytest.raises(ValueError, match="designated studio project"):
-        models.ensure_project_model_allowed("hubsonnet", "/projects/ordinary")
-    monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL")
-    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "custom-company")
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
-    models.ensure_project_model_allowed("hubsonnet", "/projects/custom-company")
+    with pytest.raises(ValueError, match="designated studio project"):
+        models.ensure_project_model_allowed(model, "/projects/ordinary")
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    models.ensure_project_model_allowed(model, "/projects/studio-alpha")
+
+
+def test_hub_astra_is_available_in_ordinary_scope():
     assert models.resolve_model("hubastra") == "hub-gpt-6.3-astra"
-    models.ensure_hub_worker_allowed("hubastra", scope="/projects/orchestra")
+    models.ensure_hub_worker_allowed("hubastra", scope="/projects/ordinary")
     assert hub.HUB_MODELS["hub-gpt-6.3-astra"] == ("codex", "gpt-6.3-astra")
 
 

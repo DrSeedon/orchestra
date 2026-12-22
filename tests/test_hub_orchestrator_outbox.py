@@ -274,18 +274,22 @@ async def test_finalizing_turn_defers_incoming_child_report():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("studio,direct,opus_error,sonnet_error", [
-    (False, "all", None, "designated studio project"),
-    (False, "", "direct Claude relay", "designated studio project"),
-    (True, "", "direct Claude relay", "direct Claude relay"),
-    (True, "all", None, None),
+@pytest.mark.parametrize("alias,model", [
+    ("hubopus", "hub-claude-opus-5-6"),
+    ("hubsonnet", "hub-claude-sonnet-5-6"),
+])
+@pytest.mark.parametrize("studio,direct,error", [
+    (False, "all", "designated studio project"),
+    (False, "", "designated studio project"),
+    (True, "", "direct Claude relay"),
+    (True, "all", None),
 ])
 async def test_spawn_worker_enforces_claude_scope_relay_and_role(
-    isolated_db, tmp_path, monkeypatch, studio, direct, opus_error, sonnet_error,
+    isolated_db, tmp_path, monkeypatch, alias, model, studio, direct, error,
 ):
-    scope = str(tmp_path / "hydrogen-sandbox")
+    scope = str(tmp_path / ("studio-alpha" if studio else "ordinary"))
     Path(scope).mkdir(parents=True)
-    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "hydrogen-sandbox" if studio else "synthetic-studio")
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", direct)
     orch_who = ob.Identity(
         session_id="orch-1", name="hydrogen-orch", scope=scope,
@@ -300,30 +304,17 @@ async def test_spawn_worker_enforces_claude_scope_relay_and_role(
     report = await ob.execute(
         [
             {"tool": "spawn_worker", "args": {"name": "sub", "task": "t", "role": "orchestrator"}},
-            {"tool": "spawn_worker", "args": {"name": "cl", "task": "t", "model": "hubopus"}},
+            {"tool": "spawn_worker", "args": {"name": "cl", "task": "t", "model": alias}},
         ],
         orch_who,
         fake_api,
     )
     assert "non-orchestrator worker role" in report.rejected[0]
-    if opus_error:
+    if error:
         assert not calls and not report.done
-        assert len(report.rejected) == 2 and opus_error in report.rejected[1]
+        assert len(report.rejected) == 2 and error in report.rejected[1]
     else:
         assert len(calls) == 2
-        assert calls[0][2]["model"] == "hub-claude-opus-5-6"
+        assert calls[0][2]["model"] == model
         assert calls[0][2]["role"] == "worker"
         assert len(report.done) == len(report.rejected) == 1
-
-    calls.clear()
-    sonnet = await ob.execute(
-        [{"tool": "spawn_worker", "args": {"name": "sonnet", "task": "t", "model": "hubsonnet"}}],
-        orch_who,
-        fake_api,
-    )
-    if sonnet_error:
-        assert not calls and not sonnet.done
-        assert len(sonnet.rejected) == 1 and sonnet_error in sonnet.rejected[0]
-    else:
-        assert len(calls) == 2 and calls[0][2]["model"] == "hub-claude-sonnet-5-6"
-        assert len(sonnet.done) == 1 and not sonnet.rejected

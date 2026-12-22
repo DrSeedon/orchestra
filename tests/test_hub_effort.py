@@ -33,6 +33,14 @@ class Hub:
         return {"threadId": "thread", "runId": "run"}
 
 
+@pytest.fixture
+def studio_scope(tmp_path, monkeypatch):
+    scope = tmp_path / "studio-alpha"
+    scope.mkdir()
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", scope.name)
+    return str(scope)
+
+
 def setup(effort="high", *, model="hub-gpt-6.2-sol", **kwargs):
     backend = HubBackend(model, ".", effort=effort, **kwargs)
     hub = Hub()
@@ -143,10 +151,10 @@ def test_opus_fallback_preserves_explicit_manifest_settings(alias):
 
 
 @pytest.mark.asyncio
-async def test_legacy_opus_without_effort_configures_high_before_resume():
+async def test_legacy_opus_without_effort_configures_high_before_resume(studio_scope):
     _, hub, state = setup()
     state.thread_id = "original"
-    backend = HubBackend("hub-claude-opus-5-5", ".", resume_session_id="original")
+    backend = HubBackend("hub-claude-opus-5-5", studio_scope, scope=studio_scope, resume_session_id="original")
     await backend._start(hub, state, "resume")
     assert [name for name, _ in hub.calls] == [
         "orchestrator_capabilities", "t3_thread_configure", "t3_thread_send"]
@@ -154,8 +162,8 @@ async def test_legacy_opus_without_effort_configures_high_before_resume():
 
 
 @pytest.mark.asyncio
-async def test_retarget_to_legacy_opus_without_role_uses_its_own_default():
-    backend, hub, state = setup("medium")
+async def test_retarget_to_legacy_opus_without_role_uses_its_own_default(studio_scope):
+    backend, hub, state = setup("medium", scope=studio_scope)
     state.thread_id = "original"
     await backend.retarget_model("hub-claude-opus-5-5")
     assert backend._effort == "high"
@@ -168,8 +176,11 @@ async def test_retarget_to_legacy_opus_without_role_uses_its_own_default():
     ("low", "default", "worker", None, "high"),
     (None, "default", "worker", "medium", "medium"),
 ])
-async def test_retarget_from_legacy_opus_uses_destination_effort(source_effort, pipeline, role, override, expected):
-    backend, hub, state = setup(source_effort, model="hub-claude-opus-5-5", pipeline=pipeline, role=role)
+async def test_retarget_from_legacy_opus_uses_destination_effort(
+    source_effort, pipeline, role, override, expected, studio_scope,
+):
+    backend, hub, state = setup(source_effort, model="hub-claude-opus-5-5", pipeline=pipeline, role=role,
+                                scope=studio_scope)
     state.thread_id = "original"
     await backend.retarget_model("hub-gpt-6.2-sol", effort=override)
     selection = {"instanceId": "codex", "model": "gpt-6.2-sol"}

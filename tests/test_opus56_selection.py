@@ -25,12 +25,12 @@ def test_spawning_prompts_deliver_the_direct_opus_and_legacy_fallback_policy(rol
     prompt = pipeline.build_system_prompt("default", role)
     routing = prompt.split("<model-routing>", 1)[1].split("</model-routing>", 1)[0]
     rows = dict(re.findall(r"^\| `([^`]+)` \| (.+) \|$", routing, re.MULTILINE))
-    assert all(term in rows["hubopus"] for term in ("Opus 5.6", "Direct Relay", "`high`"))
-    assert all(term in rows["hubopus55"] for term in ("Opus 5.5", "`high`", "fallback"))
+    assert all(term in rows["hubopus"] for term in ("Opus 5.6", "Direct Relay", "`high`", "studio"))
+    assert all(term in rows["hubopus55"] for term in ("Opus 5.5", "`high`", "fallback", "studio"))
     assert all(term in rows["hubsonnet"] for term in ("Sonnet 5.6", "Direct Relay", "`high`", "studio"))
     assert "3p-5h < 70%" in routing and "3p-weekly < 70%" in routing
     routing_text = " ".join(routing.split())
-    for term in ("`deny_hub`", "nested workflows", "`xhigh`", "`max`"):
+    for term in ("`deny_hub`", "nested workflows", "`xhigh`", "`max`", "five-worker", "second iteration"):
         assert term in routing_text
 
 
@@ -44,6 +44,8 @@ def test_council_skill_uses_the_canonical_opus_in_both_rosters():
         "Triplet": ["hubastra", "hubopus", "hubneon"],
         "Quartet": ["hubastra", "hubopus", "hubneon", "hubgrok"],
     }
+    assert "studio-only" in skill and "direct owner orders" in skill
+    assert len(skill.encode()) < 6144
     assert all(term in skill for term in ("Opus 5.6", "`high`", "Direct Relay", "`deny_hub`", "nested workflows"))
 
 

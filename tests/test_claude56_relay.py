@@ -32,6 +32,7 @@ async def test_direct_session_launches_exact_claude_cli_model(
     isolated_hub_env, tmp_path, monkeypatch, model, bare, effort, expected, orchestrator,
 ):
     relay = tmp_path / "relay"
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", tmp_path.name)
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://127.0.0.1:18180/")
     monkeypatch.setenv("ORCHESTRA_CAPTURE_THINKING", "0")

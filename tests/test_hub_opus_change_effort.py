@@ -152,7 +152,7 @@ async def test_invalid_requests_never_load_or_change_sessions(tmp_path, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gate", [
     "scope", "deny_hub", "catalog", "relay", "capacity", "running", "compacting", "recovery", "persistent",
-    "legacy_runtime",
+    "legacy_runtime", "non_studio",
 ])
 async def test_explicit_effort_preserves_admission(tmp_path, monkeypatch, gate):
     worker = stored_session(tmp_path, model=HUB_ASTRA_MODEL if gate == "persistent" else HUB_OPUS56_MODEL,
@@ -173,6 +173,8 @@ async def test_explicit_effort_preserves_admission(tmp_path, monkeypatch, gate):
         set_model_flags(HUB_OPUS56_MODEL, agents=False)
     elif gate == "relay":
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
+    elif gate == "non_studio":
+        monkeypatch.delenv("ORCHESTRA_STUDIO_PATH_TOKENS")
     elif gate == "capacity":
         monkeypatch.setattr(hub_pool, "_fetch_relay_limits", AsyncMock(return_value={
             "available": True, "providers": {"claude": {"accounts": 1, "usable": 0, "threshold_pct": 90}},
@@ -192,6 +194,8 @@ async def test_explicit_effort_preserves_admission(tmp_path, monkeypatch, gate):
         "scope": worker.scope, "model": "hubopus", "effort": "max", "via": "mcp",
     }, request)
     assert response.status_code == expected_status
+    if gate == "non_studio":
+        assert "designated studio project" in json.loads(response.body)["error"]
     worker._backend.disconnect.assert_not_awaited()
     assert saved_selection(worker) == before
     assert (worker.model, worker.effort, worker.effort_pinned, worker.session_id) == before

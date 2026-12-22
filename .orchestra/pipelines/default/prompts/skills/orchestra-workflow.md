@@ -19,7 +19,7 @@ Use `script` for inline Python. Run trusted code only. Keep paths within the pro
 
 Top-level `await` works. Primitives, `args`, `RUN_ID`, `SCOPE`, `CWD`, `RESULTS_PATH`, `WorkflowResult`, `WorkflowError` and `SchemaValidationError` are globals or imports from `orchestra_wf`.
 
-Use distinct families, at most one Gemini per council.
+Triplet and Quartet require designated studio projects even on direct owner orders. Use distinct families, at most one Gemini per council.
 - **Triplet:** `["hubastra", "hubopus", "hubneon"]`
 - **Quartet:** `["hubastra", "hubopus", "hubneon", "hubgrok"]`
 
@@ -104,5 +104,5 @@ await editor.close()
 
 - `agent` is lazy. `await agent(prompt, model=...)` closes after one turn. Reuse `a = agent(model=...)` with `await a(prompt)` and `await a.close()` at the end. `str(result)` gives `result.text`. `schema` validates JSON with one repair turn. Read `result.data` or handle `SchemaValidationError`.
 - `parallel` preserves order, including failures with `fail_fast=False`. `fail_fast=True` cancels siblings. `max_concurrency` limits parallelism. `pipeline(items, fn)` runs serially.
-- Follow `model-routing` for task fit and effort. Hub Opus is eligible in any project subject to Direct Relay, `deny_hub` and quotas. Report blockers. Keep at most five Opus workers active across workflows. Hub Opus runs in a single thread without subagents. Hub Opus and workflow children cannot launch nested workflows. `hubsonnet` (Sonnet 5.6, `high`, Direct Relay) is studio-only.
+- Follow `model-routing` for tasks and effort. Hub Opus and `hubsonnet` (Sonnet 5.6, `high`, Direct Relay) are studio-only. Report scope, `deny_hub`, relay or quota blockers. Limit Opus to five workers across workflows, each single-threaded without subagents. Opus and workflow children cannot launch nested workflows.
 - `max_workers` counts distinct workers (1–24). Run timeout is 30–14400 s. Agent `timeout` defaults to 1800 s. Clean workers are archived unless `keep_branch=True`. Dirty or committed work is preserved without auto-merge.

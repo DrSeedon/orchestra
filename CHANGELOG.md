@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Changed** Hub Opus and Sonnet 5.5 and 5.6 require a designated studio
+  project, including direct owner requests and Triplet or Quartet councils
+  (V-1771, reversing V-1746).
+
 - **Changed** The temporary file janitor enforces a three-day minimum age,
   supports optional `--exclude-name` patterns, and records `last_success_at`
   after successful cleanup. It checks process holders faster and rechecks
@@ -79,9 +83,8 @@
   session can summarize the text journal without resending media. The previous
   context stays available until a separate session confirms the handoff (V-1690).
 
-- **Fixed** Hub Opus 5.6 admission outside designated studios for direct owner
-  orders and explicitly requested Triplet or Quartet councils. Direct Relay,
-  `deny_hub` and quota checks still apply. Hub Sonnet remains studio-only (V-1746).
+- **Superseded** V-1771 reversed the V-1746 exception for Hub Opus 5.6
+  outside designated studios.
 
 - **Added** an opt-in auto-compaction threshold for the local personal Antigravity
   ACP profile. The local mux accepts `80K` through `750K` via
