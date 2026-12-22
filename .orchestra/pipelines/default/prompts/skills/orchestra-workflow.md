@@ -23,7 +23,7 @@ Use distinct families, at most one Gemini per council.
 - **Triplet:** `["hubastra", "hubopus", "hubneon"]`
 - **Quartet:** `["hubastra", "hubopus", "hubneon", "hubgrok"]`
 
-`hubopus` runs Opus 5.6 via Direct Relay. Both councils default to Mode C unless a mode is specified. No 3–5-round free-form chats.
+`hubopus` runs Opus 5.6 at `high` by default via Direct Relay. Both councils default to Mode C unless a mode is specified. No 3–5-round free-form chats.
 
 ## Mode A — 1 blind round
 
@@ -104,5 +104,5 @@ await editor.close()
 
 - `agent` is lazy. `await agent(prompt, model=...)` closes after one turn. Reuse `a = agent(model=...)` with `await a(prompt)` and `await a.close()` at the end. `str(result)` gives `result.text`. `schema` validates JSON with one repair turn. Read `result.data` or handle `SchemaValidationError`.
 - `parallel` preserves order, including failures with `fail_fast=False`. `fail_fast=True` cancels siblings. `max_concurrency` limits parallelism. `pipeline(items, fn)` runs serially.
-- Use `hubopus` in designated studios. Elsewhere use only on direct owner order or for a Triplet or Quartet explicitly requested by the owner. Honor Direct Relay, `deny_hub` and quotas. Report blockers. `hubsonnet` (Sonnet 5.6, `high`, Direct Relay) is studio-only. Hub Opus runs in a single thread without subagents. Hub Opus and workflow children cannot launch nested workflows.
+- Follow `model-routing` for task fit and effort. Hub Opus is eligible in any project subject to Direct Relay, `deny_hub` and quotas. Report blockers. Keep at most five Opus workers active across workflows. Hub Opus runs in a single thread without subagents. Hub Opus and workflow children cannot launch nested workflows. `hubsonnet` (Sonnet 5.6, `high`, Direct Relay) is studio-only.
 - `max_workers` counts distinct workers (1–24). Run timeout is 30–14400 s. Agent `timeout` defaults to 1800 s. Clean workers are archived unless `keep_branch=True`. Dirty or committed work is preserved without auto-merge.

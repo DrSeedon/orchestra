@@ -61,8 +61,10 @@ def test_ordinary_worker_profile_hides_orchestrator_tools_but_full_cycle_keeps_t
 def test_owner_stack_efforts_resolve_in_every_spawning_and_working_role():
     for role in ("orchestrator", "sub-orchestrator", "worker", "full-cycle"):
         policy = get_role("default", role).effort
-        assert resolve_effort(policy, "hub-claude-opus-5-5", "hub") == "xhigh", role
+        assert resolve_effort(policy, "hubopus", "hub") == "high", role
+        assert resolve_effort(policy, "hubopus55", "hub") == "high", role
         assert resolve_effort(policy, "claude-opus-5-5[1m]", "claude") == "xhigh", role
+        assert resolve_effort(policy, "claude-opus-5-6[1m]", "claude") == "xhigh", role
         assert resolve_effort(policy, "hub-claude-sonnet-5-5", "hub") == "high", role
         assert resolve_effort(policy, "claude-sonnet-5-5[1m]", "claude") == "high", role
         assert policy["hub-claude-sonnet-5-6"] == "high", role
@@ -81,6 +83,7 @@ def test_context_windows_follow_the_owner_decision():
 
 def test_hub_opus_is_admitted_and_haiku_stays_closed(tmp_path, monkeypatch):
     studio = str(tmp_path / "sample-studio")
+    other = str(tmp_path / "other")
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "sample-studio")
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
 
@@ -88,20 +91,23 @@ def test_hub_opus_is_admitted_and_haiku_stays_closed(tmp_path, monkeypatch):
     assert models.resolve_model("hubopus55") == "hub-claude-opus-5-5"
     models.ensure_hub_worker_allowed("hubopus", scope=studio)
     models.ensure_hub_worker_allowed("hubopus55", scope=studio)
-    models.ensure_hub_worker_allowed("hubopus", scope=str(tmp_path / "other"))
+    models.ensure_hub_worker_allowed("hubopus", scope=other)
+    models.ensure_hub_worker_allowed("hubopus55", scope=other)
+    models.ensure_hub_worker_allowed("hubsonnet", scope=studio)
     with pytest.raises(ValueError, match="designated studio"):
-        models.ensure_hub_worker_allowed("hubsonnet", scope=str(tmp_path / "other"))
+        models.ensure_hub_worker_allowed("hubsonnet", scope=other)
     with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE) as denied:
         models.ensure_hub_worker_allowed("hub-claude-haiku-5-5", scope=studio)
     assert "hubopus" in str(denied.value)
 
     accounts = tmp_path / "accounts.json"
-    accounts.write_text(json.dumps({"accounts": {}, "scope_policies": {studio: {"deny_hub": True}}}))
+    accounts.write_text(json.dumps({"accounts": {}, "scope_policies": {other: {"deny_hub": True}}}))
     with monkeypatch.context() as denied_scope:
         denied_scope.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(accounts))
-        with pytest.raises(ValueError, match="scope_pinned"):
-            models.ensure_hub_worker_allowed("hubopus", scope=studio)
+        for model in ("hubopus", "hubopus55"):
+            with pytest.raises(ValueError, match="scope_pinned"):
+                models.ensure_hub_worker_allowed(model, scope=other)
 
     monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS")
     with pytest.raises(ValueError, match="direct Claude relay"):
-        models.ensure_hub_worker_allowed("hubopus", scope=studio)
+        models.ensure_hub_worker_allowed("hubopus", scope=other)

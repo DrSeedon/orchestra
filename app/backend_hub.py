@@ -32,7 +32,8 @@ from app.hub_outbox import OUTBOX_NAME, OutboxReport, is_orchestrator_identity, 
 from app.events import AgentEvent
 from app.models import (
     ensure_hub_worker_allowed, hub_worker_context, HUB_SPECIALIST_ROLE, get_model_spec,
-    require_persistent_worker, HUB_CLAUDE56_MODELS, HUB_EFFORT_OVERRIDES, HUB_NEON_MODEL,
+    require_persistent_worker, HUB_CLAUDE56_MODELS, HUB_DEFAULT_EFFORT, HUB_NEON_MODEL,
+    HUB_OPUS_MODELS, is_effort_override,
     HELIUM_EFFORTS, HELIUM_FAMILY, HUB_HELIUM_MODEL, validate_model_effort,
 )
 from app.hub_client import HubClient, HubError, _last_assistant_text
@@ -56,6 +57,12 @@ HUB_MODELS: dict[str, tuple[str, str]] = {
     HUB_HELIUM_MODEL: ("antigravity", HELIUM_FAMILY),
     "hub-grok-4.7": ("grok", "grok-4.7"),
 }
+
+
+def _hub_effort(model: str, effort: str | None) -> str | None:
+    if effort is None and (model in HUB_OPUS_MODELS or model == HUB_HELIUM_MODEL):
+        return HUB_DEFAULT_EFFORT
+    return effort
 
 
 def _t3_model_route(model: str) -> tuple[str, str]:
@@ -472,7 +479,7 @@ class HubBackend:
             require_persistent_worker(model, is_orchestrator=False, role=role)
         validate_model_effort(model, effort)
         self.model = model
-        self._effort = "high" if model == HUB_HELIUM_MODEL and effort is None else effort
+        self._effort = _hub_effort(model, effort)
         self._pipeline = pipeline
         self._role = role
         self._task_id = task_id
@@ -647,7 +654,7 @@ class HubBackend:
         if effort is None:
             return selection
         # These opt-ins require a fresh exact selector even on a resumed thread.
-        explicit_level = HUB_EFFORT_OVERRIDES.get(model) == effort
+        explicit_level = is_effort_override(model, effort)
         if self._effort_options is None or explicit_level:
             capabilities = await mc.tool_call("orchestrator_capabilities", {})
             if not isinstance(capabilities, dict) or not isinstance(capabilities.get("providers"), list):
@@ -727,18 +734,19 @@ class HubBackend:
         from app.hub_pool import require_hub_capacity
 
         await require_hub_capacity(model)
-        scoped = self._effort and self._effort == HUB_EFFORT_OVERRIDES.get(self.model)
+        scoped = is_effort_override(self.model, self._effort)
         if self._effort == "persistent" or (scoped and model == self.model):
             effort = self._effort
         elif effort is None:
-            effort = None if scoped else self._effort
+            # A different model's effort is not a default for a recovered Opus thread.
+            entering_opus = model in HUB_OPUS_MODELS and model != self.model
+            effort = None if scoped or entering_opus else self._effort
             if self._pipeline and self._role:
                 from app.pipeline import get_role, resolve_effort
                 role = get_role(self._pipeline, self._role)
                 if role is not None:
                     effort = resolve_effort(role.effort, model, "hub")
-        if model == HUB_HELIUM_MODEL and effort is None:
-            effort = "high"
+        effort = _hub_effort(model, effort)
         state = self._state
         mc = await self._client() if effort is not None or (state and state.thread_id) else None
         # Validation errors must propagate, not trigger the new-thread fallback.
@@ -749,7 +757,7 @@ class HubBackend:
                     "threadId": state.thread_id,
                     "modelSelection": selection})
             except HubError as exc:
-                if exc.retryable or exc.invalid_params or (effort and effort == HUB_EFFORT_OVERRIDES.get(model)):
+                if exc.retryable or exc.invalid_params or is_effort_override(model, effort):
                     raise
                 logger.warning("hub thread re-configure refused (%s); next turn starts a new thread", exc)
                 state.thread_id = ""
@@ -1803,7 +1811,7 @@ class HubBackend:
             except HubError as exc:
                 # Delivery is uncertain on transport errors. Launching again can duplicate work.
                 if exc.retryable or exc.invalid_params or (
-                    not sent_crossed_transport and self._effort and self._effort == HUB_EFFORT_OVERRIDES.get(self.model)
+                    not sent_crossed_transport and is_effort_override(self.model, self._effort)
                 ):
                     if exc.invalid_params or not sent_crossed_transport:
                         self._clear_sidecar(state, turn_id=eff_turn_id)

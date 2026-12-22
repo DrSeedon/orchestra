@@ -51,12 +51,8 @@ defaults:
 #   harness           → medium — бесплатные маршруты OpenRouter, ступень НЕ измерена ни на одном
 #                               из них; medium выбран как середина и как выключатель гейта
 #                               планирования (todo_write включается только на high).
-#   claude-opus-5-5[1m] / hub-claude-opus-5-5 → xhigh — решение владельца 09.11.2026 для оркестраторов
-#                               и воркеров: AA FrontierCode 2.0 44% на xhigh против 36% на high,
-#                               Terminal-Bench 4.0 60%. Прежнее основание high (#208: high→xhigh
-#                               +1.0 пункта при +47% цены) этим решением заменено; max не брать.
-#   hub-claude-opus-5-6 → xhigh — текущий `hubopus` через Direct Relay. Ключи 5.5 оставлены
-#                               для сохранённых сессий и явного отката на `hubopus55`.
+#   Local Opus 5.5 and 5.6 keep xhigh. Hub Opus defaults to high on both versions.
+#   Hub Opus 5.6 requires Direct Relay. The 5.5 keys support existing sessions.
 #   claude-sonnet-5-6[1m] / hub-claude-sonnet-5-6 → high — текущие `sonnet` и `hubsonnet`.
 #                               Ключи 5.5 оставлены для сохранённых сессий.
 #                               Для 5.5 замер от 09.11.2026: FrontierCode 2.0 26% на high, 11% на medium.
@@ -73,7 +69,7 @@ roles:
     model: antigravity/gemini-4-neon-medium
     # Ручной выбор Astra владельцем оставляет ступень для оркестраторского промпта;
     # агентские вызовы блокируются централизованным model gate.
-    effort: &effort_policy {gpt-6.2-sol: high, gpt-6.2-astra: high, gpt-6.3-astra: high, gpt-6.1-terra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, "claude-opus-5-6[1m]": xhigh, "claude-sonnet-5-6[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-gpt-6.3-astra: high, hub-claude-opus-5-5: xhigh, hub-claude-sonnet-5-5: high, hub-claude-opus-5-6: xhigh, hub-claude-sonnet-5-6: high, gpt-6-luna: high, harness: medium, default: high}
+    effort: &effort_policy {gpt-6.2-sol: high, gpt-6.2-astra: high, gpt-6.3-astra: high, gpt-6.1-terra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, "claude-opus-5-6[1m]": xhigh, "claude-sonnet-5-6[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-gpt-6.3-astra: high, hub-claude-opus-5-5: high, hub-claude-sonnet-5-5: high, hub-claude-opus-5-6: high, hub-claude-sonnet-5-6: high, gpt-6-luna: high, harness: medium, default: high}
     skills: [grill-me, orchestra-agents, vps-deploy, orchestra-workflow, deep-research-swarm]
     modules: [safety, code-quality, model-routing, orchestration, worker-lifecycle, knowledge]
     can_spawn: [worker, full-cycle, sub-orchestrator]
@@ -106,7 +102,7 @@ roles:
     label: Worker
     order: 2
     model: hub-gpt-6.2-sol
-    effort: &worker_effort_policy {gpt-6.2-sol: medium, gpt-6.2-astra: high, gpt-6.3-astra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, "claude-opus-5-6[1m]": xhigh, "claude-sonnet-5-6[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-gpt-6.3-astra: high, hub-claude-opus-5-5: xhigh, hub-claude-sonnet-5-5: high, hub-claude-opus-5-6: xhigh, hub-claude-sonnet-5-6: high, gpt-6-luna: high, harness: medium, default: high}
+    effort: &worker_effort_policy {gpt-6.2-sol: medium, gpt-6.2-astra: high, gpt-6.3-astra: high, "claude-opus-5-5[1m]": xhigh, "claude-sonnet-5-5[1m]": high, "claude-opus-5-6[1m]": xhigh, "claude-sonnet-5-6[1m]": high, hub-gpt-6.2-sol: high, hub-gemini-4-neon: high, hub-gemini-4-hydrogen: high, hub-gpt-6.2-astra: high, hub-gpt-6.3-astra: high, hub-claude-opus-5-5: high, hub-claude-sonnet-5-5: high, hub-claude-opus-5-6: high, hub-claude-sonnet-5-6: high, gpt-6-luna: high, harness: medium, default: high}
     skills: []
     modules: [safety, code-quality, report-format, knowledge]
     can_spawn: []
@@ -123,9 +119,6 @@ roles:
     label: Full-Cycle
     order: 3
     model: hub-gpt-6.2-sol
-    # Opus 5.5 снова xhigh по решению владельца 09.11.2026 (основания над `roles:`); #207
-    # переводил его на high по чужим бенчмаркам короче наших сессий. У Sol и Astra ступени
-    # свои (#214, #373).
     effort: *worker_effort_policy
     skills: [orchestra-workflow, deep-research-swarm]
     modules: [safety, code-quality, model-routing, worker-lifecycle, report-format, knowledge]

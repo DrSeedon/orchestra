@@ -46,7 +46,7 @@ from app.backend_protocol import CodexWriterConflictError
 from app.errtext import err_text
 from app.events import MessageProvenance
 from app.models import (
-    PersistentModeError, require_persistent_worker, validate_effort_override,
+    PersistentModeError, require_persistent_worker, validate_effort_override, validate_model_change_effort,
     ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS,
     get_model_spec, scope_gate_kwargs,
 )
@@ -2784,15 +2784,14 @@ async def change_model(name: str, req: dict, request: Request = None):
     )
     if error_response is not None:
         return error_response
-    if req.get("effort") == "persistent" or req.get("persistent_deadline_seconds") is not None:
+    effort = req.get("effort")
+    if effort == "persistent" or req.get("persistent_deadline_seconds") is not None:
         return JSONResponse({"error": "persistent mode requires a new worker admission"}, status_code=400)
-    if req.get("effort") is not None:
-        return JSONResponse({"error": "effort overrides require a new session"}, status_code=400)
-    new_model = req.get("model", "").strip()
+    new_model = req.get("model", "")
     # #366: the level depends on WHO changes. MCP tool calls act as an agent and
     # are gated by the `agents` level; UI calls by the `dashboard` level.
     via = req.get("via", "dashboard")
-    if not new_model:
+    if not isinstance(new_model, str) or not new_model.strip():
         return JSONResponse({"error": "model required"}, status_code=400)
     if not isinstance(req.get("clean_handoff", False), bool):
         return JSONResponse({"error": "clean_handoff must be a boolean"}, status_code=400)
@@ -2802,6 +2801,10 @@ async def change_model(name: str, req: dict, request: Request = None):
         return JSONResponse({"error": str(exc)}, status_code=400)
     if new_model not in MODELS:
         return JSONResponse({"error": f"unknown model: {new_model}"}, status_code=400)
+    try:
+        validate_model_change_effort(new_model, effort)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
     try:
         ensure_hub_worker_allowed(new_model, scope=scope)
         # Isolated accounts enforce `allowed_scopes` and pinned scopes enforce
@@ -2817,6 +2820,8 @@ async def change_model(name: str, req: dict, request: Request = None):
     if not found:
         return _worker_not_found(name, scope)
     options = {key: req[key] for key in ("model_reason", "clean_handoff") if key in req}
+    if effort is not None:
+        options["effort"] = effort
     result = await found.change_model(new_model, **options)
     if not result.get("ok"):
         return JSONResponse(result, status_code=403 if result.get("error_code") == "persistent" else 409)

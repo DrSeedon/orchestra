@@ -25,7 +25,11 @@ PAIRS = [
     ("hubastra", "hub-gpt-6.3-astra", "max", "reasoningEffort"),
     ("hubneon", "hub-gemini-4-neon", "xhigh", "reasoningEffort"),
 ]
-LEGACY_PAIRS = [("hubopus55", "hub-claude-opus-5-5", "max", "effort"), *PAIRS[1:]]
+LEGACY_PAIRS = [
+    ("hubopus55", "hub-claude-opus-5-5", "max", "effort"),
+    ("hubopus55", "hub-claude-opus-5-5", "xhigh", "effort"),
+    *PAIRS[1:],
+]
 NEON = "gemini-4-neon-xhigh"
 
 
@@ -41,6 +45,8 @@ def offline(isolated_hub_env, tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias,model,level,selector,direct", [
+    ("hubopus", "hub-claude-opus-5-6", "xhigh", "effort", True),
+] + [
     (*pair, True) for pair in PAIRS
 ] + [
     (*pair, False) for pair in PAIRS[1:]
@@ -51,8 +57,7 @@ async def test_spawn_route_mcp_and_reload(alias, model, level, selector, direct,
     spec = pipeline.RoleSpec(label="test", kind="worker", effort={alias: level})
     assert spec.effort == {model: level}
     assert pipeline.resolve_effort(spec.effort, alias, "hub") == level
-    assert pipeline.resolve_effort(pipeline.get_role("default", "worker").effort, model, "hub") == (
-        "xhigh" if alias == "hubopus" else "high")
+    assert pipeline.resolve_effort(pipeline.get_role("default", "worker").effort, model, "hub") == "high"
     api = AsyncMock(return_value={"worktree_path": "/wt", "branch": "task-1/w", "repo_path": "/s",
                                  "git_common_dir": "/s/.git", "ok": True})
     monkeypatch.setattr(mcp_stdio, "_api", api)
@@ -82,6 +87,26 @@ async def test_spawn_route_mcp_and_reload(alias, model, level, selector, direct,
         else:
             assert (backend._make_client().options.model, backend._effort) == ("claude-opus-5-6", level)
         await session._drain_persist()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_legacy_opus_refreshes_only_unpinned_effort(tmp_path, pinned):
+    from app.session import AgentSession
+
+    original = AgentSession(
+        id="legacy", name="legacy", scope=str(tmp_path), cwd=str(tmp_path),
+        model=models.HUB_OPUS55_MODEL, backend_type="claude", session_id="original",
+        pipeline="default", role="worker", effort="xhigh", effort_pinned=pinned,
+    )
+    db.save_session(original._to_db_dict())
+    restored = await SessionManager()._load_from_db(db.get_session(original.id))
+    assert await restored._apply_manifest_effort() == (not pinned)
+    opts = restored._make_backend()._make_client().options
+    expected = "xhigh" if pinned else "high"
+    assert (opts.model, opts.resume, opts.effort) == ("claude-opus-5-5", "original", expected)
+    await restored._drain_persist()
+    assert db.get_session(original.id)["effort"] == expected
 
 
 @pytest.mark.asyncio
@@ -125,21 +150,29 @@ async def test_schema_access_and_deadline_guards(tmp_path, monkeypatch):
                                                      "effort": "max"})).status_code == 400
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [None, "original"])
 @pytest.mark.parametrize("capture", ["0", "1"])
+@pytest.mark.parametrize("level", [None, "xhigh", "max"])
 @pytest.mark.parametrize("model,underlying", [
     ("hub-claude-opus-5-6", "claude-opus-5-6"),
     ("hub-claude-opus-5-5", "claude-opus-5-5"),
 ])
-async def test_native_cli_cold_and_warm(tmp_path, monkeypatch, resume, capture, model, underlying):
+def test_native_claude_effort_cold_and_warm(tmp_path, monkeypatch, resume, capture, level, model, underlying):
     monkeypatch.setenv("ORCHESTRA_CAPTURE_THINKING", capture)
-    claude = ClaudeBackend(model, str(tmp_path), effort="max", resume_session_id=resume)
+    claude = ClaudeBackend(model, str(tmp_path), effort=level, resume_session_id=resume)
     opts = claude._make_client().options
-    assert (opts.model, opts.effort, opts.resume) == (underlying, "max", resume)
-    assert opts.thinking["type"] == "adaptive"
+    assert (opts.model, opts.effort, opts.resume) == (underlying, level or "high", resume)
+    if level:
+        assert opts.thinking["type"] == "adaptive"
     argv = SubprocessCLITransport(prompt="task", options=opts)._build_command()
-    assert argv[argv.index("--effort") + 1] == "max"
+    assert argv[argv.index("--effort") + 1] == (level or "high")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [None, "original"])
+@pytest.mark.parametrize("capture", ["0", "1"])
+async def test_native_cli_cold_and_warm(tmp_path, monkeypatch, resume, capture):
+    monkeypatch.setenv("ORCHESTRA_CAPTURE_THINKING", capture)
     codex = CodexBackend(models.HUB_ASTRA_MODEL, str(tmp_path), reasoning_effort="max", resume_thread_id=resume)
     assert 'model_reasoning_effort="max"' in codex._codex_command()
     codex._reload_stale_managed_config_before_turn = AsyncMock()
@@ -175,6 +208,9 @@ async def test_legacy_requires_fresh_capabilities_and_exact_selector(alias, mode
     calls = [(name, args["modelSelection"]) for name, args in hub.calls if "modelSelection" in args]
     assert calls == [(name, {"model": remote, "instanceId": instance, "options": {selector: level}})
                      for name in ("t3_thread_launch", "t3_thread_configure")]
+    backend._mc = hub
+    await backend.retarget_model(model, effort="high")
+    assert backend._effort == level
     hub.calls.clear()
     option["id"] = "effort" if selector == "reasoningEffort" else "reasoningEffort"
     with pytest.raises(ValueError):
@@ -275,6 +311,7 @@ async def test_no_local_or_helium_widening(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("old,new,level", [
     ("hubneon", "hubhelium", "xhigh"), ("hubastra", "hubsol", "max"), ("hubopus", "hubneon", "max"),
+    ("hubopus", "hubneon", "xhigh"),
 ])
 async def test_switch_drops_only_previous_model_override(tmp_path, old, new, level):
     worker = await sessions.manager.create_session("worker", str(tmp_path), str(tmp_path), old,

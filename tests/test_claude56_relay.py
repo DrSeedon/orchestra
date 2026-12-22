@@ -22,7 +22,8 @@ ROUTES = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model,bare,effort,expected,orchestrator", [
-    (*ROUTES[0], None, "xhigh", True),
+    (*ROUTES[0], None, "high", True),
+    (*ROUTES[0], "xhigh", "xhigh", False),
     (*ROUTES[1], None, "high", False),
     (*ROUTES[0], "max", "max", False),
     (*ROUTES[1], "medium", "medium", True),

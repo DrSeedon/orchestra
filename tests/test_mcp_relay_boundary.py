@@ -1,5 +1,6 @@
 """MCP tool calls leave direct-relay admission to the session API."""
 
+import json
 import os
 import socket
 import subprocess
@@ -97,11 +98,12 @@ def boundary(tmp_path, monkeypatch, isolated_hub_env):
 
     app = FastAPI()
     app.include_router(sessions.router)
-    ctx = SimpleNamespace(scope=scope, manager=manager, direct="all", studio=STUDIO, calls=[])
+    ctx = SimpleNamespace(scope=scope, manager=manager, direct="all", studio=STUDIO, calls=[], bodies=[])
 
     class ServerTransport(httpx.ASGITransport):
         async def handle_async_request(self, request):
             assert DIRECT_PROVIDERS not in os.environ
+            ctx.bodies.append(json.loads(request.content) if request.content else None)
             with monkeypatch.context() as server_env:
                 # The tool and API normally run in different processes. Expose
                 # the API's configuration only during the in-process HTTP call.

@@ -29,8 +29,9 @@ from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
     DEFAULT_MODEL,
     execution_backend_for_model, backend_for_model, get_model_spec, ensure_hub_worker_allowed,
-    PersistentModeError, require_persistent_worker, HUB_EFFORT_OVERRIDES,
+    PersistentModeError, require_persistent_worker, HUB_EFFORT_OVERRIDES, HUB_OPUS_MODELS,
     hub_worker_context, claude_profile_for_model, provider_account_for_model,
+    resolve_model, is_effort_override, validate_model_change_effort,
 )
 from app.prompting import (
     codex_project_doc_preflight, inject_skills_to_worktree,
@@ -6790,13 +6791,23 @@ class AgentSession:
         pending = self._pending_model_reason
         return pending[1] if pending and pending[0] == self.model else self.model_reason
 
-    async def change_model(self, new_model: str, model_reason: str = "", clean_handoff: bool = False) -> dict:
+    async def change_model(
+        self, new_model: str, model_reason: str = "", clean_handoff: bool = False,
+        *, effort: str | None = None,
+    ) -> dict:
         from app.models import (
             HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE,
             HUB_SOL_ONLY_RULE,
             ensure_hub_orchestrator_allowed,
             validate_model_reason,
         )
+
+        if effort is not None:
+            try:
+                validate_model_change_effort(new_model, effort)
+                new_model = resolve_model(new_model)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
 
         async with self._lifecycle_lock:
             if self.effort == "persistent":
@@ -6822,18 +6833,36 @@ class AgentSession:
                 )
                 return {"ok": False, "error": str(exc), "error_code": error_code}
             self._pending_model_reason = (new_model, reason)
+            result = None
             try:
                 # Failure of the previous turn never grants consent to drop its dialogue.
-                if clean_handoff is True:
-                    result = await self._change_model_locked(new_model, clean_handoff=True)
+                options = {"clean_handoff": True} if clean_handoff is True else {}
+                if effort is not None:
+                    options["effort"] = effort
+                drops_opus_pin = self.effort_pinned and self.model in HUB_OPUS_MODELS and self.model != new_model
+                if effort is not None or drops_opus_pin:
+                    # A cancelled request must leave the database and live session in sync.
+                    change = asyncio.create_task(self._change_model_locked(new_model, **options))
+                    cancelled = False
+                    while not change.done():
+                        try:
+                            await asyncio.shield(change)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    result = change.result()
+                    if cancelled:
+                        raise asyncio.CancelledError
                 else:
-                    result = await self._change_model_locked(new_model)
+                    result = await self._change_model_locked(new_model, **options)
             finally:
-                if self.model == new_model:
+                if self.model == new_model and (effort is None or (result and result.get("changed"))):
                     self.model_reason = reason
                 self._pending_model_reason = None
             if result.get("ok"):
-                self._persist()  # Also persist a new reason when the model itself was already selected.
+                if effort is None:
+                    self._persist()  # Also persist a new reason when the model itself was already selected.
+                else:
+                    result["effort"] = self.effort
                 result["model_reason"] = self.model_reason
             return result
 
@@ -6848,27 +6877,64 @@ class AgentSession:
             return relay_effort(model, effort)
         return effort
 
+    async def _change_claude_effort_locked(self, effort: str) -> dict:
+        """Reconnect the same native Claude session with new launch options on the next turn."""
+        if self.effort == effort and self.effort_pinned:
+            return {"ok": True, "model": self.model, "changed": False}
+
+        if self.effort != effort:
+            try:
+                await self._disconnect_backend()
+            except Exception as error:
+                return {"ok": False, "error": err_text(error), "error_code": "effort_source_release_failed"}
+
+        await self._drain_persist()
+        snapshot = self._to_db_dict()
+        snapshot.update(effort=effort, effort_pinned=True)
+        try:
+            await asyncio.get_running_loop().run_in_executor(_db_executor(), save_session, snapshot)
+        except Exception as error:
+            return {"ok": False, "error": err_text(error), "error_code": "effort_persistence_failed"}
+
+        old_effort = self.effort
+        self.effort = effort
+        self.effort_pinned = True
+        self._log("status", f"effort change: {old_effort or '(none)'} → {effort} ({self.model})")
+        return {
+            "ok": True,
+            "model": self.model,
+            "old_model": self.model,
+            "runtime": "claude",
+            "old_runtime": "claude",
+            "runtime_changed": False,
+            "native_session_reset": False,
+            "history_transfer": {"mode": "native_resume"},
+            "changed": True,
+        }
+
     async def _change_runtime_chat_locked(
         self,
         new_model: str,
         old_model: str,
         old_runtime: str,
-        *, clean_handoff: bool = False,
+        *, clean_handoff: bool = False, effort: str | None = None,
     ) -> dict:
         """Start a fresh runtime with a bounded, explicit handoff."""
         new_runtime = execution_backend_for_model(new_model)
-        target_effort = self.effort
-        if (new_model.startswith("hub-") and new_runtime != "hub") or (
-            self.effort and self.effort == HUB_EFFORT_OVERRIDES.get(old_model)
-        ) or new_model in HUB_EFFORT_OVERRIDES:
+        target_effort = effort if effort is not None else self.effort
+        if effort is None and (
+            old_model in HUB_OPUS_MODELS or is_effort_override(old_model, self.effort)
+            or new_model in HUB_EFFORT_OVERRIDES
+            or (new_model.startswith("hub-") and new_runtime != "hub")
+        ):
             target_effort = self._hub_switch_effort(new_model, new_runtime)
         tail = await self._build_runtime_handoff(clean_handoff=clean_handoff)
         handoff_mode = "clean_handoff_v1" if clean_handoff else "chat_history_v1"
 
         old_session_id = self.session_id
         try:
-            await self._drain_persist()
             await self._disconnect_backend()
+            await self._drain_persist()
         except Exception as error:
             return {
                 "ok": False,
@@ -6892,7 +6958,7 @@ class AgentSession:
         snapshot.update({
             "model": new_model,
             "effort": target_effort or "",
-            "effort_pinned": False,
+            "effort_pinned": effort is not None,
             "backend_type": new_runtime,
             "session_id": "",
             "provider_cost_baseline_usd": 0.0,
@@ -6903,6 +6969,8 @@ class AgentSession:
             "context_tokens": 0,
             "session_id_history": json.dumps(new_history) if new_history else "[]",
         })
+        if self._pending_model_reason and self._pending_model_reason[0] == new_model:
+            snapshot["model_reason"] = self._pending_model_reason[1]
         try:
             await asyncio.get_running_loop().run_in_executor(
                 _db_executor(), save_session, snapshot,
@@ -6917,7 +6985,7 @@ class AgentSession:
 
         self.model = new_model
         self.effort = target_effort
-        self.effort_pinned = False
+        self.effort_pinned = effort is not None
         self.backend_type = new_runtime
         self.session_id = ""
         self._last_cost = 0.0
@@ -7144,9 +7212,11 @@ class AgentSession:
             native_context_tokens=native_tokens,
         )
 
-    async def _change_model_locked(self, new_model: str, *, clean_handoff: bool = False) -> dict:
+    async def _change_model_locked(
+        self, new_model: str, *, clean_handoff: bool = False, effort: str | None = None,
+    ) -> dict:
         old_model = self.model
-        if old_model == new_model:
+        if old_model == new_model and effort is None:
             return {"ok": True, "model": new_model, "changed": False}
         if self._handoff_recovery_required:
             return {
@@ -7168,6 +7238,18 @@ class AgentSession:
 
         old_runtime = self.backend_type or backend_for_model(old_model)
         new_runtime = execution_backend_for_model(new_model)
+        if effort is not None:
+            if old_model != new_model:
+                return await self._change_runtime_chat_locked(
+                    new_model, old_model, old_runtime, clean_handoff=clean_handoff, effort=effort,
+                )
+            if old_runtime != "claude" or new_runtime != "claude":
+                return {
+                    "ok": False,
+                    "error": "changing effort requires a direct Claude session that can resume",
+                    "error_code": "effort_native_resume_unsupported",
+                }
+            return await self._change_claude_effort_locked(effort)
         runtime_changed = old_runtime != new_runtime
         relay_model_change = new_runtime == "claude" and new_model.startswith("hub-")
         # CLAUDE_CONFIG_DIR / Antigravity auth_home, credentials and proxy are fixed when
@@ -7510,7 +7592,7 @@ class AgentSession:
         if backend is not None:
             try:
                 options = {}
-                if hub_switch and target_effort and target_effort == HUB_EFFORT_OVERRIDES.get(new_model):
+                if hub_switch and is_effort_override(new_model, target_effort):
                     options["effort"] = target_effort
                 retargeted = backend.retarget_model(new_model, **options)
                 if inspect.isawaitable(retargeted):
@@ -7546,7 +7628,7 @@ class AgentSession:
             if backend is not None:
                 try:
                     options = {}
-                    if hub_switch and self.effort and self.effort == HUB_EFFORT_OVERRIDES.get(old_model):
+                    if hub_switch and is_effort_override(old_model, self.effort):
                         options["effort"] = self.effort
                     rolled_back = backend.retarget_model(old_model, **options)
                     if inspect.isawaitable(rolled_back):

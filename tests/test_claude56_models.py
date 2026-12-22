@@ -156,8 +156,11 @@ def test_hub56_direct_studio_admission_and_revocation(family, monkeypatch):
 
 def test_hub56_effort_is_version_and_family_specific():
     for alias in ("hubopus", "hubopus5.6", "hubopus55"):
-        models.validate_model_effort(alias, "xhigh")
-        models.validate_effort_override(alias, "max")
+        for level in ("xhigh", "max"):
+            models.validate_model_effort(alias, level)
+            models.validate_effort_override(alias, level)
+            assert models.is_effort_override(alias, level)
+        assert models.HUB_EFFORT_OVERRIDES[models.resolve_model(alias)] == "max"
     for alias in ("hub", "hubsonnet", "hubsonnet5.6"):
         models.validate_model_effort(alias, "high")
         for effort in ("xhigh", "max", "persistent"):
@@ -166,3 +169,37 @@ def test_hub56_effort_is_version_and_family_specific():
     for alias in ("hubsonnet5.6", "opus5.6", "sonnet5.6"):
         with pytest.raises(ValueError, match="effort override"):
             models.validate_effort_override(alias, "max")
+
+
+def test_effort_override_excludes_defaults_and_persistent_mode():
+    assert models.is_effort_override("hubneon", "xhigh")
+    assert models.is_effort_override("hubastra", "max")
+    assert not models.is_effort_override("hubastra", "xhigh")
+    assert not models.is_effort_override("hubneon", "max")
+    models.validate_model_effort("hubastra", "xhigh")
+    models.validate_model_effort("hubastra", "persistent")
+    for alias in ("hubopus", "hubopus55", "hubneon", "hubastra", "opus", "hubsonnet"):
+        for level in (None, "high", "persistent"):
+            assert not models.is_effort_override(alias, level)
+
+
+def test_model_change_rejects_non_string_model():
+    with pytest.raises(ValueError, match="model"):
+        models.validate_model_change_effort([], "max")
+
+
+@pytest.mark.parametrize("model", ["hubopus", " HUBOPUS5.6 ", models.HUB_OPUS56_MODEL])
+def test_model_change_effort_accepts_only_explicit_hub_opus_56_levels(model):
+    for level in (None, "xhigh", "max"):
+        models.validate_model_change_effort(model, level)
+    for level in ("low", "medium", "high", "persistent", "MAX", "", [], {}, 0, False):
+        with pytest.raises(ValueError, match="effort"):
+            models.validate_model_change_effort(model, level)
+
+
+@pytest.mark.parametrize("model", ["hubopus55", "opus", "hubsonnet", "hubastra", "hubneon", "hubsol"])
+def test_other_model_changes_keep_existing_effort_contract(model):
+    models.validate_model_change_effort(model, None)
+    for level in ("xhigh", "max"):
+        with pytest.raises(ValueError, match="effort"):
+            models.validate_model_change_effort(model, level)

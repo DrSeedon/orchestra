@@ -22,9 +22,21 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhelium` | High. Default fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` | Admitted Hub Grok worker (owner decision, 2026-12-04). |
-| `hubopus` | Opus 5.6 via Direct Relay, `xhigh`. Use in designated studios. Elsewhere use only on direct owner order or for a Triplet or Quartet explicitly requested by the owner. Honor `deny_hub`. Work in a single thread without internal subagents or nested workflows. |
-| `hubopus55` | Opus 5.5 compatibility route for explicit rollback. Keep the same owner authorization and single-thread limits. |
+| `hubopus` | Opus 5.6 via Direct Relay, `high` by default. Reserve for 3D and model work, UI/UX, complex architecture, hard bugs and councils. |
+| `hubopus55` | Opus 5.5 legacy fallback at `high` for existing sessions only. Use `hubopus` for new Opus appointments. |
 | `hubsonnet` | Sonnet 5.6 via Direct Relay, `high`. Designated studio projects only. |
+
+Hub Opus is eligible in any project when Direct Relay, `deny_hub` and quota gates
+admit it. Each Opus worker runs in a single thread without subagents or nested
+workflows. Launch larger batches in waves of four or five. Count all active Opus
+workers toward the five-worker limit and use smaller waves as needed.
+
+Use explicit `xhigh` or `max` only for targeted difficult architecture, stuck bugs or
+key visuals. Show a concrete result by the second iteration.
+
+Use the separate `hubastra`, `hubsol`, `hubneon` and `hubhelium` pools for routine
+coding, SDK and integration work, simulations, scripts, tests, builds and
+coordination to conserve Claude quota.
 
 Direct Anthropic `sonnet` uses Sonnet 5.6 at `high` in designated studio projects.
 Hub and direct Anthropic Sonnet 5.5 IDs are retained for historical lookup only.
@@ -43,7 +55,7 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.6 via Direct Relay) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok`.
 - **No family duplication:** use at most one Gemini in any council, across all variants and routes.
-- **Opus gate in councils.** An explicit owner request for a Triplet or Quartet authorizes `hubopus` for that council wherever the model and quota gates admit it. Report any blocker, including disabled Direct Relay or `deny_hub`.
+- Apply the same Hub Opus admission to councils. Report any blocker, including disabled Direct Relay, `deny_hub` or quota.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
   - **Mode C (3-round Red-Team council)** is the default whenever a Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Reassign reviewers as adversaries of the frozen hybrid. Each reports new evidenced defects or returns exactly `NO_NEW_DEFECTS_FOUND`. Stop after round three.
   - **Mode A (1 round, blind)** when asked for blind review or independent parallel coverage of different files, modules or areas.
@@ -56,8 +68,10 @@ For evidence-heavy research verification, load `deep-research-swarm`.
 
 - `luna`: **only for crons, watchdogs (`*-cron`, `*-watch*`), periodic digests and trivial alerts** (owner decision, 2026-12-08: do not spawn `luna` for complex, multi-step, engineering, analytical or creative tasks). Set `model_reason` to the cron or watchdog requirement.
 - **Local `sol` is banned for agent workers** (owner decision, 2026-12-07;
-  hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Send all coding,
-  refactoring, audits and complex engineering to the Hub (`hubsol` / `hubneon` / `hubhelium` / `hubastra`, `$0` local quota); for complex local VPS tasks requiring VPS files/credentials, use `agy-sonnet` (while `3p < 70%`) or handle cleanly via Hub without secrets.
+  hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Route coding,
+  refactoring, audits and complex engineering through the Hub pools above. For
+  complex VPS work that requires local files or credentials, use `agy-sonnet`
+  (while `3p < 70%`) or use Hub with secrets excluded.
 
 ### Local Antigravity · $100/month · 5× quota (orchestrators & Kesha priority)
 

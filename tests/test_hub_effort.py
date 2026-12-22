@@ -120,15 +120,46 @@ async def test_retarget_refuses_claude_without_changing_effort():
     assert hub.calls[-1][1]["modelSelection"]["options"] == {"reasoningEffort": "high"}
 
 
-@pytest.mark.parametrize("role", ["orchestrator", "worker"])
-def test_hub_policy_matches_native_claude(role):
+@pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle"])
+def test_hub_and_native_effort_policies(role):
     policy = get_role("default", role).effort
     assert resolve_effort(policy, "hub-gpt-6.2-sol", "hub") == "high"
     assert resolve_effort(policy, "hub-gemini-4-neon", "hub") == "high"
-    for hub, native, expected in [
-        ("hub-claude-opus-5-5", "claude-opus-5-5[1m]", "xhigh"),
-        ("hub-claude-sonnet-5-5", "claude-sonnet-5-5[1m]", "high")]:
-        assert resolve_effort(policy, hub, "hub") == resolve_effort(policy, native, "claude") == expected
+    for version in ("5-5", "5-6"):
+        for family in ("opus", "sonnet"):
+            model = f"claude-{family}-{version}"
+            assert policy[f"hub-{model}"] == "high"
+            assert resolve_effort(policy, f"hub-{model}", "hub") == "high"
+            assert resolve_effort(policy, f"{model}[1m]", "claude") == ("xhigh" if family == "opus" else "high")
+
+
+@pytest.mark.parametrize("alias", ["hubopus", "hubopus55"])
+def test_opus_fallback_preserves_explicit_manifest_settings(alias):
+    for policy in (None, {}, {"codex": "medium"}):
+        assert resolve_effort(policy, alias, "hub") == "high"
+        assert resolve_effort(policy, "opus", "claude") is None
+    assert resolve_effort({"hub": "medium"}, alias, "hub") == "medium"
+    assert resolve_effort("xhigh", alias, "hub") == "xhigh"
+
+
+@pytest.mark.asyncio
+async def test_legacy_opus_without_effort_configures_high_before_resume():
+    _, hub, state = setup()
+    state.thread_id = "original"
+    backend = HubBackend("hub-claude-opus-5-5", ".", resume_session_id="original")
+    await backend._start(hub, state, "resume")
+    assert [name for name, _ in hub.calls] == [
+        "orchestrator_capabilities", "t3_thread_configure", "t3_thread_send"]
+    assert hub.calls[1][1]["modelSelection"]["options"] == {"effort": "high"}
+
+
+@pytest.mark.asyncio
+async def test_retarget_to_legacy_opus_without_role_uses_its_own_default():
+    backend, hub, state = setup("medium")
+    state.thread_id = "original"
+    await backend.retarget_model("hub-claude-opus-5-5")
+    assert backend._effort == "high"
+    assert hub.calls[-1][1]["modelSelection"]["options"] == {"effort": "high"}
 
 
 @pytest.mark.asyncio

@@ -21,15 +21,17 @@ DASHBOARD_MODELS = [
 
 
 @pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "full-cycle"])
-def test_spawning_prompts_deliver_the_direct_opus_and_rollback_policy(role):
+def test_spawning_prompts_deliver_the_direct_opus_and_legacy_fallback_policy(role):
     prompt = pipeline.build_system_prompt("default", role)
     routing = prompt.split("<model-routing>", 1)[1].split("</model-routing>", 1)[0]
     rows = dict(re.findall(r"^\| `([^`]+)` \| (.+) \|$", routing, re.MULTILINE))
-    assert all(term in rows["hubopus"] for term in ("Opus 5.6", "Direct Relay", "`xhigh`", "`deny_hub`"))
-    assert all(term in rows["hubopus55"] for term in ("Opus 5.5", "rollback"))
+    assert all(term in rows["hubopus"] for term in ("Opus 5.6", "Direct Relay", "`high`"))
+    assert all(term in rows["hubopus55"] for term in ("Opus 5.5", "`high`", "fallback"))
     assert all(term in rows["hubsonnet"] for term in ("Sonnet 5.6", "Direct Relay", "`high`", "studio"))
     assert "3p-5h < 70%" in routing and "3p-weekly < 70%" in routing
-    assert "nested workflows" in rows["hubopus"]
+    routing_text = " ".join(routing.split())
+    for term in ("`deny_hub`", "nested workflows", "`xhigh`", "`max`"):
+        assert term in routing_text
 
 
 def test_council_skill_uses_the_canonical_opus_in_both_rosters():
@@ -42,15 +44,14 @@ def test_council_skill_uses_the_canonical_opus_in_both_rosters():
         "Triplet": ["hubastra", "hubopus", "hubneon"],
         "Quartet": ["hubastra", "hubopus", "hubneon", "hubgrok"],
     }
-    assert all(term in skill for term in ("Opus 5.6", "Direct Relay", "`deny_hub`", "nested workflows"))
+    assert all(term in skill for term in ("Opus 5.6", "`high`", "Direct Relay", "`deny_hub`", "nested workflows"))
 
 
 @pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle"])
-def test_manifest_effort_keeps_versioned_opus_ids_and_sonnet(role):
+def test_manifest_defaults_both_hub_opus_versions_and_hub_sonnet_to_high(role):
     effort = pipeline.get_role("default", role).effort
-    for model in (OPUS56, *OPUS55_IDS[:2]):
-        assert pipeline.resolve_effort(effort, model, "hub" if model.startswith("hub-") else "claude") == "xhigh"
-    assert pipeline.resolve_effort(effort, SONNET56, "hub") == "high"
+    for model in (OPUS56, OPUS55_IDS[0], SONNET56):
+        assert pipeline.resolve_effort(effort, model, "hub") == "high"
 
 
 @pytest.mark.browser

@@ -221,7 +221,7 @@ SELECTABLE_MODEL_SPECS: tuple[ModelSpec, ...] = (
         id=HUB_SONNET55_MODEL, name="Hub: Sonnet 5.5",
         runtime="hub", provider="hub", default_dashboard=False, default_agents=False,
     ),
-    # Hub Opus uses xhigh; Hub Sonnet uses high.
+    # Hub Opus and Sonnet default to high, including compatibility routes.
     ModelSpec(
         id=HUB_OPUS55_MODEL, name="Hub: Opus 5.5",
         runtime="hub", provider="hub", default_dashboard=False, default_agents=False,
@@ -1558,9 +1558,9 @@ def set_model_flags(
 
 
 _HUB_CLAUDE_HINT = (
-    "Use model='hubopus' (xhigh effort) in designated studios. Elsewhere use it only on direct "
-    "owner order or for a Triplet or Quartet explicitly requested by the owner. "
-    "Reserve model='hubsonnet' (high) for designated studios. Honor Direct Relay, deny_hub and quota gates. "
+    "Use model='hubopus' (high effort) for specialist tasks in any project, subject to "
+    "deny_hub, Direct Relay availability and quotas. Keep routine work on ordinary routes. "
+    "Reserve model='hubsonnet' (high) for designated studios. "
 )
 
 
@@ -2817,13 +2817,35 @@ def validate_helium_effort(model: str, effort: str | None) -> None:
             raise ValueError(f"model '{model}' does not support effort '{effort}'")
 
 
-# Only these exact pairs can override a role's effort at session creation.
-# Persistent workers have their own admission and deadline checks.
+HUB_DEFAULT_EFFORT = "high"
+# The dashboard offers one opt-in level per model.
 HUB_EFFORT_OVERRIDES = {
     **dict.fromkeys(HUB_OPUS_MODELS, "max"),
     HUB_ASTRA_MODEL: "max",
     HUB_NEON_MODEL: "xhigh",
 }
+
+
+def is_effort_override(model: str, effort: str | None) -> bool:
+    """Model-scoped choices pinned at spawn. Persistent mode has separate admission."""
+    if effort is None:
+        return False
+    model = model.lower().strip()
+    model = ALIASES.get(model, model)
+    return HUB_EFFORT_OVERRIDES.get(model) == effort or (model in HUB_OPUS_MODELS and effort == "xhigh")
+
+
+def validate_model_change_effort(model: str, effort: str | None) -> None:
+    """Only Hub Opus 5.6 supports an explicit effort on an existing session."""
+    if not isinstance(model, str):
+        raise ValueError("model must be a string")
+    if effort is None:
+        return
+    if isinstance(effort, str):
+        target = resolve_model(model)
+        if target == HUB_OPUS56_MODEL and is_effort_override(target, effort):
+            return
+    raise ValueError("model changes only support effort 'xhigh' or 'max' on hubopus (Opus 5.6)")
 
 
 def validate_model_effort(model: str, effort: str | None) -> None:
@@ -2836,7 +2858,8 @@ def validate_model_effort(model: str, effort: str | None) -> None:
     if model == HUB_SONNET56_MODEL:
         raise ValueError(f"model '{model}' does not support effort '{effort}'")
     if model in HUB_EFFORT_OVERRIDES:
-        if effort in ("xhigh", HUB_EFFORT_OVERRIDES[model]) or (model == HUB_ASTRA_MODEL and effort == "persistent"):
+        # Astra also accepts xhigh in manifests and persistent with separate admission.
+        if is_effort_override(model, effort) or (model == HUB_ASTRA_MODEL and effort in ("xhigh", "persistent")):
             return
         raise ValueError(f"model '{model}' does not support effort '{effort}'")
     if model.removeprefix("antigravity/") in ANTIGRAVITY_NEON_RAW_MODELS and effort in ("max", "xhigh"):
@@ -2846,7 +2869,7 @@ def validate_model_effort(model: str, effort: str | None) -> None:
 def validate_effort_override(model: str, effort: str, *, standalone: bool = False) -> None:
     model = model.lower().strip()
     model = ALIASES.get(model, model)
-    if HUB_EFFORT_OVERRIDES.get(model) == effort:
+    if is_effort_override(model, effort):
         return
     if standalone and backend_for_model(model) == "codex" and effort in ("low", "medium", "high", "xhigh"):
         return

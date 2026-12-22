@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Changed** Hub Opus 5.6 and the 5.5 compatibility route default to
+  `high`. For Hub Opus 5.6, `spawn_worker` and `change_worker_model` accept
+  explicit `xhigh` and `max` choices that persist across restarts.
+  Local Opus defaults remain unchanged (V-1749).
+
 - **Changed** The lightbox and file viewer keep the fast HD preview on
   first open. Zooming in on a downscaled image loads the original once
   without interrupting panning. A new 1:1 button shows the image at its

@@ -19,7 +19,9 @@ from typing import Literal, Union
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models import ALIASES, HUB_ASTRA_MODEL, MODELS, validate_model_effort
+from app.models import (
+    ALIASES, HUB_ASTRA_MODEL, HUB_DEFAULT_EFFORT, HUB_OPUS_MODELS, MODELS, validate_model_effort,
+)
 from app.tool_scoping import parse_disabled_tools
 
 logger = logging.getLogger(__name__)
@@ -647,19 +649,19 @@ def default_codex_effort(model: str, *, role: str = "", is_orchestrator: bool = 
 
 def resolve_effort(effort: EffortSpec | None, model: str, runtime: str, *,
                    at_spawn: bool = False) -> str | None:
-    """Ступень эффорта под конкретную модель спавна.
+    """Resolve the effort for a canonical model ID or alias.
 
-    Скаляр — как раньше. Карта — точный id модели → рантайм → ``default`` → None.
-    ``model`` ожидается уже канонизованным (``resolve_model``), но alias тоже переживёт.
+    Maps resolve by exact model, runtime, then ``default``. Hub Opus falls back to high.
     """
+    canonical = _canon_model(model)
+    fallback = HUB_DEFAULT_EFFORT if canonical in HUB_OPUS_MODELS else None
     if isinstance(effort, str):
         if effort == "persistent":
             raise ValueError("persistent requires an exact model binding")
-        validate_model_effort(_canon_model(model), effort)
+        validate_model_effort(canonical, effort)
         return effort or None
     if not isinstance(effort, dict):
-        return None
-    canonical = _canon_model(model)
+        return fallback
     if effort.get(canonical):
         if effort[canonical] == "persistent":
             if canonical != HUB_ASTRA_MODEL:
@@ -688,7 +690,7 @@ def resolve_effort(effort: EffortSpec | None, model: str, runtime: str, *,
         if val:
             validate_model_effort(canonical, val)
             return val
-    return None
+    return fallback
 
 
 def get_role(pipeline_name: str, role: str) -> ResolvedRole | None:

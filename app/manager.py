@@ -58,7 +58,7 @@ from app.models import (
     get_model_spec,
     resolve_model,
     runtime_for_record,
-    scope_gate_kwargs, validate_effort_override, HUB_EFFORT_OVERRIDES,
+    scope_gate_kwargs, validate_effort_override, is_effort_override,
 )
 from app.pipeline import (
     DEFAULT_PIPELINE,
@@ -1093,7 +1093,7 @@ class SessionManager:
             disabled_tools=parse_disabled_tools(disabled_tools),
             mcp_servers_custom=custom_mcp,
             backend_type=bt, effort=effort, task_id=task_id, description=description,
-            effort_pinned=effort_override is not None and effort_override == HUB_EFFORT_OVERRIDES.get(model),
+            effort_pinned=is_effort_override(model, effort_override),
             persistent_deadline_at=time.time() + persistent_deadline_seconds if persistent else None,
             base_branch=base_branch,
             owned_dirs=owned_dirs,

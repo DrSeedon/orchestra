@@ -57,7 +57,7 @@ def test_native_backend_opt_in_preserves_hub_identity(tmp_path, monkeypatch, mod
     assert _cached_quota_snapshot(provider, model)["display"] == ()
     assert hub_relay.direct_backend_type(underlying) is None
     if provider == "claude":
-        assert native._effort == ("xhigh" if "opus" in model else "high")
+        assert native._effort == "high"
     elif provider == "antigravity":
         assert native.effort == "high"
         assert native.app_session_id == "worker"
@@ -107,16 +107,17 @@ def test_codex_uses_relay_routing_and_private_mcp_config(tmp_path, monkeypatch):
     assert backend.model == "gpt-6.2-astra"
 
 
-def test_claude_relay_opts_use_isolated_home(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-opus-5-6"])
+def test_claude_relay_opts_use_isolated_home(tmp_path, monkeypatch, model):
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path))
     monkeypatch.setenv("ORCHESTRA_HUB_RELAY_BASE", "http://127.0.0.1:18180/")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "local"))
-    backend = ClaudeBackend("hub-claude-opus-5-5", str(tmp_path), is_orchestrator=True)
+    backend = ClaudeBackend(f"hub-{model}", str(tmp_path), is_orchestrator=True)
     opts = backend._make_client().options
     assert opts.cli_path == str(tmp_path / "bin/claude")
-    assert opts.model == "claude-opus-5-5"
-    assert opts.effort == "xhigh"
+    assert opts.model == model
+    assert opts.effort == "high"
     assert opts.env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18180"
     assert opts.env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-home")
     assert Path(opts.env["CLAUDE_CONFIG_DIR"]).is_dir()

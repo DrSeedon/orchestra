@@ -31,9 +31,10 @@ def test_hub_alternative_hint_is_available_for_native_subscription_routes(model,
     hint = hub_alternative_hint(model)
 
     # Owner stack: name the recommended Hub routes and exclude forbidden routes (V-1318).
-    for route in ("hubopus' (xhigh effort)", "hubsonnet' (high)", "model='hubneon'",
+    for route in ("hubopus' (high effort)", "hubsonnet' (high)", "model='hubneon'",
                   "model='hubhelium'", "model='hubsol'", "model='hubastra'"):
         assert route in hint
+    assert all(term in hint for term in ("specialist", "any project", "deny_hub", "Direct Relay", "quota"))
     assert all(route not in hint for route in ("hubluna", "hubargon", "hubcarbon", "hubhaiku"))
 
 

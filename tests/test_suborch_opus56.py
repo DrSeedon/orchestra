@@ -22,7 +22,7 @@ def isolate_optional_mcp_diagnostics(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model,canonical,effort", [
-    ("hubopus", OPUS56, "xhigh"), ("hubopus5.6", OPUS56, "xhigh"), (OPUS56, OPUS56, "xhigh"),
+    ("hubopus", OPUS56, "high"), ("hubopus5.6", OPUS56, "high"), (OPUS56, OPUS56, "high"),
     ("hubsonnet", SONNET56, "high"), ("hubsonnet5.6", SONNET56, "high"), (SONNET56, SONNET56, "high"),
     ("hub", SONNET56, "high"),
 ])

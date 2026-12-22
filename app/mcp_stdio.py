@@ -128,7 +128,13 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
-    "spawn_worker": "Spawn worktree worker with task_id OR auto_task_title and owned_dirs array. Reuse delivery_id on retry. Effort accepts max on hubopus/hubastra, xhigh on hubneon, persistent on hubastra with acceptance_command.",
+    "spawn_worker": (
+        "Spawn worktree worker with task_id OR auto_task_title and owned_dirs array. Reuse delivery_id on retry. "
+        "The default pipeline uses high for all Hub aliases. Hub Opus 5.6 (hubopus, hubopus5.6) "
+        "accepts explicit xhigh/max in any project. "
+        "Hub Sonnet requires a designated studio. Both require Direct Relay and respect deny_hub. "
+        "hubneon accepts xhigh, hubastra max or persistent with acceptance_command."
+    ),
     "send_message": "Wake agent. Reuse UUID delivery_id on retry. Quota queues. Steer via kind=blocked|out_of_scope|false_premise|urgent|interrupt.",
     "search_logs": "Regex search logs by dates (YYYY-MM-DD) and kinds. Use get_log_context on hits; narrow dates if truncated.",
     "list_agents": "List orchestrators and workers in project.",
@@ -1759,8 +1765,10 @@ async def spawn_worker(name: str, task: str, repo_path: str,
     auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
     as exact names and mcp_servers as a JSON object. Empty base_branch uses pipeline policy.
     Retry ambiguous calls with the same delivery_id and inputs. Quota gates precede allocation.
-    Leave effort empty for pipeline defaults. Choose max for hubopus or hubastra, xhigh for hubneon,
-    or persistent for hubastra workers only with acceptance_command,
+    Omit effort to follow the pipeline (high for all Hub aliases in the default pipeline). Hub Opus 5.6 (hubopus,
+    hubopus5.6) accepts explicit xhigh or max in any project. Hub Sonnet (hubsonnet)
+    requires a designated studio project. Both require Direct Relay and respect deny_hub.
+    Choose xhigh for hubneon, max for hubastra, or persistent for hubastra workers only with acceptance_command,
     active Pro weekly usage <70%, one globally, persistent_deadline_seconds 600..21600 (default 7200).
     """
     if not model:
@@ -3120,23 +3128,36 @@ async def notify_user(reason: str, kind: str = "legacy") -> str:
 
 
 @mcp.tool()
-async def change_worker_model(name: str, model: str, model_reason: str = "", clean_handoff: bool = False, scope: str = "") -> str:
+async def change_worker_model(name: str, model: str, model_reason: str = "", clean_handoff: bool = False,
+                              scope: str = "", effort: Literal["xhigh", "max"] | None = None) -> str:
     """Change an idle worker's model. By default (clean_handoff=False), even after a
     failed turn, the native session continues when possible and a fresh runtime receives
     bounded recent dialogue (chat_history_v1). Explicitly pass clean_handoff=True for
     a fresh task-only handoff with git state and failure evidence (clean_handoff_v1).
     A refused transfer returns an error. Refused while the worker is
-    running or compacting. Hub Sonnet (hubsonnet, high) requires a designated studio project. Hub Opus (hubopus, xhigh) also permits explicit owner orders. Other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhelium (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
-    from app.models import preflight_mcp_worker_model, HUB_SOL_ONLY_RULE, resolve_model
+    running or compacting. The default pipeline uses high for all Hub aliases. Only Hub Opus 5.6 (hubopus,
+    hubopus5.6) accepts explicit effort xhigh or max on change, in any project.
+    Hub Sonnet (hubsonnet) requires a designated studio project. Both require Direct Relay
+    and respect deny_hub. Hub Codex admits only hubsol and hubastra. Hub Gemini workers
+    use hubneon or hubhelium. Protected local luna retains its reason requirement.
+    Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
+    from app.models import HUB_SOL_ONLY_RULE, preflight_mcp_worker_model, resolve_model
 
     target_scope = (scope or "").strip() or SCOPE
     try:
-        resolve_model(model)
+        canonical = resolve_model(model)
         model_reason = preflight_mcp_worker_model(model, model_reason, scope=target_scope)
     except ValueError as exc:
         raise ApiToolError(code=HUB_SOL_ONLY_RULE, message=str(exc),
                            details={"field": "model"}) from exc
     body = {"scope": target_scope, "model": model, "via": "mcp"}
+    if effort is not None:
+        from app.models import validate_model_change_effort
+        try:
+            validate_model_change_effort(canonical, effort)
+        except ValueError as exc:
+            raise ApiToolError(code="invalid_argument", message=str(exc), details={"field": "effort"}) from exc
+        body["effort"] = effort
     if clean_handoff is True:
         body["clean_handoff"] = True
     if model_reason:
@@ -3144,17 +3165,21 @@ async def change_worker_model(name: str, model: str, model_reason: str = "", cle
     result = await _api("POST", f"/api/sessions/{name}/change-model", json=body)
     if isinstance(result, dict) and result.get("error"):
         return f"Model change failed: {result['error']}"
+    applied = result.get("effort") if effort is not None else None
+    effort_detail = f"; effort={applied}" if applied else ""
     if isinstance(result, dict) and result.get("changed"):
         transfer = result.get("history_transfer") or {}
-        mode = transfer.get("mode", "unknown")
-        detail = f"; history transfer={mode}"
+        mode = transfer.get("mode", None if applied else "unknown")
+        detail = f"; history transfer={mode}" if mode else ""
         if "chars" in transfer:
             detail += f" ({transfer['chars']} chars)"
+        if applied and result.get("old_model") == result.get("model"):
+            return f"Effort changed for {canonical}{effort_detail}{detail}"
         return (
             f"Model changed: {result.get('old_model')} → {result.get('model')}"
-            f"{detail}"
+            f"{effort_detail}{detail}"
         )
-    return f"Model already {result.get('model', model)}"
+    return f"Model already {result.get('model', model)}{effort_detail}"
 
 
 def _merge_local_result(

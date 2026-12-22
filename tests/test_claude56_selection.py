@@ -108,14 +108,15 @@ assert.equal(alerts.length, 7);
 
 
 @pytest.mark.parametrize("role", ["orchestrator", "sub-orchestrator", "worker", "full-cycle"])
-def test_default_pipeline_claude56_effort_matches_claude55(role):
+def test_default_pipeline_claude_effort_by_route(role):
     policy = get_role("default", role).effort
     for model, runtime, expected in (
         ("claude-opus-5-6[1m]", "claude", "xhigh"),
         ("claude-sonnet-5-6[1m]", "claude", "high"),
-        ("hub-claude-opus-5-6", "hub", "xhigh"),
-        ("hub-claude-sonnet-5-6", "hub", "high"),
+        ("hub-claude-opus-5-6", "claude", "high"),
+        ("hub-claude-sonnet-5-6", "claude", "high"),
     ):
         previous = model.replace("5-6", "5-5")
         assert policy[model] == policy[previous] == expected
         assert resolve_effort(policy, model, runtime) == expected
+        assert resolve_effort(policy, previous, "hub" if model.startswith("hub-") else runtime) == expected

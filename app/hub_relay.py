@@ -66,10 +66,10 @@ def relay_underlying_model(model_id: str, *, effort: str | None = None) -> str:
 
 
 def relay_effort(model_id: str, effort: str | None) -> str:
-    from app.models import HUB_OPUS_MODELS, validate_model_effort
+    from app.models import HUB_DEFAULT_EFFORT, validate_model_effort
 
     validate_model_effort(model_id, effort)
-    return effort or ("xhigh" if model_id in HUB_OPUS_MODELS else "high")
+    return effort or HUB_DEFAULT_EFFORT
 
 
 def relay_root() -> Path:
