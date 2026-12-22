@@ -390,6 +390,7 @@ async def _write(operation, *args):
 async def startup():
     if configured():
         await _write(reconcile_startup)
+        await _recover_file_results()
 
 
 async def session_destination(session_id, chat_id, topic_id):
@@ -592,6 +593,10 @@ def file_target(c, event_id):
 
 _ACCEPTED = re.compile(r"\bFiles? accepted; event_id=([0-9a-fA-F-]{36}); state=")
 _PUBLISHED = re.compile(r"Artifact published \(id=([A-Za-z0-9_-]{22}), expires_at=")
+_FILE_TOOLS = ("mcp__orchestra__send_file", "mcp__orchestra__send_files")
+_NATIVE_RETRIES = (0, 1, 3, 10, 30, 60, 120)
+_NATIVE_LIMIT = 64
+_native_pending = set()
 
 
 def _bind_receipt(c, dest, log, resolved_name=""):
@@ -609,7 +614,7 @@ def _bind_receipt(c, dest, log, resolved_name=""):
         return c.execute("""UPDATE tg_read_deliveries SET log_id=?,ack_id=?
                             WHERE session_id=? AND chat_id=? AND topic_id=? AND source=? AND log_id=0""",
                          (log["id"], log["id"], *dest, "artifact:" + match[1])).rowcount > 0
-    if tool not in ("mcp__orchestra__send_file", "mcp__orchestra__send_files"):
+    if tool not in _FILE_TOOLS:
         return False
     match = _ACCEPTED.search(log["content"])
     if not match:
@@ -640,6 +645,159 @@ async def link_receipt(dest, log, resolved_name=""):
     if dest and (_ACCEPTED.search(log["content"]) or _PUBLISHED.search(log["content"])):
         if await _write(_link_receipt, dest, log["id"], resolved_name):
             changed(dest)
+    elif (dest and log["type"] == "tool_result" and log["content"] == ""
+          and log.get("tool_is_error") == 0 and log.get("tool_name") in _FILE_TOOLS
+          and isinstance(log.get("tool_use_id"), str) and log["tool_use_id"].startswith("acp:")):
+        _queue_file_results(dest, [log["id"]])
+
+
+def _native_backlog(dest):
+    """A stream cursor can already be past an empty result when the CLI flushes."""
+    backlog = []
+    with db._conn() as c:
+        destinations = [dest] if dest else c.execute("""
+            SELECT DISTINCT d.session_id,d.chat_id,d.topic_id FROM tg_read_deliveries d
+            JOIN sessions s ON s.id=d.session_id AND s.status<>'archived'
+            WHERE d.ack_id=0 AND d.log_id=0 AND d.source GLOB 'file:*'
+            LIMIT ?""", (_NATIVE_LIMIT,)).fetchall()
+        for target in destinations:
+            target = tuple(target)
+            if not _unbound_files(c, target):
+                continue
+            # Limit the index walk *before* filtering by type and tool. Never
+            # fetch argument payloads, and never search the full chat history.
+            rows = c.execute("""
+                SELECT id FROM logs WHERE id IN (
+                    SELECT id FROM logs WHERE session_id=? ORDER BY id DESC LIMIT ?
+                ) AND type='tool_result' AND tool_is_error=0
+                  AND tool_name IN (?,?) AND tool_use_id GLOB 'acp:*' AND content=''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM tg_read_deliveries WHERE session_id=? AND chat_id=?
+                      AND topic_id=? AND ack_id=logs.id AND source GLOB 'file:*')
+                ORDER BY id DESC LIMIT ?""",
+                (target[0], _MAX_WINDOW, *_FILE_TOOLS, *target, _NATIVE_LIMIT))
+            backlog.append((target, [row[0] for row in rows]))
+    return backlog
+
+
+def _unbound_files(c, dest):
+    return c.execute("""SELECT 1 FROM tg_read_deliveries
+                        WHERE session_id=? AND chat_id=? AND topic_id=? AND ack_id=0
+                        AND log_id=0 AND source GLOB 'file:*' LIMIT 1""", dest).fetchone()
+
+
+def _native_result(c, dest, log_id):
+    row = c.execute("""
+        SELECT l.id,l.session_id,l.type,l.ts,l.content,l.tool_name,l.tool_use_id,
+               l.tool_is_error,l.event_id,s.name,s.scope,s.session_id AS native_session,
+               s.session_id_history,s.model,s.profile,s.backend_type
+        FROM logs l JOIN sessions s ON s.id=l.session_id
+        WHERE l.id=? AND l.session_id=? AND l.type='tool_result' AND l.content=''
+          AND l.tool_is_error=0 AND l.tool_name IN (?,?) AND l.tool_use_id GLOB 'acp:*'
+          AND s.status<>'archived' AND NOT EXISTS (
+              SELECT 1 FROM sessions other WHERE other.name=s.name
+              AND other.id<>s.id AND other.status<>'archived')
+          AND NOT EXISTS (
+              SELECT 1 FROM tg_read_deliveries WHERE session_id=? AND chat_id=?
+              AND topic_id=? AND ack_id=l.id AND source GLOB 'file:*')
+        """, (log_id, dest[0], *_FILE_TOOLS, *dest)).fetchone()
+    if row and primary_topic(row["name"]) == dest[1:]:
+        return dict(row)
+
+
+def _native_lookup(dest, log_id):
+    with db._conn() as c:
+        log = _native_result(c, dest, log_id)
+        if not log or not _unbound_files(c, dest):
+            return log, None
+        # Native storage is a separate read. Never hold the journal writer
+        # lock across it or give the reader the model's original arguments.
+        from app.tg_read_native import lookup
+
+        fields = ("id", "session_id", "type", "ts", "content", "tool_name",
+                  "tool_use_id", "tool_is_error", "event_id")
+        return log, lookup(c, dest, {field: log[field] for field in fields})
+
+
+def _bind_native(dest, log, event_id):
+    """Revalidate both ends after native I/O. None means evidence is still pending."""
+    if not isinstance(event_id, str) or not re.fullmatch(
+            r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", event_id):
+        return False
+    with db._conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if _native_result(c, dest, log["id"]) != log:
+            return False
+        rows = c.execute("""
+            SELECT d.event_id,d.batch_id,d.source_session_id,d.source_name,d.source_scope,
+                   d.orch_name,t.chat_id,t.thread_id,t.state,t.message_id,r.log_id,r.ack_id
+            FROM tg_file_deliveries d
+            LEFT JOIN tg_file_delivery_targets t ON t.event_id=d.event_id AND t.target_kind='primary'
+            LEFT JOIN tg_read_deliveries r ON r.source='file:'||d.event_id
+              AND r.session_id=d.source_session_id AND r.chat_id=t.chat_id AND r.topic_id=t.thread_id
+            WHERE d.event_id=? OR d.batch_id=?""", (event_id, event_id)).fetchall()
+        batch = event_id if log["tool_name"] == "mcp__orchestra__send_files" else None
+        if not rows:
+            return None
+        if not any(row["event_id"] == event_id for row in rows):
+            return False
+        for row in rows:
+            if (row["batch_id"] != batch or row["orch_name"] != log["name"]
+                    or row["source_name"] != log["name"] or row["source_scope"] != log["scope"]
+                    or (row["source_session_id"], row["chat_id"], row["thread_id"]) != dest
+                    or row["state"] not in ("QUEUED", "SUBMITTING", "SENT")
+                    or (row["state"] == "SENT" and not _positive(row["message_id"]))
+                    or row["log_id"] not in (0, None) or row["ack_id"] not in (0, None)):
+                return False
+        if any(row["log_id"] is None for row in rows):
+            return None
+        for row in rows:
+            if _file(c, row, log["id"]) != dest:
+                raise RuntimeError("Primary topic changed during file binding")
+        return True
+
+
+async def _recover_file_results(dest=None):
+    for target, ids in await _write(_native_backlog, dest) or ():
+        _queue_file_results(target, ids)
+
+
+def _queue_file_results(dest, ids):
+    key = (db.DB_PATH, _EPOCH, dest)
+    pending = [i for i in ids if (key, i) not in _native_pending]
+    if pending:
+        _native_pending.update((key, i) for i in pending)
+        _later(_observe_file_results(key, pending))
+
+
+async def _observe_file_results(key, ids):
+    """The native conversation can lag the ACP terminal patch by several writes."""
+    path, epoch, dest = key
+    pending = set(ids)
+    try:
+        for delay in _NATIVE_RETRIES:
+            if not pending:
+                break
+            if delay:
+                await asyncio.sleep(delay)
+            for log_id in tuple(pending):
+                if (path, epoch) != (db.DB_PATH, _EPOCH) or not configured():
+                    return
+                try:
+                    log, event_id = await asyncio.to_thread(_native_lookup, dest, log_id)
+                    if not log:
+                        pending.remove(log_id)
+                    elif event_id and (path, epoch) == (db.DB_PATH, _EPOCH):
+                        bound = await db.run_write(_bind_native, dest, log, event_id)
+                        if bound:
+                            changed(dest)
+                        if bound is not None:
+                            pending.remove(log_id)
+                except Exception:
+                    # Native errors can contain private paths or conversation data.
+                    logger.warning("Native file receipt lookup or binding failed")
+    finally:
+        _native_pending.difference_update((key, i) for i in ids)
 
 
 def start_inbox(c, dest, first_after):
@@ -714,3 +872,5 @@ async def checkpoint(dest, last_id, *, recover=False):
     if dest and (db.DB_PATH, *dest[1:]) not in _uncertain_topics:
         if await _write(_checkpoint, dest, last_id, recover) is False:
             _uncertain_topics.add((db.DB_PATH, *dest[1:]))
+        elif recover:
+            await _recover_file_results(dest)

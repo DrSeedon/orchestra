@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** Telegram read synchronization stalling after an Antigravity file
+  or album send returned an empty result. Orchestra now retries delayed native
+  receipts and checks recent results on startup. It links a delivery only
+  when the receipt identifies the exact call and primary destination (V-1724).
+
 - **Changed** `opus` and `hubopus` now select Opus 5.6. Hub Opus 5.6 requires
   an authorized project and direct Claude relay. Claude profiles that declare
   both versions use 5.6 for Opus. Existing 5.5 sessions keep their model and
