@@ -3789,6 +3789,8 @@ class AgentSession:
         cancelled = False
         continuing = False
         my_gen = self._turn_gen
+        log_generation = self._log_write_generation
+        runner_commit_ok = True
         from app import runaway_guard
         from app.harness_guards import LoopDetector, fingerprint, result_fingerprint
 
@@ -3935,8 +3937,12 @@ class AgentSession:
                             results = await asyncio.gather(*pending_writes, return_exceptions=True)
                             if any(isinstance(r, BaseException) for r in results):
                                 commit_ok = False
-                        if commit_ok:
+                        runner_commit_ok = runner_commit_ok and commit_ok
+                        if commit_ok and self._turn_gen == my_gen and self._backend is backend:
                             ack_fn = getattr(backend, "ack_committed_step", None)
+                            runner_ack = backend.ack_committed_runner_turn if hasattr(type(backend), "ack_committed_runner_turn") else None
+                            if callable(runner_ack):
+                                ack_fn = runner_ack if runner_commit_ok and all(g <= log_generation for g in self._failed_log_writes) else None
                             if callable(ack_fn):
                                 await ack_fn()
         except asyncio.CancelledError:

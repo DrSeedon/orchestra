@@ -1,8 +1,8 @@
 """Unix-socket JSON-RPC 2.0 daemon for orchestra-runner."""
 from __future__ import annotations
 
-import asyncio, logging, os, socket, struct, uuid
-from contextlib import suppress
+import asyncio, fcntl, inspect, logging, os, socket, struct, uuid
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,11 +16,9 @@ from .protocol import (
     ERR_STALE_CONTROLLER, MAX_FRAME_BYTES, PROTOCOL_VERSION, RpcError,
     decode_message, encode_message, make_error, make_notification, make_result,
 )
-from .spool import DEFAULT_DONE_RETENTION_S, DEFAULT_MAX_SPOOL_BYTES, DEFAULT_UNACKED_RETENTION_S, SpoolStore
-
+from .spool import DEFAULT_DONE_RETENTION_S, DEFAULT_MAX_SPOOL_BYTES, DEFAULT_UNACKED_RETENTION_S, SpoolStore, _open_fd
 logger = logging.getLogger(__name__)
 _SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
-
 
 def sd_notify(message: str) -> None:
     if not (address := os.environ.get("NOTIFY_SOCKET")):
@@ -30,8 +28,6 @@ def sd_notify(message: str) -> None:
     with suppress(OSError):
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
             client.settimeout(1.0); client.sendto(message.encode("utf-8"), address)
-
-
 def verify_peer_credentials(writer: asyncio.StreamWriter) -> tuple[int, int]:
     if (sock := writer.get_extra_info("socket")) is None:
         raise PermissionError("missing peer socket")
@@ -40,16 +36,13 @@ def verify_peer_credentials(writer: asyncio.StreamWriter) -> tuple[int, int]:
         raise PermissionError(f"peer uid/pid mismatch: uid={uid} pid={pid}")
     return pid, uid
 
-
 @dataclass(eq=False)
 class _ControllerConn:
     writer: asyncio.StreamWriter; peer_pid: int; task: asyncio.Task[None] | None = None
     generation: int = 0; authenticated: bool = False; preempted: bool = False; closed: bool = False
-
     def send_obj(self, obj: dict[str, Any]) -> None:
         if not self.closed and not self.writer.is_closing():
             self.writer.write(encode_message(obj))
-
 
 class RunnerDaemon:
     """Process-only pure-stdlib daemon serving JSON-RPC 2.0 over a 0600 Unix socket."""
@@ -72,20 +65,30 @@ class RunnerDaemon:
         self._connections: set[_ControllerConn] = set()
         self._server: asyncio.AbstractServer | None = None
         self._gc_task: asyncio.Task[None] | None = None
-
+        self._owner: ExitStack | None = None
+        self._gc_lock, self._stop_lock = asyncio.Lock(), asyncio.Lock()
     async def start(self) -> None:
-        self.spool_store.ensure_dirs(); self.cgroups.setup(); self.procs.reload_active_spools()
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with suppress(OSError):
+        self.spool_store.ensure_dirs()
+        with ExitStack() as opening:
+            fd = opening.enter_context(_open_fd(self.state_dir / ".runner.lock", os.O_RDWR | os.O_CREAT))
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.cgroups.setup(); self.procs.reload_active_spools(archive_completed=True)
+            self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.socket_path.unlink(missing_ok=True)
-        self._server = await asyncio.start_unix_server(self._handle_client, path=str(self.socket_path), limit=MAX_FRAME_BYTES)
-        os.chmod(self.socket_path, 0o600)
+            self._server = await asyncio.start_unix_server(self._handle_client, path=str(self.socket_path), limit=MAX_FRAME_BYTES)
+            opening.callback(self._server.close)
+            os.chmod(self.socket_path, 0o600)
+            self._owner = opening.pop_all()
         if self.gc_interval_s > 0:
             self._gc_task = asyncio.create_task(self._gc_loop())
         sd_notify("READY=1")
         logger.info("orchestra-runner ready socket=%s state_dir=%s instance=%s cgroups=%s", self.socket_path, self.state_dir, self.instance_id, self.cgroups.enabled)
-
     async def stop(self, *, kill_children: bool = True) -> None:
+        async with self._stop_lock:
+            await self._stop_owned(kill_children)
+    async def _stop_owned(self, kill_children: bool) -> None:
+        if self._owner is None:
+            return
         sd_notify("STOPPING=1")
         if self._gc_task is not None and not self._gc_task.done():
             self._gc_task.cancel()
@@ -114,13 +117,17 @@ class RunnerDaemon:
             await asyncio.wait_for(self.bg.shutdown(kill_children=kill_children), timeout=5.0)
         with suppress(OSError):
             self.socket_path.unlink(missing_ok=True)
-
+        self._owner.close()
+        self._owner = None
     async def _gc_loop(self) -> None:
         with suppress(asyncio.CancelledError):
             while True:
                 await asyncio.sleep(self.gc_interval_s)
-                self.spool_store.run_gc(running_turn_ids=self.procs.running_turn_ids())
-
+                await self._run_gc()
+    async def _run_gc(self) -> dict[str, Any]:
+        async with self._gc_lock:
+            inventory = await asyncio.to_thread(self.spool_store.gc_inventory)
+            return self.spool_store.run_gc(running_turn_ids=self.procs.running_turn_ids(), inventory=inventory, limit=64)
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             peer_pid, _ = verify_peer_credentials(writer)
@@ -143,7 +150,6 @@ class RunnerDaemon:
                 self._active_controller = None
             with suppress(Exception):
                 writer.close(); await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
-
     async def _process_line(self, conn: _ControllerConn, line: bytes) -> None:
         req_id: Any = None
         try:
@@ -169,7 +175,6 @@ class RunnerDaemon:
         except Exception as exc:
             logger.exception("runner RPC unhandled error")
             conn.send_obj(make_error(req_id, ERR_INTERNAL, f"internal error: {type(exc).__name__}"))
-
     def _handle_hello(self, conn: _ControllerConn, params: dict[str, Any]) -> dict[str, Any]:
         version = params.get("protocol_version")
         if version != PROTOCOL_VERSION or isinstance(version, bool):
@@ -180,7 +185,6 @@ class RunnerDaemon:
         conn.generation, conn.authenticated, conn.preempted = self.controller_generation, True, False
         self._active_controller = conn
         return {"protocol_version": PROTOCOL_VERSION, "instance_id": self.instance_id, "capabilities": list(CAPABILITIES), "controller_generation": conn.generation, "peer_pid": conn.peer_pid, "limits": {"max_frame_bytes": MAX_FRAME_BYTES}}
-
     def _handle_turn_attach(self, conn: _ControllerConn, req_id: Any, params: dict[str, Any]) -> None:
         def _send_frame(tid: str, rec: dict[str, Any], terminal_digest: str | None) -> None:
             if conn.closed or conn.preempted or conn.generation != self.controller_generation:
@@ -192,26 +196,22 @@ class RunnerDaemon:
         for rec in records:
             extra = {"terminal_digest": info["terminal_digest"]} if rec["stream"] == "terminal" and info.get("terminal_digest") else {}
             conn.send_obj(make_notification("turn/frame", {"turn_id": info["turn_id"], **rec, **extra}))
-
     async def _dispatch(self, method: str, p: dict[str, Any]) -> dict[str, Any]:
-        async_routes = {
+        routes = {
             "proc/spawn": lambda: self.procs.spawn(proc_id=p.get("proc_id"), cmd=p.get("cmd"), cwd=p.get("cwd"), env=p.get("env"), cgroup_leaf=p.get("cgroup_leaf", "workers"), limits=p.get("limits")),
             "proc/write": lambda: self.procs.write_stdin(proc_id=p.get("proc_id"), command_id=p.get("command_id"), data_b64=p.get("data_b64")),
             "proc/kill": lambda: self.procs.kill(proc_id=p.get("proc_id"), sig=p.get("signal", "SIGTERM"), grace_s=float(p.get("grace_s", 5.0))),
             "turn/start": lambda: self.procs.start_turn(turn_id=p.get("turn_id"), proc_id=p.get("proc_id"), command_id=p.get("command_id"), stdin_frame_b64=p.get("stdin_frame_b64", ""), deadline_at=p.get("deadline_at")),
             "bg/spawn": lambda: self.bg.spawn(job_id=p.get("job_id"), cmd=p.get("cmd"), cwd=p.get("cwd"), env=p.get("env"), stdout_path=p.get("stdout_path"), rc_path=p.get("rc_path"), timeout_s=p.get("timeout_s")),
             "bg/kill": lambda: self.bg.kill(job_id=p.get("job_id"), sig=p.get("signal", "SIGTERM"), grace_s=float(p.get("grace_s", 5.0))),
-        }
-        sync_routes = {
+            "spool/gc": self._run_gc,
             "proc/list": lambda: {"instance_id": self.instance_id, "procs": self.procs.list_procs()},
-            "turn/ack": lambda: self.procs.ack_turn(turn_id=p.get("turn_id"), through_seq=p.get("through_seq"), terminal_digest=p.get("terminal_digest")),
+            "turn/ack": lambda: self.procs.ack_turn(turn_id=p.get("turn_id"), through_seq=p.get("through_seq"), terminal_digest=p.get("terminal_digest"), committed_sha256=p.get("committed_sha256")),
             "turn/list_active": lambda: {"instance_id": self.instance_id, "turns": self.procs.list_active_turns()},
             "bg/status": lambda: self.bg.status(job_id=p.get("job_id")),
             "bg/list": lambda: {"instance_id": self.instance_id, "jobs": self.bg.list_jobs()},
-            "spool/gc": lambda: self.spool_store.run_gc(running_turn_ids=self.procs.running_turn_ids()),
         }
-        if method in async_routes:
-            return await async_routes[method]()
-        if method in sync_routes:
-            return sync_routes[method]()
-        raise RpcError(ERR_METHOD_NOT_FOUND, f"unknown method: {method}")
+        if method not in routes:
+            raise RpcError(ERR_METHOD_NOT_FOUND, f"unknown method: {method}")
+        result = routes[method]()
+        return await result if inspect.isawaitable(result) else result

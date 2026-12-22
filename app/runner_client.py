@@ -799,6 +799,7 @@ class RunnerClient:
         turn_id: str,
         through_seq: int,
         terminal_digest: str | None = None,
+        committed_sha256: str | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -807,6 +808,8 @@ class RunnerClient:
         }
         if terminal_digest is not None:
             params["terminal_digest"] = terminal_digest
+        if committed_sha256 is not None:
+            params["committed_sha256"] = committed_sha256
         return await self.call("turn/ack", params, timeout_s=timeout_s, retry_on_disconnect=True)
 
     async def turn_list_active(self, *, timeout_s: float | None = None) -> dict[str, Any]:
@@ -1325,6 +1328,7 @@ class RemoteProcess:
         *,
         turn_id: str | None = None,
         terminal_digest: str | None = None,
+        committed_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Acknowledge committed frames ONLY after SQLite receipt commit."""
         target_turn = turn_id or self.turn_id
@@ -1340,6 +1344,7 @@ class RemoteProcess:
             turn_id=target_turn,
             through_seq=seq,
             terminal_digest=effective_digest,
+            committed_sha256=committed_sha256,
         )
         if seq > self.acked_seq:
             self.acked_seq = seq

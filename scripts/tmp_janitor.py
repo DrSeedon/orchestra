@@ -5,9 +5,9 @@ Workers leave multi-GB scratch in /tmp (test trees, source copies, mktemp dirs) 
 ever removed it: on the VPS /tmp is the root disk, and about 3.5 GB/day of such scratch was
 part of the 01.11.2026 disk-full incident. The owner's standing rule for cleanup without
 asking (02.11.2026) is mechanised here: only temporary files that no process uses and
-nobody touched for 3+ days. Everything else is reported, never deleted:
+nobody touched for more than 3 days. Everything else is reported, never deleted:
 
-* only direct children of the given roots (default /tmp/* and /var/tmp/*, no dot entries),
+* only direct children of the given roots (default /tmp/* and /var/tmp/*, plus our renamed leftovers),
   owned by the running user, never followed through a symlink; roots must be real paths;
 * "touched" is the newest mtime or ctime of anything in the tree, plus atime of regular
   files (a tool read from /tmp every day stays); a time in the future is reported;
@@ -29,14 +29,15 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
-import glob
 import json
+import math
 import os
 import shutil
 import stat
 import sys
 import tempfile
 import time
+from bisect import bisect_left
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
@@ -77,14 +78,19 @@ class Tree:
 
 
 class Host:
-    """What the kernel says about sockets and mounts, read once per run."""
+    """One snapshot of socket bindings and mount points."""
 
     def __init__(self, bound_sockets: set[str], mount_points: set[str], *,
                  unknown_sockets: bool = False):
         # Absolute bound paths, plus the bare names of sockets bound by a relative path:
         # /proc/net/unix records the path as given to bind(), so those match by name.
         self.bound_sockets = bound_sockets
-        self.mount_points = mount_points
+        # Test containment in constant time even on hosts with many mounts.
+        self.mount_ancestors: set[str] = set()
+        for point in mount_points:
+            while point and point not in self.mount_ancestors:
+                self.mount_ancestors.add(point)
+                point = os.path.dirname(point)
         self.unknown_sockets = unknown_sockets
 
     def socket_bound(self, path: str) -> bool:
@@ -95,11 +101,14 @@ class Host:
         bound: set[str] = set()
         unknown = False
         try:
-            for line in Path("/proc/net/unix").read_text(errors="replace").splitlines()[1:]:
+            lines = Path("/proc/net/unix").read_text(errors="surrogateescape").splitlines()
+            unknown = not lines
+            for line in lines[1:]:
                 parts = line.split(maxsplit=7)
-                if len(parts) == 8 and not parts[7].startswith("@"):
+                if len(parts) == 8:
+                    # An @ prefix can also be a relative filesystem name.
                     name = parts[7]
-                    bound.add(name if name.startswith("/") else os.path.basename(name))
+                    bound.add(os.path.normpath(name) if name.startswith("/") else os.path.basename(name))
         except OSError:
             unknown = True  # listeners unknown: every socket counts as live
         mounts: set[str] = set()
@@ -131,7 +140,8 @@ def _is_fixture(path: str, top: str) -> bool:
     return any(fnmatch.fnmatch(part, pattern) for part in parts for pattern in FIXTURE_PARTS)
 
 
-def inspect_tree(path: str, uid: int, host: Host, *, dead_sockets: bool = False) -> Tree:
+def inspect_tree(path: str, uid: int, host: Host, *, dead_sockets: bool = False,
+                 renamed_from: str | None = None) -> Tree:
     """Size, newest change and the first reason this tree must not be deleted."""
     tree = Tree(path)
     try:
@@ -146,11 +156,12 @@ def inspect_tree(path: str, uid: int, host: Host, *, dead_sockets: bool = False)
     if top.st_uid != uid:
         tree.skip = "чужой владелец"
         return tree
-    name = os.path.basename(path)
+    original = _original_path(path)
+    name = os.path.basename(original)
     if any(fnmatch.fnmatch(name, pattern) for pattern in PROTECTED_NAMES):
         tree.skip = "системное имя"
         return tree
-    if any(point == path or point.startswith(path + "/") for point in host.mount_points):
+    if path in host.mount_ancestors:
         tree.skip = "внутри точка монтирования"
     stack = [(path, top)]
     while stack:
@@ -158,20 +169,27 @@ def inspect_tree(path: str, uid: int, host: Host, *, dead_sockets: bool = False)
         tree.entries += 1
         tree.bytes += info.st_blocks * 512
         mode = info.st_mode
-        tree.newest = max(tree.newest, info.st_mtime, info.st_ctime)
+        # Our own rename changes only the top inode's ctime. Its age was
+        # checked immediately before rename. Descendants still count in full.
+        ctime = 0 if renamed_from and current == path else info.st_ctime
+        tree.newest = max(tree.newest, info.st_mtime, ctime)
         if stat.S_ISREG(mode):
             tree.newest = max(tree.newest, info.st_atime)
         other_device = info.st_dev != device
         if not tree.skip:
-            if stat.S_ISSOCK(mode):
-                if not dead_sockets or host.unknown_sockets or host.socket_bound(current):
-                    tree.skip = f"внутри сокет: {current}"
-            elif stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
-                tree.skip = f"внутри канал или устройство: {current}"
-            elif info.st_uid != uid:
+            if info.st_uid != uid:
                 tree.skip = f"внутри файл другого владельца: {current}"
             elif other_device:
                 tree.skip = f"внутри другая файловая система: {current}"
+            elif stat.S_ISSOCK(mode):
+                # bind() records the name at bind time even after a rename.
+                suffix = current[len(path):]
+                if (not dead_sockets or host.unknown_sockets or host.socket_bound(current)
+                        or (original != path and host.socket_bound(original + suffix))
+                        or (renamed_from and host.socket_bound(renamed_from + suffix))):
+                    tree.skip = f"внутри сокет: {current}"
+            elif stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+                tree.skip = f"внутри канал или устройство: {current}"
         if tree.entries >= MAX_ENTRIES:
             tree.skip = tree.skip or f"больше {MAX_ENTRIES} файлов, не обойдён целиком"
             break
@@ -310,54 +328,40 @@ def holders(path: str, refs: Iterable[tuple[int, str]]) -> list[int]:
 
 
 class _HolderIndex:
-    """Single-pass index from process refs to direct children under `roots`.
+    """Index the first component after each root, including spaces and punctuation.
 
-    Gives O(1) lookup for normal child names (all characters in ``_PATH_CHARS``)
-    and falls back to exact ``_mentions()`` over root-filtered refs for exotic
-    names (e.g. spaces or non-ASCII), preserving 100% behavioral parity with
-    ``holders()`` while eliminating O(N_candidates * N_refs) scans.
+    A reference can match several names (e.g. "a" and "a b" in "a b/file").
+    Search only the contiguous range with the requested prefix, applying the
+    same end boundary as _mentions. Never rescan all blobs for unusual names.
     """
 
     def __init__(self, refs: Iterable[tuple[int, str]], roots: Iterable[str]):
-        self._exact: dict[str, set[int]] = {}
-        self._root_refs: dict[str, list[tuple[int, str]]] = {}
-        root_pairs = [(r, _root_prefix(r)) for r in roots]
+        self._pids: dict[str, set[int]] = {}
+        prefixes = [_root_prefix(root) for root in roots]
         for pid, text in refs:
-            for root, prefix in root_pairs:
+            for prefix in prefixes:
                 start = text.find(prefix)
-                if start == -1:
-                    continue
-                matched_root = False
-                plen = len(prefix)
-                tlen = len(text)
                 while start != -1:
-                    before = text[start - 1] if start else ""
-                    if not before or before not in _PATH_CHARS:
-                        matched_root = True
-                        child_start = start + plen
-                        end = child_start
-                        while end < tlen and text[end] in _PATH_CHARS:
-                            end += 1
-                        if end > child_start and (
-                            end == tlen or text[end] == "/" or text[end] not in _PATH_CHARS
-                        ):
-                            key = prefix + text[child_start:end]
-                            bucket = self._exact.get(key)
-                            if bucket is None:
-                                self._exact[key] = {pid}
-                            else:
-                                bucket.add(pid)
+                    if not start or text[start - 1] not in _PATH_CHARS:
+                        end = text.find("/", start + len(prefix))
+                        key = text[start:] if end == -1 else text[start:end]
+                        self._pids.setdefault(key, set()).add(pid)
                     start = text.find(prefix, start + 1)
-                if matched_root:
-                    self._root_refs.setdefault(root, []).append((pid, text))
+        self._keys = sorted(self._pids)
 
     def holders(self, path: str) -> list[int]:
-        name = os.path.basename(path)
-        if name and all(ch in _PATH_CHARS for ch in name):
-            pids = self._exact.get(path)
-            return sorted(pids) if pids else []
-        root = os.path.dirname(path)
-        return holders(path, self._root_refs.get(root, ()))
+        pids: set[int] = set()
+        for i in range(bisect_left(self._keys, path), len(self._keys)):
+            key = self._keys[i]
+            if not key.startswith(path):
+                break
+            if len(key) == len(path) or key[len(path)] not in _PATH_CHARS:
+                pids.update(self._pids[key])
+        return sorted(pids)
+
+    def tree_holders(self, path: str) -> list[int]:
+        original = _original_path(path)
+        return self.holders(path) or (self.holders(original) if original != path else [])
 
 
 def real_roots(roots: Iterable[str]) -> list[str]:
@@ -376,7 +380,12 @@ def real_roots(roots: Iterable[str]) -> list[str]:
 def candidates(roots: Iterable[str]) -> list[str]:
     found: list[str] = []
     for root in real_roots(roots):
-        found.extend(sorted(glob.glob(os.path.join(glob.escape(root), "*"))))
+        # Propagate scan errors so a missing root cannot mark the job successful.
+        with os.scandir(root) as entries:
+            found.extend(sorted(
+                entry.path for entry in entries
+                if not entry.name.startswith(".") or _leftover_name(entry.name)
+            ))
     return found
 
 
@@ -387,42 +396,49 @@ def _remove(path: str) -> None:
         os.unlink(path)
 
 
-def _purge_leftover_trash(roots: list[str], uid: int, report: dict) -> None:
-    """Finish deletions an earlier run renamed but could not complete."""
-    for root in roots:
-        for path in glob.glob(os.path.join(glob.escape(root), TRASH_PREFIX + "*")):
-            try:
-                info = os.lstat(path)
-                if info.st_uid == uid and not stat.S_ISLNK(info.st_mode):
-                    _remove(path)
-            except OSError as error:
-                report["errors"].append(
-                    {"path": path, "bytes": 0, "newest": 0, "reason": f"{type(error).__name__}: {error}"}
-                )
+def _leftover_name(name: str) -> str:
+    """Recover only our PID-prefixed rename format, through normal safety checks."""
+    if name.startswith(TRASH_PREFIX):
+        pid, _, original = name[len(TRASH_PREFIX):].partition("-")
+        if pid.isascii() and pid.isdigit() and not original.startswith("."):
+            return original
+    return ""
+
+
+def _original_path(path: str) -> str:
+    name = _leftover_name(os.path.basename(path))
+    return os.path.join(os.path.dirname(path), name) if name else path
 
 
 def run(args: argparse.Namespace, now: float | None = None,
-        refs_source: Callable[[], list[tuple[int, str]]] = _process_refs,
+        refs_source: Callable[[], list[tuple[int, str]]] | None = None,
         host: Host | None = None) -> dict:
     now = time.time() if now is None else now
+    if not math.isfinite(now):
+        raise ValueError("invalid clock")
+    if not math.isfinite(args.min_age_days) or args.min_age_days < DEFAULT_MIN_AGE_DAYS:
+        raise ValueError("--min-age-days must be finite and at least 3")
     uid = os.getuid()
-    host = Host.read() if host is None else host
+    read_host = Host.read if host is None else lambda: host
+    initial_host = read_host()
     cutoff = now - args.min_age_days * 86400
     roots = real_roots(args.root)
     report = {"deleted": [], "kept": [], "owner": [], "errors": []}
-    if args.apply:
-        _purge_leftover_trash(roots, uid, report)
-    fetch_refs = (
-        (lambda: _process_refs(roots=roots))
-        if refs_source is _process_refs
-        else refs_source
-    )
+    fetch_refs = refs_source if refs_source is not None else lambda: _process_refs(roots=roots)
     index = _HolderIndex(fetch_refs(), roots)
     big = args.report_mb * 2**20
     dead = getattr(args, "dead_sockets", False)
+    exclusions = getattr(args, "exclude_name", ())
     pending: list[dict] = []
     for path in candidates(roots):
-        tree = inspect_tree(path, uid, host, dead_sockets=dead)
+        if exclusions:
+            name = os.path.basename(path)
+            original = _leftover_name(name)
+            if any(fnmatch.fnmatchcase(name, pattern)
+                   or (original and fnmatch.fnmatchcase(original, pattern))
+                   for pattern in exclusions):
+                continue
+        tree = inspect_tree(path, uid, initial_host, dead_sockets=dead)
         item = {"path": path, "bytes": tree.bytes, "newest": tree.newest}
         if tree.skip in ("чужой владелец", "символьная ссылка", "системное имя"):
             continue
@@ -437,7 +453,7 @@ def run(args: argparse.Namespace, now: float | None = None,
         if tree.newest >= cutoff:
             report["kept"].append({**item, "reason": "менялось меньше срока назад"})
             continue
-        users = index.holders(path)
+        users = index.tree_holders(path)
         if users:
             report["kept"].append({**item, "reason": f"используется процессами {users[:5]}"})
             continue
@@ -449,7 +465,7 @@ def run(args: argparse.Namespace, now: float | None = None,
         for offset in range(0, len(pending), DELETE_BATCH_SIZE):
             batch = pending[offset:offset + DELETE_BATCH_SIZE]
             _delete_batch_checked(
-                batch, roots, uid, host, cutoff, fetch_refs, dead, now, args.log, report,
+                batch, roots, uid, read_host, cutoff, fetch_refs, dead, now, args.log, report,
             )
     return report
 
@@ -458,7 +474,7 @@ def _delete_batch_checked(
     batch: list[dict],
     roots: list[str],
     uid: int,
-    host: Host,
+    read_host: Callable[[], Host],
     cutoff: float,
     fetch_refs: Callable[[], list[tuple[int, str]]],
     dead: bool,
@@ -466,20 +482,25 @@ def _delete_batch_checked(
     log_path: str | None,
     report: dict,
 ) -> None:
-    """Two-pass TOCTOU-safe batch deletion: 1 /proc scan before rename, 1 after."""
+    """Check each batch with one process snapshot before rename and one after."""
     pre_index = _HolderIndex(fetch_refs(), roots)
+    host = read_host()
     renamed: list[tuple[dict, str]] = []
     pid = os.getpid()
     for item in batch:
         path = item["path"]
         again = inspect_tree(path, uid, host, dead_sockets=dead)
-        if again.skip or again.newest >= cutoff or pre_index.holders(path):
+        if again.skip or again.newest >= cutoff or pre_index.tree_holders(path):
             report["kept"].append({**item, "reason": "изменилось во время проверки"})
             continue
-        trash = os.path.join(
-            os.path.dirname(path), f"{TRASH_PREFIX}{pid}-{os.path.basename(path)}",
-        )
+        # Keep the original suffix on retries, even when a PID is reused.
+        name = os.path.basename(_original_path(path))
+        trash = os.path.join(os.path.dirname(path), f"{TRASH_PREFIX}{pid}-{name}")
+        if trash == path:
+            trash = os.path.join(os.path.dirname(path), f"{TRASH_PREFIX}0{pid}-{name}")
         try:
+            if os.path.lexists(trash):
+                raise FileExistsError(trash)
             os.rename(path, trash)
         except OSError as error:
             report["errors"].append({**item, "reason": f"{type(error).__name__}: {error}"})
@@ -488,11 +509,24 @@ def _delete_batch_checked(
     if not renamed:
         return
     # A process holding any tree by cwd or fd now shows the trash name.
-    post_index = _HolderIndex(fetch_refs(), roots)
+    try:
+        post_index = _HolderIndex(fetch_refs(), roots)
+        post_host = read_host()
+    except OSError as error:
+        # Without a second snapshot the entire batch must be restored.
+        report["errors"].append({"path": "process scan", "reason": str(error)})
+        post_index = None
+        post_host = host
     for item, trash in renamed:
         path = item["path"]
-        if post_index.holders(trash):
+        # Catch new descendants and binds during the batch, including a
+        # relative bind whose name cannot be inferred from the process table.
+        final = inspect_tree(trash, uid, post_host, dead_sockets=dead, renamed_from=path)
+        if (final.skip or final.newest >= cutoff or post_index is None
+                or post_index.holders(trash) or post_index.tree_holders(path)):
             try:
+                if os.path.lexists(path):
+                    raise FileExistsError(path)
                 os.rename(trash, path)
             except OSError as error:
                 report["errors"].append({
@@ -507,7 +541,7 @@ def _delete_batch_checked(
         except OSError as error:
             report["errors"].append({
                 **item,
-                "reason": f"{type(error).__name__}: {error} (остаток {trash} удалится следующим запуском)",
+                "reason": f"{type(error).__name__}: {error} (retry after safety checks: {trash})",
             })
             continue
         report["deleted"].append(item)
@@ -516,25 +550,14 @@ def _delete_batch_checked(
 
 
 def _delete_checked(path, uid, host, cutoff, refs_source, dead) -> str:
-    # Kept as single-item helper for backwards compatibility.
-    again = inspect_tree(path, uid, host, dead_sockets=dead)
-    if again.skip or again.newest >= cutoff or holders(path, refs_source()):
-        return "kept:изменилось во время проверки"
-    trash = os.path.join(os.path.dirname(path), f"{TRASH_PREFIX}{os.getpid()}-{os.path.basename(path)}")
-    try:
-        os.rename(path, trash)
-    except OSError as error:
-        return f"{type(error).__name__}: {error}"
-    if holders(trash, refs_source()):
-        try:
-            os.rename(trash, path)
-        except OSError as error:
-            return f"занят после переименования, оставлен как {trash}: {error}"
-        return "kept:занят после переименования"
-    try:
-        _remove(trash)
-    except OSError as error:
-        return f"{type(error).__name__}: {error} (остаток {trash} удалится следующим запуском)"
+    # Keep single-item callers on the same safety checks as the batch path.
+    report = {"deleted": [], "kept": [], "errors": []}
+    _delete_batch_checked([{"path": path}], [os.path.dirname(path)], uid, lambda: host,
+                          cutoff, refs_source, dead, time.time(), None, report)
+    if report["errors"]:
+        return report["errors"][0]["reason"]
+    if report["kept"]:
+        return "kept:" + report["kept"][0]["reason"]
     return "deleted"
 
 
@@ -554,31 +577,28 @@ def _load_reported(path: str | None) -> dict[str, float]:
     except (OSError, ValueError):
         return {}
     reported = data.get("owner_reported", {}) if isinstance(data, dict) else {}
+    if not isinstance(reported, dict):
+        return {}
     return {
-        key: float(value) for key, value in reported.items()
-        if isinstance(key, str) and isinstance(value, (int, float))
+        key: value for key, value in reported.items()
+        if isinstance(value, (int, float)) and 0 <= value <= sys.float_info.max
     }
 
 
-def _save_reported(path: str | None, reported: dict[str, float]) -> None:
-    if not path:
-        return
+def _save_reported(path: str, reported: dict[str, float], now: float) -> None:
+    directory = os.path.dirname(path) or "."
+    fd, temp = tempfile.mkstemp(prefix=".tmp_janitor-", suffix=".tmp", dir=directory)
     try:
-        directory = os.path.dirname(path) or "."
-        fd, temp = tempfile.mkstemp(prefix=".tmp_janitor-", suffix=".tmp", dir=directory)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump({"owner_reported": reported}, stream, sort_keys=True)
-            os.replace(temp, path)
-        finally:
-            Path(temp).unlink(missing_ok=True)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"owner_reported": reported, "last_success_at": now}, stream, sort_keys=True)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def remember_owner(report: dict, state: str | None, now: float) -> int | None:
     """How many owner items are new or due again; the daily job must not nag daily."""
-    if not state:
+    if not state or report["errors"]:
         return None
     reported = _load_reported(state)
     fresh = [
@@ -588,7 +608,7 @@ def remember_owner(report: dict, state: str | None, now: float) -> int | None:
     current = {item["path"] for item in report["owner"]}
     kept = {path: ts for path, ts in reported.items() if path in current}
     kept.update({path: now for path in fresh})
-    _save_reported(state, kept)
+    _save_reported(state, kept, now)
     return len(fresh)
 
 
@@ -621,26 +641,44 @@ def render(report: dict, apply: bool, report_mb: int, fresh_owner: int | None = 
     return [prefix + head, *lines]
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # The scheduled job matches raw output before the exit status is added.
+        super().error(f"TMP_JANITOR: {message}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = _Parser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", action="append", help="directory whose direct children are checked")
+    parser.add_argument("--exclude-name", action="append", default=[], metavar="GLOB",
+                        help="skip direct children by case-sensitive basename, including original "
+                        "names of renamed leftovers (repeatable, quote shell patterns)")
     parser.add_argument("--min-age-days", type=float, default=DEFAULT_MIN_AGE_DAYS)
-    parser.add_argument("--apply", action="store_true", help="really delete (default: dry run)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="really delete")
+    mode.add_argument("--dry-run", action="store_true", help="preview without changing state (default)")
     parser.add_argument("--dead-sockets", action="store_true",
                         help="a socket nobody listens on does not keep a tree (owner's decision)")
     parser.add_argument("--log", help="append one JSON line per deleted tree")
-    parser.add_argument("--state", help="remember owner items so they are re-sent only weekly")
+    parser.add_argument("--state", help="record weekly reminders and last_success_at (Unix seconds) "
+                        "after a successful --apply")
     parser.add_argument("--report-mb", type=int, default=100,
                         help="print the TMP_JANITOR: alert only above this many MB")
     args = parser.parse_args(argv)
     args.root = args.root or list(DEFAULT_ROOTS)
-    if args.min_age_days < 1:
-        parser.error("--min-age-days below 1 is not a stale tree")
     try:
         report = run(args)
     except ValueError as error:
         parser.error(str(error))
-    fresh = remember_owner(report, args.state, time.time())
+    except OSError as error:
+        print(f"TMP_JANITOR: scan failed: {error}", file=sys.stderr)
+        return 1
+    fresh = None
+    if args.apply:
+        try:
+            fresh = remember_owner(report, args.state, time.time())
+        except OSError as error:
+            report["errors"].append({"path": args.state, "reason": f"state update failed: {error}"})
     print("\n".join(render(report, args.apply, args.report_mb, fresh)))
     return 1 if report["errors"] else 0
 

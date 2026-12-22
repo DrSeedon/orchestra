@@ -213,10 +213,34 @@ without SQLite down-migrations or touching `kesha-bot-vps.service`, personal
   `payload_hash` than the row already committed in `runtime_event_receipts`. This protects
   `logs` and `turn_usage` from corrupted spools, torn frames, or colliding `turn_ref` IDs.
 - **Action:**
-  1. Inspect the spool file `/var/lib/orchestra-runner/turns/<turn_id>.jsonl` (or ACP mux
-     journal) and compare against the committed row in `runtime_event_receipts` (read-only
-     SQLite query via `python3 -I`).
+  1. Inspect `turns/active/<turn_id>.jsonl` or `turns/done/<turn_id>.jsonl` under the runner
+     state directory, or inspect the ACP mux journal. Compare against the committed row
+     in `runtime_event_receipts` with a read-only SQLite query via `python3 -I`.
   2. Check `journalctl -u orchestra-runner.service -u orchestra.service -n 100 --no-pager`
      for torn-tail recovery or disk-full errors in `/var/lib/orchestra-runner`.
   3. Do not delete `runtime_event_receipts` rows blindly; file a defect report with the
      conflicting `(turn_ref, seq)` evidence and resume the session on a fresh turn.
+
+### Runner turn retention
+
+Codex and Grok can finish a provider turn while the underlying process stays
+alive. After the controller commits the terminal frame, logs, and usage, it
+sends the exact frame sequence and hash with its ACK. The runner records that
+proof and keeps routing replies on the existing spool until the writer switches
+to the next turn. On handoff or recovery after a runner restart, it can move a
+clean spool to `turns/done` if that proof still covers its final frame. A later
+frame keeps the spool available for replay.
+
+The daemon takes an exclusive state-directory lock before recovering spools.
+An overlapping daemon exits before it can recover the same files or replace the
+running daemon's socket.
+
+The runner checks archived spools every five minutes. The default expiry is
+72 hours. The spool byte cap can reclaim older archives sooner. The existing
+process-terminal ACK and terminal-unacked expiry are separate from logical
+provider completion.
+
+For older `turns/active` files, a read-only eligibility review needs the runner
+turn identity, an intact sequence through its terminal boundary, durable
+controller evidence covering that sequence, and proof the writer has relinquished
+the spool. File age and an absent attachment do not establish those conditions.

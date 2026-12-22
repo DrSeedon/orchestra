@@ -816,6 +816,7 @@ class CodexBackend(JsonRpcStdioTransport):
         self._last_seen_seq: int = 0
         self._last_durable_seq: int = 0
         self._pending_runner_ack: tuple[str, int, str | None] | None = None
+        self._pending_runner_completion: tuple[str, int, str] | None = None
         self._has_db_session: bool = False
         self._runner_socket_override: str | None = None
 
@@ -1090,15 +1091,26 @@ class CodexBackend(JsonRpcStdioTransport):
 
     async def ack_committed_step(self) -> None:
         """Send `turn/ack` to orchestra-runner strictly AFTER SQLite logs & usage commit."""
+        await self._ack_runner_step(committed=False)
+
+    async def ack_committed_runner_turn(self) -> None:
+        await self._ack_runner_step(committed=True)
+
+    async def _ack_runner_step(self, *, committed: bool) -> None:
         pending = self._pending_runner_ack
         self._pending_runner_ack = None
+        completion = self._pending_runner_completion
+        self._pending_runner_completion = None
         if pending is None:
             return
         turn_ref, seq, terminal_digest = pending
         remote = self._remote_proc
         if remote is not None and not self._detached:
             try:
-                await remote.ack(seq, turn_id=turn_ref, terminal_digest=terminal_digest)
+                if committed and completion is not None and completion[0] == turn_ref and not terminal_digest:
+                    await remote.ack(completion[1], turn_id=turn_ref, committed_sha256=completion[2])
+                else:
+                    await remote.ack(seq, turn_id=turn_ref, terminal_digest=terminal_digest)
             except Exception as exc:
                 logger.warning("Codex runner turn/ack failed for %s: %s", turn_ref, exc)
         self._notify_attachment("clear", turn_ref=turn_ref)
@@ -1882,8 +1894,8 @@ class CodexBackend(JsonRpcStdioTransport):
                     return
         finally:
             self._events_active = False
-            if not self._detached and self.has_pending_step_ack:
-                await self.ack_committed_step()
+            if not self._detached and not self._has_db_session and self.has_pending_step_ack:
+                await self._ack_runner_step(committed=False)
 
     def _deferred_control_from_notification(
         self, message: dict, expected_turn_id: str | None,
@@ -1998,6 +2010,7 @@ class CodexBackend(JsonRpcStdioTransport):
             return events
         for ev in events:
             if ev.type == "turn_end":
+                self._pending_runner_completion = None
                 native_turn_id = str(ev.metadata.get("event_id") or "")
                 if native_turn_id and not native_turn_id.startswith("rt:"):
                     ev.metadata["provider_turn_id"] = native_turn_id
@@ -2066,6 +2079,7 @@ class CodexBackend(JsonRpcStdioTransport):
             log_arg = None
 
         receipt_status = "committed"
+        receipt_written = False
         try:
             receipt = await asyncio.to_thread(
                 db.commit_runtime_event_receipt,
@@ -2076,6 +2090,7 @@ class CodexBackend(JsonRpcStdioTransport):
                 log_arg,
             )
             receipt_status = str(receipt.get("status") or "committed")
+            receipt_written = receipt_status in ("committed", "duplicate")
         except db.RuntimeReceiptConflictError:
             raise
         except sqlite3.OperationalError:
@@ -2091,6 +2106,10 @@ class CodexBackend(JsonRpcStdioTransport):
                 ev.metadata["rt_committed"] = True
 
         has_turn_end = any(ev.type == "turn_end" for ev in events)
+        frame_sha = runner_meta.get("sha256")
+        if (has_turn_end and receipt_written and turn_ref == self._active_runner_turn_id
+                and raw_message.get("method") == "turn/completed" and isinstance(frame_sha, str)):
+            self._pending_runner_completion = (turn_ref, seq, frame_sha)
         if has_turn_end:
             for ev in events:
                 if ev.type == "turn_end" and ev.metadata.get("ok", True):

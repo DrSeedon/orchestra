@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import socket
 import subprocess
@@ -465,3 +466,240 @@ def test_process_refs_with_roots_filters_noise_and_keeps_matching_child(root):
         proc.wait()
     assert (proc.pid, str(tree)) in filtered
     assert len(filtered) < len(all_refs)
+
+
+@pytest.fixture
+def offline_cli(root, monkeypatch):
+    monkeypatch.setattr(janitor.Host, "read", lambda: janitor.Host(set(), set()))
+    monkeypatch.setattr(janitor, "_process_refs", lambda **kwargs: [])
+    return ["--root", str(root), "--min-age-days", "3", "--dead-sockets"]
+
+
+@pytest.mark.parametrize("age", ["1", "2.999", "nan", "inf"])
+def test_unsafe_age_is_rejected_before_apply(root, age, capsys):
+    with pytest.raises(SystemExit) as exc:
+        janitor.main(["--apply", "--root", str(root), "--min-age-days", age])
+    assert exc.value.code == 2
+    assert "TMP_JANITOR:" in capsys.readouterr().err
+
+
+def test_exact_age_boundary_is_kept(root):
+    path = root / "boundary"
+    path.touch()
+    now = max(path.stat().st_ctime, path.stat().st_mtime, path.stat().st_atime) + 3 * DAY
+    args = _args(root, apply=True)
+    host = janitor.Host(set(), set())
+    assert janitor.run(args, now, _no_refs, host)["deleted"] == []
+    assert path.exists()
+    assert len(janitor.run(args, now + 1, _no_refs, host)["deleted"]) == 1
+
+
+def test_state_only_changes_on_successful_apply(offline_cli, tmp_path, root, monkeypatch):
+    state = tmp_path / "state.json"
+    log = tmp_path / "deleted.jsonl"
+    options = [*offline_cli, "--state", str(state), "--log", str(log), "--report-mb", "0"]
+    assert janitor.main(options) == 0
+    assert not state.exists()
+    with pytest.raises(SystemExit):
+        janitor.main([*options, "--apply", "--dry-run"])
+    tree = _tree(root, "old")
+    repo = _tree(root, "repo")
+    (repo / ".git").mkdir()
+    now = _later()
+    monkeypatch.setattr(janitor.time, "time", lambda: now)
+    prior = {"owner_reported": {str(repo): now - DAY}}
+    state.write_text(json.dumps(prior))
+    inode = state.stat().st_ino
+    assert janitor.main([*options, "--dry-run"]) == 0
+    assert state.stat().st_ino == inode and json.loads(state.read_text()) == prior
+    assert tree.exists() and not log.exists()
+    assert janitor.main([*options, "--apply"]) == 0
+    assert state.stat().st_ino != inode
+    assert json.loads(state.read_text()) == {**prior, "last_success_at": now}
+    assert not tree.exists() and len(log.read_text().splitlines()) == 1
+    now += DAY
+    assert janitor.main([*options, "--apply"]) == 0
+    assert json.loads(state.read_text()) == {**prior, "last_success_at": now}
+
+
+@pytest.mark.parametrize("failure", ["missing-root", "replace", "delete", "post-scan"])
+def test_failed_job_preserves_previous_state(offline_cli, root, tmp_path, monkeypatch, capsys, failure):
+    state = tmp_path / "state.json"
+    prior = '{"owner_reported": {}, "last_success_at": 1}'
+    state.write_text(prior)
+    options = [*offline_cli, "--apply", "--state", str(state)]
+    tree = _tree(root, "scratch")
+    now = _later()
+    monkeypatch.setattr(janitor.time, "time", lambda: now)
+
+    def fail(*args, **kwargs):
+        raise OSError("fixture failure")
+
+    if failure == "missing-root":
+        options += ["--root", str(root / "absent")]
+    elif failure == "replace":
+        monkeypatch.setattr(janitor.os, "replace", fail)
+    elif failure == "delete":
+        monkeypatch.setattr(janitor, "_remove", fail)
+    else:
+        snapshots = iter([_no_refs, _no_refs, fail])
+        monkeypatch.setattr(janitor, "_process_refs", lambda **kwargs: next(snapshots)())
+    assert janitor.main(options) == 1
+    captured = capsys.readouterr()
+    assert "TMP_JANITOR:" in captured.out + captured.err
+    assert state.read_text() == prior and not list(tmp_path.glob(".tmp_janitor-*.tmp"))
+    if failure in ("post-scan", "missing-root"):
+        assert tree.exists()
+
+
+def test_leftovers_keep_age_original_holders_and_socket_protections(root):
+    prefix = f"{janitor.TRASH_PREFIX}101-"
+    active = _tree(root, prefix + "active")
+    held = _tree(root, prefix + "held")
+    busy = _tree(root, prefix + "busy")
+    _bind(busy, "listener").close()
+    fresh = _tree(root, prefix + "fresh")
+    now = _later()
+    os.utime(fresh, (now, now))
+    _tree(root, prefix + "old")
+    args = _args(root, apply=True)
+    args.dead_sockets = True
+    host = janitor.Host({str(root / "busy/listener")}, set())
+    refs = [(1, str(active)), (2, str(root / "held"))]
+    report = janitor.run(args, now, lambda: refs, host)
+    assert _paths(report["deleted"]) == [prefix + "old"]
+    assert all(path.exists() for path in (active, held, busy, fresh))
+
+
+@pytest.mark.parametrize("late", ["original", "renamed", "relative", "unknown", "argv"])
+def test_late_bind_or_original_argument_restores_tree(root, monkeypatch, late):
+    tree = _tree(root, "worker@1")
+    _bind(tree, "listener").close()
+    args = _args(root, apply=True)
+    args.dead_sockets = True
+    trash = root / f"{janitor.TRASH_PREFIX}{os.getpid()}-{tree.name}"
+    bindings = {"original": str(tree / "listener"), "renamed": str(trash / "listener"),
+                "relative": "listener"}
+    final = janitor.Host({bindings[late]} if late in bindings else set(), set(),
+                         unknown_sockets=late == "unknown")
+    snapshots = iter([janitor.Host(set(), set()), janitor.Host(set(), set()), final])
+    monkeypatch.setattr(janitor.Host, "read", lambda: next(snapshots))
+    refs = iter([[], [], [(7, str(tree))] if late == "argv" else []])
+    report = janitor.run(args, _later(), lambda: next(refs))
+    assert tree.exists() and not trash.exists()
+    assert not report["deleted"] and not report["errors"]
+
+
+def test_large_dead_socket_batches_index_unusual_names_once(root, monkeypatch):
+    count = 1200
+    for i in range(count):
+        _bind(root, f"worker@{i}").close()
+    args = _args(root, apply=True)
+    args.dead_sockets = True
+    monkeypatch.setattr(janitor, "DELETE_BATCH_SIZE", 500)
+    scans = searches = 0
+
+    class Reference(str):
+        def find(self, *args):
+            nonlocal searches
+            searches += 1
+            return super().find(*args)
+
+    refs = [(i, Reference(f"{root}/worker@other{i}/cache")) for i in range(1500)]
+    refs.append((9001, Reference(f"{root}/worker@50")))
+
+    def snapshot():
+        nonlocal scans
+        scans += 1
+        return refs
+
+    host = janitor.Host({"worker@100"}, set())
+    report = janitor.run(args, _later(), snapshot, host)
+    assert scans == 7  # initial plus two checks per batch
+    assert searches <= 4 * len(refs) * scans
+    assert len(report["deleted"]) == count - 2
+    assert sorted(p.name for p in root.iterdir()) == ["worker@100", "worker@50"]
+
+
+def test_index_matches_reference_boundaries_for_punctuation(root):
+    names = ["a", "a b", "a b2", "a-b", "a@b", "a:b", "a+b", "é", "x=y"]
+    refs = [(i, f"--arg={root}/{name}:{root}/a b/file") for i, name in enumerate(names)]
+    refs += [(42, f"prefix{root}/a@b"), (43, f"{root}/a-b2"), (44, f"{root}/a b!")]
+    index = janitor._HolderIndex(refs, [str(root)])
+    for name in names:
+        path = str(root / name)
+        assert index.holders(path) == janitor.holders(path, refs)
+
+
+def test_new_relative_socket_created_after_first_inspection_is_protected(root):
+    tree = _tree(root, "late-bind")
+    args = _args(root, apply=True)
+    args.dead_sockets = True
+    host = janitor.Host(set(), set())
+    trash = root / f"{janitor.TRASH_PREFIX}{os.getpid()}-{tree.name}"
+
+    def snapshot():
+        if trash.exists():
+            _bind(trash, "late").close()
+            host.bound_sockets.add("late")
+        return []
+
+    report = janitor.run(args, _later(), snapshot, host)
+    assert (tree / "late").is_socket()
+    assert not report["deleted"] and not report["errors"]
+
+
+def test_synthetic_proc_cwd_fd_maps_and_relative_args(root, tmp_path):
+    proc = tmp_path / "processes"
+    pid = os.getpid() + 1
+    entry = proc / str(pid)
+    (entry / "fd").mkdir(parents=True)
+    (entry / "cwd").symlink_to(root)
+    (entry / "fd/4").symlink_to(root / "held@fd/data")
+    (entry / "cmdline").write_bytes(b"python\0--path=relative name/file\0")
+    (entry / "maps").write_text(f"0-1 r-xp 0 00:00 1 {root}/mapped/file\n")
+    (entry / "environ").write_bytes(os.fsencode(f"WORK={root}/environment\0"))
+    refs = janitor._process_refs(proc=proc, roots=[str(root)])
+    index = janitor._HolderIndex(refs, [str(root)])
+    for name in ("relative name", "held@fd", "mapped", "environment"):
+        assert index.holders(str(root / name)) == [pid]
+
+
+@pytest.mark.parametrize("mode", ["--dry-run", "--apply"])
+def test_repeatable_exclusions_match_immediate_and_recovered_names(
+        offline_cli, root, monkeypatch, capsys, mode):
+    prefix = janitor.TRASH_PREFIX
+    protected = [
+        _tree(root, "keep-one"),
+        _tree(root, "archive7"),
+        _tree(root, f"{prefix}101-keep-two"),
+        _tree(root, f"{prefix}102-direct"),
+    ]
+    eligible = [
+        _tree(root, "Keep-three"),
+        _tree(root, "archiveX"),
+        _tree(root, f"{prefix}103-scratch"),
+    ]
+    _tree(eligible[0], "keep-nested")
+    now = _later()
+    monkeypatch.setattr(janitor.time, "time", lambda: now)
+    options = [
+        *offline_cli, mode, "--exclude-name", "keep-*",
+        "--exclude-name", "archive[0-9]", "--exclude-name", f"{prefix}102-*",
+    ]
+    assert janitor.main(options) == 0
+    output = capsys.readouterr().out
+    for path in protected:
+        assert path.exists() and str(path) not in output
+    for path in eligible:
+        assert str(path) in output
+        assert path.exists() == (mode == "--dry-run")
+
+
+def test_no_exclusion_by_default(offline_cli, root, monkeypatch):
+    ordinary = _tree(root, "keep-one")
+    leftover = _tree(root, f"{janitor.TRASH_PREFIX}101-keep-two")
+    now = _later()
+    monkeypatch.setattr(janitor.time, "time", lambda: now)
+    assert janitor.main([*offline_cli, "--apply"]) == 0
+    assert not ordinary.exists() and not leftover.exists()

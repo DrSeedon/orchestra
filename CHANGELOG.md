@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Changed** The temporary file janitor enforces a three-day minimum age,
+  supports optional `--exclude-name` patterns, and records `last_success_at`
+  after successful cleanup. It checks process holders faster and rechecks
+  safety after renaming each batch (V-1758).
+
 - **Changed** Telegram streams outgoing videos in larger chunks to reduce
   local read overhead for single files, albums and document fallback (V-1755).
 - **Changed** Dashboard uploads batch small multipart chunks to reduce
@@ -32,6 +37,11 @@
   or album send returned an empty result. Orchestra now retries delayed native
   receipts and checks recent results on startup. It links a delivery only
   when the receipt identifies the exact call and primary destination (V-1724).
+
+- **Fixed** runner spools for completed Codex and Grok turns can now enter
+  72-hour archive retention when a committed ACK covers the final frame and
+  the process has handed off the spool. Later frames remain available for
+  replay (V-1757).
 
 - **Changed** `opus` and `hubopus` now select Opus 5.6. Hub Opus 5.6 requires
   an authorized project and direct Claude relay. Claude profiles that declare
