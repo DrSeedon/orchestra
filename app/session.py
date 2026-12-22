@@ -4838,8 +4838,9 @@ class AgentSession:
                 from app.db import clear_antigravity_quota_wake
                 clear_antigravity_quota_wake(self.id)
             self._log("status", "interrupt requested")
-            if self._compact_recovery_task is not None:
-                self._compact_recovery_task.cancel()
+            recovery_task = getattr(self, "_compact_recovery_task", None)
+            if recovery_task is not None:
+                recovery_task.cancel()
                 # Recovery owns both the private stream and its transport cleanup.
                 backend = None
             self._persist()
@@ -4872,7 +4873,7 @@ class AgentSession:
                         self._finish_failed_running_turn(
                             "interrupt was not acknowledged; backend disconnected"
                         )
-            elif was_running and self._compact_recovery_task is None:
+            elif was_running and recovery_task is None:
                 self._finish_failed_running_turn(
                     "running turn had no backend during interrupt"
                 )
@@ -5557,12 +5558,14 @@ class AgentSession:
         async def send_recovery(backend, message) -> None:
             async def before_submit():
                 authorize_recovery()
+                admit_execution(self, kind="substep")
 
+            kwargs = {}
             if self.backend_type == "antigravity" and "before_submit" in inspect.signature(backend.send).parameters:
                 # ACP can await lease setup after send() returns.
-                await backend.send(message, before_submit=before_submit)
-            else:
-                await backend.send(message)
+                kwargs["before_submit"] = before_submit
+            admit_execution(self, kind="substep")
+            await backend.send(message, **kwargs)
 
         def charge_private_turn(event: AgentEvent) -> None:
             # A fresh thread's first bill is a delta. Never adopt its id, cumulative

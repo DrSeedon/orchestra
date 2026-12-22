@@ -115,6 +115,8 @@ _AUDITED_PROVIDER_CALL_SITES: dict[tuple[str, str, str], int] = {
     ("app/session.py", "AgentSession._flush_pending", "backend.send"): 1,
     ("app/session.py", "AgentSession._agentic_audit_summary.run_pass", "backend.send"): 1,
     ("app/session.py", "AgentSession.compact.start_summary_turn", "backend.send"): 1,
+    # Scratch and recovery ACK are reserved compaction substeps. Recheck after connect and at deferred ACP submission.
+    ("app/session.py", "AgentSession.compact.send_recovery", "backend.send"): 1,
     ("app/session.py", "AgentSession.compact.start_ack_turn", "_start_turn_state"): 1,
     ("app/session.py", "AgentSession.compact.start_ack_turn", "backend.send"): 1,
     ("app/session_hibernate.py", "HibernateManager.heartbeat_loop", "_backend.send"): 1,
