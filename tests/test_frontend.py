@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Browser, Page, expect
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from starlette.requests import Request
 
@@ -567,23 +567,14 @@ def _goto_dashboard_or_skip(page: Page):
 
 
 @pytest.fixture(scope="module")
-def dashboard_browser(tmp_path_factory):
+def dashboard_browser(tmp_path_factory, browser: Browser):
     db_path = tmp_path_factory.mktemp("fe-dash") / "orchestra.db"
     _seed_dashboard_db(db_path)
     proc, origin = _start_dashboard_server(db_path)
     global _DASHBOARD_ORIGIN
     _DASHBOARD_ORIGIN = origin
     try:
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch()
-            except Exception as exc:
-                pytest.fail(
-                    f"chromium unavailable ({type(exc).__name__}: {exc}); "
-                    "install: playwright install --with-deps chromium"
-                )
-            yield browser
-            browser.close()
+        yield browser
     finally:
         _DASHBOARD_ORIGIN = ""
         _stop_dashboard_server(proc)

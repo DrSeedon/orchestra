@@ -764,7 +764,7 @@ def worker(mgr):
                 "app.session.AgentSession._make_backend", return_value=make_backend_mock()
             ):
                 return await mgr.create_session(
-                    name=name, scope=scope, cwd="/tmp", model="claude-sonnet-5-5[1m]",
+                    name=name, scope=scope, cwd="/tmp", model="claude-sonnet-5-6[1m]",
                     role="worker", owned_dirs=owned,
                 )
     return _make
@@ -986,7 +986,7 @@ def test_route_refuses_a_running_worker_and_changes_nothing(tmp_path, monkeypatc
         with TestClient(app) as client:
             created = client.post("/api/sessions", json={
                 "name": "painter-canvas", "scope": "/s", "cwd": "/tmp",
-                "model": "claude-sonnet-5-5[1m]", "role": "worker",
+                "model": "claude-sonnet-5-6[1m]", "role": "worker",
                 "owned_dirs": ["oil-paint"],
             })
             assert created.status_code == 201, created.text
