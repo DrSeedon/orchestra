@@ -1,20 +1,15 @@
 """Background run job manager (V-919 compatible stdout_path + atomic rc_path)."""
 from __future__ import annotations
-
 import asyncio, json, logging, signal, time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
 from .cgroups import CgroupManager, ProcessPlacement
 from .procs import merge_env, parse_signal, process_start_ticks
 from .protocol import ERR_CONFLICT, ERR_INVALID_PARAMS, ERR_SPAWN_FAILED, ERR_UNKNOWN_JOB, RpcError, sha256_hex, validate_id
 from .spool import SpoolStore, atomic_write_bytes
-
 logger = logging.getLogger(__name__)
-
-
 @dataclass
 class ManagedBgJob:
     job_id: str; stdout_path: Path; rc_path: Path; placement: ProcessPlacement
@@ -22,7 +17,6 @@ class ManagedBgJob:
     timeout_s: float | None = None; started_at: float = field(default_factory=time.time)
     exited_at: float | None = None; exit_code: int | None = None; state: str = "running"
     wait_task: asyncio.Task[None] | None = None; timeout_task: asyncio.Task[None] | None = None
-
     def summary(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id, "state": self.state, "pid": self.pid, "start_ticks": self.start_ticks,
@@ -31,18 +25,13 @@ class ManagedBgJob:
             "cgroup_path": str(self.placement.cgroup_path) if self.placement.cgroup_path else None,
             "started_at": self.started_at, "exited_at": self.exited_at,
         }
-
-
 class BgJobManager:
     """Spawns and monitors background run jobs in the agents/jobs cgroup leaf."""
-
     def __init__(self, instance_id: str, spool_store: SpoolStore, cgroups: CgroupManager) -> None:
         self.instance_id, self.spool_store, self.cgroups = instance_id, spool_store, cgroups
         self._jobs: dict[str, ManagedBgJob] = {}; self._fp: dict[str, str] = {}
-
     def _save(self, job_id: str, **fields: Any) -> None:
         self.spool_store.save_reservation("bg", job_id, {"job_id": job_id, "instance_id": self.instance_id, **fields})
-
     async def spawn(self, *, job_id: str, cmd: list[str] | str, cwd: str | None = None, env: dict[str, str] | None = None, stdout_path: str, rc_path: str, timeout_s: float | None = None) -> dict[str, Any]:
         job_id = validate_id("job_id", job_id)
         if isinstance(cmd, str) and cmd.strip():
@@ -78,12 +67,10 @@ class BgJobManager:
         if job.timeout_s is not None and job.timeout_s > 0:
             job.timeout_task = asyncio.create_task(self._enforce_timeout(job))
         return {**job.summary(), "idempotent": False}
-
     def status(self, *, job_id: str) -> dict[str, Any]:
         if (job := self._jobs.get(validate_id("job_id", job_id))) is None:
             raise RpcError(ERR_UNKNOWN_JOB, f"unknown job_id: {job_id}")
         return job.summary()
-
     async def kill(self, *, job_id: str, sig: str | int = "SIGTERM", grace_s: float = 5.0) -> dict[str, Any]:
         if (job := self._jobs.get(validate_id("job_id", job_id))) is None:
             raise RpcError(ERR_UNKNOWN_JOB, f"unknown job_id: {job_id}")
@@ -92,10 +79,8 @@ class BgJobManager:
             job.state = "killed"
             await self.cgroups.terminate_and_reap(job.placement, job.process, job.pid, signum, grace_s, job.wait_task)
         return job.summary()
-
     def list_jobs(self) -> list[dict[str, Any]]:
         return [j.summary() for j in self._jobs.values()]
-
     async def _wait_job(self, job: ManagedBgJob) -> None:
         rc = await job.process.wait()
         if job.timeout_task is not None and not job.timeout_task.done():
@@ -109,7 +94,6 @@ class BgJobManager:
             logger.error("bg job %s failed to write rc_path %s: %s", job.job_id, job.rc_path, exc)
         self.cgroups.cleanup_group(job.placement)
         self._save(job.job_id, status=job.state, pid=job.pid, exit_code=rc, stdout_path=str(job.stdout_path), rc_path=str(job.rc_path))
-
     async def _enforce_timeout(self, job: ManagedBgJob) -> None:
         with suppress(asyncio.CancelledError):
             assert job.timeout_s is not None
@@ -117,7 +101,6 @@ class BgJobManager:
             if job.state == "running":
                 job.state = "timed_out"
                 await self.cgroups.terminate_and_reap(job.placement, job.process, job.pid, signal.SIGTERM, 2.0, None)
-
     async def shutdown(self, *, kill_children: bool = True) -> None:
         for job in self._jobs.values():
             if job.timeout_task is not None and not job.timeout_task.done():

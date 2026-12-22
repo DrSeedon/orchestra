@@ -35,6 +35,7 @@ Delegate=yes
 DelegateSubgroup=runner
 KillMode=mixed
 SendSIGKILL=yes
+TimeoutStartSec=300
 TimeoutStopSec=150
 Restart=on-failure
 RestartSec=3s

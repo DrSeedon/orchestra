@@ -221,7 +221,18 @@ without SQLite down-migrations or touching `kesha-bot-vps.service`, personal
   3. Do not delete `runtime_event_receipts` rows blindly; file a defect report with the
      conflicting `(turn_ref, seq)` evidence and resume the session on a fresh turn.
 
-### Runner turn retention
+### Runner startup, recovery, and retention
+
+`TimeoutStartSec=300` gives `orchestra-runner.service` up to five minutes to
+report `READY=1`. The daemon takes an exclusive state-directory lock before
+recovering active spools. An overlapping daemon exits before it can recover the
+same files or replace the running daemon's socket. The runner reports readiness
+after it registers recovered turns and opens the controller socket.
+
+Large recovered spools can appear in `list_active` with
+`validation_pending: true`. Their summaries are provisional. The runner validates
+the full spool before attach or acknowledgement and before using a recovered
+terminal frame to expire a spool.
 
 Codex and Grok can finish a provider turn while the underlying process stays
 alive. After the controller commits the terminal frame, logs, and usage, it
@@ -231,16 +242,13 @@ to the next turn. On handoff or recovery after a runner restart, it can move a
 clean spool to `turns/done` if that proof still covers its final frame. A later
 frame keeps the spool available for replay.
 
-The daemon takes an exclusive state-directory lock before recovering spools.
-An overlapping daemon exits before it can recover the same files or replace the
-running daemon's socket.
+The runner checks retention every five minutes after startup. Archives expire
+72 hours after their last modification by default, and the spool byte cap can
+reclaim older archives sooner. Clean, unacknowledged process-terminal spools
+have a separate default expiry of 72 hours from the terminal frame.
 
-The runner checks archived spools every five minutes. The default expiry is
-72 hours. The spool byte cap can reclaim older archives sooner. The existing
-process-terminal ACK and terminal-unacked expiry are separate from logical
-provider completion.
-
-For older `turns/active` files, a read-only eligibility review needs the runner
-turn identity, an intact sequence through its terminal boundary, durable
-controller evidence covering that sequence, and proof the writer has relinquished
-the spool. File age and an absent attachment do not establish those conditions.
+Keep older `turns/active` files in place during review. Before considering manual
+cleanup, verify the turn identity, an intact sequence through its terminal
+boundary, durable controller evidence covering that sequence, and proof the
+writer has relinquished the spool. Use those checks even when the file is old
+and no attachment is listed.

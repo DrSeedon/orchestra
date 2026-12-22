@@ -1,23 +1,16 @@
 """Process and turn execution manager for orchestra-runner."""
 from __future__ import annotations
-
 import asyncio, json, os, signal, time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
-
 from .cgroups import CgroupManager, ProcessPlacement
-from .protocol import (
-    ERR_CONFLICT, ERR_INVALID_PARAMS, ERR_PROC_DEAD, ERR_SPAWN_FAILED,
-    ERR_UNKNOWN_PROC, ERR_UNKNOWN_TURN, MAX_FRAME_BYTES, RpcError,
-    b64_decode, sha256_hex, validate_id,
-)
+from .protocol import ERR_CONFLICT, ERR_INVALID_PARAMS, ERR_PROC_DEAD, ERR_SPAWN_FAILED, ERR_UNKNOWN_PROC, ERR_UNKNOWN_TURN
+from .protocol import MAX_FRAME_BYTES, RpcError, b64_decode, sha256_hex, validate_id
 from .spool import SpoolState, SpoolStore
-
 _IDLE_RING_MAX_BYTES, _READ_CHUNK_BYTES = 1024 * 1024, 65536
-
 def parse_signal(sig: str | int) -> int:
     if isinstance(sig, int) and not isinstance(sig, bool):
         return sig
@@ -30,21 +23,15 @@ def parse_signal(sig: str | int) -> int:
 def process_start_ticks(pid: int) -> str:
     with suppress(OSError):
         fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()
-        if len(fields) > 19:
-            return fields[19]
+        return fields[19] if len(fields) > 19 else ""
     return ""
 def merge_env(env: dict[str, str] | None) -> dict[str, str]:
-    merged = dict(os.environ)
-    if env is not None:
-        if not isinstance(env, dict):
-            raise RpcError(ERR_INVALID_PARAMS, "env must be an object")
-        merged.update({str(k): str(v) for k, v in env.items()})
-    return merged
-
+    if env is not None and not isinstance(env, dict):
+        raise RpcError(ERR_INVALID_PARAMS, "env must be an object")
+    return dict(os.environ) | {str(k): str(v) for k, v in (env or {}).items()}
 @dataclass
 class TurnSubscriber:
     generation: int; send_frame: Callable[[str, dict[str, Any], str | None], None]; last_sent_seq: int = 0
-
 @dataclass
 class ManagedTurn:
     turn_id: str; proc_id: str; command_id: str; instance_id: str; spool: SpoolState
@@ -55,11 +42,11 @@ class ManagedTurn:
         s = self.spool
         return {
             "turn_id": self.turn_id, "proc_id": self.proc_id, "state": self.state,
+            **({"validation_pending": True} if s.validation_pending else {}),
             "first_seq": s.first_seq, "last_seq": s.last_seq, "acked_seq": s.acked_seq,
             "spool_gap": s.spool_gap, "gap_reason": s.gap_reason, "terminal_digest": s.terminal_digest,
             "deadline_at": self.deadline_at, "instance_id": self.instance_id,
         }
-
 @dataclass
 class ManagedProcess:
     proc_id: str; placement: ProcessPlacement; process: asyncio.subprocess.Process; pid: int; start_ticks: str
@@ -76,27 +63,26 @@ class ManagedProcess:
             "active_turn_id": self.active_turn.turn_id if self.active_turn else None,
             "started_at": self.started_at, "exited_at": self.exited_at,
         }
-
 class ProcessManager:
     """Owns spawned CLI processes, sole stdin serialization, and per-turn spools."""
-
     def __init__(self, instance_id: str, spool_store: SpoolStore, cgroups: CgroupManager, *, deadline_int_grace_s: float = 1.0, deadline_term_grace_s: float = 1.0) -> None:
         self.instance_id, self.spool_store, self.cgroups = instance_id, spool_store, cgroups
         self.deadline_int_grace_s, self.deadline_term_grace_s = deadline_int_grace_s, deadline_term_grace_s
         self._procs: dict[str, ManagedProcess] = {}; self._turns: dict[str, ManagedTurn] = {}
         self._proc_fp: dict[str, str] = {}; self._turn_fp: dict[str, str] = {}
     def reload_active_spools(self, *, archive_completed: bool = False) -> None:
-        for turn_id, spool in self.spool_store.recover_all_active().items():
+        for turn_id, spool in self.spool_store.recover_all_active(preview=archive_completed).items():
             if turn_id in self._turns:
                 continue
             res = self.spool_store.load_reservation("turn", turn_id) or {}
             if archive_completed and self.spool_store.retire_committed(spool, res):
                 continue
+            started = time.time()
+            with suppress(ValueError, TypeError, OverflowError):
+                started = float(res.get("started_at") or started)
             self._turns[turn_id] = ManagedTurn(
-                turn_id, str(res.get("proc_id") or ""), str(res.get("command_id") or ""),
-                str(res.get("instance_id") or self.instance_id), spool, res.get("deadline_at"),
-                float(res.get("started_at") or time.time()), "terminal_unacked" if spool.terminal_seq is not None else "active",
-            )
+                turn_id, str(res.get("proc_id") or ""), str(res.get("command_id") or ""), str(res.get("instance_id") or self.instance_id),
+                spool, res.get("deadline_at"), started, "terminal_unacked" if spool.terminal_seq is not None else "active")
     def running_turn_ids(self) -> set[str]:
         return {t.turn_id for t in self._turns.values() if t.state == "active" and t.proc_id in self._procs and self._procs[t.proc_id].state == "running"}
     def _save_res(self, kind: str, key: str, **fields: Any) -> None:
@@ -200,7 +186,7 @@ class ProcessManager:
         if turn.deadline_at is not None:
             turn.deadline_task = asyncio.create_task(self._enforce_deadline(mp, turn))
         return {**turn.summary(), "idempotent": False}
-    def attach_turn(self, *, turn_id: str, after_seq: int, generation: int, send_frame: Callable[[str, dict[str, Any], str | None], None]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def attach_turn(self, *, turn_id: str, after_seq: int, generation: int, send_frame: Callable[[str, dict[str, Any], str | None], None], records=None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         turn_id = validate_id("turn_id", turn_id)
         if not isinstance(after_seq, int) or isinstance(after_seq, bool) or after_seq < 0:
             raise RpcError(ERR_INVALID_PARAMS, "after_seq must be a non-negative integer")
@@ -209,7 +195,11 @@ class ProcessManager:
                 recs = self.spool_store.read_after(turn_id, after_seq)
                 return {"turn_id": turn_id, "proc_id": "", "state": "done", "first_seq": 1 if recs else 0, "last_seq": recs[-1]["seq"] if recs else after_seq, "after_seq": after_seq, "spool_gap": False, "gap_reason": None, "terminal_digest": None, "deadline_at": None, "instance_id": self.instance_id}, recs
             raise RpcError(ERR_UNKNOWN_TURN, f"unknown turn_id: {turn_id}")
-        recs = self.spool_store.read_after(turn_id, after_seq)
+        if turn_id not in self.spool_store._spools and not (turn.state == "done" and self.spool_store.done_path(turn_id).exists()):
+            raise RpcError(ERR_UNKNOWN_TURN, f"expired turn_id: {turn_id}")
+        recs = records if records is not None else self.spool_store.read_after(turn_id, after_seq)
+        if turn.state == "active" and turn.spool.terminal_seq is not None:
+            turn.state = "terminal_unacked"
         if turn.state == "active":
             turn.subscriber = TurnSubscriber(generation, send_frame, recs[-1]["seq"] if recs else after_seq)
         return {**turn.summary(), "after_seq": after_seq}, recs
@@ -234,7 +224,7 @@ class ProcessManager:
                 mp.active_turn = None
         return res
     def list_active_turns(self) -> list[dict[str, Any]]:
-        return [t.summary() for t in self._turns.values() if t.state in ("active", "terminal_unacked")]
+        return [t.summary() for t in self._turns.values() if t.turn_id in self.spool_store._spools and t.state in ("active", "terminal_unacked")]
     def _emit_record(self, turn: ManagedTurn, stream: str, data: bytes) -> dict[str, Any]:
         rec = self.spool_store.append(turn.turn_id, stream, data)
         if (sub := turn.subscriber) is not None and rec["seq"] > sub.last_sent_seq:

@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** The runner starts faster with large turn histories and verifies
+  deferred records before replay, acknowledgement or expiry (V-1794).
+
 - **Fixed** Antigravity startup recovers a newer same-account CLI refresh
   and restores the credential link without replacing the original backup (V-1789).
 
