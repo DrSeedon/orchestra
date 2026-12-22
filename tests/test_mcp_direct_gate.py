@@ -112,7 +112,7 @@ async def test_studio_routes_still_respect_local_scope_pins(api, pinned_paths, o
 
 @pytest.mark.parametrize("alias", ["hubopus5.6", "hubsonnet5.6", "hubsonnet", "hub"])
 @pytest.mark.parametrize("providers", ["all", "claude"])
-def test_server_requires_both_studio_and_direct_claude(alias, providers, monkeypatch):
+def test_server_requires_direct_claude_and_scopes_sonnet_to_studios(alias, providers, monkeypatch):
     db.init_db()
     model = models.resolve_model(alias)
     scope = "/projects/alpha"
@@ -120,8 +120,11 @@ def test_server_requires_both_studio_and_direct_claude(alias, providers, monkeyp
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", providers)
     models.ensure_spawn_allowed(model, scope=scope)
     assert models.execution_backend_for_model(model) == "claude"
-    with pytest.raises(ValueError, match="designated studio"):
+    if alias == "hubopus5.6":
         models.ensure_spawn_allowed(model, scope="/projects/other")
+    else:
+        with pytest.raises(ValueError, match="designated studio"):
+            models.ensure_spawn_allowed(model, scope="/projects/other")
     monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS")
     with pytest.raises(ValueError, match="direct Claude relay"):
         models.ensure_spawn_allowed(model, scope=scope)

@@ -274,13 +274,14 @@ async def test_finalizing_turn_defers_incoming_child_report():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("studio,direct,reason", [
-    (False, "all", "designated studio project"),
-    (True, "", "direct Claude relay"),
-    (True, "all", None),
+@pytest.mark.parametrize("studio,direct,opus_error,sonnet_error", [
+    (False, "all", None, "designated studio project"),
+    (False, "", "direct Claude relay", "designated studio project"),
+    (True, "", "direct Claude relay", "direct Claude relay"),
+    (True, "all", None, None),
 ])
 async def test_spawn_worker_enforces_claude_scope_relay_and_role(
-    isolated_db, tmp_path, monkeypatch, studio, direct, reason,
+    isolated_db, tmp_path, monkeypatch, studio, direct, opus_error, sonnet_error,
 ):
     scope = str(tmp_path / "hydrogen-sandbox")
     Path(scope).mkdir(parents=True)
@@ -305,9 +306,9 @@ async def test_spawn_worker_enforces_claude_scope_relay_and_role(
         fake_api,
     )
     assert "non-orchestrator worker role" in report.rejected[0]
-    if reason:
+    if opus_error:
         assert not calls and not report.done
-        assert len(report.rejected) == 2 and reason in report.rejected[1]
+        assert len(report.rejected) == 2 and opus_error in report.rejected[1]
     else:
         assert len(calls) == 2
         assert calls[0][2]["model"] == "hub-claude-opus-5-6"
@@ -320,9 +321,9 @@ async def test_spawn_worker_enforces_claude_scope_relay_and_role(
         orch_who,
         fake_api,
     )
-    if reason:
+    if sonnet_error:
         assert not calls and not sonnet.done
-        assert len(sonnet.rejected) == 1 and reason in sonnet.rejected[0]
+        assert len(sonnet.rejected) == 1 and sonnet_error in sonnet.rejected[0]
     else:
         assert len(calls) == 2 and calls[0][2]["model"] == "hub-claude-sonnet-5-6"
         assert len(sonnet.done) == 1 and not sonnet.rejected

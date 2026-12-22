@@ -54,6 +54,10 @@
   session can summarize the text journal without resending media. The previous
   context stays available until a separate session confirms the handoff (V-1690).
 
+- **Fixed** Hub Opus 5.6 admission outside designated studios for direct owner
+  orders and explicitly requested Triplet or Quartet councils. Direct Relay,
+  `deny_hub` and quota checks still apply. Hub Sonnet remains studio-only (V-1746).
+
 - **Added** an opt-in auto-compaction threshold for the local personal Antigravity
   ACP profile. The local mux accepts `80K` through `750K` via
   `ORCHESTRA_AGY_AUTO_COMPACT_OVERRIDE` (V-1688).

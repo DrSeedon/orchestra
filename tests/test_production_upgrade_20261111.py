@@ -31,7 +31,8 @@ def isolated_db(tmp_path, monkeypatch):
 def test_claude_project_gate(scope, model, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
-    if model in {"hubopus", "hubsonnet", "hubsonnet55"}:
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+    if model in {"hubsonnet", "hubsonnet55"}:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_project_model_allowed(model, "/home/exampleuser/" + scope)
     else:
@@ -57,8 +58,10 @@ def test_studio_allowed(project, monkeypatch):
 def test_gate_override_and_astra(monkeypatch):
     monkeypatch.setenv("ORCHESTRA_ALLOW_CLAUDE_ALL", "1")
     models.ensure_project_model_allowed("hubopus55", "/projects/orchestra")
-    with pytest.raises(ValueError, match="designated studio project"):
+    with pytest.raises(ValueError, match="direct Claude relay"):
         models.ensure_project_model_allowed("hubopus", "/projects/orchestra")
+    with pytest.raises(ValueError, match="designated studio project"):
+        models.ensure_project_model_allowed("hubsonnet", "/projects/ordinary")
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL")
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "custom-company")
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")

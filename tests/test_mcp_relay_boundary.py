@@ -22,11 +22,12 @@ STUDIO_TOKENS = "ORCHESTRA_STUDIO_PATH_TOKENS"
 STUDIO = "studio-example"
 API_URL = "http://api.example.invalid"
 BASE_MODEL = "gpt-6.3-astra"
-CLAUDE_MODELS = [
-    ("hubopus5.6", "hub-claude-opus-5-6"),
+OPUS = ("hubopus5.6", "hub-claude-opus-5-6")
+SONNET_MODELS = [
     ("hubsonnet", "hub-claude-sonnet-5-6"),
     ("hubsonnet5.6", "hub-claude-sonnet-5-6"),
 ]
+CLAUDE_MODELS = [OPUS, *SONNET_MODELS]
 
 
 @pytest.fixture(autouse=True)
@@ -135,10 +136,14 @@ async def _seed_worker(boundary):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias,canonical", CLAUDE_MODELS)
+@pytest.mark.parametrize("alias,canonical,studio", [
+    *((alias, canonical, STUDIO) for alias, canonical in CLAUDE_MODELS),
+    (*OPUS, ""),
+])
 @pytest.mark.parametrize("direct", ["all", "claude"])
 @pytest.mark.parametrize("operation", ["spawn", "change"])
-async def test_studio_mcp_calls_accept_canonical_model(boundary, alias, canonical, direct, operation):
+async def test_mcp_calls_accept_canonical_model(boundary, alias, canonical, studio, direct, operation):
+    boundary.studio = studio
     boundary.direct = direct
     if operation == "change":
         await _seed_worker(boundary)
@@ -164,14 +169,13 @@ async def test_studio_mcp_calls_accept_canonical_model(boundary, alias, canonica
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias,canonical", CLAUDE_MODELS)
 @pytest.mark.parametrize("operation,path", [
     ("spawn", "/api/sessions"), ("change", "/api/sessions/test-worker/change-model"),
 ])
-@pytest.mark.parametrize("policy,message", [
-    ("relay-disabled", "direct Claude relay"),
-    ("studio-revoked", "designated studio project"),
-    ("agent-disabled", "disabled for agents"),
+@pytest.mark.parametrize("alias,canonical,policy,message", [
+    *((a, m, "relay-disabled", "direct Claude relay") for a, m in CLAUDE_MODELS),
+    *((a, m, "studio-revoked", "designated studio project") for a, m in SONNET_MODELS),
+    *((a, m, "agent-disabled", "disabled for agents") for a, m in CLAUDE_MODELS),
 ])
 async def test_server_refuses_mcp_call_after_dispatch(boundary, alias, canonical, operation, path, policy, message):
     if operation == "change":

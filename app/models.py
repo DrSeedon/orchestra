@@ -1557,6 +1557,13 @@ def set_model_flags(
     return get_model_flags(model_id)
 
 
+_HUB_CLAUDE_HINT = (
+    "Use model='hubopus' (xhigh effort) in designated studios. Elsewhere use it only on direct "
+    "owner order or for a Triplet or Quartet explicitly requested by the owner. "
+    "Reserve model='hubsonnet' (high) for designated studios. Honor Direct Relay, deny_hub and quota gates. "
+)
+
+
 def hub_alternative_hint(model_id: str | None = None) -> str:
     """Hint for orchestrators whose spawn/delivery is held by a quota gate: the hub pool
     has its own quota. Empty when the hub is not configured here or the model is not gated."""
@@ -1573,7 +1580,7 @@ def hub_alternative_hint(model_id: str | None = None) -> str:
             return ""
     return ("The Relay Hub pool has its own quota: ordinary workers may use "
             "model='hubneon', model='hubhelium', model='hubsol' or model='hubastra' (high). "
-            "Designated studio projects may also use model='hubopus' (xhigh effort) or model='hubsonnet' (high). "
+            f"{_HUB_CLAUDE_HINT}"
             "Select the route explicitly; if unavailable, report the blocker or wait; "
             "no automatic model or API fallback.")
 
@@ -1586,7 +1593,7 @@ HUB_SOL_MODEL = "hub-gpt-6.2-sol"
 HUB_NEON_MODEL = "hub-gemini-4-neon"
 HUB_NEON_XHIGH = "gemini-4-neon-xhigh"
 HUB_HYDROGEN_MODEL = "hub-gemini-4-hydrogen"
-_STUDIO_HUB_MODELS = HUB_CLAUDE56_MODELS | {HUB_SONNET55_MODEL}
+_STUDIO_HUB_MODELS = frozenset({HUB_SONNET55_MODEL, HUB_SONNET56_MODEL})
 HUB_ASTRA_MODEL = "hub-gpt-6.3-astra"
 HUB_ASTRA62_MODEL = "hub-gpt-6.2-astra"
 HUB_ASTRA63_MODEL = HUB_ASTRA_MODEL
@@ -1734,7 +1741,7 @@ def _check_hub_worker_allowlist(model: str) -> None:
     if is_hub and model_id not in ALLOWED_HUB_WORKER_MODELS:
         raise ValueError(
             f"{HUB_SOL_ONLY_RULE}: hub worker model '{model}' is forbidden in every scope; "
-            "use hubneon, hubhelium, hubsol, hubastra or hubgrok. Designated studio projects may also use hubopus or hubsonnet. "
+            f"use hubneon, hubhelium, hubsol, hubastra or hubgrok. {_HUB_CLAUDE_HINT}"
             "model_reason and catalog flags do not grant an exception. If the selected "
             "route is at capacity or unavailable, report the blocker or wait; do not "
             "automatically fall back to another model, native workers or API credits. "

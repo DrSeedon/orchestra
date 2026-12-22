@@ -22,7 +22,7 @@ Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concre
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhelium` | High. Default fast Hub Gemini worker for coding, scripting and review. |
 | `hubgrok` | Admitted Hub Grok worker (owner decision, 2026-12-04). |
-| `hubopus` | Opus 5.6 via Direct Relay, `xhigh`. The route requires a designated studio project and honors `deny_hub`. Use it in the designated studio or on explicit owner order where admitted. **No internal subagent swarms or nested workflows** (owner decision, 2026-12-05). Work directly in a single thread. |
+| `hubopus` | Opus 5.6 via Direct Relay, `xhigh`. Use in designated studios. Elsewhere use only on direct owner order or for a Triplet or Quartet explicitly requested by the owner. Honor `deny_hub`. Work in a single thread without internal subagents or nested workflows. |
 | `hubopus55` | Opus 5.5 compatibility route for explicit rollback. Keep the same owner authorization and single-thread limits. |
 | `hubsonnet` | Sonnet 5.6 via Direct Relay, `high`. Designated studio projects only. |
 
@@ -43,7 +43,7 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 - **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.6 via Direct Relay) + `hubneon` (Gemini 4 Neon).
 - **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok`.
 - **No family duplication:** use at most one Gemini in any council, across all variants and routes.
-- **Opus gate in councils.** An explicit owner request for a Triplet or Quartet authorizes `hubopus` for that council wherever the model and quota gates admit it. If the studio requirement, `deny_hub`, or another gate blocks the route, report the blocker.
+- **Opus gate in councils.** An explicit owner request for a Triplet or Quartet authorizes `hubopus` for that council wherever the model and quota gates admit it. Report any blocker, including disabled Direct Relay or `deny_hub`.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
   - **Mode C (3-round Red-Team council)** is the default whenever a Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Reassign reviewers as adversaries of the frozen hybrid. Each reports new evidenced defects or returns exactly `NO_NEW_DEFECTS_FOUND`. Stop after round three.
   - **Mode A (1 round, blind)** when asked for blind review or independent parallel coverage of different files, modules or areas.

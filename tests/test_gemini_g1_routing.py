@@ -101,7 +101,7 @@ def test_claude_project_admission(model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
     if model in {"hubopus", "hubsonnet"}:
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
-    if model in {"hubopus", "hubsonnet", "hub-claude-sonnet-5-5"}:
+    if model in {"hubsonnet", "hub-claude-sonnet-5-5"}:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_project_model_allowed(model, "/home/exampleuser/projects/seedon")
     else:

@@ -88,8 +88,9 @@ def test_hub_opus_is_admitted_and_haiku_stays_closed(tmp_path, monkeypatch):
     assert models.resolve_model("hubopus55") == "hub-claude-opus-5-5"
     models.ensure_hub_worker_allowed("hubopus", scope=studio)
     models.ensure_hub_worker_allowed("hubopus55", scope=studio)
+    models.ensure_hub_worker_allowed("hubopus", scope=str(tmp_path / "other"))
     with pytest.raises(ValueError, match="designated studio"):
-        models.ensure_hub_worker_allowed("hubopus", scope=str(tmp_path / "other"))
+        models.ensure_hub_worker_allowed("hubsonnet", scope=str(tmp_path / "other"))
     with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE) as denied:
         models.ensure_hub_worker_allowed("hub-claude-haiku-5-5", scope=studio)
     assert "hubopus" in str(denied.value)

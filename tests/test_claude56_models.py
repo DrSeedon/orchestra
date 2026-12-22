@@ -89,22 +89,30 @@ def test_claude56_personal_agent_requires_explicit_billing(family, monkeypatch):
 
 
 @pytest.mark.parametrize("family", ["opus", "sonnet"])
-def test_hub56_project_and_relay_are_both_required(family, monkeypatch, configured_hub):
+def test_hub56_requires_direct_relay_and_only_sonnet_requires_studio(family, monkeypatch, configured_hub):
     alias = f"hub{family}5.6"
     model = f"hub-claude-{family}-5-6"
     studio = "/projects/studio-alpha"
     assert models.resolve_model(alias) == models.resolve_model(model) == model
     assert models.backend_for_model(model) == "hub"
     assert models.get_model_spec(model).provider == "hub"
-    assert models.scope_gate_kwargs(model, studio) == {"scope": studio}
+    assert models.scope_gate_kwargs(model, studio) == ({"scope": studio} if family == "sonnet" else {})
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     for route in (alias, model, f" {model.upper()} "):
-        with pytest.raises(ValueError, match="designated studio project"):
+        if family == "opus":
             models.ensure_project_model_allowed(route, "/other", repo_path=studio)
-        with pytest.raises(ValueError, match="designated studio project"):
-            models.validate_model_reason(route, "explicit owner request", scope="/other")
-    with pytest.raises(ValueError, match="designated studio project"):
+            assert models.validate_model_reason(route, "explicit owner request", scope="/other") == ""
+        else:
+            with pytest.raises(ValueError, match="designated studio project"):
+                models.ensure_project_model_allowed(route, "/other", repo_path=studio)
+            with pytest.raises(ValueError, match="designated studio project"):
+                models.validate_model_reason(route, "explicit owner request", scope="/other")
+    if family == "opus":
         models.ensure_dashboard_visible(model)
+    else:
+        with pytest.raises(ValueError, match="designated studio project"):
+            models.ensure_dashboard_visible(model)
     # Even a configured legacy Hub and another enabled Direct provider cannot serve 5.6.
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "codex")
     with pytest.raises(ValueError, match="direct Claude relay"):
@@ -131,8 +139,11 @@ def test_hub56_direct_studio_admission_and_revocation(family, monkeypatch):
     models.ensure_hub_worker_allowed(alias, scope=studio)
     models.ensure_dashboard_visible(model, scope=studio)
     models.ensure_spawn_allowed(model, scope=studio)
-    with pytest.raises(ValueError, match="designated studio project"):
+    if family == "opus":
         models.ensure_spawn_allowed(model, scope="/other", model_reason="owner")
+    else:
+        with pytest.raises(ValueError, match="designated studio project"):
+            models.ensure_spawn_allowed(model, scope="/other", model_reason="owner")
     with pytest.raises(ValueError, match="billing"):
         models.ensure_spawn_allowed(model, scope=studio, billing="api_credit")
     models.set_model_flags(model, agents=False)

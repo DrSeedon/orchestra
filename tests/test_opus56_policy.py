@@ -15,7 +15,7 @@ def _stable_worker_quota():
 
 
 @pytest.mark.parametrize("providers", ["all", "claude"])
-def test_hubopus_requires_explicit_project_grant_and_direct_relay(tmp_path, monkeypatch, providers):
+def test_hubopus_needs_direct_relay_but_no_studio_grant(tmp_path, monkeypatch, providers):
     scope = str(tmp_path / "ordinary")
     projects = tmp_path / "projects.json"
     monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(projects))
@@ -24,8 +24,12 @@ def test_hubopus_requires_explicit_project_grant_and_direct_relay(tmp_path, monk
     assert route == models.HUB_OPUS_MODEL == models.HUB_OPUS56_MODEL == "hub-claude-opus-5-6"
     assert models.HUB_OPUS_MODELS == {route, "hub-claude-opus-5-5"}
     assert quota_gate.quota_bucket_for_model("hubopus") is None
-    with pytest.raises(ValueError, match="designated studio"):
-        models.ensure_spawn_allowed(route, scope=scope, role="specialist", model_reason="owner")
+    assert not models.is_studio_scope(scope)
+    models.ensure_project_model_allowed("hubopus", scope)
+    models.ensure_dashboard_visible(route, scope=scope)
+    models.ensure_spawn_allowed(route, scope=scope, role="specialist", model_reason="owner")
+    models.ensure_spawn_allowed(route, scope=scope)
+    assert models.validate_model_reason("hubopus", "owner", scope=scope) == ""
     projects.write_text(json.dumps({scope: {"allow_hub_claude": True}}))
     models.ensure_dashboard_visible(route, scope=scope)
     models.ensure_spawn_allowed(route, scope=scope)
@@ -34,14 +38,35 @@ def test_hubopus_requires_explicit_project_grant_and_direct_relay(tmp_path, monk
     with pytest.raises(ValueError, match="direct Claude relay"):
         models.ensure_hub_worker_allowed("hubopus", scope=scope)
     projects.write_text("{}")
-    with pytest.raises(ValueError, match="designated studio"):
+    with pytest.raises(ValueError, match="direct Claude relay"):
         models.ensure_hub_worker_allowed(route, scope=scope)
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", providers)
+    models.ensure_hub_worker_allowed(route, scope=scope)
+
+
+def test_nonstudio_personal_pin_allows_hub_opus_only_with_direct_claude(tmp_path, monkeypatch):
+    scope = str(tmp_path / "ordinary")
+    config = tmp_path / "accounts.json"
+    config.write_text(json.dumps({
+        "accounts": {}, "scope_policies": {scope: {"deny_personal": True, "deny_hub": False}},
+    }))
+    monkeypatch.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(config))
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+    models.ensure_spawn_allowed(models.HUB_OPUS56_MODEL, scope=scope)
+    with pytest.raises(ValueError, match="scope_pinned.*denies personal"):
+        models.ensure_project_model_allowed("opus", scope)
+    with pytest.raises(ValueError, match="designated studio project"):
+        models.ensure_project_model_allowed("hubsonnet", scope)
+    monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS")
+    with pytest.raises(ValueError, match="direct Claude relay"):
+        models.ensure_spawn_allowed(models.HUB_OPUS56_MODEL, scope=scope)
 
 
 @pytest.mark.parametrize("alias", ["hubopus", "hubopus55"])
 @pytest.mark.parametrize("pin", ["scope", "repo"])
-def test_grant_cannot_override_deny_hub(alias, pin, monkeypatch, tmp_path):
-    scope, repo = str(tmp_path / "studio"), str(tmp_path / "work")
+@pytest.mark.parametrize("project", ["studio", "ordinary"])
+def test_opus_respects_deny_hub(alias, pin, project, monkeypatch, tmp_path):
+    scope, repo = str(tmp_path / project), str(tmp_path / "work")
     config = tmp_path / "accounts.json"
     config.write_text(json.dumps({
         "accounts": {}, "scope_policies": {scope if pin == "scope" else repo: {"deny_hub": True}},
@@ -51,6 +76,11 @@ def test_grant_cannot_override_deny_hub(alias, pin, monkeypatch, tmp_path):
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")
     with pytest.raises(ValueError, match="scope_pinned"):
         models.ensure_hub_worker_allowed(alias, scope=scope, repo_path=repo)
+    if pin == "scope":
+        route = models.resolve_model(alias)
+        assert models.scope_gate_kwargs(route, scope) == {"scope": scope}
+        with pytest.raises(ValueError, match="scope_pinned"):
+            models.ensure_spawn_allowed(route, scope=scope, model_reason="owner")
 
 
 @pytest.mark.asyncio

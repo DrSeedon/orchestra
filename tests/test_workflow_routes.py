@@ -250,10 +250,11 @@ async def test_hard_allowlist_and_token_binding(site):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("site", ["ordinary"], indirect=True)
 @pytest.mark.parametrize("model", ["hubopus", "hub-claude-opus-5-6"])
-async def test_hubopus_workflow_child_honors_explicit_project_grant(site, model, tmp_path, monkeypatch):
+@pytest.mark.parametrize("granted", [False, True])
+async def test_hubopus_workflow_child_with_or_without_studio_grant(site, model, granted, tmp_path, monkeypatch):
     await site.launch()
     projects = tmp_path / "hub-projects.json"
-    projects.write_text(json.dumps({site.scope: {"allow_hub_claude": True}}))
+    projects.write_text(json.dumps({site.scope: {"allow_hub_claude": granted}}))
     monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(projects))
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")
     monkeypatch.setattr(manager, "create_session", site.fake_create)
