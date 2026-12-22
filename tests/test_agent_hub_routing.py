@@ -37,7 +37,11 @@ def test_hub_agent_routes_are_permitted(admission, alias, monkeypatch):
 @pytest.mark.parametrize('model', NATIVE)
 def test_manual_selection_and_old_route_lookup_survive(admission, model):
     spec = models.get_model_spec(model)
-    if spec.runtime != 'harness':
+    if model == 'claude-opus-5-5[1m]':
+        assert models.resolve_model(model) == model
+        with pytest.raises(ValueError, match='hidden'):
+            models.ensure_dashboard_visible(model)
+    elif spec.runtime != 'harness':
         models.ensure_dashboard_visible(model)
     assert models.backend_for_model(model) == spec.runtime
 

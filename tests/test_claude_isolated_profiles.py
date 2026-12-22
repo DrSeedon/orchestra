@@ -368,6 +368,62 @@ def test_profile_reload_unregisters_removed_profiles(iso):
     assert OTHER_OPUS in models.MODEL_SPECS
 
 
+@pytest.mark.parametrize("settings", [{}, {"models": []}, {"models": None}, {"default_model": None}])
+def test_implicit_profile_recovers_saved_opus55_without_new_admission(iso, settings):
+    from app import db
+
+    db.init_db()
+    scope = str(iso.root / "project")
+    assert iso.write({PROFILE: iso.cfg(allowed_scopes=[scope], **settings)}) == {
+        "profiles": 1, "models": 1, "errors": [],
+    }
+    assert models.resolve_model(PROFILE) == models.resolve_model(f"{PROFILE}-opus") == PROFILE_OPUS
+    models.ensure_dashboard_visible(PROFILE_OPUS, scope=scope)
+    models.ensure_spawn_allowed(PROFILE_OPUS, scope=scope)
+
+    old = "claude-opus-5-5[1m]"
+    saved = f"{PROFILE}/{old}"
+    assert models.resolve_model(saved) == saved
+    assert saved not in models.ALIASES.values()
+    spec = models.get_model_spec(saved)
+    assert spec.claude_profile == spec.provider_account == PROFILE
+    assert spec.underlying_model == old
+    assert models.TOKEN_PRICES[saved] == models.TOKEN_PRICES[old]
+    assert quota_gate.quota_bucket_for_model(saved) is None
+    backend = _profile_backend(saved, resume_session_id="saved-thread")
+    assert backend.model == old
+    assert backend._config_dir == str(iso.config_dir())
+    assert backend._price_model(old) == backend._window_model_id() == saved
+
+    db.kv_set(models.MODEL_FLAGS_KV_KEY, json.dumps({saved: {"dashboard": True, "agents": True}}))
+    assert models.get_model_flags(saved, scope=scope) == {"dashboard": False, "agents": False}
+    with pytest.raises(ValueError, match="hidden"):
+        models.ensure_dashboard_visible(saved, scope=scope)
+    with pytest.raises(ValueError, match="disabled for agents"):
+        models.ensure_spawn_allowed(saved, scope=scope)
+    with pytest.raises(ValueError, match="subscription"):
+        models.ensure_spawn_allowed(saved, scope=scope, billing="api_credit")
+    with pytest.raises(ValueError, match="not allowed in scope"):
+        models.ensure_spawn_allowed(saved, scope=scope + "-other")
+
+
+@pytest.mark.parametrize("settings", [
+    {"models": [{"underlying": OPUS}]},
+    {"models": [{"underlying": SONNET}]},
+    {"default_model": OPUS},
+    {"models": [], "default_model": SONNET},
+])
+def test_explicit_profile_configuration_drops_implicit_recovery_route(iso, settings):
+    saved = f"{PROFILE}/claude-opus-5-5[1m]"
+    iso.write({PROFILE: iso.cfg()})
+    assert models.resolve_model(saved) == saved
+    assert iso.write({PROFILE: iso.cfg(**settings)})["errors"] == []
+    with pytest.raises(ValueError, match="unknown model"):
+        models.resolve_model(saved)
+    assert saved not in models.MODEL_SPECS
+    assert saved not in models.TOKEN_PRICES
+
+
 # ── (a) personal Claude disabled while the profile works ─────────────────────
 
 

@@ -897,7 +897,7 @@ class TestOrchestrators:
 
     def test_list_orchestrators_exposes_runtime_cache_policy(self, client):
         for name, model in (
-            ("claude-orch", "claude-opus-5-5[1m]"),
+            ("claude-orch", "claude-opus-5-6[1m]"),
             ("codex-orch", "gpt-6.2-sol"),
         ):
             response = client.post("/api/sessions", json={

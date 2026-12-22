@@ -2112,10 +2112,15 @@ def reload_claude_profile_models() -> dict:
         errors, profiles = [f"profiles unavailable: {type(exc).__name__}"], {}
 
     registered: list[ModelSpec] = []
+    configured_count = 0
     aliases: dict[str, str] = {}
     for profile_id in sorted(profiles):
         profile = profiles[profile_id]
         specs = [_claude_profile_model_spec(profile, model) for model in profile.models]
+        # Reuse the isolated pricing and admission path without creating a
+        # new alias or counting the recovery ID as a configured model.
+        if profile.recovery_model is not None:
+            specs.append(_claude_profile_model_spec(profile, profile.recovery_model))
         profile_aliases = {f"{profile_id}-{model.suffix}": f"{profile_id}/{model.underlying}"
                            for model in profile.models}
         profile_aliases[profile_id] = f"{profile_id}/{profile.default_model}"
@@ -2131,6 +2136,7 @@ def reload_claude_profile_models() -> dict:
             errors.append(message)
             continue
         registered.extend(specs)
+        configured_count += len(profile.models)
         aliases.update(profile_aliases)
 
     CLAUDE_PROFILE_MODEL_SPECS = tuple(registered)
@@ -2139,7 +2145,7 @@ def reload_claude_profile_models() -> dict:
     _register_claude_profile_specs()
     return {
         "profiles": len({spec.claude_profile for spec in registered}),
-        "models": len(registered),
+        "models": configured_count,
         "errors": list(errors),
     }
 

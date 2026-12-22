@@ -417,7 +417,8 @@ def test_scope_policy_pins_project_to_its_accounts(acct):
     pinned = str(acct.root / "projects" / "alpha")
     outside = str(acct.root / "projects" / "other")
     acct.write(
-        {ACCOUNT: acct.cfg(), OTHER: acct.cfg(OTHER), CLAUDE_ACCOUNT: acct.claude_cfg()},
+        {ACCOUNT: acct.cfg(), OTHER: acct.cfg(OTHER),
+         CLAUDE_ACCOUNT: acct.claude_cfg(models=[{"underlying": cp.OPUS56_MODEL}])},
         policies={pinned + "/": {
             "allowed_accounts": [ACCOUNT, CLAUDE_ACCOUNT], "deny_personal": True, "deny_hub": True,
             "default_model": ACCOUNT_MEDIUM,
@@ -426,8 +427,8 @@ def test_scope_policy_pins_project_to_its_accounts(acct):
     for scope in (pinned, pinned + "/sub/dir"):
         models.ensure_dashboard_visible(ACCOUNT_MEDIUM, scope=scope)
         models.ensure_spawn_allowed(ACCOUNT_HIGH, scope=scope)
-        models.ensure_spawn_allowed(CLAUDE_ACCOUNT_OPUS, scope=scope)
-        for refused in (PERSONAL, HUB_NEON, OTHER_MEDIUM, "claude-opus-5-5[1m]"):
+        models.ensure_spawn_allowed(f"{CLAUDE_ACCOUNT}/{cp.OPUS56_MODEL}", scope=scope)
+        for refused in (PERSONAL, HUB_NEON, OTHER_MEDIUM, CLAUDE_OPUS, cp.OPUS56_MODEL):
             with pytest.raises(ValueError, match="scope_pinned"):
                 models.ensure_dashboard_visible(refused, scope=scope)
             with pytest.raises(ValueError, match="scope_pinned"):

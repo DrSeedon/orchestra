@@ -118,6 +118,7 @@ class ClaudeProfile:
     models: tuple[ClaudeProfileModel, ...] = ()
     env_overrides: dict[str, str] = field(default_factory=dict)
     disabled: bool = False
+    recovery_model: ClaudeProfileModel | None = None
 
     @property
     def latch_key(self) -> str:
@@ -421,6 +422,11 @@ def parse_claude_profile(profile_id: object, raw: object) -> ClaudeProfile:
     ):
         raise ClaudeProfileError("default_model must be a Claude model id")
     models, default_model = _validate_models(raw.get("models"), default_model_raw)
+    # Before 5.6, a profile with no model configuration saved the canonical
+    # 5.5 ID. Keep that ID separate from the account's configured models.
+    recovery_model = None
+    if not raw.get("models") and default_model_raw is None:
+        recovery_model = ClaudeProfileModel(underlying=OPUS55_MODEL, suffix="opus-55", name=OPUS55_MODEL)
     return ClaudeProfile(
         profile_id=pid,
         display_name=display_name,
@@ -435,6 +441,7 @@ def parse_claude_profile(profile_id: object, raw: object) -> ClaudeProfile:
         allowed_scopes=allowed_scopes,
         default_model=default_model,
         models=models,
+        recovery_model=recovery_model,
         env_overrides=_validate_env_overrides(raw.get("env_overrides")),
         disabled=_require_bool(raw, "disabled", False),
     )
