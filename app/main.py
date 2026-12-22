@@ -828,6 +828,10 @@ async def lifespan(app: FastAPI):
             mux = None
             always_on_tasks: list[asyncio.Task] = []
             try:
+                # The background recovery runs alongside fresh sends. Only
+                # dispatches inherited from the previous process can be orphaned.
+                from app.message_deliveries import snapshot_pending_dispatches, startup_recovery_scope
+                boot_dispatches = await asyncio.to_thread(snapshot_pending_dispatches)
                 with _timed_startup_phase("auto_resume_all"):
                     await manager.auto_resume_all()
                 from app.routes.tg import resume_dashboard_voice_transcriptions
@@ -838,7 +842,7 @@ async def lifespan(app: FastAPI):
                     try:
                         with _timed_startup_phase("recover_initial_deliveries"):
                             await recover_initial_deliveries()
-                        with _timed_startup_phase("recover_message_deliveries"):
+                        with _timed_startup_phase("recover_message_deliveries"), startup_recovery_scope(boot_dispatches):
                             await recover_message_deliveries()
                     except asyncio.CancelledError:
                         raise

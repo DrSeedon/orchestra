@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Messages deferred while a turn ends keep their place in the queue
+  and resume without duplicate chat entries. Startup and session restart also
+  recover earlier confirmed deferrals (V-1777).
+
 - **Changed** Dashboard heartbeats use HEAD when available. Model and session
   lists and usage reports do less repeated work, and static assets reuse
   compressed responses (V-1775).

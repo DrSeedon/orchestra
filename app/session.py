@@ -2251,10 +2251,8 @@ class AgentSession:
 
             capabilities = get_runtime(self.backend_type).capabilities
             if self._turns.codex_turn_settling():
-                if require_submit:
+                if require_submit or allow_running_delivery:
                     raise DeliveryDeferred("Codex turn is settling; queue this message")
-                if delivery is not None and allow_running_delivery:
-                    return
             if (
                 not self._compacting
                 and not self._overflow_compact_scheduled
@@ -4086,11 +4084,10 @@ class AgentSession:
         try:
             from app.message_deliveries import _target_runner_tasks, ensure_target_runner
 
-            # A pre-limit decline can precede the delivery runner returning
-            # from its owned send task. An immediate wake would be coalesced
-            # into that exiting runner and leave the receipt in PREPARING.
+            # A turn end or a pre-limit decline can race the owned send
+            # returning to its runner. Preserve that wake until runner exit.
             current = _target_runner_tasks.get(self.id)
-            if self.backend_type == "codex" and current is not None and not current.done():
+            if self.backend_type in {"codex", "antigravity"} and current is not None and not current.done():
                 current.add_done_callback(lambda _: ensure_target_runner(self.id))
                 return
             ensure_target_runner(self.id)

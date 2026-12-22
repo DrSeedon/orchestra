@@ -9,12 +9,14 @@ import logging
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
 from app import db
 from app.errtext import err_text
 from app.events import MessageProvenance
-from app.session_state import TargetUnavailable, require_target
+from app.session_state import AgentStatus, DeliveryDeferred, TargetUnavailable, require_target
 from app.quota_queue import quota_wait_action, wait_error
 
 logger = logging.getLogger("orchestra.message_deliveries")
@@ -25,6 +27,9 @@ _STEERED_PROVIDER_REF_PREFIX = "steered:"
 # 02.11: WAITING_NEXT_TURN of a message a Codex orchestrator's running turn held for its
 # end. Its mailbox copy keeps the order, so it does not block the target queue.
 _TURN_END_HOLD_PROVIDER_REF = "turn_end_hold"
+_CODEX_SETTLING = "Codex turn is settling; queue this message"
+_ACP_ENDING = "Antigravity turn is ending; delivery deferred"
+_ACP_DETACHED = "ACP backend detached for web restart"
 _target_runner_tasks: dict[str, asyncio.Task[bool]] = {}
 _target_delivery_locks: dict[str, asyncio.Lock] = {}
 _failure_notice_tasks: dict[str, asyncio.Task] = {}
@@ -602,7 +607,7 @@ def prepare_message_delivery(delivery_id: str) -> dict:
         if row["state"] == "QUEUED" or (
             row["state"] == "PREPARING" and row["user_log_id"] is None and not chat_logged
         ):
-            if chat_logged:
+            if chat_logged or row["user_log_id"] is not None:
                 connection.execute(
                     """UPDATE message_deliveries
                        SET state='PREPARING', updated_at=?
@@ -802,11 +807,13 @@ def cancel_message_delivery(delivery_id: str, source_session_id: str | None) -> 
             return {"ok": False, "error": {"code": "NOT_FOUND"}}, 404
         if source_session_id is not None and row["source_session_id"] != source_session_id:
             return {"ok": False, "error": {"code": "NOT_FOUND"}}, 404
-        connection.execute(
+        cancelled = connection.execute(
             """UPDATE message_deliveries SET state='CANCELLED', error_json=NULL, updated_at=?
                WHERE delivery_id=? AND state IN ('WAITING_QUOTA','QUEUED')""",
             (_now(), delivery_id),
         )
+        if cancelled.rowcount and row["user_log_id"] is not None:
+            _clear_prepared_input(connection, row)
         row = connection.execute(
             "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,),
         ).fetchone()
@@ -885,6 +892,28 @@ def list_pending_deliveries(source_session_id: str, target: str = "") -> list[di
     return pending
 
 
+def _direct_deferral(error: BaseException, *, dispatched: bool) -> bool:
+    # Codex checks settling before either input RPC. ACP ending/detach is
+    # safe only while the receipt's before_submit callback has not run.
+    return (
+        type(error) is DeliveryDeferred and error.__cause__ is None and error.__context__ is None
+        and (str(error) == _CODEX_SETTLING
+             or (not dispatched and str(error) in {_ACP_ENDING, _ACP_DETACHED}))
+    )
+
+
+def _requeue_deferred(connection, row) -> None:
+    # Preparation either created a log or inherited a chat entry from drain.
+    # Dispatch cleared the latter's marker, so restore it on the way back.
+    connection.execute(
+        """UPDATE message_deliveries
+           SET state='QUEUED', error_json=?, updated_at=?
+           WHERE delivery_id=? AND state=? AND provider_ref IS NULL""",
+        (json.dumps(_DRAIN_PARKED_CHAT_LOGGED) if row["user_log_id"] is None else None,
+         _now(), row["delivery_id"], row["state"]),
+    )
+
+
 def mark_message_delivery_unknown(delivery_id: str, error: BaseException, *, orphaned: bool = False) -> dict:
     from app.backend_codex import CodexSubmissionRejectedError
 
@@ -902,6 +931,10 @@ def mark_message_delivery_unknown(delivery_id: str, error: BaseException, *, orp
             "details": {
                 "phase": "PROVIDER_CALL_STARTED",
                 "exception_type": type(error).__name__,
+                # err_text strips whitespace. A lookalike or wrapped error
+                # must never become historical proof after serialization.
+                **({"ambiguous": True} if type(error).__name__ == "DeliveryDeferred"
+                   and not _direct_deferral(error, dispatched=True) else {}),
             },
         },
         ensure_ascii=False,
@@ -916,10 +949,16 @@ def mark_message_delivery_unknown(delivery_id: str, error: BaseException, *, orp
         ).fetchone()
         if row is None:
             raise KeyError(f"message delivery not found: {delivery_id}")
-        if row["state"] in {"DELIVERY_UNKNOWN", "SUBMITTED"}:
-            return _resource(row)
+        if (not orphaned and row["state"] in {"PREPARING", "DISPATCHING"}
+                and row["provider_ref"] is None
+                and _direct_deferral(error, dispatched=row["state"] == "DISPATCHING")):
+            _requeue_deferred(connection, row)
+            row = connection.execute(
+                "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,)
+            ).fetchone()
+            return _resource(row, connection=connection)
         if row["state"] != "DISPATCHING":
-            return _resource(row)
+            return _resource(row, connection=connection)
         if not orphaned and isinstance(error, CodexSubmissionRejectedError):
             # FAILED_BEFORE_SUBMIT is the existing terminal "not accepted" state:
             # a correlated refusal is definitive even though the RPC began.
@@ -1302,7 +1341,8 @@ def _retire_unavailable_target(session_id: str, *, check_paths: bool) -> bool:
     return False
 
 
-async def run_message_delivery(delivery_id: str, manager=None) -> None:
+async def run_message_delivery(delivery_id: str, manager=None) -> DeliveryDeferred | None:
+    """Return a proven deferral so the FIFO runner can check for a raced turn end."""
     row = _row(_validate_id(delivery_id))
     if row is None:
         raise KeyError(f"message delivery not found: {delivery_id}")
@@ -1387,6 +1427,14 @@ async def run_message_delivery(delivery_id: str, manager=None) -> None:
         from app.quota_gate import QuotaGateError
         from app.restart_drain import DrainingRefused
 
+        if _direct_deferral(error, dispatched=context.dispatched):
+            # AgentSession may already have applied this transition under its lock.
+            outcome = mark_message_delivery_unknown(delivery_id, error)
+            if outcome["delivery_state"] == "QUEUED":
+                # A released fan manifest is already in this receipt. Re-arming
+                # its deadline would also send the manifest independently.
+                return error
+            raise
         if context.dispatched:
             outcome = mark_message_delivery_unknown(delivery_id, error)
             if outcome["delivery_state"] != "FAILED_BEFORE_SUBMIT":
@@ -1644,6 +1692,7 @@ async def _unblock_waiting_head(target_session_id, manager=None):
 async def run_target_message_deliveries(target_session_id: str, manager=None) -> bool:
     lock = _target_delivery_locks.setdefault(target_session_id, asyncio.Lock())
     async with lock:
+        retried = None
         while True:
             head = _next_target_delivery(target_session_id)
             if head is None:
@@ -1655,13 +1704,29 @@ async def run_target_message_deliveries(target_session_id: str, manager=None) ->
             if head["state"] not in {"QUEUED", "PREPARING"}:
                 return False
             try:
-                await run_message_delivery(head["delivery_id"], manager=manager)
+                deferred = await run_message_delivery(head["delivery_id"], manager=manager)
             except Exception:
                 current = _row(head["delivery_id"])
                 if current is None or current["state"] not in _TERMINAL_DELIVERY_STATES:
                     raise
                 continue
             current = _row(head["delivery_id"])
+            # A turn can finish before the owned send returns to this runner.
+            # Recheck once per head. Further attempts require an actual wake.
+            if (deferred is not None and str(deferred) != _ACP_DETACHED
+                    and current is not None and current["state"] == "QUEUED"
+                    and retried != head["delivery_id"]):
+                if manager is None:
+                    from app.deps import manager
+                session = getattr(manager, "sessions", {}).get(target_session_id)
+                backend = getattr(session, "_backend", None)
+                if (getattr(session, "status", None) in (AgentStatus.IDLE, AgentStatus.WAITING)
+                        and not getattr(session, "_compacting", False)
+                        and not getattr(session, "_overflow_compact_scheduled", False)
+                        and getattr(backend, "turn_settling", False) is not True
+                        and getattr(backend, "_detached", False) is not True):
+                    retried = head["delivery_id"]
+                    continue
             # Терминальный ОТКАЗ этого сообщения не должен останавливать очередь: следующие
             # к нему отношения не имеют. Останавливаемся только если сообщение осталось
             # незавершённым — тогда повтор бессмысленен и его подхватит следующий заход.
@@ -1730,6 +1795,53 @@ def _observe_target_runner(task: asyncio.Task[bool]) -> None:
         ensure_target_runner(target)
 
 
+def _historical_codex_deferral(raw: str | None) -> bool:
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("ambiguous receipt fields")
+        return fields
+
+    try:
+        envelope = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(envelope, dict):
+        return False
+    if "retryable" in envelope or "outcome_unknown" in envelope:
+        if (envelope.pop("retryable", None) is not False
+                or envelope.pop("outcome_unknown", None) is not True):
+            return False
+    return envelope == {
+        "code": "DELIVERY_OUTCOME_UNKNOWN",
+        "details": {"phase": "PROVIDER_CALL_STARTED", "exception_type": "DeliveryDeferred"},
+        "message": f"Provider acceptance may have occurred: DeliveryDeferred: {_CODEX_SETTLING}",
+    }
+
+
+_boot_dispatches = ContextVar("boot_dispatches", default=None)
+
+
+def snapshot_pending_dispatches() -> dict[int, tuple]:
+    """Capture ambiguous receipt versions before the first live dispatch."""
+    with db._conn() as connection:
+        rows = connection.execute(
+            """SELECT accept_seq, delivery_id, state, updated_at FROM message_deliveries
+               WHERE state IN ('DISPATCHING','DELIVERY_UNKNOWN')"""
+        )
+        return {seq: (key, state, updated) for seq, key, state, updated in rows}
+
+
+@contextmanager
+def startup_recovery_scope(snapshot: dict[int, tuple]):
+    """Fence only this background task and its SQLite thread, never a CLI restart."""
+    token = _boot_dispatches.set(snapshot)
+    try:
+        yield
+    finally:
+        _boot_dispatches.reset(token)
+
+
 def _recover_message_deliveries(target_session_id: str | None) -> tuple[set[str], int]:
     if target_session_id == "":
         raise ValueError("target session id must not be empty")
@@ -1756,12 +1868,28 @@ def _recover_message_deliveries(target_session_id: str | None) -> tuple[set[str]
         )
         scope_sql = " AND target_session_id=?" if target_session_id is not None else ""
         scope_args = (target_session_id,) if target_session_id is not None else ()
-        settled = connection.execute(
-            """UPDATE message_deliveries
-               SET state='DELIVERY_UNKNOWN_ORPHANED', error_json=?, updated_at=?
-               WHERE state IN ('DISPATCHING','DELIVERY_UNKNOWN')""" + scope_sql,
-            (orphan_error_json, _now(), *scope_args),
-        ).rowcount
+        snapshot = _boot_dispatches.get() if target_session_id is None else None
+        candidates = connection.execute(
+            """SELECT accept_seq, delivery_id, state, updated_at, error_json, provider_ref, user_log_id
+               FROM message_deliveries WHERE state IN ('DISPATCHING','DELIVERY_UNKNOWN')""" + scope_sql,
+            scope_args,
+        ).fetchall()
+        settled = 0
+        for row in candidates:
+            if snapshot is not None and snapshot.get(row["accept_seq"]) != (
+                row["delivery_id"], row["state"], row["updated_at"],
+            ):
+                continue
+            if (row["state"] == "DELIVERY_UNKNOWN" and row["provider_ref"] is None
+                    and _historical_codex_deferral(row["error_json"])):
+                _requeue_deferred(connection, row)
+                continue
+            settled += connection.execute(
+                """UPDATE message_deliveries
+                   SET state='DELIVERY_UNKNOWN_ORPHANED', error_json=?, updated_at=?
+                   WHERE delivery_id=? AND state=?""",
+                (orphan_error_json, _now(), row["delivery_id"], row["state"]),
+            ).rowcount
         rows = connection.execute(
             """SELECT target_session_id FROM message_deliveries
                WHERE state IN ('QUEUED','PREPARING')""" + scope_sql + " ORDER BY accept_seq",
@@ -1775,7 +1903,7 @@ async def recover_message_deliveries(*, target_session_id: str | None = None) ->
     """After runtime teardown, release ambiguous barriers without retrying their payloads.
 
     Targeted callers must exclude dispatch and new sends until teardown and this
-    transaction finish. The unscoped caller is startup, before dispatch starts.
+    transaction finish. Late startup recovery must use the pre-dispatch snapshot.
     """
     targets, settled = await asyncio.to_thread(_recover_message_deliveries, target_session_id)
     for target in targets:
