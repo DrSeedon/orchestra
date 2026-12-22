@@ -1776,21 +1776,14 @@ async def spawn_worker(name: str, task: str, repo_path: str,
             status=400,
             details={"fields": ["task_id", "auto_task_title"]},
         )
-    from app.models import validate_model_reason, HUB_SOL_ONLY_RULE
+    from app.models import preflight_mcp_worker_model, HUB_SOL_ONLY_RULE
 
+    scope = SCOPE or repo_path
     try:
-        # The server resolves the actual inherited pipeline and validates task
-        # ownership before allocation. This client check grants no runtime work.
-        model_reason = validate_model_reason(
-            model, model_reason, role=role, pipeline="default",
-            scope=SCOPE or repo_path, task_id=task_id,
-        )
+        model_reason = preflight_mcp_worker_model(model, model_reason, scope=scope, repo_path=repo_path)
     except ValueError as exc:
         raise ApiToolError(code=HUB_SOL_ONLY_RULE, message=str(exc),
                            details={"field": "model"}) from exc
-    from app.models import ensure_project_model_allowed
-    scope = SCOPE or repo_path
-    ensure_project_model_allowed(model, scope, repo_path=repo_path)
     body = {
         "name": name, "scope": scope, "cwd": repo_path,
         "model": model, "system_prompt": system_prompt,
@@ -3134,12 +3127,12 @@ async def change_worker_model(name: str, model: str, model_reason: str = "", cle
     a fresh task-only handoff with git state and failure evidence (clean_handoff_v1).
     A refused transfer returns an error. Refused while the worker is
     running or compacting. Hub Sonnet (hubsonnet, high) requires a designated studio project. Hub Opus (hubopus, xhigh) also permits explicit owner orders. Other projects use hubsol (high) or hubastra (high) on Hub Codex (only Sol and Astra are admitted on Hub Codex). Hub Gemini workers use hubneon or hubhelium (high). Protected local luna retains its reason requirement. Optional scope (Orchestra-orchestrator only). No native, model or API fallback."""
-    from app.models import validate_model_reason, HUB_SOL_ONLY_RULE, resolve_model
+    from app.models import preflight_mcp_worker_model, HUB_SOL_ONLY_RULE, resolve_model
 
     target_scope = (scope or "").strip() or SCOPE
     try:
         resolve_model(model)
-        model_reason = validate_model_reason(model, model_reason, scope=target_scope)
+        model_reason = preflight_mcp_worker_model(model, model_reason, scope=target_scope)
     except ValueError as exc:
         raise ApiToolError(code=HUB_SOL_ONLY_RULE, message=str(exc),
                            details={"field": "model"}) from exc

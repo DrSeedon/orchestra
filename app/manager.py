@@ -867,10 +867,14 @@ class SessionManager:
             raise ValueError("standalone sessions cannot have a parent")
         if effort_override not in (None, "persistent"):
             validate_effort_override(model, effort_override, standalone=standalone)
-        from app.models import validate_model_reason
+        from app.models import HUB_CLAUDE56_MODELS, validate_model_reason
 
         route_context = dict(role=role, pipeline=pipeline or DEFAULT_PIPELINE, scope=scope, task_id=task_id)
-        model_reason = validate_model_reason(model, model_reason, **route_context)
+        # A direct Claude worker may target a separately pinned repository.
+        model_reason = validate_model_reason(
+            model, model_reason, **route_context,
+            repo_path=repo_path if repo_path and model in HUB_CLAUDE56_MODELS else "",
+        )
         # #366: agent-spawned workers are gated by the `agents` level; anything
         # created from the dashboard (orchestrators, manual sessions) — by the
         # `dashboard` level. Internal routes never pass through here.

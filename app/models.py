@@ -1612,8 +1612,8 @@ def is_studio_scope(scope: str) -> bool:
     return entry.get("studio") is True or entry.get("allow_hub_claude") is True
 
 
-def ensure_project_model_allowed(model: str, scope: str, *, repo_path: str = "") -> None:
-    """Check studio membership on the project and account policies on both paths."""
+def _check_project_model_paths(model: str, scope: str, repo_path: str) -> str:
+    """Enforce retirement and account policies on both paths, including in stdio."""
     _ensure_model_not_retired(model)
     normalized = model.lower().strip()
     model_id = ALIASES.get(normalized, normalized)
@@ -1623,10 +1623,20 @@ def ensure_project_model_allowed(model: str, scope: str, *, repo_path: str = "")
         enforce_scope_policy(model, path)
         if spec and spec.provider_account and spec.runtime == "codex":
             ensure_provider_account_admitted(spec, surface="project", scope=path)
+    return model_id
+
+
+def _check_project_runtime(model_id: str, scope: str) -> None:
     if model_id in _STUDIO_HUB_MODELS and not is_studio_scope(scope):
         raise ValueError(f"{model_id} requires a designated studio project")
     if model_id in HUB_CLAUDE56_MODELS:
         execution_backend_for_model(model_id)  # Reject before allocating a worker or changing models.
+
+
+def ensure_project_model_allowed(model: str, scope: str, *, repo_path: str = "") -> None:
+    """Check studio membership on the project and account policies on both paths."""
+    model_id = _check_project_model_paths(model, scope, repo_path)
+    _check_project_runtime(model_id, scope)
 
 
 def ensure_hub_orchestrator_allowed(
@@ -1666,6 +1676,7 @@ def ensure_hub_orchestrator_allowed(
 
 def ensure_hub_worker_allowed(
     model: str, *, role: str = "", pipeline: str = "", scope: str = "", task_id: str = "",
+    repo_path: str = "",
 ) -> None:
     """Canonical hub routing admission, including old rows and backend recovery.
 
@@ -1676,7 +1687,11 @@ def ensure_hub_worker_allowed(
     and explicitly local Luna keep their own guards.
     This pure check never rewrites a model, thread, queue or recovery latch.
     """
-    ensure_project_model_allowed(model, scope)
+    ensure_project_model_allowed(model, scope, repo_path=repo_path)
+    _check_hub_worker_allowlist(model)
+
+
+def _check_hub_worker_allowlist(model: str) -> None:
     normalized = model.lower().strip()
     model_id = ALIASES.get(normalized, model.strip())
     # Registry validity for native/opaque runtime identities belongs to their
@@ -2799,8 +2814,24 @@ def validate_effort_override(model: str, effort: str, *, standalone: bool = Fals
 
 
 def validate_model_reason(model: str, reason: str = "", **context) -> str:
-    _ensure_model_not_retired(model)
     ensure_hub_worker_allowed(model, **context)
+    return _normalized_model_reason(model, reason)
+
+
+def preflight_mcp_worker_model(model: str, reason: str, *, scope: str, repo_path: str = "") -> str:
+    """Check the request locally. Only the server can admit a worker.
+
+    The sanitized stdio process lacks the server's studio and relay configuration
+    for direct-only Claude routes. Keep all other routes' existing local checks.
+    """
+    model_id = _check_project_model_paths(model, scope, repo_path)
+    if model_id not in HUB_CLAUDE56_MODELS:
+        _check_project_runtime(model_id, scope)
+    _check_hub_worker_allowlist(model)
+    return _normalized_model_reason(model, reason)
+
+
+def _normalized_model_reason(model: str, reason: str) -> str:
     try:
         local_luna = resolve_model(model) == LOCAL_LUNA_MODEL
     except (ValueError, AttributeError):

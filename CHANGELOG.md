@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** MCP worker creation and model changes rejecting Hub Claude 5.6
+  when the client lacks the server's studio and direct relay settings.
+  The server checks both settings and enforces repository restrictions
+  before creating a worker (V-1712).
+
 - **Fixed** recovery after HTTP 413 treating archived requests as new tasks.
   The handoff asks for an acknowledgement only. Tool activity still cancels
   the turn, and rollback diagnostics identify the failed check without
