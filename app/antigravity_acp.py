@@ -358,6 +358,27 @@ def mcp_config_hash(cwd, servers, *, revision=None):
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).digest()
 
 
+def is_compact_recovery_session(app_session_id: str | None) -> bool:
+    """This caller-chosen ID can only tighten restrictions, never confer authority."""
+    return isinstance(app_session_id, str) and re.fullmatch(
+        r"compact-recovery-[0-9a-f]{32}", app_session_id,
+    ) is not None
+
+
+def native_session_params(cwd, servers, app_session_id: str | None) -> dict:
+    """Apply the same restrictions on creation and on a relay's internal resume."""
+    params = {"cwd": str(cwd), "mcpServers": servers}
+    if is_compact_recovery_session(app_session_id):
+        # Recovery receives journal text directly and needs no file or MCP access.
+        from app.compact_shadow_relay import _DISABLED_TOOLS
+
+        params["_meta"] = {"antigravity": {"disabledTools": [
+            *_DISABLED_TOOLS, "read_file", "call_mcp_tool", "list_resources", "read_resource",
+            "send_message", "manage_task", "write_to_file", "replace_file_content", "multi_replace_file_content",
+        ]}}
+    return params
+
+
 _owners: dict[Path, "AcpProfile"] = {}
 
 

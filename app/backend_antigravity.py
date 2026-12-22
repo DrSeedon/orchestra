@@ -25,7 +25,7 @@ from app.acp_mux_client import (
 )
 from app.antigravity_acp import (
     REQUEST_TOO_LARGE, AcpRelayOAuthError, acp_stop_reason, is_acp_error_banner,
-    orchestra_mcp_revision, request_prompt,
+    is_compact_recovery_session, native_session_params, orchestra_mcp_revision, request_prompt,
 )
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
@@ -2779,7 +2779,7 @@ class AntigravityBackend:
                                 if (replace_session or self.session_id not in self._owner.sessions
                                         or (self.mcp_servers and self._owner.mux_config_hashes.get(self.session_id) != config_hash)):
                                     registered_mcp = has_orchestra_mcp
-                                    params = {"cwd": str(cwd), "mcpServers": servers}
+                                    params = native_session_params(cwd, servers, self.app_session_id)
                                     method = "session/new"
                                     if self.session_id and not replace_session:
                                         caps = self._owner.capabilities.get("sessionCapabilities", {})
@@ -2904,7 +2904,8 @@ class AntigravityBackend:
                         blocks = [{"type": "text", "text": step_text}]
                         caps = self._mux_lease.get("capabilities") if external else getattr(self._owner, "capabilities", None)
                         prompt_caps = (caps or {}).get("promptCapabilities") or {}
-                        if prompt_caps.get("audio") and self.model.startswith("gemini-"):
+                        if (prompt_caps.get("audio") and self.model.startswith("gemini-")
+                                and not is_compact_recovery_session(self.app_session_id)):
                             from app.native_voice import build_inline_audio_blocks
                             uploads_dir = Path(__file__).resolve().parent.parent / "data" / "uploads"
                             blocks.extend(build_inline_audio_blocks(step_text, uploads_dir))
@@ -3981,7 +3982,8 @@ class AntigravityBackend:
                 blocks = [{"type": "text", "text": step_text}]
                 caps = (self._mux_lease or {}).get("capabilities") or {}
                 prompt_caps = caps.get("promptCapabilities") or {}
-                if prompt_caps.get("audio") and self.model.startswith("gemini-"):
+                if (prompt_caps.get("audio") and self.model.startswith("gemini-")
+                        and not is_compact_recovery_session(self.app_session_id)):
                     from app.native_voice import build_inline_audio_blocks
 
                     uploads_dir = Path(__file__).resolve().parent.parent / "data" / "uploads"

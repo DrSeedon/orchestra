@@ -36,7 +36,7 @@ from app.backend_antigravity import _QuotaTurn, _acp_usage_snapshot, _context_re
 from app.antigravity_acp import (
     AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
     AcpMcpRefreshBusy, AcpSessionError, cached_profile, get_profile, _timeout_seconds,
-    mcp_config_hash, orchestra_mcp_revision, request_prompt, select_model,
+    mcp_config_hash, native_session_params, orchestra_mcp_revision, request_prompt, select_model,
 )
 from app.native_requests import (
     acp_legacy_proof_available, acp_mcp_credential, bind_session, orchestra_mcp_name, profile_epoch,
@@ -2017,7 +2017,7 @@ class Connection:
             config_hash = mcp_config_hash(cwd, servers, revision=self.mcp_revision)
             status = "attached"
             if sid is None or sid not in owner.sessions or owner.mux_config_hashes.get(sid) != config_hash:
-                native_params = {"cwd": str(cwd), "mcpServers": servers}
+                native_params = native_session_params(cwd, servers, self.app_session_id if self.version == 2 else None)
                 if sid is None:
                     status = "created"
                     result = await owner.request("session/new", native_params)
