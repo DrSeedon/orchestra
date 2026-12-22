@@ -10,6 +10,11 @@
   ACP profile. The local mux accepts `80K` through `750K` via
   `ORCHESTRA_AGY_AUTO_COMPACT_OVERRIDE` (V-1688).
 
+- **Fixed** manual compaction of direct Hub Gemini sessions for authenticated
+  MCP supervisors. The root orchestrator or a session's direct parent can
+  compact it under their own identity. Local and isolated Antigravity sessions
+  still require a dashboard operator (V-1694).
+
 - **Fixed** chat switches showing an offline snapshot during ordinary online
   requests. Recent chats open from memory while the server validates history
   and reconnects the live stream. The dashboard prefetches small updates for

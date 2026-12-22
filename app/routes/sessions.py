@@ -53,7 +53,7 @@ from app.models import (
 from app.manager import LifecycleQuarantineError, SpawnConflict
 from app.quota_gate import QuotaGateError
 from app.routes.errors import keyed_auth_required
-from app.session import AgentStatus
+from app.session import AgentSession, AgentStatus
 from app.session_state import empty_context
 from app.status_policy import is_internal_telemetry_status
 from app.user_message_display import add_user_message_time_prefix, annotate_user_message
@@ -2415,6 +2415,67 @@ async def list_pending_deliveries(target: str = "", request: Request = None):
     return {"deliveries": message_deliveries.list_pending_deliveries(source_id, target)}
 
 
+def _compact_supervisor(request: Request, name: str, scope: str) -> tuple[dict, dict] | None:
+    """Bind the proof to a live supervisor and the current owner of this name."""
+    from app.mcp_proof import is_root_orchestra_orchestrator
+    from app.prompting import is_orchestrator_role
+    from app.session_state import ACTIVE_SESSION_STATUSES
+
+    source = _verified_mcp_session(request)
+    if (not source or source.get("status") not in ACTIVE_SESSION_STATUSES
+            or source.get("is_orchestrator") != 1 or not is_orchestrator_role(source.get("role") or "")
+            or not (source.get("name") or "").strip() or not scope):
+        return None
+    target = get_session_by_name(name, scope)
+    if not target or target["id"] == source["id"] or target["status"] not in ACTIVE_SESSION_STATUSES:
+        return None
+    # A renamed or recycled parent name alone cannot confer control.
+    if not is_root_orchestra_orchestrator(request) and (
+        source["scope"] != scope or target["parent_id"] != source["id"]
+        or (target["parent_name"] and target["parent_name"] != source["name"])
+    ):
+        return None
+    return source, target
+
+
+async def _acp_compact_provenance(
+    request: Request | None, name: str, scope: str, session: AgentSession,
+) -> MessageProvenance | None:
+    from app.mcp_proof import PROOF_HEADER
+    from app.models import backend_for_model, execution_backend_for_model, provider_account_for_model
+
+    # A callback carrying MCP identity stays an agent even with a dashboard cookie.
+    if request is not None and (
+        "x-orchestra-session-id" in request.headers or PROOF_HEADER in request.headers
+    ):
+        verified = await asyncio.to_thread(_compact_supervisor, request, name, scope)
+        if not verified:
+            return None
+        source, target = verified
+        # Loading can race a rename, reparent or model change. Check the actual
+        # object again after the last await, before handing it the authorization.
+        fields = ("id", "name", "scope", "model", "parent_id", "parent_name")
+        if any(getattr(session, key, None) != target[key] for key in fields):
+            return None
+        if (session.backend_type != "antigravity" or session.profile not in ("", "personal")
+                or target["profile"] not in ("", "personal")):
+            return None
+        model = session.model
+        try:
+            if (not model or not model.startswith("hub-gemini-") or backend_for_model(model) != "hub"
+                    or execution_backend_for_model(model) != "antigravity"
+                    or provider_account_for_model(model)):
+                return None
+        except ValueError:  # Unknown or retired catalog entry.
+            return None
+        return MessageProvenance("agent", (source["name"],), "manual_compact")
+
+    caller = _delivery_caller(request)
+    if caller and caller[0]:
+        return MessageProvenance("user", ("operator",), "manual_compact")
+    return None
+
+
 @router.post("/api/sessions/{name}/compact")
 async def compact_session(name: str, req: ScopeRequest, request: Request = None):
     resolved_scope, error_response = await asyncio.to_thread(
@@ -2429,11 +2490,19 @@ async def compact_session(name: str, req: ScopeRequest, request: Request = None)
         return JSONResponse({"error": "agent is running, wait for idle"}, status_code=400)
     try:
         if session.backend_type == "antigravity":
-            caller = _delivery_caller(request)
-            if caller is None or not caller[0]:
+            from app.models import enforce_scope_policy
+
+            provenance = await _acp_compact_provenance(request, name, resolved_scope, session)
+            if provenance is None:
                 return JSONResponse({"error": "antigravity_interactive_only: operator compact required"}, status_code=403)
-            result = await session.compact(provenance=MessageProvenance(
-                "user", ("operator",), "manual_compact"))
+            if (getattr(session, "name", name) != name
+                    or getattr(session, "scope", resolved_scope) != resolved_scope):
+                return JSONResponse({"error": "compact target changed"}, status_code=403)
+            try:
+                enforce_scope_policy(getattr(session, "model", ""), resolved_scope)
+            except ValueError:
+                return JSONResponse({"error": "scope_pinned: compact refused by scope policy"}, status_code=403)
+            result = await session.compact(provenance=provenance)
         else:
             result = await session.compact()
     except QuotaGateError as error:
