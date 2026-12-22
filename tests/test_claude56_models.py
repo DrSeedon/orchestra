@@ -29,26 +29,48 @@ def test_claude56_selection_and_accounting(family, input_price, output_price):
         model, input_tokens=100_000, output_tokens=10_000, cache_read_tokens=20_000,
         cache_write_5m_tokens=30_000, cache_write_1h_tokens=40_000,
     ) == pytest.approx((218_500 * input_price + 10_000 * output_price) / 1_000_000)
-    for alias in (family, f"{family}5.5", f"claude-{family}-5-5"):
+    for alias in (f"{family}5.5", f"claude-{family}-5-5"):
         assert models.resolve_model(alias) == old
-    assert models.resolve_model(f"hub{family}") == f"hub-claude-{family}-5-5"
+    assert models.resolve_model(family) == (model if family == "opus" else old)
+    assert models.resolve_model(f"hub{family}") == (hub if family == "opus" else "hub-claude-sonnet-5-5")
+    assert models.resolve_model("hubopus55") == "hub-claude-opus-5-5"
     assert models.resolve_model("hub") == "hub-claude-sonnet-5-5"
     assert models.DEFAULT_MODEL == "claude-sonnet-5-5[1m]"
     models.validate_model_registry()
 
 
-def test_proxy_refresh_keeps_claude56_explicit_even_when_listed_first():
+@pytest.mark.parametrize("old_first", [True, False])
+def test_proxy_refresh_preserves_versioned_aliases_and_defaults(old_first):
     from tests.test_claude_isolated_profiles import _registry_snapshot
 
     with _registry_snapshot():
-        ids = ("hubopus5.6", "sonnet5.6", "opus5.6", "hubsonnet5.6", "opus", "sonnet")
+        ids = ("hubopus5.6", "sonnet5.6", "opus5.6", "hubsonnet5.6", "opus", "sonnet",
+               "hubopus", "hubopus55", "opus5.5")
+        if old_first:
+            ids = ids[::-1]
         specs = {alias: models.get_model_spec(models.resolve_model(alias)) for alias in ids}
         models._clear_selectable_models()
-        for spec in specs.values():
+        for spec in dict.fromkeys(specs.values()):
             models.register_model(spec)
         models._generate_semantic_aliases()
         for alias, spec in specs.items():
             assert models.resolve_model(alias) == spec.id
+
+
+def test_proxy_without_opus56_keeps_only_explicit_legacy_routes():
+    from tests.test_claude_isolated_profiles import _registry_snapshot
+
+    with _registry_snapshot():
+        old = [models.get_model_spec(models.resolve_model(alias)) for alias in ("opus5.5", "hubopus55")]
+        models._clear_selectable_models()
+        for spec in old:
+            models.register_model(spec)
+        models._generate_semantic_aliases()
+        assert models.resolve_model("opus5.5") == old[0].id
+        assert models.resolve_model("hubopus55") == old[1].id
+        for alias in ("opus", "hubopus"):
+            with pytest.raises(ValueError, match="unknown model"):
+                models.resolve_model(alias)
 
 
 @pytest.mark.parametrize("family", ["opus", "sonnet"])
@@ -89,7 +111,8 @@ def test_hub56_project_and_relay_are_both_required(family, monkeypatch, configur
     for check in (models.ensure_dashboard_visible, models.ensure_spawn_allowed, models.ensure_hub_worker_allowed):
         with pytest.raises(ValueError, match="direct Claude relay"):
             check(model, scope=studio)
-    assert models.execution_backend_for_model(models.resolve_model(f"hub{family}")) == "hub"
+    legacy = "hubopus55" if family == "opus" else "hubsonnet"
+    assert models.execution_backend_for_model(models.resolve_model(legacy)) == "hub"
 
 
 @pytest.mark.parametrize("family", ["opus", "sonnet"])
@@ -118,7 +141,7 @@ def test_hub56_direct_studio_admission_and_revocation(family, monkeypatch):
 
 
 def test_hub56_effort_is_version_and_family_specific():
-    for alias in ("hubopus", "hubopus5.6"):
+    for alias in ("hubopus", "hubopus5.6", "hubopus55"):
         models.validate_model_effort(alias, "xhigh")
         models.validate_effort_override(alias, "max")
     models.validate_model_effort("hubsonnet5.6", "high")

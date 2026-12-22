@@ -21,10 +21,11 @@ from app.routes import sessions, system
 from tests.test_hub_effort import setup
 
 PAIRS = [
-    ("hubopus", "hub-claude-opus-5-5", "max", "effort"),
+    ("hubopus", "hub-claude-opus-5-6", "max", "effort"),
     ("hubastra", "hub-gpt-6.3-astra", "max", "reasoningEffort"),
     ("hubneon", "hub-gemini-4-neon", "xhigh", "reasoningEffort"),
 ]
+LEGACY_PAIRS = [("hubopus55", "hub-claude-opus-5-5", "max", "effort"), *PAIRS[1:]]
 NEON = "gemini-4-neon-xhigh"
 
 
@@ -32,14 +33,18 @@ NEON = "gemini-4-neon-xhigh"
 def offline(isolated_hub_env, tmp_path, monkeypatch):
     db.init_db()
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", tmp_path.name)
     monkeypatch.setattr(sessions, "manager", SessionManager())
     monkeypatch.setattr(system, "_is_safe_path", lambda path: path == str(tmp_path))
     monkeypatch.setattr(mcp_stdio, "SCOPE", str(tmp_path))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias,model,level,selector", PAIRS)
-@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("alias,model,level,selector,direct", [
+    (*pair, True) for pair in PAIRS
+] + [
+    (*pair, False) for pair in PAIRS[1:]
+])
 async def test_spawn_route_mcp_and_reload(alias, model, level, selector, direct, tmp_path, monkeypatch, configured_hub):
     if not direct:
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
@@ -75,7 +80,7 @@ async def test_spawn_route_mcp_and_reload(alias, model, level, selector, direct,
         elif alias == "hubastra":
             assert backend.reasoning_effort == level
         else:
-            assert backend._effort == level
+            assert (backend._make_client().options.model, backend._effort) == ("claude-opus-5-6", level)
         await session._drain_persist()
 
 
@@ -123,11 +128,15 @@ async def test_schema_access_and_deadline_guards(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [None, "original"])
 @pytest.mark.parametrize("capture", ["0", "1"])
-async def test_native_cli_cold_and_warm(tmp_path, monkeypatch, resume, capture):
+@pytest.mark.parametrize("model,underlying", [
+    ("hub-claude-opus-5-6", "claude-opus-5-6"),
+    ("hub-claude-opus-5-5", "claude-opus-5-5"),
+])
+async def test_native_cli_cold_and_warm(tmp_path, monkeypatch, resume, capture, model, underlying):
     monkeypatch.setenv("ORCHESTRA_CAPTURE_THINKING", capture)
-    claude = ClaudeBackend(models.HUB_OPUS_MODEL, str(tmp_path), effort="max", resume_session_id=resume)
+    claude = ClaudeBackend(model, str(tmp_path), effort="max", resume_session_id=resume)
     opts = claude._make_client().options
-    assert (opts.model, opts.effort, opts.resume) == ("claude-opus-5-5", "max", resume)
+    assert (opts.model, opts.effort, opts.resume) == (underlying, "max", resume)
     assert opts.thinking["type"] == "adaptive"
     argv = SubprocessCLITransport(prompt="task", options=opts)._build_command()
     assert argv[argv.index("--effort") + 1] == "max"
@@ -145,9 +154,10 @@ async def test_native_cli_cold_and_warm(tmp_path, monkeypatch, resume, capture):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias,model,level,selector", PAIRS)
+@pytest.mark.parametrize("alias,model,level,selector", LEGACY_PAIRS)
 async def test_legacy_requires_fresh_capabilities_and_exact_selector(alias, model, level, selector):
     _, hub, state = setup()
+    assert models.resolve_model(alias) == model
     backend = HubBackend(model, ".", effort=level)
     with pytest.raises(ValueError, match="unsupported"):
         HubBackend(model, ".", effort="unsupported")
@@ -314,7 +324,7 @@ def test_additive_column_defaults_to_manifest_on_existing_rows():
 async def test_dashboard_only_offers_direct_opt_ins_and_resets_on_model_change(monkeypatch):
     catalog = (await system.list_models(Response()))["models"]
     choices = {m["id"]: m["orchestrator_effort"] for m in catalog if "orchestrator_effort" in m}
-    assert choices == {model: level for _, model, level, _ in PAIRS} | {"hub-claude-opus-5-6": "max"}
+    assert choices == {model: level for _, model, level, _ in PAIRS}
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
     assert not any("orchestrator_effort" in m for m in (await system.list_models(Response()))["models"])
     source = (Path(__file__).resolve().parents[1] / "app/static/js/app.js").read_text()

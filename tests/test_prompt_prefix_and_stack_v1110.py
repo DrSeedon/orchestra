@@ -1,6 +1,9 @@
 """Stable prompt prefix, worker tool profile and the 09.11.2026 model stack."""
 
+import json
 import os
+
+import pytest
 
 from app import models
 from app.manager import ROLE_SYSTEM_PROMPT, _identity_last
@@ -74,12 +77,28 @@ def test_context_windows_follow_the_owner_decision():
     assert models.get_model_spec("antigravity/gemini-3.6-flash-low").context_length == 128_000
 
 
-def test_hub_opus_is_admitted_and_haiku_stays_closed():
-    models.ensure_hub_worker_allowed("hubopus")
-    models.ensure_hub_worker_allowed("hub-claude-opus-5-5")
-    try:
-        models.ensure_hub_worker_allowed("hub-claude-haiku-5-5")
-    except ValueError as error:
-        assert models.HUB_SOL_ONLY_RULE in str(error) and "hubopus" in str(error)
-    else:
-        raise AssertionError("hub haiku must stay closed")
+def test_hub_opus_is_admitted_and_haiku_stays_closed(tmp_path, monkeypatch):
+    studio = str(tmp_path / "sample-studio")
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "sample-studio")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+
+    assert models.resolve_model("hubopus") == "hub-claude-opus-5-6"
+    assert models.resolve_model("hubopus55") == "hub-claude-opus-5-5"
+    models.ensure_hub_worker_allowed("hubopus", scope=studio)
+    models.ensure_hub_worker_allowed("hubopus55", scope=studio)
+    with pytest.raises(ValueError, match="designated studio"):
+        models.ensure_hub_worker_allowed("hubopus", scope=str(tmp_path / "other"))
+    with pytest.raises(ValueError, match=models.HUB_SOL_ONLY_RULE) as denied:
+        models.ensure_hub_worker_allowed("hub-claude-haiku-5-5", scope=studio)
+    assert "hubopus" in str(denied.value)
+
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text(json.dumps({"accounts": {}, "scope_policies": {studio: {"deny_hub": True}}}))
+    with monkeypatch.context() as denied_scope:
+        denied_scope.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(accounts))
+        with pytest.raises(ValueError, match="scope_pinned"):
+            models.ensure_hub_worker_allowed("hubopus", scope=studio)
+
+    monkeypatch.delenv("ORCHESTRA_HUB_DIRECT_PROVIDERS")
+    with pytest.raises(ValueError, match="direct Claude relay"):
+        models.ensure_hub_worker_allowed("hubopus", scope=studio)

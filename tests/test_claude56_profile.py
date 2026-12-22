@@ -1,4 +1,4 @@
-"""Offline Claude 5.6 opt-in through the unified provider account registry."""
+"""Offline Claude 5.6 selection through the unified provider account registry."""
 import json
 
 import pytest
@@ -18,6 +18,11 @@ V56 = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _stable_worker_quota():
+    """Exercise the real admission functions without external telemetry."""
+
+
 @pytest.fixture
 def profile(tmp_path, monkeypatch, isolated_hub_env):
     config = tmp_path / "provider_accounts.json"
@@ -29,13 +34,13 @@ def profile(tmp_path, monkeypatch, isolated_hub_env):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("ORCHESTRA_DISABLED_PROVIDERS", raising=False)
 
-    def register(entries):
+    def register(entries, default="claude-opus-5-5[1m]"):
         account = {
             "provider": "claude",
             "display_name": "Test Profile",
             "auth_home": str(tmp_path / "isolated"),
             "allowed_scopes": [scope],
-            "default_model": "claude-opus-5-5[1m]",
+            "default_model": default,
             "models": entries,
         }
         config.write_text(json.dumps({
@@ -69,7 +74,8 @@ def test_versioned_profile_alias_keeps_exact_backend_id_and_rates(
     underlying = f"claude-{family}-5-6[1m]"
     scoped = f"{ACCOUNT}/{underlying}"
     assert models.resolve_model(alias) == models.resolve_model(scoped) == scoped
-    assert models.resolve_model(f"{ACCOUNT}-{family}") == f"{ACCOUNT}/claude-{family}-5-5[1m]"
+    expected = scoped if family == "opus" else f"{ACCOUNT}/claude-sonnet-5-5[1m]"
+    assert models.resolve_model(f"{ACCOUNT}-{family}") == expected
     assert models.claude_profile_for_model(alias) == models.provider_account_for_model(scoped) == ACCOUNT
     assert models.account_underlying_model(alias) == underlying
     assert models.backend_for_model(scoped) == "claude"
@@ -121,8 +127,8 @@ def test_profile_scope_subscription_and_latches(profile, monkeypatch, family):
 
 def test_removing_versioned_entries_preserves_defaults_and_personal_aliases(profile):
     _, register = profile
-    assert claude_profiles.DEFAULT_PROFILE_MODEL == "claude-opus-5-5[1m]"
-    assert models.resolve_model(ACCOUNT) == f"{ACCOUNT}/claude-opus-5-5[1m]"
+    assert claude_profiles.DEFAULT_PROFILE_MODEL == "claude-opus-5-6[1m]"
+    assert models.resolve_model(ACCOUNT) == f"{ACCOUNT}/claude-opus-5-6[1m]"
     register(V55)
     assert models.resolve_model(ACCOUNT) == f"{ACCOUNT}/claude-opus-5-5[1m]"
     assert models.DEFAULT_MODEL == "claude-sonnet-5-5[1m]"
@@ -130,10 +136,46 @@ def test_removing_versioned_entries_preserves_defaults_and_personal_aliases(prof
         previous = f"claude-{family}-5-5[1m]"
         current = f"claude-{family}-5-6[1m]"
         assert models.resolve_model(f"{ACCOUNT}-{family}") == f"{ACCOUNT}/{previous}"
-        assert models.resolve_model(family) == models.resolve_model(f"{family}5.5") == previous
+        assert models.resolve_model(family) == (current if family == "opus" else previous)
+        assert models.resolve_model(f"{family}5.5") == previous
         assert models.resolve_model(f"{family}5.6") == current
         assert models.provider_account_for_model(current) is None
         for removed in (f"{ACCOUNT}-{family}-56", f"{ACCOUNT}/{current}"):
             with pytest.raises(ValueError, match="unknown model"):
                 models.resolve_model(removed)
     models.validate_model_registry()
+
+
+@pytest.mark.parametrize("suffix", ["", "[1m]"])
+def test_implicit_suffixes_and_old_profile_visibility(profile, suffix):
+    from app import db
+
+    scope, register = profile
+    old = "claude-opus-5-5" + suffix
+    current = "claude-opus-5-6" + suffix
+    register([{"underlying": old}, {"underlying": current}], default=old)
+    assert models.resolve_model(ACCOUNT) == models.resolve_model(f"{ACCOUNT}-opus") == f"{ACCOUNT}/{current}"
+    legacy = f"{ACCOUNT}/{old}"
+    assert models.resolve_model(legacy) == models.resolve_model(f"{ACCOUNT}-opus-55") == legacy
+    assert models.account_underlying_model(legacy) == old
+    assert quota_gate.quota_bucket_for_model(legacy) is None
+    assert models.TOKEN_PRICES[legacy] == models.TOKEN_PRICES["claude-opus-5-5[1m]"]
+    db.init_db()
+    db.kv_set(models.MODEL_FLAGS_KV_KEY, json.dumps({legacy: {"dashboard": True, "agents": True}}))
+    assert models.get_model_flags(legacy, scope=scope) == {"dashboard": False, "agents": False}
+    with pytest.raises(ValueError, match="hidden"):
+        models.ensure_dashboard_visible(legacy, scope=scope)
+    with pytest.raises(ValueError, match="disabled for agents"):
+        models.ensure_spawn_allowed(legacy, scope=scope)
+    register([{"underlying": old}], default=old)
+    assert models.resolve_model(ACCOUNT) == legacy
+    assert models.get_model_flags(legacy) == {"dashboard": False, "agents": False}
+
+
+def test_dual_version_profile_preserves_non_opus_default_and_custom_aliases(profile):
+    _, register = profile
+    register([*V56, {"suffix": "archive", "underlying": V55[0]["underlying"]}, V55[1]],
+             default="claude-sonnet-5-5[1m]")
+    assert models.resolve_model(ACCOUNT) == models.resolve_model(f"{ACCOUNT}-sonnet") == f"{ACCOUNT}/claude-sonnet-5-5[1m]"
+    assert models.resolve_model(f"{ACCOUNT}-archive") == f"{ACCOUNT}/claude-opus-5-5[1m]"
+    assert models.resolve_model(f"{ACCOUNT}-opus") == f"{ACCOUNT}/claude-opus-5-6[1m]"

@@ -104,7 +104,7 @@ async def _spawn(mgr, name, model, **over):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name, model", [
-    ("claude", "claude-opus-5-5[1m]"),
+    ("claude", "claude-opus-5-6[1m]"),
 ])
 async def test_gated_worker_is_refused_above_the_line(mgr, monkeypatch, name, model):
     """V-1036: refuse before creating a worker whose first task would be held."""
@@ -125,7 +125,7 @@ async def test_gated_worker_is_refused_without_hub_hint_when_unconfigured(mgr, m
     monkeypatch.setattr("app.quota_gate.get_worker_admission", _admission(ABOVE["claude"]))
 
     with pytest.raises(QuotaGateError) as exc:
-        await _spawn(mgr, "claude-above-no-hub", "claude-opus-5-5[1m]")
+        await _spawn(mgr, "claude-above-no-hub", "claude-opus-5-6[1m]")
 
     assert "hub" not in str(exc.value).lower()
     assert mgr.get_by_name("claude-above-no-hub", "/s") is None
@@ -133,7 +133,7 @@ async def test_gated_worker_is_refused_without_hub_hint_when_unconfigured(mgr, m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name, model", [
-    ("claude", "claude-opus-5-5[1m]"),
+    ("claude", "claude-opus-5-6[1m]"),
 ])
 async def test_gated_worker_is_created_below_the_line(mgr, monkeypatch, name, model):
     """Вторая сторона: гейт, отказывающий всегда, прошёл бы проверку выше."""
@@ -189,7 +189,7 @@ async def test_closed_gate_precedes_task_binding_session_and_worktree(mgr, monke
     monkeypatch.setattr("app.hub_pool.require_hub_capacity", capacity)
 
     with pytest.raises(QuotaGateError):
-        await _spawn(mgr, "no-half-worker", "claude-opus-5-5[1m]",
+        await _spawn(mgr, "no-half-worker", "claude-opus-5-6[1m]",
                      use_worktree=True, repo_path=str(tmp_path))
 
     worktree.assert_not_called()
@@ -207,7 +207,7 @@ async def test_orchestrator_is_created_at_a_hundred_percent(mgr, monkeypatch):
     monkeypatch.setattr("app.quota_gate.get_worker_admission", gate)
 
     session = await _spawn(
-        mgr, "root-orchestrator", "claude-opus-5-5[1m]",
+        mgr, "root-orchestrator", "claude-opus-5-6[1m]",
         role="orchestrator", is_orchestrator=True,
     )
 

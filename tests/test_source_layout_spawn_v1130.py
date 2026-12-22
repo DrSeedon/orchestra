@@ -104,8 +104,15 @@ async def create(env, **changes):
     return await env.request("POST", "/api/sessions", json=body)
 
 
+@pytest.fixture(params=["hubsol", "hubopus"])
+def model(request, env, monkeypatch):
+    if request.param == "hubopus":
+        monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", env.repo.name)
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+    return request.param
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["hubsol", "hubopus"])
 @pytest.mark.parametrize("reports", [False, True])
 async def test_fresh_source_starts_without_layout_or_migration(env, model, reports):
     if reports:
@@ -125,7 +132,6 @@ async def test_fresh_source_starts_without_layout_or_migration(env, model, repor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["hubsol", "hubopus"])
 @pytest.mark.parametrize("path", [
     ".orchestra/workers/w.md", "docs/workers/w.md",
     ".orchestra/.layout-migration.json", ".orchestra/unknown/keep.md",

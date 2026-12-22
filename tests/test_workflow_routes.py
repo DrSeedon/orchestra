@@ -248,16 +248,20 @@ async def test_hard_allowlist_and_token_binding(site):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("site", ["ordinary", "studio-alpha"], indirect=True)
-@pytest.mark.parametrize("model", ["hubopus", "hub-claude-opus-5-5"])
-async def test_hubopus_admitted_across_hub_projects_in_workflow_run(site, model, monkeypatch):
+@pytest.mark.parametrize("site", ["ordinary"], indirect=True)
+@pytest.mark.parametrize("model", ["hubopus", "hub-claude-opus-5-6"])
+async def test_hubopus_workflow_child_honors_explicit_project_grant(site, model, tmp_path, monkeypatch):
     await site.launch()
+    projects = tmp_path / "hub-projects.json"
+    projects.write_text(json.dumps({site.scope: {"allow_hub_claude": True}}))
+    monkeypatch.setenv("ORCHESTRA_HUB_PROJECTS_FILE", str(projects))
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")
     monkeypatch.setattr(manager, "create_session", site.fake_create)
     response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
     assert response.status_code == 201, response.text
-    assert site.created[0]["model"] == "hub-claude-opus-5-5"
+    assert site.created[0]["model"] == "hub-claude-opus-5-6"
     assert site.created[0]["disabled_tools"] == ["workflow_run"]
-    assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-opus-5-5"
+    assert runs.workers(site.run_id)["probe"]["model"] == "hub-claude-opus-5-6"
 
 
 @pytest.mark.asyncio
@@ -284,7 +288,7 @@ async def test_pinned_scope_and_manual_model_refusals(site, tmp_path, monkeypatc
     accounts = tmp_path / "accounts.json"
     accounts.write_text(json.dumps({"accounts": {}, "scope_policies": {site.scope: {"deny_hub": True}}}))
     monkeypatch.setenv("ORCHESTRA_PROVIDER_ACCOUNTS_FILE", str(accounts))
-    for model in ["hubastra", "hubopus", "hub-claude-opus-5-5"]:
+    for model in ["hubastra", "hubopus", "hubopus55", "hub-claude-opus-5-5"]:
         response = await site.client.post("/api/sessions", json=child(site, model=model), headers=site.grant)
         assert response.status_code == 403 and "denies Relay Hub" in response.text, (model, response.text)
 

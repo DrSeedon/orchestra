@@ -57,11 +57,11 @@ def test_opus5_registry_and_aliases():
     assert spec.context_length == 1_000_000
     assert TOKEN_PRICES[model_id]["input"] == 5.0
     assert TOKEN_PRICES[model_id]["output"] == 25.0
-    assert resolve_model("opus") == "claude-opus-5-5[1m]"
+    assert resolve_model("opus") == "claude-opus-5-6[1m]"
     for retired_alias in ("opus5", "claude-opus-5", model_id):
         with pytest.raises(ValueError, match="unknown model"):
             resolve_model(retired_alias)
-    # Legacy Opus aliases now resolve to the currently selectable Opus model.
+    # The explicit 4.8 alias keeps its 5.5 compatibility target.
     assert resolve_model("claude-opus-4-8[1m]") == "claude-opus-5-5[1m]"
     with pytest.raises(ValueError, match="unknown model"):
         resolve_model("claude-opus-4-6")

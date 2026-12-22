@@ -5,7 +5,7 @@ description: "Use when running Triplet/Quartet councils (blind, cross-critique, 
 
 # Native workflows
 
-Orchestrators and full-cycle sessions run all councils via the deferred tool:
+Orchestrators and full-cycle sessions run every council via deferred `workflow_run`.
 
 ```python
 orchestra_tool_call(tool="workflow_run", arguments={
@@ -15,17 +15,17 @@ orchestra_tool_call(tool="workflow_run", arguments={
 })
 ```
 
-Pass `script` for inline Python. Run trusted code only. `cwd` defaults to project scope. Keep paths in the project or parent worktree. Record `run_id`, `bg_job_id` and `results_path`, then end the turn. Read selected fields from `results.json`. Cancel with `bg_cancel(job_id=bg_job_id)`.
+Use `script` for inline Python. Run trusted code only. Keep paths within the project or parent worktree. `cwd` defaults to project scope. Save `run_id`, `bg_job_id` and `results_path`, then end the turn. Read selected `results.json` fields. Cancel with `bg_cancel(job_id=bg_job_id)`.
 
 Top-level `await` works. Primitives, `args`, `RUN_ID`, `SCOPE`, `CWD`, `RESULTS_PATH`, `WorkflowResult`, `WorkflowError` and `SchemaValidationError` are globals or imports from `orchestra_wf`.
 
-Use distinct families. Use at most one Gemini per council.
+Use distinct families, at most one Gemini per council.
 - **Triplet:** `["hubastra", "hubopus", "hubneon"]`
 - **Quartet:** `["hubastra", "hubopus", "hubneon", "hubgrok"]`
 
-Default to Mode C for a Triplet or Quartet without an explicit mode. Do not run 3–5-round free-form chats.
+`hubopus` runs Opus 5.6 via Direct Relay. Both councils default to Mode C unless a mode is specified. No 3–5-round free-form chats.
 
-## Mode A — 1-round blind council (parallel audit / coverage)
+## Mode A — 1 blind round
 
 Use when asked for blind review or independent parallel coverage.
 
@@ -41,9 +41,9 @@ for m, ans in zip(models, answers):
     log(m, ans.text[:200] if ans.ok else f"ERR: {ans.error}")
 ```
 
-## Mode B — 2-round council: Blind → single Anonymous Cross-Critique
+## Mode B — 2 rounds, Blind → Anonymous Cross-Critique
 
-Use only for simple, quick choices. Reuse handles and stop after round two. In B and C, require unsigned replies and strip identities and metadata before relaying peer text under response labels.
+Only for simple, quick choices. Reuse handles and stop after round two. In B and C, require unsigned replies. Strip identities and metadata before sharing labeled responses.
 
 ```python
 phase("round1-blind")
@@ -71,15 +71,15 @@ if len(ok_idx) >= 2:
 await parallel(handles, lambda a: a.close(), fail_fast=False)
 ```
 
-The example assumes unsigned replies. The parent reports confirmed consensus, unresolved tradeoffs and any missing reviews.
+This assumes unsigned replies. The parent reports confirmed consensus, open tradeoffs and missing reviews.
 
 ## Mode C — 3-round Red-Team council
 
-Use for both rosters, including high-stakes decisions in complex architecture, data science or game design.
+Use for either roster, including high-stakes decisions in complex architecture, data science or game design.
 
-1. **Blind.** Give every selected member the same brief in parallel. Each independently proposes an approach, assumptions and checks.
-2. **Anonymous Cross-Critique + hybrid.** Relay peer proposals as in Mode B. Ask for evidence-backed criticism and a hybrid with compatible parts, resolved conflicts and acceptance checks. Define synthesis before launch. Freeze one hybrid without another model turn. If none is defensible, close handles, report the gap and stop.
-3. **Adversarial Red-Team.** Reassign reviewers as adversaries and give each the frozen hybrid and brief in parallel. For each new material defect, give the affected decision, evidence or a reproducible counterexample, impact and a check or mitigation. With no new evidenced defect, return exactly `NO_NEW_DEFECTS_FOUND`. Never invent one. Close all handles and stop. Report findings, open assumptions and missing reviews.
+1. **Blind.** Send all members the same brief in parallel. Each independently proposes an approach, assumptions and checks.
+2. **Anonymous Cross-Critique + hybrid.** Relay proposals as in B. Require evidence for critiques and a hybrid combining compatible parts, resolving conflicts and specifying acceptance checks. Plan synthesis before launch. Freeze one hybrid without another model turn. If none is defensible, close handles, report the gap and stop.
+3. **Red-Team.** Reassign reviewers as adversaries. Send each the frozen hybrid and brief in parallel. For each new material defect, cite the affected decision, evidence or a reproducible counterexample, impact and a check or mitigation. Without new evidenced defects, return exactly `NO_NEW_DEFECTS_FOUND`. Never invent one. Close all handles and stop. Report findings, open assumptions and missing reviews.
 
 A forecasting hybrid might combine a time-based split and rolling features. A red-team counterexample can show the feature at time `t` reads `t+1`, breaching the cutoff.
 
@@ -103,6 +103,6 @@ await editor.close()
 ## Gotchas
 
 - `agent` is lazy. `await agent(prompt, model=...)` closes after one turn. Reuse `a = agent(model=...)` with `await a(prompt)` and `await a.close()` at the end. `str(result)` gives `result.text`. `schema` validates JSON with one repair turn. Read `result.data` or handle `SchemaValidationError`.
-- `parallel` preserves input order and keeps failures in their slots with `fail_fast=False`. `fail_fast=True` cancels siblings. `max_concurrency` bounds parallelism. `pipeline(items, fn)` runs in series.
-- Use explicit admitted models without fallback or quota bypass. `hubopus` in `workflow_run` still needs its owner authorization or studio scope and honors `deny_hub`. `hubsonnet` stays studio-only. `hubopus` workers and workflow children cannot launch nested workflows. Use Orchestra's `workflow_run`.
+- `parallel` preserves order, including failures with `fail_fast=False`. `fail_fast=True` cancels siblings. `max_concurrency` limits parallelism. `pipeline(items, fn)` runs serially.
+- Specify admitted models. Owner requests for a Triplet or Quartet authorize `hubopus` only for that council. Direct Relay, designated studio scope, `deny_hub` and quota gates still apply. Report blocked routes. `hubsonnet` is studio-only. Hub Opus workers and workflow children cannot launch nested workflows.
 - `max_workers` counts distinct workers (1–24). Run timeout is 30–14400 s. Agent `timeout` defaults to 1800 s. Clean workers are archived unless `keep_branch=True`. Dirty or committed work is preserved without auto-merge.

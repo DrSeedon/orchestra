@@ -27,11 +27,11 @@ def isolated_db(tmp_path, monkeypatch):
                                    "VPN-Service", "kesha-tg-bot", "comfy-image-pipeline",
                                    "cog-second-brain", "Claude-Code-Game-Master", "dnd-game-master",
                                    "not-studio-alpha", "studio-alpha-personal"])
-@pytest.mark.parametrize("model", ["hubopus", "hubsonnet", "claude-opus-5-5", "agy-opus"])
+@pytest.mark.parametrize("model", ["hubopus", "hubopus55", "hubsonnet", "claude-opus-5-5", "agy-opus"])
 def test_claude_project_gate(scope, model, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
-    if model == "hubsonnet":
+    if model in {"hubopus", "hubsonnet"}:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_project_model_allowed(model, "/home/exampleuser/" + scope)
     else:
@@ -44,12 +44,18 @@ def test_studio_allowed(project, monkeypatch):
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL", raising=False)
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha, studio-beta")
     models.ensure_project_model_allowed("hubsonnet", "/projects/" + project)
+    models.ensure_project_model_allowed("hubopus55", "/projects/" + project)
+    with pytest.raises(ValueError, match="direct Claude relay"):
+        models.ensure_project_model_allowed("hubopus", "/projects/" + project)
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     models.ensure_project_model_allowed("hubopus", "/projects/" + project)
 
 
 def test_gate_override_and_astra(monkeypatch):
     monkeypatch.setenv("ORCHESTRA_ALLOW_CLAUDE_ALL", "1")
-    models.ensure_project_model_allowed("hubopus", "/projects/orchestra")
+    models.ensure_project_model_allowed("hubopus55", "/projects/orchestra")
+    with pytest.raises(ValueError, match="designated studio project"):
+        models.ensure_project_model_allowed("hubopus", "/projects/orchestra")
     monkeypatch.delenv("ORCHESTRA_ALLOW_CLAUDE_ALL")
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "custom-company")
     models.ensure_project_model_allowed("hubsonnet", "/projects/custom-company")
@@ -362,7 +368,7 @@ async def test_clean_model_escalation_requires_opt_in_after_error(isolated_db, o
     db.save_session(session._to_db_dict())
     db.add_log(session.id, datetime.now(timezone.utc), "text", "prior dialogue")
     session._last_turn_ok = False
-    result = await session.change_model("claude-opus-5-5[1m]", **options)
+    result = await session.change_model("claude-opus-5-6[1m]", **options)
     await session._drain_handoff_log_writes()
     assert result["ok"]
     assert result["history_transfer"]["mode"] == expected

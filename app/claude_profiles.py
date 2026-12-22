@@ -40,7 +40,10 @@ logger = logging.getLogger("orchestra.claude_profiles")
 PROFILES_FILE_ENV = "ORCHESTRA_CLAUDE_PROFILES_FILE"
 PROFILES_FILE_NAME = "claude_profiles.json"
 DEFAULT_PROXY_ENV = "ORCHESTRA_RESIDENTIAL_PROXY_URL"
-DEFAULT_PROFILE_MODEL = "claude-opus-5-5[1m]"
+OPUS55_MODEL = "claude-opus-5-5[1m]"
+OPUS56_MODEL = "claude-opus-5-6[1m]"
+OPUS55_IDS = frozenset({OPUS55_MODEL, OPUS55_MODEL.removesuffix("[1m]")})
+DEFAULT_PROFILE_MODEL = OPUS56_MODEL
 LATCH_PREFIX = "claude-profile:"
 
 PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -326,11 +329,24 @@ def _derive_suffix(underlying: str) -> str:
     return next((hint for hint in _SUFFIX_HINTS if hint in underlying), "default")
 
 
+def profile_opus_upgrade(declared: set[str]) -> str | None:
+    """Prefer a declared 5.6 id only when the profile also contains 5.5."""
+    if declared.isdisjoint(OPUS55_IDS):
+        return None
+    return next((mid for mid in (OPUS56_MODEL, OPUS56_MODEL.removesuffix("[1m]")) if mid in declared), None)
+
+
 def _validate_models(raw: object, default_model: str | None) -> tuple[tuple[ClaudeProfileModel, ...], str]:
     if raw is None:
         raw = []
     if not isinstance(raw, list):
         raise ClaudeProfileError("models must be a list")
+    # A profile may declare both generations in either order. Keep explicit
+    # suffixes intact, including the versioned ones used by existing sessions.
+    current_opus = profile_opus_upgrade({
+        item["underlying"] for item in raw
+        if isinstance(item, Mapping) and isinstance(item.get("underlying"), str)
+    })
     models: list[ClaudeProfileModel] = []
     for index, item in enumerate(raw):
         if not isinstance(item, Mapping):
@@ -342,6 +358,11 @@ def _validate_models(raw: object, default_model: str | None) -> tuple[tuple[Clau
         if not isinstance(underlying, str) or not UNDERLYING_MODEL_RE.fullmatch(underlying):
             raise ClaudeProfileError(f"models[{index}].underlying must be a Claude model id")
         suffix = item.get("suffix", _derive_suffix(underlying))
+        if current_opus and "suffix" not in item:
+            if underlying in OPUS55_IDS:
+                suffix = "opus-55"
+            elif underlying == current_opus:
+                suffix = "opus-56"
         if not isinstance(suffix, str) or not MODEL_SUFFIX_RE.fullmatch(suffix):
             raise ClaudeProfileError(f"models[{index}].suffix must match ^[a-z0-9][a-z0-9-]{{0,31}}$")
         name = _require_str(item, "name", underlying, max_len=96) or underlying
@@ -360,6 +381,8 @@ def _validate_models(raw: object, default_model: str | None) -> tuple[tuple[Clau
     resolved_default = default_model or models[0].underlying
     if resolved_default not in {m.underlying for m in models}:
         raise ClaudeProfileError("default_model must be one of models[].underlying")
+    if current_opus and resolved_default in OPUS55_IDS:
+        resolved_default = current_opus
     return tuple(models), resolved_default
 
 

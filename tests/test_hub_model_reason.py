@@ -26,6 +26,8 @@ def test_claude_reason_cannot_authorize_a_forbidden_model(model):
 @pytest.mark.parametrize('model', ['hubopus', 'hubsol', 'hubastra', 'hubneon', 'hubsonnet', 'hubgrok', 'hub-grok-4.7', 'hub-gpt-6.2-sol', 'hub-claude-opus-5-5', 'sonnet', 'opus', 'sol'])
 def test_default_hub_and_own_models_need_no_reason(model, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    if model == 'hubopus':
+        monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     assert validate_model_reason(model, scope="/studio-alpha") == ''
 
 

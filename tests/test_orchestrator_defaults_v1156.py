@@ -13,7 +13,7 @@ from app.routes.sessions import CreateSessionRequest
 from app.routes.system import list_models
 from app.runtime_registry import BackendBuildContext, build_backend
 
-OPUS = "claude-opus-5-5[1m]"
+OPUS = "claude-opus-5-6[1m]"
 TERRA = "gpt-6.1-terra"
 LEGACY = """name: default
 defaults:
@@ -23,13 +23,13 @@ roles:
   orchestrator:
     kind: orchestrator
     label: Orchestrator
-    model: claude-opus-5-5[1m]
-    effort: {"claude-opus-5-5[1m]": high, default: low}
+    model: claude-opus-5-6[1m]
+    effort: {"claude-opus-5-6[1m]": high, default: low}
   sub-orchestrator:
     kind: orchestrator
     label: Sub-Orchestrator
-    model: claude-opus-5-5[1m]
-    effort: {"claude-opus-5-5[1m]": high, default: low}
+    model: claude-opus-5-6[1m]
+    effort: {"claude-opus-5-6[1m]": high, default: low}
   worker:
     kind: worker
     label: Worker

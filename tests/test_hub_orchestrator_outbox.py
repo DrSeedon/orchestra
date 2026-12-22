@@ -274,9 +274,18 @@ async def test_finalizing_turn_defers_incoming_child_report():
 
 
 @pytest.mark.asyncio
-async def test_spawn_worker_rejects_orchestrator_role_and_non_studio_sonnet(isolated_db, tmp_path):
+@pytest.mark.parametrize("studio,direct,reason", [
+    (False, "all", "designated studio project"),
+    (True, "", "direct Claude relay"),
+    (True, "all", None),
+])
+async def test_spawn_worker_enforces_opus_scope_relay_and_role(
+    isolated_db, tmp_path, monkeypatch, studio, direct, reason,
+):
     scope = str(tmp_path / "hydrogen-sandbox")
     Path(scope).mkdir(parents=True)
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "hydrogen-sandbox" if studio else "synthetic-studio")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", direct)
     orch_who = ob.Identity(
         session_id="orch-1", name="hydrogen-orch", scope=scope,
         role="orchestrator", is_orchestrator=True,
@@ -290,15 +299,30 @@ async def test_spawn_worker_rejects_orchestrator_role_and_non_studio_sonnet(isol
     report = await ob.execute(
         [
             {"tool": "spawn_worker", "args": {"name": "sub", "task": "t", "role": "orchestrator"}},
-            {"tool": "spawn_worker", "args": {"name": "cl", "task": "t", "model": "hub-claude-opus-5-5"}},
-            {"tool": "spawn_worker", "args": {"name": "sonnet", "task": "t", "model": "hubsonnet"}},
+            {"tool": "spawn_worker", "args": {"name": "cl", "task": "t", "model": "hubopus"}},
         ],
         orch_who,
         fake_api,
     )
-    assert len(calls) == 2
-    assert calls[0][2]["model"] == "hub-claude-opus-5-5"
-    assert len(report.done) == 1
-    assert len(report.rejected) == 2
-    assert "designated studio project" in report.rejected[1]
     assert "non-orchestrator worker role" in report.rejected[0]
+    if reason:
+        assert not calls and not report.done
+        assert len(report.rejected) == 2 and reason in report.rejected[1]
+    else:
+        assert len(calls) == 2
+        assert calls[0][2]["model"] == "hub-claude-opus-5-6"
+        assert calls[0][2]["role"] == "worker"
+        assert len(report.done) == len(report.rejected) == 1
+
+    calls.clear()
+    sonnet = await ob.execute(
+        [{"tool": "spawn_worker", "args": {"name": "sonnet", "task": "t", "model": "hubsonnet"}}],
+        orch_who,
+        fake_api,
+    )
+    if studio:
+        assert len(calls) == 2 and calls[0][2]["model"] == "hub-claude-sonnet-5-5"
+        assert len(sonnet.done) == 1 and not sonnet.rejected
+    else:
+        assert not calls and not sonnet.done
+        assert "designated studio project" in sonnet.rejected[0]

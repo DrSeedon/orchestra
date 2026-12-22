@@ -1,4 +1,5 @@
 """Hub allowlist routing: real admission/lifecycle code, synthetic data and no providers."""
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app import models
+from app import db, models
 from app.events import MessageProvenance
 from app.session import AgentSession, AgentStatus
 
@@ -17,12 +18,17 @@ REQUESTS = FORBIDDEN + [a for a, m in models.ALIASES.items() if m in FORBIDDEN]
 PROVENANCE = MessageProvenance(origin='user', senders=('user',), subtype='dashboard')
 
 
+@pytest.fixture(autouse=True)
+def _stable_worker_quota():
+    """Exercise the real admission functions without external telemetry."""
+
+
 @pytest.fixture
-def admission(monkeypatch):
+def admission(configured_hub):
     # Old catalog data must never reopen a forbidden route.
-    monkeypatch.setattr(models, '_load_model_flags', lambda: {
-        m: {'agents': True, 'dashboard': True} for m in models.MODELS})
-    monkeypatch.setattr('app.backend_hub.hub_configured', lambda: None)
+    db.init_db()
+    db.kv_set(models.MODEL_FLAGS_KV_KEY, json.dumps({
+        m: {'agents': True, 'dashboard': True} for m in models.MODELS}))
 
 
 @pytest.mark.parametrize('model_request', REQUESTS)
@@ -64,7 +70,7 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
 
 
 @pytest.mark.parametrize('model_request', [
-    'hubopus', 'hubsol', 'hubastra', 'hubneon', 'hubsonnet', *sorted(models.ALLOWED_HUB_WORKER_MODELS),
+    'hubopus', 'hubopus55', 'hubsol', 'hubastra', 'hubneon', 'hubsonnet', *sorted(models.ALLOWED_HUB_WORKER_MODELS),
 ])
 @pytest.mark.parametrize('context', [
     {},
@@ -73,6 +79,11 @@ def test_api_credit_is_not_an_escape_for_forbidden_hub_models(admission, model):
 ])
 def test_allowed_hub_models_pass_existing_config_and_catalog_gates(admission, model_request, context, monkeypatch):
     model = models.resolve_model(model_request)
+    if model == models.HUB_OPUS55_MODEL:
+        models.ensure_hub_worker_allowed(model, **context)
+        with pytest.raises(ValueError, match="disabled for agents"):
+            models.ensure_spawn_allowed(model, **context)
+        return
     if model == models.HUB_SONNET_MODEL or model in models.HUB_CLAUDE56_MODELS:
         with pytest.raises(ValueError, match="designated studio project"):
             models.ensure_spawn_allowed(model, **context)
@@ -294,7 +305,8 @@ def test_only_the_owner_hub_stack_is_enabled_for_agents_by_default(tmp_path, mon
         spec.id for spec in models.SELECTABLE_MODEL_SPECS
         if spec.runtime == 'hub' and models.get_model_flags(spec.id)['agents']
     }
-    assert enabled == models.ALLOWED_HUB_WORKER_MODELS == {
+    assert enabled == models.ALLOWED_HUB_WORKER_MODELS - {models.HUB_OPUS55_MODEL}
+    assert models.ALLOWED_HUB_WORKER_MODELS == {
         'hub-claude-opus-5-6', 'hub-claude-sonnet-5-6',
         'hub-claude-opus-5-5', 'hub-claude-sonnet-5-5',
         'hub-gemini-4-neon', 'hub-gemini-4-hydrogen', 'hub-gemini-4-helium',

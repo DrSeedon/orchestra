@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Changed** `opus` and `hubopus` now select Opus 5.6. Hub Opus 5.6 requires
+  an authorized project and direct Claude relay. Claude profiles that declare
+  both versions use 5.6 for Opus. Existing 5.5 sessions keep their model and
+  accounting. The aliases `opus5.5` and `hubopus55` remain available for
+  recovery. Sonnet and Antigravity defaults are unchanged (V-1719).
+
 - **Fixed** MCP worker creation and model changes rejecting Hub Claude 5.6
   when the client lacks the server's studio and direct relay settings.
   The server checks both settings and enforces repository restrictions
@@ -22,8 +28,7 @@
 
 - **Added** Claude Opus and Sonnet 5.6 with a 1M context window. Select
   `opus5.6` or `sonnet5.6` locally. The `hubopus5.6` and `hubsonnet5.6`
-  routes require a designated studio project and direct Claude relay.
-  Existing aliases and defaults stay on 5.5 (V-1700).
+  routes require a designated studio project and direct Claude relay (V-1700).
 
 - **Fixed** legacy Hub compaction recovery archiving the previous workspace
   before a regular request succeeds on the recovered session (V-1696).

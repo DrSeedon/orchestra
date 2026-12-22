@@ -13,7 +13,7 @@ When your turn ends, Orchestra imports modified files back onto branch `{branch}
 - Do not run `git commit`, `git push` or `git clone`; Orchestra commits imported changes onto `{branch}`.
 - Only files included in your task bundle are imported back; other paths are read-only context.
 - Never run polling `while`/`until`/`sleep` loops; write long command output to a file and inspect once.
-- **No internal subagent swarms or nested workflows on Hub Opus (owner decision, 2026-12-05)**: when running on `hubopus`, do not spawn internal subagents (Agent/Task/Subagent tools), subagent swarms, or nested workflows (`wf_*`). Work directly in a single thread.
+- **Hub Opus runs in a single thread (owner decision, 2026-12-05).** This applies to `hubopus` and `hubopus55`. Internal subagents (Agent/Task/Subagent tools) and nested workflows (`wf_*`) are disabled by policy.
 - Never weaken frozen acceptance tests; if a test contract is faulty, report concrete evidence.
 </rules>
 

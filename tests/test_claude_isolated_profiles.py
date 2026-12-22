@@ -37,7 +37,7 @@ OTHER = "corp-beta"
 ORG_ID = "00000000-0000-4000-8000-000000000001"
 OTHER_ORG_ID = "00000000-0000-4000-8000-000000000002"
 EMAIL = "user@example.invalid"
-OPUS = "claude-opus-5-5[1m]"
+OPUS = "claude-opus-5-6[1m]"
 SONNET = "claude-sonnet-5-5[1m]"
 PROFILE_OPUS = f"{PROFILE}/{OPUS}"
 PROFILE_SONNET = f"{PROFILE}/{SONNET}"
@@ -60,8 +60,10 @@ LEAKS = {
     "LD_PRELOAD": "/tmp/synthetic-pwn.so",
 }
 
-# Captured at import: conftest replaces it with a stub for ordinary tests.
-_REAL_GET_WORKER_ADMISSION = quota_gate.get_worker_admission
+
+@pytest.fixture(autouse=True)
+def _stable_worker_quota():
+    """Exercise the real admission functions without external telemetry."""
 
 
 class Ctx:
@@ -898,7 +900,7 @@ async def test_profile_models_never_use_personal_quota_bucket(iso):
     assert personal.state != "not_applicable"
 
     loader = AsyncMock(side_effect=AssertionError("personal quota must not be read"))
-    real = await _REAL_GET_WORKER_ADMISSION(PROFILE_OPUS, observation_loader=loader)
+    real = await quota_gate.get_worker_admission(PROFILE_OPUS, observation_loader=loader)
     assert real.state == "not_applicable"
     loader.assert_not_called()
 

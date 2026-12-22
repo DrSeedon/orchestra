@@ -1,12 +1,27 @@
+import json
+
 import pytest
 
+from app import db
 from app.models import (
-    ALIASES, BACKENDS, CONTEXT_LIMITS, DEFAULT_MODEL,
+    ALIASES, BACKENDS, CONTEXT_LIMITS, DEFAULT_MODEL, MODEL_FLAGS_KV_KEY,
     MODELS, RETIRED_SELECTABLE_MODEL_IDS, SELECTABLE_MODEL_SPECS,
     TOKEN_PRICES, ensure_spawn_allowed,
     get_model_flags, get_model_spec, hub_alternative_hint, resolve_model,
 )
 from app.routes import sessions as sessmod
+
+
+@pytest.fixture(autouse=True)
+def _stable_worker_quota():
+    """Exercise the real admission functions without external telemetry."""
+
+
+def _enable_stale_flags(*ids):
+    db.init_db()
+    db.kv_set(MODEL_FLAGS_KV_KEY, json.dumps({
+        mid: {"agents": True, "dashboard": True} for mid in ids
+    }))
 
 
 @pytest.mark.parametrize("model", [None, "claude-opus-5-5[1m]", "gpt-6.2-sol", "sonnet", "sol"])
@@ -176,11 +191,8 @@ def test_codex_cache_read_multiplier_and_prices_match_codex_token_prices():
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6.1-terra"])
-def test_astra_and_sol_are_manual_only_even_if_stored_flags_allow_agents(model_id, monkeypatch):
-    monkeypatch.setattr(
-        "app.models._load_model_flags",
-        lambda: {model_id: {"agents": True, "dashboard": True}},
-    )
+def test_astra_and_sol_are_manual_only_even_if_stored_flags_allow_agents(model_id):
+    _enable_stale_flags(model_id)
     assert get_model_flags(model_id) == {"dashboard": True, "agents": False}
     with pytest.raises(ValueError, match="disabled for agents"):
         ensure_spawn_allowed(model_id)
@@ -214,13 +226,11 @@ def test_worker_roles_use_admitted_hub_sol_model():
     "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "hub-gpt-6.1-sol", "hub-gpt-6-astra",
     "sol61", "gpt61sol", "astra6", "gpt6astra",
 ])
-def test_retired_sol_astra_cannot_be_selected_even_with_enabled_flags(model, monkeypatch):
+def test_retired_sol_astra_cannot_be_selected_even_with_enabled_flags(model):
     from app import models
 
     canonical = models.ALIASES.get(model, model)
-    monkeypatch.setattr(models, "_load_model_flags", lambda: {
-        canonical: {"agents": True, "dashboard": True},
-    })
+    _enable_stale_flags(canonical)
     assert models.get_model_spec(canonical).id == canonical
     for guard in (models.resolve_model, models.ensure_spawn_allowed,
                   models.ensure_dashboard_visible, models.validate_model_reason):
@@ -228,13 +238,11 @@ def test_retired_sol_astra_cannot_be_selected_even_with_enabled_flags(model, mon
             guard(model)
 
 
-def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_local_luna_pass(monkeypatch):
+def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_local_luna_pass(monkeypatch, configured_hub):
     from app import models
 
-    monkeypatch.setattr(models, "_load_model_flags", lambda: {
-        mid: {"agents": True, "dashboard": True} for mid in models.MODELS
-    })
-    monkeypatch.setattr("app.backend_hub.hub_configured", lambda: None)
+    _enable_stale_flags(*models.MODELS)
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
 
     assert models.HUB_LUNA_MODEL not in models.ALLOWED_HUB_WORKER_MODELS
     assert not any("terra" in mid for mid in models.ALLOWED_HUB_WORKER_MODELS)
@@ -256,7 +264,7 @@ def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_loca
         "hubneon", "hubhydrogen", "hubopus", "hubsonnet",
     ):
         resolved = models.resolve_model(allowed)
-        context = {"scope": "/studio-alpha"} if resolved == models.HUB_SONNET_MODEL else {}
+        context = models.scope_gate_kwargs(resolved, "/studio-alpha")
         models.ensure_hub_worker_allowed(allowed, **context)
         models.ensure_hub_worker_allowed(resolved, **context)
         models.ensure_spawn_allowed(resolved, **context)
@@ -271,10 +279,10 @@ def test_v1318_hub_luna_and_hub_terra_are_forbidden_while_hub_sol_astra_and_loca
     ("hubargon", "hub-gemini-4-argon"),
     ("haiku", "claude-haiku-5-5"),
 ])
-def test_v1319_historical_models_are_not_admitted_or_recommended(alias, model, monkeypatch):
+def test_v1319_historical_models_are_not_admitted_or_recommended(alias, model):
     from app import models
 
-    monkeypatch.setattr(models, "_load_model_flags", lambda: {model: {"agents": True}})
+    _enable_stale_flags(model)
     assert models.resolve_model(alias) == model
     assert not models.get_model_spec(model).default_agents
     assert not models.get_model_flags(model)["agents"]
@@ -311,7 +319,6 @@ def test_studio_scope_matches_configured_components_only(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("flag", ["studio", "allow_hub_claude"])
 def test_studio_file_requires_exact_project_and_boolean_and_reloads(flag, tmp_path, monkeypatch):
-    import json
     from app import models, hub_workspace
 
     config = tmp_path / "hub-projects.json"

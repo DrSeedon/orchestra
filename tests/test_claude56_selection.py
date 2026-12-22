@@ -15,11 +15,12 @@ from tests.test_workflow_routes import child, site
 @pytest.mark.asyncio
 @pytest.mark.parametrize("site", ["studio-alpha"], indirect=True)
 @pytest.mark.parametrize("model", [
-    "hub-claude-opus-5-5", "hubopus", "hub-claude-opus-5-6", "hubopus5.6",
+    "hub-claude-opus-5-5", "hubopus55", "hubopus", "hub-claude-opus-5-6", "hubopus5.6",
 ])
 async def test_hub_opus_cannot_launch_or_spawn_for_existing_workflow(site, model, monkeypatch):
-    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+    monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "all")
     await site.launch()
+    site.parent.role = "sub-orchestrator"
     site.parent.model = model
     db.save_session(site.parent._to_db_dict())
     create = AsyncMock()
@@ -42,6 +43,7 @@ async def test_hub_opus_cannot_launch_or_spawn_for_existing_workflow(site, model
     ("studio-alpha", "claude", None),
 ], indirect=["site"])
 @pytest.mark.parametrize("model,canonical", [
+    ("hubopus", "hub-claude-opus-5-6"),
     ("hubopus5.6", "hub-claude-opus-5-6"),
     ("hubsonnet5.6", "hub-claude-sonnet-5-6"),
 ])

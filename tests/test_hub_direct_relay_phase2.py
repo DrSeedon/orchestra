@@ -474,7 +474,7 @@ async def test_antigravity_direct_pool_and_spawn_do_not_require_t3(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias,model_id,provider", [
     ("hubneon", "hub-gemini-4-neon", "antigravity"),
-    ("hubopus", "hub-claude-opus-5-5", "claude"),
+    ("hubopus", "hub-claude-opus-5-6", "claude"),
     ("hubsol", "hub-gpt-6.2-sol", "codex"),
 ])
 async def test_orchestrator_hub_model_requires_direct_relay_enabled(
@@ -484,6 +484,7 @@ async def test_orchestrator_hub_model_requires_direct_relay_enabled(
 
     db.init_db()
     monkeypatch.setenv("T3_VPS_ROOT", str(tmp_path / "t3-vps"))
+    monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", tmp_path.name)
     monkeypatch.setattr(models, "is_provider_disabled", lambda *_: False)
     monkeypatch.setattr(models, "get_model_flags", lambda *_: {"agents": True, "dashboard": True})
     monkeypatch.setattr("app.hub_pool.require_hub_capacity", AsyncMock())
@@ -499,7 +500,9 @@ async def test_orchestrator_hub_model_requires_direct_relay_enabled(
 
     # Flag disabled -> orchestrator assignment is refused (both create_session and change_model).
     monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "")
-    with pytest.raises(ValueError, match=models.HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE):
+    direct_rule = ("requires direct Claude relay" if model_id in models.HUB_CLAUDE56_MODELS
+                   else models.HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE)
+    with pytest.raises(ValueError, match=direct_rule):
         await mgr.create_session(
             name="studio-alpha-orchestrator", scope=str(tmp_path), cwd=str(tmp_path),
             model=alias, is_orchestrator=True, role="orchestrator",
@@ -511,7 +514,11 @@ async def test_orchestrator_hub_model_requires_direct_relay_enabled(
     )
     refused = await orch.change_model(model_id)
     assert refused["ok"] is False
-    assert refused["error_code"] == models.HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE
+    assert direct_rule in refused["error"]
+    assert refused["error_code"] == (
+        models.HUB_SOL_ONLY_RULE if model_id in models.HUB_CLAUDE56_MODELS
+        else models.HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE
+    )
     assert orch.model == "claude-sonnet-5-5[1m]"
 
     # Flag enabled for this provider -> orchestrator assignment succeeds with native backend & MCP.

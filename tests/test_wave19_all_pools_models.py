@@ -166,8 +166,12 @@ def test_orchestra_all_active_models_open_across_scopes_while_guards_remain(isol
         ensure_spawn_allowed("gpt-6.2-sol", role="worker", scope="/home/exampleuser/projects/orchestra")
 
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", "studio-alpha")
+    with monkeypatch.context() as direct:
+        direct.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
+        ensure_dashboard_visible("hub-claude-opus-5-6", scope="/studio-alpha")
+        ensure_spawn_allowed("hub-claude-opus-5-6", role="worker", scope="/studio-alpha")
     for mid in (
-        "hub-claude-sonnet-5-5", "hub-claude-opus-5-5",
+        "hub-claude-sonnet-5-5",
         "hub-gpt-6.2-sol", "hub-gpt-6.2-astra", "hub-gpt-6.3-astra",
         "hub-gemini-4-neon", "hub-gemini-4-hydrogen",
     ):

@@ -13,7 +13,7 @@ from app.session import AgentSession
 
 NEON = "demo-agy/gemini-4-neon-medium"
 HYDROGEN = "demo-agy/gemini-4-hydrogen-medium"
-OPUS = "demo-claude/claude-opus-5-5[1m]"
+OPUS = "demo-claude/claude-opus-5-6[1m]"
 NOT_ADVERTISED = "Requested model/effort variant is not advertised; no nearest fallback"
 DIALOGUE = [
     ("user_message", "Compare the two proposals for the migration."),
