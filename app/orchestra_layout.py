@@ -180,10 +180,11 @@ def _base_checkout(repository: Path) -> Path:
 class LayoutMigrationError(RuntimeError):
     def __init__(
         self, code: str, repository: Path, detail: str, repair_command: str = "",
+        *, resolve_base: bool = True,
     ) -> None:
         self.code = code
         self.repository = repository.resolve()
-        if code == "ORCHESTRA_LAYOUT_MISSING":
+        if code == "ORCHESTRA_LAYOUT_MISSING" and resolve_base:
             self.repository = _base_checkout(self.repository)
         self.repair_command = repair_command or _repair_command(self.repository)
         super().__init__(

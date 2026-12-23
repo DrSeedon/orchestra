@@ -165,6 +165,7 @@ def test_unproven_checkout_is_untouched(repo, tmp_path, kind):
 def test_normalizes_owned_directories_only(repo, tmp_path, operation):
     wt = managed(repo)
     if operation == "residue":
+        git(repo, "branch", "worker")
         wt.mkdir(parents=True)
     else:
         prepared = ws.create_worktree(str(repo), "worker", include_dotenv=False)
@@ -185,7 +186,8 @@ def test_normalizes_owned_directories_only(repo, tmp_path, operation):
         elif operation == "discard":
             ws.discard_prepared_worktree(str(repo), prepared)
         else:
-            force_remove(repo, wt)
+            ws.remove_worktree(str(repo), str(wt), force=True,
+                               worker_name="worker", expected_branch="worker")
         assert not wt.exists()
         assert outside.stat().st_mode & 0o777 == 0o644
         force_remove(repo, wt)
@@ -198,6 +200,7 @@ def test_normalizes_owned_directories_only(repo, tmp_path, operation):
                                   "alias", "nested", "bare", "broken_marker", "registry_error"])
 def test_ambiguous_residue_is_preserved(repo, tmp_path, kind):
     wt = managed(repo)
+    git(repo, "branch", "worker")
     if kind == "outside":
         wt = tmp_path / "worker"
     elif kind == "alias":
@@ -216,9 +219,36 @@ def test_ambiguous_residue_is_preserved(repo, tmp_path, kind):
     elif kind == "registry_error":
         (repo / ".git/HEAD").rename(repo / ".git/HEAD.saved")
     name = {"no_name": "", "wrong_name": "other"}.get(kind, "worker")
-    with pytest.raises(ws.WorktreeRemovalError):
-        ws.remove_worktree(str(repo), str(wt), force=kind != "no_force", worker_name=name)
+    reason = "nested Git repository" if kind in {"nested", "bare"} else None
+    with pytest.raises(ws.WorktreeRemovalError, match=reason):
+        ws.remove_worktree(str(repo), str(wt), force=kind != "no_force",
+                           worker_name=name, expected_branch="worker")
     assert payload.read_text() == "unique"
+
+
+def test_colliding_repo_slugs_do_not_authorize_residue_removal(repo):
+    source = init(repo.parent / ("r" * 85 + "source"))
+    other = init(repo.parent / ("r" * 85 + "other"))
+    wt = managed(source)
+    assert wt == managed(other)
+    git(source, "branch", "worker")
+    wt.mkdir(parents=True)
+    payload = wt / "keep"
+    payload.write_text("unique")
+    sibling = wt.parent / "sibling"
+    git(source, "worktree", "add", "-b", "sibling", str(sibling))
+
+    for candidate in (other, source):
+        with pytest.raises(ws.WorktreeRemovalError, match="branch"):
+            force_remove(candidate, wt)
+        assert payload.read_text() == "unique"
+    with pytest.raises(ws.WorktreeRemovalError, match="branch"):
+        ws.remove_worktree(str(other), str(wt), force=True,
+                           worker_name="worker", expected_branch="worker")
+    assert payload.read_text() == "unique"
+    assert (sibling / "src/file").read_text() == "source"
+    ws.remove_worktree(str(source), str(sibling), force=True, worker_name="sibling")
+    assert not sibling.exists() and payload.read_text() == "unique"
 
 
 def test_permission_repair_failure_preserves_created_branch(repo, monkeypatch):

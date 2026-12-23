@@ -6,6 +6,7 @@ folder lives in the project's MAIN checkout; every worktree gets a symlink to it
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -162,7 +163,21 @@ def ensure_main_private(path: str | Path) -> Path | None:
     """
     try:
         from app.orchestra_layout import has_effective_layout
+        from app.workspace import _git_cmd, _git_env
 
+        root = Path(path).absolute()
+        if (root.is_dir() and root.resolve() == root and os.pathsep not in str(root.parent)
+                and not os.path.lexists(root / ".git")):
+            # Only this optional caller accepts a standalone directory. Keep Git's
+            # diagnostic, but never use this probe to select a checkout for writes.
+            probe = _git_cmd(
+                ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                env={**_git_env(), "GIT_CEILING_DIRECTORIES": str(root.parent)},
+                capture_output=True, text=True,
+            )
+            if probe.returncode:
+                raise RuntimeError(f"git-common-dir failed in {path}: {probe.stderr.strip()}")
+            return None
         main = main_checkout(path)
         if not has_effective_layout(main):
             return None

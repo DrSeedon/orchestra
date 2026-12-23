@@ -2785,24 +2785,38 @@ class SessionManager:
         db_branch = db_row.get("branch")
         db_task_id = db_row.get("task_id") or ""
         wt_path = db_row.get("worktree_path")
-        if wt_path and Path(wt_path).is_dir():
+        if wt_path:
             try:
                 env = bounded_git_env(wt_path)
-            except WorktreeRemovalError as error:
-                raise TargetUnavailable("worktree_missing") from error
-            actual = await asyncio.to_thread(
-                subprocess.run,
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=wt_path, env=env, capture_output=True, text=True,
-            )
-            if actual.returncode == 0:
-                actual_branch = actual.stdout.strip()
-                if actual_branch != db_branch:
-                    db_branch = actual_branch
-                    m = _TASK_BRANCH_RE.match(actual_branch)
-                    db_task_id = next(group for group in m.groups() if group) if m else ""
+                actual = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=wt_path, env=env, capture_output=True, text=True,
+                )
+                if actual.returncode:
+                    raise WorktreeRemovalError(actual.stderr.strip())
+                # The marker may have changed while the branch probe was running.
+                bounded_git_env(wt_path)
+            except (WorktreeRemovalError, OSError) as error:
+                from app.orchestra_layout import LAYOUT_FILE, LayoutMigrationError
 
-        if not (wt_path and Path(wt_path).is_dir()):
+                # Preserve the local layout error without probing or migrating a parent.
+                root = Path(wt_path).absolute()
+                if (root.is_dir() and root.resolve() == root
+                        and not (root / ".orchestra").is_symlink()
+                        and not (root / LAYOUT_FILE).is_file()
+                        and private_folder.has_worker_memory_project_state(root)):
+                    raise LayoutMigrationError(
+                        "ORCHESTRA_LAYOUT_MISSING", root, ".orchestra/layout.json is missing",
+                        resolve_base=False,
+                    ) from error
+                raise TargetUnavailable("worktree_missing") from error
+            actual_branch = actual.stdout.strip()
+            if actual_branch != db_branch:
+                db_branch = actual_branch
+                m = _TASK_BRANCH_RE.match(actual_branch)
+                db_task_id = next(group for group in m.groups() if group) if m else ""
+        else:
             await asyncio.to_thread(private_folder.ensure_main_private, cwd)
 
         current_prompt, prompt_overlay = self.assemble_prompt(
@@ -2810,7 +2824,7 @@ class SessionManager:
             name=db_row["name"], owned_dirs=db_row.get("owned_dirs"),
             branch=db_row.get("branch") or db_row.get("base_branch") or "",
             stored_overlay=db_row.get("prompt_overlay"), old_prompt=old_prompt,
-            repository_path=wt_path if wt_path and Path(wt_path).is_dir() else "",
+            repository_path=wt_path or "",
             _resume_cwd=cwd,
             parent_name=db_row.get("parent_name") or None,
         )

@@ -132,14 +132,15 @@ def stream_sha256(source) -> str:
 
 
 def install_regular(parent: int, name: str, source, mode: int, *,
-                    digest: str | None = None, mtime_ns: int | None = None) -> None:
+                    digest: str | None = None, mtime_ns: int | None = None,
+                    replace_symlink: bool = False) -> None:
     """Publish a complete regular file by rename within its pinned parent."""
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         pass
     else:
-        if not stat.S_ISREG(info.st_mode):
+        if not (stat.S_ISREG(info.st_mode) or (replace_symlink and stat.S_ISLNK(info.st_mode))):
             raise OSError(errno.EINVAL, "workspace path is not a regular file", name)
     temp = f".hub-upload-{uuid.uuid4().hex}"
     fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)

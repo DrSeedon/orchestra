@@ -861,7 +861,8 @@ class HubSsh:
         await self.run(_directory_command("""
 with workspace_directory(Path(sys.argv[1]), repair=True) as root:
     with workspace_subdirectory(root, Path(sys.argv[2]), create=True, mode=0o700, repair=True) as parent:
-        install_regular(parent, sys.argv[3] + ".txt", sys.stdin.buffer, 0o600, digest=sys.argv[3])
+        install_regular(parent, sys.argv[3] + ".txt", sys.stdin.buffer, 0o600,
+                        digest=sys.argv[3], replace_symlink=True)
 """, remote_dir, PROMPT_DIR, digest), stdin=source)
         return rel
 

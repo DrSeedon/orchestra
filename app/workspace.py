@@ -3633,6 +3633,9 @@ def _remove_residue_locked(repo: Path, wt: Path, expected_branch: str) -> None:
     from app.worktree_dirs import workspace_directory, workspace_subdirectory
 
     _check_deregistered(repo, wt, expected_branch)
+    # Different repositories can share the same truncated worktree slug.
+    if not expected_branch:
+        raise WorktreeRemovalError(f"expected worker branch required for worktree residue: {wt}")
     with workspace_directory(wt, repair=True) as root_fd:
         # Scan before unlinking anything. Repair one directory at a time so
         # we never enter a nested .git, follow links or cross a bind mount.
