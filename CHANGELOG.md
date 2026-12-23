@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Forced archival can recover a legacy worker after Git leaves
+  Python cache files behind. It verifies the original assignment and keeps
+  the worker branch intact (V-1815).
+
 - **Fixed** Worker cleanup remembers the owning Git repository across restarts
   when a project spans multiple repositories (V-1806).
 

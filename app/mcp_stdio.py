@@ -36,6 +36,7 @@ from pydantic import AnyUrl
 # stdlib — этот процесс запускается как СКРИПТ (runtime_env: python mcp_stdio.py)
 # и ничего больше из app/ не тянет.
 from app import bg_progress, mcp_skills
+from app.cross_repo import cross_repo_note as _cross_repo_note
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
 from app.mcp_proof import ACP_MCP_TOKEN_ENV, ACP_MCP_TOKEN_HEADER
@@ -1679,34 +1680,6 @@ async def _quota_refusal(model: str) -> ApiToolError | None:
         )
         return None
     return _quota_refusal_from_readiness(model, readiness)
-
-
-def _cross_repo_note(scope: str, mapping: dict) -> str:
-    """Предупреждение, когда воркер заведён в РЕПОЗИТОРИИ, отличном от проекта родителя.
-
-    Сравнение идёт по git common dir, а не по строкам путей: worktree всегда лежит внутри
-    каталога Orchestra, поэтому сравнение `worktree_path` со `scope` даёт ложные
-    срабатывания на каждом обычном воркере.
-    """
-    if not scope:
-        return ""
-    common = str(mapping.get("git_common_dir") or "")
-    if not common:
-        return ""
-    scope_git = os.path.join(scope.rstrip("/"), ".git")
-    try:
-        same = os.path.realpath(common) == os.path.realpath(scope_git)
-    except OSError:
-        same = common.rstrip("/") == scope_git
-    if same:
-        return ""
-    return (
-        f"⚠️ ДРУГОЙ РЕПОЗИТОРИЙ: воркер коммитит в {mapping.get('repo_path')}, "
-        f"а проект этой сессии — {scope}. Это законно для портфеля из нескольких "
-        "проектов, но помни: задачи и их номера остаются в проекте родителя, а "
-        "merge_worker сливает ветку в main ТОГО репозитория, где воркер работает. "
-        "Не сливай сюда чужую работу и не ищи её в проекте родителя."
-    )
 
 
 async def _resume_cut_off_spawn(

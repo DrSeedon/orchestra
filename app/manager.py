@@ -518,7 +518,7 @@ _SPAWN_COLUMNS = ("spawn_repo_path", "spawn_git_common_dir")
 
 def _removal_repo(worktree: str, branch: str | None, spawn_repo: str, scope: str,
                   common_dir: str, *, force: bool, session_id: str,
-                  name: str) -> tuple[str, Callable[[], None] | None]:
+                  name: str) -> tuple[str, Callable[[], str | None] | None]:
     """Never let Git discover a parent of a damaged checkout or routing scope."""
     try:
         if spawn_repo or common_dir:
@@ -1971,7 +1971,16 @@ class SessionManager:
                 options = dict(force=force, worker_name=expected["name"],
                                expected_branch=expected["branch"] or "")
             if verify_residue:
-                options["verify_residue"] = verify_residue
+                def verify_owner() -> str | None:
+                    head = verify_residue()
+                    if head:
+                        self._check_worktree_owner(session, session_id, expected.copy(), force=force)
+                        if any(other.branch == expected["branch"] for sid, other in self.sessions.items()
+                               if sid != session_id):
+                            raise WorktreeRemovalError("another live session claims this branch")
+                    return head
+
+                options["verify_residue"] = verify_owner
             await asyncio.to_thread(remove_worktree, repo, expected["worktree_path"], **options)
         # Сессии больше нет — снять её имена из FD store (#230 T2). Иначе store дорастает до
         # `FileDescriptorStoreMax=256`, и новые агенты молча перестают быть защищёнными.

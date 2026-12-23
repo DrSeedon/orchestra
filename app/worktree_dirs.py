@@ -41,6 +41,30 @@ def _ensure_owner_mode(fd: int, mode: int) -> None:
         os.chmod(f"/proc/self/fd/{fd}", mode | _OWNER_RWX)
 
 
+@contextmanager
+def temporary_owner_access(fd: int):
+    """Keep the original inode pinned until residue removal succeeds or fails."""
+    before = os.fstat(fd)
+    mode = stat.S_IMODE(before.st_mode)
+    if mode & _OWNER_RWX == _OWNER_RWX:
+        yield
+        return
+    if mode & (stat.S_ISUID | stat.S_ISGID):
+        raise PermissionError("cannot safely restore special directory permissions")
+    pinned = os.dup(fd)
+    try:
+        _ensure_owner_mode(pinned, mode)
+        yield
+    except BaseException:
+        current = os.fstat(pinned)
+        if (current.st_nlink and current.st_uid == before.st_uid
+                and stat.S_IMODE(current.st_mode) == mode | _OWNER_RWX):
+            os.chmod(f"/proc/self/fd/{pinned}", mode)
+        raise
+    finally:
+        os.close(pinned)
+
+
 def _open_directory(parent: int, name: str, *, mount: str | None = None,
                     create: bool = False, mode: int = 0o777, repair: bool = False,
                     preserve_mode: bool = False) -> int:

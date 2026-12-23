@@ -14,7 +14,7 @@ import subprocess
 import time
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -3630,27 +3630,45 @@ def _check_deregistered(repo: Path, wt: Path, expected_branch: str = "") -> None
             raise WorktreeRemovalError(f"worktree still registered at {path}")
 
 
-def _remove_residue_locked(repo: Path, wt: Path, expected_branch: str) -> None:
+def _residue_names(fd: int) -> set[str]:
+    reader = os.open(".", os.O_DIRECTORY | os.O_RDONLY, dir_fd=fd)
+    try:
+        return set(os.listdir(reader))
+    finally:
+        os.close(reader)
+
+
+def _check_residue_entry(previous: os.stat_result, current: os.stat_result, path: Path) -> None:
+    if not os.path.samestat(previous, current) or (
+        not stat.S_ISDIR(current.st_mode) and (
+            previous.st_ctime_ns != current.st_ctime_ns or previous.st_mtime_ns != current.st_mtime_ns
+            or previous.st_size != current.st_size or current.st_nlink != previous.st_nlink
+        )
+    ):
+        raise WorktreeRemovalError(f"entry changed: {path}")
+
+
+def _remove_residue_locked(repo: Path, wt: Path, expected_branch: str, *,
+                           head: str | None = None,
+                           verify_residue: Callable[[], str | None] | None = None) -> None:
     """Delete only the inspected entries. Never recursively erase a replacement."""
-    from app.worktree_dirs import workspace_directory, workspace_subdirectory
+    from app.worktree_dirs import temporary_owner_access, workspace_directory, workspace_subdirectory
 
     _check_deregistered(repo, wt, expected_branch)
     # Different repositories can share the same truncated worktree slug.
     if not expected_branch:
         raise WorktreeRemovalError(f"expected worker branch required for worktree residue: {wt}")
-    with workspace_directory(wt, repair=True) as root_fd:
+    with workspace_directory(wt, repair=head is None) as root_fd, ExitStack() as permissions:
         # Scan before unlinking anything. Repair one directory at a time so
         # we never enter a nested .git, follow links or cross a bind mount.
         entries = []
         pending = [Path(".")]
         while pending:
             directory = pending.pop()
-            with workspace_subdirectory(root_fd, directory, repair=True) as fd:
-                reader = os.open(".", os.O_DIRECTORY | os.O_RDONLY, dir_fd=fd)
-                try:
-                    names = set(os.listdir(reader))
-                finally:
-                    os.close(reader)
+            with workspace_subdirectory(root_fd, directory, repair=head is None) as fd:
+                if head:
+                    permissions.enter_context(temporary_owner_access(fd))
+                names = _residue_names(fd)
                 if ".git" in names or {"HEAD", "objects", "refs"} <= names:
                     raise WorktreeRemovalError(f"nested Git repository in {wt / directory}")
                 children = {name: os.stat(name, dir_fd=fd, follow_symlinks=False) for name in names}
@@ -3658,18 +3676,37 @@ def _remove_residue_locked(repo: Path, wt: Path, expected_branch: str) -> None:
                 pending.extend(directory / name for name, info in children.items()
                                if stat.S_ISDIR(info.st_mode))
 
+        if head:
+            from app.worktree_owner import verify_spawn_residue
+
+            verify_spawn_residue(repo, head, root_fd, entries)
+            if not verify_residue or verify_residue() != head:
+                raise WorktreeRemovalError("legacy worker ownership changed during inspection")
         _check_deregistered(repo, wt, expected_branch)
         _check_removal_path(wt)
         if not os.path.samestat(os.fstat(root_fd), wt.lstat()):
             raise WorktreeRemovalError(f"worktree residue changed: {wt}")
+        if head:
+            # Validate the whole snapshot before deleting even the first file.
+            for directory, expected, children in entries:
+                with workspace_subdirectory(root_fd, directory) as fd:
+                    if not os.path.samestat(os.fstat(fd), expected) or _residue_names(fd) != children.keys():
+                        raise WorktreeRemovalError(f"directory changed: {wt / directory}")
+                    for name, previous in children.items():
+                        current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        _check_residue_entry(previous, current, wt / directory / name)
         # A new child will block rmdir, never become a deletion candidate.
         for directory, expected, children in reversed(entries):
             with workspace_subdirectory(root_fd, directory) as fd:
                 if not os.path.samestat(os.fstat(fd), expected):
                     raise WorktreeRemovalError(f"directory changed: {wt / directory}")
+                if head and _residue_names(fd) != children.keys():
+                    raise WorktreeRemovalError(f"directory contents changed: {wt / directory}")
                 for name, previous in children.items():
                     current = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if not os.path.samestat(previous, current):
+                    if head:
+                        _check_residue_entry(previous, current, wt / directory / name)
+                    elif not os.path.samestat(previous, current):
                         raise WorktreeRemovalError(f"entry changed: {wt / directory / name}")
                     if stat.S_ISDIR(current.st_mode):
                         os.rmdir(name, dir_fd=fd)
@@ -3682,7 +3719,7 @@ def _remove_residue_locked(repo: Path, wt: Path, expected_branch: str) -> None:
 
 def remove_worktree(repo_path: str, worktree_path: str, *, force: bool = False,
                     worker_name: str = "", expected_branch: str = "",
-                    verify_residue: Callable[[], None] | None = None) -> None:
+                    verify_residue: Callable[[], str | None] | None = None) -> None:
     """Remove a verified linked tree or explicitly authorized managed residue.
 
     The session owner checks other live claims. A legacy caller can pass a
@@ -3723,8 +3760,7 @@ def remove_worktree(repo_path: str, worktree_path: str, *, force: bool = False,
 
         lock = repo_mutation_lock(repo, require_existing=True) if verify_residue else repo_mutation_lock(repo)
         with lock:
-            if verify_residue:
-                verify_residue()
+            head = verify_residue() if verify_residue else None
             _check_removal_path(wt)
             if not _present(wt):
                 _check_deregistered(repo, wt)
@@ -3737,7 +3773,7 @@ def remove_worktree(repo_path: str, worktree_path: str, *, force: bool = False,
                     detail = result.stderr.strip() or result.stdout.strip()
                     raise WorktreeRemovalError(f"git worktree remove failed for {wt}: {detail}")
             else:
-                _remove_residue_locked(repo, wt, expected_branch)
+                _remove_residue_locked(repo, wt, expected_branch, head=head, verify_residue=verify_residue)
     except WorktreeRemovalError:
         raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
