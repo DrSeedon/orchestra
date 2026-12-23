@@ -52,6 +52,14 @@ def release(dest,lease):
 
 def parts(log):
     content=str(log.get("content") or "");name=log.get("tool_name")
+    if content.lstrip().startswith("{"):
+        return str(name or "tool"), content
+    # These wire names contain their own colon before the argument separator.
+    if content.startswith(("default_api:", "orchestra:")):
+        namespace, _, rest = content.partition(":")
+        prefix, sep, body = rest.partition(":")
+        if sep:
+            return str(name or namespace + ":" + prefix.strip()), body.strip()
     if name:
         prefix,sep,body=content.partition(":")
         return str(name),body.strip() if sep and prefix.strip().replace("_","").replace("-","").replace(".","").isalnum() else content

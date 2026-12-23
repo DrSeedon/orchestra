@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Changed** Telegram topics for orchestrators now show outgoing messages and
+  worker assignments in separate expandable quotes alongside live progress.
+
 - **Fixed** Isolated Claude sessions retain their project scope when first used
   after a code update.
 

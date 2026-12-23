@@ -25,6 +25,7 @@ class _FakeConn:
 async def test_antigravity_stream_logs_uses_turnstate_and_drops_spam(monkeypatch, tmp_path):
     from app import tg_bridge as tb
 
+    sender, recipient = "coordinator", "review-helper"
     stream_spy = AsyncMock(side_effect=AssertionError("acp_tg_delivery.stream must not hijack stream_logs"))
     monkeypatch.setattr(acp_tg_delivery, "stream", stream_spy)
 
@@ -66,7 +67,7 @@ async def test_antigravity_stream_logs_uses_turnstate_and_drops_spam(monkeypatch
         {"id": 7, "type": "tool_result", "tool_name": "read_file", "tool_use_id": "t2",
          "content": "{'type': 'image', 'data': 'abc'}"},
         {"id": 8, "type": "tool", "tool_name": "mcp_orchestra_0eaef74b_send_message", "tool_use_id": "t3",
-         "content": json.dumps({"to": "codex-worker", "message": "Проверь билд"})},
+         "content": json.dumps({"to": recipient, "message": "Проверь билд"})},
         {"id": 9, "type": "tool_result", "tool_name": "mcp_orchestra_0eaef74b_send_message", "tool_use_id": "t3",
          "content": "Run mcp_orchestra_0eaef74b_send_message"},
         {"id": 10, "type": "tool", "tool_name": "mcp_mailru_mail_folders", "tool_use_id": "t4",
@@ -101,13 +102,13 @@ async def test_antigravity_stream_logs_uses_turnstate_and_drops_spam(monkeypatch
         if turn.block:
             updates.append((force, tb._progress_text(turn.lines(), len(turn.actions), 1.0)))
 
-    monkeypatch.setattr(tb, "config", {"group_id": -100, "topics": {"seedon": 55}})
+    monkeypatch.setattr(tb, "config", {"group_id": -100, "topics": {sender: 55}})
     monkeypatch.setattr(tb, "TG_USER_MENTION", "")
     monkeypatch.setattr("app.db.get_all_sessions", lambda: [
-        {"name": "seedon", "scope": "/home/exampleuser/projects/seedon", "role": "orchestrator"},
+        {"name": sender, "scope": "/synthetic-scope", "role": "orchestrator"},
     ])
     monkeypatch.setattr("app.db.get_session_by_name", lambda name, scope: {
-        "id": "sid-agy", "name": "seedon", "scope": scope,
+        "id": "sid-agy", "name": sender, "scope": scope,
         "backend_type": "antigravity", "model": "antigravity/gemini-4-hydrogen",
     })
     monkeypatch.setattr("app.db.get_logs", get_logs)
@@ -122,15 +123,16 @@ async def test_antigravity_stream_logs_uses_turnstate_and_drops_spam(monkeypatch
     monkeypatch.setattr(tb.asyncio, "sleep", sleep_once)
 
     with pytest.raises(asyncio.CancelledError):
-        await tb.stream_logs("seedon", 55)
+        await tb.stream_logs(sender, 55)
 
     stream_spy.assert_not_awaited()
     joined = "\n".join(m["text"] for m in sent_messages)
-    assert "🦜 kesha → seedon" in joined
+    assert f"🦜 {logs[0]['origin_detail']['senders'][0]} → {sender}" in joined
     assert "Сводка почты" in joined
-    # V-1323: send_message воркеру свёрнут в ⚙️.
-    assert "✉️ → codex-worker" not in joined
-    assert "Проверь билд" not in joined
+    assert f"✉️ → {recipient}" not in joined
+    assert [m["text"] for m in sent_messages if m["text"].startswith("📨 ")] == [
+        f"📨 {sender} → {recipient}\nПроверь билд",
+    ]
     assert "💬\nГотово, сводка обработана." in joined
     # Zero spam:
     assert "Let me inspect the repository carefully" not in joined
@@ -140,6 +142,7 @@ async def test_antigravity_stream_logs_uses_turnstate_and_drops_spam(monkeypatch
     assert "Run mcp_orchestra_0eaef74b_send_message" not in joined
     # Progress block shows clean icons and updated command:
     prog_all = "\n".join(txt for _, txt in updates)
+    assert "Проверь билд" not in prog_all
     assert "🖥 git status -s" in prog_all
     assert "📖 " in prog_all and "shot.png" in prog_all
     assert "📧 mail_folders" in prog_all

@@ -148,6 +148,25 @@ def _terminal_reference(c, row, direct):
     return found and (not update or bool(row["tool_use_id"] and open_action))
 
 
+def _outgoing_reference(c, row):
+    """Only retire the first complete delegation snapshot of an orchestrator."""
+    bridge = sys.modules.get("app.tg_bridge")
+    if not bridge:
+        return False
+    log = c.execute("""SELECT l.* FROM logs l JOIN sessions s ON s.id=l.session_id
+                       WHERE l.session_id=? AND l.id=? AND s.role IN ('orchestrator','sub-orchestrator')""",
+                    (row["session_id"], row["log_id"])).fetchone()
+    if not log:
+        return False
+    try:
+        log = db._decode_log_provenance(dict(log))
+        action = (bridge._ToolAction(log["id"]) if log["type"] == "tool"
+                  else bridge._prior_tool(c, row["session_id"], log))
+        return bool(action and not action.primary_sent and action.update(log))
+    except (ValueError, TypeError):
+        return False
+
+
 def _retirable(c, row):
     direct = row["ack_id"] == row["log_id"] and row["attention_id"] == 0
     if row["type"] in ("text", "user_message"):
@@ -161,6 +180,8 @@ def _retirable(c, row):
             or 0 < row["first_msg_id"] <= row["before_msg_id"]):
         return False
     kinds = {part[0] for part in c.execute("SELECT kind FROM tg_read_parts WHERE delivery_id=?", (row["id"],))}
+    if row["type"] in ("tool", "tool_update"):
+        return direct and kinds <= {"text", "split"} and _outgoing_reference(c, row)
     if row["error_send"]:
         return direct and kinds <= {"text", "split", "teaser", "document"}
     if not row["terminal"]:

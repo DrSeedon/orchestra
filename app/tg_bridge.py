@@ -234,7 +234,7 @@ def _unwrap_orchestra_tool_call(tool_name: str, body: str) -> tuple[str, str]:
     inner_raw = payload.get("tool")
     if not isinstance(inner_raw, str) or not inner_raw.strip():
         return tool_name, body
-    inner_name = canonical_orchestra_tool_name(inner_raw)
+    inner_name = canonical_orchestra_tool_name(inner_raw.strip().removeprefix("default_api:"))
     if not inner_name or inner_name == "mcp__orchestra__orchestra_tool_call":
         return tool_name, body
     inner_args = payload.get("arguments")
@@ -1064,12 +1064,11 @@ def _tool_target(tool_name: str, body: str) -> str:
         return str(val or "") or short
     if tool_name in ("WebSearch", "WebFetch"):
         return str(params.get("query") or params.get("url", "")) or short
-    if "send_message" in tool_name:
-        # Текст уходит отдельным раскрываемым сообщением (_send_message_parts)
+    if tool_name in ("send_message", _SEND_MESSAGE):
         return f"→ {params.get('to', '?')}"
-    if "spawn_worker" in tool_name:
-        model = _MODEL_SHORT.get(params.get("model", ""), params.get("model", ""))
-        return f"{params.get('name', '?')} ({model})"
+    if tool_name in ("spawn_worker", _SPAWN_WORKER):
+        model = params.get("model", "")
+        return f"{params.get('name', '?')} ({_MODEL_SHORT.get(model, model)})"
     if tool_name == "Skill":
         # Имя скилла — единственное, ради чего эту строку читают: голое «Skill»
         # не отличает разбор видео от закрытия сессии.
@@ -1080,24 +1079,117 @@ def _tool_target(tool_name: str, body: str) -> str:
     return f"{short} {named}".strip()
 
 
-def _send_message_parts(tool_name: str, body: str) -> tuple[str, str] | None:
-    """(заголовок, полный текст) вызова send_message агентом; иное — None."""
-    if "send_message" not in tool_name:
-        return None
-    try:
-        params = json.loads(body.strip())
-    except ValueError:
-        return None
-    if not isinstance(params, dict):
-        return None
-    if "to" not in params and "message" not in params:
-        return None
-    return f"✉️ → {params.get('to', '?')}", str(params.get("message", ""))
+_SEND_MESSAGE = "mcp__orchestra__send_message"
+_SPAWN_WORKER = "mcp__orchestra__spawn_worker"
+_WRAPPER = "mcp__orchestra__orchestra_tool_call"
+_OUTGOING_FIELDS = {_SEND_MESSAGE: ("to", "message"), _SPAWN_WORKER: ("name", "task")}
 
 
 def _tool_line(tool_name: str, body: str) -> str:
-    return _shorten(f"{_tg_tool_icon(tool_name)} {_tool_target(tool_name, body)}",
-                    _ACTION_LINE_MAX)
+    icon = "✉️" if tool_name == _SEND_MESSAGE else _tg_tool_icon(tool_name)
+    return _shorten(f"{icon} {_tool_target(tool_name, body)}", _ACTION_LINE_MAX)
+
+
+def _json_object(value) -> dict:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+@dataclass
+class _ToolAction:
+    log_id: int
+    name: str = ""
+    body: str = ""
+    wrapped: bool = False
+    primary_sent: bool = False
+    mirror_sent: bool = False
+
+    def update(self, log: dict) -> tuple[str, str] | None:
+        """Return only the two display fields of a complete, named delegation."""
+        from app.acp_tg_delivery import parts
+        from app.acp_tools import canonical_orchestra_tool_name
+
+        name, body = parts(log)
+        if log.get("tool_is_error") or log.get("origin") in {"system", "platform"}:
+            if not self.name:
+                self.name = name
+            return None
+        if name == "tool" and self.name:
+            name = _WRAPPER if self.wrapped else self.name
+        canonical = canonical_orchestra_tool_name(name.strip().removeprefix("default_api:"))
+        if canonical in _OUTGOING_FIELDS or canonical == _WRAPPER:
+            name = canonical
+            # Hub shortens the display summary. ACP also journals JSON strings.
+            args = _json_object(body)
+            raw = _json_object(log.get("raw_input"))
+            if raw and "[secret " not in body:
+                args.update(raw)
+            if name == _WRAPPER and self.wrapped and self.name in _OUTGOING_FIELDS:
+                if "tool" not in args and "arguments" in args:
+                    args["tool"] = self.name
+            body = json.dumps(args, ensure_ascii=False)
+        wrapped = name == _WRAPPER
+        name, body = _unwrap_orchestra_tool_call(name, body)
+        if name == _WRAPPER and self.name.startswith("mcp__orchestra__") and self.name != _WRAPPER:
+            # A subsequent wrapper placeholder carries no new tool identity.
+            if "tool" in args and args["tool"] != self.name:
+                self.name, self.body = name, body
+            return None
+        self.wrapped = wrapped
+        if name not in _OUTGOING_FIELDS:
+            self.name, self.body = name, body
+            return None
+
+        # A patch can supply just the missing field. Never borrow arguments
+        # from another executable or expose the wrapper's full argument map.
+        args = _json_object(body)
+        target_key, body_key = _OUTGOING_FIELDS[name]
+        previous = _json_object(self.body) if self.name in (name, "tool") else {}
+        values = {}
+        for key in (target_key, body_key, "model"):
+            if key not in args and key in previous:
+                values[key] = previous[key]
+            elif isinstance(args.get(key), str):
+                values[key] = args[key]
+        recipient = values.get(target_key, "").strip()
+        message = values.get(body_key, "")
+        self.name = name
+        self.body = json.dumps(values, ensure_ascii=False)
+        if (not recipient or not message.strip()
+                or recipient.lower() in {"system", "[system]"}
+                or message.lstrip().lower().startswith("[system]")):
+            return None
+        return recipient, message
+
+
+def _prior_tool(conn, session_id: str, log: dict) -> _ToolAction | None:
+    """Recover one still-open call after tail attachment, without replaying history."""
+    from app import db
+
+    tool_id = log.get("tool_use_id")
+    if not tool_id:
+        return None
+    start = conn.execute("""
+        SELECT id,type FROM logs WHERE session_id=? AND id<?
+          AND ((tool_use_id=? AND type IN ('tool','tool_result'))
+               OR (type='status' AND instr(content,'turn ended')))
+        ORDER BY id DESC LIMIT 1""", (session_id, log["id"], tool_id)).fetchone()
+    if not start or start["type"] != "tool":
+        return None
+    action = _ToolAction(start["id"])
+    for row in conn.execute("""
+            SELECT * FROM logs WHERE session_id=? AND id>=? AND id<?
+            AND tool_use_id=? AND type IN ('tool','tool_update') ORDER BY id""",
+            (session_id, start["id"], log["id"], tool_id)):
+        if action.update(db._decode_log_provenance(dict(row))):
+            # First complete snapshot owns the notice, including when reads
+            # are disabled. Attaching at the tail never resubmits old sends.
+            action.primary_sent = action.mirror_sent = True
+    return action
 
 
 def _result_mark(result: str, is_error: bool | None) -> str:
@@ -1172,8 +1264,7 @@ class _TurnState:
     обработанные строки. Список, в который дописывают, дал бы дубли действий и второй
     якорь; словари по id при повторе просто перезаписываются."""
     actions: dict[int, str] = field(default_factory=dict)      # log.id вызова → строка
-    raw: dict[int, str] = field(default_factory=dict)          # log.id вызова → тело
-    names: dict[int, str] = field(default_factory=dict)        # log.id вызова → имя тула
+    tools: dict[int, _ToolAction] = field(default_factory=dict)
     marks: dict[int, str] = field(default_factory=dict)        # log.id вызова → хвост
     result_of: dict[int, int] = field(default_factory=dict)    # log.id результата → вызова
     by_tool_id: dict[str, int] = field(default_factory=dict)   # tool_use_id → log.id
@@ -1182,6 +1273,8 @@ class _TurnState:
     started: float = 0.0
     block_seq: int = 0
     msg_id: int | None = None
+    pending_progress: asyncio.Future | None = None
+    notice_id: int = 0
     last_edit: float = 0.0
     last_text: str = ""
     anchor_sent_for: int | None = None
@@ -1243,6 +1336,7 @@ class _TurnState:
         self.block = []
         self.block_seq += 1
         self.msg_id = None
+        self.pending_progress = None
         self.last_text = ""
         self.last_edit = 0.0
 
@@ -1267,7 +1361,10 @@ async def _update_progress(
     if text == state.last_text:
         return
     now = time.time()
-    if not force and now - state.last_edit < _PROGRESS_MIN_INTERVAL:
+    # Show the resolved action before its separate reliable notice, including
+    # when the first ACP snapshot was just a placeholder.
+    before_notice = 0 < state.notice_id == state.through_id
+    if not (force or before_notice) and now - state.last_edit < _PROGRESS_MIN_INTERVAL:
         return
     head, _, body = text.partition("\n")
     target = _mirror_target(orch_name)
@@ -1278,13 +1375,15 @@ async def _update_progress(
     if state.msg_id is None:
         sent = await _send_expandable(
             config["group_id"], thread_id, head, body,
-            important=target is not None,
+            important=target is not None or before_notice,
             telemetry_key=("progress", thread_id, orch_name, state.block_seq),
         )
         reads.progress(state.read_dest, state.block[0], state.through_id, sent)
         # message_id разрешаем БЕЗ ожидания в потоке: ждать доставки здесь — задержать
         # весь журнал агента. Не разрешился (косметику выбросили) → правок не будет.
         if isinstance(sent, asyncio.Future):
+            state.pending_progress = sent
+
             def _remember(f, s=state, seq=state.block_seq):
                 # Пачка могла смениться, пока сообщение ехало: чужой message_id заставил
                 # бы следующую пачку править предыдущее ⚙️ вместо своего.
@@ -1298,7 +1397,7 @@ async def _update_progress(
         exp_text, exp_entities = _expandable_message(head, body)
         edited = await _tg_edit_message_safe(
             config["group_id"], state.msg_id, exp_text,
-            entities=exp_entities, important=target is not None,
+            entities=exp_entities, important=target is not None or before_notice,
             telemetry_key=("progress-edit", thread_id, orch_name, state.block_seq),
         )
         reads.progress(state.read_dest, state.block[0], state.through_id, edited)
@@ -4440,6 +4539,13 @@ async def ensure_topics():
 
 
 
+async def _mirror_notice(orch_name, chat_id, thread_id, text, entities):
+    mirror = config.get("mirrors", {}).get(orch_name) or {}
+    if (mirror.get("chat_id"), mirror.get("topic_id")) != (chat_id, thread_id):
+        await _mirror_send(orch_name, text, entities=entities, important=True,
+                           disable_link_preview=True)
+
+
 async def stream_logs(orch_name: str, thread_id: int):
     from app.db import get_logs, get_session_by_name, get_all_sessions
 
@@ -4484,8 +4590,7 @@ async def stream_logs(orch_name: str, thread_id: int):
     # Отметка «якорь по этой строке уже ушёл» живёт ВНЕ состояния хода: состояние
     # обнуляется на границе, а откат курсора переигрывает саму строку `turn ended`.
     _anchor_sent_for = None
-    # Так же вне хода: якорь обнуляет состояние, а откат курсора переигрывает вызовы.
-    _sent_messages: set[int] = set()
+    attached_at = last_id
     # None — ни явного notify call, ни durable attention result в ходе не было.
     # Строка — есть хотя бы один из сигналов; explicit call остаётся fallback при сбое БД.
     _notify_reason = None
@@ -4541,8 +4646,6 @@ async def stream_logs(orch_name: str, thread_id: int):
                             if is_orch:
                                 notice = _incoming_notice_parts(log)
                                 if notice is not None:
-                                    # One recipient-side notification; tool calls in the
-                                    # sender's topic still appear only as progress.
                                     # Explicit entities + parse_mode=None preserve literal
                                     # Markdown/HTML and prevent nested quote entities.
                                     text, entities = _expandable_message(*notice, markdown=False)
@@ -4552,14 +4655,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                         important=True, disable_link_preview=True,
                                     )
                                     await delivery.finish()
-                                    mirror = config.get("mirrors", {}).get(orch_name) or {}
-                                    if (mirror.get("chat_id"), mirror.get("topic_id")) != (
-                                        chat_id, thread_id,
-                                    ):
-                                        await _mirror_send(
-                                            orch_name, text, entities=entities, important=True,
-                                            disable_link_preview=True,
-                                        )
+                                    await _mirror_notice(orch_name, chat_id, thread_id, text, entities)
                                     continue
                             c = user_message_display_content(log)
                             img_match = re.search(r'(/\S+\.(?:png|jpg|jpeg|gif|webp))', c, re.IGNORECASE)
@@ -4640,47 +4736,48 @@ async def stream_logs(orch_name: str, thread_id: int):
                         )
                         await delivery.finish()
                         continue
-                    elif t == "tool":
-                        from app.acp_tg_delivery import parts
-                        tool_name, tool_body = _unwrap_orchestra_tool_call(*parts(log))
-                        if tool_name == TG_NOTIFY_TOOL:
+                    elif t in ("tool", "tool_update"):
+                        tool_id = log.get("tool_use_id") or ""
+                        action_id = turn.by_tool_id.get(tool_id, last_id)
+                        action = turn.tools.get(action_id)
+                        resuming = action is None and t == "tool_update"
+                        if resuming:
+                            if not (is_orch and attached_at and tool_id):
+                                continue
+                            action = _prior_tool(_poll_conn, session_id, log)
+                            if action is None or action.log_id > attached_at or action.primary_sent:
+                                continue
+                        action = action or _ToolAction(last_id)
+                        outgoing = action.update(log)
+                        if resuming and action.name not in _OUTGOING_FIELDS:
+                            # Leave unrelated pre-attachment tools and notifications alone.
+                            continue
+                        if action.name == TG_NOTIFY_TOOL:
                             attention_id = last_id
-                            _notify_reason = _notify_reason_from_args(tool_body)
-                        turn.add(log["id"], _tool_line(tool_name, tool_body),
-                                 log.get("tool_use_id") or "")
-                        turn.raw[log["id"]] = tool_body
-                        turn.names[log["id"]] = tool_name
-                        # V-1323: send_message агента (оркестратор↔воркер) — строка
-                        # «✉️ → кому» в ⚙️, без отдельного сообщения со стеной текста.
-                        _sm = _send_message_parts(tool_name, tool_body)
-                        if _sm is not None:
-                            turn.add(log["id"], _chatter_line(_sm[0]),
-                                     log.get("tool_use_id") or "")
+                            _notify_reason = _notify_reason_from_args(action.body)
+                        turn.tools[action.log_id] = action
+                        turn.add(action.log_id, _tool_line(action.name, action.body), tool_id)
+                        turn.through_id = last_id
+                        if is_orch and outgoing and not action.primary_sent:
+                            turn.notice_id = last_id
+                            # Resolve the original message ID before editing a
+                            # queued placeholder. Never wait for cosmetic edits.
+                            if turn.pending_progress and turn.msg_id is None:
+                                await asyncio.wait((turn.pending_progress,))
                         await _update_progress(turn, thread_id, orch_name)
-                        continue
-                    elif t == "tool_update":
-                        _tu_id = log.get("tool_use_id") or ""
-                        _tu_aid = turn.by_tool_id.get(_tu_id) if _tu_id else None
-                        if _tu_aid is not None and _tu_aid in turn.actions:
-                            from app.acp_tg_delivery import parts
-                            _tu_name, _tu_body = parts(log)
-                            if _tu_name == "tool" and turn.names.get(_tu_aid):
-                                _tu_name = turn.names[_tu_aid]
-                            _tu_name, _tu_body = _unwrap_orchestra_tool_call(_tu_name, _tu_body)
-                            if _tu_name == TG_NOTIFY_TOOL:
-                                attention_id = last_id
-                                _notify_reason = _notify_reason_from_args(_tu_body)
-                            prev_name = turn.names.get(_tu_aid, "")
-                            if not (
-                                _tu_name == "mcp__orchestra__orchestra_tool_call"
-                                and prev_name.startswith("mcp__orchestra__")
-                                and prev_name != "mcp__orchestra__orchestra_tool_call"
-                            ):
-                                turn.names[_tu_aid] = _tu_name
-                            turn.raw[_tu_aid] = _tu_body
-                            turn.through_id = last_id
-                            turn.actions[_tu_aid] = _tool_line(turn.names.get(_tu_aid, _tu_name), _tu_body)
-                            await _update_progress(turn, thread_id, orch_name)
+                        if is_orch and outgoing and not action.mirror_sent:
+                            recipient, message = outgoing
+                            header = _shorten(f"📨 {orch_name} → {recipient}", _ACTION_LINE_MAX)
+                            text, entities = _expandable_message(header, message, markdown=False)
+                            if not action.primary_sent:
+                                await _primary_send(delivery, "text", _tg_send_safe,
+                                    primary_chat, text, thread_id, entities=entities,
+                                    important=True, disable_link_preview=True,
+                                )
+                                action.primary_sent = True
+                                await delivery.finish()
+                            await _mirror_notice(orch_name, primary_chat, thread_id, text, entities)
+                            action.mirror_sent = True
                         continue
                     elif t == "native_request":
                         try:
@@ -4713,25 +4810,27 @@ async def stream_logs(orch_name: str, thread_id: int):
                         # а не машинерия: она остаётся отдельным сообщением.
                         _action_id = turn.resolve(log["id"], log.get("tool_use_id") or "")
                         tool_id = log.get("tool_use_id")
-                        resolved = (turn.names.get(_action_id, "") if tool_id and
+                        action = turn.tools.get(_action_id)
+                        tool_name = action.name if action else ""
+                        resolved = (tool_name if tool_id and
                                     turn.by_tool_id.get(tool_id) == _action_id else "")
                         await reads.link_receipt(dest, log, resolved)
                         _attention_event = _notify_attention_from_tool_result(
                             c,
                             session_id,
                             str(log.get("tool_name") or ""),
-                            str(turn.names.get(_action_id) or ""),
+                            tool_name,
                         )
                         if _attention_event is not None:
                             attention_id = last_id
                             _notify_reason = str(
                                 _attention_event.get("reason") or ""
                             ).strip()
-                        if turn.names.get(_action_id) in ("Read", "read_file", "view_file") and (
+                        if tool_name in ("Read", "read_file", "view_file") and (
                             "'type': 'image'" in c or '"type": "image"' in c
                             or "'type':'image'" in c or '"type":"image"' in c
                         ):
-                            raw = turn.raw.get(_action_id, "")
+                            raw = action.body
                             try:
                                 _read_params = json.loads(raw) if raw else {}
                                 _img_path = (
@@ -4774,6 +4873,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 True,
                             )
                         if "turn ended" in c:
+                            attached_at = 0
                             delivery.ack_id = answer_id or attention_id or last_id
                             delivery.attention_id = attention_id
                             still_running = _any_running_in_scope(scope)
