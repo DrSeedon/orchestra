@@ -2080,6 +2080,13 @@ class BgJobManager:
                     await self._kill_runner_job(tracked_runner_id)
                 _unlink_run_files(process)
 
+    async def _owns_run_result(self, job_id, process):
+        # Check after exit: legacy recovery can signal the group while the old
+        # observer is alive. Only the reaper knows the fate of a run whose
+        # persisted handle lost its result files. Leave it active until then.
+        row = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id)
+        return self._row_process(row) == process
+
     async def _run_exec(self, job_id, command, message, target_name,
                         target_scope, timeout, host=None, success_file=None,
                         success_pattern="", cwd=None, agent_workload=False, progress=None):
@@ -2137,6 +2144,8 @@ class BgJobManager:
                 sampler, job_id, progress, out_path, host, cwd, agent_workload,
             )
             sampler = None
+            if not await self._owns_run_result(job_id, process):
+                return
             await self._finish_run(
                 job_id, proc.returncode, _read_run_tail(out_path), message,
                 target_name, target_scope, success_file, success_pattern,
@@ -2207,6 +2216,8 @@ class BgJobManager:
                 sampler, job_id, progress, out_path, host, cwd, agent_workload,
             )
             sampler = None
+            if not await self._owns_run_result(job_id, process):
+                return
             exit_code = _read_run_rc(rc_path)
             output = _read_run_tail(out_path)
             if exit_code is None:
