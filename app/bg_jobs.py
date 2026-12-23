@@ -28,7 +28,7 @@ from app.db import (
     bg_reset_wake_triggering, bg_record_process, bg_record_progress,
     is_sqlite_lock_error,
 )
-from app import bg_progress
+from app import bg_progress, bg_watchdog
 from app.pidfd_exec import pidfd_send_group
 from app.runner_client import (
     RunnerClient,
@@ -55,7 +55,7 @@ _CRON_COMMAND_MAX_TIMEOUT_SECONDS = 3600
 _NO_EXPIRY_TYPES = frozenset({"file", "command", "ssh", "cron", "cron_command"})
 # A plain cron only sends the agent a recurring message and never completes, so it is a
 # reminder, not a pending result: it must not hold the agent in `waiting` (V-952).
-_RECURRING_REMINDER_TYPES = frozenset({"cron"})
+_RECURRING_REMINDER_TYPES = frozenset({bg_watchdog.REMINDER})
 
 
 def jobs_holding_waiting(session_id: str) -> list[dict]:
@@ -584,7 +584,11 @@ class BgJobManager:
         self._runner_socket_path: str | Path | None = socket_path
         self._runner_client_is_shared: bool = False
         self._session_manager = None
+        # A cancellation invalidates any in-flight watchdog snapshot. A single
+        # token covers bulk cancellation even when the displayed job list is capped.
+        self._cancel_epoch = object()
         self._shutting_down = False
+        self.watchdog = bg_watchdog.BackgroundWatchdog(self)
 
     def set_session_manager(self, mgr) -> None:
         self._session_manager = mgr
@@ -672,7 +676,7 @@ class BgJobManager:
                      created_by: str, timeout_seconds: int = DEFAULT_TIMEOUT,
                      replace_key: str = "", creator_session_id: str = "") -> dict:
         # The progress record is written only by the platform sampler, never by a caller.
-        config = {key: value for key, value in config.items() if key not in {"_progress", "_creator_session_id"}}
+        config = {key: value for key, value in config.items() if key not in {"_progress", "_creator_session_id", "_wake_started"}}
         from app.antigravity_acp import is_consumer_model
         target = get_session(target_session_id)
         if target and is_consumer_model(target.get("model")):
@@ -745,6 +749,8 @@ class BgJobManager:
         }
         if replace_key:
             replaced_ids = bg_replace_job(job, replace_key)
+            if replaced_ids:
+                self._cancel_epoch = object()
             for replaced_id in replaced_ids:
                 previous = self._tasks.pop(replaced_id, None)
                 if previous and not previous.done():
@@ -870,6 +876,7 @@ class BgJobManager:
         ok = bg_cancel_job(job_id)
         if not ok:
             return {"error": "job not found or not active"}
+        self._cancel_epoch = object()
         task = self._tasks.pop(job_id, None)
         if task and not task.done():
             task.cancel()
@@ -891,7 +898,7 @@ class BgJobManager:
                 job_id, row.get("message") or "Background run", row.get("target_name") or "?",
                 row.get("target_scope") or "",
                 reason="Отменён вызывающим агентом; повторный запуск не выполнялся.",
-                output=row.get("last_output") or "",
+                output=row.get("last_output") or "", cancelled=True,
             )
         return {"ok": True}
 
@@ -899,6 +906,8 @@ class BgJobManager:
         active = bg_get_jobs(session_id=session_id, active_only=True)
         job_ids = [j["id"] for j in active]
         cancelled_count = bg_cancel_by_session(session_id)
+        if cancelled_count:
+            self._cancel_epoch = object()
         for jid in job_ids:
             task = self._tasks.pop(jid, None)
             if task and not task.done():
@@ -925,11 +934,55 @@ class BgJobManager:
         if cancelled_count:
             logger.info(f"bg_jobs: cancelled {cancelled_count} jobs for session {session_id}")
 
+    def _run_owned(self, job_id):
+        task = self._tasks.get(job_id)
+        proc = self._procs.get(job_id)
+        return ((task is not None and not task.done())
+                or (proc is not None and proc.returncode is None)
+                or job_id in self._runner_jobs)
+
+    async def _recover_missing_run(self, job_id):
+        # The worker thread may return an active row after cancellation has
+        # already committed. Check on the loop, without yielding before adoption.
+        epoch = self._cancel_epoch
+        row = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id)
+        if (epoch is not self._cancel_epoch or not row or row["status"] != "active"
+                or self._shutting_down or self._run_owned(job_id)):
+            return
+        config = json.loads(row["config"])
+        process = self._row_process(row) or {}
+        if not process and (runner_bg_run_enabled() or config.get("workflow_run_id")):
+            # Spawn may have succeeded before bg_record_process. Observe the
+            # deterministic runner handle, never submit the command again.
+            out, rc = _run_files(job_id)
+            process = {"executor": "runner", "runner_job_id": _runner_job_id(job_id),
+                       "out": str(out), "rc": str(rc)}
+            config["_process"] = process
+        if process.get("rc") and process.get("out"):
+            remaining = (datetime.fromisoformat(row["expires_at"]) - datetime.now(timezone.utc)).total_seconds()
+            self._start_task(job_id, "run", config, row["message"], row["target_session_id"],
+                             row["target_name"], row["target_scope"], max(0, remaining))
+            return
+        if _is_runner_process(process) or await asyncio.to_thread(_run_leader_alive, process):
+            return
+        if epoch is not self._cancel_epoch or self._shutting_down or self._run_owned(job_id):
+            return
+        reason = "The run watcher stopped without a result. The command was not restarted."
+        await self._interrupt_run_notify(
+            job_id, row["message"], row["target_name"], row["target_scope"], reason=reason,
+            lost_watcher=True,
+        )
+
     async def recover_active_jobs(self) -> None:
         """Recover and re-adopt active background jobs after restart."""
         await self.restore_from_db()
 
     async def restore_from_db(self) -> None:
+        self._shutting_down = False
+        previous_waits = getattr(self._session_manager, "_waiting_before_restart", ())
+        await _run_db_with_lock_retry(bg_watchdog.recover_notifications, previous_waits)
+        if previous_waits:
+            self._session_manager._waiting_before_restart = set()
         legacy_idle = bg_cancel_removed_idle()
         if legacy_idle:
             logger.info("bg_jobs: cancelled %s legacy idle watches (type removed)", legacy_idle)
@@ -942,7 +995,7 @@ class BgJobManager:
                 "bg_jobs: reset %s interrupted wake jobs",
                 len(wake_reset_ids),
             )
-        expired_ids = bg_expire_overdue()
+        expired_ids = await _run_db_with_lock_retry(bg_expire_overdue)
         for jid in expired_ids:
             task = self._tasks.pop(jid, None)
             if task and not task.done():
@@ -965,7 +1018,7 @@ class BgJobManager:
                 )
                 await self._expire_notify(
                     jid, row["message"], row["target_name"], row["target_scope"],
-                    timeout, row.get("last_output") or "",
+                    timeout, row.get("last_output") or "", already_expired=True,
                 )
         reset_ids = bg_reset_stale_triggering()
         if reset_ids:
@@ -1060,6 +1113,7 @@ class BgJobManager:
 
     async def shutdown(self) -> None:
         self._shutting_down = True
+        await self.watchdog.stop()
         for jid, task in list(self._tasks.items()):
             task.cancel()
         for jid, proc in list(self._procs.items()):
@@ -1138,7 +1192,7 @@ class BgJobManager:
 
     async def _notify_job_target(
         self, job_id: str, outcome: str, body: str,
-        target_name: str, target_scope: str,
+        target_name: str, target_scope: str, *, output: str = "",
     ) -> str | None:
         try:
             session, failure = await self._load_job_target(job_id, target_name)
@@ -1146,6 +1200,8 @@ class BgJobManager:
                 raise RuntimeError(failure or "target session not found")
             self._restore_report_provenance(session)
             injected = self._terminal_message(job_id, outcome, body)
+            if outcome == "completed":
+                await _run_db_with_lock_retry(bg_watchdog.begin_dispatch, job_id, output, job_id=job_id)
             await self._session_manager.send(
                 session.id,
                 injected,
@@ -1154,9 +1210,18 @@ class BgJobManager:
                 message_kind="background_task",
             )
             return None
-        except Exception as error:
+        except (Exception, asyncio.CancelledError) as error:
+            if isinstance(error, asyncio.CancelledError) and outcome == "completed":
+                # Startup owns a still-triggering completion.
+                raise
+            label = {"timed_out": "timed out", "interrupted": "was interrupted"}.get(outcome, outcome)
+            await bg_watchdog.report_job(
+                job_id, f"The job {label}, but the session could not be notified ({type(error).__name__}).",
+            )
+            if isinstance(error, asyncio.CancelledError):
+                raise
             reason = f"{type(error).__name__}: {error}"
-            logger.error("bg_job %s: %s notification failed: %s", job_id, outcome, reason)
+            logger.error("bg_job %s: %s notification failed (%s)", job_id, outcome, type(error).__name__)
             await self._report_undelivered_job(
                 job_id, target_name, target_scope, reason,
             )
@@ -1192,21 +1257,23 @@ class BgJobManager:
         if output:
             body += f"\n\nOutput (last 3000 chars):\n{output[-3000:]}"
         failure = await self._notify_job_target(
-            job_id, "completed", body, target_name, target_scope,
+            job_id, "completed", body, target_name, target_scope, output=output,
         )
         if failure is None:
             await _run_db_with_lock_retry(bg_finish_trigger, job_id, output, job_id=job_id)
             logger.info(f"bg_job {job_id}: triggered → {target_name}")
         else:
-            await _run_db_with_lock_retry(bg_fail_job, job_id, failure, job_id=job_id)
+            await _run_db_with_lock_retry(bg_fail_job, job_id, failure, True, job_id=job_id)
 
     async def _expire_settle(self, job_id: str) -> None:
-        await _run_db_with_lock_retry(bg_expire_job, job_id, job_id=job_id)
+        if not await _run_db_with_lock_retry(bg_expire_job, job_id, job_id=job_id):
+            return
         self._procs.pop(job_id, None)
         await self._job_ended(job_id, "expired")
 
     async def _fail_settle(self, job_id: str, error: str) -> None:
-        await _run_db_with_lock_retry(bg_fail_job_if_active, job_id, error, job_id=job_id)
+        if not await _run_db_with_lock_retry(bg_fail_job_if_active, job_id, error, job_id=job_id):
+            return
         await self._job_ended(job_id, "failed", error)
 
     async def _job_ended(self, job_id: str, outcome: str, detail: str = "") -> None:
@@ -1253,11 +1320,14 @@ class BgJobManager:
                            job_id, type(error).__name__, error)
 
     async def _expire_notify(self, job_id, message, target_name, target_scope,
-                             timeout, output=""):
+                             timeout, output="", *, already_expired=False):
         """Timeout for a `run` job: NOTIFY the worker instead of expiring silently.
         Without this, a hung process leaves the worker waiting forever."""
+        if not already_expired and not await _run_db_with_lock_retry(
+            bg_expire_job, job_id, job_id=job_id,
+        ):
+            return
         await self._finish_workflow(job_id, "failed")
-        await _run_db_with_lock_retry(bg_expire_job, job_id, job_id=job_id)
         self._procs.pop(job_id, None)
         dur = f"{round(timeout / 60, 1)} min" if timeout >= 60 else f"{int(timeout)}s"
         err = (f"{message}\n[TIMEOUT] killed after {dur} — no completion. "
@@ -1275,8 +1345,9 @@ class BgJobManager:
     async def _fail_notify(self, job_id, message, target_name, target_scope,
                            error, output=""):
         """Persist a failed run and wake the waiting agent with an explicit failure."""
+        if not await _run_db_with_lock_retry(bg_fail_job, job_id, error, job_id=job_id):
+            return
         await self._finish_workflow(job_id, "failed")
-        await _run_db_with_lock_retry(bg_fail_job, job_id, error, job_id=job_id)
         body = f"[Background job FAILED] {message}\n{error}"
         if output:
             body += f"\n\nOutput (last 3000 chars):\n{output[-3000:]}"
@@ -1289,10 +1360,13 @@ class BgJobManager:
     async def _interrupt_run_notify(
         self, job_id, message, target_name, target_scope,
         reason="Прерван рестартом сервиса, повторный запуск не выполнялся.",
-        output="",
+        output="", *, cancelled=False, lost_watcher=False,
     ):
+        if not cancelled and not await _run_db_with_lock_retry(
+            bg_fail_job_if_active, job_id, reason, job_id=job_id,
+        ):
+            return
         await self._finish_workflow(job_id, "failed")
-        await _run_db_with_lock_retry(bg_fail_job, job_id, reason, job_id=job_id)
         body = f"[Background job INTERRUPTED] {message}\n{reason}"
         if output:
             body += f"\n\nPartial output (last 3000 chars):\n{output[-3000:]}"
@@ -1300,6 +1374,8 @@ class BgJobManager:
             job_id, "interrupted", body, target_name, target_scope,
         )
         if failure is None:
+            if lost_watcher:
+                await bg_watchdog.report_job(job_id, reason)
             logger.warning(
                 "bg_job %s: interrupted → notified %s",
                 job_id, target_name,

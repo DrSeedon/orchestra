@@ -76,6 +76,46 @@ class CacheBustDetector:
     def __init__(self):
         self._previous: tuple[str, str, float, int] | None = None
 
+    @staticmethod
+    def request_counts(runtime: str, meta: dict) -> tuple[int, int | None]:
+        """Only compare reported samples that can describe one prompt."""
+        usage = meta.get("normalized_usage")
+        if (meta.get("ok", True) is not True or not isinstance(usage, dict)
+                or usage.get("accuracy") != "reported"):
+            return 0, None
+        raw_input = meta.get("input_tokens")
+        prompt = usage.get("prompt_total", raw_input)
+        cached = usage.get("cache_read", meta.get("cache_read"))
+        if type(prompt) is not int or prompt <= 0 or type(cached) is not int or cached < 0:
+            return 0, None
+        if cached > prompt and ("prompt_total" in usage or runtime in {"hub", "codex"}):
+            return 0, None
+
+        context = meta.get("context_tokens") if meta.get("context_known") is True else None
+        if runtime == "codex":
+            # Last-call counters come from the same notification as the context.
+            last = meta.get("last_call_cache_read")
+            if (type(context) is not int or type(last) is not int or not 0 <= last <= context
+                    or last > cached or context - last > prompt - cached):
+                return 0, None
+            return context, last
+        calls = meta.get("model_calls", usage.get("model_calls"))
+        if calls is not None and (type(calls) is not int or calls != 1):
+            return 0, None
+        if calls is None and runtime in {"hub", "harness", "opencode"}:
+            # Hub num_turns is always 1. Its root turn may include many requests
+            # or retries. Only accept totals matching the final context exactly,
+            # allowing a Hub snapshot that also includes the generated tokens.
+            output = usage.get("output")
+            includes_output = (runtime == "hub" and type(output) is int
+                               and output >= 0 and context == prompt + output)
+            if type(context) is not int or (context != prompt and not includes_output):
+                return 0, None
+        # Preserve the input threshold for runtimes that bill fresh input separately.
+        if type(raw_input) is not int or raw_input < 0:
+            return 0, None
+        return raw_input, cached
+
     def observe(self, *, runtime: str, model: str, start: float, end: float,
                 input_tokens: int, cache_read: int | None, ttl: float,
                 prefix_changes=()) -> dict | None:

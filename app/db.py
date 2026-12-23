@@ -3047,20 +3047,23 @@ def bg_finish_trigger(job_id: str, last_output: str = "") -> None:
         )
 
 
-def bg_fail_job(job_id: str, error: str) -> None:
+def bg_fail_job(job_id: str, error: str, claimed: bool = False) -> bool:
+    # Only the completion owner may fail a claimed run. Timer batches also
+    # settle their own claims here when a wake fails.
     with _conn() as c:
-        c.execute(
-            "UPDATE bg_jobs SET status='failed', error=? WHERE id=? AND status IN ('active','triggering')",
-            (error[:1000], job_id),
-        )
+        return c.execute(
+            """UPDATE bg_jobs SET status='failed', error=? WHERE id=?
+               AND (status='active' OR (status='triggering' AND (type!='run' OR ?)))""",
+            (error[:1000], job_id, claimed),
+        ).rowcount > 0
 
 
-def bg_fail_job_if_active(job_id: str, error: str) -> None:
+def bg_fail_job_if_active(job_id: str, error: str) -> bool:
     with _conn() as c:
-        c.execute(
+        return c.execute(
             "UPDATE bg_jobs SET status='failed', error=? WHERE id=? AND status='active'",
             (error[:1000], job_id),
-        )
+        ).rowcount > 0
 
 
 def bg_cancel_job(job_id: str) -> bool:
@@ -3165,20 +3168,12 @@ def bg_get_active_all() -> list[dict]:
 
 
 def bg_expire_overdue() -> list[str]:
-    now = datetime.now(timezone.utc).isoformat()
+    # Triggering rows belong to interrupted-delivery recovery, never expiry.
     with _conn() as c:
-        rows = c.execute(
-            "SELECT id FROM bg_jobs WHERE status='active' AND expires_at < ?", (now,)
-        ).fetchall()
-        ids = [r["id"] for r in rows]
-        if ids:
-            placeholders = ",".join("?" * len(ids))
-            c.execute(f"UPDATE bg_jobs SET status='expired' WHERE id IN ({placeholders})", ids)
-        stale = c.execute(
-            "SELECT id FROM bg_jobs WHERE status='triggering' AND triggered_at < ?",
-            ((datetime.now(timezone.utc).replace(second=0, microsecond=0)).isoformat(),),
-        ).fetchall()
-        return ids + [r["id"] for r in stale]
+        return [r["id"] for r in c.execute(
+            "UPDATE bg_jobs SET status='expired' WHERE status='active' AND expires_at < ? RETURNING id",
+            (datetime.now(timezone.utc).isoformat(),),
+        )]
 
 
 def bg_reset_stale_triggering() -> list[str]:

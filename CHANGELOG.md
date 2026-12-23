@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Prompt-cache warnings compare compatible requests and stay out of chat.
+- **Fixed** Unexpected turn failures show a reason when the runtime ends without an explanation.
+- **Fixed** Background jobs recover orphaned waits and prevent duplicate completion notices across restarts.
+
 - **Fixed** A message arriving mid-reply no longer splits a streamed chat badge
   into two timestamped fragments. Inline code stays visible as the reply fills in
   (V-1819).

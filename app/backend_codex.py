@@ -800,6 +800,7 @@ class CodexBackend(JsonRpcStdioTransport):
         self._new_usage_thread = not self._thread_id
         self._thread_usage_total: dict[str, int] | None = None
         self._last_call_usage: dict[str, int] | None = None
+        self._last_call_cache: tuple[str, int] | None = None
         self._model_context_window = CODEX_CONTEXT_LIMITS.get(model, 258400)
         self._compact_future: asyncio.Future | None = None
         self._compact_operation: _CompactOperation | None = None
@@ -2677,8 +2678,14 @@ class CodexBackend(JsonRpcStdioTransport):
         total = usage.get("total")
         last = usage.get("last") or {}
         self._record_total(total)
+        # A partial update invalidates the diagnostic, even if the context
+        # display can retain its previous snapshot. Missing cache is not zero.
+        self._last_call_cache = None
         if isinstance(last, dict) and self._optional_nonnegative_int(last.get("inputTokens")) is not None:
-            self._last_call_usage = self._usage_breakdown(last)
+            cached = self._optional_nonnegative_int(last.get("cachedInputTokens"))
+            self._last_call_usage = self._usage_breakdown({**last, "cachedInputTokens": cached})
+            if turn_id and cached is not None and cached <= last["inputTokens"]:
+                self._last_call_cache = (turn_id, cached)
         window = usage.get("modelContextWindow")
         if isinstance(window, int) and window > 0:
             self._model_context_window = window
@@ -3507,6 +3514,9 @@ class CodexBackend(JsonRpcStdioTransport):
             "errors": [model_error] if model_error else [],
         }
         events = []
+        if self._last_call_cache and self._last_call_cache[0] == turn_id:
+            metadata["last_call_cache_read"] = self._last_call_cache[1]
+        self._last_call_cache = None
         if deferred_control:
             metadata["deferred_control"] = deferred_control
             if status != "interrupted":
@@ -3802,6 +3812,7 @@ class CodexBackend(JsonRpcStdioTransport):
         self._new_usage_thread = False
         self._thread_usage_total = None
         self._last_call_usage = None
+        self._last_call_cache = None
 
     def _fresh_rollout_totals(self) -> dict[str, int] | None:
         before = self._rollout_before_turn or {}

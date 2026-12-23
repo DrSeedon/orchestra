@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -27,6 +28,9 @@ logger = logging.getLogger("app.session")
 
 PRICE_MAY_BE_UNDERSTATED_MARKER = "[price_may_be_understated]"
 REQUEST_TOO_LARGE = "request_too_large"
+_RUNTIME_ERROR_CODES = frozenset({
+    "error", "protocol", "protocol_error", "rate_limit", "reader_failure", "server_error",
+})
 STEER_RECOVERY_RETRY_DELAYS = (1.0, 5.0, 30.0)
 # One-second checks for a deferred mailbox batch, beyond the 660 s compact budget.
 MAILBOX_DEFER_POLLS = 900
@@ -465,6 +469,7 @@ class TurnManager:
         self._turn_mailbox_lock = asyncio.Lock()
         self._job_inputs: tuple[MessageProvenance, ...] = ()
         self._job_failure_handled = False
+        self._reported_runtime_errors: set[str] = set()
         # A persistent stream can span all five retries in one turn generation.
         # Zero means no continuation is waiting for submission.
         self.pending_native_segment = 0
@@ -493,9 +498,22 @@ class TurnManager:
         записывается и доставляется durable (`turn_signals`), новый ход его не стирает."""
         self._job_inputs = ()
         self._job_failure_handled = False
+        self._reported_runtime_errors.clear()
         self.pending_native_segment = 0
         self.s._turn_gen += 1
         self.s._turn_finished_event.clear()
+
+    def new_runtime_errors(self, errors: Iterable[str]) -> list[str]:
+        """Return descriptions that have not already appeared in this turn's chat."""
+        descriptions = []
+        for error in errors:
+            detail = str(error).strip()
+            if (not detail or detail.lower() in _RUNTIME_ERROR_CODES
+                    or detail.startswith("[ede_diagnostic]") or detail in self._reported_runtime_errors):
+                continue
+            self._reported_runtime_errors.add(detail)
+            descriptions.append(detail)
+        return descriptions
 
     @property
     def has_job_input(self) -> bool:
@@ -782,18 +800,15 @@ class TurnManager:
 
         s = self.s
         meta = event.metadata
-        normalized = meta.get("normalized_usage") or {}
-        cached = normalized.get("cache_read", meta.get("cache_read"))
-        input_tokens = meta.get("input_tokens")
+        input_tokens, cached = self._cache_bust.request_counts(s.backend_type, meta)
         end = time.monotonic()
         result = self._cache_bust.observe(
             runtime=s.backend_type,
             model=s.model,
             start=s._turn_start or end,
             end=end,
-            input_tokens=input_tokens if type(input_tokens) is int else 0,
-            cache_read=(cached if type(cached) is int and normalized.get("accuracy") == "reported"
-                        else None),
+            input_tokens=input_tokens,
+            cache_read=cached,
             ttl=ANTIGRAVITY_CACHE_TTL_SEC if s.backend_type == "antigravity" else 300,
             prefix_changes=meta.get("prefix_cache_changes") or (),
         )
@@ -1031,18 +1046,30 @@ class TurnManager:
                 ),
             )
 
+        model_error = str(meta.get("model_error") or "")
+        failure_detail = ""
         if not ok and not will_auto_continue and not request_too_large:
-            # CLI injects [ede_diagnostic] telemetry on interrupt — cosmetic noise, not real errors
-            errors = [e for e in (meta.get("errors") or []) if not str(e).startswith("[ede_diagnostic]")]
-            if sr == "interrupted":
+            if sr in ("interrupt", "interrupted", "cancelled", "canceled"):
                 s._log("status", f"turn interrupted ({sr})")
-            elif errors and not (
-                subscription_limited
-                and all(str(error).lower() == "rate_limit" for error in errors)
-            ):
-                s._log("error", f"turn FAILED: {'; '.join(str(e) for e in errors)}")
+            elif (sr in ("protocol", "protocol_error", "reader_failure")
+                  or model_error in ("protocol", "protocol_error", "reader_failure")
+                  or meta.get("reader_failure")):
+                failure_detail = "the runtime could not read or interpret its event stream."
+            elif isinstance(sr, str) and (sr == "process_exit" or sr.startswith("process_exit_")):
+                failure_detail = "the runtime process exited before completing the turn."
+            elif errors := self.new_runtime_errors(meta.get("errors") or ()):
+                s._log("error", f"turn FAILED: {'; '.join(errors)}")
+                s._turn_error_gen = s._turn_gen
             elif not subscription_limited:
-                s._log("status", f"turn interrupted ({sr})")
+                failure_detail = {
+                    "server_error": "the model service reported a server error.",
+                    "rate_limit": "the model service reached a rate limit.",
+                    "provider_error": "the model provider reported an error.",
+                    "hub_error": "the remote runtime failed.",
+                }.get(model_error or sr, "the runtime reported failure without an explanation.")
+        fallback_reported = bool(
+            failure_detail and s._log_unexpected_turn_end(failure_detail, event_id=event_id)
+        )
 
         if can_continue:
             from app.restart_drain import is_draining, park_execution
@@ -1091,7 +1118,6 @@ class TurnManager:
             s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
         ))
         server_error_retry = None
-        model_error = str(meta.get("model_error") or "")
         job_failure = not ok and self._handle_job_failure(sr, model_error)
         if (not ok and not job_failure and not request_too_large
                 and model_error == "server_error" and not subscription_limited):
@@ -1106,7 +1132,7 @@ class TurnManager:
                 )
             else:
                 s._log(
-                    "error",
+                    "status" if fallback_reported else "error",
                     f"server_error — gave up after {s.SERVER_ERROR_MAX_RETRIES} retries",
                 )
 

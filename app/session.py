@@ -780,6 +780,8 @@ class AgentSession:
     )
     # Пара поколений хода: устаревший ретрай/автопродолжение сверяет обе и не стреляет.
     _turn_gen: int = field(default=0, repr=False)
+    _turn_error_gen: int = field(default=-1, repr=False)
+    _stopping: bool = field(default=False, repr=False)
     # (task, turn generation) of the last per-turn listener that finished; lets its
     # done-callback tell "superseded by a newer turn" from a genuine death (V-882).
     _ended_listener: Optional[tuple] = field(default=None, repr=False)
@@ -3642,13 +3644,26 @@ class AgentSession:
         )
         self._persist()
 
-    def _finish_failed_running_turn(self, reason: str) -> None:
+    def _log_unexpected_turn_end(self, reason: str, *, event_id: str = "") -> bool:
+        """Publish a locally authored fallback once, when the turn had no useful error."""
+        if self._stopping or self._manually_interrupted or self._turn_error_gen == self._turn_gen:
+            return False
+        self._turn_error_gen = self._turn_gen
+        message = f"Turn failed: {reason}"
+        logger.error("[%s] %s", self.name, message)
+        self._log("error", message, event_id=f"{event_id}:failure" if event_id else "")
+        return True
+
+    def _finish_failed_running_turn(self, reason: str, *, listener_failure: bool = False) -> None:
         """Never leave RUNNING behind when the backend lost its turn."""
         if self.status != AgentStatus.RUNNING:
             return
         self._turn_start = 0
         self.status = AgentStatus.IDLE
-        self._log("error", reason)
+        if listener_failure:
+            self._log_unexpected_turn_end(reason)
+        else:
+            self._log("error", reason)
         self._persist()
         self._turns.publish_turn_finished()
         self._turns.report_abnormal_end(reason)
@@ -3712,8 +3727,8 @@ class AgentSession:
                     consecutive_failures = 0
                 # Persistent streams may return without error when the upstream closes.
                 # During shutdown/restart this is normal — don't spam the user
-                if self.status == AgentStatus.IDLE:
-                    logger.info(f"[{self.name}] listener stream ended (agent idle/stopped — normal on restart)")
+                if self.status == AgentStatus.IDLE or getattr(self, "_stopping", False):
+                    logger.info("[%s] listener stream ended, status=%s", self.name, self.status)
                     return
                 backend = self._backend
                 if (
@@ -3722,29 +3737,34 @@ class AgentSession:
                     and not getattr(backend, "active_turn_id", None)
                 ):
                     self._finish_failed_running_turn(
-                        "listener ended while Codex had no active turn"
+                        "the runtime event stream closed and Codex had no active turn.",
+                        listener_failure=True,
                     )
                     return
                 consecutive_failures += 1
-                logger.warning(f"[{self.name}] events() exhausted normally (attempt {consecutive_failures}/{self.MAX_CONSECUTIVE_FAILURES})")
-                self._log("status", f"listener stream ended unexpectedly (attempt {consecutive_failures})")
+                logger.debug("[%s] listener stream closed (attempt %d)", self.name, consecutive_failures)
             except asyncio.CancelledError:
                 logger.info(f"[{self.name}] persistent event loop cancelled")
                 return
-            except Exception as e:
+            except Exception as error:
                 consecutive_failures += 1
-                import traceback
-                tb = traceback.format_exc()
-                logger.error(f"[{self.name}] persistent event loop died: {e}\n{tb}")
-                self._log("error", f"listener died (attempt {consecutive_failures}): {e}")
+                logger.debug("[%s] listener read failed (%s, attempt %d)",
+                             self.name, type(error).__name__, consecutive_failures)
 
+            if getattr(self, "_stopping", False):
+                return
             if consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES:
-                logger.error(f"[{self.name}] reconnect limit reached ({consecutive_failures} consecutive failures), giving up")
-                self._log("error", f"backend unstable: {consecutive_failures} consecutive failures, giving up")
-                self._turn_start = 0
-                await self._disconnect_backend()
+                generation = self._turn_gen
+                try:
+                    await self._disconnect_backend()
+                except Exception as error:
+                    logger.debug("[%s] failed listener disconnect (%s)", self.name, type(error).__name__)
+                if self._turn_gen != generation:
+                    consecutive_failures = 0
+                    continue
                 self._finish_failed_running_turn(
-                    "backend unstable after repeated listener failures"
+                    "the runtime event stream kept closing or failing after reconnect attempts.",
+                    listener_failure=True,
                 )
                 return
 
@@ -3752,6 +3772,7 @@ class AgentSession:
                 if self._backend is None:
                     return
                 generation = (self._turn_gen, self._turn_start_cancel_gen)
+                failure_reason = "the runtime event stream stopped and could not reconnect."
                 # The delayed continuation can submit while reconnect awaits
                 # the transport. It already owns the next prompt in that case.
                 pending_segment = getattr(getattr(self, "_turns", None), "pending_native_segment", 0)
@@ -3767,11 +3788,13 @@ class AgentSession:
                     and not getattr(backend, "active_turn_id", None)
                 ):
                     self._finish_failed_running_turn(
-                        "listener recovered without an active Codex turn"
+                        "the runtime reconnected without an active Codex turn.",
+                        listener_failure=True,
                     )
                     return
                 if (self.status == AgentStatus.RUNNING and not pending_segment
                         and not getattr(getattr(self, "_turns", None), "pending_native_segment", 0)):
+                    failure_reason = "the runtime reconnected but could not resume the turn."
                     await self.send(
                         "[system] " + platform_interruption_notice("backend disconnect", self.task_id),
                         provenance=MessageProvenance(
@@ -3780,15 +3803,12 @@ class AgentSession:
                         retry_generation=generation,
                     )
                 continue
-            except Exception as re_err:
-                logger.error(f"[{self.name}] listener reconnect failed: {err_text(re_err)}")
-                self._log("error", f"listener reconnect failed: {err_text(re_err)}")
+            except Exception as error:
+                logger.debug("[%s] listener reconnect failed (%s)", self.name, type(error).__name__)
                 if generation != (self._turn_gen, self._turn_start_cancel_gen):
                     continue
                 self._backend = None
-                self._finish_failed_running_turn(
-                    f"listener reconnect failed: {err_text(re_err)}"
-                )
+                self._finish_failed_running_turn(failure_reason, listener_failure=True)
                 return
 
     async def _turn_event_loop(self) -> None:
@@ -3796,6 +3816,7 @@ class AgentSession:
         backend = self._backend
         cancelled = False
         continuing = False
+        stream_failed = False
         my_gen = self._turn_gen
         log_generation = self._log_write_generation
         runner_commit_ok = True
@@ -3956,19 +3977,20 @@ class AgentSession:
         except asyncio.CancelledError:
             cancelled = True
             return
-        except Exception as e:
-            err_detail = f"{type(e).__name__}: {e}" if str(e) else repr(e)
-            logger.error(
-                f"[{self.name}] {self.backend_type} turn error: {err_detail}",
-                exc_info=True,
-            )
-            self._log("error", f"{self.backend_type} turn error: {err_detail}")
+        except Exception as error:
+            stream_failed = True
+            logger.debug("[%s] runtime event listener failed (%s)", self.name, type(error).__name__)
         finally:
             for warning_timer in warning_timers:
                 warning_timer.cancel()
             close = getattr(iterator, "aclose", None)
             if close is not None:
-                await close()
+                try:
+                    await close()
+                except Exception as error:
+                    stream_failed = True
+                    logger.debug("[%s] runtime event listener could not close (%s)",
+                                 self.name, type(error).__name__)
             self._ended_listener = (asyncio.current_task(), my_gen)
             # Abrupt web shutdown can cancel the listener before detach(). A live
             # runner turn still owns RUNNING and its attachment until adoption.
@@ -3979,22 +4001,27 @@ class AgentSession:
             )
             if preserve_turn:
                 self._detached_listener = asyncio.current_task()
-            elif self.status == AgentStatus.RUNNING and self._turn_gen == my_gen:
+            elif not self._stopping and self.status == AgentStatus.RUNNING and self._turn_gen == my_gen:
+                failure_reason = (
+                    "the runtime event stream failed before reporting completion."
+                    if stream_failed else
+                    "the runtime event stream closed before reporting completion."
+                )
                 # A mailbox/steer continuation can already own RUNNING for the next turn.
                 if continuing and not cancelled and not self._manually_interrupted:
                     self.status = AgentStatus.IDLE
                     self._persist()
                 elif (
-                    self.backend_type == "codex"
+                    not cancelled and self.backend_type == "codex"
                     and hasattr(backend, "active_turn_id")
                     and not getattr(backend, "active_turn_id", None)
                 ):
-                    self._finish_failed_running_turn(
-                        "Codex listener ended without an active turn"
-                    )
+                    self._finish_failed_running_turn(failure_reason, listener_failure=True)
                 else:
                     self.status = AgentStatus.IDLE
                     self._persist()
+                    if not cancelled:
+                        self._log_unexpected_turn_end(failure_reason)
                     if (not cancelled and self._turn_gen == my_gen
                             and self._backend is backend and self._has_stale_codex_turn()):
                         await self._discard_stale_codex_backend()
@@ -4005,8 +4032,10 @@ class AgentSession:
                             self._spawn_bg(self._flush_pending())
                         else:
                             self._hibernate.schedule()
+            elif stream_failed and not self._stopping and not self._manually_interrupted and self._turn_gen == my_gen:
+                logger.warning("[%s] runtime event listener failed after the turn settled", self.name)
             reattached_ref = getattr(self, "_reattached_turn_ref", "")
-            if not cancelled and not preserve_turn and reattached_ref and self._turn_gen == my_gen:
+            if not cancelled and not preserve_turn and not self._stopping and reattached_ref and self._turn_gen == my_gen:
                 self._reattached_turn_ref = ""
                 try:
                     from app.db import runtime_attachment_delete, runtime_attachment_get
@@ -4016,7 +4045,7 @@ class AgentSession:
                         runtime_attachment_delete(self.id, turn_ref=reattached_ref)
                 except Exception as exc:
                     logger.warning("[%s] reattached turn attachment cleanup failed: %s", self.name, exc)
-            if not self._compacting and not preserve_turn and not (
+            if not self._compacting and not preserve_turn and not self._stopping and not (
                 self.backend_type == "codex" and self._overflow_compact_scheduled
             ):
                 self._wake_durable_message_deliveries()
@@ -4493,8 +4522,10 @@ class AgentSession:
                     self._spawn_bg(self._rate_limit_retry(delay, self._turn_gen))
                 else:
                     self._log("error", f"rate limit — gave up after {self.RATE_LIMIT_MAX_RETRIES} retries")
-            else:
+                self._turn_error_gen = self._turn_gen
+            elif self._turns.new_runtime_errors((event.content,)):
                 self._log("error", event.content)
+                self._turn_error_gen = self._turn_gen
         elif event.type == "subagent_start":
             self._log("subagent_start", event.content)
             self._persist_subagent(event.metadata)
@@ -4822,19 +4853,13 @@ class AgentSession:
             self._lifecycle_lock.release()
 
     def _on_task_done(self, task: asyncio.Task) -> None:
-        if task is not self._listen_task:
-            return
         try:
             exc = task.exception()
         except asyncio.CancelledError:
             return
-        if exc:
-            import traceback
-            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            logger.error(f"[{self.name}] listen task died with exception: {exc}\n{tb}")
-            self._log("error", f"listen task died: {exc}")
-            self._finish_failed_running_turn(f"listen task exception: {exc}")
-        elif (
+        if task is not self._listen_task:
+            return
+        if (
             self.status == AgentStatus.RUNNING
             and (ended := getattr(self, "_ended_listener", None)) is not None
             and ended[0] is task
@@ -4847,11 +4872,21 @@ class AgentSession:
         elif (
             getattr(self, "_detached_listener", None) is task
             or bool(getattr(self._backend, "_detached", False))
+            or getattr(self, "_stopping", False)
         ):
-            logger.debug(f"[{self.name}] detached listener finished cleanly for web restart")
+            logger.debug("[%s] listener finished during shutdown or detach", self.name)
         elif self.status != AgentStatus.RUNNING:
             # Штатный конец потока после turn_end или подавленная отмена (V-648: 474 из 475 за неделю).
-            logger.debug(f"[{self.name}] listen task finished, status={self.status}")
+            if exc:
+                logger.warning("[%s] runtime listener failed after the turn settled (%s)",
+                               self.name, type(exc).__name__)
+            else:
+                logger.debug(f"[{self.name}] listen task finished, status={self.status}")
+        elif exc:
+            self._finish_failed_running_turn(
+                "the runtime listener failed before reporting completion.",
+                listener_failure=True,
+            )
         else:
             logger.warning(f"[{self.name}] listen task exited without exception (silent death), status={self.status}")
             self._finish_failed_running_turn("listen task exited unexpectedly while RUNNING")
@@ -7828,14 +7863,18 @@ class AgentSession:
         interrupted = self.status == AgentStatus.RUNNING
         self._turns.cancel_auto_report()
         self._cancel_precompact_timer("stop")
-        detached = await self._detach_backend_for_shutdown()
-        if detached:
-            if interrupted:
-                self._log("status", "⏸️ detached (server shutdown; turn continues on mux)")
-        else:
-            if interrupted:
-                self._log("status", "⏹️ stopped (server shutdown)")
-            await self._disconnect_backend()
+        self._stopping = True
+        try:
+            detached = await self._detach_backend_for_shutdown()
+            if detached:
+                if interrupted:
+                    self._log("status", "⏸️ detached (server shutdown; turn continues on mux)")
+            else:
+                if interrupted:
+                    self._log("status", "⏹️ stopped (server shutdown)")
+                await self._disconnect_backend()
+        finally:
+            self._stopping = False
         self._hibernated = False
         self.status = AgentStatus.INTERRUPTED if interrupted else AgentStatus.IDLE
         self._persist()

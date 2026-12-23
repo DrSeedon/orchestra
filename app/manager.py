@@ -755,6 +755,8 @@ class SessionManager:
         if "pytest" in sys.modules:
             logger.warning("worktree cleanup task not started: running under pytest")
             return
+        from app.bg_jobs import bg_manager
+        bg_manager.watchdog.start()
         if not getattr(self, '_wt_cleanup_task', None) or self._wt_cleanup_task.done():
             self._wt_cleanup_task = asyncio.create_task(self._periodic_worktree_cleanup())
         if not getattr(self, '_hub_sweep_task', None) or self._hub_sweep_task.done():
@@ -3415,6 +3417,9 @@ class SessionManager:
             was_waiting = {r["id"] for r in c.execute(
                 "SELECT id FROM sessions WHERE status = 'waiting'"
             ).fetchall()}
+            # Background restore runs after the idle reset below. Retain the
+            # original wait set so a missed terminal wake remains visible.
+            self._waiting_before_restart = was_waiting
             # A turn cut before the runtime reported its native id (first turn, V-919) has no
             # session_id, yet it is exactly the agent that must continue. Sessions with an
             # active runtime attachment must also load so reattach runs before delivery drains.

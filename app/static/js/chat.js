@@ -9378,6 +9378,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
     const _logId = payload && payload.id;
     if (_logId != null && _renderedLogIds.has(_logId)) return;
     if (_logId != null) _renderedLogIds.add(_logId);
+    if (type === 'cache_bust_detected') return; // Log only, before any stream or timeline changes.
     if (_isPostCompactReminder(type, content)) {
         const chat = _chatRoot();
         const marker = document.createElement('div');

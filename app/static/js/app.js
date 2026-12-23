@@ -2195,22 +2195,26 @@ function connectSSE(fromHistoryLoad) {
                 _cacheChatLiveRow(l);
                 _appendChatOfflineSnapshot(targetScope, targetAgent, l);
             }
-            _maybeNotifyCall(l, targetAgent);
             if (!chatLogs[selectedAgent]) chatLogs[selectedAgent] = _newChatLogState();
             // Live stream partials carry no id — skip id bookkeeping for them
             if (Number.isFinite(l.id)) {
-                const isVisibleReply = typeof _isVisibleReplyLogRow === 'function' && _isVisibleReplyLogRow(l);
-                const activeOrch = orchData.find(o => o.scope === currentScope && o.name === selectedAgent);
                 if (l.id > chatLogs[selectedAgent].lastId) {
                     chatLogs[selectedAgent].lastId = l.id;
                 }
+                if (chatLogs[selectedAgent].firstId === null || l.id < chatLogs[selectedAgent].firstId) {
+                    chatLogs[selectedAgent].firstId = l.id;
+                }
+            }
+            // Advance the reconnect cursor without affecting read receipts or the jump button.
+            if (l.type === 'cache_bust_detected') return;
+            _maybeNotifyCall(l, targetAgent);
+            if (Number.isFinite(l.id)) {
+                const isVisibleReply = typeof _isVisibleReplyLogRow === 'function' && _isVisibleReplyLogRow(l);
+                const activeOrch = orchData.find(o => o.scope === currentScope && o.name === selectedAgent);
                 if (activeOrch && (_chatFollow && _chatIsDocumentVisible() && _chatAtBottom())) {
                     _recordScopeSeen(currentScope, activeOrch, l.id, isVisibleReply ? l.id : null);
                 } else if (activeOrch && !isVisibleReply && l.id >= chatLogs[selectedAgent].lastId) {
                     _recordScopeSeen(currentScope, activeOrch, l.id, null);
-                }
-                if (chatLogs[selectedAgent].firstId === null || l.id < chatLogs[selectedAgent].firstId) {
-                    chatLogs[selectedAgent].firstId = l.id;
                 }
             }
             _atBottomCache = null;
@@ -5803,7 +5807,7 @@ function _renderHistory(agent, rows, options = {}) {
     let markUnread = Boolean(meta.unreadAfter && !meta.unreadGap);
     try {
         for (const raw of rows) {
-            if (markUnread && raw.id > meta.unreadAfter) {
+            if (markUnread && raw.id > meta.unreadAfter && raw.type !== 'cache_bust_detected') {
                 frag.appendChild(_createUnreadDivider());
                 markUnread = false;
             }
