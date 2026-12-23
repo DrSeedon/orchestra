@@ -68,7 +68,10 @@ async def harness(tmp_path, monkeypatch):
         calls.append(payload)
         response = {"id": payload["id"]}
         if len(calls) == 1:
-            response["error"] = {"code": -32600, "message": "no active turn to steer"}
+            # The input is definitively invalid even though the old turn also
+            # finished before the response reached the receipt runner.
+            backend._active_turn_id = None
+            response["error"] = {"code": 400, "message": "invalid input"}
         elif payload["method"] == "turn/start":
             response["result"] = {"turn": {"id": "turn-new"}}
         else:

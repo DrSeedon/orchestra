@@ -440,8 +440,18 @@ async def test_delete_session_force_archives_db_even_if_hub_transport_totally_do
     ws_id = "hub-777788889999aaaa"
     pid = "mcp:down-p"
     tid = "mcp:down-t"
+    repo = tmp_path / "repo"
     wt = tmp_path / "wt-down"
-    wt.mkdir()
+    subprocess.run(["git", "init", "--template=", "-b", "main", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial commit"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", "task-1/worker-down", str(wt)],
+        check=True,
+    )
     rdir = ssh.ws_root / ws_id
     rdir.mkdir(parents=True)
 
@@ -471,7 +481,6 @@ async def test_delete_session_force_archives_db_even_if_hub_transport_totally_do
     monkeypatch.setattr(hub.HubClient, "from_env", classmethod(lambda _cls: mc))
     monkeypatch.setattr(hub, "hub_configured", lambda: None)
     monkeypatch.setattr(bg_manager, "cancel_by_session", AsyncMock())
-    monkeypatch.setattr(mgr_mod, "remove_worktree", Mock())
 
     mgr = mgr_mod.SessionManager()
     monkeypatch.setattr(mgr, "_cleanup_cli_home", Mock())
@@ -479,6 +488,11 @@ async def test_delete_session_force_archives_db_even_if_hub_transport_totally_do
 
     await mgr.remove(sid, force=True)
     assert db.get_session(sid)["status"] == "archived"
+    assert not wt.exists()
+    worktrees = subprocess.check_output(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"], text=True,
+    )
+    assert f"worktree {wt}" not in worktrees.splitlines()
     # Transport down prevented remote release; janitor picks it up once transport recovers.
     assert hw.WorkspaceState.load(ws_id).remote_released is False
     mc.fail_interrupt.clear()

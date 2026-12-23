@@ -23,6 +23,9 @@
   and resume without duplicate chat entries. Startup and session restart also
   recover earlier confirmed deferrals (V-1777).
 
+- **Fixed** Queued messages keep their delivery order when an active turn
+  rejects a message update (V-1813).
+
 - **Changed** Dashboard heartbeats use HEAD when available. Model and session
   lists and usage reports do less repeated work, and static assets reuse
   compressed responses (V-1775).

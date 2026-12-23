@@ -614,6 +614,32 @@ class CodexSubmissionRejectedError(CodexProtocolError):
         }
 
 
+class CodexSteerTurnEndedError(CodexSubmissionRejectedError):
+    """The addressed turn ended before the server could accept this steer."""
+
+
+def _unique_rpc_fields(pairs: list[tuple]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate Codex RPC field")
+    return fields
+
+
+def _submission_rejection(method: str, error: CodexProtocolError) -> CodexSubmissionRejectedError | None:
+    # The stdio reader correlates the response by request ID and labels it
+    # "request". Only the submitting call knows which method it belongs to.
+    code = error.error.get("code")
+    if (error.method not in ("request", method) or type(code) is not int
+            or not isinstance(error.error.get("message"), str)):
+        return None
+    if (method == "turn/steer" and code == -32600
+            and error.error.get("message") == "no active turn to steer"):
+        return CodexSteerTurnEndedError(method, error.error)
+    if code in {-32602, 400, 401, 403}:
+        return CodexSubmissionRejectedError(method, error.error)
+    return None
+
+
 def codex_writer_conflict(session_id: str, thread_id: str, *, model: str = ""):
     """Observe Linux's native writer lock without acquiring or unlinking it."""
     if not _SAFE_HOME_KEY.fullmatch(session_id) or not _SAFE_HOME_KEY.fullmatch(thread_id):
@@ -1672,14 +1698,12 @@ class CodexBackend(JsonRpcStdioTransport):
                     "input": user_input,
                 })
             except CodexProtocolError as error:
-                # Only this response to this RPC proves non-acceptance. Generic
-                # protocol/internal errors and transport loss remain ambiguous.
-                if (error.error.get("code") == -32600
-                        and error.error.get("message") == "no active turn to steer"):
-                    if self._active_turn_id == turn_id:
-                        self._active_turn_id = None
-                    raise CodexSubmissionRejectedError("turn/steer", error.error) from error
-                raise
+                rejection = _submission_rejection("turn/steer", error)
+                if rejection is None:
+                    raise
+                if isinstance(rejection, CodexSteerTurnEndedError) and self._active_turn_id == turn_id:
+                    self._active_turn_id = None
+                raise rejection from error
             return
         if self.turn_settling:
             # The server completed the old turn but session.py has not left its event
@@ -1790,6 +1814,11 @@ class CodexBackend(JsonRpcStdioTransport):
                     phase="active",
                     payload=self._build_attachment_payload(after_seq=self._last_durable_seq),
                 )
+        except CodexProtocolError as error:
+            rejection = _submission_rejection("turn/start", error)
+            if rejection is None:
+                raise
+            raise rejection from error
         finally:
             self._starting_user_turn = None
             for notification in early_notifications:
@@ -2472,11 +2501,29 @@ class CodexBackend(JsonRpcStdioTransport):
                     }, command_id=resp_cmd_id)
                     continue
                 if request_id is not None:
+                    # We issue only integer IDs. JSON booleans and floats can
+                    # alias integer dict keys but cannot answer our requests.
+                    if type(request_id) is not int:
+                        continue
                     future = self._pending_requests.get(request_id)
                     if future and not future.done():
-                        if "error" in message:
-                            err_obj = message.get("error") or {}
+                        err_obj = message.get("error")
+                        if isinstance(err_obj, dict):
                             self._classify_route_error(err_obj)
+                        if (("error" in message) == ("result" in message)
+                                or "method" in message or message.get("jsonrpc", "2.0") != "2.0"):
+                            future.set_exception(RuntimeError("Ambiguous Codex RPC response"))
+                        elif "error" in message:
+                            # Recheck only error frames. Last-key-wins decoding
+                            # could otherwise turn an ambiguous reply into a retry.
+                            try:
+                                json.loads(raw, object_pairs_hook=_unique_rpc_fields)
+                            except ValueError as exc:
+                                future.set_exception(RuntimeError(str(exc)))
+                                continue
+                            if not isinstance(err_obj, dict):
+                                future.set_exception(RuntimeError("Malformed Codex RPC error"))
+                                continue
                             future.set_exception(
                                 CodexProtocolError("request", err_obj)
                             )

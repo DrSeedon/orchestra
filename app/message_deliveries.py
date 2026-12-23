@@ -1032,6 +1032,29 @@ def hold_message_delivery_for_turn_end(delivery_id: str) -> bool:
         return True
 
 
+def defer_held_steer(target_session_id: str, held: list[dict]) -> None:
+    """Keep the original mailbox copies and restore FIFO before releasing them.
+
+    An urgent receipt normally skips turn-end holds because it flushes them
+    itself. Once the turn is gone, the ordinary WAITING_NEXT_TURN head must
+    drain first, even if the session has already become idle.
+    """
+    refs = [m["provenance"].ref for m in held
+            if m["provenance"].subtype == "direct_message_recovery"]
+    with db._conn() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.executemany(
+            """UPDATE message_deliveries SET provider_ref=NULL, updated_at=?
+               WHERE target_session_id=? AND delivery_id=? AND state='WAITING_NEXT_TURN'
+                 AND provider_ref=?""",
+            [(_now(), target_session_id, ref, _TURN_END_HOLD_PROVIDER_REF) for ref in refs],
+        )
+        connection.executemany(
+            "UPDATE mailbox SET claimed_at=NULL WHERE id=? AND delivered_at IS NULL",
+            [(m["id"],) for m in held],
+        )
+
+
 def _held_for_turn_end(row) -> bool:
     return (row is not None and row["state"] == "WAITING_NEXT_TURN"
             and "provider_ref" in row.keys()

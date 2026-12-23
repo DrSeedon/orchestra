@@ -2350,9 +2350,11 @@ class AgentSession:
                                 "backend is unavailable before provider submission"
                             )
                         if hold == "flush":
-                            await self._turns.steer_turn_end_holds(
-                                backend, hold_reason, trigger_provenance=provenance,
+                            flushed = await self._turns.steer_turn_end_holds(
+                                backend, hold_reason, trigger_provenance=provenance, receipt_flush=True,
                             )
+                            if flushed is None:
+                                raise DeliveryDeferred("Codex turn is settling; queue this message")
                         injected, fact_keys = self._attach_pending_facts(message)
                         self._exclude_skillcache_turn("steered")
                         mark_running_steer = getattr(delivery, "mark_running_steer", None)
@@ -2393,15 +2395,21 @@ class AgentSession:
                             await delivery.mark_unknown(error)
                         raise
                     except Exception as error:
+                        deferred = None
                         if dispatch_started:
-                            await delivery.mark_unknown(error)
-                            from app.backend_codex import CodexSubmissionRejectedError
+                            from app.backend_codex import CodexSteerTurnEndedError, CodexSubmissionRejectedError
 
+                            if isinstance(error, CodexSteerTurnEndedError):
+                                deferred = DeliveryDeferred("Codex turn is settling; queue this message")
+                            await delivery.mark_unknown(deferred or error)
                             if (isinstance(error, CodexSubmissionRejectedError)
                                     and self._backend is backend and not backend.active_turn_id
                                     and (self._listen_task is None or self._listen_task.done())):
                                 self._finish_failed_running_turn("Codex refused steer without a live listener")
-                        raise
+                        if deferred is None:
+                            raise
+                    # The FIFO accepts only direct deferrals without exception chaining.
+                    raise deferred
 
                 deferred_interrupt = (
                     self.backend_type == "codex"

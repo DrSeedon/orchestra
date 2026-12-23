@@ -1497,9 +1497,10 @@ class TurnManager:
         reason: str,
         *,
         trigger_provenance: MessageProvenance | None = None,
-    ) -> int:
+        receipt_flush: bool = False,
+    ) -> int | None:
         """Steer every held row into the running turn as one block; the caller holds the
-        lifecycle lock. A failure leaves the rows for the turn end."""
+        lifecycle lock. None tells a receipt to defer before its own submission."""
         from app import mailbox
         from app.errtext import err_text as _err
 
@@ -1551,6 +1552,16 @@ class TurnManager:
             s._exclude_skillcache_turn("steered")
             await backend.send(payload)
         except BaseException as error:
+            if receipt_flush and s.backend_type == "codex":
+                from app.backend_codex import CodexSteerTurnEndedError
+                from app.message_deliveries import _direct_deferral, defer_held_steer
+
+                if isinstance(error, CodexSteerTurnEndedError) or _direct_deferral(error, dispatched=True):
+                    await self.write_turn_mailbox(defer_held_steer, s.id, held)
+                    if (s._backend is backend and not backend.active_turn_id
+                            and (s._listen_task is None or s._listen_task.done())):
+                        s._finish_failed_running_turn("Codex refused held steer without a live listener")
+                    return None
             await run_write(mailbox.release_claim, [m["id"] for m in held])
             if not isinstance(error, Exception):
                 raise
