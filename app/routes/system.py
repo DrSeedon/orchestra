@@ -279,12 +279,14 @@ def _get_allowed_roots() -> list[str]:
 
 # Block access to secrets and key material even if they live inside an allowed root
 _DENIED_PARTS = {".env", ".ssh", ".git", ".credentials", ".gnupg", ".aws",
-                 ".npmrc", ".pypirc", ".netrc", ".docker", ".kube", "opencode.json"}
+                 ".npmrc", ".pypirc", ".netrc", ".docker", ".kube", "opencode.json",
+                 ".credentials.json", ".claude.json",
+                 "provider_accounts.json", "claude_profiles.json"}
 _DENIED_HOME_PARTS = {".claude", ".config"}
 _DENIED_EXTENSIONS = {".db", ".db-shm", ".db-wal", ".db-journal", ".sqlite", ".sqlite3", ".key", ".pem", ".p12", ".pfx"}
 
 
-def _denied_file_path(path: Path) -> bool:
+def _denied_file_path(path: Path, registries: set[Path], private_homes: set[Path]) -> bool:
     parts = tuple(part.lower() for part in path.parts)
     if any(part in _DENIED_PARTS or part.startswith((".env", "env.bak-")) or part.endswith(".token")
            for part in parts):
@@ -293,23 +295,37 @@ def _denied_file_path(path: Path) -> bool:
         return True
     if path.suffix.lower() in _DENIED_EXTENSIONS:
         return True
-    if path.name.lower() == "auth.json":
-        if {".codex", "codex-home"}.intersection(parts[:-1]):
-            return True
-        from app.provider_accounts import load_provider_accounts
-
-        if any(a.provider == "codex" and path.parent == Path(a.auth_home)
-               for a in load_provider_accounts().accounts.values()):
-            return True
+    if path.name.lower() == "auth.json" and {".codex", "codex-home"}.intersection(parts[:-1]):
+        return True
+    if path in registries or any(path.is_relative_to(home) for home in private_homes):
+        return True
     return any(path.is_relative_to(Path.home() / part) for part in _DENIED_HOME_PARTS)
 
 
 def _safe_file_target(path: str) -> Path | None:
     if "\0" in os.fspath(path):
         return None
+    from app.claude_profiles import PROFILES_FILE_NAME, claude_profiles_file
+    from app.db import DB_PATH
+    from app.provider_accounts import ACCOUNTS_FILE_NAME, load_provider_accounts, provider_accounts_file
+
     try:
+        # Protect both configured entries and their targets, plus the default
+        # locations (which may still contain private data after an override).
+        registry_paths = (
+            provider_accounts_file(), claude_profiles_file(),
+            DB_PATH.parent / ACCOUNTS_FILE_NAME, DB_PATH.parent / PROFILES_FILE_NAME,
+        )
+        registries = {
+            entry for registry in registry_paths
+            for entry in (registry.absolute(), Path(os.path.realpath(registry)))
+        }
+        private_homes = {
+            home for account in load_provider_accounts().accounts.values()
+            for home in (Path(account.auth_home), Path(account.auth_home).resolve())
+        }
         candidate = Path(path).absolute()
-        if _denied_file_path(candidate):
+        if _denied_file_path(candidate, registries, private_homes):
             return None
         # Check each symlink expansion as well as the final path. A sensitive
         # entry may itself be a symlink with an ordinary-looking destination.
@@ -322,14 +338,14 @@ def _safe_file_target(path: str) -> Path | None:
                 current = current.parent
                 continue
             child = current / part
-            if _denied_file_path(child):
+            if _denied_file_path(child, registries, private_homes):
                 return None
             if not child.is_symlink():
                 current = child
                 continue
             links += 1
             candidate = (current / child.readlink()).joinpath(*remaining)
-            if links > 40 or _denied_file_path(candidate):
+            if links > 40 or _denied_file_path(candidate, registries, private_homes):
                 return None
             current = Path(candidate.anchor).resolve()
             remaining = deque(candidate.parts[1:])
@@ -547,7 +563,10 @@ async def create_profile(req: ProfileRequest):
             f"config_dir '{config_dir}' не существует — будет создан CLI "
             "или приведёт к ошибке при запуске"
         )
-    upsert_profile(req.name, config_dir)
+    try:
+        upsert_profile(req.name, config_dir)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
     return {"profiles": list_profiles(), "warning": warning}
 
 
@@ -802,7 +821,7 @@ async def stats(scope: Optional[str] = None):
 
 _USAGE_CACHE_FILE = Path(__file__).parent.parent.parent / "data" / "usage_cache.json"
 _usage_cache: dict = {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0}
-_isolated_claude_usage_cache: dict[tuple[str, str], dict] = {}
+_isolated_claude_usage_cache: dict[str, dict] = {}
 _isolated_codex_usage_cache: dict[tuple[str, str, str], dict] = {}
 _isolated_antigravity_usage_cache: dict[tuple[str, str], dict] = {}
 _codex_usage_cache: dict = {"data": None, "ts": 0.0, "failed_at": 0.0}
@@ -914,11 +933,12 @@ def _read_claude_profile_oauth_credentials(profile) -> tuple[str | None, str | N
     Never reads refreshToken (single-use), never falls back to personal
     ``~/.claude/.credentials.json``, and refuses symlinked credential files.
     """
-    from app.claude_profiles import ClaudeProfileError, resolve_isolated_config_dir
+    from app.claude_profiles import ClaudeProfileError, require_profile_org, resolve_isolated_config_dir
 
     if profile is None or not getattr(profile, "config_dir", ""):
         return None, None
     try:
+        require_profile_org(profile)
         config_dir = resolve_isolated_config_dir(profile.config_dir)
     except ClaudeProfileError:
         return None, None
@@ -967,6 +987,7 @@ async def _fetch_anthropic_usage(token: str) -> dict:
     """
     import httpx
     from app.provider_safety import (
+        ProviderDisabledError,
         classify_and_trip_if_banned,
         resolve_provider_proxy,
         verify_provider_egress,
@@ -987,12 +1008,17 @@ async def _fetch_anthropic_usage(token: str) -> dict:
                 "Accept": "application/json",
             },
         )
-        if resp.status_code == 401:
-            raise PermissionError("token_expired")
         if resp.status_code == 429:
             raise RuntimeError("rate_limited")
-        if resp.status_code >= 400:
-            classify_and_trip_if_banned("claude", status_code=resp.status_code, payload=resp.text)
+        banned = resp.status_code >= 400 and classify_and_trip_if_banned(
+            "claude",
+            status_code=resp.status_code,
+            payload=resp.text.replace(token, "[redacted]") if token else resp.text,
+        )
+        if resp.status_code == 401:
+            if banned:
+                raise ProviderDisabledError("Claude subscription disabled by the provider")
+            raise PermissionError("token_expired")
         resp.raise_for_status()
         return resp.json()
 
@@ -1011,7 +1037,7 @@ def _dashboard_claude_account():
 def _isolated_cache(account) -> dict:
     # A config change during an HTTP request must not populate another login's cache.
     return _isolated_claude_usage_cache.setdefault(
-        (account.account_id, account.auth_home),
+        profile_ref(account),
         {"data": None, "ts": 0.0, "error": None, "failed_at": 0.0},
     )
 
@@ -1068,6 +1094,7 @@ async def _fetch_claude_profile_usage(profile_id: str, token: str) -> dict:
         ClaudeProfileError,
         get_claude_profile,
         is_claude_profile_disabled,
+        require_profile_org,
         resolve_profile_proxy_url,
     )
     from app.provider_safety import (
@@ -1083,6 +1110,7 @@ async def _fetch_claude_profile_usage(profile_id: str, token: str) -> dict:
             f"Isolated Claude profile 'claude-profile:{profile_id}' is not configured or disabled"
         )
     try:
+        require_profile_org(profile)
         proxy = resolve_profile_proxy_url(profile)
     except ClaudeProfileError as exc:
         raise EgressSafetyError(f"claude-profile:{profile_id}: {exc}") from exc
@@ -1091,6 +1119,13 @@ async def _fetch_claude_profile_usage(profile_id: str, token: str) -> dict:
             f"claude-profile:{profile_id}: residential proxy is required but not configured"
         )
     await verify_provider_egress("claude", profile_id=profile_id)
+    # The login can change while egress verification yields.
+    if get_claude_profile(profile_id) != profile:
+        raise EgressSafetyError("Isolated profile changed during usage verification")
+    try:
+        require_profile_org(profile)
+    except ClaudeProfileError as exc:
+        raise EgressSafetyError(str(exc)) from exc
     async with httpx.AsyncClient(timeout=10, proxy=proxy, trust_env=False) as client:
         resp = await client.get(
             "https://api.anthropic.com/api/oauth/usage",
@@ -1100,17 +1135,18 @@ async def _fetch_claude_profile_usage(profile_id: str, token: str) -> dict:
                 "Accept": "application/json",
             },
         )
-        if resp.status_code == 401:
-            raise PermissionError("token_expired")
         if resp.status_code == 429:
             raise RuntimeError("rate_limited")
-        if resp.status_code >= 400:
-            classify_and_trip_if_banned(
-                "claude",
-                status_code=resp.status_code,
-                payload=resp.text,
-                profile_id=profile_id,
-            )
+        banned = resp.status_code >= 400 and classify_and_trip_if_banned(
+            "claude",
+            status_code=resp.status_code,
+            payload=resp.text.replace(token, "[redacted]") if token else resp.text,
+            profile_id=profile_id,
+        )
+        if resp.status_code == 401:
+            if banned:
+                raise ProviderDisabledError("Claude subscription disabled by the provider")
+            raise PermissionError("token_expired")
         resp.raise_for_status()
         return resp.json()
 

@@ -2,7 +2,7 @@
 Description=Orchestra OAuth Direct-Datacenter Egress Kill-Switch (nftables, static fast-boot)
 DefaultDependencies=no
 After=network-pre.target systemd-sysctl.service
-Before=network-online.target sockets.target orchestra.socket orchestra.service orchestra-agy-spawner.socket orchestra-agy-spawner.service orchestra-agy-tool-exec.socket orchestra-agy-tool-exec.service kesha-bot-vps.service
+Before=network-online.target sockets.target orchestra.socket orchestra.service orchestra-runner.service orchestra-agy-spawner.socket orchestra-agy-spawner.service orchestra-agy-tool-exec.socket orchestra-agy-tool-exec.service kesha-bot-vps.service
 Wants=network-pre.target
 
 [Service]

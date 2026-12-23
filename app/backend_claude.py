@@ -1146,7 +1146,9 @@ class ClaudeBackend:
                  user_mcp_servers: dict | None = None,
                  effort: str | None = None,
                  history_import: object | None = None,
-                 validation_profile: bool = False):
+                 validation_profile: bool = False,
+                 profile_scope: str = "",
+                 profile_surface: str | None = None):
         from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model, relay_effort
         from app.models import HUB_CLAUDE56_MODELS
 
@@ -1159,6 +1161,8 @@ class ClaudeBackend:
             effort = relay_effort(model, effort)
             model = relay_underlying_model(model)
         self._profile_spec = None
+        self._profile_scope = profile_scope
+        self._profile_surface = profile_surface
         if not self._relay_spec:
             from app.models import claude_profile_for_model
 
@@ -1364,6 +1368,13 @@ class ClaudeBackend:
             "raw_ref_runtime_tool": False,
         }
 
+    def _setting_sources(self) -> list[str]:
+        if self._profile_spec is not None:
+            # Even user settings can change auth or proxy after egress verification.
+            # The SDK emits an explicit empty --setting-sources= for this value.
+            return []
+        return ["user", "project", "local"] if self._inherit_claude_md else ["local"]
+
     def _expected_normal_tool_material(self) -> dict:
         merged_mcp = {
             **self._user_mcp_servers,
@@ -1379,10 +1390,7 @@ class ClaudeBackend:
             "allowed_tools": [],
             "disallowed_tools": list(self._cli_disallowed_tools),
             "mcp_servers": merged_mcp,
-            "setting_sources": (
-                ["user", "project", "local"]
-                if self._inherit_claude_md else ["local"]
-            ),
+            "setting_sources": self._setting_sources(),
             "permission_mode": "default",
             "can_use_tool": True,
             "hooks": {"PreToolUse": [{
@@ -1401,7 +1409,7 @@ class ClaudeBackend:
             and options.allowed_tools == []
             and options.disallowed_tools == ["*"]
             and not options.mcp_servers
-            and options.setting_sources == ["local"]
+            and options.setting_sources == ([] if self._profile_spec is not None else ["local"])
         )
         return {
             "ok": tools_empty,
@@ -1784,11 +1792,7 @@ class ClaudeBackend:
             # отдаёт как путь (391-393). Значения секретов в argv читает процесс ЛЮБОГО uid —
             # hidepid не включён. Отдаём путь к файлу 600.
             options.mcp_servers = str(self._write_mcp_config(merged_mcp))
-        # F4: inherit_claude_md=False → только local-слой (нет user/project
-        # CLAUDE.md и настроек); иначе — полный набор, как в upstream.
-        options.setting_sources = (
-            ["user", "project", "local"] if self._inherit_claude_md else ["local"]
-        )
+        options.setting_sources = self._setting_sources()
         # F1: options.skills НЕ задаём НИКОГДА. Ветка "skills-список → options.skills"
         # сознательно НЕ реализована (B4: default 1:1 upstream — его роли имеют
         # skills-списки, но скиллы инъектятся через _inject_skills_to_worktree,
@@ -1844,6 +1848,7 @@ class ClaudeBackend:
         if self._profile_spec is None:
             return
         from app.claude_profiles import get_claude_profile
+        from app.models import ensure_claude_profile_admitted, get_model_spec
         from app.provider_safety import ProviderDisabledError
 
         current = get_claude_profile(self._profile_spec.profile_id)
@@ -1856,6 +1861,32 @@ class ClaudeBackend:
             raise ProviderDisabledError(
                 "Isolated Claude profile config_dir changed; start a new session"
             )
+        try:
+            spec = get_model_spec(self._catalog_model)
+        except ValueError as exc:
+            raise ProviderDisabledError("Isolated Claude model is no longer registered") from exc
+        if spec.claude_profile != current.profile_id or spec.underlying_model != self.model:
+            raise ProviderDisabledError("Isolated Claude model changed; start a new session")
+        # A dashboard worker can acquire a parent after admission. A session
+        # without a recorded surface must still satisfy both admission gates.
+        known_surface = self._profile_surface in ("agents", "dashboard")
+        surfaces = (self._profile_surface,) if known_surface else ("agents", "dashboard")
+        try:
+            for surface in surfaces:
+                ensure_claude_profile_admitted(spec, surface=surface, scope=self._profile_scope)
+        except ValueError as exc:
+            if not known_surface and not (current.allow_dashboard and current.allow_agents):
+                raise ProviderDisabledError(
+                    f"{exc}. Admission surface unknown; reselect the model to authorize this session"
+                ) from exc
+            raise ProviderDisabledError(str(exc)) from exc
+        if current.expected_org_id:
+            from app.claude_profiles import ClaudeProfileError, require_profile_org
+
+            try:
+                require_profile_org(current)
+            except ClaudeProfileError as exc:
+                raise ProviderDisabledError(str(exc)) from exc
         self._profile_spec = current
 
     async def _verify_egress(self) -> None:
@@ -1968,6 +1999,15 @@ class ClaudeBackend:
                        if queued or slots.locked() else _CLAUDE_STARTUP_TIMEOUT)
             if verify_history:
                 await self._verify_history_versions()
+            if self._profile_spec is not None:
+                # Admission may change while waiting for egress, a startup slot
+                # or reconnect backoff. Never launch with a newly unverified proxy.
+                verified = self._profile_spec
+                self._refresh_profile_spec()
+                if self._profile_spec != verified:
+                    from app.provider_safety import ProviderDisabledError
+
+                    raise ProviderDisabledError("Isolated Claude profile changed during startup; retry")
             try:
                 self._client = self._make_client()
                 self._reset_result_clock()
@@ -1977,7 +2017,7 @@ class ClaudeBackend:
                 raise
 
     async def _connect(self) -> None:
-        from app.provider_safety import classify_and_trip_if_banned
+        from app.provider_safety import ProviderDisabledError, classify_and_trip_if_banned
 
         self.resume_failed = False
         self._stderr_tail = ""
@@ -1985,12 +2025,13 @@ class ClaudeBackend:
         await self._verify_egress()
         try:
             await self._launch_client(verify_history=True)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ProviderDisabledError):
             raise
         except BaseException as e:
-            classify_and_trip_if_banned(
+            if classify_and_trip_if_banned(
                 "claude", payload=f"{err_text(e)}\n{self._stderr_tail}", **self._ban_kwargs(),
-            )
+            ):
+                raise ProviderDisabledError("Claude subscription disabled by the provider") from None
             history_rejection = self._history_rejection(e)
             if history_rejection:
                 raise history_rejection from e
@@ -2013,10 +2054,19 @@ class ClaudeBackend:
                 self._session_id = None
                 self._resume_id = None
                 self.resume_failed = True
+                self._stderr_tail = ""
+                self._refresh_profile_spec()
+                await self._verify_egress()
                 try:
                     await self._launch_client()
                     return
+                except (asyncio.CancelledError, ProviderDisabledError):
+                    raise
                 except BaseException as fresh_error:
+                    if classify_and_trip_if_banned(
+                        "claude", payload=f"{err_text(fresh_error)}\n{self._stderr_tail}", **self._ban_kwargs(),
+                    ):
+                        raise ProviderDisabledError("Claude subscription disabled by the provider") from None
                     logger.error(
                         "ClaudeBackend fresh connect after stale resume failed: %s%s",
                         err_text(fresh_error),

@@ -242,6 +242,64 @@ def ensure_isolated_config_dir(profile: ClaudeProfile) -> Path:
     return path
 
 
+# ── active organization ─────────────────────────────────────────────────────
+
+
+def parse_profile_auth_json(raw: str) -> object:
+    """Keep ambiguous identity fields invalid instead of trusting the last JSON key."""
+    def decode(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = {}
+        for key, value in pairs:
+            if key in result and key in {"orgId", "organizationUuid", "oauthAccount"}:
+                value = None
+            result[key] = value
+        return result
+
+    return json.loads(raw, object_pairs_hook=decode)
+
+
+def check_status_org(profile: ClaudeProfile, status: Mapping) -> str:
+    """Only direct active-account fields count. Every reported UUID must agree."""
+    if not profile.expected_org_id:
+        return "not_configured"
+    values = [status[key] for key in ("orgId", "organizationUuid") if key in status]
+    if not values:
+        return "not_reported"
+    for value in values:
+        if not isinstance(value, str):
+            return "not_reported"
+        try:
+            org_id = str(uuid.UUID(value))
+        except ValueError:
+            return "mismatch"
+        if org_id != value.lower() or org_id != profile.expected_org_id:
+            return "mismatch"
+    return "match"
+
+
+def require_profile_org(profile: ClaudeProfile) -> None:
+    """Recheck the isolated login before use. Initial login needs no existing state."""
+    if not profile.expected_org_id:
+        return
+    path = resolve_isolated_config_dir(profile.config_dir) / ".claude.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError("Unsafe isolated account file")
+            data = parse_profile_auth_json(stream.read())
+    except (OSError, ValueError, RecursionError):
+        raise ClaudeProfileError("Cannot verify isolated account organization") from None
+    account = data.get("oauthAccount") if isinstance(data, dict) else None
+    if (
+        not isinstance(account, dict)
+        or "organizationUuid" not in account
+        or check_status_org(profile, account) != "match"
+    ):
+        raise ClaudeProfileError("Isolated account organization missing or mismatched")
+
+
 # ── validation ───────────────────────────────────────────────────────────────
 
 

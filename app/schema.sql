@@ -368,7 +368,8 @@ CREATE TABLE sessions (
 CREATE TABLE session_model_reasons (
                 session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
                 model TEXT NOT NULL,
-                reason TEXT NOT NULL
+                reason TEXT NOT NULL,
+                claude_profile_surface TEXT
             );
 
 CREATE TABLE subagents (

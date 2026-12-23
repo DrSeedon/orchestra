@@ -20,7 +20,7 @@ from datetime import datetime, timezone, timedelta
 from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app import agentic_compact, background_turns, db, temp_rules, timers
@@ -648,6 +648,7 @@ class AgentSession:
     cwd: str
     model: str = DEFAULT_MODEL
     model_reason: str = field(default="", kw_only=True)
+    claude_profile_surface: str | None = field(default=None, kw_only=True)
     codex_speed: CodexSpeed = field(default="standard", kw_only=True)
     _pending_model_reason: tuple[str, str] | None = field(default=None, init=False, repr=False)
     system_prompt: str = ""
@@ -1248,6 +1249,7 @@ class AgentSession:
             mcp_servers={} if validation_profile or scratch else self.mcp_servers,
             is_orchestrator=self.is_orchestrator,
             scope=self.scope,
+            claude_profile_surface=self.claude_profile_surface,
             pipeline=self.pipeline,
             role=self.role,
             profile=self.profile,
@@ -6810,7 +6812,8 @@ class AgentSession:
 
     async def change_model(
         self, new_model: str, model_reason: str = "", clean_handoff: bool = False,
-        *, effort: str | None = None,
+        *, effort: str | None = None, authorized_scope: str | None = None,
+        claude_profile_surface: Literal["agents", "dashboard"] | None = None,
     ) -> dict:
         from app.models import (
             HUB_ORCHESTRATOR_DIRECT_REQUIRED_RULE,
@@ -6827,6 +6830,17 @@ class AgentSession:
                 return {"ok": False, "error": str(exc)}
 
         async with self._lifecycle_lock:
+            if authorized_scope is not None and self.scope != authorized_scope:
+                return {"ok": False, "error": "model change target scope changed"}
+            if claude_profile_surface is not None:
+                from app.models import ensure_claude_profile_admitted
+
+                try:
+                    ensure_claude_profile_admitted(
+                        get_model_spec(new_model), surface=claude_profile_surface, scope=self.scope,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
             if self.effort == "persistent":
                 try:
                     require_persistent_worker(new_model, is_orchestrator=self.is_orchestrator,
@@ -6856,8 +6870,10 @@ class AgentSession:
                 options = {"clean_handoff": True} if clean_handoff is True else {}
                 if effort is not None:
                     options["effort"] = effort
+                if claude_profile_surface is not None:
+                    options["claude_profile_surface"] = claude_profile_surface
                 drops_opus_pin = self.effort_pinned and self.model in HUB_OPUS_MODELS and self.model != new_model
-                if effort is not None or drops_opus_pin:
+                if effort is not None or drops_opus_pin or claude_profile_surface is not None:
                     # A cancelled request must leave the database and live session in sync.
                     change = asyncio.create_task(self._change_model_locked(new_model, **options))
                     cancelled = False
@@ -6935,9 +6951,14 @@ class AgentSession:
         old_model: str,
         old_runtime: str,
         *, clean_handoff: bool = False, effort: str | None = None,
+        claude_profile_surface: str | None = None,
     ) -> dict:
         """Start a fresh runtime with a bounded, explicit handoff."""
         new_runtime = execution_backend_for_model(new_model)
+        target_profile = claude_profile_for_model(new_model)
+        if (claude_profile_surface is None and target_profile is not None
+                and target_profile == claude_profile_for_model(old_model)):
+            claude_profile_surface = getattr(self, "claude_profile_surface", None)
         target_effort = effort if effort is not None else self.effort
         if effort is None and (
             old_model in HUB_OPUS_MODELS or is_effort_override(old_model, self.effort)
@@ -6974,6 +6995,7 @@ class AgentSession:
         snapshot = self._to_db_dict()
         snapshot.update({
             "model": new_model,
+            "claude_profile_surface": claude_profile_surface,
             "effort": target_effort or "",
             "effort_pinned": effort is not None,
             "backend_type": new_runtime,
@@ -7001,6 +7023,7 @@ class AgentSession:
             }
 
         self.model = new_model
+        self.claude_profile_surface = claude_profile_surface
         self.effort = target_effort
         self.effort_pinned = effort is not None
         self.backend_type = new_runtime
@@ -7231,9 +7254,23 @@ class AgentSession:
 
     async def _change_model_locked(
         self, new_model: str, *, clean_handoff: bool = False, effort: str | None = None,
+        claude_profile_surface: str | None = None,
     ) -> dict:
         old_model = self.model
         if old_model == new_model and effort is None:
+            if (claude_profile_surface is not None
+                    and claude_profile_surface != getattr(self, "claude_profile_surface", None)):
+                await self._drain_persist()
+                snapshot = self._to_db_dict()
+                snapshot["claude_profile_surface"] = claude_profile_surface
+                try:
+                    await asyncio.get_running_loop().run_in_executor(_db_executor(), save_session, snapshot)
+                except Exception as error:
+                    return {
+                        "ok": False, "error": err_text(error),
+                        "error_code": "profile_surface_persistence_failed",
+                    }
+                self._set_claude_profile_surface(claude_profile_surface)
             return {"ok": True, "model": new_model, "changed": False}
         if self._handoff_recovery_required:
             return {
@@ -7279,13 +7316,17 @@ class AgentSession:
         )
         if (runtime_changed or clean_handoff or relay_model_change or profile_boundary
                 or old_model.startswith("hub-") != new_model.startswith("hub-")):
-            return await self._change_runtime_chat_locked(new_model, old_model, old_runtime, clean_handoff=clean_handoff)
+            return await self._change_runtime_chat_locked(
+                new_model, old_model, old_runtime, clean_handoff=clean_handoff,
+                claude_profile_surface=claude_profile_surface,
+            )
         runtime_capabilities = get_runtime(new_runtime).capabilities
         if runtime_capabilities.model_retarget:
             return await self._change_model_in_place_locked(
                 new_model,
                 old_model,
                 new_runtime,
+                claude_profile_surface=claude_profile_surface,
             )
         if not runtime_capabilities.resume_across_models:
             return {
@@ -7525,11 +7566,17 @@ class AgentSession:
             "changed": True,
         }
 
+    def _set_claude_profile_surface(self, surface: str) -> None:
+        self.claude_profile_surface = surface
+        if self._backend is not None:
+            self._backend._profile_surface = surface
+
     async def _change_model_in_place_locked(
         self,
         new_model: str,
         old_model: str,
         runtime: str,
+        *, claude_profile_surface: str | None = None,
     ) -> dict:
         """Retarget the next turn while preserving the runtime's native session."""
         total_tokens = int(self._last_context.get("total_tokens") or 0)
@@ -7636,6 +7683,8 @@ class AgentSession:
             "effort": target_effort or "",
             "effort_pinned": False,
         })
+        if claude_profile_surface is not None:
+            snapshot["claude_profile_surface"] = claude_profile_surface
         try:
             await asyncio.get_running_loop().run_in_executor(
                 _db_executor(), save_session, snapshot,
@@ -7671,6 +7720,8 @@ class AgentSession:
             }
 
         self.model = new_model
+        if claude_profile_surface is not None:
+            self._set_claude_profile_surface(claude_profile_surface)
         self.backend_type = runtime
         self.effort = target_effort
         self.effort_pinned = False
@@ -7977,6 +8028,7 @@ class AgentSession:
         return {
             "id": self.id, "name": self.name, "scope": self.scope, "cwd": self.cwd,
             "model": self.model, "model_reason": self.effective_model_reason,
+            "claude_profile_surface": self.claude_profile_surface,
             "system_prompt": self.system_prompt,
             "prompt_overlay": self.prompt_overlay,
             "status": self.status.value, "session_id": self.session_id,

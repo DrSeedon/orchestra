@@ -48,6 +48,7 @@ from app.events import MessageProvenance
 from app.models import (
     PersistentModeError, require_persistent_worker, validate_effort_override, validate_model_change_effort,
     ensure_dashboard_visible, ensure_spawn_allowed, ensure_hub_worker_allowed, resolve_model, MODELS,
+    claude_profile_for_model, enforce_scope_policy, ensure_claude_profile_admitted,
     get_model_spec, scope_gate_kwargs,
 )
 from app.manager import LifecycleQuarantineError, SpawnConflict
@@ -482,6 +483,20 @@ def _resolve_authorized_scope(
     return resolved, None
 
 
+def _authorized_model_surface(request: Request | None) -> Literal["agents", "dashboard"]:
+    """Classify a request after successful _resolve_authorized_scope."""
+    from app.mcp_proof import PROOF_HEADER
+
+    # Scope authorization has already verified any non-empty MCP identity headers.
+    # Use that result even if the request also has a dashboard cookie.
+    if request is not None and (
+        request.headers.get("x-orchestra-session-id", "").strip()
+        or request.headers.get(PROOF_HEADER, "").strip()
+    ):
+        return "agents"
+    return "dashboard"
+
+
 @router.get("/api/sessions")
 async def list_sessions(request: Request, scope: Optional[str] = None):
     # Resolve authorization, read the listing and encode the resulting response
@@ -621,9 +636,15 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
     if not _is_safe_path(req.cwd):
         return JSONResponse({"error": f"cwd not in allowed paths: {req.cwd}"}, status_code=403)
     scope = req.scope or req.cwd
+    run = _workflow(request)
+    create_kwargs: dict[str, Any] = {}
+    if claude_profile_for_model(req.model) is not None:
+        scope, error_response = await asyncio.to_thread(_resolve_authorized_scope, request, scope)
+        if error_response is not None:
+            return error_response
+        create_kwargs["claude_profile_surface"] = "agents" if run else _authorized_model_surface(request)
     try:
-        create_kwargs: dict[str, Any] = {}
-        if run := _workflow(request):
+        if run:
             create_kwargs["parent_id"] = run["parent_session_id"]
         if req.standalone:
             create_kwargs["standalone"] = True
@@ -2524,34 +2545,59 @@ async def session_history(name: str, scope: str = ""):
 
 
 @router.post("/api/sessions/{name}/rollback-session")
-async def rollback_session(name: str, req: ScopeRequest, index: int = -1):
-    session = await manager.ensure_loaded(name, req.scope)
+async def rollback_session(name: str, req: ScopeRequest, index: int = -1, request: Request = None):
+    scope, error_response = await asyncio.to_thread(_resolve_authorized_scope, request, req.scope)
+    if error_response is not None:
+        return error_response
+    surface = _authorized_model_surface(request)
+    session = await manager.ensure_loaded(name, scope)
     if not session:
-        return _worker_not_found(name, req.scope)
-    if session.status.value == "running":
-        return JSONResponse({"error": "agent is running"}, status_code=400)
-    if not session.session_id_history:
-        return JSONResponse({"error": "no session history"}, status_code=400)
-    try:
-        entry = session.session_id_history[index]
-    except IndexError:
-        return JSONResponse({"error": f"invalid index {index}"}, status_code=400)
-    old_sid = session.session_id
-    await session._disconnect_backend()
-    session.session_id = entry["session_id"]
-    if entry.get("runtime") and entry.get("model"):
-        session.backend_type = entry["runtime"]
-        session.model = entry["model"]
-        session.runtime_handoff = ""
-    session._persist()
-    return {
-        "ok": True,
-        "rolled_back_to": entry["session_id"],
-        "previous": old_sid,
-        "runtime": session.backend_type,
-        "model": session.model,
-        "compacted_at": entry.get("compacted_at"),
-    }
+        return _worker_not_found(name, scope)
+
+    async with session._lifecycle_lock:
+        if session.name != name or session.scope != scope:
+            return JSONResponse({"error": "rollback target changed"}, status_code=409)
+        if session.status.value == "running":
+            return JSONResponse({"error": "agent is running"}, status_code=400)
+        if session._compacting:
+            return JSONResponse({"error": "cannot roll back while compacting"}, status_code=409)
+        if not session.session_id_history:
+            return JSONResponse({"error": "no session history"}, status_code=400)
+        try:
+            entry = session.session_id_history[index]
+        except IndexError:
+            return JSONResponse({"error": f"invalid index {index}"}, status_code=400)
+
+        source_profile = claude_profile_for_model(session.model)
+        if claude_profile_for_model(entry.get("model")) != source_profile:
+            return JSONResponse({"error": "rollback requires the same Claude profile owner"}, status_code=403)
+        restore_route = bool(entry.get("runtime") and entry.get("model"))
+        rollback_model = entry["model"] if restore_route else session.model
+        try:
+            enforce_scope_policy(rollback_model, scope)
+            if source_profile is not None:
+                ensure_claude_profile_admitted(get_model_spec(rollback_model), surface=surface, scope=scope)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+
+        old_sid = session.session_id
+        await session._disconnect_backend()
+        session.session_id = entry["session_id"]
+        if restore_route:
+            session.backend_type = entry["runtime"]
+            session.model = rollback_model
+            session.runtime_handoff = ""
+        if source_profile is not None:
+            session.claude_profile_surface = surface
+        session._persist()
+        return {
+            "ok": True,
+            "rolled_back_to": entry["session_id"],
+            "previous": old_sid,
+            "runtime": session.backend_type,
+            "model": session.model,
+            "compacted_at": entry.get("compacted_at"),
+        }
 
 
 @router.post("/api/sessions/{name}/restart-cli")
@@ -2786,13 +2832,11 @@ async def change_model(name: str, req: dict, request: Request = None):
     )
     if error_response is not None:
         return error_response
+    surface = _authorized_model_surface(request)
     effort = req.get("effort")
     if effort == "persistent" or req.get("persistent_deadline_seconds") is not None:
         return JSONResponse({"error": "persistent mode requires a new worker admission"}, status_code=400)
     new_model = req.get("model", "")
-    # #366: the level depends on WHO changes. MCP tool calls act as an agent and
-    # are gated by the `agents` level; UI calls by the `dashboard` level.
-    via = req.get("via", "dashboard")
     if not isinstance(new_model, str) or not new_model.strip():
         return JSONResponse({"error": "model required"}, status_code=400)
     if not isinstance(req.get("clean_handoff", False), bool):
@@ -2811,8 +2855,9 @@ async def change_model(name: str, req: dict, request: Request = None):
         ensure_hub_worker_allowed(new_model, scope=scope)
         # Isolated accounts enforce `allowed_scopes` and pinned scopes enforce
         # `scope_policies`; other routes keep the established gate signature.
+        isolated_profile = claude_profile_for_model(new_model)
         profile_scope = scope_gate_kwargs(new_model, scope)
-        if via == "mcp":
+        if surface == "agents":
             ensure_spawn_allowed(new_model, model_reason=req.get("model_reason") or "", **profile_scope)
         else:
             ensure_dashboard_visible(new_model, **profile_scope)
@@ -2822,6 +2867,8 @@ async def change_model(name: str, req: dict, request: Request = None):
     if not found:
         return _worker_not_found(name, scope)
     options = {key: req[key] for key in ("model_reason", "clean_handoff") if key in req}
+    if isolated_profile is not None:
+        options.update(authorized_scope=scope, claude_profile_surface=surface)
     if effort is not None:
         options["effort"] = effort
     result = await found.change_model(new_model, **options)

@@ -394,6 +394,7 @@ async def test_direct_model_change_checks_current_session(admission, monkeypatch
 async def test_change_route_accepts_neon_for_worker_and_specialist(admission, monkeypatch, via, role):
     from app import db
     from app.routes import sessions
+    from tests.mcp_request import verified_mcp_request
 
     # The route resolves the target through `get_session_by_name` first: every test owns
     # an isolated database, so its schema must exist here, not by an earlier test's luck.
@@ -403,11 +404,12 @@ async def test_change_route_accepts_neon_for_worker_and_specialist(admission, mo
     target = SimpleNamespace(**context, change_model=AsyncMock(return_value={"ok": True, "changed": False}))
     loaded = AsyncMock(return_value=target)
     monkeypatch.setattr(sessions.manager, "ensure_loaded", loaded)
+    request = verified_mcp_request(monkeypatch, context["scope"]) if via == "mcp" else None
     result = await sessions.change_model("target", {
         "model": NEON, "scope": context["scope"], "via": via,
         "role": "specialist", "pipeline": "default", "task_id": "V-1257",
         "model_reason": "owner says design", "tags": ["design"],
-    })
+    }, request)
     assert result["ok"]
     target.change_model.assert_awaited_once_with(NEON, model_reason="owner says design")
     loaded.assert_awaited_once_with("target", context["scope"])

@@ -128,18 +128,21 @@ async def test_spawn_passes_admission_for_luna_with_reason_and_reaches_quota_gat
 @pytest.mark.asyncio
 async def test_change_to_luna_needs_a_reason_and_forwards_it(admission, monkeypatch):
     from app.routes import sessions
+    from tests.mcp_request import verified_mcp_request
 
+    scope = '/synthetic/project'
+    request = verified_mcp_request(monkeypatch, scope)
     worker = AsyncMock()
     worker.change_model.return_value = {'ok': True, 'changed': False}
     monkeypatch.setattr(sessions.manager, 'ensure_loaded', AsyncMock(return_value=worker))
     other = await sessions.change_model(
-        'worker', {'model': 'sol', 'via': 'mcp', 'model_reason': REASON})
+        'worker', {'model': 'sol', 'via': 'mcp', 'model_reason': REASON, 'scope': scope}, request)
     assert other.status_code == 409
     assert models.AGENT_HUB_ROUTE_RULE in other.body.decode()
     worker.change_model.assert_not_awaited()
     result = await sessions.change_model(
-        'worker', {'model': 'luna', 'via': 'mcp', 'model_reason': REASON})
+        'worker', {'model': 'luna', 'via': 'mcp', 'model_reason': REASON, 'scope': scope}, request)
     assert result['ok']
     worker.change_model.assert_awaited_once_with(LUNA, model_reason=REASON)
-    no_reason = await sessions.change_model('worker', {'model': 'luna', 'via': 'mcp'})
+    no_reason = await sessions.change_model('worker', {'model': 'luna', 'via': 'mcp', 'scope': scope}, request)
     assert no_reason['ok']

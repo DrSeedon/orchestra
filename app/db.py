@@ -190,8 +190,12 @@ def _ensure_session_model_reasons_schema(connection: sqlite3.Connection) -> None
     connection.execute("""CREATE TABLE IF NOT EXISTS session_model_reasons (
         session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
         model TEXT NOT NULL,
-        reason TEXT NOT NULL
+        reason TEXT NOT NULL,
+        claude_profile_surface TEXT
     )""")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(session_model_reasons)")}
+    if "claude_profile_surface" not in columns:
+        connection.execute("ALTER TABLE session_model_reasons ADD COLUMN claude_profile_surface TEXT")
 
 
 def _ensure_restart_cut_turns_schema(connection: sqlite3.Connection) -> None:
@@ -412,7 +416,10 @@ def clear_restart_orchestra_wake(expected_wake_id: str | None = None) -> None:
 _SESSION_SELECT = """SELECT sessions.*, COALESCE((
     SELECT reason FROM session_model_reasons
     WHERE session_id=sessions.id AND model=sessions.model
-), '') AS model_reason FROM sessions"""
+), '') AS model_reason, (
+    SELECT claude_profile_surface FROM session_model_reasons
+    WHERE session_id=sessions.id AND model=sessions.model
+) AS claude_profile_surface FROM sessions"""
 
 
 def _ensure_always_on_schema(connection: sqlite3.Connection) -> None:
@@ -869,6 +876,7 @@ def save_session(
     s.setdefault("needs_switch", 0)
     s.setdefault("prompt_overlay", None)
     s.setdefault("model_reason", "")
+    s.setdefault("claude_profile_surface", None)
     connection_scope = (
         nullcontext(_connection) if _connection is not None else _conn()
     )
@@ -950,9 +958,10 @@ def save_session(
         """, dict(s, preserve_archive=preserve_archive))
         if not cursor.rowcount:
             return
-        c.execute("""INSERT INTO session_model_reasons(session_id, model, reason)
-            VALUES (:id, :model, :model_reason)
-            ON CONFLICT(session_id) DO UPDATE SET model=excluded.model, reason=excluded.reason""", s)
+        c.execute("""INSERT INTO session_model_reasons(session_id, model, reason, claude_profile_surface)
+            VALUES (:id, :model, :model_reason, :claude_profile_surface)
+            ON CONFLICT(session_id) DO UPDATE SET model=excluded.model, reason=excluded.reason,
+                claude_profile_surface=excluded.claude_profile_surface""", s)
 
 
 def has_persistent_worker() -> bool:
@@ -1153,8 +1162,25 @@ def get_profile(name: str) -> dict | None:
         return {"name": row["name"], "config_dir": row["config_dir"]} if row else None
 
 
+def validate_legacy_profile_config_dirs(*config_dirs: str | Path) -> None:
+    """Keep legacy Claude config directories disjoint from isolated account homes."""
+    from app.provider_accounts import load_provider_accounts
+
+    try:
+        targets = {Path(path).expanduser().resolve() for path in config_dirs if path}
+        if not targets:
+            return
+        homes = {Path(account.auth_home).resolve() for account in load_provider_accounts().accounts.values()}
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("config_dir could not be resolved") from None
+    if any(target.is_relative_to(home) or home.is_relative_to(target)
+           for target in targets for home in homes):
+        raise ValueError("config_dir overlaps an isolated provider account home")
+
+
 def upsert_profile(name: str, config_dir: str) -> None:
     """Создать профиль или обновить его ``config_dir`` (по конфликту имени)."""
+    validate_legacy_profile_config_dirs(config_dir)
     with _conn() as c:
         c.execute(
             "INSERT INTO profiles (name, config_dir) VALUES (?, ?) "

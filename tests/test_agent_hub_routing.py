@@ -6,6 +6,7 @@ import pytest
 
 from app import db, models
 from scripts import wf_adapters
+from tests.mcp_request import verified_mcp_request
 
 NATIVE = [spec.id for spec in models.SELECTABLE_MODEL_SPECS if spec.runtime not in ('hub', 'codex', 'antigravity') or spec.id in models.MANUAL_ONLY_MODEL_IDS or (spec.runtime == 'antigravity' and spec.id not in models.ANTIGRAVITY_G1_AGENT_MODELS)]
 HUB = ['hubsol', 'hubastra', 'hubneon', 'hubsonnet']
@@ -114,7 +115,10 @@ async def test_agent_change_refuses_before_loading_or_mutating_worker(admission,
 
     loaded = AsyncMock()
     monkeypatch.setattr(sessions.manager, 'ensure_loaded', loaded)
-    result = await sessions.change_model('worker', {'model': alias, 'via': 'mcp'})
+    scope = '/synthetic/project'
+    result = await sessions.change_model(
+        'worker', {'model': alias, 'via': 'mcp', 'scope': scope}, verified_mcp_request(monkeypatch, scope),
+    )
     assert result.status_code == 409
     assert models.AGENT_HUB_ROUTE_RULE in result.body.decode()
     loaded.assert_not_awaited()
@@ -134,7 +138,7 @@ async def test_hub_change_dispatches_and_preserves_reason_metadata(admission, mo
         monkeypatch.setenv("ORCHESTRA_HUB_DIRECT_PROVIDERS", "claude")
     result = await sessions.change_model('worker', {
         'model': alias, 'via': 'mcp', 'model_reason': reason, 'scope': '/studio-alpha',
-    })
+    }, verified_mcp_request(monkeypatch, '/studio-alpha'))
     assert result['ok']
     worker.change_model.assert_awaited_once_with(models.resolve_model(alias), model_reason=reason)
 

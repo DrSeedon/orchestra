@@ -491,16 +491,19 @@ def test_account_allowed_scopes_and_surfaces(acct):
 @pytest.mark.asyncio
 async def test_change_model_route_and_tg_gate_enforce_scope_pins(acct, monkeypatch):
     from app.routes import sessions as sessions_routes
+    from tests.mcp_request import verified_mcp_request
 
     pinned = str(acct.root / "projects" / "alpha")
     acct.write({ACCOUNT: acct.cfg()}, policies={pinned: {"allowed_accounts": [ACCOUNT], "deny_personal": True}})
-    monkeypatch.setattr(sessions_routes, "_resolve_authorized_scope", lambda request, raw: (raw, None))
     found = SimpleNamespace(change_model=AsyncMock(return_value={"ok": True, "changed": False}), tg_topic=False)
     loaded = AsyncMock(return_value=found)
     monkeypatch.setattr(sessions_routes.manager, "ensure_loaded", loaded)
     refused = await sessions_routes.change_model("worker", {"model": PERSONAL, "scope": pinned})
     assert refused.status_code == 409 and b"scope_pinned" in refused.body
-    refused = await sessions_routes.change_model("worker", {"model": PERSONAL, "scope": pinned, "via": "mcp"})
+    refused = await sessions_routes.change_model(
+        "worker", {"model": PERSONAL, "scope": pinned, "via": "mcp"},
+        verified_mcp_request(monkeypatch, pinned),
+    )
     assert refused.status_code == 409
     loaded.assert_not_called()
     assert await sessions_routes.change_model("worker", {"model": ACCOUNT_MEDIUM, "scope": pinned}) == {

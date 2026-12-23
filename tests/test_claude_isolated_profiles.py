@@ -1118,7 +1118,7 @@ def ready_proxy(iso, monkeypatch):
     (_logged_in(), "", 0, "not_configured"),
     (_logged_in(orgId=OTHER_ORG_ID), ORG_ID, 5, "mismatch"),
     ({**_logged_in(), "orgId": None}, ORG_ID, 5, "not_reported"),
-    (_logged_in(organization={"uuid": ORG_ID}, orgId=None), ORG_ID, 0, "match"),
+    (_logged_in(organization={"uuid": ORG_ID}, orgId=None), ORG_ID, 5, "not_reported"),
     (_logged_in(loggedIn=False), ORG_ID, 5, "match"),
 ])
 def test_script_status_checks_account_and_isolated_env(iso, capsys, ready_proxy, status, expected_org, code, org_check):

@@ -51,13 +51,15 @@ def client_selection(session):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", [HUB_ASTRA_MODEL, HUB_SONNET56_MODEL])
 @pytest.mark.parametrize("effort", ["xhigh", "max"])
-async def test_route_switches_model_and_pins_effort(tmp_path, source, effort):
+async def test_route_switches_model_and_pins_effort(tmp_path, monkeypatch, source, effort):
+    from tests.mcp_request import verified_mcp_request
+
     original = stored_session(tmp_path, source)
     db.add_log(original.id, datetime.now(timezone.utc), "user_message", "Carry this dialogue forward.",
                provenance=MessageProvenance(origin="user", senders=("owner",)))
     result = await sessions.change_model(original.name, {
         "scope": original.scope, "model": "hubopus", "effort": effort, "via": "mcp",
-    })
+    }, verified_mcp_request(monkeypatch, original.scope))
 
     assert result["ok"] and result["changed"] and result["effort"] == effort
     assert result["runtime_changed"] is (source == HUB_ASTRA_MODEL)
@@ -155,12 +157,14 @@ async def test_invalid_requests_never_load_or_change_sessions(tmp_path, monkeypa
     "legacy_runtime", "non_studio",
 ])
 async def test_explicit_effort_preserves_admission(tmp_path, monkeypatch, gate):
+    from tests.mcp_request import verified_mcp_request
+
     worker = stored_session(tmp_path, model=HUB_ASTRA_MODEL if gate == "persistent" else HUB_OPUS56_MODEL,
                             effort="persistent" if gate == "persistent" else "high")
     before = saved_selection(worker)
     worker._backend = SimpleNamespace(disconnect=AsyncMock())
     sessions.manager.sessions[worker.id] = worker
-    request = None
+    request = verified_mcp_request(monkeypatch, worker.scope)
     expected_status = 409
     if gate == "scope":
         request = Request({"type": "http", "headers": [(b"x-orchestra-session-id", b"bad-proof")]})

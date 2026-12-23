@@ -139,10 +139,14 @@ async def test_only_explicit_clean_handoff_omits_speech(conversation, monkeypatc
             "scope": session.scope, "model": OPUS, "clean_handoff": clean,
         })
     else:
+        from tests.mcp_request import verified_mcp_request
+
+        request = verified_mcp_request(monkeypatch, session.scope)
+
         async def local_api(method, path, *, json):
             assert (method, path) == ("POST", f"/api/sessions/{session.name}/change-model")
             assert json["via"] == "mcp"
-            return await sessions.change_model(session.name, json)
+            return await sessions.change_model(session.name, json, request)
 
         monkeypatch.setattr(mcp_stdio, "_api", local_api)
         reply = await mcp_stdio.change_worker_model(

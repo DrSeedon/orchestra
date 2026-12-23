@@ -830,7 +830,8 @@ class SessionManager:
                              model_policy_override_reason: str = "",
                              model_reason: str = "", standalone: bool = False,
                              effort_override: str | None = None,
-                             persistent_deadline_seconds: int | None = None) -> AgentSession:
+                             persistent_deadline_seconds: int | None = None,
+                             *, claude_profile_surface: str | None = None) -> AgentSession:
         normalized_scope = scope.rstrip("/")
         key = (normalized_scope, name)
         lock = self._spawn_locks.setdefault(key, asyncio.Lock())
@@ -866,6 +867,7 @@ class SessionManager:
                 auto_task_acceptance_command=auto_task_acceptance_command,
                 model_policy_override_reason=model_policy_override_reason,
                 model_reason=model_reason,
+                claude_profile_surface=claude_profile_surface,
                 standalone=standalone,
                 effort_override=effort_override,
                 persistent_deadline_seconds=persistent_deadline_seconds,
@@ -893,7 +895,8 @@ class SessionManager:
                              model_reason: str = "",
                              standalone: bool = False,
                              effort_override: str | None = None,
-                             persistent_deadline_seconds: int | None = None) -> AgentSession:
+                             persistent_deadline_seconds: int | None = None,
+                             *, claude_profile_surface: str | None = None) -> AgentSession:
         scope = scope.rstrip("/")
         cwd = cwd.rstrip("/")
         if (task_id or "").strip() and (auto_task_title or "").strip():
@@ -908,7 +911,7 @@ class SessionManager:
             raise ValueError("standalone sessions cannot have a parent")
         if effort_override not in (None, "persistent"):
             validate_effort_override(model, effort_override, standalone=standalone)
-        from app.models import HUB_CLAUDE56_MODELS, validate_model_reason
+        from app.models import HUB_CLAUDE56_MODELS, claude_profile_for_model, validate_model_reason
 
         route_context = dict(role=role, pipeline=pipeline or DEFAULT_PIPELINE, scope=scope, task_id=task_id)
         # A direct Claude worker may target a separately pinned repository.
@@ -919,7 +922,17 @@ class SessionManager:
         # #366: agent-spawned workers are gated by the `agents` level; anything
         # created from the dashboard (orchestrators, manual sessions) — by the
         # `dashboard` level. Internal routes never pass through here.
-        if parent_name:
+        # Capture the server's admission decision before automatic parenting.
+        surface = "agents" if parent_name else "dashboard"
+        if claude_profile_for_model(model):
+            if claude_profile_surface is not None:
+                if claude_profile_surface not in ("agents", "dashboard"):
+                    raise ValueError("Invalid Claude profile admission surface")
+                surface = claude_profile_surface
+            claude_profile_surface = surface
+        else:
+            claude_profile_surface = None
+        if surface == "agents":
             ensure_spawn_allowed(model, model_reason=model_reason, **route_context)
         else:
             # Isolated accounts enforce `allowed_scopes` and pinned scopes enforce
@@ -1139,6 +1152,7 @@ class SessionManager:
             base_branch=base_branch,
             owned_dirs=owned_dirs,
             model_reason=model_reason,
+            claude_profile_surface=claude_profile_surface,
             tg_topic=tg_topic,
         )
         session.is_orchestrator = is_orch
@@ -2103,6 +2117,8 @@ class SessionManager:
         async with session._lifecycle_lock:
             if session.status.value == "running":
                 return {"error": "cannot change scope while running — wait for idle"}
+            if session.scope != old_scope:
+                return {"error": "cannot change scope: session moved"}
 
             # Re-check under the lock right before the DB write to shrink the
             # worker-spawn TOCTOU window (a spawn could have landed since the
@@ -2111,6 +2127,21 @@ class SessionManager:
             if live_workers:
                 return {"error": f"cannot change scope: live workers appeared in '{old_scope}' — "
                                  f"merge+kill first: {', '.join(live_workers)}"}
+
+            from app.models import (
+                claude_profile_for_model, enforce_scope_policy, ensure_claude_profile_admitted,
+            )
+
+            try:
+                enforce_scope_policy(session.model, new_scope)
+                if claude_profile_for_model(session.model) is not None:
+                    spec = get_model_spec(session.model)
+                    surface = getattr(session, "claude_profile_surface", None)
+                    surfaces = (surface,) if surface in {"agents", "dashboard"} else ("agents", "dashboard")
+                    for admitted_surface in surfaces:
+                        ensure_claude_profile_admitted(spec, surface=admitted_surface, scope=new_scope)
+            except ValueError as exc:
+                return {"error": str(exc)}
 
             # Stop the backend (no new persists from this session) and drain any
             # in-flight _persist() BEFORE the transaction, so change_scope()'s
@@ -2232,6 +2263,7 @@ class SessionManager:
             id=row["id"], name=row["name"], scope=row["scope"],
             cwd=row.get("cwd") or row["scope"],
             model=row.get("model") or "",
+            claude_profile_surface=row.get("claude_profile_surface"),
             system_prompt=row.get("system_prompt") or "",
             prompt_overlay=row.get("prompt_overlay"),
             status=status,
@@ -2882,6 +2914,7 @@ class SessionManager:
         session = AgentSession(
             id=db_row["id"], name=db_row["name"], scope=db_row["scope"], cwd=cwd,
             model=model, model_reason=db_row.get("model_reason", ""), system_prompt=current_prompt,
+            claude_profile_surface=db_row.get("claude_profile_surface"),
             prompt_overlay=prompt_overlay,
             session_id=db_row.get("session_id"), cost_usd=db_row.get("cost_usd", 0),
             cost_usd_cached=db_row.get("cost_usd_cached", 0),

@@ -28,8 +28,8 @@ import shutil
 import stat
 import subprocess
 import sys
-import uuid
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -42,11 +42,16 @@ EXIT_DISABLED = 3
 EXIT_EGRESS = 4
 EXIT_CLAUDE = 5
 
-# Only these keys are ever copied from the repository `.env` into this process: the
-# profile's proxy variable (named by `proxy_env`) and the upstream tunnel port.
-_ENV_FILE_KEYS = ("ORCHESTRA_UPSTREAM_PROXY_PORT",)
+_DISABLED_PROFILES_KEY = "ORCHESTRA_DISABLED_CLAUDE_PROFILES"
+_BOOTSTRAP_ENV_KEYS = (
+    "ORCHESTRA_DB_PATH",
+    "ORCHESTRA_DISABLED_PROVIDERS_FILE",
+    _DISABLED_PROFILES_KEY,
+    "ORCHESTRA_PROVIDER_ACCOUNTS_FILE",
+    "ORCHESTRA_CLAUDE_PROFILES_FILE",
+)
+_TUNNEL_PORT_KEY = "ORCHESTRA_UPSTREAM_PROXY_PORT"
 _STATUS_FIELDS = ("loggedIn", "authMethod", "apiProvider", "subscriptionType", "analyticsDisabled")
-_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
 class CliFailure(Exception):
@@ -68,23 +73,68 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
-def _read_env_file(path: Path) -> dict[str, str]:
-    if not path.is_file():
-        return {}
+def _read_env_file(
+    path: Path, keys: tuple[str, ...], *, missing_ok: bool = False,
+) -> dict[str, str] | None:
+    """Read literal values so an allowed key cannot expand an unrelated variable."""
+    from dotenv.parser import parse_stream
+
     try:
-        from dotenv import dotenv_values
-    except ImportError:  # pragma: no cover - python-dotenv is a runtime dependency
-        return {}
-    return {k: v for k, v in dotenv_values(path).items() if isinstance(v, str)}
+        if missing_ok:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return None
+        if not path.is_file():
+            raise OSError
+        with path.open(encoding="utf-8") as stream:
+            values = {}
+            for entry in parse_stream(stream):
+                if entry.error:
+                    raise CliFailure(EXIT_CONFIG, "env_file", "invalid entry in environment file")
+                if entry.key in keys and entry.value is not None:
+                    values[entry.key] = entry.value
+    except (OSError, UnicodeError) as exc:
+        raise CliFailure(EXIT_CONFIG, "env_file", "cannot read environment file") from exc
+    if any("\x00" in value or "${" in value for value in values.values()):
+        raise CliFailure(EXIT_CONFIG, "env_file", "selected environment file values must be literal")
+    return values
 
 
-def trusted_environment(profile, env_file: Path | None) -> dict[str, str]:
-    """This process's environment plus the profile proxy variable from the service `.env`."""
+@contextmanager
+def _bootstrap_environment(values: Mapping[str, str]):
+    """Expose approved values to registry and latch readers for this command."""
+    previous = {}
+    try:
+        for key in _BOOTSTRAP_ENV_KEYS:
+            value = values.get(key)
+            if not value:
+                continue
+            inherited = os.environ.get(key)
+            if inherited and key != _DISABLED_PROFILES_KEY:
+                continue
+            previous[key] = inherited
+            os.environ[key] = f"{inherited},{value}" if inherited else value
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def trusted_environment(
+    profile, env_file: Path | None = None, *, values: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Add the selected profile's proxy and tunnel port to the command environment."""
     env = dict(os.environ)
-    if env_file is None:
+    keys = (profile.proxy_env, _TUNNEL_PORT_KEY)
+    if values is None and env_file is not None:
+        values = _read_env_file(env_file, keys, missing_ok=True)
+    if values is None:
         return env
-    values = _read_env_file(env_file)
-    for key in (profile.proxy_env, *_ENV_FILE_KEYS):
+    for key in keys:
         if not env.get(key) and values.get(key):
             env[key] = values[key]
     return env
@@ -192,29 +242,9 @@ def _isolated_env(profile, env: Mapping[str, str]) -> dict[str, str]:
         raise CliFailure(EXIT_EGRESS, "env", _sanitize(str(exc))) from exc
 
 
-def _org_ids(node: object, depth: int = 0) -> set[str]:
-    found: set[str] = set()
-    if depth > 6:
-        return found
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            low = str(key).lower()
-            if "org" in low and isinstance(value, str) and _UUID_RE.fullmatch(value.strip()):
-                found.add(str(uuid.UUID(value.strip())))
-            elif "org" in low and isinstance(value, Mapping):
-                for inner_key in ("uuid", "id", "organizationUuid", "orgId"):
-                    inner = value.get(inner_key)
-                    if isinstance(inner, str) and _UUID_RE.fullmatch(inner.strip()):
-                        found.add(str(uuid.UUID(inner.strip())))
-            if isinstance(value, (Mapping, list)):
-                found |= _org_ids(value, depth + 1)
-    elif isinstance(node, list):
-        for item in node[:32]:
-            found |= _org_ids(item, depth + 1)
-    return found
-
-
 def run_status(profile, env: Mapping[str, str], claude_bin: str | None) -> dict:
+    from app.claude_profiles import check_status_org, parse_profile_auth_json
+
     preflight = run_preflight(profile, env)
     binary = _claude_binary(claude_bin)
     child_env = _isolated_env(profile, env)
@@ -226,23 +256,15 @@ def run_status(profile, env: Mapping[str, str], claude_bin: str | None) -> dict:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CliFailure(EXIT_CLAUDE, "claude_cli", f"claude auth status failed: {type(exc).__name__}") from exc
     try:
-        data = json.loads(proc.stdout or "{}")
-    except ValueError as exc:
+        data = parse_profile_auth_json(proc.stdout or "{}")
+    except (ValueError, RecursionError) as exc:
         raise CliFailure(EXIT_CLAUDE, "claude_cli", f"claude auth status returned non-JSON (exit {proc.returncode})") from exc
     if not isinstance(data, dict):
         raise CliFailure(EXIT_CLAUDE, "claude_cli", "claude auth status returned an unexpected payload")
     expected_dir = os.path.realpath(preflight["config_dir"]["path"])
     reported_dir = str(data.get("configDirectory") or "")
     config_matches = bool(reported_dir) and os.path.realpath(reported_dir) == expected_dir
-    reported_orgs = _org_ids(data)
-    if not profile.expected_org_id:
-        org_check = "not_configured"
-    elif not reported_orgs:
-        org_check = "not_reported"
-    elif profile.expected_org_id in reported_orgs:
-        org_check = "match"
-    else:
-        org_check = "mismatch"
+    org_check = check_status_org(profile, data)
     logged_in = data.get("loggedIn") is True
     ok = logged_in and config_matches and org_check in {"match", "not_configured"}
     report = {
@@ -322,14 +344,14 @@ def run_list() -> dict:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Isolated Claude profile operator CLI")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("list", help="show configured profiles and validation errors")
-    for name in ("preflight", "status", "login"):
-        cmd = sub.add_parser(name)
-        cmd.add_argument("--profile", required=True)
+    for name in ("list", "preflight", "status", "login"):
+        cmd = sub.add_parser(name, help="show configured profiles and validation errors" if name == "list" else None)
         cmd.add_argument(
-            "--env-file", default=str(REPO_ROOT / ".env"),
-            help="service .env to read ONLY the profile proxy variable from ('' to skip)",
+            "--env-file",
+            help="read approved settings from this file (default: repository .env if present, '' to skip)",
         )
+        if name != "list":
+            cmd.add_argument("--profile", required=True)
         if name in {"status", "login"}:
             cmd.add_argument("--claude-bin", default=None)
         if name == "login":
@@ -340,18 +362,34 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        if args.command == "list":
-            payload = run_list()
-            _emit({"command": "list", **payload})
-            return EXIT_OK if payload["ok"] else EXIT_CONFIG
-        profile = _load_profile(args.profile)
-        env = trusted_environment(profile, Path(args.env_file) if args.env_file else None)
-        if args.command == "preflight":
-            payload = run_preflight(profile, env)
-        elif args.command == "status":
-            payload = run_status(profile, env, args.claude_bin)
-        else:
-            payload = run_login(profile, env, args.claude_bin, args.email)
+        use_default_env = args.env_file is None
+        env_file = Path(args.env_file) if args.env_file else None
+        if use_default_env:
+            env_file = REPO_ROOT / ".env"
+        values = None
+        if env_file is not None:
+            values = _read_env_file(env_file, _BOOTSTRAP_ENV_KEYS, missing_ok=use_default_env)
+        with _bootstrap_environment(values or {}):
+            if args.command == "list":
+                payload = run_list()
+                _emit({"command": "list", **payload})
+                return EXIT_OK if payload["ok"] else EXIT_CONFIG
+            profile = _load_profile(args.profile)
+            proxy_values = None
+            if env_file is not None and values is not None:
+                keys = (profile.proxy_env, _TUNNEL_PORT_KEY)
+                proxy_values = _read_env_file(env_file, (*_BOOTSTRAP_ENV_KEYS, *keys))
+                if proxy_values is None or any(
+                    values.get(key) != proxy_values.get(key) for key in _BOOTSTRAP_ENV_KEYS
+                ):
+                    raise CliFailure(EXIT_CONFIG, "env_file", "environment file changed during profile lookup")
+            env = trusted_environment(profile, values=proxy_values)
+            if args.command == "preflight":
+                payload = run_preflight(profile, env)
+            elif args.command == "status":
+                payload = run_status(profile, env, args.claude_bin)
+            else:
+                payload = run_login(profile, env, args.claude_bin, args.email)
         _emit({"command": args.command, **payload})
         return EXIT_OK if payload.get("ok") else EXIT_CLAUDE
     except CliFailure as failure:

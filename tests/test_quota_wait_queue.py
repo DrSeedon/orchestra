@@ -384,6 +384,7 @@ async def test_model_change_rechecks_held_delivery_with_new_route_policy(
     from app.models import resolve_model
     from app.routes import sessions as session_routes
     from app.session import AgentSession
+    from tests.mcp_request import verified_mcp_request
 
     monkeypatch.setenv("ORCHESTRA_STUDIO_PATH_TOKENS", SCOPE.lstrip("/"))
     if new_model in {"hubopus", "hubsonnet"}:
@@ -451,6 +452,7 @@ async def test_model_change_rechecks_held_delivery_with_new_route_policy(
     response = await session_routes.change_model(
         TARGET_NAME, {"scope": SCOPE, "model": new_model, "via": "mcp",
                       "model_reason": "Creative task on the new hub route"},
+        verified_mcp_request(monkeypatch, SCOPE),
     )
     await worker._drain_persist()
     await _drain()

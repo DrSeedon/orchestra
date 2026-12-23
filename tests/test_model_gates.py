@@ -89,11 +89,13 @@ async def test_mcp_change_model_rejects_manual_only_models_before_loading(model,
     from app.routes import sessions as routes
     from fastapi.responses import JSONResponse
     from unittest.mock import AsyncMock
+    from tests.mcp_request import verified_mcp_request
 
     ensure_loaded = AsyncMock(side_effect=AssertionError("gate must run before loading"))
     monkeypatch.setattr(routes.manager, "ensure_loaded", ensure_loaded)
     response = await routes.change_model(
         "worker", {"scope": "/tmp", "model": model, "via": "mcp"},
+        verified_mcp_request(monkeypatch, "/tmp"),
     )
     assert isinstance(response, JSONResponse)
     assert response.status_code == 409

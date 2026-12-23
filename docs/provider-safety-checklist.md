@@ -78,6 +78,17 @@ contract tests: `tests/test_claude_isolated_profiles.py`.
   fail-closed preflight first (latch, `0700` dir, verified residential egress, country pin),
   then `claude auth login --claudeai` in the isolated environment, then `status` verifies
   `loggedIn`, the reported config directory and `expected_org_id`. Output is sanitized.
+  For a new profile, stage its registry entry with `allow_dashboard=false` and
+  `allow_agents=false`. Keep both flags false through preflight, login and status
+  verification. After successful verification, enable only the access the profile needs.
+  The `list`, `preflight`, `login` and `status` commands use the repository `.env`
+  when it exists. Use `--env-file <path>` to select a different file.
+  The command reads literal `ORCHESTRA_DB_PATH`, `ORCHESTRA_DISABLED_PROVIDERS_FILE`,
+  `ORCHESTRA_DISABLED_CLAUDE_PROFILES`, `ORCHESTRA_PROVIDER_ACCOUNTS_FILE` and
+  `ORCHESTRA_CLAUDE_PROFILES_FILE` before profile lookup. Nonempty process path
+  settings take precedence and disabled profile IDs from both sources are combined.
+  After lookup, the selected profile's proxy variable and tunnel port are available
+  for preflight. Pass `--env-file ''` to use only the process environment.
 - **Network routing audit**: when the residential proxy chains through a split-routing tunnel,
   confirm that the Claude API, OAuth and console domains and their IP ranges route to the
   residential outbound (not direct), before the first login.

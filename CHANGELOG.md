@@ -10,6 +10,9 @@
   into two timestamped fragments. Inline code stays visible as the reply fills in
   (V-1819).
 
+- **Fixed** Enforce operator profile isolation and OAuth safeguards during
+  sign-in, session startup, and model changes.
+
 - **Fixed** Forced archival can recover a legacy worker after Git leaves
   Python cache files behind. It verifies the original assignment and keeps
   the worker branch intact (V-1815).

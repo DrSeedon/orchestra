@@ -79,6 +79,7 @@ class BackendBuildContext:
     hub_bridge: object | None = None            # hub_outbox.HubBridge, only read by the hub runtime
     owned_dirs_source: Callable[[], object] | None = None   # live owned_dirs for backends that outlive a turn
     hub_context_source: Callable[[], dict] | None = None   # existing role/task/scope identity, re-read per boundary
+    claude_profile_surface: str | None = None
 
 
 @dataclass(frozen=True)
@@ -214,7 +215,7 @@ def _load_user_mcp_servers(config_dir: str) -> dict:
 
 def _claude_factory(context: BackendBuildContext) -> BackendLike:
     from app.backend_claude import ClaudeBackend
-    from app.db import get_profile
+    from app.db import get_profile, validate_legacy_profile_config_dirs
     from app.pipeline import get_role
 
     try:
@@ -244,6 +245,13 @@ def _claude_factory(context: BackendBuildContext) -> BackendLike:
 
             profile_config_dir = require_claude_profile(isolated_profile).config_dir
             config_dir = profile_config_dir
+        else:
+            # MCP resolves a saved directory in this process. The CLI resolves
+            # its effective config directory from the session working directory.
+            cli_dir = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+            validate_legacy_profile_config_dirs(
+                profile_config_dir, Path(context.cwd) / os.path.expanduser(cli_dir),
+            )
     user_mcp = (
         _load_user_mcp_servers(profile_config_dir)
         if not context.validation_profile
@@ -262,6 +270,8 @@ def _claude_factory(context: BackendBuildContext) -> BackendLike:
         ),
         config_dir=config_dir,
         inherit_claude_md=inherit,
+        profile_scope=context.scope,
+        profile_surface=context.claude_profile_surface,
         user_mcp_servers=user_mcp,
         effort=context.effort,
         history_import=context.history_import,

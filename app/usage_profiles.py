@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 
+from app.claude_profiles import ClaudeProfileError, require_profile_org
 from app.provider_accounts import ProviderAccount, is_provider_account_disabled, load_provider_accounts
 
 FAMILIES = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
@@ -28,8 +29,10 @@ def profile_label(provider: str, badge: str | None, display_name: str | None) ->
 
 
 def profile_ref(account: ProviderAccount) -> str:
-    # Detect a new login directory under an existing id without storing its path.
+    # Separate login directories and pinned identities without storing either.
     identity = (account.provider, account.account_id, account.auth_home, account.expected_workspace_id)
+    if account.claude_profile and account.claude_profile.expected_org_id:
+        identity += (account.claude_profile.expected_org_id,)
     return hashlib.sha256("\0".join(identity).encode()).hexdigest()
 
 
@@ -84,11 +87,17 @@ def current_windows(windows: list[dict], observed: float, now: float) -> list[di
 
 
 def eligible(account: ProviderAccount) -> bool:
-    return (
-        account.provider in FAMILIES and account.allow_dashboard and not account.disabled
-        and (account.provider != "claude" or account.claude_profile is not None)
-        and not is_provider_account_disabled(account.account_id)
-    )
+    if account.provider not in FAMILIES or not account.allow_dashboard or account.disabled:
+        return False
+    if account.provider == "claude":
+        if account.claude_profile is None:
+            return False
+        # Cache hits skip the credential reader. Recheck even for warm observations.
+        try:
+            require_profile_org(account.claude_profile)
+        except ClaudeProfileError:
+            return False
+    return not is_provider_account_disabled(account.account_id)
 
 
 class UsageProfiles:

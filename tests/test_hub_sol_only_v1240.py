@@ -135,6 +135,7 @@ async def test_auth_startup_refresh_without_endpoint_preserves_registry(monkeypa
 async def test_forbidden_requests_do_not_allocate_or_load(admission, monkeypatch, tmp_path, model, operation):
     from app import manager as module
     from app.routes import sessions
+    from tests.mcp_request import verified_mcp_request
     lookup = Mock()
     loaded = AsyncMock()
     monkeypatch.setattr(module, 'get_session_by_name', lookup)
@@ -147,9 +148,15 @@ async def test_forbidden_requests_do_not_allocate_or_load(admission, monkeypatch
         assert not manager.sessions
         lookup.assert_not_called()
     else:
-        result = await sessions.change_model('worker', {
+        body = {
             'model': model, 'model_reason': 'creative',
-            'via': 'mcp' if operation == 'agent_change' else 'dashboard'})
+            'via': 'mcp' if operation == 'agent_change' else 'dashboard',
+        }
+        request = None
+        if operation == 'agent_change':
+            body['scope'] = str(tmp_path)
+            request = verified_mcp_request(monkeypatch, body['scope'])
+        result = await sessions.change_model('worker', body, request)
         assert result.status_code == 409
         assert models.HUB_SOL_ONLY_RULE in result.body.decode()
     loaded.assert_not_awaited()
