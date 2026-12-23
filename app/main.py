@@ -29,6 +29,10 @@ from app.message_deliveries import recover_message_deliveries
 from app import restart_guard
 from app.static_gzip import COMPRESS_LEVEL, MINIMUM_SIZE, GZipMiddleware, VersionedStatic
 
+# Load the Claude backend with the web process's runtime registry. Otherwise
+# a deploy before first use can pair an old factory with new admission checks.
+importlib.import_module("app.backend_claude")
+
 logger = logging.getLogger("orchestra")
 # Uvicorn настраивает только свои логгеры, рутовый остаётся без хендлера → всё, что Orchestra
 # пишет на INFO, съедает lastResort (WARNING). Так пропадал весь жизненный цикл RAG-бэкфилла,

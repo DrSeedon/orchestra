@@ -2559,7 +2559,8 @@ async def rollback_session(name: str, req: ScopeRequest, index: int = -1, reques
             return JSONResponse({"error": "rollback target changed"}, status_code=409)
         if session.status.value == "running":
             return JSONResponse({"error": "agent is running"}, status_code=400)
-        if session._compacting:
+        source_profile = claude_profile_for_model(session.model)
+        if source_profile is not None and session._compacting:
             return JSONResponse({"error": "cannot roll back while compacting"}, status_code=409)
         if not session.session_id_history:
             return JSONResponse({"error": "no session history"}, status_code=400)
@@ -2568,7 +2569,6 @@ async def rollback_session(name: str, req: ScopeRequest, index: int = -1, reques
         except IndexError:
             return JSONResponse({"error": f"invalid index {index}"}, status_code=400)
 
-        source_profile = claude_profile_for_model(session.model)
         if claude_profile_for_model(entry.get("model")) != source_profile:
             return JSONResponse({"error": "rollback requires the same Claude profile owner"}, status_code=403)
         restore_route = bool(entry.get("runtime") and entry.get("model"))

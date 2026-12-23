@@ -7349,11 +7349,14 @@ class AgentSession:
             claude_profile_for_model(old_model) != claude_profile_for_model(new_model)
             or provider_account_for_model(old_model) != provider_account_for_model(new_model)
         )
+        profile_options = {}
+        if claude_profile_surface is not None:
+            profile_options["claude_profile_surface"] = claude_profile_surface
         if (runtime_changed or clean_handoff or relay_model_change or profile_boundary
                 or old_model.startswith("hub-") != new_model.startswith("hub-")):
             return await self._change_runtime_chat_locked(
                 new_model, old_model, old_runtime, clean_handoff=clean_handoff,
-                claude_profile_surface=claude_profile_surface,
+                **profile_options,
             )
         runtime_capabilities = get_runtime(new_runtime).capabilities
         if runtime_capabilities.model_retarget:
@@ -7361,7 +7364,7 @@ class AgentSession:
                 new_model,
                 old_model,
                 new_runtime,
-                claude_profile_surface=claude_profile_surface,
+                **profile_options,
             )
         if not runtime_capabilities.resume_across_models:
             return {

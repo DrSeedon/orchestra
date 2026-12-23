@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** Isolated Claude sessions retain their project scope when first used
+  after a code update.
+
 - **Fixed** Prompt-cache warnings compare compatible requests and stay out of chat.
 - **Fixed** Unexpected turn failures show a reason when the runtime ends without an explanation.
 - **Fixed** Background jobs recover orphaned waits and prevent duplicate completion notices across restarts.
