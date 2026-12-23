@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** A message arriving mid-reply no longer splits a streamed chat badge
+  into two timestamped fragments. Inline code stays visible as the reply fills in
+  (V-1819).
+
 - **Fixed** Forced archival can recover a legacy worker after Git leaves
   Python cache files behind. It verifies the original assignment and keeps
   the worker branch intact (V-1815).

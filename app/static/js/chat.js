@@ -2604,6 +2604,9 @@ const _RICH_CALLOUTS = {
 const _RICH_INLINE_START = new RegExp(':(?:' + [...Object.keys(_RICH_BADGES), 'bar'].join('|') + ')\\[');
 const _RICH_INLINE_LABEL = /(?:`[^`\r\n]+`|\[[^\[\]\r\n]+\]\((?:[^\s()<>]|\([^\s()<>]*\))+\)|[^\[\]\r\n`])+/;
 const _RICH_INLINE = new RegExp(String.raw`^:([a-z]+)\[(${_RICH_INLINE_LABEL.source})\]`);
+// At the live edge the last code span may still be open. Never synthesize a
+// closing bracket in the source, which would also change escapes and code blocks.
+const _RICH_INLINE_PREVIEW = new RegExp(String.raw`^:([a-z]+)\[((?:${_RICH_INLINE_LABEL.source})?(?:\x60[^\x60\r\n]*)?)$`);
 const _RICH_TABLE_INLINE = new RegExp(String.raw`:[A-Za-z][\w-]*\[${_RICH_INLINE_LABEL.source}\]`, 'g');
 const _RICH_TABLE_INLINE_START = /:[A-Za-z][\w-]*\[/;
 const _RICH_INLINE_IN_LABEL = /(\\*):([a-z]+)\[((?:\[[^\[\]\r\n]+\]\((?:[^\s()\r\n<>]+|\([^\s()\r\n<>]*\))+\)|[^\[\]\r\n`])+)\]/g;
@@ -2786,7 +2789,7 @@ function _tokenizeRichTable(src) {
     return token;
 }
 
-function renderRichMarkdown(text) {
+function renderRichMarkdown(text, live = false) {
     if (!_RICH_INLINE_START.test(text) && !text.includes('[!')) {
         const options = text.includes('|') && _RICH_TABLE_INLINE_START.test(text)
             ? {tokenizer: Object.assign(new marked.Tokenizer(), {table: _tokenizeRichTable})}
@@ -2804,7 +2807,11 @@ function renderRichMarkdown(text) {
             level: 'inline',
             start(src) { return src.search(_RICH_INLINE_START); },
             tokenizer(src) {
-                const match = _RICH_INLINE.exec(src);
+                let match = _RICH_INLINE.exec(src);
+                if (!match && src.startsWith(':') && this.lexer.options.liveSource?.endsWith(src)) {
+                    match = _RICH_INLINE_PREVIEW.exec(src);
+                    if (match?.[1] === 'bar') return;
+                }
                 if (!match) return;
                 const [, kind, label] = match;
                 if (kind === 'bar' || Object.hasOwn(_RICH_BADGES, kind)) {
@@ -2848,6 +2855,7 @@ function renderRichMarkdown(text) {
         },
     });
     const html = _richMarkdownParser.parse(text, {
+        liveSource: live ? text : null,
         breaks: marked.defaults.breaks,
         gfm: marked.defaults.gfm,
     });
@@ -2923,7 +2931,7 @@ function _streamRenderTick() {
     const sinceLastParse = now - _streamLastParse;
     if (sinceLastParse >= _STREAM_PARSE_INTERVAL || !streamPending) {
         _streamLastParse = now;
-        streamBubble.innerHTML = renderRichMarkdown(streamContent);
+        streamBubble.innerHTML = renderRichMarkdown(streamContent, true);
     }
     // Typing cursor — remove stale one before adding
     const oldCur = streamBubble.querySelector('.typing-cursor');
@@ -2957,6 +2965,10 @@ function _sealLiveStreamForChronologicalEntry(chat) {
     }
     if (!streamBubble) return;
     if (targetChat && streamBubble.parentNode !== targetChat) return;
+    if (_streamDeferredFinal) {
+        _finalizeStreamBubble(_streamDeferredFinal.finalText, _streamDeferredFinal.ts);
+        return;
+    }
     _streamFlush();
     const text = streamContent || '';
     const hasContent = Boolean(text.trim()) || Boolean(
@@ -2974,9 +2986,13 @@ function _sealLiveStreamForChronologicalEntry(chat) {
     bubble.classList.remove('streaming');
     const oldCur = bubble.querySelector('.typing-cursor');
     if (oldCur) oldCur.remove();
-    bubble.innerHTML = renderRichMarkdown(text);
+    const id = bubble.dataset.segmentId;
+    bubble.innerHTML = renderRichMarkdown(text, Boolean(id));
     bubble.dataset.chatTimelineType = 'text';
-    _sealedStreamFragments.push({ node: bubble, text });
+    // A runtime segment can still receive deltas and its authoritative row.
+    // Only anonymous streams need the cumulative-prefix heuristic.
+    if (id) _acpSegments.set(id, {node: bubble, content: text, final: false});
+    else _sealedStreamFragments.push({ node: bubble, text });
     if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
     if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
 }
@@ -9134,6 +9150,17 @@ function _acpSegmentPrecedesLive(liveNode, segmentId) {
     if (newScope && liveScope && newScope !== liveScope) return false;
     return newOrder < liveOrder;
 }
+function _runtimeTextFollows(activeId, nextId) {
+    // SSE can deliver a new turn's partial before the previous turn's logs.
+    // Only compare step and sequence numbers within a known shared turn.
+    const scope = _acpSegmentScope(activeId);
+    if (!scope || scope !== _acpSegmentScope(nextId)) return false;
+    const activeStep = _acpSegmentOrder(activeId);
+    const nextStep = _acpSegmentOrder(nextId);
+    if (activeStep === null || nextStep === null) return false;
+    if (nextStep !== activeStep) return nextStep > activeStep;
+    return Number(nextId.split(':')[4] || 0) > Number(activeId.split(':')[4] || 0);
+}
 function _hasStreamBubbleContent() {
     if (typeof streamBubble === 'undefined' || !streamBubble || !streamBubble.isConnected) return false;
     if ((typeof streamContent === 'string' && streamContent.trim())
@@ -9179,7 +9206,10 @@ function _firstLiveAcpSegment(chat, options) {
 }
 function _renderAcpSegment(type, content, ts, anchor, payload) {
     const id = String(payload?.item_id || payload?.event_id || '');
-    if (!id.startsWith('acp:') || !['stream','text','thinking_stream','thinking'].includes(type)) return false;
+    const sealedRuntime = id.startsWith('rt:acp:') && _acpSegments.has(id)
+        && (type === 'text' || type === 'stream');
+    if (!id.startsWith('acp:') && !sealedRuntime) return false;
+    if (!['stream','text','thinking_stream','thinking'].includes(type)) return false;
     const isThought = type === 'thinking' || type === 'thinking_stream';
     if (HIDE_THINKING && isThought) return true;
     const chat = _chatRoot();
@@ -9266,7 +9296,7 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         }
     } else {
         segment.node.classList.toggle('streaming', effectiveLive);
-        segment.node.innerHTML = renderRichMarkdown(segment.content);
+        segment.node.innerHTML = renderRichMarkdown(segment.content, live);
     }
     if (!isThought && typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(segment.node, type, ts);
     if (!live) {
@@ -9276,6 +9306,11 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         addTimestamp(segment.node, ts);
         if (type === 'text') {
             addCopyBtn(segment.node, segment.content);
+            if (sealedRuntime) {
+                renderImages(segment.node, segment.content);
+                if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
+                if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
+            }
             if (payload?.trunc) _attachTruncNotice(segment.node, payload, type, ts, segment);
         }
         if (typeof _scheduleChatReadCapture === 'function') _scheduleChatReadCapture();
@@ -9661,6 +9696,21 @@ function addChatEntry(type, content, ts, anchor, payload) {
 
     if (_renderCompactToolEntry(type, content, ts, payload, chat, anchor, _insertAndFollow, _isBase64Image, toolMeta, _toolInsertOpts)) return;
 
+    // A runtime ACP text ID is stable across deltas and the durable row.
+    // Keep the active segment paced. Late rows for another segment must not
+    // consume this buffer, even when both belong to the same turn step.
+    const itemId = String(payload?.item_id || payload?.event_id || '');
+    const runtimeId = (type === 'stream' || type === 'text') && itemId.startsWith('rt:acp:') ? itemId : '';
+    const activeId = streamBubble?.dataset?.segmentId || '';
+    if (type === 'stream' && runtimeId && runtimeId !== activeId
+        && chat.querySelector(`[data-segment-id="${CSS.escape(runtimeId)}"]`)) return;
+    if (type === 'stream' && runtimeId && runtimeId === activeId && _streamDeferredFinal) return;
+    if (!anchor && !replayingHistory && streamBubble && runtimeId !== activeId
+        && (type === 'stream' || (type === 'text' && activeId && runtimeId
+            && _runtimeTextFollows(activeId, runtimeId)))) {
+        _sealLiveStreamForChronologicalEntry(chat);
+    }
+
     // Stream events feed the typewriter buffer — RAF loop renders incrementally
     if (type === 'stream') {
         removeWaitingIndicator();
@@ -9670,12 +9720,17 @@ function addChatEntry(type, content, ts, anchor, payload) {
             streamBubble = document.createElement('div');
             streamBubble.className = 'px-3 py-2 rounded-lg text-sm break-words chat-bot markdown-body streaming';
             streamBubble.style.position = 'relative';
+            if (runtimeId) streamBubble.dataset.segmentId = runtimeId;
             const agentColor = agentColors[selectedAgent];
             if (agentColor) streamBubble.style.borderLeft = `3px solid ${agentColor}`;
             _insert(streamBubble, { live: true });
             if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
             if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
             _streamLastParse = 0;
+            _streamPacer = new LivePacer();
+        } else if (runtimeId && payload.replace) {
+            streamContent = '';
+            streamPending = '';
             _streamPacer = new LivePacer();
         }
         streamPending += content;
@@ -9687,10 +9742,22 @@ function addChatEntry(type, content, ts, anchor, payload) {
     // 'text' event signals streaming finished — flush typewriter buffer,
     // replace with authoritative DB content, finalize with copy/timestamp.
     if (type === 'text') {
-        const textAnchor = (streamBubble && streamBubble.parentNode === chat) ? streamBubble : anchor;
+        const matchingStream = streamBubble && runtimeId === activeId;
+        let textAnchor = (streamBubble && streamBubble.parentNode === chat) ? streamBubble : anchor;
+        if (runtimeId && !matchingStream && !anchor && !replayingHistory) {
+            // A reconnect may skip the first partial. Durable rows arrive in
+            // log order, so an earlier reply belongs before even a sealed draft.
+            for (const [id, segment] of _acpSegments) {
+                if (segment.final || !id.startsWith('rt:acp:') || segment.node.parentNode !== chat) continue;
+                if (_runtimeTextFollows(id, runtimeId)) continue;
+                anchor = segment.node;
+                textAnchor = anchor;
+                break;
+            }
+        }
         _removeCodexThinkingLive('reasoning', '', textAnchor);
         _t3SealPrecedingGroup(chat, textAnchor, ts);
-        const activeSealed = _sealedStreamFragments.filter(f => f?.node?.isConnected);
+        const activeSealed = runtimeId ? [] : _sealedStreamFragments.filter(f => f?.node?.isConnected);
         if (activeSealed.length) {
             const textStr = String(content || '');
             const lastSealed = activeSealed[activeSealed.length - 1];
@@ -9702,7 +9769,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
                     frag.node.dataset.chatTimelineType = 'text';
                 }
             };
-            if (!streamBubble && textStr.trim() && textStr.trim() === (lastSealed.text || '').trim()) {
+            if (!matchingStream && textStr.trim() && textStr.trim() === (lastSealed.text || '').trim()) {
                 finishSealedMeta(activeSealed.slice(0, -1));
                 lastSealed.node.classList.remove('streaming');
                 lastSealed.node.innerHTML = renderRichMarkdown(textStr);
@@ -9722,7 +9789,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 finishSealedMeta(activeSealed);
                 _sealedStreamFragments = [];
                 if (!remainder.trim()) {
-                    if (streamBubble) {
+                    if (matchingStream) {
                         _streamFlush();
                         streamBubble.remove();
                         streamBubble = null;
@@ -9743,7 +9810,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 _sealedStreamFragments = [];
             }
         }
-        if (streamBubble) {
+        if (matchingStream) {
             _lastFinalizedStreamHasLogId = Boolean(payload && payload.id != null);
             _stampChatLogNode(streamBubble, payload);
             _completeStreamBubble(content, ts);
@@ -10098,6 +10165,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
     }
     else {
         _t3SealPrecedingGroup(chat, anchor, ts);
+        if (runtimeId) div.dataset.segmentId = runtimeId;
         div.innerHTML = renderRichMarkdown(content);
         const agentColor = agentColors[selectedAgent];
         if (agentColor) div.style.borderLeft = `3px solid ${agentColor}`;

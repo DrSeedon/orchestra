@@ -1134,6 +1134,7 @@ def test_browser_inventory_is_explicit():
     "tests/test_model_catalog_frontend.py": 1,
     "tests/test_frontend_context_panel_468.py": 1,
     "tests/test_i18n_dashboard.py": 6,  # добавились с английской локалью #V-591
+    "tests/test_chat_rich_live_browser.py": 12,
     }
 
     result = subprocess.run(
