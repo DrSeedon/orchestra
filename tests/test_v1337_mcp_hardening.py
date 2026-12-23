@@ -234,6 +234,7 @@ async def test_owned_dirs_schema_lists_native_first(api):
 
 @pytest.mark.asyncio
 async def test_git_timeout_preserves_unknown_dirty_state(monkeypatch, tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     found = SimpleNamespace(id="w-1", worktree_path=str(tmp_path), base_branch="main",
                             to_dict=lambda: {"status": "idle"})
     monkeypatch.setattr(sessions.manager, "get_by_name", lambda *_: found)

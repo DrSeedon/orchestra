@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
 import tempfile
@@ -16,6 +17,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Literal, NotRequired, TypedDict
 
@@ -166,6 +168,67 @@ def _apply_symlink(repo: Path, wt_path: Path, sl: "Symlink", *, include_dotenv: 
     return True
 
 
+class WorktreeRemovalError(RuntimeError):
+    """The checkout cannot be identified or removed safely."""
+
+
+def _git_env() -> dict[str, str]:
+    # A caller may itself be running in a Git hook. Its repository, index,
+    # object store and injected configuration must never select our checkout.
+    return {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("GIT_") or key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+        or key in {"GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"}
+        or (key == "GIT_CONFIG_GLOBAL" and value == os.devnull)
+    }
+
+
+def _linked_admin(root: Path) -> Path:
+    """Check both directions of the gitfile link, including relative gitdirs."""
+    marker = root / ".git"
+    raw = os.fsdecode(marker.read_bytes()).rstrip("\r\n")
+    if not raw.startswith("gitdir: "):
+        raise WorktreeRemovalError(f"invalid .git file at {root}")
+    target = root / raw.removeprefix("gitdir: ")
+    admin = target.resolve(strict=True)
+    if admin != Path(os.path.abspath(target)):
+        raise WorktreeRemovalError(f"symlinked gitdir for {root}")
+    if admin.parent.name != "worktrees" or admin.parent.parent.name != ".git":
+        raise WorktreeRemovalError(
+            f"separate gitfile repositories and external Git directories are not supported: {root}"
+        )
+    for name, expected in (("gitdir", marker), ("commondir", admin.parent.parent)):
+        pointer = admin / name
+        if not stat.S_ISREG(pointer.lstat().st_mode):
+            raise WorktreeRemovalError(f"invalid worktree {name} at {admin}")
+        target = os.fsdecode(pointer.read_bytes()).rstrip("\r\n")
+        if (admin / target).resolve(strict=True) != expected:
+            raise WorktreeRemovalError(f"worktree {name} mismatch for {root}")
+    return admin
+
+
+def bounded_git_env(path: str | Path) -> dict[str, str]:
+    """Require a checkout here and keep Git here even if the marker disappears."""
+    if not path:
+        raise WorktreeRemovalError("missing worktree path for .git")
+    try:
+        root = Path(path).absolute()
+        if root.is_symlink() or root.resolve(strict=True) != root:
+            raise WorktreeRemovalError(f"symlink or ambiguous path to .git at {root}")
+        mode = (root / ".git").lstat().st_mode
+        if stat.S_ISREG(mode):
+            _linked_admin(root)
+        elif not stat.S_ISDIR(mode):
+            raise WorktreeRemovalError(f"invalid or symlinked .git at {root}")
+    except WorktreeRemovalError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise WorktreeRemovalError(f"missing or invalid .git at {path}: {error}") from error
+    if os.pathsep in str(root.parent):
+        raise WorktreeRemovalError(f"cannot bound Git discovery at {root}")
+    return {**_git_env(), "GIT_CEILING_DIRECTORIES": str(root.parent)}
+
+
 def _git_cmd(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     """Run command as agent user if ORCHESTRA_AGENT_UID is set (cap_drop=ALL workaround)."""
     deadline = _wip_deadline.get()
@@ -174,6 +237,14 @@ def _git_cmd(args: list[str], **kwargs) -> subprocess.CompletedProcess:
         if remaining <= 0:
             raise TimeoutError("WIP inspection deadline exceeded")
         kwargs["timeout"] = min(5, remaining, kwargs.get("timeout", 5))
+    if args[0] == "git" and "env" not in kwargs:
+        path = args[2] if args[1] == "-C" else kwargs["cwd"]
+        try:
+            kwargs["env"] = bounded_git_env(path)
+        except WorktreeRemovalError as error:
+            if kwargs.get("text"):
+                return subprocess.CompletedProcess(args, 128, "", str(error))
+            return subprocess.CompletedProcess(args, 128, b"", os.fsencode(str(error)))
     agent_uid = os.environ.get("ORCHESTRA_AGENT_UID")
     if agent_uid:
         import shutil as _sh
@@ -197,28 +268,12 @@ def _worktree_status(path: str | Path, *, nul: bool = False) -> subprocess.Compl
     result = _git_cmd(args, cwd=str(path), capture_output=True, text=True)
     if result.returncode != 0:
         return result
-    if _wip_deadline.get() is None:
-        result.stdout = private_folder.filter_worktree_status(path, result.stdout, nul=nul)
+    if result.stderr.strip():
+        # Git can exit successfully after skipping unreadable directories.
+        result.returncode = 128
         return result
 
-    # The shared-private filter normally shells out to resolve the main checkout.
-    # Use the deadline-aware Git runner for this read-only porcelain path.
-    marker = f"?? {private_folder.PRIVATE_REL}"
-    separator = "\0" if nul else "\n"
-    if marker in result.stdout.split(separator):
-        checkout = Path(path).resolve()
-        link = checkout / private_folder.PRIVATE_REL
-        if link.is_symlink():
-            shared = _resolve_repo(str(checkout), str(checkout)) / private_folder.PRIVATE_REL
-            if link != shared and shared.is_dir() and link.resolve() == shared.resolve():
-                records = iter(result.stdout.split(separator))
-                kept = []
-                for record in records:
-                    if record != marker:
-                        kept.append(record)
-                    if nul and ("R" in record[:2] or "C" in record[:2]):
-                        kept.append(next(records, ""))
-                result.stdout = separator.join(kept)
+    result.stdout = private_folder.filter_worktree_status(path, result.stdout, nul=nul)
     return result
 
 
@@ -307,7 +362,7 @@ def _tree_with_gitignore(repo: str, tree_oid: str, content: bytes) -> str | None
     os.close(fd)
     os.unlink(index_path)  # read-tree needs either a valid index or an absent file.
     try:
-        env = os.environ.copy()
+        env = bounded_git_env(repo)
         env["GIT_INDEX_FILE"] = index_path
         read = _git_cmd(["git", "read-tree", tree_oid], cwd=repo, env=env, capture_output=True)
         if read.returncode != 0:
@@ -438,33 +493,42 @@ def repo_root(path: str) -> str:
     inside the project directory, each with its own origin), so "same directory tree" and
     "same repository" are different questions (#67, #69).
     """
-    return str(_resolve_repo(path, path))
+    return str(_resolve_repo(path, path, discover=True))
 
 
 def _create_branch_ref(repo: Path, branch: str, initial_oid: str) -> None:
     created = _git_cmd(
         ["git", "update-ref", f"refs/heads/{branch}", initial_oid, ""],
-        cwd=str(repo), capture_output=True, text=True,
+        cwd=str(repo), capture_output=True, text=True, umask=0o077,
     )
     if created.returncode != 0:
         detail = created.stderr.strip() or created.stdout.strip() or f"exit {created.returncode}"
         raise RuntimeError(f"cannot create branch '{branch}': {detail}")
 
 
-def _worktree_registered(repo: Path, worktree: Path) -> bool:
+def _registered_paths(repo: Path, *, unused_branch: str = "") -> list[Path]:
     listed = _git_cmd(
-        ["git", "worktree", "list", "--porcelain"],
-        cwd=str(repo), capture_output=True, text=True,
+        ["git", "worktree", "list", "--porcelain", "-z"],
+        cwd=str(repo), capture_output=True, text=True, errors="surrogateescape",
     )
-    if listed.returncode != 0:
-        detail = listed.stderr.strip() or listed.stdout.strip() or f"exit {listed.returncode}"
-        raise RuntimeError(f"cannot inspect worktree registry: {detail}")
+    if listed.returncode or listed.stderr.strip():
+        detail = listed.stderr.strip() or f"exit {listed.returncode}"
+        raise WorktreeRemovalError(f"cannot inspect worktree registry: {detail}")
+    fields = listed.stdout.split("\0")
+    if unused_branch and f"branch refs/heads/{unused_branch}" in fields:
+        raise WorktreeRemovalError(f"worker branch already checked out: {unused_branch}")
+    paths = [
+        Path(field.removeprefix("worktree "))
+        for field in fields if field.startswith("worktree ")
+    ]
+    if not paths or paths[0] != repo or any(not path.is_absolute() for path in paths):
+        raise WorktreeRemovalError(f"invalid worktree registry for {repo}")
+    return paths
+
+
+def _worktree_registered(repo: Path, worktree: Path) -> bool:
     wanted = worktree.resolve()
-    return any(
-        Path(line[len("worktree "):]).resolve() == wanted
-        for line in listed.stdout.splitlines()
-        if line.startswith("worktree ")
-    )
+    return any(path.resolve() == wanted for path in _registered_paths(repo))
 
 
 def validate_repo_root(repo_path: str) -> Path:
@@ -473,9 +537,15 @@ def validate_repo_root(repo_path: str) -> Path:
     if not repo.is_dir():
         raise ValueError(f"repo_path does not exist: {repo_path}")
 
+    marker = repo / ".git"
+    if marker.is_symlink():
+        raise ValueError(f"repo_path must be a primary Git root; external Git directories are not supported: {repo}")
+    # Keep Git's diagnostics for a bare repo or a nested source directory.
+    # Only these two diagnostic probes may discover a containing checkout.
+    diagnostic = {} if marker.exists() else {"env": _git_env()}
     bare_check = _git_cmd(
         ["git", "rev-parse", "--is-bare-repository"],
-        cwd=str(repo), capture_output=True, text=True,
+        cwd=str(repo), capture_output=True, text=True, **diagnostic,
     )
     if bare_check.returncode != 0:
         # Git exits 128 both for "not a repository" and for "refuses to work here"
@@ -490,7 +560,7 @@ def validate_repo_root(repo_path: str) -> Path:
 
     top_check = _git_cmd(
         ["git", "rev-parse", "--show-toplevel"],
-        cwd=str(repo), capture_output=True, text=True,
+        cwd=str(repo), capture_output=True, text=True, **diagnostic,
     )
     if top_check.returncode != 0:
         detail = top_check.stderr.strip() or top_check.stdout.strip() or f"exit {top_check.returncode}"
@@ -535,15 +605,6 @@ def validate_repo_root(repo_path: str) -> Path:
             ["git", "rev-parse", "--show-toplevel"],
             cwd=str(primary), capture_output=True, text=True,
         )
-        worktrees_check = _git_cmd(
-            ["git", "worktree", "list", "--porcelain"],
-            cwd=str(repo), capture_output=True, text=True,
-        )
-        registered_paths = {
-            Path(line.removeprefix("worktree ")).resolve()
-            for line in worktrees_check.stdout.splitlines()
-            if line.startswith("worktree ")
-        }
         if (
             linked_gitfile
             and primary.is_dir()
@@ -552,11 +613,13 @@ def validate_repo_root(repo_path: str) -> Path:
             and common_dir.resolve() == primary_git.resolve()
             and primary_top.returncode == 0
             and Path(primary_top.stdout.strip()).resolve() == primary.resolve()
-            and worktrees_check.returncode == 0
-            and primary.resolve() in registered_paths
-            and repo.resolve() in registered_paths
         ):
-            return primary.resolve()
+            try:
+                paths = _registered_paths(primary.resolve())
+            except WorktreeRemovalError as error:
+                raise ValueError(str(error)) from error
+            if paths.count(repo) == 1:
+                return primary.resolve()
     raise ValueError(
         "repo_path must be a primary Git root or a linked worktree backed by its .git directory; "
         f"separate gitfile repositories and external Git directories are not supported: {repo_path}"
@@ -586,6 +649,10 @@ def resolve_worktree_context(repo_path: str) -> tuple[Path, str]:
 
 def resolve_base_branch(repo_path: str, requested: str = "") -> str:
     """Return a verified local base branch without consulting the current checkout."""
+    try:
+        bounded_git_env(repo_path)
+    except WorktreeRemovalError as error:
+        raise ValueError(str(error)) from error
     repo = _resolve_repo(repo_path, repo_path)
     branch = requested.strip()
     if branch.startswith("refs/heads/"):
@@ -816,8 +883,11 @@ def _exclude_worktree_artifacts(
     git_dir = Path(gd.stdout.strip())
     if not git_dir.is_absolute():
         git_dir = (wt_path / git_dir).resolve()
+    from app.worktree_dirs import workspace_directory
+
     exclude = git_dir / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with workspace_directory(exclude.parent, create=True, repair=True):
+        pass
     existing = exclude.read_text() if exclude.exists() else ""
     have = {line.strip() for line in existing.splitlines()}
     patterns = list(only if only is not None else _WORKTREE_EXCLUDES) + [f"/{p}" for p in (extra or [])]
@@ -834,13 +904,14 @@ def _enter_sparse_or_full(repo: Path, wt_path: Path, rule, task_id: str, ref: st
     """Populate a `--no-checkout` worktree through the sparse rule. A failure to set the rule up
     must not block the spawn: fall back to a full copy and say so."""
     patterns = sparse_worktree.build_patterns(rule, task_id, _git_cmd, repo, ref)
-    error = sparse_worktree.apply_patterns(wt_path, patterns, _git_cmd)
+    git = partial(_git_cmd, umask=0o077)
+    error = sparse_worktree.apply_patterns(wt_path, patterns, git)
     if error:
         logger.warning("sparse checkout rule not applied to %s, using a full copy: %s", wt_path, error)
-        _git_cmd(["git", "sparse-checkout", "disable"], cwd=str(wt_path),
+        git(["git", "sparse-checkout", "disable"], cwd=str(wt_path),
+            capture_output=True, text=True)
+    filled = git(["git", "reset", "-q", "--hard", "HEAD"], cwd=str(wt_path),
                  capture_output=True, text=True)
-    filled = _git_cmd(["git", "reset", "-q", "--hard", "HEAD"], cwd=str(wt_path),
-                      capture_output=True, text=True)
     if filled.returncode != 0:
         raise RuntimeError(
             f"git checkout of new worktree failed: {filled.stderr.strip() or filled.stdout.strip()}")
@@ -929,6 +1000,8 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
                     worktree_cfg: "WorktreeCfg | None" = None,
                     base_commit: str = "", sparse_task_id: str = "", *,
                     include_dotenv: bool = True) -> Worktree:
+    from app.worktree_dirs import workspace_directory
+
     repo = validate_repo_root(repo_path)
     if base_branch and base_commit:
         raise ValueError("pass either base_branch or base_commit, not both")
@@ -942,7 +1015,11 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
         # и тогда scope-имя папки/ветки врёт про то, какому репозиторию worktree принадлежит.
         repo_slug = _slugify(str(repo))
         wt_dir = WORKTREE_ROOT / repo_slug
-        _git_cmd(["mkdir", "-p", str(wt_dir)], capture_output=True)
+        # A restrictive service umask can remove owner execute from directories.
+        # Repair only the managed buckets and set the mask in checkout children.
+        for directory in (WORKTREE_ROOT, wt_dir):
+            with workspace_directory(directory, create=True, repair=True):
+                pass
         wt_path = wt_dir / name
 
         branch = _worker_branch(repo, name, task_id)
@@ -973,14 +1050,14 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
         if branch_created:
             result = _git_cmd(
                 ["git", "worktree", "add", *no_checkout, "--detach", str(wt_path), branch_initial_oid],
-                cwd=str(repo), capture_output=True, text=True,
+                cwd=str(repo), capture_output=True, text=True, umask=0o077,
             )
         else:
             if _is_branch_checked_out_elsewhere(str(repo), branch, wt_path):
                 raise ValueError(f"Branch '{branch}' is checked out in another worktree.")
             result = _git_cmd(
                 ["git", "worktree", "add", *no_checkout, str(wt_path), branch],
-                cwd=str(repo), capture_output=True, text=True,
+                cwd=str(repo), capture_output=True, text=True, umask=0o077,
             )
         if result.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {result.stderr.strip()}")
@@ -992,19 +1069,17 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
                     branch_initial_oid or branch,
                 )
             except Exception:
-                _git_cmd(["git", "worktree", "remove", str(wt_path), "--force"],
-                         cwd=str(repo), capture_output=True, text=True)
+                removed = _remove_linked_locked(repo, wt_path)
+                if removed.returncode:
+                    raise RuntimeError(f"sparse worktree cleanup failed: {removed.stderr.strip()}")
                 raise
 
         if branch_created:
             try:
                 _create_branch_ref(repo, branch, branch_initial_oid)
             except RuntimeError as create_error:
-                removed = _git_cmd(
-                    ["git", "worktree", "remove", str(wt_path), "--force"],
-                    cwd=str(repo), capture_output=True, text=True,
-                )
-                if removed.returncode != 0 and _worktree_registered(repo, wt_path):
+                removed = _remove_linked_locked(repo, wt_path)
+                if removed.returncode != 0:
                     detail = removed.stderr.strip() or removed.stdout.strip()
                     raise RuntimeError(
                         f"{create_error}; detached worktree cleanup failed: {detail}"
@@ -1012,15 +1087,12 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
                 raise
             checkout = _git_cmd(
                 ["git", "checkout", branch],
-                cwd=str(wt_path), capture_output=True, text=True,
+                cwd=str(wt_path), capture_output=True, text=True, umask=0o077,
             )
             if checkout.returncode != 0:
-                removed = _git_cmd(
-                    ["git", "worktree", "remove", str(wt_path), "--force"],
-                    cwd=str(repo), capture_output=True, text=True,
-                )
+                removed = _remove_linked_locked(repo, wt_path)
                 detail = checkout.stderr.strip() or checkout.stdout.strip()
-                if removed.returncode != 0 and _worktree_registered(repo, wt_path):
+                if removed.returncode != 0:
                     cleanup_detail = removed.stderr.strip() or removed.stdout.strip()
                     detail = f"{detail}; worktree cleanup failed: {cleanup_detail}"
                 raise RuntimeError(
@@ -1101,23 +1173,13 @@ def create_worktree(repo_path: str, name: str, task_id: str = "",
                     else:
                         branch_deleted = True
             if not cleanup_errors:
-                removed = _git_cmd(
-                    ["git", "worktree", "remove", str(wt_path), "--force"],
-                    cwd=str(repo), capture_output=True, text=True,
-                )
-                try:
-                    registered = _worktree_registered(repo, wt_path)
-                except RuntimeError as inspect_error:
-                    registered = True
-                    cleanup_errors.append(str(inspect_error))
-                if removed.returncode != 0 and registered:
+                removed = _remove_linked_locked(repo, wt_path)
+                if removed.returncode != 0:
                     cleanup_errors.append(
                         "worktree remove: "
                         f"{removed.stderr.strip() or removed.stdout.strip()}"
                     )
-                elif registered:
-                    cleanup_errors.append("worktree remains registered after removal")
-                if registered and branch_deleted:
+                if removed.returncode and branch_deleted:
                     restored = _git_cmd(
                         [
                             "git", "update-ref", f"refs/heads/{branch}",
@@ -1169,6 +1231,7 @@ def discard_prepared_worktree(repo_path: str, worktree: Worktree) -> None:
                     )
             return
 
+        _verify_linked(repo, wt_path)
         branch_deleted = False
         if worktree.branch_created:
             if not worktree.initial_head:
@@ -1209,18 +1272,9 @@ def discard_prepared_worktree(repo_path: str, worktree: Worktree) -> None:
                 )
             branch_deleted = True
 
-        removed = _git_cmd(
-            ["git", "worktree", "remove", str(wt_path), "--force"],
-            cwd=str(repo), capture_output=True, text=True,
-        )
-        try:
-            registered = _worktree_registered(repo, wt_path)
-        except RuntimeError as inspect_error:
-            registered = True
-            removal_detail = str(inspect_error)
-        else:
+        removed = _remove_linked_locked(repo, wt_path)
+        if removed.returncode != 0:
             removal_detail = removed.stderr.strip() or removed.stdout.strip()
-        if removed.returncode != 0 or registered or wt_path.exists():
             restore_error = ""
             if branch_deleted:
                 restored = _git_cmd(
@@ -1249,18 +1303,18 @@ def discard_prepared_worktree(repo_path: str, worktree: Worktree) -> None:
                 )
 
 
-def _resolve_repo(worktree_path: str, fallback_repo: str) -> Path:
-    wt = Path(worktree_path).resolve()
+def _resolve_repo(worktree_path: str, fallback_repo: str, *, discover: bool = False) -> Path:
+    wt = Path(worktree_path).resolve() if discover else Path(worktree_path).absolute()
     git_common = _git_cmd(
         ["git", "rev-parse", "--git-common-dir"],
-        cwd=str(wt), capture_output=True, text=True,
+        cwd=str(wt), capture_output=True, text=True, **({"env": _git_env()} if discover else {}),
     )
     if git_common.returncode == 0:
         git_dir = Path(git_common.stdout.strip())
         if not git_dir.is_absolute():
             git_dir = (wt / git_dir).resolve()
         return git_dir.parent
-    return Path(fallback_repo).resolve()
+    return Path(fallback_repo).resolve() if discover else Path(fallback_repo).absolute()
 
 
 def _clean_worktree_error(
@@ -1329,7 +1383,7 @@ def _target_dirty_overlap(
     expected_tree: str = "",
 ) -> dict:
     """Classify dirty paths in ``target_wt`` into overlapping vs unrelated against landed paths."""
-    wt_str = str(Path(target_wt).resolve())
+    wt_str = str(Path(target_wt).absolute())
     status = _worktree_status(wt_str, nul=True)
     if status.returncode != 0:
         detail = status.stderr.strip() or status.stdout.strip() or f"exit {status.returncode}"
@@ -1444,7 +1498,7 @@ def _run_pre_commit_hook(target_wt: Path, expected_tree: str) -> str | None:
     os.close(fd)
     os.unlink(tmp_index)  # read-tree expects either a valid index or an absent file.
     try:
-        env = {**os.environ, "GIT_INDEX_FILE": tmp_index}
+        env = {**bounded_git_env(target_wt), "GIT_INDEX_FILE": tmp_index}
         read = _git_cmd(
             ["git", "read-tree", expected_tree],
             cwd=str(target_wt), env=env, capture_output=True, text=True,
@@ -1739,18 +1793,17 @@ def _cherry_pick_branch(
         return written.stdout.strip(), len(commits), None
     finally:
         if worktree_added:
-            removed = _git_cmd(
-                ["git", "worktree", "remove", "--force", str(tmp_wt)],
-                cwd=repo, capture_output=True, text=True,
-            )
-            if removed.returncode != 0:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                _git_cmd(["git", "worktree", "prune"], cwd=repo, capture_output=True, text=True)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+            removed = _remove_linked_locked(Path(repo), tmp_wt)
+            if removed.returncode:
+                logger.warning("temporary worktree cleanup failed: %s", removed.stderr.strip())
+        try:
+            Path(tmp_dir).rmdir()
+        except OSError as error:
+            logger.warning("temporary worktree directory retained: %s", error)
 
 
 def _reset_worktree_to_ref(worktree_path: str, ref: str, repo_path: str) -> None:
-    wt = Path(worktree_path).resolve()
+    wt = Path(worktree_path).absolute()
     repo = _resolve_repo(worktree_path, repo_path)
     rev = _git_cmd(
         ["git", "rev-parse", ref],
@@ -1800,7 +1853,7 @@ def classify_head_drift(
         return out
     known = _git_cmd(
         ["git", "rev-parse", "--quiet", "--verify", f"{expected_head}^{{commit}}"],
-        cwd=str(Path(worktree_path).resolve()), capture_output=True, text=True,
+        cwd=str(Path(worktree_path).absolute()), capture_output=True, text=True,
     )
     if known.returncode != 0:
         out["class"] = "FATAL"
@@ -1808,7 +1861,7 @@ def classify_head_drift(
         return out
     ancestor = _git_cmd(
         ["git", "merge-base", "--is-ancestor", expected_head, actual_head],
-        cwd=str(Path(worktree_path).resolve()), capture_output=True, text=True,
+        cwd=str(Path(worktree_path).absolute()), capture_output=True, text=True,
     )
     if ancestor.returncode == 0:
         out["class"] = "BENIGN_ADVANCE"
@@ -1827,7 +1880,8 @@ def classify_head_drift(
 
 def inspect_worktree_identity(worktree_path: str) -> tuple[str, str]:
     """Return the current local branch and HEAD for later in-lock comparison."""
-    wt = Path(worktree_path).resolve()
+    bounded_git_env(worktree_path)
+    wt = Path(worktree_path).absolute()
     try:
         branch = _git_cmd(
             ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -1952,7 +2006,7 @@ def merge_worktree_to_main(
     commit_receipt: Callable[[dict], dict] | None = None,
     acceptance_note: str = "",
 ) -> MergeOutcome:
-    wt = Path(worktree_path).resolve()
+    wt = Path(worktree_path).absolute()
     repo = _resolve_repo(str(wt), repo_path)
 
     result = None
@@ -2658,7 +2712,7 @@ def _is_branch_checked_out_elsewhere(repo: str, branch: str, current_wt: Path) -
 
 
 def branch_content_status(worktree_path: str, base_ref: str) -> dict:
-    wt = Path(worktree_path).resolve()
+    wt = Path(worktree_path).absolute()
     git_kwargs = {
         "cwd": str(wt),
         "capture_output": True,
@@ -2666,6 +2720,7 @@ def branch_content_status(worktree_path: str, base_ref: str) -> dict:
         "timeout": 5,
     }
     try:
+        bounded_git_env(worktree_path)
         ahead = _git_cmd(
             ["git", "rev-list", f"{base_ref}..HEAD", "--count"],
             **git_kwargs,
@@ -2702,14 +2757,7 @@ def branch_content_status(worktree_path: str, base_ref: str) -> dict:
                 key for key in driver_config.stdout.split("\0") if key
             ))
 
-        raw_config_count = os.environ.get("GIT_CONFIG_COUNT", "0")
-        try:
-            config_count = int(raw_config_count)
-            if config_count < 0:
-                raise ValueError
-        except ValueError:
-            return {"error": f"invalid GIT_CONFIG_COUNT: {raw_config_count!r}"}
-        merge_env = os.environ.copy()
+        merge_env = bounded_git_env(wt)
         overrides = [
             ("merge.default", "text"),
             ("merge.renormalize", "false"),
@@ -2717,10 +2765,10 @@ def branch_content_status(worktree_path: str, base_ref: str) -> dict:
         ]
         for driver_key in driver_keys:
             overrides.append((driver_key, "false"))
-        for index, (key, value) in enumerate(overrides, start=config_count):
+        for index, (key, value) in enumerate(overrides):
             merge_env[f"GIT_CONFIG_KEY_{index}"] = key
             merge_env[f"GIT_CONFIG_VALUE_{index}"] = value
-        merge_env["GIT_CONFIG_COUNT"] = str(config_count + len(overrides))
+        merge_env["GIT_CONFIG_COUNT"] = str(len(overrides))
 
         prospective = _git_cmd([
             "git",
@@ -2780,7 +2828,7 @@ def branch_content_status(worktree_path: str, base_ref: str) -> dict:
     except subprocess.TimeoutExpired as e:
         command = " ".join(str(part) for part in e.cmd)
         return {"error": f"{command} timed out"}
-    except OSError as e:
+    except (OSError, WorktreeRemovalError) as e:
         return {"error": f"git content check failed: {type(e).__name__}: {e}"}
 
 
@@ -2793,7 +2841,7 @@ def promote_worktree_branch(
     expected_head: str,
 ) -> dict:
     """Rename taskless adhoc work without moving its committed HEAD."""
-    wt = Path(worktree_path).resolve()
+    wt = Path(worktree_path).absolute()
     repo = _resolve_repo(str(wt), str(wt))
     with repo_mutation_lock(repo):
         from_ref = resolve_base_branch(str(repo), from_ref)
@@ -2931,7 +2979,7 @@ def rollback_promoted_worktree_branch(
     expected_head: str,
 ) -> dict:
     """Undo only a promotion whose checked-out ref still owns the pinned HEAD."""
-    wt = Path(worktree_path).resolve()
+    wt = Path(worktree_path).absolute()
     repo = _resolve_repo(str(wt), str(wt))
     with repo_mutation_lock(repo):
         try:
@@ -3003,7 +3051,7 @@ def switch_worktree_branch(worktree_path: str, new_branch: str,
     может: сквош-мерж не сохраняет предка, а сравнение деревьев после доработки базы даёт
     конфликт. Поэтому решение принимает вызывающий (роут, у которого есть запись об операции
     мержа), а здесь только механизм."""
-    wt = Path(worktree_path).resolve()
+    wt = Path(worktree_path).absolute()
     repo = _resolve_repo(str(wt), str(wt))
     with repo_mutation_lock(repo):
         from_ref = resolve_base_branch(str(repo), from_ref)
@@ -3465,7 +3513,7 @@ def convert_worktree_to_sparse(
     committed files outside the cone leave the disk; untracked and ignored files stay, and the
     directories holding them are listed so nobody mistakes the leftovers for freed space.
     Dry run by default."""
-    wt = Path(worktree_path).resolve()
+    wt = Path(worktree_path).absolute()
     repo = _resolve_repo(str(wt), str(wt))
     rule = sparse_worktree.resolve_rule(worktree_cfg.sparse, repo)
     if rule is None:
@@ -3503,41 +3551,186 @@ def convert_worktree_to_sparse(
             return {"state": "failed", "reason": error, **result}
     after = _worktree_status(str(wt))
     left = {d.strip("/"): _dir_mb(wt / d.strip("/")) for d in rule.exclude if (wt / d.strip("/")).is_dir()}
-    return {"state": "converted", "status_clean": not after.stdout.strip(),
+    return {"state": "converted", "status_clean": not after.returncode and not after.stdout.strip(),
             "left_on_disk_mb": left, **result}
 
 
-def remove_worktree(repo_path: str, worktree_path: str) -> None:
+def _present(path: Path) -> bool:
+    """Only ENOENT is absence. A dangling symlink or permission error is not."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _check_removal_path(wt: Path) -> None:
+    if not wt.is_absolute() or ".." in wt.parts or wt == wt.parent:
+        raise WorktreeRemovalError(f"invalid worktree path: {wt}")
+    for part in reversed((wt, *wt.parents)):
+        if _present(part) and not stat.S_ISDIR(part.lstat().st_mode):
+            raise WorktreeRemovalError(f"symlink or non-directory in worktree path: {part}")
+
+
+def _verify_linked(repo: Path, wt: Path, expected_branch: str = "") -> Path:
+    _check_removal_path(wt)
+    marker = wt / ".git"
+    if not stat.S_ISREG(marker.lstat().st_mode):
+        raise WorktreeRemovalError(f"expected linked worktree .git file at {wt}")
+    admin = _linked_admin(wt)
+    if admin.parent != repo / ".git" / "worktrees" or validate_repo_root(str(wt)) != repo:
+        raise WorktreeRemovalError(f"worktree repository mismatch for {wt}")
+    if _present(admin / "locked"):
+        raise WorktreeRemovalError(f"cannot remove a locked working tree: {wt}")
+    if expected_branch:
+        branch = _git_cmd(["git", "symbolic-ref", "--quiet", "HEAD"],
+                          cwd=str(wt), capture_output=True, text=True)
+        if branch.returncode or branch.stdout.strip() != f"refs/heads/{expected_branch}":
+            raise WorktreeRemovalError(f"worker branch mismatch for {wt}")
+    return admin
+
+
+def _remove_linked_locked(repo: Path, wt: Path, expected_branch: str = "") -> subprocess.CompletedProcess:
+    """Common removal path under repo_mutation_lock, including spawn rollback.
+
+    Return failures to the rollback caller so it can restore a just-deleted ref.
+    """
+    from app.worktree_dirs import ensure_owner_tree
+
+    args = ["git", "worktree", "remove", str(wt), "--force"]
+    try:
+        original = wt.lstat()
+        admin = _verify_linked(repo, wt, expected_branch)
+        ensure_owner_tree(wt)
+        if not os.path.samestat(original, wt.lstat()) or _verify_linked(repo, wt, expected_branch) != admin:
+            raise WorktreeRemovalError(f"worktree changed during removal: {wt}")
+        result = _git_cmd(args, cwd=str(repo), capture_output=True, text=True)
+        if _present(wt) or _worktree_registered(repo, wt):
+            if result.returncode:
+                return result
+            raise WorktreeRemovalError(f"worktree remains on disk or registered: {wt}")
+        # A concurrent Git removal can win between verification and execution.
+        return subprocess.CompletedProcess(args, 0, result.stdout, result.stderr)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(args, 1, "", str(error))
+
+
+def _check_deregistered(repo: Path, wt: Path, expected_branch: str = "") -> None:
+    if _present(wt / ".git"):
+        raise WorktreeRemovalError(f"unexpected .git in worktree residue: {wt}")
+    if expected_branch and (
+        _branch_name_error(repo, expected_branch) or not _inspect_branch_ref(repo, expected_branch)
+    ):
+        raise WorktreeRemovalError(f"cannot verify retained worker branch: {expected_branch}")
+    for path in _registered_paths(repo, unused_branch=expected_branch):
+        real = path.resolve()
+        if real == wt or wt in real.parents or (real != repo and real in wt.parents):
+            raise WorktreeRemovalError(f"worktree still registered at {path}")
+
+
+def _remove_residue_locked(repo: Path, wt: Path, expected_branch: str) -> None:
+    """Delete only the inspected entries. Never recursively erase a replacement."""
+    from app.worktree_dirs import workspace_directory, workspace_subdirectory
+
+    _check_deregistered(repo, wt, expected_branch)
+    with workspace_directory(wt, repair=True) as root_fd:
+        # Scan before unlinking anything. Repair one directory at a time so
+        # we never enter a nested .git, follow links or cross a bind mount.
+        entries = []
+        pending = [Path(".")]
+        while pending:
+            directory = pending.pop()
+            with workspace_subdirectory(root_fd, directory, repair=True) as fd:
+                reader = os.open(".", os.O_DIRECTORY | os.O_RDONLY, dir_fd=fd)
+                try:
+                    names = set(os.listdir(reader))
+                finally:
+                    os.close(reader)
+                if ".git" in names or {"HEAD", "objects", "refs"} <= names:
+                    raise WorktreeRemovalError(f"nested Git repository in {wt / directory}")
+                children = {name: os.stat(name, dir_fd=fd, follow_symlinks=False) for name in names}
+                entries.append((directory, os.fstat(fd), children))
+                pending.extend(directory / name for name, info in children.items()
+                               if stat.S_ISDIR(info.st_mode))
+
+        _check_deregistered(repo, wt, expected_branch)
+        _check_removal_path(wt)
+        if not os.path.samestat(os.fstat(root_fd), wt.lstat()):
+            raise WorktreeRemovalError(f"worktree residue changed: {wt}")
+        # A new child will block rmdir, never become a deletion candidate.
+        for directory, expected, children in reversed(entries):
+            with workspace_subdirectory(root_fd, directory) as fd:
+                if not os.path.samestat(os.fstat(fd), expected):
+                    raise WorktreeRemovalError(f"directory changed: {wt / directory}")
+                for name, previous in children.items():
+                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if not os.path.samestat(previous, current):
+                        raise WorktreeRemovalError(f"entry changed: {wt / directory / name}")
+                    if stat.S_ISDIR(current.st_mode):
+                        os.rmdir(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+        if not os.path.samestat(os.fstat(root_fd), wt.lstat()):
+            raise WorktreeRemovalError(f"worktree residue changed: {wt}")
+        wt.rmdir()
+
+
+def remove_worktree(repo_path: str, worktree_path: str, *, force: bool = False,
+                    worker_name: str = "", expected_branch: str = "") -> None:
+    """Remove a verified linked tree or explicitly authorized managed residue.
+
+    The session owner checks other live claims. A legacy caller can pass a
+    different project scope for a linked checkout, never for orphan recovery.
+    """
     wt = Path(worktree_path)
-    if not wt.exists():
-        return
-    cwd = repo_path
-    git_file = wt / ".git"
-    if git_file.exists() and git_file.is_file():
-        try:
-            content = git_file.read_text().strip()
-            if content.startswith("gitdir:"):
-                git_dir = Path(content.split("gitdir:", 1)[1].strip()).resolve()
-                for parent in git_dir.parents:
-                    if (parent / ".git").is_dir():
-                        cwd = str(parent)
-                        break
-        except Exception as e:
-            logger.warning(f"gitdir resolve failed for {wt}, using repo_path: {e}")
-    repo = _resolve_repo(str(wt), repo_path)
-    with repo_mutation_lock(repo):
-        result = _git_cmd(
-            ["git", "worktree", "remove", str(wt), "--force"],
-            cwd=cwd, capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            if not wt.exists():
+    try:
+        _check_removal_path(wt)
+        if not _present(wt):
+            if repo_path and _present(Path(repo_path) / ".git"):
+                repo = validate_repo_root(repo_path)
+                with repo_mutation_lock(repo):
+                    _check_deregistered(repo, wt)
+                    if _present(wt):
+                        raise WorktreeRemovalError(f"worktree reappeared: {wt}")
+            return
+        original = wt.lstat()
+        linked = _present(wt / ".git")
+        if linked:
+            if not stat.S_ISREG((wt / ".git").lstat().st_mode):
+                raise WorktreeRemovalError(f"expected linked worktree .git file at {wt}")
+            repo = _linked_admin(wt).parent.parent.parent
+            if worker_name and validate_repo_root(repo_path) != repo:
+                raise WorktreeRemovalError(f"worker repository mismatch for {wt}")
+        else:
+            if not force or not worker_name or worker_name != wt.name:
+                raise WorktreeRemovalError(f"missing worktree .git at {wt}")
+            repo = Path(repo_path)
+            _check_removal_path(repo)
+            bounded_git_env(repo)
+            if validate_repo_root(str(repo)) != repo or repo == wt or wt in repo.parents:
+                raise WorktreeRemovalError(f"independent primary repository required for {wt}")
+            slug = _slugify(str(repo))
+            if not slug or wt != WORKTREE_ROOT / slug / worker_name:
+                raise WorktreeRemovalError(f"unverified worktree residue path: {wt}")
+
+        with repo_mutation_lock(repo):
+            _check_removal_path(wt)
+            if not _present(wt):
+                _check_deregistered(repo, wt)
                 return
-            detail = result.stderr.strip() or result.stdout.strip() or "unknown git error"
-            raise RuntimeError(
-                f"git worktree remove failed for {wt} "
-                f"(exit {result.returncode}): {detail}"
-            )
+            if not os.path.samestat(original, wt.lstat()):
+                raise WorktreeRemovalError(f"worktree changed while waiting for removal: {wt}")
+            if linked:
+                result = _remove_linked_locked(repo, wt, expected_branch)
+                if result.returncode:
+                    detail = result.stderr.strip() or result.stdout.strip()
+                    raise WorktreeRemovalError(f"git worktree remove failed for {wt}: {detail}")
+            else:
+                _remove_residue_locked(repo, wt, expected_branch)
+    except WorktreeRemovalError:
+        raise
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        raise WorktreeRemovalError(f"cannot safely remove worktree {wt}: {error}") from error
 
 
 def cleanup_stale_worktrees() -> list[str]:
@@ -3575,10 +3768,10 @@ def cleanup_stale_worktrees() -> list[str]:
 
     removed: list[str] = []
     for repo_dir in WORKTREE_ROOT.iterdir():
-        if not repo_dir.is_dir():
+        if repo_dir.is_symlink() or not repo_dir.is_dir():
             continue
         for wt_dir in repo_dir.iterdir():
-            if not wt_dir.is_dir():
+            if wt_dir.is_symlink() or not wt_dir.is_dir():
                 continue
             if str(wt_dir.resolve()) in alive_paths:
                 continue
@@ -3626,19 +3819,8 @@ def cleanup_stale_worktrees() -> list[str]:
             if dirty.returncode != 0 or dirty.stdout.strip():
                 logger.info(f"stale worktree skipped (dirty): {wt_dir}")
                 continue
-            repo_path = str(wt_dir)
             try:
-                content = git_file.read_text().strip()
-                if content.startswith("gitdir:"):
-                    git_dir = Path(content.split("gitdir:", 1)[1].strip()).resolve()
-                    for parent in git_dir.parents:
-                        if (parent / ".git").is_dir():
-                            repo_path = str(parent)
-                            break
-            except Exception as e:
-                logger.warning(f"gitdir resolve failed for stale worktree {wt_dir}: {e}")
-            try:
-                remove_worktree(repo_path, str(wt_dir))
+                remove_worktree(str(wt_dir), str(wt_dir))
                 if wt_dir.exists():
                     logger.warning(
                         f"stale worktree cleanup left path in place: {wt_dir}"
@@ -3853,6 +4035,7 @@ def wip_readiness(worktree_path, base_ref, status, snapshot):
     worker_dirty = bool(snapshot["uncommitted"]) if "uncommitted" in snapshot else None
     target_dirty = worker_head = target_head = target_unrelated_dirty_count = None
     try:
+        bounded_git_env(worktree_path)
         worker_head = _resolve_commit_oid(Path(worktree_path), "HEAD")
         target_head = _resolve_commit_oid(Path(worktree_path), f"refs/heads/{base_ref}")
         owner = _branch_worktree_path(worktree_path, base_ref)
@@ -3891,8 +4074,11 @@ def wip_readiness(worktree_path, base_ref, status, snapshot):
 def branch_wip_status(worktree_path: str, base_ref: str = "") -> dict:
     """Report uncommitted files, unmerged commits, and diff stats relative to base_ref.
     Returns {"error": ...} if git status or the base_ref comparison fails — never a false 'clean'."""
-    wt = Path(worktree_path).resolve()
-    base_ref = resolve_base_branch(str(wt), base_ref)
+    wt = Path(worktree_path).absolute()
+    try:
+        base_ref = resolve_base_branch(worktree_path, base_ref)
+    except (OSError, RuntimeError, ValueError) as error:
+        return {"error": str(error)}
     dirty = _worktree_status(str(wt))
     if dirty.returncode != 0:
         return {"error": f"git status failed: {dirty.stderr.strip()}"}

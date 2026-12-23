@@ -43,6 +43,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from app.acceptance import FAILED, INCONCLUSIVE, PASSED, SKIPPED
+from app.workspace import WorktreeRemovalError, bounded_git_env
 
 MAX_TEST_FILES = 12
 MAX_BATCH_TESTS = 6
@@ -131,11 +132,7 @@ def _pytest_interpreter(worktree: str) -> str:
     """Select the project's interpreter before falling back to this process."""
     wt = Path(worktree).resolve()
     candidates = [wt / ".venv" / "bin" / "python"]
-    common_dir = (
-        _git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        if (wt / ".git").exists()
-        else None
-    )
+    common_dir = _git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
     root = Path(common_dir.strip()).parent if common_dir else None
     if root:
         candidates.append(root / ".venv" / "bin" / "python")
@@ -164,12 +161,13 @@ def _git(cwd: Path, *args: str) -> str | None:
         proc = subprocess.run(
             ["git", *args],
             cwd=cwd,
+            env=bounded_git_env(cwd),
             capture_output=True,
             text=True,
             timeout=60,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, WorktreeRemovalError):
         return None
     if proc.returncode != 0:
         return None
@@ -904,6 +902,7 @@ def _shared_target_archive():
 
 
 def _target_archive(worker: str, target_commit: str, scratch: Path) -> Path:
+    env = bounded_git_env(worker)
     cache = _ARCHIVE_CACHE.get()
     key = (str(Path(worker).resolve()), target_commit)
     if cache is not None and key in cache["archives"]:
@@ -913,7 +912,7 @@ def _target_archive(worker: str, target_commit: str, scratch: Path) -> Path:
     with archive.open("wb") as stream:
         proc = subprocess.run(
             ["git", "archive", "--format=tar", target_commit],
-            cwd=worker, stdout=stream, stderr=subprocess.PIPE,
+            cwd=worker, env=env, stdout=stream, stderr=subprocess.PIPE,
             text=False, timeout=30, check=False,
         )
     if proc.returncode != 0:

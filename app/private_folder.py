@@ -38,7 +38,10 @@ def has_worker_memory_project_state(base: Path) -> bool:
 
 
 def main_checkout(path: str | Path) -> Path:
-    done = subprocess.run(
+    # Share the checkout boundary and the caller's WIP deadline.
+    from app.workspace import _git_cmd
+
+    done = _git_cmd(
         ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True,
     )

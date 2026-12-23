@@ -1055,13 +1055,15 @@ def _session_snapshot(session_id: str) -> dict[str, Any]:
 
 
 def _target_head(worktree_path: str, target_branch: str) -> str:
+    from app.workspace import WorktreeRemovalError, bounded_git_env
+
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--verify", f"{target_branch}^{{commit}}"],
-            cwd=worktree_path, capture_output=True, text=True,
+            cwd=worktree_path, env=bounded_git_env(worktree_path), capture_output=True, text=True,
             timeout=15, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, WorktreeRemovalError) as exc:
         raise ValueError(f"cannot resolve merge target {target_branch}: {exc}") from exc
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
@@ -1070,9 +1072,15 @@ def _target_head(worktree_path: str, target_branch: str) -> str:
 
 
 def _worker_head(worktree_path: str) -> str:
+    from app.workspace import WorktreeRemovalError, bounded_git_env
+
+    try:
+        env = bounded_git_env(worktree_path)
+    except WorktreeRemovalError as exc:
+        raise ValueError(f"cannot resolve worker HEAD: {exc}") from exc
     proc = subprocess.run(
         ["git", "rev-parse", "--verify", "HEAD^{commit}"],
-        cwd=worktree_path, capture_output=True, text=True, timeout=15, check=False,
+        cwd=worktree_path, env=env, capture_output=True, text=True, timeout=15, check=False,
     )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
@@ -2407,7 +2415,7 @@ async def _auto_archive_after_merge(
     """Post-commit non-fatal worker archive reusing delete_session safety invariants."""
     from app.deps import manager
     from app.private_folder import filter_worktree_status
-    from app.workspace import branch_content_status
+    from app.workspace import WorktreeRemovalError, bounded_git_env, branch_content_status
 
     session_id = record["session_id"]
     try:
@@ -2437,8 +2445,16 @@ async def _auto_archive_after_merge(
             }
         wt = (live.worktree_path if live is not None else None) or row.get("worktree_path") or ""
         if wt and Path(wt).is_dir():
+            try:
+                env = bounded_git_env(wt)
+            except WorktreeRemovalError as exc:
+                return {
+                    "status": "FAILED",
+                    "error": f"git status failed: {exc}; archive with kill_worker",
+                }
             status_proc = await asyncio.create_subprocess_exec(
                 "git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", cwd=wt,
+                env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             try:
@@ -2449,10 +2465,10 @@ async def _auto_archive_after_merge(
                     "status": "FAILED",
                     "error": "git status timed out in worktree; archive with kill_worker",
                 }
-            if status_proc.returncode != 0:
+            if status_proc.returncode != 0 or stderr.strip():
                 return {
                     "status": "FAILED",
-                    "error": f"git status failed: {stderr.decode().strip()}; archive with kill_worker",
+                    "error": f"git status failed: {stderr.decode(errors='replace').strip()}; archive with kill_worker",
                 }
             dirty = await asyncio.to_thread(filter_worktree_status, wt, stdout.decode())
             if dirty:
@@ -2557,6 +2573,10 @@ async def _clean_worktree_after_merge(record: dict[str, Any], result: dict[str, 
             # No operation owns all Hub generations sharing this path. In
             # particular, never interrupt/archive a newly published generation.
             if await asyncio.to_thread(states_for_worktree, worktree):
+                return
+            try:
+                await asyncio.to_thread(Path(worktree).lstat)
+            except FileNotFoundError:
                 return
             repo = await asyncio.to_thread(workspace._resolve_repo, worktree, worktree)
             git = result.get("git") or {}

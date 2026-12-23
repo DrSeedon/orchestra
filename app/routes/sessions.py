@@ -57,6 +57,7 @@ from app.session import AgentSession, AgentStatus
 from app.session_state import empty_context
 from app.status_policy import is_internal_telemetry_status
 from app.user_message_display import add_user_message_time_prefix, annotate_user_message
+from app.workspace import WorktreeRemovalError, bounded_git_env
 
 logger = logging.getLogger("orchestra.sessions")
 
@@ -744,15 +745,16 @@ async def spawn_resume(name: str, req: SpawnResumeRequest):
         return JSONResponse({"error": verdict}, status_code=409)
     worktree_path = str(info.get("worktree_path") or "")
     common = ""
-    try:
-        out = (await asyncio.to_thread(
-            subprocess.run,
-            ["git", "-C", worktree_path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, timeout=10, check=True,
-        )).stdout.strip()
-        common = str(Path(out).resolve())
-    except (OSError, subprocess.SubprocessError):
-        pass
+    if worktree_path:
+        try:
+            out = (await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", worktree_path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                env=bounded_git_env(worktree_path), capture_output=True, text=True, timeout=10, check=True,
+            )).stdout.strip()
+            common = str(Path(out).resolve())
+        except (OSError, subprocess.SubprocessError, WorktreeRemovalError):
+            pass
     res: dict[str, Any] = {
         "worktree_path": worktree_path,
         "branch": str(info.get("branch") or ""),
@@ -3030,9 +3032,11 @@ async def archive_session_checked(name: str, scope: str, force: bool, expected_i
             if children:
                 return JSONResponse({"error": f"worker has {len(children)} live child worker(s): {', '.join(children)}. Kill or merge them first (or force=true)"}, status_code=400)
             wt = found.worktree_path
-            if wt and Path(wt).is_dir():
+            if wt and (Path(wt).exists() or Path(wt).is_symlink()):
+                env = bounded_git_env(wt)
                 status_proc = await asyncio.create_subprocess_exec(
-                    "git", "status", "--porcelain", "--untracked-files=all", cwd=wt,
+                    "git", "--no-optional-locks", "status", "--porcelain",
+                    "--untracked-files=all", cwd=wt, env=env,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 )
                 try:
@@ -3040,10 +3044,11 @@ async def archive_session_checked(name: str, scope: str, force: bool, expected_i
                 except asyncio.TimeoutError:
                     status_proc.kill()
                     return JSONResponse({"error": "git status timed out in worktree. Use force=true if certain"}, status_code=400)
-                if status_proc.returncode != 0:
-                    return JSONResponse({"error": f"git status failed: {stderr.decode().strip()}. Use force=true if certain"}, status_code=400)
+                # Git can exit successfully after skipping unreadable directories.
+                if status_proc.returncode != 0 or stderr.strip():
+                    return JSONResponse({"error": f"git status failed: {stderr.decode(errors='replace').strip()}. Use force=true if certain"}, status_code=400)
                 from app.private_folder import filter_worktree_status
-                dirty = await asyncio.to_thread(filter_worktree_status, wt, stdout.decode())
+                dirty = await asyncio.to_thread(filter_worktree_status, wt, stdout.decode(errors="replace"))
                 if dirty:
                     files = [l[3:] for l in dirty.splitlines()[:10]]
                     return JSONResponse({"error": f"worker has uncommitted changes: {', '.join(files)}. Commit or discard first (or force=true)"}, status_code=400)
@@ -3079,6 +3084,8 @@ async def archive_session_checked(name: str, scope: str, force: bool, expected_i
                         },
                         status_code=400,
                     )
+    except (WorktreeRemovalError, FileNotFoundError, NotADirectoryError, PermissionError) as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
     finally:
         logger.info("archive %s preflight_seconds=%.3f", name, time.monotonic() - started)
     if expected_id:
@@ -3088,6 +3095,8 @@ async def archive_session_checked(name: str, scope: str, force: bool, expected_i
     removal_started = time.monotonic()
     try:
         await manager.remove(sid, force=force)
+    except WorktreeRemovalError as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
     except Exception as e:
         logger.error(f"session remove failed for {name}: {e}")
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -4703,8 +4712,17 @@ async def session_wip(name: str, scope: str = "", base_ref: str = "", request: R
         target = base_ref or getattr(found, "base_branch", "")
         with wip_git_budget():
             try:
+                if Path(worktree_path).exists() or Path(worktree_path).is_symlink():
+                    bounded_git_env(worktree_path)
                 result = branch_wip_status(worktree_path, base_ref=target)
                 target = result.get("base_ref", target)
+            except WorktreeRemovalError as error:
+                # Do not let readiness or review rediscover HEAD in the parent.
+                return {"error": str(error), "worker_head": None, "readiness": {
+                    "worker_head": None, "target_head": None, "worker_dirty": None,
+                    "target_dirty": None, "target_unrelated_dirty_count": None,
+                    "worker_status": status, "recovery_codes": ["RECHECK_WIP"],
+                }}
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 result = {"error": str(error)}
             readiness = wip_readiness(worktree_path, target, status, result)

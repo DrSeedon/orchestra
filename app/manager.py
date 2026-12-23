@@ -41,7 +41,7 @@ _TASK_BRANCH_RE = re.compile(r"^(?:task-)((?:V-)?\d+)/|^[A-Z]{2,5}-(\d+)/")
 AUTO_RESUME_AGY_STAGGER_S = 2.5
 from app.workspace import (
     create_worktree, discard_prepared_worktree, remove_worktree,
-    parse_owned_dirs,
+    parse_owned_dirs, bounded_git_env, WorktreeRemovalError,
     validate_repo_root, resolve_base_branch as resolve_git_base_branch,
     repo_root, preflight_worktree_layout, WorktreeLayoutConflict,
 )
@@ -74,7 +74,7 @@ from app.pipeline import (
 )
 from app.db import (
     get_session, get_session_by_name, get_all_sessions, has_persistent_worker, publish_ready_session,
-    archive_session, get_stats, save_session, update_session_lifecycle,
+    archive_session, SessionArchiveConflict, get_stats, save_session, update_session_lifecycle,
     get_confirmed_runtime_handoff_attempt, get_latest_runtime_handoff_for_session,
     list_latest_runtime_handoffs,
     list_runtime_handoff_attempts, update_runtime_handoff_status,
@@ -510,6 +510,28 @@ def _crosses_repo_boundary(parent_dir: str, child_repo: str) -> bool:
     except Exception as exc:
         logger.warning("не смог сравнить репозитории '%s' и '%s': %s", parent_dir, child_repo, exc)
         return False
+
+
+def _removal_repo(worktree: str, branch: str | None, spawn_repo: str, scope: str) -> str:
+    """A hydrated cross-project worker has no spawn fields. Only trust its own gitfile."""
+    if not os.path.lexists(Path(worktree) / ".git"):
+        # No discovery from a residue. remove_worktree checks the supplied root,
+        # exact managed path and absence from the registry before forced cleanup.
+        return spawn_repo or scope
+    try:
+        identity = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir",
+             "--abbrev-ref", "HEAD"],
+            cwd=worktree, env=bounded_git_env(worktree), check=True, timeout=5,
+            capture_output=True, text=True,
+        )
+        common, current_branch = identity.stdout.splitlines()
+        repo = Path(common).parent.resolve()
+        if (spawn_repo and repo != Path(spawn_repo).resolve()) or (branch and current_branch != branch):
+            raise WorktreeRemovalError("worker repository or branch changed before removal")
+        return str(repo)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise WorktreeRemovalError(f"cannot identify worker checkout: {error}") from error
 
 
 OWNERSHIP_MARKER = "\n\n## Directory ownership\n"
@@ -1664,7 +1686,7 @@ class SessionManager:
         from app import hub_workspace as hw
         from app.backend_hub import hub_configured
         from app.hub_client import HubClient, HubError
-        from app.db import SessionArchiveConflict, bg_get_jobs
+        from app.db import bg_get_jobs
 
         async with self.get_session_lock(session_id):
             async with session._lifecycle_lock:
@@ -1832,7 +1854,44 @@ class SessionManager:
             session = self.sessions.get(session_id, session)
             await self._remove_locked(session, session_id, force=force)
 
+    def _check_worktree_owner(self, session, session_id: str, expected: dict, *, force: bool) -> None:
+        """Check both registries, including detached workers and sessions running inside the tree."""
+        from app.db import _conn
+
+        with _conn() as connection:
+            owner = connection.execute(
+                "SELECT name, scope, worktree_path, branch, cwd, is_orchestrator FROM sessions "
+                "WHERE id=? AND status != 'archived'", (session_id,),
+            ).fetchone()
+            claims = connection.execute(
+                "SELECT worktree_path, cwd, scope FROM sessions WHERE id<>? AND status != 'archived'",
+                (session_id,),
+            ).fetchall()
+        if (owner is None or session.id != session_id
+                or self.sessions.get(session_id, session) is not session
+                or any(owner[key] != value or getattr(session, key) != value
+                       for key, value in expected.items())):
+            raise WorktreeRemovalError("worker identity changed before worktree removal")
+        target = Path(os.path.realpath(expected["worktree_path"]))
+        if force and (owner["is_orchestrator"] or session.is_orchestrator
+                      or not owner["name"] or owner["cwd"] != session.cwd
+                      or Path(os.path.realpath(session.cwd)) != target
+                      or (not expected["branch"] and target.exists())):
+            raise WorktreeRemovalError("forced removal requires the worker's own checkout")
+        claims.extend((other.worktree_path, other.cwd, other.scope)
+                      for sid, other in self.sessions.items() if sid != session_id)
+        for claim in claims:
+            if any(path and Path(os.path.realpath(path)).is_relative_to(target) for path in claim):
+                raise WorktreeRemovalError("another live session claims this worktree")
+
     async def _remove_locked(self, session, session_id: str, *, force: bool) -> None:
+        expected = None
+        if session.worktree_path:
+            expected = {key: getattr(session, key) for key in ("name", "scope", "worktree_path", "branch")}
+            self._check_worktree_owner(session, session_id, expected, force=force)
+            repo = await asyncio.to_thread(
+                _removal_repo, session.worktree_path, session.branch, session._spawn_repo_path, session.scope,
+            )
         # For Hub workers, retained evidence or pre-archive refusal blocks close
         # (unless force=True); post-archive remote cleanup failures are logged
         # non-blockingly so DB archival still succeeds and the janitor retries later.
@@ -1868,15 +1927,23 @@ class SessionManager:
         retired_backend = getattr(session, "_backend", None)
         if session is not None and session.loaded:
             await session._disconnect_backend()
-        if session.worktree_path:
-            await asyncio.to_thread(
-                remove_worktree,
-                session.scope,
-                session.worktree_path,
-            )
+        if expected is not None:
+            # Hub cleanup and disconnect yield. Recheck before touching the captured path.
+            self._check_worktree_owner(session, session_id, expected, force=force)
+            options = {}
+            if force:
+                options = dict(force=True, worker_name=expected["name"],
+                               expected_branch=expected["branch"] or "")
+            await asyncio.to_thread(remove_worktree, repo, expected["worktree_path"], **options)
         # Сессии больше нет — снять её имена из FD store (#230 T2). Иначе store дорастает до
         # `FileDescriptorStoreMax=256`, и новые агенты молча перестают быть защищёнными.
-        archive_session(session_id)
+        if expected is None:
+            archive_session(session_id)
+        else:
+            try:
+                archive_session(session_id, expected=expected)
+            except SessionArchiveConflict as error:
+                raise WorktreeRemovalError(str(error)) from error
         if retired_backend is not None and getattr(session, "backend_type", "") == "antigravity":
             await retired_backend.release()
         elif getattr(session, "backend_type", "") == "antigravity" and session.session_id:
@@ -2719,10 +2786,14 @@ class SessionManager:
         db_task_id = db_row.get("task_id") or ""
         wt_path = db_row.get("worktree_path")
         if wt_path and Path(wt_path).is_dir():
+            try:
+                env = bounded_git_env(wt_path)
+            except WorktreeRemovalError as error:
+                raise TargetUnavailable("worktree_missing") from error
             actual = await asyncio.to_thread(
                 subprocess.run,
                 ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=wt_path, capture_output=True, text=True,
+                cwd=wt_path, env=env, capture_output=True, text=True,
             )
             if actual.returncode == 0:
                 actual_branch = actual.stdout.strip()

@@ -6752,6 +6752,8 @@ class AgentSession:
             _db_executor(), get_recent_chat_logs, self.id,
         )
         if clean_handoff:
+            from app.workspace import WorktreeRemovalError, bounded_git_env
+
             def git_brief():
                 result = {}
                 for key, args in (
@@ -6760,12 +6762,16 @@ class AgentSession:
                     ("diff_stat", ("diff", "--stat")),
                 ):
                     try:
+                        env = bounded_git_env(self.worktree_path) if self.worktree_path else None
                         proc = subprocess.run(
                             ["git", "-C", self.worktree_path or self.cwd, *args],
-                            capture_output=True, text=True, timeout=5,
+                            env=env, capture_output=True, text=True, timeout=5,
                         )
-                        result[key] = proc.stdout[:4000] if proc.returncode == 0 else "unavailable"
-                    except (OSError, subprocess.TimeoutExpired):
+                        if proc.returncode or (self.worktree_path and key == "status" and proc.stderr.strip()):
+                            result[key] = "unavailable"
+                        else:
+                            result[key] = proc.stdout[:4000]
+                    except (OSError, subprocess.TimeoutExpired, WorktreeRemovalError):
                         result[key] = "unavailable"
                 return result
             from app.db import get_clean_handoff_evidence

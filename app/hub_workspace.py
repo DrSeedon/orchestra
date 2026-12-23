@@ -13,6 +13,7 @@ size and credential shapes before a single byte reaches the worktree.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import io
 import json
@@ -32,11 +33,14 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass, field, fields as dataclass_fields
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 
 from app.hub_turn_usage import validated_context
 from app.hub_outbox import MAX_OUTBOX_BYTES, OUTBOX_NAME
 from app import publication_secrets
+from app import worktree_dirs
+from app.worktree_dirs import install_regular, open_regular, workspace_directory, workspace_subdirectory
 
 logger = logging.getLogger(__name__)
 
@@ -343,20 +347,23 @@ class UploadPlan:
 
 
 def _git_files(root: Path, *paths: str) -> list[str] | None:
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-             "--", *paths],
-            capture_output=True, check=True, timeout=60,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+    done = _git_out(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths)
+    if done is None or done.returncode:
+        # Enumeration can fall back to the local tree. Input provenance and
+        # staging still require a usable Git index in the exact checkout.
         return None
-    return sorted({p for p in out.decode("utf-8", "surrogateescape").split("\0") if p})
+    return sorted({p for p in done.stdout.decode("utf-8", "surrogateescape").split("\0") if p})
 
 
 def _git_out(root: Path, *args: str) -> subprocess.CompletedProcess | None:
+    from app.workspace import WorktreeRemovalError, bounded_git_env
+
     try:
-        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=120)
+        with workspace_directory(root):
+            env = bounded_git_env(root)
+        return subprocess.run(["git", "-C", str(root), *args], env=env, capture_output=True, timeout=120)
+    except WorktreeRemovalError as error:
+        return subprocess.CompletedProcess(args, 128, b"", str(error).encode())
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -445,7 +452,12 @@ def plan_upload(root: Path, paths: list[str] | None = None,
     Only what is checked out is considered: a sparse worktree lists skip-worktree entries in
     the index but they are absent on disk, so the cone is honoured. Paths that are not uploaded
     are not in the manifest, so a later sync never treats them as deleted."""
-    root = root.resolve()
+    root = root.absolute()
+    with workspace_directory(root) as directory:
+        return _plan_upload(root, directory, paths, known, options)
+
+
+def _plan_upload(root, directory, paths, known, options) -> UploadPlan:
     options = options or ProjectOptions()
     prefixes = [_clean_rel(p) for p in paths] if paths else None
     known = known_secret_values() if known is None else known
@@ -470,9 +482,10 @@ def plan_upload(root: Path, paths: list[str] | None = None,
         if is_alias and alias.source not in plan.manifest:
             plan.skipped.append((rel, "symlink"))
             continue
-        full = root / (alias.source if is_alias else rel)
+        full = Path(alias.source if is_alias else rel)
         try:
-            info = full.lstat()
+            with workspace_subdirectory(directory, full.parent) as parent:
+                info = os.stat(full.name, dir_fd=parent, follow_symlinks=False)
         except OSError:
             continue          # tracked but absent (sparse checkout, deleted)
         if not stat.S_ISREG(info.st_mode):
@@ -502,7 +515,7 @@ def plan_upload(root: Path, paths: list[str] | None = None,
             plan.alias = alias
             plan.manifest[rel] = plan.manifest[alias.source]
         else:
-            _, data = _read_upload(root, rel, info.st_size, alias)
+            _, data = _read_upload(directory, rel, info.st_size, alias)
             if _bytes_has_secret(data, known):
                 plan.skipped.append((rel, "contains a credential"))
                 continue
@@ -536,26 +549,17 @@ def _clean_rel(rel: str) -> str:
     return rel.removeprefix("./")
 
 
-def _read_upload(root: Path, rel: str, size: int | None,
+def _read_upload(directory: int, rel: str, size: int | None,
                  alias: _InstructionAlias | None) -> tuple[os.stat_result, bytes]:
     """Open each component without following links and bound the read to the planned size."""
-    dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     path = Path(rel)
     if not path.parts or path.is_absolute() or ".." in path.parts:
         raise HubWorkspaceError(f"{rel}: invalid upload path")
     try:
-        parent = os.open(root, dirs)
-        try:
-            *parts, name = path.parts
-            for part in parts:
-                child = os.open(part, dirs, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        finally:
-            os.close(parent)
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(fd)
+        with workspace_subdirectory(directory, path.parent) as parent:
+            handle = open_regular(parent, path.name)
+        with handle:
+            info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise HubWorkspaceError(f"{rel}: is no longer a regular file; upload stopped")
             if alias and rel == alias.source and _file_id(info) != alias.source_id:
@@ -591,10 +595,10 @@ def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = 
     alias = plan.alias if plan else None
     if alias and alias != _instruction_alias(root, _git_files(root, *_INSTRUCTION_PEER)):
         raise HubWorkspaceError(f"{alias.name}: instruction alias changed after planning")
-    with tarfile.open(out, "w") as archive:
+    with workspace_directory(root) as directory, tarfile.open(out, "w") as archive:
         for rel in rels:
             source = alias.source if alias and rel == alias.name else rel
-            st, data = _read_upload(root, source, plan.sizes.get(rel) if plan else None, alias)
+            st, data = _read_upload(directory, source, plan.sizes.get(rel) if plan else None, alias)
             if _bytes_has_secret(data, known):
                 raise HubWorkspaceError(
                     f"{rel}: contains a credential after the upload was planned; upload stopped")
@@ -613,6 +617,68 @@ def write_tar(root: Path, rels: list[str], out: Path, known: list[str] | None = 
 
 
 # ── transport (SSH) ──────────────────────────────────────────────────────────────────
+
+
+@cache
+def _directory_program() -> str:
+    # The remote does not install Orchestra. Ship the same stdlib-only fd helpers
+    # in the command, leaving stdin available for the binary transport payload.
+    return Path(worktree_dirs.__file__).read_text(encoding="utf-8")
+
+
+def _directory_command(program: str, *args: str) -> str:
+    return shlex.join(("python3", "-I", "-c", _directory_program() + "\nimport sys\n" + program, *args))
+
+
+_UNPACK_UPLOAD = """
+import tarfile
+with workspace_directory(Path(sys.argv[1]), create=True, repair=True) as root:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+        for member in archive:
+            path = Path(member.name)
+            if path.is_absolute() or ".." in path.parts or "\\0" in member.name:
+                raise ValueError("invalid Hub upload path")
+            if member.isdir():
+                with workspace_subdirectory(root, path.parent, create=True, repair=True) as parent:
+                    if path.parts:
+                        with workspace_subdirectory(parent, Path(path.name), create=True, repair=True,
+                                                    mode=member.mode & 0o1777, preserve_mode=True):
+                            pass
+                continue
+            if not member.isreg() or not path.parts:
+                raise ValueError("Hub upload requires regular files or directories")
+            with workspace_subdirectory(root, path.parent, create=True, repair=True) as parent:
+                with archive.extractfile(member) as source:
+                    install_regular(parent, path.name, source, member.mode & 0o777,
+                                    mtime_ns=int(member.mtime * 1_000_000_000))
+"""
+
+
+_COPY_BASE = """
+def copy_tree(source, dest):
+    reader = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=source)
+    try:
+        for name in os.listdir(reader):
+            info = os.stat(name, dir_fd=source, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                with workspace_subdirectory(source, Path(name), repair=True) as subsource:
+                    with workspace_subdirectory(dest, Path(name), create=True, repair=True,
+                                                mode=stat.S_IMODE(info.st_mode), preserve_mode=True) as subdest:
+                        copy_tree(subsource, subdest)
+            else:
+                with open_regular(source, name) as handle:
+                    info = os.fstat(handle.fileno())
+                    install_regular(dest, name, handle, info.st_mode & 0o777,
+                                    mtime_ns=info.st_mtime_ns)
+    finally:
+        os.close(reader)
+
+with workspace_directory(Path(sys.argv[1]), repair=True) as source:
+    with workspace_directory(Path(sys.argv[2]), create=True, repair=True) as dest:
+        if os.path.samestat(os.fstat(source), os.fstat(dest)):
+            raise ValueError("Hub base and destination are the same directory")
+        copy_tree(source, dest)
+"""
 
 
 @dataclass(frozen=True)
@@ -780,8 +846,7 @@ class HubSsh:
         """Unpack a tar into the workspace, creating it when this is the first upload (or an
         earlier upload died before the directory existed)."""
         _check_remote(remote_dir)
-        q = shlex.quote(remote_dir)
-        await self.run(f"mkdir -p -- {q} && tar -xf - -C {q}", stdin=tar_path)
+        await self.run(_directory_command(_UNPACK_UPLOAD, remote_dir), stdin=tar_path)
 
     async def put_prompt(self, remote_dir: str, data: bytes, scratch: Path) -> str:
         """Publish complete UTF-8 input atomically through the existing workspace transport."""
@@ -793,28 +858,37 @@ class HubSsh:
         source = scratch / "prompt.txt"
         source.write_bytes(data)
         source.chmod(0o600)
-        # No shared temporary name, no shell interpolation of user content, and no
-        # following a worker-created directory symlink. The digest verifies stdin
-        # before the rename; failures never submit a message referring to partial data.
-        await self.run(
-            f"set -eu; cd {shlex.quote(remote_dir)}; umask 077; "
-            "workspace=$(pwd -P); "
-            f"test ! -L {PROMPT_DIR}; mkdir -p -- {PROMPT_DIR}; "
-            f"cd {PROMPT_DIR}; test \"$(pwd -P)\" = \"$workspace/{PROMPT_DIR}\"; "
-            "t=$(mktemp .upload-XXXXXXXX); "
-            "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; "
-            f"printf '%s  %s\\n' {digest} \"$t\" | sha256sum -c - >/dev/null; "
-            f"mv -fT -- \"$t\" {digest}.txt", stdin=source)
+        await self.run(_directory_command("""
+with workspace_directory(Path(sys.argv[1]), repair=True) as root:
+    with workspace_subdirectory(root, Path(sys.argv[2]), create=True, mode=0o700, repair=True) as parent:
+        install_regular(parent, sys.argv[3] + ".txt", sys.stdin.buffer, 0o600, digest=sys.argv[3])
+""", remote_dir, PROMPT_DIR, digest), stdin=source)
         return rel
 
     async def delete_files(self, remote_dir: str, rels: list[str]) -> None:
         _check_remote(remote_dir)
         if not rels:
             return
-        listing = Path(tempfile.mkstemp(prefix="hub-del-")[1])
+        assert_file_policy(rels)
+        fd, path = tempfile.mkstemp(prefix="hub-del-")
+        listing = Path(path)
         try:
-            listing.write_bytes(b"".join(r.encode() + b"\0" for r in rels))
-            await self.run(f"cd {shlex.quote(remote_dir)} && xargs -0 rm -f --", stdin=listing)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(b"".join(os.fsencode(r) + b"\0" for r in rels))
+            await self.run(_directory_command("""
+with workspace_directory(Path(sys.argv[1]), repair=True) as root:
+    for raw in sys.stdin.buffer.read().split(b"\\0"):
+        if not raw:
+            continue
+        path = Path(os.fsdecode(raw))
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise ValueError("invalid Hub deletion path")
+        try:
+            with workspace_subdirectory(root, path.parent, repair=True) as parent:
+                os.unlink(path.name, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+""", remote_dir), stdin=listing)
         finally:
             listing.unlink(missing_ok=True)
 
@@ -876,8 +950,7 @@ class HubSsh:
         """Copy a persistent base into a fresh worker workspace, entirely on the hub."""
         _check_remote(source)
         _check_remote(dest, base_ok=False)
-        await self.run(f"mkdir -p -- {shlex.quote(dest)} && "
-                       f"cp -a --reflink=auto -- {shlex.quote(source)}/. {shlex.quote(dest)}/", timeout=1800)
+        await self.run(_directory_command(_COPY_BASE, source, dest), timeout=1800)
 
     async def assert_file_policy(self, remote_dir: str) -> None:
         """Validate this exact broker directory without classifying project contents.
@@ -1115,7 +1188,12 @@ def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
                   inputs: dict[str, str] | None = None) -> SyncResult:
     """Import a hub workspace snapshot into the worktree, touching only regular files that
     changed relative to `manifest`, never leaving `root`, never importing credentials."""
-    root = root.resolve()
+    root = root.absolute()
+    with workspace_directory(root, repair=True) as directory:
+        return _apply_changes(tar_path, root, directory, manifest, known, inputs)
+
+
+def _apply_changes(tar_path, root, directory, manifest, known, inputs) -> SyncResult:
     assert_file_policy(manifest, inputs or {})
     known = known_secret_values() if known is None else known
     inputs = inputs or {}
@@ -1141,8 +1219,8 @@ def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
             path = Path(rel)
             return str(path) in venvs or any(str(parent) in venvs for parent in path.parents)
 
-        for directory in sorted(venvs):
-            result.rejected.append((directory, "Python virtualenv (contains pyvenv.cfg)"))
+        for venv in sorted(venvs):
+            result.rejected.append((venv, "Python virtualenv (contains pyvenv.cfg)"))
         seen.update(rel for rel in manifest if in_virtualenv(rel))
         for member in _snapshot_members(archive):
             if member.isdir():
@@ -1209,38 +1287,33 @@ def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
     # the independent MAX_FILE_BYTES bound; writes copy in 64 KiB chunks.
     with tarfile.open(tar_path, "r:") as archive:
         for rel, member, new in pending:
-            target = root / rel
-            if not _contained(root, target):
-                result.rejected.append((rel, "resolves outside the worktree"))
-                continue
-            local = sha256_file(target) if target.is_file() and not target.is_symlink() else None
-            if target.is_symlink() or (target.exists() and not target.is_file()):
-                result.rejected.append((rel, "worktree path is not a regular file"))
-                continue
-            destination = str(Path(os.path.realpath(target)).relative_to(root))
-            if _collides(destination, inputs, input_parents):
-                result.rejected.append((rel, "resolves to a read-only hub input"))
-                continue
-            if local is not None and local != new and local != manifest.get(rel):
-                result.conflicts.append(rel)
-                continue
-            if local == new:
-                result.manifest[rel] = new
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not _contained(root, target):
-                result.rejected.append((rel, "resolves outside the worktree"))
-                continue
-            tmp = target.with_name(f".{target.name}.hub-{uuid.uuid4().hex[:8]}")
+            target = Path(rel)
             try:
-                with archive.extractfile(member) as source, tmp.open("wb") as output:
-                    shutil.copyfileobj(source, output, length=65536)
-                if sha256_file(tmp) != new:
-                    raise HubWorkspaceError("hub return archive changed during import; file not applied")
-                os.chmod(tmp, 0o755 if member.mode & 0o111 else 0o644)
-                os.replace(tmp, target)
-            finally:
-                tmp.unlink(missing_ok=True)
+                with workspace_subdirectory(directory, target.parent, create=True, repair=True) as parent:
+                    local, mode = _local_file(parent, target.name)
+                    if local is not None and local != new and local != manifest.get(rel):
+                        result.conflicts.append(rel)
+                        continue
+                    if local == new:
+                        result.manifest[rel] = new
+                        continue
+                    mode = 0o644 if mode is None else mode
+                    if member.mode & 0o111:
+                        # Only principals that already had read access gain
+                        # execute access, plus the owner expected by Git.
+                        mode |= stat.S_IXUSR | ((mode & 0o444) >> 2)
+                    else:
+                        mode &= ~0o111
+                    with archive.extractfile(member) as source:
+                        install_regular(parent, target.name, source, mode, digest=new)
+            except OSError as error:
+                reason = _import_obstruction(error)
+                if reason is None:
+                    if error.errno == errno.EIO and error.strerror == "workspace file checksum mismatch":
+                        raise HubWorkspaceError("hub return archive changed during import; file not applied") from error
+                    raise
+                result.rejected.append((rel, reason))
+                continue
             result.changed.append(rel)
             result.manifest[rel] = new
     gone = [rel for rel in manifest if rel not in seen]
@@ -1254,43 +1327,60 @@ def apply_changes(tar_path: Path, root: Path, manifest: dict[str, str],
         result.rejected.append(("*", f"{missing_count} deletions look like a truncated snapshot; ignored"))
         gone = []
     for rel in gone:
-        target = root / rel
+        target = Path(rel)
         if rel == result.mirror:
             result.manifest.pop(rel, None)
             result.rejected.append((rel, "read-only instruction alias missing from snapshot"))
             continue
-        if not _contained(root, target) or target.is_symlink():
+        if _collides(rel, inputs, input_parents):
+            result.rejected.append((rel, "collides with a read-only hub input; preserved"))
             continue
-        destination = str(Path(os.path.realpath(target)).relative_to(root))
-        if _collides(destination, inputs, input_parents):
-            result.rejected.append((rel, "resolves to a read-only hub input; preserved"))
+        try:
+            with workspace_subdirectory(directory, target.parent, repair=True) as parent:
+                local, _ = _local_file(parent, target.name)
+                if local is not None and local != manifest[rel]:
+                    result.conflicts.append(rel)
+                    continue
+                if local is not None:
+                    os.unlink(target.name, dir_fd=parent)
+                    result.deleted.append(rel)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            reason = _import_obstruction(error)
+            if reason is None:
+                raise
+            result.rejected.append((rel, reason))
             continue
-        if not target.exists():
-            result.manifest.pop(rel, None)
-            continue
-        if target.is_file() and sha256_file(target) == manifest[rel]:
-            target.unlink()
-            result.deleted.append(rel)
-            result.manifest.pop(rel, None)
-            _prune_empty(root, target.parent)
         else:
-            result.conflicts.append(rel)
+            if local is not None:
+                _prune_empty(directory, target.parent)
+        result.manifest.pop(rel, None)
     return result
 
 
-def _contained(root: Path, target: Path) -> bool:
+def _local_file(parent: int, name: str) -> tuple[str | None, int | None]:
     try:
-        real = Path(os.path.realpath(target.parent)) / target.name
-        real.relative_to(root)
-    except (ValueError, OSError):
-        return False
-    return True
+        with open_regular(parent, name) as handle:
+            info = os.fstat(handle.fileno())
+            return hashlib.file_digest(handle, "sha256").hexdigest(), info.st_mode & 0o777
+    except FileNotFoundError:
+        return None, None
 
 
-def _prune_empty(root: Path, directory: Path) -> None:
-    while directory != root and root in directory.parents:
+def _import_obstruction(error: OSError) -> str | None:
+    if error.errno in {errno.ENOTDIR, errno.ELOOP, errno.EXDEV, errno.EPERM}:
+        return "unsafe directory (link, mount or outside worktree ownership)"
+    if error.errno == errno.EINVAL:
+        return "worktree path is not a regular file"
+    return None
+
+
+def _prune_empty(root: int, directory: Path) -> None:
+    while directory.parts:
         try:
-            directory.rmdir()
+            with workspace_subdirectory(root, directory.parent) as parent:
+                os.rmdir(directory.name, dir_fd=parent)
         except OSError:
             return
         directory = directory.parent
@@ -1687,12 +1777,15 @@ async def provision_from_base(ssh: HubSsh, root: Path, scope: str, plan: UploadP
         send, drop = local_delta(root, plan, base.manifest)
         scratch = local_scratch()
         try:
+            tar_path = scratch / "base.tar"
             if send:
-                tar_path = scratch / "base.tar"
                 await asyncio.to_thread(write_tar, root, send, tar_path, plan=plan)
-                await ssh.put(base_dir, tar_path)
             else:
-                await ssh.run(f"mkdir -p -- {shlex.quote(base_dir)}")
+                # Empty archives create or repair the root through the same
+                # upload operation, including when a saved base was lost.
+                with tarfile.open(tar_path, "w"):
+                    pass
+            await ssh.put(base_dir, tar_path)
             await ssh.delete_files(base_dir, drop)
             try:
                 await ssh.assert_file_policy(base_dir)
@@ -1746,13 +1839,15 @@ def capture_inputs(root: Path, state: WorkspaceState, manifest: dict[str, str]) 
         return
     repository = _git_out(root, "rev-parse", "--is-inside-work-tree")
     if repository is not None and repository.returncode:
-        resolved = root.resolve()
-        if not any(os.path.lexists(parent / ".git") for parent in (resolved, *resolved.parents)):
-            # plan_upload also supports plain directories. Without a Git index
-            # they receive no input exemptions, even if Git is initialized later.
-            # Existing/broken Git metadata must still fail closed below.
-            state.input_manifest = {}
-            return
+        with workspace_directory(root) as directory:
+            try:
+                os.stat(".git", dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                # An ancestor's metadata can indicate a missing or broken
+                # checkout, but its index cannot establish input provenance.
+                if not any(os.path.lexists(parent / ".git") for parent in root.absolute().parents):
+                    state.input_manifest = {}
+                    return
     if state.manifest:
         staged = _git_out(root, "diff", "--cached", "--quiet")
         if staged is None or staged.returncode:
@@ -1820,11 +1915,20 @@ def commit_sync(root: Path, changed: list[str], deleted: list[str], message: str
     paths = sorted(set(changed) | set(deleted))
     if not paths:
         return "", []
+    from app.workspace import WorktreeRemovalError, bounded_git_env
+
+    try:
+        with workspace_directory(root):
+            env = bounded_git_env(root)
+    except (OSError, WorktreeRemovalError) as error:
+        raise HubWorkspaceError(f"cannot stage Hub changes: {error}") from error
     base = ["git", "-C", str(root)]
 
+    def run(*args: str, timeout: int) -> subprocess.CompletedProcess:
+        return subprocess.run(base + list(args), env=env, capture_output=True, text=True, timeout=timeout)
+
     def add(batch: list[str]) -> subprocess.CompletedProcess:
-        return subprocess.run(base + ["add", "-A", "--sparse", "--", *batch],
-                              capture_output=True, text=True, timeout=120)
+        return run("add", "-A", "--sparse", "--", *batch, timeout=120)
 
     staged, failed = paths, []
     if add(paths).returncode != 0:
@@ -1832,9 +1936,7 @@ def commit_sync(root: Path, changed: list[str], deleted: list[str], message: str
         # fails because they are absent from both the index and the worktree.
         removed = set()
         if deleted:
-            done = subprocess.run(base + ["diff", "--cached", "--name-only", "--diff-filter=D",
-                                          "-z", "--", *deleted],
-                                  capture_output=True, text=True, timeout=30)
+            done = run("diff", "--cached", "--name-only", "--diff-filter=D", "-z", "--", *deleted, timeout=30)
             if done.returncode != 0:
                 raise HubWorkspaceError(f"cannot inspect staged hub deletions: {(done.stderr or done.stdout).strip()[-300:]}")
             removed = set(done.stdout.split("\0")) - {""}
@@ -1859,8 +1961,7 @@ def commit_sync(root: Path, changed: list[str], deleted: list[str], message: str
         known = set()
         for args in (["ls-files", "--cached", "-z"],
                      ["diff", "--cached", "--name-only", "--no-renames", "-z"]):
-            done = subprocess.run(base + args + ["--", *missing],
-                                  capture_output=True, text=True, timeout=30)
+            done = run(*args, "--", *missing, timeout=30)
             if done.returncode != 0:
                 raise HubWorkspaceError(f"cannot inspect hub deletion paths: {(done.stderr or done.stdout).strip()[-300:]}")
             known.update(done.stdout.split("\0"))
@@ -1869,12 +1970,10 @@ def commit_sync(root: Path, changed: list[str], deleted: list[str], message: str
         failed = [(path, reason) for path, reason in failed if path not in noop]
     if not staged:
         return "", failed
-    done = subprocess.run(base + ["commit", "-m", message, "--only", "--", *staged],
-                          capture_output=True, text=True, timeout=300)
+    done = run("commit", "-m", message, "--only", "--", *staged, timeout=300)
     if done.returncode != 0:
         raise HubWorkspaceError(f"git commit failed: {(done.stderr or done.stdout).strip()[-300:]}")
-    sha = subprocess.run(base + ["rev-parse", "--short", "HEAD"], capture_output=True,
-                         text=True, timeout=30).stdout.strip()
+    sha = run("rev-parse", "--short", "HEAD", timeout=30).stdout.strip()
     return sha, failed
 
 

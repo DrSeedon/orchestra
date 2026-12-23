@@ -1729,6 +1729,7 @@ async def test_kill_guard_compares_against_persisted_base(tmp_path, monkeypatch)
 
     wt = tmp_path / "wt"
     wt.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
     session = type("Session", (), {
         "id": "sid",
         "loaded": False,
@@ -1883,6 +1884,7 @@ async def test_kill_blocks_content_detector_error(tmp_path, monkeypatch):
 
     wt = tmp_path / "wt"
     wt.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=wt, check=True)
     session = type("Session", (), {
         "id": "sid",
         "loaded": False,

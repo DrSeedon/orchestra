@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Worker cleanup verifies worktree ownership and can recover from
+  partial archival. Git checks stay within the worker checkout, and Hub sync
+  preserves executable permissions (V-1800).
+
 - **Fixed** The runner starts faster with large turn histories and verifies
   deferred records before replay, acknowledgement or expiry (V-1794).
 

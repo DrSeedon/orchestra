@@ -4,6 +4,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from app.workspace import WorktreeRemovalError, bounded_git_env
+
 ASSIGNMENT_VERSION = 3
 POLICY = "work-review-v2"
 MAX_REVIEW_REQUESTS = 3
@@ -90,13 +92,14 @@ def summarize_review(*, scope: str, session_id: str, task_id: str,
         try:
             compared = subprocess.run(
                 ["git", "diff", "--name-only", "-z", str(code_review["worker_head"]), worker_head, "--"],
-                cwd=worktree, capture_output=True, text=True, timeout=15, check=False,
+                cwd=worktree, env=bounded_git_env(worktree),
+                capture_output=True, text=True, timeout=15, check=False,
             )
             if compared.returncode == 0:
                 delta = [p for p in compared.stdout.split('\0') if p]
             else:
                 comparison_error = compared.stderr.strip() or "reviewed commit is unavailable"
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except (OSError, subprocess.TimeoutExpired, WorktreeRemovalError) as error:
             comparison_error = f"review comparison unavailable: {type(error).__name__}"
 
     return {
@@ -110,8 +113,14 @@ def summarize_review(*, scope: str, session_id: str, task_id: str,
 
 def resolve_implementation_subject(worktree: str, target_ref: str) -> dict[str, str]:
     def git(*args: str) -> str:
-        result = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True, timeout=15)
-        if result.returncode:
+        try:
+            env = bounded_git_env(worktree)
+        except WorktreeRemovalError as error:
+            raise ValueError(str(error)) from error
+        result = subprocess.run(
+            ["git", *args], cwd=worktree, env=env, capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode or (args[0] == "status" and result.stderr.strip()):
             raise ValueError(result.stderr.strip() or "cannot resolve review commit")
         return result.stdout.strip()
     if git("status", "--porcelain", "--untracked-files=all"):

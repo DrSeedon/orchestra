@@ -1196,17 +1196,20 @@ def test_project_options_wildcard_fallback(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_upload_command_creates_the_workspace_if_it_is_missing(monkeypatch):
-    """A first attempt that died before the upload left a record but no directory (seedon)."""
-    ssh = hw.HubSsh("u@h", "/k", "/home/user/orchestra-ws/x")
-    seen = []
-
-    async def fake_run(self, remote, **kw):
-        seen.append(remote)
-        return b""
-    monkeypatch.setattr(hw.HubSsh, "run", fake_run)
-    await ssh.put("/home/user/orchestra-ws/x/hub-0123456789abcdef", Path("/dev/null"))
-    assert seen and "mkdir -p" in seen[0] and "test -d" not in seen[0]
+async def test_upload_command_creates_the_workspace_if_it_is_missing(tmp_path):
+    root = tmp_path / "missing" / "workspaces"
+    ssh = hw.HubSsh("local", "", str(root))
+    remote = Path(await ssh.dir_for("hub-0123456789abcdef"))
+    upload = _tar_of({"nested/output": b"payload"}, tmp_path)
+    previous = os.umask(0o133)
+    try:
+        await ssh.put(str(remote), upload)
+    finally:
+        os.umask(previous)
+    assert (remote / "nested/output").read_bytes() == b"payload"
+    assert (remote / "nested/output").stat().st_mode & 0o777 == 0o644
+    for path in (root.parent, root, remote, remote / "nested"):
+        assert path.stat().st_mode & 0o700 == 0o700
 
 
 @pytest.mark.asyncio

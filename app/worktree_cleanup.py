@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -67,7 +68,7 @@ def holders(path: Path) -> list[int]:
 
 def _refusal(wt: Path, git: Git) -> str:
     status = git(["git", "status", "--porcelain"], cwd=str(wt), text=True)
-    if status.returncode != 0:
+    if status.returncode != 0 or status.stderr.strip():
         return f"git status failed: {status.stderr.strip()}"
     lines = [line for line in status.stdout.splitlines() if line.strip()]
     if lines:
@@ -137,10 +138,16 @@ def clean_worktree(worktree_path: str, *, main_checkout: str, target_ref: str,
 
     Returns {"state": refused|planned|cleaned, "reason"?, "files", "bytes", "by_reason",
     "kept_unique_bytes", "kept_unique_files", "kept_top"}."""
-    wt = Path(worktree_path).resolve()
+    from app.workspace import WorktreeRemovalError, bounded_git_env
+
+    wt = Path(worktree_path).absolute()
     main = Path(main_checkout).resolve()
     if wt == main:
         return {"state": "refused", "reason": "this is the main checkout"}
+    try:
+        git = partial(git, env=bounded_git_env(worktree_path))
+    except WorktreeRemovalError as error:
+        return {"state": "refused", "reason": str(error)}
     reason = _refusal(wt, git)
     if reason:
         return {"state": "refused", "reason": reason}

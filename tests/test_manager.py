@@ -2458,8 +2458,32 @@ class TestAutoResume:
     async def test_resume_prefers_worktree_memory_over_parent_scope(
         self, mgr, tmp_path, monkeypatch,
     ):
+        import os
+        import subprocess
+
         parent_scope = tmp_path / "parent"
+        repo = tmp_path / "subrepo"
         worktree = tmp_path / "subrepo-worktree"
+        git_env = {
+            "HOME": str(tmp_path),
+            "PATH": os.environ.get("PATH", os.defpath),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ALLOW_PROTOCOL": "",
+        }
+        subprocess.run(
+            ["git", "init", "--quiet", "--template=", "-b", "main", str(repo)],
+            env=git_env, check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit", "--quiet", "--allow-empty", "-m", "Initial commit"],
+            cwd=repo, env=git_env, check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "worktree", "add", "--quiet", "-b", "task-173/w1", str(worktree)],
+            cwd=repo, env=git_env, check=True, capture_output=True,
+        )
         for root, content in (
             (parent_scope, "STALE: copied into parent scope"),
             (worktree, "FRESH: canonical worktree memory"),

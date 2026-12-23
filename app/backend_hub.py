@@ -460,11 +460,10 @@ def _relative(event: AgentEvent, remote_dir: str) -> AgentEvent:
 
 
 def _branch_task_ref(cwd: str) -> str:
-    try:
-        branch = subprocess.run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-                                capture_output=True, text=True, timeout=30).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+    done = hw._git_out(Path(cwd), "rev-parse", "--abbrev-ref", "HEAD")
+    if done is None or done.returncode:
         return "hub"
+    branch = done.stdout.decode("utf-8", "surrogateescape").strip()
     head = branch.split("/")[0]
     return "#" + head[len("task-"):] if head.startswith("task-") else "hub"
 
