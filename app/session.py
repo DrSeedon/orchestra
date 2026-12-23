@@ -7976,6 +7976,8 @@ class AgentSession:
             "cost_usd": self.cost_usd, "cost_usd_cached": self.cost_usd_cached,
             "context_cost": self._context_cost,
             "worktree_path": self.worktree_path,
+            "spawn_repo_path": self._spawn_repo_path,
+            "spawn_git_common_dir": self._spawn_git_common_dir,
             "branch": self.branch, "base_branch": self.base_branch,
             "needs_switch": int(self.needs_switch),
             "is_orchestrator": self.is_orchestrator,

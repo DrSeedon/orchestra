@@ -512,13 +512,32 @@ def _crosses_repo_boundary(parent_dir: str, child_repo: str) -> bool:
         return False
 
 
-def _removal_repo(worktree: str, branch: str | None, spawn_repo: str, scope: str) -> str:
-    """A hydrated cross-project worker has no spawn fields. Only trust its own gitfile."""
-    if not os.path.lexists(Path(worktree) / ".git"):
-        # No discovery from a residue. remove_worktree checks the supplied root,
-        # exact managed path and absence from the registry before forced cleanup.
-        return spawn_repo or scope
+# Detached API responses otherwise expose internal ownership columns from sessions.*.
+_SPAWN_COLUMNS = ("spawn_repo_path", "spawn_git_common_dir")
+
+
+def _removal_repo(worktree: str, branch: str | None, spawn_repo: str, scope: str,
+                  common_dir: str, *, force: bool, session_id: str,
+                  name: str) -> tuple[str, Callable[[], None] | None]:
+    """Never let Git discover a parent of a damaged checkout or routing scope."""
     try:
+        if spawn_repo or common_dir:
+            if (not isinstance(spawn_repo, str) or not Path(spawn_repo).is_absolute()
+                    or common_dir != str(Path(spawn_repo) / ".git")):
+                raise WorktreeRemovalError("inconsistent worker repository identity")
+            bounded_git_env(spawn_repo)
+        if not os.path.lexists(Path(worktree) / ".git"):
+            if spawn_repo:
+                return spawn_repo, None
+            # A legacy scope is a candidate only if it is itself a primary root.
+            # remove_worktree requires the managed path, branch and registry too.
+            if scope and (Path(scope) / ".git").is_dir():
+                bounded_git_env(scope)
+                return scope, None
+            if force and os.path.lexists(worktree):
+                from app.worktree_owner import legacy_removal_repo
+                return legacy_removal_repo(session_id, scope, name, worktree, branch or "")
+            return "", None
         identity = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir",
              "--abbrev-ref", "HEAD"],
@@ -527,9 +546,9 @@ def _removal_repo(worktree: str, branch: str | None, spawn_repo: str, scope: str
         )
         common, current_branch = identity.stdout.splitlines()
         repo = Path(common).parent.resolve()
-        if (spawn_repo and repo != Path(spawn_repo).resolve()) or (branch and current_branch != branch):
+        if (spawn_repo and str(repo) != spawn_repo) or (branch and current_branch != branch):
             raise WorktreeRemovalError("worker repository or branch changed before removal")
-        return str(repo)
+        return str(repo), None
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise WorktreeRemovalError(f"cannot identify worker checkout: {error}") from error
 
@@ -1860,7 +1879,8 @@ class SessionManager:
 
         with _conn() as connection:
             owner = connection.execute(
-                "SELECT name, scope, worktree_path, branch, cwd, is_orchestrator FROM sessions "
+                "SELECT name, scope, worktree_path, branch, cwd, is_orchestrator, "
+                "spawn_repo_path, spawn_git_common_dir FROM sessions "
                 "WHERE id=? AND status != 'archived'", (session_id,),
             ).fetchone()
             claims = connection.execute(
@@ -1869,9 +1889,18 @@ class SessionManager:
             ).fetchall()
         if (owner is None or session.id != session_id
                 or self.sessions.get(session_id, session) is not session
-                or any(owner[key] != value or getattr(session, key) != value
-                       for key, value in expected.items())):
+                or any(owner[key] != value for key, value in expected.items())
+                or any(getattr(session, key) != expected[key]
+                       for key in ("name", "scope", "worktree_path", "branch"))):
             raise WorktreeRemovalError("worker identity changed before worktree removal")
+        # A pre-migration live worker may still carry only its validated in-memory
+        # root. Never use that exception to repair a partial durable identity.
+        live = (session._spawn_repo_path, session._spawn_git_common_dir)
+        stored = (owner["spawn_repo_path"], owner["spawn_git_common_dir"])
+        if (bool(stored[0]) != bool(stored[1])
+                or live != stored and (any(stored) or live[1] or session is not self.sessions.get(session_id))):
+            raise WorktreeRemovalError("worker repository changed before worktree removal")
+        expected.update(spawn_repo_path=stored[0], spawn_git_common_dir=stored[1])
         target = Path(os.path.realpath(expected["worktree_path"]))
         if force and (owner["is_orchestrator"] or session.is_orchestrator
                       or not owner["name"] or owner["cwd"] != session.cwd
@@ -1889,8 +1918,13 @@ class SessionManager:
         if session.worktree_path:
             expected = {key: getattr(session, key) for key in ("name", "scope", "worktree_path", "branch")}
             self._check_worktree_owner(session, session_id, expected, force=force)
-            repo = await asyncio.to_thread(
-                _removal_repo, session.worktree_path, session.branch, session._spawn_repo_path, session.scope,
+            spawn_repo = session._spawn_repo_path
+            common_dir = expected["spawn_git_common_dir"]
+            if spawn_repo and not expected["spawn_repo_path"]:  # legacy live owner only
+                common_dir = str(Path(spawn_repo) / ".git")
+            repo, verify_residue = await asyncio.to_thread(
+                _removal_repo, expected["worktree_path"], expected["branch"], spawn_repo,
+                expected["scope"], common_dir, force=force, session_id=session_id, name=expected["name"],
             )
         # For Hub workers, retained evidence or pre-archive refusal blocks close
         # (unless force=True); post-archive remote cleanup failures are logged
@@ -1930,10 +1964,14 @@ class SessionManager:
         if expected is not None:
             # Hub cleanup and disconnect yield. Recheck before touching the captured path.
             self._check_worktree_owner(session, session_id, expected, force=force)
+            if session._spawn_repo_path != spawn_repo:
+                raise WorktreeRemovalError("worker repository changed during removal")
             options = {}
-            if force:
-                options = dict(force=True, worker_name=expected["name"],
+            if force or spawn_repo:
+                options = dict(force=force, worker_name=expected["name"],
                                expected_branch=expected["branch"] or "")
+            if verify_residue:
+                options["verify_residue"] = verify_residue
             await asyncio.to_thread(remove_worktree, repo, expected["worktree_path"], **options)
         # Сессии больше нет — снять её имена из FD store (#230 T2). Иначе store дорастает до
         # `FileDescriptorStoreMax=256`, и новые агенты молча перестают быть защищёнными.
@@ -2193,6 +2231,8 @@ class SessionManager:
             cost_usd_cached=row.get("cost_usd_cached") or 0.0,
             _context_cost=row.get("context_cost") or 0.0,
             worktree_path=row.get("worktree_path"),
+            _spawn_repo_path=row.get("spawn_repo_path", ""),
+            _spawn_git_common_dir=row.get("spawn_git_common_dir", ""),
             branch=row.get("branch"),
             base_branch=row.get("base_branch") or "",
             created_at=datetime.fromisoformat(row["created_at"]) if row.get("created_at") else datetime.now(timezone.utc),
@@ -2215,7 +2255,7 @@ class SessionManager:
             persistent_deadline_at=row.get("persistent_deadline_at"),
             codex_speed="fast" if row.get("codex_speed") == "fast" else "standard",
             loaded=False,
-            db_row=row,
+            db_row={key: value for key, value in row.items() if key not in _SPAWN_COLUMNS},
         )
         if row.get("is_orchestrator") is not None:
             s.is_orchestrator = bool(row.get("is_orchestrator"))
@@ -2838,6 +2878,8 @@ class SessionManager:
             cost_usd_cached=db_row.get("cost_usd_cached", 0),
             _context_cost=db_row.get("context_cost", 0),
             worktree_path=wt_path, branch=db_branch,
+            _spawn_repo_path=db_row.get("spawn_repo_path", ""),
+            _spawn_git_common_dir=db_row.get("spawn_git_common_dir", ""),
             base_branch=db_row.get("base_branch") or "",
             created_at=datetime.fromisoformat(db_row["created_at"]) if db_row.get("created_at") else datetime.now(timezone.utc),
             role=role,
@@ -3050,7 +3092,7 @@ class SessionManager:
     # а `last_summary` нужен только серверу (`runtime_handoff`).
     # Понадобилось поле в списке — добавляй осознанно и перемеряй вес: tests/test_manager.py::TestListSessions
     # держит потолок.
-    _LIST_OMIT = ("system_prompt", "prompt_overlay", "last_summary")
+    _LIST_OMIT = ("system_prompt", "prompt_overlay", "last_summary", *_SPAWN_COLUMNS)
 
     def list_sessions(self, scope: str | None = None) -> list[dict]:
         from app.db import get_last_turn_map

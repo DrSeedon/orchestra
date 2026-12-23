@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** Worker cleanup remembers the owning Git repository across restarts
+  when a project spans multiple repositories (V-1806).
+
 - **Fixed** Worker cleanup verifies worktree ownership and can recover from
   partial archival. Git checks stay within the worker checkout, and Hub sync
   preserves executable permissions (V-1800).

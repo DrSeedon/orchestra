@@ -401,14 +401,16 @@ def _repo_lock_path(repo: str | Path) -> Path:
 
 
 @contextmanager
-def repo_mutation_lock(repo: str | Path):
+def repo_mutation_lock(repo: str | Path, *, require_existing: bool = False):
     """Serialize one standalone Git mutation for a repository across processes.
 
     Mutation helpers already acquire this lock. Callers must not wrap those helpers,
     because a second descriptor can block on the caller's own ``flock``.
     """
     lock_path = _repo_lock_path(repo)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+    if not require_existing:
+        flags |= os.O_CREAT
     flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, flags, 0o600)
     with os.fdopen(fd, "a+") as lock_file:
@@ -3679,7 +3681,8 @@ def _remove_residue_locked(repo: Path, wt: Path, expected_branch: str) -> None:
 
 
 def remove_worktree(repo_path: str, worktree_path: str, *, force: bool = False,
-                    worker_name: str = "", expected_branch: str = "") -> None:
+                    worker_name: str = "", expected_branch: str = "",
+                    verify_residue: Callable[[], None] | None = None) -> None:
     """Remove a verified linked tree or explicitly authorized managed residue.
 
     The session owner checks other live claims. A legacy caller can pass a
@@ -3698,6 +3701,8 @@ def remove_worktree(repo_path: str, worktree_path: str, *, force: bool = False,
             return
         original = wt.lstat()
         linked = _present(wt / ".git")
+        if verify_residue and linked:
+            raise WorktreeRemovalError("legacy worktree registration changed during removal")
         if linked:
             if not stat.S_ISREG((wt / ".git").lstat().st_mode):
                 raise WorktreeRemovalError(f"expected linked worktree .git file at {wt}")
@@ -3716,7 +3721,10 @@ def remove_worktree(repo_path: str, worktree_path: str, *, force: bool = False,
             if not slug or wt != WORKTREE_ROOT / slug / worker_name:
                 raise WorktreeRemovalError(f"unverified worktree residue path: {wt}")
 
-        with repo_mutation_lock(repo):
+        lock = repo_mutation_lock(repo, require_existing=True) if verify_residue else repo_mutation_lock(repo)
+        with lock:
+            if verify_residue:
+                verify_residue()
             _check_removal_path(wt)
             if not _present(wt):
                 _check_deregistered(repo, wt)

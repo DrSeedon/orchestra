@@ -345,6 +345,8 @@ CREATE TABLE sessions (
                 provider_cost_baseline_usd REAL DEFAULT 0.0,
                 cost_usd REAL DEFAULT 0.0,
                 worktree_path TEXT,
+                spawn_repo_path TEXT NOT NULL DEFAULT '',
+                spawn_git_common_dir TEXT NOT NULL DEFAULT '',
                 branch TEXT,
                 base_branch TEXT DEFAULT '',
                 needs_switch INTEGER DEFAULT 0,

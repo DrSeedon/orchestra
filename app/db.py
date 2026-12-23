@@ -563,6 +563,10 @@ def init_db(path: Path | None = None) -> None:
             _ensure_persistent_worker_schema(connection)
             if not any(row[1] == "effort_pinned" for row in connection.execute("PRAGMA table_info(sessions)")):
                 connection.execute("ALTER TABLE sessions ADD COLUMN effort_pinned INTEGER NOT NULL DEFAULT 0")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
+            for column in ("spawn_repo_path", "spawn_git_common_dir"):
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             _ensure_restart_cut_turns_schema(connection)
             _ensure_antigravity_quota_wakes_schema(connection)
             _ensure_runtime_sink_schema(connection)
@@ -858,6 +862,9 @@ def save_session(
     s.setdefault("runtime_handoff", "")
     s.setdefault("history_import_source", None)
     s.setdefault("last_summary", "")
+    # Spawn ownership is immutable. A stale snapshot must never clear or replace it.
+    s.setdefault("spawn_repo_path", "")
+    s.setdefault("spawn_git_common_dir", "")
     s.setdefault("base_branch", "")
     s.setdefault("needs_switch", 0)
     s.setdefault("prompt_overlay", None)
@@ -871,7 +878,7 @@ def save_session(
         cursor = c.execute("""
             INSERT INTO sessions (id, name, scope, cwd, model, system_prompt, prompt_overlay,
                 status, session_id, provider_cost_baseline_usd, cost_usd, worktree_path, branch, base_branch,
-                needs_switch, is_orchestrator,
+                spawn_repo_path, spawn_git_common_dir, needs_switch, is_orchestrator,
                 color, created_at, finished_at, context_pct, context_tokens,
                 progress_pct, progress_status, backend_type, task_id, description,
                 cost_usd_cached, context_cost,
@@ -882,7 +889,7 @@ def save_session(
                 history_import_source, last_summary)
             VALUES (:id, :name, :scope, :cwd, :model, :system_prompt, :prompt_overlay,
                 :status, :session_id, :provider_cost_baseline_usd, :cost_usd, :worktree_path, :branch, :base_branch,
-                :needs_switch, :is_orchestrator,
+                :spawn_repo_path, :spawn_git_common_dir, :needs_switch, :is_orchestrator,
                 :color, :created_at, :finished_at, :context_pct, :context_tokens,
                 :progress_pct, :progress_status, :backend_type, :task_id, :description,
                 :cost_usd_cached, :context_cost,
@@ -1264,7 +1271,7 @@ def archive_session(session_id: str, *, expected: dict | None = None,
 
     allowed = {
         "name", "scope", "backend_type", "worktree_path", "branch", "task_id",
-        "status", "needs_switch",
+        "status", "needs_switch", "spawn_repo_path", "spawn_git_common_dir",
     }
     if expected is not None and (not expected or not set(expected) <= allowed):
         raise ValueError("invalid expected session identity")
