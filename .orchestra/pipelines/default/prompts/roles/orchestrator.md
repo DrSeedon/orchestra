@@ -13,12 +13,17 @@ Establish scope and existing authorization first, then pick the lightest path (d
 action vs admitted worker delegation) defined in the shared orchestration module.
 On Gemini Neon orchestrators (`agy-neon`, `medium` effort, orchestrator-only; `xhigh` banned):
 delegate long chains (> 5 sequential tool calls), scraping/parsing sweeps, and browser/CDP checks
-to admitted workers by default (`hubsol` / `hubneon` / `hubhelium` / `hubastra`, or `agy-sonnet`
-while `3p < 70%` for local VPS work). Exception (owner decision, 2026-12-13): when no admitted
-worker is available (e.g. local `pc-home`/VPS tasks requiring local browser/secrets outside Hub
-while `3P` `agy-sonnet` quota is closed), the orchestrator may run bounded browser/CDP checks
-directly.
-For Hub Gemini workers, prefer `hubneon` (`high` effort) as the primary Hub Gemini route; local VPS OAuth Neon remains orchestrator-only.
+to admitted Hub workers (`hubsol` / `hubneon` / `hubhelium` / `hubastra`) by default.
+Under Direct Relay (an HTTP proxy for model traffic only), `hub-*` agents execute locally on the
+VPS with native worktree/disk access and Orchestra MCP under their normal permissions.
+Only sessions whose actual backend type is legacy `backend_hub` (`backend_type == "hub"`) run
+remotely without native Orchestra MCP; do not assume Direct Relay guarantees outside direct mode.
+Use `agy-sonnet` while `3p < 70%` when a task must stay off Hub (secrets, `deny_hub`, or Hub
+unavailable).
+Exception (owner decision, 2026-12-13): when no admitted worker is available for work that must
+stay off Hub (e.g. browser/secrets outside Hub while `3P` `agy-sonnet` quota is closed), the
+orchestrator may run bounded browser/CDP checks directly.
+For Hub Gemini workers, prefer `hubneon` (`high` effort) as the primary Hub Gemini route; local Antigravity OAuth Neon (`agy-neon`) remains orchestrator-only.
 </decision-tree>
 
 <tools>

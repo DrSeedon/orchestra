@@ -9,15 +9,22 @@ usage and does not grant worker admission.
 
 ### Relay Hub (default worker pool · $0 local quota)
 
-Hub inference uses a separate pool and spends none of our local VPS subscription
-quota. All projects are admitted for Hub dispatch, including internal company
-documents and KB. Keep credentials, tokens and `.env` secrets on the VPS.
-Hub workspace settings in `data/hub-projects.json` govern transfers. Pass concrete
-`owned_dirs` for projects configured with `persistent: false`.
+Hub inference uses a separate pool and spends none of our local subscription
+quota. Direct Relay is an HTTP proxy for model traffic only: when enabled for a
+provider, `hub-*` agents execute locally on the VPS in their native worktree
+with direct disk access and native Orchestra MCP tools under their normal
+permissions. All projects are admitted for Hub dispatch, including internal
+company documents and KB, while credentials, tokens and `.env` secrets stay out
+of Hub prompts, relay traffic and transfers. Only sessions whose actual backend
+type is legacy `backend_hub` (`backend_type == "hub"`) run remotely via
+copy/sync without native Orchestra MCP (governed by `data/hub-projects.json`,
+requiring concrete `owned_dirs` for projects with `persistent: false`); do not
+assume Direct Relay local-execution or native-MCP guarantees outside direct
+mode.
 
 | Route | Effort and use |
 |---|---|
-| `hubsol` | High. Default worker for coding, refactoring, audits and general engineering without VPS secrets. |
+| `hubsol` | High. Default worker for coding, refactoring, audits and general engineering (excluding credentials and secrets). |
 | `hubastra` | High by default for debugging, deep audits, math and science. Hub and local `astra` support native `localAudio` on Codex CLI 0.177.3. Keep `hubastra62` and `astra62` for explicit rollback. |
 | `hubneon` | High. Primary Hub Gemini worker for engineering, synthesis, UI/vision review and long context. |
 | `hubhelium` | High. Default fast Hub Gemini worker for coding, scripting and review. |
@@ -71,9 +78,10 @@ For evidence-heavy research verification, load `deep-research-swarm`.
 - `luna`: **only for crons, watchdogs (`*-cron`, `*-watch*`), periodic digests and trivial alerts** (owner decision, 2026-12-08: do not spawn `luna` for complex, multi-step, engineering, analytical or creative tasks). Set `model_reason` to the cron or watchdog requirement.
 - **Local `sol` is banned for agent workers** (owner decision, 2026-12-07;
   hard-blocked in `MANUAL_ONLY_MODEL_IDS` and `ensure_spawn_allowed`). Route coding,
-  refactoring, audits and complex engineering through the Hub pools above. For
-  complex VPS work that requires local files or credentials, use `agy-sonnet`
-  (while `3p < 70%`) or use Hub with secrets excluded.
+  refactoring, audits and complex engineering through the Hub pools above, which
+  under Direct Relay run locally on the VPS with native worktree/disk and
+  Orchestra MCP access. Use `agy-sonnet` (while `3p < 70%`) when a task requires
+  credentials/secrets off Hub, hits `deny_hub`, or Hub is unavailable.
 
 ### Local Antigravity · $100/month · 5× quota (orchestrators & Kesha priority)
 
@@ -86,10 +94,10 @@ automatic retry loops and dreaming remain blocked. Do not use sleep or polling l
 
 | Pool | Route | Use |
 |---|---|---|
-| Gemini (`gemini-weekly` / `gemini-5h`) | `agy-neon` (`medium` effort) | Default for orchestrators and Kesha (local VPS OAuth Neon is orchestrator-only). |
-| Gemini | `agy-helium-medium` / `agy-helium` (High) | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhelium`/`hubsol` instead). Allowed only as a rare fallback for local VPS native video/voice when Hub is unavailable. `quota_gate` blocks worker use at `gemini-5h >= 60%` to reserve 40% for orchestrators and the owner. |
+| Gemini (`gemini-weekly` / `gemini-5h`) | `agy-neon` (`medium` effort) | Default for orchestrators and Kesha (local Antigravity OAuth Neon is orchestrator-only). |
+| Gemini | `agy-helium-medium` / `agy-helium` (High) | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhelium`/`hubsol` instead). Allowed only as a rare non-Hub fallback for native video/voice when Hub is unavailable. `quota_gate` blocks worker use at `gemini-5h >= 60%` to reserve 40% for orchestrators and the owner. |
 | Gemini | `agy-flash` | Bounded local classification and extraction (blocked at `gemini-5h >= 60%`). |
-| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` / `agy-opus` | Targeted single-worker use across VPS projects for complex writing, proposals, UI/UX and hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
+| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` / `agy-opus` | Targeted single-worker use for non-Hub tasks (secrets, `deny_hub`, or Hub unavailable) and complex writing, proposals, UI/UX or hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
 
 The 3P quota is independent of Gemini. Use fresh observations for both weekly and
 5-hour windows. Local Carbon and retired legacy Gemini routes are disabled. Antigravity xhigh
@@ -97,10 +105,12 @@ is disabled. Gemini supports a 1,000,000-token context. Read inputs in batches w
 the remaining context and the ACP frame limit of 1 MiB. Verify native media support
 before assigning work that depends on it. Delegate browser checks, parsing and other
 work requiring more than five tools from the Antigravity orchestrator to a worker
-(Hub workers, or `agy-sonnet` while `3p < 70%` for local VPS work);
-exception (owner decision, 2026-12-13): if no admitted worker is available for local
-`pc-home`/VPS work (e.g. local browser/secrets outside Hub while `3P` `agy-sonnet` quota is
-closed), the orchestrator may run bounded browser/CDP checks directly.
+(Hub workers by default — under Direct Relay they run locally on the VPS with
+native worktree/disk and Orchestra MCP — or `agy-sonnet` while `3p < 70%` when a
+task must stay off Hub for secrets, `deny_hub` or Hub unavailability);
+exception (owner decision, 2026-12-13): if no admitted worker is available for work
+that must stay off Hub (e.g. browser/secrets outside Hub while `3P` `agy-sonnet` quota
+is closed), the orchestrator may run bounded browser/CDP checks directly.
 
 ### Bounded extraction
 

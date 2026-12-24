@@ -252,6 +252,25 @@ async def _fetch_relay_limits() -> dict:
     return summary or _unavailable("bad_response")
 
 
+def cached_pool_capacity() -> dict[str, tuple[int, int, int]]:
+    """Fresh counts only. A card read must never initiate or wait for a relay fetch."""
+    payload = _cache["payload"]
+    if not (isinstance(payload, dict) and payload.get("available") is True
+            and 0 <= time.monotonic() - _cache["ts"] < _cache["ttl"]):
+        return {}
+    providers = payload.get("providers")
+    result = {}
+    for key in PROVIDERS:
+        entry = providers.get(key) if isinstance(providers, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        usable, total, unknown = entry.get("usable"), entry.get("accounts"), entry.get("unknown", 0)
+        if (all(type(v) is int and v >= 0 for v in (usable, total, unknown))
+                and total and usable + unknown <= total):
+            result[key] = (usable, total, unknown)
+    return result
+
+
 async def get_hub_pool(*, force: bool = False) -> dict:
     """Cached, redacted hub pool state; never raises."""
     global _lock

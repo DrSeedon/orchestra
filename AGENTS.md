@@ -88,18 +88,28 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
   `luna` and `sol`/`astra` off crons. Local `sol` is manual-only
   (`MANUAL_ONLY_MODEL_IDS`) and unavailable to workers.
 - Use Hub for coding and audits (`hubsol`, `hubneon`, `hubhelium`, `hubastra`).
+  Direct Relay is an HTTP proxy for model traffic only: when enabled for a
+  provider, `hub-*` agents execute locally on the VPS in their native worktree
+  with direct disk access and native Orchestra MCP tools under their normal
+  permissions, without spending local subscription quota. Only sessions whose
+  actual backend type is legacy `backend_hub` (`backend_type == "hub"`,
+  `app/backend_hub.py`) run remotely via copy/sync without native Orchestra MCP;
+  do not assume Direct Relay local-execution or native-MCP guarantees outside
+  direct mode.
   `hubastra` routes to `hub-gpt-6.3-astra`. Rollback routes are `hubastra62`/`astra62`.
   In designated studio projects only, `hubopus` defaults to `high` for 3D and model
   work, UI/UX, complex architecture, hard bugs and councils.
   Use small waves with at most five Hub Opus workers
   active concurrently across all dispatches.
   `hubluna` and `hub-*terra*` are forbidden.
-- For local VPS work use `agy-sonnet` (`3p < 70%`) or Hub without secrets.
+- Keep credentials, tokens and `.env` secrets out of Hub prompts, relay traffic
+  and transfers; use `agy-sonnet` (`3p < 70%`) when a task must stay off Hub
+  (secrets, `deny_hub`, or Hub unavailable) or for targeted single-worker work.
   `astra` routes to `gpt-6.3-astra`. Native `localAudio` on `astra` and
   `hubastra` uses Codex CLI `v0.177.3`. Argon and Carbon are out of rotation.
   Use `hubneon` as the primary Hub Gemini route and `hubhelium` (High) as the
   fast route. Local orchestrators default to `antigravity/gemini-4-neon-medium`.
-  Use `agy-helium-medium` or `agy-helium` (High) only for rare local worker
+  Use `agy-helium-medium` or `agy-helium` (High) only for rare non-Hub worker
   video or voice fallback when Hub is unavailable and Gemini 5h usage is below 60%.
 - `effort="persistent"` is opt-in for a `worker` on `hubastra` with
   `acceptance_command`. Allow one unarchived worker per instance, with fresh

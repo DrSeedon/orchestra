@@ -50,7 +50,7 @@ from app.models import supports_native_audio_input
 from app.native_voice import format_native_voice_tag
 from app.transcription import transcribe_audio as _transcribe_audio
 from app.upload_limits import (
-    MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, photo_geometry_valid, send_as_photo,
+    MAX_PHOTO_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, photo_geometry_valid, send_as_photo,
     send_as_video,
 )
 from app.tg_video import (
@@ -3265,14 +3265,18 @@ async def _tg_send_isolated_photo(
     return asyncio.shield(completion)
 
 
+def _fits_photo_limits(path: str) -> bool:
+    return photo_geometry_valid(path) and Path(path).stat().st_size <= MAX_PHOTO_BYTES
+
+
 async def _tg_send_file_safe(
     chat_id: int, path: str, caption: str | None, thread_id: int | None,
     *, is_photo: bool, important: bool, placeholder_text: str | None = None,
     isolated_preview: bool = False, is_video: bool = False, is_voice: bool = False,
     preview_delivery=None,
 ):
-    if is_photo and not photo_geometry_valid(path):
-        logger.info("TG image sent as document because its dimensions are invalid: %s", path)
+    if is_photo and not _fits_photo_limits(path):
+        logger.info("TG image sent as document because it exceeds photo limits: %s", path)
         is_photo = False
     if is_photo and (not important or isolated_preview):
         return await _tg_send_isolated_photo(
@@ -5076,16 +5080,18 @@ async def _get_limits_usage() -> dict:
 
 
 async def _is_limits_owner(msg: types.Message) -> bool:
-    group_id = config.get("group_id")
     user_id = getattr(getattr(msg, "from_user", None), "id", None)
-    if not bot or not group_id or not user_id:
+    return await _limits_owner_id(user_id)
+
+
+async def _limits_owner_id(user_id: int | None) -> bool:
+    group_id = config.get("group_id")
+    if not bot or not group_id or type(user_id) is not int or user_id <= 0:
         return False
     try:
         member = await bot.get_chat_member(group_id, user_id)
     except Exception as e:
-        logger.warning(
-            f"TG /limits owner lookup failed: {type(e).__name__}: {e}"
-        )
+        logger.warning("TG /limits owner lookup failed: %s", type(e).__name__)
         return False
     return member.status == "creator"
 
@@ -5102,7 +5108,8 @@ def _to_utc_datetime(raw) -> datetime | None:
     return parsed
 
 
-def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None) -> str:
+def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None,
+                                    limit: int | None = 1024) -> str:
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -5129,8 +5136,10 @@ def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None)
 
     # Темп и «сколько окна прошло» считает `app/limits_card.py` — тот же код, что рисует
     # картинку. Иначе подпись и картинка разъезжаются в числах, а спорить будут об одном.
-    from app.limits_card import progress_pct, resolve_window_minutes
+    from app.limits_card import extra_limits, progress_pct, resolve_window_minutes
     from app.limits_card import pace_text as _pace_of
+
+    brief_windows = {}
 
     def _window_line(label: str, window: dict | None, window_id: str | None = None) -> str:
         if not isinstance(window, dict) or not isinstance(
@@ -5146,10 +5155,12 @@ def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None)
         reset_value = window.get("resets_at")
         reset = _to_utc_datetime(reset_value)
         if reset is None:
-            return (
+            line = (
                 f"• {label} — осталось {remaining_text}%; "
                 f"израсходовано {consumed_text}% (окно не указано); сброс не указан"
             )
+            brief_windows[line] = f"• {label} — {consumed_text}%"
+            return line
 
         absolute = reset.astimezone(local_tz).strftime("%d.%m.%Y %H:%M UTC+7")
         resolved_window_minutes = resolve_window_minutes(window_id, window)
@@ -5160,7 +5171,9 @@ def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None)
             parts.append(f"окно ({progress}%)")
         parts.append(f"сброс {absolute}, {_reset_countdown(reset)}")
         parts.append(pace)
-        return "; ".join(parts)
+        line = "; ".join(parts)
+        brief_windows[line] = f"• {label} — {consumed_text}% ↻ {reset.astimezone(local_tz):%d.%m %H:%M}"
+        return line
 
     def _norm_agy_win(win: dict | None, window_id: str | None = None) -> dict | None:
         if not isinstance(win, dict):
@@ -5186,6 +5199,7 @@ def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None)
     codex = usage.get("codex") or {}
     spark = codex.get("spark") or {}
     lines = ["📊 *Лимиты*"]
+    alerts = []
 
     # Antigravity block at top when present/enabled so Gemini limits lead the message.
     agy_7d = usage.get("antigravity") or {}
@@ -5237,6 +5251,8 @@ def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None)
         else:
             status_tail = "gate: ok"
         lines.append(f"• Antigravity статус — {status_tail}")
+        if isinstance(agy_cd, dict) and agy_cd.get("until_krs"):
+            alerts.append(lines[-1])
 
     if not claude_disabled:
         lines.append(_window_line("Claude 5h", anthropic.get("five_hour"), "five_hour"))
@@ -5288,20 +5304,64 @@ def _format_limits_message_for_chat(usage: dict, *, now: datetime | None = None)
                 "• Claude extra usage — лимит расходов достигнут "
                 "(базовые окна считаются отдельно)"
             )
+            alerts.append(lines[-1])
+
+    groups = extra_limits(usage, now)
+    if groups:
+        def group_line(group, *, compact=False):
+            parts = [group.status] if group.status else []
+            for row in group.rows:
+                part = f"{row.label} {row.value}"
+                if not compact and row.reset:
+                    if row.pace:
+                        part += f" ({row.pace})"
+                    part += f" ↻ {row.reset}"
+                parts.append(part)
+            return f"• {group.label} — " + " · ".join(parts)
+
+        title = "📊 *Лимиты* · занято, % · ↻ сброс UTC+7"
+        text = "\n".join([title, *map(group_line, groups), *lines[1:]])
+        if limit is None or _utf16_len(text) <= limit:
+            return text
+        # Keep whole rows and the live clock. All details remain in the image.
+        # Cooldown and spend alerts have no equivalent in the PNG.
+        summary = [title, *alerts]
+        included = 0
+        for group in groups:
+            line = group_line(group, compact=True)
+            if _utf16_len("\n".join([*summary, line])) > limit - 64:
+                break
+            summary.append(line)
+            included += 1
+        remaining = len(groups) - included
+        if remaining:
+            summary.append(f"… ещё профилей {remaining} · все лимиты на PNG")
+        else:
+            for line in lines[1:]:
+                if line in alerts:
+                    continue
+                line = brief_windows.get(line, line)
+                if _utf16_len("\n".join([*summary, line])) > limit - 32:
+                    break
+                summary.append(line)
+            summary.append("Подробности на PNG")
+        return _truncate_utf16("\n".join(summary), limit)
 
     text = "\n".join(lines)
-    if len(text) > 1024 and has_agy:
+    if limit is None:
+        return text
+    if _utf16_len(text) > limit and has_agy:
         compact_agy = [
             "📊 *Лимиты*",
             f"• Antigravity Gemini 5h — {_short_agy(norm_g5, time_fmt='%H:%M КРС')}",
             f"• Antigravity Gemini 7d — {_short_agy(norm_g7, time_fmt='%d.%m %H:%M')}",
         ] + lines[3:]
         text = "\n".join(compact_agy)
-    if len(text) > 1024:
+    if _utf16_len(text) > limit:
         compact_lines = [line.replace(" UTC+7", "").replace("; темп ok", "") for line in text.splitlines()]
         text = "\n".join(compact_lines)
-    if len(text) > 1024:
-        text = text[:1021].rstrip() + "..."
+    if _utf16_len(text) > limit:
+        text = _truncate_utf16(text, limit - 3).rstrip() + "..."
     return text
 
 def _live_limits_state() -> dict | None:
@@ -5312,8 +5372,8 @@ def _live_limits_state() -> dict | None:
     except (TypeError, ValueError):
         return None
     if (not isinstance(state, dict)
-            or not isinstance(state.get("chat_id"), int)
-            or not isinstance(state.get("message_id"), int)):
+            or type(state.get("chat_id")) is not int or state["chat_id"] <= 0
+            or type(state.get("message_id")) is not int or state["message_id"] <= 0):
         return None
     return state
 
@@ -5336,8 +5396,9 @@ def _live_limits_caption(usage: dict, *, now: datetime | None = None) -> tuple[s
     krasnoyarsk = ZoneInfo("Asia/Krasnoyarsk")
     updated_text = now.astimezone(krasnoyarsk).strftime("%H:%M")
     next_text = next_update.astimezone(krasnoyarsk).strftime("%H:%M")
-    caption = _format_limits_message_for_chat(usage, now=now)
-    return f"{caption}\n\n🕒 Обновлено {updated_text} · следующее в {next_text}", next_update
+    footer = f"\n\n🕒 Обновлено {updated_text} · следующее в {next_text}"
+    caption = _format_limits_message_for_chat(usage, now=now, limit=1024 - _utf16_len(footer))
+    return caption + footer, next_update
 
 
 async def _refresh_live_limits_message() -> bool:
@@ -5347,12 +5408,19 @@ async def _refresh_live_limits_message() -> bool:
     original_message_id = state["message_id"]
     usage = await _get_limits_usage()
     from app.limits_card import render_limits_card
-    from aiogram.types import FSInputFile, InputMediaPhoto
+    from aiogram.types import FSInputFile, InputMediaDocument, InputMediaPhoto
 
+    # A private chat id identifies its recipient. Recheck before exposing any
+    # newly configured accounts to a saved message (including after restart).
+    if (usage.get("quota_profiles") or usage.get("relay_capacity") or usage.get("openrouter")):
+        if not await _limits_owner_id(state["chat_id"]):
+            raise PermissionError("Owner access required for live /limits")
     now = datetime.now(timezone.utc)
     caption, next_update = _live_limits_caption(usage, now=now)
     path = await render_limits_card(usage, now=now)
-    media = InputMediaPhoto(media=FSInputFile(path), caption=caption, parse_mode=None)
+    photo = _fits_photo_limits(path)
+    media_type = InputMediaPhoto if photo else InputMediaDocument
+    media = media_type(media=FSInputFile(path), caption=caption, parse_mode=None)
     try:
         await bot.edit_message_media(
             chat_id=state["chat_id"],
@@ -5372,7 +5440,7 @@ async def _refresh_live_limits_message() -> bool:
                 return True
             delivery = await _tg_send_file_safe(
                 state["chat_id"], path, caption, thread_id=None,
-                is_photo=True, important=True,
+                is_photo=photo, important=True,
             )
             message_id = getattr(delivery, "message_id", None)
             if not isinstance(message_id, int):
@@ -5462,10 +5530,11 @@ async def handle_limits(msg: types.Message):
 
     try:
         usage = await _get_limits_usage()
-        response, next_update = _live_limits_caption(usage)
+        now = datetime.now(timezone.utc)
+        response, next_update = _live_limits_caption(usage, now=now)
         from app.limits_card import render_limits_card
 
-        path = await render_limits_card(usage)
+        path = await render_limits_card(usage, now=now)
         delivery = await _tg_send_file_safe(
             msg.chat.id,
             path,
@@ -5483,10 +5552,10 @@ async def handle_limits(msg: types.Message):
                 _live_limits_wake.set()
         return
     except Exception as e:
-        detail = str(e).strip() or "(без сообщения)"
+        detail = "изображение не доставлено" if str(e) == "изображение не доставлено" else "(без сообщения)"
         error_text = f"❌ /limits: {type(e).__name__}: {detail}"
-        delivery_text = locals().get("response")
-        if isinstance(delivery_text, str):
+        if "response" in locals():
+            delivery_text = _format_limits_message_for_chat(usage, now=now, limit=None)
             response = f"{error_text}\n{delivery_text}"
         else:
             response = error_text

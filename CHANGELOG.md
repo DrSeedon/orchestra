@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Changed** Telegram `/limits` includes all dashboard quota profiles, OpenRouter
+  counters and fresh cached relay capacity in the live card.
+
+- **Changed** Routing guides (`AGENTS.md`, `model-routing.md`, `orchestrator.md`) document Direct Relay as an HTTP model-traffic proxy with local VPS `hub-*` execution and distinguish legacy `backend_hub` (`backend_type == "hub"`) without changing admission, quota or privacy policy (V-1872).
+
 - **Fixed** Acceptance checks isolate their environment, redact and bound output,
   stop their process group on timeout and catch failures in shell pipelines.
   Merge receipts distinguish completed checks from skipped or unverified checks.

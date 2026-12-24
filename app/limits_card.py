@@ -14,9 +14,11 @@ import datetime as dt
 import html
 import logging
 import math
+import re
 from bisect import bisect_right
 from collections import OrderedDict
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -211,6 +213,110 @@ def _finite_number(value) -> float | None:
         return number if math.isfinite(number) else None
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+@dataclass(frozen=True)
+class LimitRow:
+    label: str
+    value: str
+    percent: float | None = None
+    elapsed: int | None = None
+    pace: str = ""
+    reset: str = ""
+    color: str = P["alt"]
+
+
+@dataclass(frozen=True)
+class LimitGroup:
+    label: str
+    rows: list[LimitRow]
+    status: str = ""
+
+
+def _profile_title(profile: dict, family: str, index: int) -> str:
+    # Only the dashboard label is presentation data. Never fall back to an
+    # account id, history key, display_name, error or other provider metadata.
+    label = profile.get("label")
+    label = " ".join(label.split()) if isinstance(label, str) else ""
+    if not re.fullmatch(r"[\w +()·#-]+", label) or label == profile.get("profile_id"):
+        label = ""
+    if not label.casefold().startswith(family.casefold()):
+        label = f"{family} {label}".rstrip()
+    if len(label) > 40:
+        label = label[:26] + "…" + label[-12:]
+    return f"#{index} {label}"
+
+
+def extra_limits(usage: dict, now: dt.datetime) -> list[LimitGroup]:
+    """Project only display-safe values from the same snapshot for caption and PNG."""
+    from app.usage_profiles import FAMILIES, current_windows, profile_windows
+
+    groups = []
+    disabled = set(usage.get("disabled_providers") or ())
+    router = usage.get("openrouter")
+    if isinstance(router, dict) and not disabled.intersection({"harness", "openrouter"}):
+        rows = []
+        for key, label in (("daily", "сутки"), ("minute", "минута")):
+            item = router.get(key)
+            if router.get("available") is True and isinstance(item, dict):
+                count, limit = item.get("count"), item.get("limit")
+                if type(count) is int and type(limit) is int and 0 <= count and limit > 0:
+                    rows.append(LimitRow(label, f"{count}/{limit}", 100 * min(count, limit) / limit))
+                    continue
+            rows.append(LimitRow(label, "нет данных"))
+        groups.append(LimitGroup("OpenRouter", rows))
+
+    capacity = usage.get("relay_capacity")
+    if isinstance(capacity, dict):
+        rows = []
+        for key, label in {**FAMILIES, "grok": "Grok"}.items():
+            if key in capacity:
+                usable, total, unknown = capacity[key]
+                note = f" · неизв. {unknown}" if unknown else ""
+                rows.append(LimitRow(label, f"{usable}/{total}{note}", 100 * usable / total))
+        if rows:
+            groups.append(LimitGroup("Direct Relay · доступно", rows))
+
+    profiles = usage.get("quota_profiles")
+    stamp = now.timestamp()
+    for index, profile in enumerate(profiles if isinstance(profiles, list) else (), 1):
+        if not isinstance(profile, dict):
+            continue
+        provider = profile.get("provider")
+        if not isinstance(provider, str) or provider not in FAMILIES:
+            continue
+        title = _profile_title(profile, FAMILIES[provider], index)
+        data = profile.get("data")
+        data = data if isinstance(data, dict) else {}
+        observed = _finite_number(data.get("fetched_at", stamp))
+        stale = data.get("stale") or profile.get("error")
+        rows = []
+        for window in profile_windows(provider, data):
+            label = window["label"]
+            if provider == "antigravity" and not window["id"].startswith("third_party_"):
+                label = f"Gemini {label}"
+            if observed is None or observed > stamp:
+                rows.append(LimitRow(label, "нет данных"))
+                continue
+            if not current_windows([window], observed, stamp):
+                rows.append(LimitRow(label, "истекло"))
+                continue
+            used = window["utilization"]
+            value = f"{used:.1f}".rstrip("0").rstrip(".") + "%"
+            reset = to_utc(window["resets_at"])
+            if not reset or reset.year == dt.MAXYEAR:
+                rows.append(LimitRow(label, value, used, reset="сброс не указан", color=P["faint"]))
+                continue
+            minutes = window["window_minutes"]
+            pace, color = pace_badge(pace_delta(used, reset, minutes, now))
+            rows.append(LimitRow(label, value, used, progress_pct(reset, minutes, now),
+                                 pace, reset.astimezone(LOCAL_TZ).strftime("%d.%m %H:%M"), color))
+        if not rows:
+            status = "ошибка обновления" if profile.get("error") else "нет данных"
+        else:
+            status = "устарело" if stale else ""
+        groups.append(LimitGroup(title, rows, status))
+    return groups
 
 
 def _new_period(previous: dict, point: dict) -> bool:
@@ -446,7 +552,8 @@ def collect(usage: dict, *, now: dt.datetime | None = None,
             "locked_pct": float(head.get("locked_pct") or 0.0),
             "reset": pools[1].get("reset") or "",
         }
-    return {"now": now, "pools": pools, "week": week, "hide_week_banner": claude_disabled}
+    return {"now": now, "pools": pools, "week": week, "hide_week_banner": claude_disabled,
+            "extras": extra_limits(usage, now)}
 
 
 # ── вёрстка ───────────────────────────────────────────────────────────────────
@@ -476,7 +583,7 @@ body {{ width:{CARD_WIDTH}px; background:{P['bg']}; color:{P['ink']}; padding:40
   background:repeating-linear-gradient(135deg,#2b3448 0 10px,#1b2233 10px 20px); }}
 .pools {{ margin-top:36px; border-top:2px solid {P['border']}; padding-top:26px;
   display:flex; flex-direction:column; gap:24px; }}
-.pool .top {{ display:flex; justify-content:space-between; align-items:baseline;
+.pool .top {{ display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap;
   font-size:31px; gap:16px; }}
 .pool .nm {{ color:{P['ink']}; }}
 .pool .vl {{ font-weight:700; white-space:nowrap; }}
@@ -494,7 +601,45 @@ body {{ width:{CARD_WIDTH}px; background:{P['bg']}; color:{P['ink']}; padding:40
 .history {{ margin-top:12px; }}
 .history-note {{ font-size:22px; color:{P['soft']}; margin:8px 0; }}
 .history svg {{ display:block; width:100%; height:146px; }}
+.extras {{ margin:28px 0; display:grid; gap:14px; grid-template-columns:repeat(2,minmax(0,1fr));
+  font-size:22px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }}
+.group {{ background:{P["panel"]}; border:1px solid {P["border"]}; border-radius:16px;
+  padding:18px; min-width:0; }}
+.group h3 {{ font-size:25px; color:{P["ink"]}; }}
+.group .status {{ color:{P["warn"]}; margin-top:6px; }}
+.metric {{ margin-top:16px; display:flex; justify-content:space-between; gap:8px; }}
+.gauge {{ background:{P["border"]}; height:12px; margin:7px 0; position:relative; border-radius:6px; }}
+.gauge b {{ display:block; height:100%; border-radius:6px; }}
+.gauge i {{ position:absolute; width:3px; top:-3px; bottom:-3px; background:white; }}
+.detail {{ display:flex; flex-wrap:wrap; gap:4px 8px; justify-content:space-between;
+  font-size:18px; color:{P["soft"]}; }}
 """
+
+
+def _extras_html(groups: list[LimitGroup]) -> str:
+    if not groups:
+        return ""
+    parts = ['<div class="history-note">Занято, % · метка — доля прошедшего окна · ↻ сброс</div>',
+             '<div class="extras">']
+    for group in groups:
+        parts.append(f'<section class="group"><h3>{html.escape(group.label)}</h3>')
+        if group.status:
+            parts.append(f'<div class="status">{html.escape(group.status)}</div>')
+        for row in group.rows:
+            parts.append(f'<div class="metric"><span>{html.escape(row.label)}</span>'
+                         f'<strong>{html.escape(row.value)}</strong></div>')
+            if row.percent is None:
+                continue
+            parts.append(f'<div class="gauge"><b style="width:{row.percent:.2f}%;'
+                         f'background:{row.color}"></b>')
+            if row.elapsed is not None:
+                parts.append(f'<i style="left:{row.elapsed}%"></i>')
+            parts.append('</div>')
+            if row.reset:
+                parts.append(f'<div class="detail"><span style="color:{row.color}">'
+                             f'{html.escape(row.pace)}</span><span>↻ {html.escape(row.reset)}</span></div>')
+        parts.append('</section>')
+    return "".join(parts) + "</div>"
 
 
 def _history_html(pool: dict) -> str:
@@ -624,13 +769,15 @@ def build_html(data: dict) -> str:
             f'<span style="color:{P["ok"]}">доступно {avail:.0f}%</span>'
             f'<span>заперто неделей {locked:.0f}%</span></div>'
         )
-    return (
-        f"<!doctype html><meta charset='utf-8'><style>{_css()}</style><body>"
-        f'<div class="head">ЛИМИТЫ · {stamp} · UTC+7</div>{top}'
+    pools = (
         f'<div class="history-note">История · последний период каждого провайдера · до 7 суток<br>'
         f'━ расход, % · ┄ прошло окна, % · разрывы: нет снимков / сброс</div>'
         f'{_pools_html(data["pools"])}'
-        f"</body>"
+    ) if data["pools"] else ""
+    return (
+        f"<!doctype html><meta charset='utf-8'><style>{_css()}</style><body>"
+        f'<div class="head">ЛИМИТЫ · {stamp} · UTC+7</div>{top}'
+        f'{_extras_html(data.get("extras", []))}{pools}</body>'
     )
 
 

@@ -2808,10 +2808,14 @@ async def get_usage_hub_pool():
 
 
 async def _read_card_usage() -> tuple[dict, tuple[str, ...] | None]:
+    from app.hub_pool import cached_pool_capacity
+
     data = dict(await _get_usage_data(projection="card"))
     refs = data.pop("_card_profile_refs", None)
     if "quota_headroom" not in data:
         data["quota_headroom"] = await asyncio.to_thread(_quota_headroom, data.get("anthropic"))
+    if capacity := cached_pool_capacity():
+        data["relay_capacity"] = capacity
     return data, refs
 
 
