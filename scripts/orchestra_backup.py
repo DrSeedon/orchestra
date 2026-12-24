@@ -14,10 +14,12 @@ import shutil
 import signal
 import sqlite3
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -117,6 +119,7 @@ def _run(
     input_text: str | None = None,
     timeout: float | None = None,
     env: dict[str, str] | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> str:
     run_env = dict(os.environ if env is None else env)
     run_env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -127,6 +130,7 @@ def _run(
         stderr=subprocess.PIPE,
         text=True,
         env=run_env,
+        pass_fds=pass_fds,
     )
     _ACTIVE_PROCS.add(proc)
     try:
@@ -327,17 +331,6 @@ def _remove_stale_temps(directory: Path, now: float | None = None) -> None:
                     path.unlink()
             except OSError:
                 pass
-
-
-def _tree_bytes(root: Path) -> int:
-    total = 0
-    for directory, _dirs, files in os.walk(root):
-        for name in files:
-            try:
-                total += os.lstat(os.path.join(directory, name)).st_size
-            except OSError:
-                pass
-    return total
 
 
 def _make_daily_backup(db_path: Path, directory: Path) -> tuple[Path, Path]:
@@ -834,6 +827,37 @@ def _sync_latest_laptop_backup(db_path: Path) -> None:
 
 
 PRIVATE_REL = ".orchestra/private"
+_DIRECTORY_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _private_tree_bytes(fd: int, *, private_root: bool = False, in_tasks: bool = False) -> int | None:
+    """Repair eligible directories before descending and size the whole tree in one pass."""
+    total = None
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if total is None:
+                total = 0
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                total += info.st_size
+                continue
+            child_fd = os.open(entry.name, _DIRECTORY_NOFOLLOW, dir_fd=fd)
+            try:
+                child = os.fstat(child_fd)
+                if not os.path.samestat(info, child):
+                    raise RuntimeError(f"private backup directory changed during traversal: {entry.name!r}")
+                mode = stat.S_IMODE(child.st_mode)
+                task_dir = in_tasks or (private_root and entry.name == "tasks")
+                # Saved task directories can inherit the permissions of a plain file.
+                if task_dir and (mode & 0o777) == 0o644 and child.st_uid == os.geteuid():
+                    # Linux can silently clear setgid when the caller is outside the group.
+                    if mode & stat.S_ISGID and child.st_gid not in {os.getegid(), *os.getgroups()}:
+                        raise PermissionError(f"cannot preserve setgid on task directory {entry.name!r}")
+                    os.fchmod(child_fd, mode | stat.S_IRWXU)
+                total += _private_tree_bytes(child_fd, in_tasks=task_dir) or 0
+            finally:
+                os.close(child_fd)
+    return total
 
 
 def _aux_manifest(archive: Path) -> Path:
@@ -867,27 +891,43 @@ def _private_retention(directory: Path, *, apply: bool) -> tuple[int, int]:
 def _backup_private(root: Path, directory: Path) -> Path | None:
     """Archive `.orchestra/private/` (git ignores it, so nothing else holds it); None if empty."""
     source = root / PRIVATE_REL
-    if not source.is_dir() or not any(source.iterdir()):
-        return None
-    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    archive = directory / f"orchestra-private-{day}.tar.zst"
-    # The folder grows in jumps (a 2 GB task dir in a day), so the last archive alone
-    # underestimates; half the raw size is above the observed ~1:3 zstd ratio.
-    previous = _newest_size(directory, PRIVATE_PATTERN) or 0
-    estimate = max(previous * 3 // 2, _tree_bytes(source) // 2)
-    _require_free_space(directory, "private-space", estimate, f"archive ~{estimate} B")
-    fd, raw_temp = tempfile.mkstemp(prefix=f".private-{day}-", suffix=".zst", dir=directory)
-    os.close(fd)
-    temp = Path(raw_temp)
-    try:
-        _run([
-            "tar", "-I", "zstd -q -T2 -1", "-cf", str(temp), "-C", str(source.parent), source.name,
-        ])
-        _run(["zstd", "-q", "-t", str(temp)])
-        os.chmod(temp, 0o600)
-        os.replace(temp, archive)
-    finally:
-        temp.unlink(missing_ok=True)
+    anchor, parts = (source.anchor, source.parts[1:]) if source.is_absolute() else (".", source.parts)
+    with ExitStack() as dirs:
+        try:
+            parent_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+            parent_fd = os.open(anchor, parent_flags)
+            dirs.callback(os.close, parent_fd)
+            for part in parts[:-1]:
+                parent_fd = os.open(part, parent_flags, dir_fd=parent_fd)
+                dirs.callback(os.close, parent_fd)
+            source_fd = os.open(parts[-1], _DIRECTORY_NOFOLLOW, dir_fd=parent_fd)
+            dirs.callback(os.close, source_fd)
+        except FileNotFoundError:
+            return None
+        size = _private_tree_bytes(source_fd, private_root=True)
+        if size is None:
+            return None
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        archive = directory / f"orchestra-private-{day}.tar.zst"
+        # Half the raw size accounts for jumps in source size between archives.
+        previous = _newest_size(directory, PRIVATE_PATTERN) or 0
+        estimate = max(previous * 3 // 2, size // 2)
+        _require_free_space(directory, "private-space", estimate, f"archive ~{estimate} B")
+        fd, raw_temp = tempfile.mkstemp(prefix=f".private-{day}-", suffix=".zst", dir=directory)
+        temp = Path(raw_temp)
+        try:
+            # Keep tar on the opened tree, with the original member names and symlink targets.
+            _run([
+                "tar", "-I", "zstd -q -T2 -1", "-cf", str(temp),
+                "-C", f"/proc/self/fd/{source_fd}",
+                r"--transform=flags=rh;s|^\.$|private|;s|^\./|private/|", ".",
+            ], pass_fds=(source_fd,))
+            _run(["zstd", "-q", "-t", str(temp)])
+            os.fchmod(fd, 0o600)
+            os.replace(temp, archive)
+        finally:
+            os.close(fd)
+            temp.unlink(missing_ok=True)
     return archive
 
 

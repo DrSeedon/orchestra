@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** Private backups recover traversal permissions on saved task
+  directories that inherited file permissions.
+
 - **Changed** Telegram topics for orchestrators now show outgoing messages and
   worker assignments in separate expandable quotes alongside live progress.
 

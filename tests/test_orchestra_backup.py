@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from types import SimpleNamespace
@@ -665,6 +668,204 @@ def test_private_folder_is_archived_and_empty_one_is_skipped(tmp_path: Path):
         ["tar", "--zstd", "-tf", str(archive)], check=True, capture_output=True, text=True
     ).stdout
     assert "private/report.md" in listing
+
+
+def _read_private_tar(archive: Path) -> tarfile.TarFile:
+    raw = subprocess.run(["zstd", "-q", "-dc", str(archive)], check=True, capture_output=True)
+    return tarfile.open(fileobj=io.BytesIO(raw.stdout), mode="r:")
+
+
+def test_private_backup_repairs_task_directories_before_space_check_and_tar(tmp_path, monkeypatch):
+    root, out = tmp_path / "root", tmp_path / "backups"
+    out.mkdir()
+    private = root / ".orchestra" / "private"
+    tasks = private / "tasks"
+    task = tasks / "saved"
+    nested = task / "nested"
+    nested.mkdir(parents=True)
+    payload = nested / "result.txt"
+    contents = b"synthetic result" * 1024
+    payload.write_bytes(contents)
+    payload.chmod(0o644)
+    os.link(payload, task / "hardlink")
+    (task / "link").symlink_to("./nested/result.txt")
+    healthy = tasks / "healthy"
+    healthy.mkdir()
+    healthy.chmod(0o750)
+    restricted = tasks / "restricted"
+    restricted.mkdir()
+    restricted.chmod(0o600)
+    nested.chmod(0o3644)
+    task.chmod(0o644)
+    tasks.chmod(0o644)
+    root.chmod(0o100)
+    private.parent.chmod(0o100)
+    estimate = len(contents) // 2
+    try:
+        _ops_free(monkeypatch, backup.FREE_SPACE_RESERVE_BYTES + estimate - 1)
+        with pytest.raises(backup.BackupError) as refused:
+            backup._backup_private(root, out)
+        assert refused.value.step == "private-space"
+        assert list(out.iterdir()) == []
+        assert stat.S_IMODE(tasks.stat().st_mode) == 0o744
+        assert stat.S_IMODE(task.stat().st_mode) == 0o744
+        assert stat.S_IMODE(nested.stat().st_mode) == 0o3744
+        assert stat.S_IMODE(healthy.stat().st_mode) == 0o750
+        assert stat.S_IMODE(restricted.stat().st_mode) == 0o600
+        assert stat.S_IMODE(payload.stat().st_mode) == 0o644
+        assert stat.S_IMODE(root.stat().st_mode) == 0o100
+        assert stat.S_IMODE(private.parent.stat().st_mode) == 0o100
+
+        _ops_free(monkeypatch, 10 ** 12)
+        archive = backup._backup_private(root, out)
+    finally:
+        root.chmod(0o700)
+        private.parent.chmod(0o700)
+
+    assert archive is not None
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+    with _read_private_tar(archive) as archived:
+        assert archived.getmember("private/tasks").mode == 0o744
+        assert archived.getmember("private/tasks/saved/nested").mode == 0o3744
+        assert archived.extractfile("private/tasks/saved/nested/result.txt").read() == contents
+        symlink = archived.getmember("private/tasks/saved/link")
+        assert symlink.issym() and symlink.linkname == "./nested/result.txt"
+        hardlinks = [member for member in archived if member.islnk()]
+        assert len(hardlinks) == 1
+        assert hardlinks[0].linkname.startswith("private/tasks/saved/")
+        assert archived.extractfile(hardlinks[0]).read() == contents
+
+
+@pytest.mark.parametrize("anchor", ["root", ".orchestra", "private"])
+def test_private_backup_rejects_symlink_source_anchors(tmp_path, anchor):
+    root, out = tmp_path / "root", tmp_path / "backups"
+    out.mkdir()
+    target = tmp_path / "target"
+    source = root / ".orchestra" / "private"
+    link = {"root": root, ".orchestra": source.parent, "private": source}[anchor]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    damaged = target / source.relative_to(link) / "tasks" / "saved"
+    damaged.mkdir(parents=True)
+    damaged.chmod(0o644)
+    link.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(OSError):
+        backup._backup_private(root, out)
+
+    assert stat.S_IMODE(damaged.stat().st_mode) == 0o644
+    assert list(out.iterdir()) == []
+
+
+@pytest.mark.parametrize("link_under_tasks", [False, True])
+def test_private_backup_keeps_task_symlinks_without_repairing_referents(
+    tmp_path, monkeypatch, link_under_tasks,
+):
+    root, out = tmp_path / "root", tmp_path / "backups"
+    out.mkdir()
+    private = root / ".orchestra" / "private"
+    private.mkdir(parents=True)
+    target = private / "unrelated"
+    target.mkdir()
+    target.chmod(0o644)
+    if link_under_tasks:
+        (private / "tasks").mkdir()
+        link, referent = private / "tasks" / "saved", "../unrelated"
+    else:
+        link, referent = private / "tasks", "unrelated"
+    link.symlink_to(referent, target_is_directory=True)
+    _ops_free(monkeypatch, 10 ** 12)
+
+    archive = backup._backup_private(root, out)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    with _read_private_tar(archive) as archived:
+        member = archived.getmember(link.relative_to(private.parent).as_posix())
+        assert member.issym() and member.linkname == referent
+        assert archived.getmember("private/unrelated").mode == 0o644
+
+
+@pytest.mark.parametrize("failure", ["repair", "foreign-owner", "walk", "integrity"])
+def test_private_backup_fails_closed_and_keeps_previous_archive(tmp_path, monkeypatch, failure):
+    root, out = tmp_path / "root", tmp_path / "backups"
+    out.mkdir()
+    private = root / ".orchestra" / "private"
+    damaged = private / "tasks" / "saved"
+    target = private / "unrelated" if failure == "walk" else damaged
+    target.mkdir(parents=True)
+    (target / "result.txt").write_text("synthetic result")
+    _ops_free(monkeypatch, 10 ** 12)
+    previous = backup._backup_private(root, out)
+    original = previous.read_bytes()
+    if failure in {"repair", "foreign-owner"}:
+        target.chmod(0o644)
+    target_stat = target.stat()
+    fstat, fchmod, scandir, run = os.fstat, os.fchmod, os.scandir, backup._run
+
+    def checked_fstat(fd):
+        info = fstat(fd)
+        if failure == "foreign-owner" and os.path.samestat(info, target_stat):
+            fields = list(info)
+            fields[4] = os.geteuid() + 1
+            return os.stat_result(fields)
+        return info
+
+    def checked_fchmod(fd, mode):
+        if os.path.samestat(fstat(fd), target_stat):
+            assert failure == "repair"
+            raise PermissionError("synthetic repair failure")
+        fchmod(fd, mode)
+
+    def checked_scandir(path):
+        if failure in {"foreign-owner", "walk"} and isinstance(path, int):
+            if os.path.samestat(fstat(path), target_stat):
+                raise PermissionError("synthetic scan failure")
+        return scandir(path)
+
+    def checked_run(args, **kwargs):
+        assert failure == "integrity"
+        if args[0] == "zstd":
+            raise RuntimeError("synthetic integrity failure")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(backup.os, "fstat", checked_fstat)
+    monkeypatch.setattr(backup.os, "fchmod", checked_fchmod)
+    monkeypatch.setattr(backup.os, "scandir", checked_scandir)
+    monkeypatch.setattr(backup, "_run", checked_run)
+
+    with pytest.raises((PermissionError, RuntimeError), match="synthetic .* failure"):
+        backup._backup_private(root, out)
+
+    assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(target_stat.st_mode)
+    assert list(out.iterdir()) == [previous]
+    assert previous.read_bytes() == original
+
+
+def test_private_backup_rejects_directory_replaced_by_symlink_during_open(tmp_path, monkeypatch):
+    root, out = tmp_path / "root", tmp_path / "backups"
+    out.mkdir()
+    damaged = root / ".orchestra" / "private" / "tasks" / "saved"
+    damaged.mkdir(parents=True)
+    damaged.chmod(0o644)
+    target = tmp_path / "unrelated"
+    target.mkdir()
+    target.chmod(0o644)
+    open_directory = os.open
+
+    def replace_before_open(path, flags, *args, **kwargs):
+        if path == damaged.name and kwargs.get("dir_fd") is not None:
+            damaged.rename(damaged.with_name("moved"))
+            damaged.symlink_to(target, target_is_directory=True)
+        return open_directory(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(backup.os, "open", replace_before_open)
+
+    with pytest.raises(OSError):
+        backup._backup_private(root, out)
+
+    assert damaged.is_symlink()
+    assert stat.S_IMODE(damaged.with_name("moved").stat().st_mode) == 0o644
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert list(out.iterdir()) == []
 
 
 def _ops_source_db(path: Path) -> Path:
