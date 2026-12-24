@@ -75,7 +75,11 @@ def workers(run_id):
 
 
 def intent(req):
-    return hashlib.sha256(req.model_dump_json().encode()).hexdigest()
+    from app.routes.tm import GoalFields
+
+    # Keep the exact pre-goal JSON for retries against an existing roster.
+    empty_goals = GoalFields.model_fields.keys() - req.goal_fields().keys()
+    return hashlib.sha256(req.model_dump_json(exclude=empty_goals).encode()).hexdigest()
 
 
 def register(run, session, req):

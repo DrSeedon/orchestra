@@ -1777,6 +1777,14 @@ def ensure_interactive_input(model, provenance, *, target_session=None, allow_ch
         return
     if origin == "platform" and subtype in {"bug_report", "undelivered"}:
         return
+    if allow_child_agent and origin == "platform" and subtype == "inbox_event":
+        from app.mailbox import has_verification_wake
+
+        if has_verification_wake(
+            field(target_session, "id"), field(target_session, "name"), field(target_session, "scope"),
+            claim=provenance,
+        ):
+            return
     if (
         allow_child_agent
         and origin == "system"

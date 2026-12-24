@@ -247,9 +247,36 @@ def _profile_title(profile: dict, family: str, index: int) -> str:
     return f"#{index} {label}"
 
 
+def _card_profile_windows(provider: str, data: dict) -> list[dict]:
+    """Keep canonical window order for active readings and expired card markers."""
+    from app.usage_profiles import _WINDOWS, profile_windows, window_label
+
+    active = {win["id"]: win for win in profile_windows(provider, data)}
+    windows = []
+    for key, default in _WINDOWS.items():
+        third_party = key.startswith("third_party_")
+        if third_party and provider != "antigravity":
+            continue
+        win = data.get(key)
+        if isinstance(win, dict) and win.get("expired") is True:
+            minutes = win.get("window_minutes")
+            if type(minutes) is not int or minutes <= 0:
+                minutes = default
+            windows.append({
+                "id": key,
+                "label": ("3P " if third_party else "") + window_label(minutes),
+                "expired": True,
+                "window_minutes": minutes,
+                "resets_at": None,
+            })
+        elif key in active:
+            windows.append(active[key])
+    return windows
+
+
 def extra_limits(usage: dict, now: dt.datetime) -> list[LimitGroup]:
     """Project only display-safe values from the same snapshot for caption and PNG."""
-    from app.usage_profiles import FAMILIES, current_windows, profile_windows
+    from app.usage_profiles import FAMILIES, current_windows
 
     groups = []
     disabled = set(usage.get("disabled_providers") or ())
@@ -291,14 +318,14 @@ def extra_limits(usage: dict, now: dt.datetime) -> list[LimitGroup]:
         observed = _finite_number(data.get("fetched_at", stamp))
         stale = data.get("stale") or profile.get("error")
         rows = []
-        for window in profile_windows(provider, data):
+        for window in _card_profile_windows(provider, data):
             label = window["label"]
             if provider == "antigravity" and not window["id"].startswith("third_party_"):
                 label = f"Gemini {label}"
             if observed is None or observed > stamp:
                 rows.append(LimitRow(label, "нет данных"))
                 continue
-            if not current_windows([window], observed, stamp):
+            if window.get("expired") is True or not current_windows([window], observed, stamp):
                 rows.append(LimitRow(label, "истекло"))
                 continue
             used = window["utilization"]

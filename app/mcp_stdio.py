@@ -4107,9 +4107,11 @@ def _reject_lifecycle_status(status: str, tool: str) -> None:
 
 @mcp.tool()
 async def complete_task(task_id: str, outcome: Literal["reported", "verified", "abandoned", "superseded"],
-                        evidence_id: str, request_key: str) -> dict:
+                        evidence_id: str, request_key: str, expected_revision: str | None = None) -> dict:
     """Accept your child's non-merge result without stopping or archiving the worker.
     Use task_get's active task_run_id for reported, abandoned or superseded.
+    To report after an edit, review task_get and pass its task_revision as expected_revision.
+    Use merge_worker for unintegrated commits.
     Preserved workflow candidate IDs support reported only, including after archive.
     Verified requires independent proof. Retry with the identical key and arguments.
     """
@@ -4123,10 +4125,10 @@ async def complete_task(task_id: str, outcome: Literal["reported", "verified", "
         raise ApiToolError(code="invalid_argument", message="invalid task ID") from exc
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_key):
         raise ApiToolError(code="invalid_argument", message="invalid completion request key")
-    result = await _api(
-        "POST", f"/api/tm/tasks/{ref}/complete", idempotency_key=request_key,
-        json={"outcome": outcome, "evidence_id": evidence_id, "request_key": request_key},
-    )
+    body = {"outcome": outcome, "evidence_id": evidence_id, "request_key": request_key}
+    if expected_revision is not None:
+        body["expected_revision"] = expected_revision
+    result = await _api("POST", f"/api/tm/tasks/{ref}/complete", idempotency_key=request_key, json=body)
     if not isinstance(result, dict):
         raise ApiToolError(code="invalid_response", message="retry with the same key and arguments")
     return result

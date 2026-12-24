@@ -626,7 +626,10 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
             updates.append("completed_at = ?")
             params.append(_now())
 
+    lifecycle_write = status is not None or worker_session_id is not None
     if not updates:
+        if lifecycle_write:
+            _require_unreserved(conn, task_id)
         return {"task_id": task_id, "changed": [], "task": task}
 
     updates.append("updated_at = ?")
@@ -635,12 +638,12 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
     params.append(task_id)
 
     condition = "id = ?"
-    if "acceptance_command" in changed or "acceptance_oracle" in changed:
+    if lifecycle_write or "acceptance_command" in changed or "acceptance_oracle" in changed:
         # Also atomic for direct callers without an enclosing BEGIN IMMEDIATE.
         condition += " AND NOT EXISTS (SELECT 1 FROM tm_task_reservations WHERE task_id=tm_tasks.id)"
     cursor = conn.execute(f"UPDATE tm_tasks SET {', '.join(updates)} WHERE {condition}", params)
     if not cursor.rowcount:
-        raise ValueError("task disappeared or its acceptance contract is reserved by a merge")
+        raise ValueError("task disappeared or is reserved by a merge")
 
     updated = get_task_by_id(conn, task_id)
     return {"task_id": task_id, "changed": changed, "old_status": old_status, "task": updated}
@@ -1024,17 +1027,108 @@ def _check_merge_contract(task: dict | None, expected: dict) -> None:
         raise MergeContractChanged("Task acceptance contract changed. Re-verify the current revision.")
 
 
-def check_merge_reservation(payload: dict) -> None:
-    """Called under the Git task owner's lock at the last pre-mutation callback."""
-    task_id = payload["task"]["task_id"]
-    with _conn() as conn:
+def _require_unreserved(conn: sqlite3.Connection, task_id: int) -> None:
+    if conn.execute(
+        "SELECT 1 FROM tm_task_reservations WHERE task_id=?", (task_id,),
+    ).fetchone():
+        raise ValueError(f"task {task_id} is reserved by a merge")
+
+
+def _merge_assignment(
+    conn: sqlite3.Connection, task: dict | None, scope: str, session_id: str, *, next_task: bool,
+) -> dict:
+    """Pin lifecycle separately from acceptance. Linking commits advances task revisions."""
+    if not task:
+        raise MergeContractChanged("Reserved task disappeared")
+    ref = public_task_ref(task)
+    owner = task["worker_session_id"] or ""
+    if next_task:
+        if task["status"] not in {"new", "in_progress"} or owner or _live_bindings(conn, scope, ref, ""):
+            raise MergeContractChanged("Next merge task is not available for assignment")
+    elif task["status"] != "in_progress":
+        raise MergeContractChanged("Current merge task must be in_progress")
+    runs = conn.execute(
+        "SELECT receipt_id, session_id, task_source, task_stable_id, task_snapshot_ref FROM review_receipts "
+        "WHERE subject_kind='task_run' AND scope=? AND task_id=? AND status='requested'",
+        (scope.rstrip("/"), ref),
+    ).fetchall()
+    if runs and (next_task or any(r["session_id"] != session_id for r in runs)):
+        raise MergeContractChanged("Merge task has a conflicting active run")
+    run = runs[0] if runs else None
+    # Legacy runs without a snapshot may carry an opaque label in task_stable_id.
+    if run and (run["task_source"] not in {"legacy", "legacy_inflight"} or run["task_snapshot_ref"]):
+        if not run["task_stable_id"] or run["task_stable_id"] != task["stable_id"]:
+            raise MergeContractChanged("Task run belongs to a different task")
+    return {
+        "stable_id": task["stable_id"], "ref": ref, "status": task["status"],
+        "worker_session_id": owner, "task_run_id": run["receipt_id"] if run else "",
+    }
+
+
+def _check_merge_reservations(conn: sqlite3.Connection, payload: dict) -> bool:
+    """Return whether this operation's terminal session is already durable."""
+    session_id = payload["session_id"]
+    reservation_id = payload["reservation_id"]
+    if reservation_id != (payload.get("operation_id") or f"session:{session_id}"):
+        raise MergeContractChanged("Merge reservation owner changed")
+    for key, kind in (("task", payload["outcome"]), ("next_task", "assign")):
+        if not payload.get(key):
+            continue
+        task_id = payload[key]["task_id"]
         reservation = conn.execute(
-            "SELECT 1 FROM tm_task_reservations WHERE task_id=? AND operation_id=? AND session_id=?",
-            (task_id, payload["reservation_id"], payload["session_id"]),
+            "SELECT 1 FROM tm_task_reservations WHERE task_id=? AND operation_id=? "
+            "AND session_id=? AND kind=?", (task_id, reservation_id, session_id, kind),
         ).fetchone()
         if not reservation:
             raise MergeContractChanged("Task merge reservation lost. Re-verify the current revision.")
-        _check_merge_contract(get_task_by_id(conn, task_id), payload["contract"])
+        task = get_task_by_id(conn, task_id)
+        if key == "task" and "contract" in payload:
+            _check_merge_contract(task, payload["contract"])
+        assignment = _merge_assignment(
+            conn, task, payload["scope"], payload["task_run_session_id"], next_task=key == "next_task",
+        )
+        if "assignments" in payload:
+            if assignment != payload["assignments"][key]:
+                raise MergeContractChanged("Reserved merge assignment changed")
+        elif key == "task" and (
+            assignment["worker_session_id"] != payload["task_run_session_id"]
+            or assignment["task_run_id"] != payload.get("accepted_task_run_id", "")
+        ):
+            # Older journals only pinned the original owner and admission run.
+            raise MergeContractChanged("Original merge assignment cannot be established")
+        if kind == "complete":
+            others = _live_bindings(conn, payload["scope"], assignment["ref"], session_id)
+            if set(others) - {payload["task_run_session_id"]}:
+                raise MergeContractChanged("Another worker acquired the merge task")
+    session = conn.execute(
+        "SELECT task_id, needs_switch FROM sessions WHERE id=? AND RTRIM(scope,'/')=? AND status!='archived'",
+        (session_id, payload["scope"].rstrip("/")),
+    ).fetchone()
+    expected = payload.get("assignments", {}).get("session_task", public_task_ref(payload["task"]))
+    if session and (session["task_id"] or "") == expected:
+        return False
+    # A recovered checkpoint can still have this operation's terminal session.
+    # A detached session alone is never evidence that this merge cleared it.
+    if (session and not session["task_id"] and session["needs_switch"]
+            and payload["stage"] == "PENDING" and not payload["terminal_session"]["task_id"]):
+        row = conn.execute(
+            "SELECT result_json FROM merge_operations WHERE operation_id=? AND session_id=? "
+            "AND commit_point='REACHED'", (reservation_id, session_id),
+        ).fetchone()
+        applied = json.loads(row[0]).get("finalization") if row else None
+        if (applied and applied.get("stage") == "APPLIED"
+                and applied.get("operation_id") == reservation_id
+                and applied.get("assignments") == payload.get("assignments")
+                and applied.get("task") == payload["task"]):
+            return True
+    raise MergeContractChanged("Merge session binding changed")
+
+
+def check_merge_reservation(payload: dict) -> None:
+    """Called under the Git task owner's lock at the last pre-mutation callback."""
+    with _conn() as conn:
+        conn.execute("BEGIN")
+        _check_merge_reservations(conn, payload)
 
 
 def prepare_merge_finalization(
@@ -1047,6 +1141,7 @@ def prepare_merge_finalization(
     next_task: TaskIdentity | None,
     operation_id: str,
     explicit_task_binding: bool = False,
+    expected_task_run_id: str | None = None,
     contract: dict | None = None,
 ) -> dict:
     """Reserve the task lifecycle BEFORE Git and freeze what the finalizer will apply.
@@ -1134,9 +1229,28 @@ def prepare_merge_finalization(
                             f"task #{task['par_number']} still has live workers "
                             f"({', '.join(sorted(others))}) — complete is refused"
                         )
-                if outcome == "complete" or contract is not None:
-                    _reserve_task(conn, task["id"], reservation_id, outcome, session_id)
+                session = conn.execute(
+                    "SELECT task_id FROM sessions WHERE id=? AND RTRIM(scope,'/')=? AND status!='archived'",
+                    (session_id, scope.rstrip("/")),
+                ).fetchone()
+                bound = str(session["task_id"] or "") if session else ""
+                if (not session or (bound and bound.lstrip("#") != public_task_ref(task_row))
+                        or (not explicit_task_binding and (not bound or stale_owner != session_id))):
+                    raise MergeContractChanged("Merge session binding changed")
+                assignments = {
+                    "session_task": bound,
+                    "task": _merge_assignment(conn, task_row, scope, task_run_session_id, next_task=False),
+                }
+                if (expected_task_run_id is not None
+                        and assignments["task"]["task_run_id"] != expected_task_run_id):
+                    raise MergeContractChanged("Accepted task run changed before reservation")
+                _reserve_task(conn, task["id"], reservation_id, outcome, session_id)
                 if next_task:
+                    if task["id"] == next_task["id"] or outcome != "complete":
+                        raise MergeContractChanged("Handoff requires completion and a different next task")
+                    assignments["next_task"] = _merge_assignment(
+                        conn, get_task_by_id(conn, next_task["id"]), scope, session_id, next_task=True,
+                    )
                     _reserve_task(conn, next_task["id"], reservation_id, "assign", session_id)
                 conn.commit()
             except Exception:
@@ -1153,6 +1267,7 @@ def prepare_merge_finalization(
             "outcome": outcome,
             "operation_id": operation_id,
             "reservation_id": reservation_id,
+            "assignments": assignments,
             **({"contract": contract} if contract is not None else {}),
             "session_id": session_id,
             "scope": scope,
@@ -1187,10 +1302,10 @@ def _reserve_task(
     conn: sqlite3.Connection, task_id: int, operation_id: str, kind: str, session_id: str,
 ) -> None:
     existing = conn.execute(
-        "SELECT operation_id FROM tm_task_reservations WHERE task_id = ?", (task_id,),
+        "SELECT operation_id, session_id, kind FROM tm_task_reservations WHERE task_id = ?", (task_id,),
     ).fetchone()
     if existing:
-        if existing["operation_id"] == operation_id:
+        if tuple(existing) == (operation_id, session_id, kind):
             return
         raise ValueError(f"task {task_id} is reserved by operation {existing['operation_id']}")
     conn.execute(
@@ -1206,53 +1321,34 @@ def release_merge_finalization(payload: dict) -> None:
     if payload.get("next_task"):
         task_ids.append(payload["next_task"]["task_id"])
     reservation_id = payload["reservation_id"]
+    if reservation_id != (payload.get("operation_id") or f"session:{payload['session_id']}"):
+        raise MergeContractChanged("Merge reservation owner changed")
     with _conn() as conn:
         for task_id in task_ids:
             conn.execute(
-                "DELETE FROM tm_task_reservations WHERE task_id=? AND operation_id=?",
-                (task_id, reservation_id),
+                "DELETE FROM tm_task_reservations WHERE task_id=? AND operation_id=? AND session_id=?",
+                (task_id, reservation_id, payload["session_id"]),
             )
 
 
-def _finalization_task_identity(task_id: int) -> TaskIdentity:
-    with active_runtime().operation():
-        with _conn() as conn:
-            task = get_task_by_id(conn, task_id)
-        if not task:
-            raise ValueError(f"task {task_id} disappeared before finalization")
-        return {
-            "id": task["id"],
-            "project_id": task["project_id"],
-            "par_number": task["par_number"],
-            "sync_revision": task["sync_revision"], "ref_prefix": task["ref_prefix"],
-            "stable_id": task["stable_id"], "task_snapshot_ref": _task_run_refs(task)[1],
-        }
-
-
 def _apply_finalization_task_update(
-    payload: dict,
-    task_id: int,
-    *,
-    status: str,
-    worker_session_id: str | None = None,
+    conn: sqlite3.Connection, payload: dict, task_id: int, *,
+    status: str, worker_session_id: str | None = None,
 ) -> dict:
-    identity = _finalization_task_identity(task_id)
     try:
-        result = api_update_task_if_current(
-            identity,
-            status=status,
-            worker_session_id=worker_session_id,
-        )
+        update = update_task(conn, task_id, status=status, worker_session_id=worker_session_id)
+        active_runtime().publish(conn, task_id)
+        task = get_task_by_id(conn, task_id)
     except Exception as error:
         detail = f"{type(error).__name__}: {error}"
         payload["task_status"] = {"ok": False, "error": detail}
         raise RuntimeError(f"task finalization failed: {detail}") from error
-    if not result.get('ok'):
-        detail = str(result.get('error') or 'task update failed')
-        payload['task_status'] = {'ok': False, 'error': detail, 'result': result}
-        raise RuntimeError(f'task finalization failed: {detail}')
-    payload["task_status"] = {"ok": True, "result": result}
-    return result
+    payload["task_status"] = {"ok": True, "result": {
+        "ok": True, "task_id": task_id, "par": public_task_ref(task),
+        "updated": update["changed"], "new_status": task["status"],
+        "sync_revision": task["sync_revision"],
+    }}
+    return task
 
 
 def finalize_merge_outcome(payload: dict) -> dict:
@@ -1275,59 +1371,49 @@ def finalize_merge_outcome(payload: dict) -> dict:
     payload["links"] = links
     # Link publication can advance the task revision. Check the original contract
     # after linking, holding the canonical task lock through status publication.
-    with active_runtime().operation():
-        if "contract" in payload:
-            with _conn() as conn:
-                _check_merge_contract(get_task_by_id(conn, task_db_id), payload["contract"])
-        _apply_merge_lifecycle(payload, task_db_id)
-    return {"ok": True, "links": links}
-
-
-def _apply_merge_lifecycle(payload: dict, task_db_id: int) -> None:
-    outcome = payload["outcome"]
-    next_task = payload.get("next_task")
-    reservation_id = payload["reservation_id"]
-    if outcome == "complete":
-        _apply_finalization_task_update(payload, task_db_id, status="done")
-        with _conn() as conn:
-            task = get_task_by_id(conn, task_db_id)
-            if task:
-                _finish_task_run_for_task(
-                    conn,
-                    task,
-                    payload.get("task_run_session_id") or payload["session_id"],
-                    status="completed",
-                    terminal_operation_id=payload.get("operation_id", ""),
-                )
-    if next_task:
-        _apply_finalization_task_update(
-            payload,
-            next_task["task_id"],
-            status="in_progress",
-            worker_session_id=payload["session_id"],
-        )
-    with _conn() as conn:
+    with active_runtime().operation(), _conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        try:
-            if outcome == "complete":
-                conn.execute(
-                    "UPDATE tm_tasks SET worker_session_id=NULL, "
-                    "sync_revision=sync_revision+1, updated_at=? WHERE id=?",
-                    (_now(), task_db_id),
-                )
+        session_applied = False
+        if "scope" in payload or "assignments" in payload:
+            session_applied = _check_merge_reservations(conn, payload)
+        _apply_merge_lifecycle(conn, payload, task_db_id)
+        if payload.get("operation_id"):
+            from app.merge_operations import mark_finalization_applied
+
+            mark_finalization_applied(payload["operation_id"], payload, connection=conn)
+    return {"ok": True, "links": links, "session_applied": session_applied}
+
+
+def _apply_merge_lifecycle(conn: sqlite3.Connection, payload: dict, task_db_id: int) -> None:
+    # Consume both claims under the same writer as the status and receipt changes.
+    # Other writers cannot observe a release before commit. Rollback restores both.
+    next_task = payload.get("next_task")
+    for item in (payload["task"], next_task):
+        if item:
             conn.execute(
-                "DELETE FROM tm_task_reservations WHERE task_id=? AND operation_id=?",
-                (task_db_id, reservation_id),
+                "DELETE FROM tm_task_reservations WHERE task_id=? AND operation_id=? AND session_id=?",
+                (item["task_id"], payload["reservation_id"], payload["session_id"]),
             )
-            if next_task:
-                conn.execute(
-                    "DELETE FROM tm_task_reservations WHERE task_id=? AND operation_id=?",
-                    (next_task["task_id"], reservation_id),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+    if payload["outcome"] == "complete":
+        finished = _finish_task_run_for_task(
+            conn, get_task_by_id(conn, task_db_id), payload.get("task_run_session_id") or payload["session_id"],
+            status="completed", terminal_operation_id=payload.get("operation_id", ""),
+        )
+        expected = payload.get("assignments", {}).get("task", {}).get("task_run_id")
+        if expected and (not finished or finished["receipt_id"] != expected):
+            raise MergeContractChanged("Original merge task run changed")
+        _apply_finalization_task_update(conn, payload, task_db_id, status="done")
+        conn.execute(
+            "UPDATE tm_tasks SET worker_session_id=NULL, sync_revision=sync_revision+1, "
+            "updated_at=? WHERE id=?", (_now(), task_db_id),
+        )
+    if next_task:
+        session_id = payload["session_id"]
+        task = _apply_finalization_task_update(
+            conn, payload, next_task["task_id"], status="in_progress", worker_session_id=session_id,
+        )
+        _finish_superseded_task_runs(conn, session_id, public_task_ref(task))
+        _open_task_run_for_task(conn, task, session_id)
 
 
 def release_session_task_binding(
@@ -1356,6 +1442,7 @@ def release_session_task_binding(
         else "binding_released"
     )
     for row in rows:
+        _require_unreserved(conn, row["id"])
         heir = conn.execute(
             "SELECT id FROM sessions WHERE task_id = ? AND RTRIM(scope, '/') = RTRIM(?, '/') "
             "AND status != 'archived' AND id != ? ORDER BY created_at LIMIT 1",
@@ -2026,6 +2113,8 @@ def api_update_task_if_current(
                     return {"ok": False, "task_id": task_id, "error": claim_error}
                 if binding_inferred and worker_session_id:
                     _validate_inferred_task_worker(conn, task, worker_session_id)
+                if release_previous:
+                    _require_unreserved(conn, task_id)
                 previous = (
                     _release_previous_binding(conn, keep_task_id=task_id, **release_previous)
                     if release_previous else []

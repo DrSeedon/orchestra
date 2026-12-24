@@ -1665,7 +1665,7 @@ class TurnManager:
                 except ValueError:
                     rejected.append(item)
             if rejected:
-                await run_write(mailbox.quarantine, [m["id"] for m in rejected])
+                await run_write(mailbox.quarantine_claims, rejected)
                 s._log(
                     "status",
                     f"mailbox: {len(rejected)} сообщение(й) отклонены политикой "
@@ -1754,7 +1754,7 @@ class TurnManager:
                 self._idle_tail(live_pct, allow_auto_report=allow_auto_report)
                 return
             if isinstance(exc, ValueError) and "antigravity_interactive_only" in str(exc):
-                await run_write(mailbox.quarantine, ids)
+                await run_write(mailbox.quarantine_claims, queued)
                 s._log(
                     "status",
                     f"mailbox: {len(ids)} сообщение(й) отклонены политикой "
@@ -1781,7 +1781,7 @@ class TurnManager:
                 return
             except Exception as esc:
                 if isinstance(esc, ValueError) and "antigravity_interactive_only" in str(esc):
-                    await run_write(mailbox.quarantine, ids)
+                    await run_write(mailbox.quarantine_claims, queued)
                     s._log(
                         "status",
                         f"mailbox: {len(ids)} сообщение(й) отклонены политикой "

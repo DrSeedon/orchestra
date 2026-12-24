@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import subprocess
+from pathlib import Path
 from uuid import uuid4
 
 from app import db, tm
@@ -46,17 +47,56 @@ def _workflow_candidate(conn, task, actor_id, evidence_id):
     return candidate
 
 
-def _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id):
+def _require_integrated(worker, verified_head=None):
+    """Check committed work without taking the repo mutation lock inside TaskRuntime."""
+    from app import workspace
+
+    path = worker["worktree_path"]
+    if not path and not (worker["branch"] or worker["spawn_git_common_dir"]):
+        return  # A non-worktree assignment has no worker branch to land.
+
+    def refs(base):
+        result = workspace._git_cmd(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir",
+             "HEAD", f"refs/heads/{base}", "--symbolic-full-name", "HEAD"],
+            cwd=path, capture_output=True, text=True, timeout=5, check=True,
+        )
+        common, head, target, branch = result.stdout.splitlines()
+        expected = worker["spawn_git_common_dir"] or Path(worker["scope"]) / ".git"
+        if (result.stderr or Path(common).resolve() != Path(expected).resolve()
+                or not worker["branch"] or branch != "refs/heads/" + worker["branch"]
+                or worker["branch"] == base or (verified_head and head != verified_head)):
+            raise ValueError("worker identity changed")
+        return head, target
+
+    try:
+        with workspace.wip_git_budget():
+            base = workspace.resolve_base_branch(path, worker["base_branch"] or "")
+            head, target = refs(base)
+            status = workspace.branch_content_status(path, target)
+            if status.get("error") or refs(base) != (head, target):
+                raise ValueError("unstable integration check")
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+        raise CompletionConflict("cannot confirm worker integration, check the branch before merge_worker") from None
+    if not status.get("content_merged"):
+        raise CompletionConflict("worker commits are not integrated, use merge_worker first")
+
+
+def _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id, expected_revision):
     ref = task_ref(task)
     if conn.execute("SELECT 1 FROM tm_task_reservations WHERE task_id=?", (task["id"],)).fetchone():
         raise CompletionConflict("task reserved by another operation")
     candidate = None
+    verified_head = None
     run_id = evidence_id
     if outcome == "verified":
         from app.task_verification import Refused, verified_run
 
         try:
             run_id = verified_run(conn, task, actor_id, scope, evidence_id)["receipt_id"]
+            verified_head = conn.execute(
+                "SELECT worker_head FROM review_receipts WHERE receipt_id=?", (evidence_id,),
+            ).fetchone()["worker_head"]
         except Refused as exc:
             if exc.status == 403:
                 raise PermissionError(exc.code) from None
@@ -81,6 +121,10 @@ def _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id):
     if tm._live_bindings(conn, scope, ref, "" if run["status"] == "interrupted" else session_id):
         raise CompletionConflict("another live worker holds this task")
 
+    worker = conn.execute(
+        "SELECT status,scope,parent_id,task_id,needs_switch,worktree_path,branch,base_branch,spawn_git_common_dir "
+        "FROM sessions WHERE id=?", (session_id,),
+    ).fetchone()
     if candidate and run["status"] == "interrupted":
         release = conn.execute(
             "SELECT * FROM task_archive_revisions WHERE task_run_id=?", (run["receipt_id"],),
@@ -91,23 +135,34 @@ def _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id):
                 or release["before_revision"] != candidate["task_revision"]
                 or release["after_revision"] != task["task_revision"]):
             raise CompletionConflict("archived result is no longer current")
+        # Normal workflow cleanup can remove both the checkout and the session.
+        # An archive that retained the checkout must still account for its commits.
+        if worker and worker["worktree_path"] and Path(worker["worktree_path"]).exists():
+            _require_integrated(worker)
         return run
 
     if (run["status"] != "requested" or task["status"] != "in_progress"
             or task["worker_session_id"] != session_id):
         raise CompletionConflict("assignment is no longer current")
-    worker = conn.execute(
-        "SELECT status FROM sessions WHERE id=? AND parent_id=? AND scope=? AND task_id=? "
-        "AND NOT needs_switch", (session_id, actor_id, scope, ref),
-    ).fetchone()
-    if not worker or worker["status"] not in ACTIVE_SESSION_STATUSES:
+    if (not worker or worker["status"] not in ACTIVE_SESSION_STATUSES or worker["parent_id"] != actor_id
+            or worker["scope"] != scope or worker["task_id"] != ref or worker["needs_switch"] != 0):
         raise PermissionError("only the current assignment's parent can accept it")
     if candidate:
         if (candidate["task_revision"] != task["task_revision"]
                 or candidate["sync_revision"] != task["sync_revision"]):
             raise CompletionConflict("workflow result is stale")
-    elif run["task_snapshot_ref"] != tm._task_run_refs(task)[1]:
+    elif expected_revision is not None:
+        if expected_revision != task["task_revision"]:
+            raise CompletionConflict("expected_revision does not match the current task")
+        prefix = f"git-task:{task['stable_id']}@"
+        if not re.fullmatch(re.escape(prefix) + r"[a-f0-9]{40}(?:[a-f0-9]{24})?", run["task_snapshot_ref"]):
+            raise CompletionConflict("invalid assignment snapshot")
+    elif outcome != "verified" and run["task_snapshot_ref"] != tm._task_run_refs(task)[1]:
+        if outcome == "reported":
+            raise CompletionConflict("assignment snapshot is stale, review task_get and supply expected_revision")
         raise CompletionConflict("assignment snapshot is stale")
+    if outcome in {"reported", "verified"}:
+        _require_integrated(worker, verified_head)
     return run
 
 
@@ -148,12 +203,16 @@ def _result(operation):
             "evidence_id": operation["evidence_id"]}
 
 
-def complete_task(task_id: str, outcome: str, evidence_id: str, request_key: str, *, actor_id: str) -> dict:
+def complete_task(task_id: str, outcome: str, evidence_id: str, request_key: str, *, actor_id: str,
+                  expected_revision: str | None = None) -> dict:
     """Commit a disposition or resume the same authenticated request after response loss."""
     ref = parse_task_ref(task_id)
     if (outcome not in OUTCOMES or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_key)
             or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", evidence_id)):
         raise ValueError("invalid outcome, evidence ID or request key")
+    if expected_revision is not None and (outcome != "reported" or evidence_id.startswith("candidate:")
+                                          or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)):
+        raise ValueError("expected_revision requires a reported task run and a task revision")
 
     with tm.active_runtime().operation() as runtime, db._conn(runtime.database) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -168,12 +227,13 @@ def complete_task(task_id: str, outcome: str, evidence_id: str, request_key: str
             "SELECT * FROM task_completions WHERE actor_id=? AND request_key=?", (actor_id, request_key),
         ).fetchone()
         if operation:
-            if any(operation[key] != value for key, value in intent.items()):
+            if (any(operation[key] != value for key, value in intent.items())
+                    or (expected_revision is not None and expected_revision != operation["task_revision"])):
                 raise CompletionConflict("request key already belongs to a different completion")
             if operation["applied_at"]:
                 return _result(operation)
         else:
-            run = _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id)
+            run = _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id, expected_revision)
             operation = dict(intent, operation_id=f"completion:{uuid4()}", created_at=tm._now(),
                              task_revision=task["task_revision"], sync_revision=task["sync_revision"],
                              task_run_id=run["receipt_id"], session_id=run["session_id"])
@@ -208,7 +268,7 @@ def complete_task(task_id: str, outcome: str, evidence_id: str, request_key: str
                     or task["task_revision"] != operation["task_revision"]
                     or task["sync_revision"] != operation["sync_revision"]):
                 raise CompletionConflict("task changed since completion was requested")
-            run = _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id)
+            run = _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id, expected_revision)
             if (run["receipt_id"] != operation["task_run_id"]
                     or run["session_id"] != operation["session_id"]):
                 raise CompletionConflict("assignment changed since completion was requested")

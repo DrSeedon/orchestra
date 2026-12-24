@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.db import get_session
@@ -36,6 +37,8 @@ PYTEST_CONFIG_NAMES = frozenset({
     "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini",
     "pyproject.toml", "tox.ini", "setup.cfg",
 })
+_PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
+_PYTEST = {"pytest", "py.test"}
 
 
 class AcceptanceCommandError(ValueError):
@@ -98,7 +101,11 @@ def _apparent_shell_syntax(command: str) -> str:
 
 
 def parse_acceptance_command(command: str) -> list[str]:
-    """Parse literal argv. The runner hardens explicit shell wrappers at launch."""
+    """Validate literal argv and translate supported uv aliases without running uv.
+
+    Only `uv run [--frozen] python[3] ...` and `uv run [--frozen] pytest ...`
+    select the existing project environment. Never install or sync dependencies.
+    """
     cmd = (command or "").strip()
     if not cmd:
         return []
@@ -147,7 +154,78 @@ def parse_acceptance_command(command: str) -> list[str]:
             "shell=False. Rewrite it as one executable argv, or opt in visibly with "
             "bash -lc '<script>'.",
         )
+    if Path(argv[0]).name == "uv":
+        start = 3 if argv[2:3] == ["--frozen"] else 2
+        if (argv[1:2] != ["run"] or len(argv) <= start
+                or argv[start] not in {"python", "python3", *_PYTEST}):
+            raise AcceptanceCommandError(
+                "unsupported_uv_command",
+                "Use python -m pytest <selectors> or python <script> <args> "
+                "with the preinstalled project environment. Only uv run and "
+                "uv run --frozen are supported before python, python3 or pytest.",
+            )
+        return argv[start:]
     return argv
+
+
+@dataclass(frozen=True)
+class AcceptanceCommand:
+    argv: list[str]
+    python: bool
+    pytest_index: int | None
+
+    @property
+    def project_entry(self) -> bool:
+        """Only conventional entry points are aliases for the project runtime."""
+        if not self.argv or (not self.python and self.pytest_index is None):
+            return False
+        executable = self.argv[0]
+        return (Path(executable).parent == Path(".venv/bin")
+                or executable in {"python", "python3", *_PYTEST})
+
+    def launch(self, interpreter: Path) -> list[str]:
+        if not self.project_entry:
+            return self.argv
+        if self.pytest_index is not None:
+            return [str(interpreter), "-m", "pytest", *self.argv[self.pytest_index:]]
+        return [str(interpreter), *self.argv[1:]]
+
+
+def classify_command(command: str) -> AcceptanceCommand:
+    """Recognize pytest only as the executable or the Python module being run."""
+    argv = parse_acceptance_command(command)
+    name = Path(argv[0]).name if argv else ""
+    python = bool(_PYTHON.fullmatch(name))
+    index = None
+    if name in _PYTEST:
+        index = 1
+    elif python and argv[1:3] == ["-m", "pytest"]:
+        index = 3
+    return AcceptanceCommand(argv, python, index)
+
+
+def project_python(repo: str, *, timeout: float = 3.0) -> Path:
+    """Trust only the primary Git checkout's installed venv, never a linked one.
+
+    Caller verifies project/worktree identity. Exports and synthetic roots with
+    no Git metadata use the host fallback. Keep the executable symlink intact
+    so CPython discovers pyvenv.cfg next to it.
+    """
+    fallback = Path(sys.executable)
+    marker = Path(repo) / ".git"
+    if marker.is_symlink() or not marker.exists():
+        return fallback
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                       timeout=timeout).removesuffix("\n"))
+    if not common.is_absolute() or common.name != ".git":
+        return fallback
+    env = common.parent / ".venv"
+    python = env / "bin" / "python"
+    if (os.pathsep in str(env) or env.is_symlink() or python.parent.is_symlink()
+            or (env / "pyvenv.cfg").is_symlink() or not (env / "pyvenv.cfg").is_file()
+            or not python.is_file() or not os.access(python, os.X_OK)):
+        return fallback
+    return python
 
 
 def redact_diagnostic(text: str) -> str:
@@ -173,10 +251,10 @@ def redact_diagnostic(text: str) -> str:
     return text[-_OUTPUT_TAIL:]
 
 
-def _environment(home: str) -> dict[str, str]:
+def _environment(home: str, python: Path | None = None) -> dict[str, str]:
     """Disposable service state and no inherited credentials or startup hooks."""
     return {
-        "PATH": os.pathsep.join((str(Path(sys.executable).parent), "/usr/local/bin", os.defpath)),
+        "PATH": os.pathsep.join((str((python or Path(sys.executable)).parent), "/usr/local/bin", os.defpath)),
         "HOME": home, "TMPDIR": home, "LANG": "C.UTF-8",
         "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "GIT_TERMINAL_PROMPT": "0",
@@ -197,11 +275,12 @@ def _launch_argv(argv: list[str]) -> list[str]:
     return ["/bin/bash", "--noprofile", "--norc", *posix, "-o", "pipefail", *argv[1:]]
 
 
-def _capture(argv: list[str], cwd: str, home: str, budget: float) -> tuple[int | None, str]:
+def _capture(argv: list[str], cwd: str, home: str, budget: float, *,
+             python: Path | None = None) -> tuple[int | None, str]:
     """Drain both pipes fairly under one deadline, even after the leader exits."""
     deadline = time.monotonic() + budget
     proc = subprocess.Popen(
-        _launch_argv(argv), cwd=cwd, env=_environment(home), shell=False,
+        _launch_argv(argv), cwd=cwd, env=_environment(home, python), shell=False,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True,
     )
@@ -266,7 +345,7 @@ def run_command(
         }
     unknown = {"status": INCONCLUSIVE, "check_status": "unverified", "exit_code": None}
     try:
-        argv = parse_acceptance_command(cmd)
+        parsed = classify_command(cmd)
     except AcceptanceCommandError as exc:
         return {
             **unknown, "reason": "invalid_acceptance_command",
@@ -279,8 +358,20 @@ def run_command(
     if not math.isfinite(budget) or budget <= 0:
         return {**unknown, "reason": "timeout", "output": ""}
     try:
+        argv = parsed.argv
+        python = None
+        # A Git-free export supplies its own explicit .venv/bin launchers.
+        if parsed.project_entry and ("/" not in argv[0] or (Path(cwd) / ".git").exists()):
+            start = time.monotonic()
+            python = project_python(cwd, timeout=min(budget, 3.0))
+            argv = parsed.launch(python)
+            budget -= time.monotonic() - start
+            if budget <= 0:
+                return {**unknown, "reason": "timeout", "output": ""}
         with tempfile.TemporaryDirectory(prefix="acceptance-") as home:
-            code, output = _capture(argv, cwd, home, budget)
+            code, output = _capture(argv, cwd, home, budget, python=python)
+    except subprocess.TimeoutExpired:
+        return {**unknown, "reason": "timeout", "output": ""}
     except FileNotFoundError:
         return {**unknown, "reason": "not_found", "output": "Executable or interpreter missing."}
     except (OSError, ValueError, OverflowError):

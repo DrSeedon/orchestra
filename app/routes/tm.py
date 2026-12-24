@@ -127,6 +127,7 @@ class TaskCompletionRequest(BaseModel, extra="forbid"):
     outcome: str
     evidence_id: str = Field(min_length=1, max_length=256)
     request_key: str = Field(min_length=1, max_length=128)
+    expected_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 @router.post("/tasks/{task_id}/complete")
@@ -145,6 +146,7 @@ async def tm_complete_task(task_id: str, req: TaskCompletionRequest, request: Re
     try:
         return await asyncio.to_thread(
             complete_task, task_id, req.outcome, req.evidence_id, req.request_key, actor_id=actor_id,
+            expected_revision=req.expected_revision,
         )
     except PermissionError:
         return JSONResponse({"error": "unauthorized task completion"}, status_code=403)

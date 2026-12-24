@@ -151,6 +151,7 @@ async def test_verified_close_requires_current_submission_and_replays_once(proje
     assert row("SELECT count(*) AS n FROM task_completions")["n"] == 0
 
     # Force a real Git commit failure after the SQLite intent becomes durable.
+    git(project[0], "merge", "--ff-only", "topic")
     with monkeypatch.context() as failure:
         failure.setenv("GIT_AUTHOR_DATE", "invalid-date")
         with refused(409):
@@ -176,6 +177,7 @@ async def test_verified_close_requires_current_submission_and_replays_once(proje
     assert current != proof and source == "pinned"
     with refused(409):
         await mcp.complete_task(ref, "verified", current, "first")
+    git(project[0], "merge", "--ff-only", "topic")
     result = await mcp.complete_task(ref, "verified", current, "second")
     assert result["status"] == "done" and result["evidence_id"] == current
     assert await mcp.complete_task(ref, "verified", current, "second") == result

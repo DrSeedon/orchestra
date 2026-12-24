@@ -993,13 +993,16 @@ def checkpoint_merge_commit(operation_id: str, payload: dict[str, Any]) -> None:
             )
 
 
-def mark_finalization_applied(operation_id: str, payload: dict[str, Any]) -> None:
-    with _conn() as connection:
-        connection.execute(
-            "UPDATE merge_operations SET finalization_stage='APPLIED', "
-            "finalization_json=?, updated_at=? WHERE operation_id=?",
-            (_json({**payload, "stage": "APPLIED"}), _now(), operation_id),
-        )
+def mark_finalization_applied(
+    operation_id: str, payload: dict[str, Any], *, connection: sqlite3.Connection,
+) -> None:
+    """Checkpoint the tracker with its binding transaction, before switching branches."""
+    connection.execute(
+        "UPDATE merge_operations SET finalization_stage='APPLIED', "
+        "finalization_json=?, updated_at=? WHERE operation_id=? AND session_id=? "
+        "AND commit_point='REACHED' AND finalization_stage='PENDING'",
+        (_json({**payload, "stage": "APPLIED"}), _now(), operation_id, payload["session_id"]),
+    )
 
 
 def _repo_for_scope(scope: str) -> str:
@@ -1908,6 +1911,24 @@ def recover_orphan_operations() -> list[str]:
         stage = str(record.get("finalization_stage") or "")
         point = str(record.get("commit_point") or "")
 
+        if stage == "APPLIED" and point == "REACHED":
+            # The worker may already be on the new branch. Without a final
+            # result, never infer success or repeat the session transition.
+            payload = json.loads(record["finalization_json"])
+            result = normalize_merge_result(operation_id, {
+                "ok": True, "commit_point": "target_committed",
+                "target_branch": payload.get("target_branch"),
+                "target_before": payload.get("target_before"),
+                "target_after": payload.get("target_after"),
+                "worker_head": payload.get("worker_head"),
+                "worker_branch": record["accepted_worker_branch"],
+                "finalization": payload, "lifecycle_status": {
+                    "ok": False, "error": "Restart before confirmation of the session lifecycle",
+                },
+            }, record["request"])
+            finish_operation(operation_id, record["owner_token"], result, None)
+            continue
+
         if stage == "PENDING" and point == "REACHED":
             with _conn() as connection:
                 cursor = connection.execute(
@@ -2055,6 +2076,18 @@ async def _resume_finalization(record: dict[str, Any]) -> dict[str, Any]:
             result["git"][key] = payload[key]
     try:
         admission = record.get("accepted_admission") or {}
+        if "task" in payload:
+            if (payload.get("operation_id") != operation_id
+                    or payload.get("session_id") != record["session_id"]
+                    or payload.get("scope") != record["scope"]):
+                raise tm.MergeContractChanged("Merge journal belongs to another operation")
+            decision = admission.get("acceptance_decision") or {}
+            accepted_run = decision.get("task_run_id", "")
+            if "assignments" not in payload:
+                payload["accepted_task_run_id"] = accepted_run
+            elif (record["accepted_task_id"] and "task_outcome" in admission
+                    and payload["assignments"]["task"]["task_run_id"] != accepted_run):
+                raise tm.MergeContractChanged("Merge journal does not match the accepted run")
         if "contract" in admission and (
             payload.get("contract") != admission["contract"]
             or payload.get("outcome") != admission["task_outcome"]
@@ -2096,26 +2129,17 @@ async def _resume_finalization(record: dict[str, Any]) -> dict[str, Any]:
             _require_reverification(result)
         return result
     payload["stage"] = "APPLIED"
-    await asyncio.to_thread(mark_finalization_applied, operation_id, payload)
-    link_status, link_items, _failures, link_warnings = _link_status(
-        applied.get("linked_tasks"),
-    )
-    result.update(
-        operation_state="SUCCEEDED",
-        commit_point="REACHED",
-        retryable=False,
-        error=None,
-        finalization=payload,
-        next_action=_action(
-            "NONE", "Merge operation completed; no retry is required.",
-        ),
-    )
-    if isinstance(result.get("git"), dict):
-        result["git"]["status"] = "SUCCEEDED"
-    result["task_links"] = {"status": link_status, "items": link_items}
-    result["warnings"] = list(result.get("warnings") or []) + [
-        {"code": "TASK_LINK_NOT_FOUND", "message": text} for text in link_warnings
-    ]
+    # The tracker has committed even if the session write failed. Use the same
+    # primary failures and secondary warnings as the ordinary post-Git path,
+    # retaining the original Git and acceptance evidence on this journal.
+    recovered = normalize_merge_result(operation_id, {
+        **applied, "ok": True, "commit_point": "target_committed", "finalization": payload,
+    }, record.get("request") or {})
+    for key in ("operation_state", "retryable", "error", "finalization", "next_action",
+                "task_links", "lifecycle", "next_task"):
+        result[key] = recovered[key]
+    warnings = list(result.get("warnings") or [])
+    result["warnings"] = warnings + [item for item in recovered["warnings"] if item not in warnings]
     return result
 
 
@@ -2391,6 +2415,7 @@ async def _run_operation(operation_id: str) -> None:
                 else:
                     from app.routes.sessions import execute_merge_session
 
+                    decision = admission.get("acceptance_decision") or {}
                     raw = await execute_merge_session(
                         session_id=record["session_id"],
                         expected_name=record["worker_name"],
@@ -2404,6 +2429,9 @@ async def _run_operation(operation_id: str) -> None:
                                 "merge_schema_version": 2,
                                 "task_outcome": admission["task_outcome"],
                                 "contract": admission["contract"],
+                                "accepted_task_run_id": (
+                                    decision.get("task_run_id", "") if record["accepted_task_id"] else None
+                                ),
                                 **({"goal": oracle} if source == "goal_v2" else {}),
                             } if "task_outcome" in admission else {}),
                             "operation_id": operation_id,

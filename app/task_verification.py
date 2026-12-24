@@ -362,6 +362,11 @@ def _result(raw, row):
     return result
 
 
+def event_body(key, status, verdict):
+    return (f"Verification {key} {status} ({verdict}). "
+            f"Read current evidence with verify_task(operation_id='{key}').")
+
+
 def _terminal(conn, row, result, *, interrupted=False, failure_signature=""):
     if row["result"] is not None:
         return []
@@ -389,9 +394,7 @@ def _terminal(conn, row, result, *, interrupted=False, failure_signature=""):
     ).fetchall()
     for name, scope in targets:
         mailbox.enqueue_event(
-            name, scope, "verification",
-            f"Verification {key} {updates['status']} ({result['status']}). "
-            f"Read current evidence with verify_task(operation_id='{key}').",
+            name, scope, "verification", event_body(key, updates["status"], result["status"]),
             provenance=MessageProvenance("platform", ("verification",), "inbox_event", key),
             idempotency_key=f"verification:{key}", _connection=conn,
         )

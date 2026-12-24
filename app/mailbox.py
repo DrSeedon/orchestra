@@ -1,6 +1,7 @@
 """Durable, non-waking message mailbox."""
 
 import asyncio
+from dataclasses import dataclass
 import threading
 import time
 
@@ -63,6 +64,79 @@ def format_event_batch(items: list[dict], *, structured: bool = True) -> str:
 _wake_tasks = {}
 
 
+@dataclass(frozen=True, kw_only=True)
+class _VerificationClaim(MessageProvenance):
+    """Local delivery identity. Never encoded into sender-controlled provenance."""
+
+    mailbox_id: int
+    claimed_at: float
+    body: str
+
+
+def has_verification_wake(session_id, name, scope, *, claim=None) -> bool:
+    """Select a wakeable event, or recheck one exact lease through ACP submission."""
+    if not session_id or not name or not scope:
+        return False
+    if claim is None:
+        condition = "(m.claimed_at IS NULL OR m.claimed_at < ?)"
+        args = (time.time() - CLAIM_LEASE_SECONDS,)
+    elif isinstance(claim, _VerificationClaim):
+        condition = "m.id=? AND m.claimed_at=? AND m.body=? AND v.operation_id=?"
+        args = (claim.mailbox_id, claim.claimed_at, claim.body, claim.ref)
+    else:
+        return False
+    from app.task_verification import event_body
+
+    with db._conn() as conn:
+        rows = conn.execute(
+            f"""SELECT m.body, m.origin_detail, v.operation_id, r.status, r.verdict_value
+                FROM mailbox m
+                JOIN sessions s ON s.id=? AND s.name=m.recipient AND s.scope=m.scope
+                JOIN task_verifications v ON v.operation_id=CASE WHEN json_valid(m.origin_detail)
+                                                               THEN json_extract(m.origin_detail,'$.ref') END
+                JOIN task_verification_watchers w ON w.operation_id=v.operation_id AND w.session_id=s.id
+                JOIN review_receipts r ON r.receipt_id=v.operation_id AND r.scope=RTRIM(s.scope,'/')
+                WHERE m.recipient=? AND m.scope=? AND m.delivered_at IS NULL AND {condition}
+                  AND m.origin='platform' AND m.sender='verification'
+                  AND m.idempotency_key='verification:' || v.operation_id
+                  AND s.status NOT IN ('archived','closed')
+                  AND r.runtime='oracle' AND r.job_id=v.operation_id
+                  AND ((r.status='completed' AND r.verdict_value IN ('passed','failed','inconclusive'))
+                       OR (r.status='interrupted' AND r.verdict_value='inconclusive'))
+                  AND r.verification_kind IN ('advisory_check','gate_verify')
+                  AND r.verification_kind=r.mode
+                  AND CASE WHEN json_valid(v.result) THEN json_extract(v.result,'$.status') END=r.verdict_value""",
+            (session_id, name, scope, *args),
+        )
+        for body, detail, key, status, verdict in rows:
+            expected = MessageProvenance("platform", ("verification",), "inbox_event", key).to_storage()
+            if (detail == expected[1] and body == event_body(key, status, verdict)
+                    and (claim is None or claim.to_storage() == expected)):
+                return True
+    return False
+
+
+def _has_consumer_wake(session_id, name, scope):
+    """Keep the recovery sweep off the event loop and skip unrelated message bodies."""
+    from app.antigravity_acp import is_one_shot_timer_wake
+
+    verification = False
+    with db._conn() as conn:
+        rows = conn.execute(
+            """SELECT origin, origin_detail FROM mailbox
+               WHERE recipient=? AND scope=? AND delivered_at IS NULL
+                 AND (origin='background_task' OR (origin='platform' AND sender='verification'
+                                                  AND idempotency_key GLOB 'verification:*'))""",
+            (name, scope),
+        )
+        for origin, detail in rows:
+            if origin == "platform":
+                verification = True
+            elif is_one_shot_timer_wake(MessageProvenance.from_storage(origin, detail), name, scope):
+                return True
+    return verification and has_verification_wake(session_id, name, scope)
+
+
 async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.05):
     """One in-flight wake per address; the mailbox remains durable if busy/offline."""
     from app.session_state import AgentStatus
@@ -82,18 +156,23 @@ async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.0
             session = manager.get_by_name(recipient, scope)
             if session is None:
                 return False
-            from app.antigravity_acp import is_consumer_model, is_one_shot_timer_wake
-            if is_consumer_model(getattr(session, "model", "")) and not any(
-                is_one_shot_timer_wake(item["provenance"], recipient, scope)
-                for item in pending(recipient, scope)
+            from app.antigravity_acp import is_consumer_model
+            session_id = session.id
+            consumer = is_consumer_model(getattr(session, "model", ""))
+            if consumer and not await asyncio.to_thread(
+                _has_consumer_wake, session_id, recipient, scope,
             ):
                 return False
-            session = await manager.ensure_loaded_by_id(session.id)
+            if is_draining(manager):
+                return False
+            session = await manager.ensure_loaded_by_id(session_id)
             if is_draining(manager):
                 return False  # Return BEFORE claim() so rows stay durable for reopen/boot.
             if (session is None or session.status not in (AgentStatus.IDLE, AgentStatus.WAITING)
                     or getattr(session, "_compacting", False)):
                 return False  # Running turns drain their mailbox at turn end.
+            if consumer and (session.id, session.name, session.scope) != (session_id, recipient, scope):
+                return False  # A rename or replacement during load cannot inherit this wake.
             session._mailbox_held_after_stop = False  # An explicit event requests a turn.
             queued = await claim_async(recipient, scope)
             if not queued:
@@ -132,11 +211,20 @@ async def stop_wakes():
     _wake_tasks.clear()
 
 
-def _resource(row) -> dict:
+def _resource(row, *, lease=None) -> dict:
     value = dict(row)
-    value["provenance"] = MessageProvenance.from_storage(
+    provenance = MessageProvenance.from_storage(
         value.pop("origin"), value.pop("origin_detail"),
     )
+    key = value.pop("idempotency_key", None)
+    if (lease is not None and provenance.origin == "platform" and provenance.subtype == "inbox_event"
+            and provenance.senders == ("verification",) and provenance.ref
+            and value["sender"] == "verification" and key == f"verification:{provenance.ref}"):
+        provenance = _VerificationClaim(
+            provenance.origin, provenance.senders, provenance.subtype, provenance.ref, provenance.orig_subtype,
+            mailbox_id=value["id"], claimed_at=lease, body=value["body"],
+        )
+    value["provenance"] = provenance
     return value
 
 
@@ -194,7 +282,15 @@ def mark_delivered(ids: list[int]) -> None:
         )
 
 
-def quarantine(ids: list[int]) -> None:
+def quarantine_claims(items: list[dict]) -> None:
+    # One claim() transaction gives its whole batch the same lease. A verifier
+    # rejected after a release/reclaim must not retire the new recipient's copy.
+    lease = next((p.claimed_at for item in items
+                  if isinstance(p := item["provenance"], _VerificationClaim)), None)
+    quarantine([item["id"] for item in items], lease=lease)
+
+
+def quarantine(ids: list[int], *, lease=None) -> None:
     """Retire policy-rejected rows so they never re-enter auto-claim loops."""
     if not ids:
         return
@@ -202,8 +298,8 @@ def quarantine(ids: list[int]) -> None:
     with db._conn() as connection:
         connection.execute(
             f"UPDATE mailbox SET delivered_at = ?, claimed_at = NULL "
-            f"WHERE id IN ({placeholders}) AND delivered_at IS NULL",
-            (time.time(), *ids),
+            f"WHERE id IN ({placeholders}) AND delivered_at IS NULL AND (? IS NULL OR claimed_at=?)",
+            (time.time(), *ids, lease, lease),
         )
 
 
@@ -278,7 +374,7 @@ def claim(recipient: str, scope: str, lease_seconds: float = CLAIM_LEASE_SECONDS
     with db._conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
-            """SELECT id, sender, body, origin, origin_detail FROM mailbox
+            """SELECT id, sender, body, origin, origin_detail, idempotency_key FROM mailbox
                WHERE recipient = ? AND scope = ? AND delivered_at IS NULL
                  AND (claimed_at IS NULL OR claimed_at < ?)
                ORDER BY id""",
@@ -286,7 +382,7 @@ def claim(recipient: str, scope: str, lease_seconds: float = CLAIM_LEASE_SECONDS
         ).fetchall()
         if not rows:
             return []
-        resources = [_resource(row) for row in rows]
+        resources = [_resource(row, lease=now) for row in rows]
         ids = [r[0] for r in rows]
         placeholders = ",".join("?" * len(ids))
         conn.execute(

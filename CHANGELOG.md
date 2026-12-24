@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Workflow retries preserve worker identity. Task closure checks integration,
+  and merge recovery respects task reservations. Checks use the project's Python.
+  Limits show expired windows, and verification notices survive restarts.
+
 - **Added** Opt-in version 2 task goals with advisory checks for workers and
   verification by the parent. Writing new goals is disabled by default.
 

@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
-from app.acceptance import PYTEST_CONFIG_NAMES, parse_acceptance_command
+from app.acceptance import PYTEST_CONFIG_NAMES, classify_command
 
 
 def enabled() -> bool:
@@ -60,12 +60,13 @@ def _path(raw: str) -> str:
 
 
 def _selectors(command: str) -> set[str]:
-    argv = parse_acceptance_command(command)
+    parsed = classify_command(command)
+    argv = parsed.argv
     paths = set()
     if (len(argv) >= 2 and argv[1] in {"-c", "-lc"}
-            and PurePosixPath(argv[0]).name in {"sh", "bash", "python", "python3"}):
+            and (parsed.python or PurePosixPath(argv[0]).name in {"sh", "bash"})):
         return paths
-    pytest = any(PurePosixPath(arg).name in {"pytest", "py.test"} for arg in argv)
+    pytest = parsed.pytest_index is not None
     for index, arg in enumerate(argv[1:], 1):
         if pytest and argv[index - 1] in {"-c", "--config-file"}:
             paths.add(_path(arg))

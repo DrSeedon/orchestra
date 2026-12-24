@@ -3258,11 +3258,8 @@ async def apply_merge_finalization(finalization: dict) -> dict:
     it twice must change nothing the second time.
     """
     from app import tm as _tm
-    from app.db import get_session
     from app.ia import merge_receipts
-    from app.workspace import switch_worktree_branch
 
-    session_id = finalization["session_id"]
     operation_id = str(finalization.get("operation_id") or "")
     if operation_id and merge_receipts.merge_receipt_configured():
         merge_receipts.require_merge_receipt(
@@ -3270,8 +3267,29 @@ async def apply_merge_finalization(finalization: dict) -> dict:
         )
     applied = await asyncio.to_thread(_tm.finalize_merge_outcome, finalization)
     out: dict = {"linked_tasks": applied["links"]}
+    if applied.get("session_applied"):
+        return {**out, "lifecycle_status": {"ok": True}}
+    try:
+        return await _apply_merge_session(finalization, out)
+    except Exception as error:
+        # The tracker has already committed. A failed session read or write must
+        # never send recovery back through assignment and branch switching.
+        out["lifecycle_status"] = {"ok": False, "error": err_text(error)}
+        return out
 
+
+async def _apply_merge_session(finalization: dict, out: dict) -> dict:
+    from app.db import get_session
+    from app.workspace import switch_worktree_branch
+
+    session_id = finalization["session_id"]
     row = await asyncio.to_thread(get_session, session_id)
+    if "assignments" in finalization and (
+        not row or row.get("status") == "archived"
+        or (row.get("task_id") or "") != finalization["assignments"]["session_task"]
+    ):
+        out["lifecycle_status"] = {"ok": False, "error": "Merge session binding changed"}
+        return out
     session = manager.get(session_id) or (manager._hydrate_row(row) if row else None)
     if session is None:
         out["lifecycle_status"] = {
@@ -3395,10 +3413,6 @@ async def _finalize_committed_merge(
         )
         return result
     finalization["stage"] = "APPLIED"
-    if operation_id:
-        await asyncio.to_thread(
-            _ops.mark_finalization_applied, operation_id, finalization,
-        )
     result.update(applied)
     result["finalization"] = finalization
     return result
@@ -3762,6 +3776,7 @@ async def execute_merge_session(
                         operation_id=operation_id,
                         explicit_task_binding=bool(req.get("task_id")),
                         contract=req.get("contract"),
+                        expected_task_run_id=req.get("accepted_task_run_id"),
                     )
                 except ValueError as e:
                     refused = _merge_not_reached(
@@ -3817,16 +3832,15 @@ async def execute_merge_session(
                         finalization["expected_tree"] = expected_tree
                         if operation_id:
                             _ops.save_prepared_finalization(operation_id, finalization)
-                        if "contract" in finalization:
-                            locks.enter_context(_tm.active_runtime().operation())
-                            try:
-                                _tm.check_merge_reservation(finalization)
-                                if "goal" in finalization:
-                                    from app import goal_merge
-                                    goal_merge.check_reserved(finalization)
-                            except _tm.MergeContractChanged:
-                                drifted = True
-                                raise
+                        locks.enter_context(_tm.active_runtime().operation())
+                        try:
+                            _tm.check_merge_reservation(finalization)
+                            if "goal" in finalization:
+                                from app import goal_merge
+                                goal_merge.check_reserved(finalization)
+                        except _tm.MergeContractChanged:
+                            drifted = True
+                            raise
 
                     result = merge_worktree_to_main(
                         *args, prepare=prepare if finalization is not None else None, **kwargs,

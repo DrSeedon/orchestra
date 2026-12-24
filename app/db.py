@@ -3827,6 +3827,7 @@ def latest_profile_observations(profiles, wanted: set[str], now: float) -> dict:
     cutoff = datetime.fromtimestamp(now - 7 * 86400, timezone.utc).isoformat()
     end = datetime.fromtimestamp(now, timezone.utc).isoformat()
     found = {}
+    fallback = {}
     with _conn() as c:
         rows = c.execute(
             "SELECT ts, provider_usage FROM usage_snapshots WHERE ts >= ? AND ts <= ? "
@@ -3842,11 +3843,17 @@ def latest_profile_observations(profiles, wanted: set[str], now: float) -> dict:
                 continue
             for obs in profiles.normalize(providers, ts).values():
                 pid = obs["profile_id"]
-                if pid in wanted and current_windows(obs["windows"], obs["observed_at"], now):
+                if pid not in wanted or not obs["windows"]:
+                    continue
+                if current_windows(obs["windows"], obs["observed_at"], now):
                     found.setdefault(pid, obs)
+                elif 0 < obs["observed_at"] <= now:
+                    prev = fallback.get(pid)
+                    if prev is None or obs["observed_at"] > prev["observed_at"]:
+                        fallback[pid] = obs
             if len(found) == len(wanted):
                 break
-    return found
+    return {**fallback, **found}
 
 
 def _usage_providers_from_row(row: dict) -> dict:

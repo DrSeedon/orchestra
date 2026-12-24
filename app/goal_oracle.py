@@ -13,7 +13,6 @@ import os
 import re
 import shlex
 import subprocess
-import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
@@ -124,10 +123,14 @@ def _export(repo: str, tree: _Tree, dest: Path) -> None:
     # a worker's ignored environment or link a writable dependency directory.
     bin_dir = dest / ".venv" / "bin"
     bin_dir.mkdir(parents=True)
+    python = runner.project_python(repo)
     for name in ("python", "python3", "pytest"):
         launcher = bin_dir / name
         args = " -m pytest" if name == "pytest" else ""
-        launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)}{args} "$@"\n')
+        launcher.write_text(
+            f'#!/bin/sh\nexport PATH={shlex.quote(str(python.parent))}:"$PATH"\n'
+            f'exec {shlex.quote(str(python))}{args} "$@"\n'
+        )
         launcher.chmod(0o700)
 
 
@@ -189,17 +192,14 @@ def _snapshots(repo: str, head: str, contract: dict) -> tuple[_Tree, _Tree]:
 
 
 def _command(command: str) -> tuple[str, bool]:
-    argv = runner.parse_acceptance_command(command)
-    if not argv:
+    parsed = runner.classify_command(command)
+    if not parsed.argv:
         raise _Refusal("invalid_contract")
-    if Path(argv[0]).name in {"pytest", "py.test"}:
-        index = 1
-    elif re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(argv[0]).name) and argv[1:3] == ["-m", "pytest"]:
-        index = 3
-    else:
-        return command, False
+    if parsed.pytest_index is None:
+        return shlex.join(parsed.launch(Path(".venv/bin/python"))), False
     # Request node summaries on both runs without changing test selection.
-    return shlex.join(argv[:index] + ["-rA", "--color=no"] + argv[index:]), True
+    args = parsed.argv[parsed.pytest_index:]
+    return shlex.join([".venv/bin/pytest", "-rA", "--color=no", *args]), True
 
 
 def _run(repo: str, head: str, tree: _Tree, command: str, timeout: float | None) -> dict:

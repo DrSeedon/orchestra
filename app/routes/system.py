@@ -2422,27 +2422,59 @@ async def _load_profile_history(profiles: UsageProfiles) -> None:
         cache.update(history=found.get(pid), history_checked=now)
 
 
-def _profile_dashboard_data(account, cache: dict, now: float) -> dict | None:
+def _profile_dashboard_data(
+    account,
+    cache: dict,
+    now: float,
+    *,
+    include_expired: bool = False,
+) -> dict | None:
     observed = cache["ts"]
     windows = profile_windows(account.provider, cache["data"] or {})
     historical = not windows and cache.get("history")
     if historical:
         observed = historical["observed_at"]
         windows = historical["windows"]
-    windows = current_windows(windows, observed, now)
-    if not windows or observed <= 0:
+    if not windows or not _finite_number(observed) or observed <= 0:
         return None
+    active = current_windows(windows, observed, now)
+    if not include_expired:
+        if not active:
+            return None
+        payload_windows = window_data(active)
+        resets_at = active[0]["resets_at"]
+    else:
+        if observed > now:
+            return None
+        active_ids = {win["id"] for win in active}
+        payload_windows = {}
+        for win in windows:
+            if win["id"] in active_ids:
+                payload_windows[win["id"]] = {
+                    key: win[key] for key in ("utilization", "window_minutes", "resets_at")
+                }
+            else:
+                payload_windows[win["id"]] = {
+                    "expired": True,
+                    "window_minutes": win["window_minutes"],
+                    "resets_at": win["resets_at"],
+                }
+        resets_at = active[0]["resets_at"] if active else None
     stale = bool(historical or cache["error"] or now - observed >= _USAGE_CACHE_TTL)
     return {
-        **window_data(windows), "profile_id": account.account_id, "badge": account.badge,
+        **payload_windows, "profile_id": account.account_id, "badge": account.badge,
         "label": profile_label(account.provider, account.badge, account.display_name),
-        "resets_at": windows[0]["resets_at"],
+        "resets_at": resets_at,
         "display_name": account.display_name, "fetched_at": observed, "stale": stale,
         "stale_reason": (cache["error"] or "last known observation") if stale else None,
     }
 
 
-async def _dashboard_profile_usage(required: str, force: bool) -> tuple[dict, UsageProfiles]:
+async def _dashboard_profile_usage(
+    required: str,
+    force: bool,
+    include_expired: bool = False,
+) -> tuple[dict, UsageProfiles]:
     await _refresh_dashboard_profiles(force=force, required=required)
     if not required and is_owner_mode():
         await _load_profile_history(UsageProfiles())
@@ -2458,7 +2490,8 @@ async def _dashboard_profile_usage(required: str, force: bool) -> tuple[dict, Us
         key = profiles.keys[pid]
         result["quota_profiles"].append({
             "profile_id": pid, "provider": account.provider, "label": profiles.labels[pid],
-            "history_provider": key, "data": _profile_dashboard_data(account, cache, now),
+            "history_provider": key,
+            "data": _profile_dashboard_data(account, cache, now, include_expired=include_expired),
             "error": cache["error"],
         })
         if key == f"isolated_{account.provider}":
@@ -2626,7 +2659,10 @@ async def _get_usage_data(
     if not grok_disabled and required_provider == "grok" and not grok_fetched:
         raise RuntimeError("fresh Grok usage is unavailable")
 
-    profile_fields, profiles = await _dashboard_profile_usage(required_provider, force_refresh)
+    if projection == "card":
+        profile_fields, profiles = await _dashboard_profile_usage(required_provider, force_refresh, True)
+    else:
+        profile_fields, profiles = await _dashboard_profile_usage(required_provider, force_refresh)
 
     if not claude_disabled:
         anthropic_data = _latest_claude_data(anthropic_data)
