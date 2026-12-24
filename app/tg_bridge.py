@@ -79,6 +79,22 @@ def _format_user_message_log(log: dict, target_name: str) -> str:
     return f"{header}\n{content}"
 
 
+def _incoming_sender_header(senders: list[str], target_name: str) -> str:
+    header = f"📨 {', '.join(senders)}"
+    target_name = (target_name or "").strip()
+    if target_name:
+        header += f" → {target_name}"
+    return _shorten(header, _ACTION_LINE_MAX)
+
+
+def _strip_incoming_sender_prefix(body: str, senders: list[str]) -> str:
+    if len(senders) == 1:
+        remainder = body.removeprefix(f"[from:{senders[0]}] ")
+        if remainder.strip():
+            return remainder
+    return body
+
+
 def _incoming_message_parts(log: dict, target_name: str) -> tuple[str | None, str]:
     origin = str(log.get("origin") or "unknown")
     detail = log.get("origin_detail")
@@ -95,9 +111,10 @@ def _incoming_message_parts(log: dict, target_name: str) -> tuple[str | None, st
         return f"🔌 bridge → {target_name}", content
     if origin == "user":
         return None, content
-    label = ", ".join(str(sender) for sender in senders)
+    senders = [str(sender) for sender in senders]
     if origin == "agent":
-        return f"📨 {label} → {target_name}", content
+        return _incoming_sender_header(senders, target_name), _strip_incoming_sender_prefix(content, senders)
+    label = ", ".join(senders)
     kinds = {
         "compact": "сводка сжатия контекста",
         "compact_summary": "сводка сжатия контекста",
@@ -1491,7 +1508,7 @@ _INCOMING_STATUS_RE = re.compile(
 )
 
 
-def _incoming_notice_parts(log: dict) -> tuple[str, str] | None:
+def _incoming_notice_parts(log: dict, target_name: str = "") -> tuple[str, str] | None:
     """Classify a recipient's input by journal provenance, never by body markup."""
     origin = log.get("origin")
     detail = log.get("origin_detail") or {}
@@ -1507,8 +1524,8 @@ def _incoming_notice_parts(log: dict) -> tuple[str, str] | None:
     status = _INCOMING_STATUS_RE.match(preview)
     if status:
         badge = status[1].upper()
-    header = _shorten(f"📨 от {', '.join(senders)}", _ACTION_LINE_MAX)
-    return (f"{header} · {badge}" if badge else header), body
+    header = _incoming_sender_header(senders, target_name)
+    return (f"{header} · {badge}" if badge else header), _strip_incoming_sender_prefix(body, senders)
 
 
 _TELEGRAM_OWNER_SUBTYPES = frozenset({
@@ -4644,7 +4661,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 continue
                         else:
                             if is_orch:
-                                notice = _incoming_notice_parts(log)
+                                notice = _incoming_notice_parts(log, orch_name)
                                 if notice is not None:
                                     # Explicit entities + parse_mode=None preserve literal
                                     # Markdown/HTML and prevent nested quote entities.

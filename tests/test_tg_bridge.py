@@ -1671,6 +1671,55 @@ class TestFormattedChunks:
 
 
 class TestIncomingExpandableMessages:
+    @pytest.mark.parametrize(("senders", "raw", "body", "badge"), [
+        pytest.param(["worker-a"], "[from:worker-a] отчёт", "отчёт", "", id="single"),
+        pytest.param(["worker-a"], "[12:22] [from:worker-a]   done: отчёт\t\n",
+                     "  done: отчёт\t\n", " · DONE", id="timestamp-status-whitespace"),
+        pytest.param(["worker-a", "worker-b"], "[from:worker-a] DONE: отчёт\t\n",
+                     "[from:worker-a] DONE: отчёт\t\n", " · DONE", id="multi"),
+        pytest.param(["worker-a"], "[from:worker-b] DONE: отчёт",
+                     "[from:worker-b] DONE: отчёт", "", id="mismatch"),
+        pytest.param(["worker-a"], " [from:worker-a] отчёт",
+                     " [from:worker-a] отчёт", "", id="nonleading"),
+        pytest.param(["worker-a"], "[from:worker-a]\tотчёт",
+                     "[from:worker-a]\tотчёт", "", id="nonliteral-separator"),
+        pytest.param(["worker-a"], "[from:worker-a]", "[from:worker-a]", "", id="prefix-only"),
+        pytest.param(["worker-a"], "[from:worker-a] \t\n",
+                     "[from:worker-a] \t\n", "", id="blank-remainder"),
+        pytest.param(["worker-a"], "[from:worker-a] [from:worker-a] отчёт",
+                     "[from:worker-a] отчёт", "", id="repeat"),
+    ])
+    def test_incoming_sender_prefix_is_removed_once_and_only_when_exact(self, tb, senders, raw, body, badge):
+        row = {
+            "type": "user_message", "content": raw, "origin": "agent",
+            "origin_detail": {"senders": senders, "subtype": "http_send"},
+        }
+        sender_header = f"📨 {', '.join(senders)}"
+        header = f"{sender_header} → recipient"
+
+        assert tb._incoming_notice_parts(row, "recipient") == (header + badge, body)
+        assert tb._incoming_message_parts(row, "recipient") == (header, body)
+        assert tb._incoming_notice_parts(row, "") == (sender_header + badge, body)
+        assert tb._format_user_message_log(row, "") == f"{sender_header}\n{body}"
+        assert row["content"] == raw
+
+    @pytest.mark.parametrize(("sender", "target", "header"), [
+        pytest.param("worker-a", " \t\n", "📨 worker-a", id="blank-target"),
+        pytest.param("🦊" * 69, "", "📨 " + "🦊" * 67 + "…", id="long-fallback"),
+        pytest.param("worker-a", "x" * 57, "📨 worker-a → " + "x" * 57, id="exact-limit"),
+        pytest.param("worker-a", "x" * 58, "📨 worker-a → " + "x" * 56 + "…", id="over-limit"),
+    ])
+    def test_incoming_parts_share_header_fallback_and_length_limit(self, tb, sender, target, header):
+        body = "DONE: отчёт"
+        row = {
+            "type": "user_message", "content": body, "origin": "agent",
+            "origin_detail": {"senders": [sender], "subtype": "direct_message"},
+        }
+
+        assert tb._incoming_message_parts(row, target) == (header, body)
+        assert tb._incoming_notice_parts(row, target) == (f"{header} · DONE", body)
+        assert tb._format_user_message_log(row, target) == f"{header}\n{body}"
+
     @pytest.mark.asyncio
     async def test_returned_bot_message_does_not_reenter_agent_ingress(self, tb, monkeypatch):
         manager = SimpleNamespace(ensure_loaded_any=AsyncMock())
@@ -5554,15 +5603,41 @@ class TestTurnFoldStream:
         assert not expandables  # no second progress-only copy
         assert len(sent) == 1
         message = sent[0]
-        header = f"📨 от {sender}" + (f" · {badge}" if badge else "")
-        assert message["text"] == f"{header}\n{body}"
+        header = f"📨 {sender} → orch" + (f" · {badge}" if badge else "")
+        display_body = "DONE: отчёт" if subtype == "http_send" else body
+        assert message["text"] == f"{header}\n{display_body}"
         assert (message["chat_id"], message["thread_id"]) == (tb.config["group_id"], 42)
         assert message["important"]
         quote, = message["entities"]
         assert quote.type == MessageEntityType.EXPANDABLE_BLOCKQUOTE
         assert quote.offset == tb._utf16_len(header) + 1
-        assert quote.length == tb._utf16_len(body)
+        assert quote.length == tb._utf16_len(display_body)
         assert mirrored == [message["text"]]
+
+    @pytest.mark.asyncio
+    async def test_incoming_agent_quotes_keep_literal_bodies_in_topic_and_mirror(self, tb, monkeypatch):
+        body = "  > **bold?** <b>HTML?</b> & [link](https://example.test/) 🚀"
+        raw = f"[from:worker-a] {body}"
+        mirrored = []
+        sent, expandables, _ = await self._run(tb, monkeypatch, [[
+            {"id": 1, "type": "user_message", "content": f"[12:22] {raw}", "origin": "agent",
+             "origin_detail": {"senders": ["worker-a"], "subtype": "http_send"}},
+            {"id": 2, "type": "user_message", "content": raw, "origin": "agent",
+             "origin_detail": {"senders": ["worker-a", "worker-b"], "subtype": "direct_message"}},
+        ]], mirror_output=mirrored)
+
+        assert not expandables
+        assert [message["text"] for message in sent] == mirrored == [
+            f"📨 worker-a → orch\n{body}",
+            f"📨 worker-a, worker-b → orch\n{raw}",
+        ]
+        for message in sent:
+            header, quote_body = message["text"].split("\n", 1)
+            quote, = message["entities"]
+            assert message["disable_link_preview"]
+            assert quote.type == MessageEntityType.EXPANDABLE_BLOCKQUOTE
+            assert quote.offset == tb._utf16_len(header) + 1
+            assert quote.length == tb._utf16_len(quote_body)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("origin", "subtype", "body"), [
@@ -5689,10 +5764,10 @@ class TestTurnFoldStream:
              "origin": "agent", "origin_detail": {"senders": ["orchestra-cto"], "subtype": "direct_message"}},
         ]], role="orchestrator")
 
-        # System restart message is not rendered as owner 👤; agent message uses 📨 от orchestra-cto
+        # System restart message is not rendered as owner 👤; the agent notice names both endpoints.
         assert all(not m["text"].startswith("👤") for m in sent)
         assert len(sent) == 1
-        assert sent[0]["text"].startswith("📨 от orchestra-cto · DONE")
+        assert sent[0]["text"].startswith("📨 orchestra-cto → orch · DONE\n")
 
     @pytest.mark.asyncio
     async def test_kesha_handoff_keeps_its_existing_delivery(self, tb, monkeypatch):
@@ -5725,7 +5800,7 @@ class TestTurnFoldStream:
         message, = sent
         assert message["disable_link_preview"]
         header, body = message["text"].split("\n", 1)
-        assert header.startswith("📨 от 🦊") and header.endswith("…")
+        assert header == "📨 " + "🦊" * (tb._ACTION_LINE_MAX - 3) + "…"
         assert body.startswith(raw)
         assert body.endswith("[… полный текст в дашборде …]")
         assert tb._utf16_len(message["text"]) <= tb.TG_MSG_LIMIT
@@ -5746,7 +5821,7 @@ class TestTurnFoldStream:
             overload_first_incoming=True, mirror_output=mirrored,
         )
 
-        assert [message["text"] for message in sent] == ["📨 от worker-a\nотчёт"]
+        assert [message["text"] for message in sent] == ["📨 worker-a → orch\nотчёт"]
         assert mirrored == [sent[0]["text"]]
 
     async def _run(self, tb, monkeypatch, batches, overload_first_anchor=False,
@@ -5770,7 +5845,7 @@ class TestTurnFoldStream:
                 calls["anchor"] += 1
                 if overload_first_anchor and calls["anchor"] == 1:
                     raise tb._TgDeliveryOverloaded("full")
-            if text.startswith("📨 от "):
+            if text.startswith("📨 worker-a → orch\n"):
                 calls["incoming"] += 1
                 if overload_first_incoming and calls["incoming"] == 1:
                     raise tb._TgDeliveryOverloaded("full")

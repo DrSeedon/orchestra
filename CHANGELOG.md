@@ -12,6 +12,10 @@
 - **Changed** Telegram topics for orchestrators now show outgoing messages and
   worker assignments in separate expandable quotes alongside live progress.
 
+- **Changed** Incoming Telegram notices show the sender and recipient with an
+  arrow. A matching sender prefix is hidden when a single sender is already
+  named in the header and the message has text after the prefix (V-1858).
+
 - **Fixed** Isolated Claude sessions retain their project scope when first used
   after a code update.
 
