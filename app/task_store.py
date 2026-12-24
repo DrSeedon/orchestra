@@ -19,6 +19,7 @@ import subprocess
 import threading
 import uuid
 
+from app import goal_writer
 from app.task_refs import TaskRef, parse_task_ref
 
 
@@ -121,14 +122,6 @@ def validate_acceptance(acceptance: dict) -> None:
     validate_acceptance_oracle({k: v for k, v in acceptance.items() if k != 'command'})
     if acceptance.get('version') == 2 and acceptance['required'] and not acceptance['command'].strip():
         raise ValueError('required acceptance oracle has no command')
-
-
-def check_acceptance_write(previous: dict | None, incoming: dict) -> None:
-    """Only carry an existing v2 contract through an unrelated update, byte for byte."""
-    validate_acceptance(incoming)
-    if incoming.get('version') == 2 or (previous and previous.get('version') == 2):
-        if previous is None or _bytes(previous) != _bytes(incoming):
-            raise ValueError('acceptance v2 is read-only')
 
 
 def _validate(record: dict, *, allow_v2: bool = False) -> None:
@@ -296,25 +289,43 @@ class TaskStore:
             self._ready()
             return _view(self._find(project, ref))
 
-    def create(self, project: str, title: str, *, request_key: str, reserved_numbers: set[int] | None = None, **fields: Any) -> dict:
+    def create(self, project: str, title: str, *, request_key: str,
+               reserved_numbers: set[int] | None = None, goal_source: goal_writer.Source | None = None,
+               **fields: Any) -> dict:
         _project(project)
         if not isinstance(request_key, str) or not request_key.strip():
             raise ValueError('a caller-held creation request key is required')
         if set(fields) - (_MUTABLE - {'title'}):
             raise ValueError('unsupported task fields')
         body = {**copy.deepcopy(_DEFAULTS), **copy.deepcopy(fields), 'title': title}
-        check_acceptance_write(None, body['acceptance'])
+        validate_acceptance(body['acceptance'])
         request_body = copy.deepcopy(body)
         request_body['acceptance'] = {k: body['acceptance'][k] for k in ('command', 'manifest_paths', 'required')}
+        if body['acceptance'].get('version') == 2:
+            goal_writer.require_enabled()
+            if goal_source is None:
+                raise ValueError('acceptance v2 requires a trusted source')
+            # Hash caller intent only. The inferred branch, Git identities and
+            # actor metadata can change between delivery attempts.
+            request_body['acceptance'].update(
+                version=2, criterion=body['acceptance']['criterion'], env=goal_source.requested_env,
+                base_branch=goal_source.requested_branch, repo=goal_source.requested_repo,
+            )
         fingerprint = hashlib.sha256(_bytes(request_body)).hexdigest()
         with self._lock():
             self._ready()
             records = self._records(project)
             existing = next((r for r in records if r['creation_key'] == request_key), None)
             if existing:
-                if existing['creation_fingerprint'] != fingerprint:
+                if (existing['creation_fingerprint'] != fingerprint
+                        or (goal_source is not None and existing['acceptance'].get('version') != 2)):
                     raise TaskCreateConflict('creation key belongs to another task payload')
                 return _view(existing)
+            if goal_source is not None:
+                if body['acceptance'].get('version') != 2:
+                    raise ValueError('goal source requires acceptance v2')
+                body['acceptance'] = goal_writer.resolve(body['acceptance'], goal_source)
+            goal_writer.check_acceptance_write(None, body['acceptance'])
             number = max((r['number'] for r in records if r['origin'] == self.origin), default=0) + 1
             while number in (reserved_numbers or set()):
                 number += 1
@@ -339,7 +350,8 @@ class TaskStore:
             if _view(old)['revision'] != expected_revision:
                 raise TaskConflict('task changed since it was read')
             if 'acceptance' in fields:
-                check_acceptance_write(old['acceptance'], fields['acceptance'])
+                validate_acceptance(fields['acceptance'])
+                goal_writer.check_acceptance_write(old['acceptance'], fields['acceptance'])
             if all(old[k] == v for k, v in fields.items()):
                 return _view(old)
             record = {**old, **copy.deepcopy(fields), 'updated_at': datetime.now(timezone.utc).isoformat()}

@@ -739,6 +739,18 @@
   ]
  ],
  [
+  "/api/task-verifications",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/task-verifications/{operation_id}",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/temp-rules",
   [
    "GET"

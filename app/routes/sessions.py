@@ -54,6 +54,7 @@ from app.models import (
 from app.manager import LifecycleQuarantineError, SpawnConflict
 from app.quota_gate import QuotaGateError
 from app.routes.errors import keyed_auth_required
+from app.routes.tm import GoalFields, _acceptance_actor
 from app.session import AgentSession, AgentStatus
 from app.session_state import empty_context
 from app.status_policy import is_internal_telemetry_status
@@ -265,7 +266,7 @@ def _unlanded_work(session, worktree_path: str) -> dict:
     return {"reason": ", ".join(parts), "head": head}
 
 
-class CreateSessionRequest(BaseModel):
+class CreateSessionRequest(GoalFields):
     keep_branch: bool = False
     name: str
     cwd: str
@@ -626,7 +627,12 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
             status_code=400,
         )
     auto_acceptance_command = (req.auto_task_acceptance_command or "").strip()
-    if auto_acceptance_command and request is not None:
+    goal = req.goal_fields()
+    if goal and (req.task_id or not req.use_worktree):
+        return JSONResponse({"error": "a goal requires a new worktree task"}, status_code=400)
+    if goal and request is None:
+        return JSONResponse({"error": "acceptance requires a caller identity"}, status_code=403)
+    if (auto_acceptance_command or goal) and request is not None:
         from app.mcp_proof import caller_may_use_orchestrator_privilege
         if not caller_may_use_orchestrator_privilege(request):
             return JSONResponse(
@@ -638,6 +644,14 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
     scope = req.scope or req.cwd
     run = _workflow(request)
     create_kwargs: dict[str, Any] = {}
+    if goal:
+        try:
+            actor, caller_scope = _acceptance_actor(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        if caller_scope.rstrip("/") != scope.rstrip("/"):
+            return JSONResponse({"error": "goal outside the caller's scope"}, status_code=403)
+        create_kwargs.update(goal, acceptance_actor=actor)
     if claude_profile_for_model(req.model) is not None:
         scope, error_response = await asyncio.to_thread(_resolve_authorized_scope, request, scope)
         if error_response is not None:
@@ -3762,6 +3776,8 @@ async def execute_merge_session(
                     return refused
                 finalization["target_branch"] = target
                 finalization["worker_head"] = merge_head
+                if "goal" in req:
+                    finalization["goal"] = req["goal"]
 
             commit_receipt = None
             if finalization is not None and receipt_required:
@@ -3805,6 +3821,9 @@ async def execute_merge_session(
                             locks.enter_context(_tm.active_runtime().operation())
                             try:
                                 _tm.check_merge_reservation(finalization)
+                                if "goal" in finalization:
+                                    from app import goal_merge
+                                    goal_merge.check_reserved(finalization)
                             except _tm.MergeContractChanged:
                                 drifted = True
                                 raise

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import subprocess
 from uuid import uuid4
 
 from app import db, tm
@@ -49,18 +50,28 @@ def _validate_evidence(conn, task, actor_id, scope, outcome, evidence_id):
     ref = task_ref(task)
     if conn.execute("SELECT 1 FROM tm_task_reservations WHERE task_id=?", (task["id"],)).fetchone():
         raise CompletionConflict("task reserved by another operation")
-    if outcome == "verified":
-        # Neither an assignment nor a workflow report proves independent verification.
-        raise CompletionConflict("independent verification evidence required")
     candidate = None
-    if evidence_id.startswith("candidate:"):
+    run_id = evidence_id
+    if outcome == "verified":
+        from app.task_verification import Refused, verified_run
+
+        try:
+            run_id = verified_run(conn, task, actor_id, scope, evidence_id)["receipt_id"]
+        except Refused as exc:
+            if exc.status == 403:
+                raise PermissionError(exc.code) from None
+            raise CompletionConflict(exc.code) from None
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+            raise CompletionConflict("verification_unavailable") from None
+    elif evidence_id.startswith("candidate:"):
         if outcome != "reported":
             raise CompletionConflict("workflow evidence can only be reported")
         candidate = _workflow_candidate(conn, task, actor_id, evidence_id)
+        run_id = candidate["task_run_id"]
     run = conn.execute(
         "SELECT * FROM review_receipts WHERE receipt_id=? AND subject_kind='task_run' "
         "AND scope=? AND task_id=? AND task_stable_id=? AND task_source='canonical'",
-        (candidate["task_run_id"] if candidate else evidence_id, scope, ref, task["stable_id"]),
+        (run_id, scope, ref, task["stable_id"]),
     ).fetchone()
     if not run or (candidate and candidate["session_id"] != run["session_id"]):
         raise CompletionConflict("assignment does not match evidence")

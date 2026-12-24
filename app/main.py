@@ -880,6 +880,9 @@ async def lifespan(app: FastAPI):
                 from app.merge_operations import restore_merge_operations
                 with _timed_startup_phase("restore_merge_operations"):
                     await restore_merge_operations()
+                from app.task_verification import restore as restore_verifications
+                with _timed_startup_phase("restore_verifications"):
+                    await restore_verifications()
                 if "pytest" not in _sys.modules:
                     with _timed_startup_phase("start_embedded_acp_mux"):
                         mux = await _start_embedded_acp_mux()
@@ -986,6 +989,7 @@ from app.routes.system import router as system_router
 from app.routes.tg import router as tg_router
 from app.routes.subagent import router as subagent_router
 from app.routes.merge_operations import router as merge_operations_router
+from app.routes.task_verification import router as task_verification_router
 from app.routes.artifacts import router as artifacts_router
 from app.routes.attention import router as attention_router
 from app.routes.temp_rules import router as temp_rules_router
@@ -999,6 +1003,7 @@ app.include_router(system_router)
 app.include_router(tg_router)
 app.include_router(subagent_router)
 app.include_router(merge_operations_router)
+app.include_router(task_verification_router)
 app.include_router(artifacts_router)
 app.include_router(attention_router)
 app.include_router(temp_rules_router)

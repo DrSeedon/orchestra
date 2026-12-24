@@ -833,7 +833,9 @@ class SessionManager:
                              model_reason: str = "", standalone: bool = False,
                              effort_override: str | None = None,
                              persistent_deadline_seconds: int | None = None,
-                             *, claude_profile_surface: str | None = None) -> AgentSession:
+                             *, claude_profile_surface: str | None = None,
+                             accept_criterion: str = "", accept_command: str = "",
+                             accept_env: str = "", acceptance_actor: dict | None = None) -> AgentSession:
         normalized_scope = scope.rstrip("/")
         key = (normalized_scope, name)
         lock = self._spawn_locks.setdefault(key, asyncio.Lock())
@@ -867,6 +869,8 @@ class SessionManager:
                 auto_task_title=auto_task_title,
                 auto_task_priority=auto_task_priority,
                 auto_task_acceptance_command=auto_task_acceptance_command,
+                accept_criterion=accept_criterion, accept_command=accept_command,
+                accept_env=accept_env, acceptance_actor=acceptance_actor,
                 model_policy_override_reason=model_policy_override_reason,
                 model_reason=model_reason,
                 claude_profile_surface=claude_profile_surface,
@@ -898,7 +902,9 @@ class SessionManager:
                              standalone: bool = False,
                              effort_override: str | None = None,
                              persistent_deadline_seconds: int | None = None,
-                             *, claude_profile_surface: str | None = None) -> AgentSession:
+                             *, claude_profile_surface: str | None = None,
+                             accept_criterion: str = "", accept_command: str = "",
+                             accept_env: str = "", acceptance_actor: dict | None = None) -> AgentSession:
         scope = scope.rstrip("/")
         cwd = cwd.rstrip("/")
         if (task_id or "").strip() and (auto_task_title or "").strip():
@@ -1038,8 +1044,16 @@ class SessionManager:
         elif persistent_deadline_seconds is not None:
             raise PersistentModeError("persistent_deadline_seconds requires persistent effort")
 
+        from app import goal_writer
+
         task_identity = None
-        command = auto_task_acceptance_command
+        goal_requested = bool(accept_criterion or accept_command or accept_env)
+        requested_branch = base_branch.strip()
+        command = goal_writer.command_alias(auto_task_acceptance_command, accept_command)
+        if goal_requested:
+            goal_writer.require_enabled()
+            if task_id or not use_worktree or not repo_path:
+                raise ValueError("a goal requires a new worktree task")
         if task_id:
             from app.tm import resolve_scoped_task_identity
             try:
@@ -1055,6 +1069,8 @@ class SessionManager:
             (bool(auto_title) or (planned_initial_turn and not is_orch))
             and not task_id
         )
+        if goal_requested and not should_allocate_task:
+            raise ValueError("a goal requires automatic task allocation")
         if persistent:
             from app.acceptance import parse_acceptance_command
             from app.quota_gate import require_persistent_capacity
@@ -1118,6 +1134,12 @@ class SessionManager:
                 create_kwargs["priority"] = auto_task_priority
             if (auto_task_acceptance_command or "").strip():
                 create_kwargs["acceptance_command"] = auto_task_acceptance_command.strip()
+            if goal_requested:
+                create_kwargs.update(
+                    accept_criterion=accept_criterion, accept_command=accept_command,
+                    accept_env=accept_env, acceptance_actor=acceptance_actor,
+                    goal_source=goal_writer.Source(repo_path, f"refs/heads/{base_branch}", requested_branch),
+                )
             if task_request_key:
                 create_kwargs["request_key"] = task_request_key
             created = await asyncio.to_thread(

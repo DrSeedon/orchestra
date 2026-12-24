@@ -8,10 +8,12 @@ import json
 import re
 import sqlite3
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
+from app import goal_writer
 from app.acceptance import PYTEST_CONFIG_NAMES
 from app.db import _conn, task_run_receipt_finish, task_run_receipt_open
 from app.project_catalog import CatalogError, catalog, own_catalog
@@ -381,6 +383,11 @@ def create_task_for_scope(
     *,
     priority: int = 2,
     acceptance_command: str = "",
+    accept_criterion: str = "",
+    accept_command: str = "",
+    accept_env: str = "",
+    acceptance_actor: dict | None = None,
+    goal_source: goal_writer.Source | None = None,
     request_key: str = "",
 ) -> dict:
     """Create through the Git owner using the scope's registered project."""
@@ -395,6 +402,8 @@ def create_task_for_scope(
         status="new",
         priority=priority,
         acceptance_command=acceptance_command,
+        accept_criterion=accept_criterion, accept_command=accept_command, accept_env=accept_env,
+        acceptance_actor=acceptance_actor, goal_source=goal_source,
         request_key=request_key,
     )
     return created
@@ -431,6 +440,7 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
                 acceptance_manifest: list[str] | None = None,
                 acceptance_required: bool | None = None,
                 acceptance_actor: dict | None = None,
+                accept_criterion: str = "", accept_command: str = "", accept_env: str = "",
                 tags: list[str] | None = None,
                 catalog_scope: str = "") -> dict:
     task = get_task_by_id(conn, task_id)
@@ -468,8 +478,12 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
         params.append(priority)
         changed.append("priority")
 
+    goal_requested = bool(accept_criterion or accept_command or accept_env)
+    if accept_command:
+        acceptance_command = goal_writer.command_alias(acceptance_command or "", accept_command)
     acceptance_touched = (
-        acceptance_manifest is not None
+        goal_requested
+        or acceptance_manifest is not None
         or acceptance_required is not None
         or acceptance_command is not None
     )
@@ -477,14 +491,16 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
         parse_acceptance_oracle(task.get("acceptance_oracle_json"))
         if acceptance_touched else {}
     )
-    if current_oracle.get("version") == 2:
-        raise ValueError("acceptance v2 is read-only")
+    goal_update = goal_requested or current_oracle.get("version") == 2
+    if goal_update:
+        goal_writer.require_enabled()
     authoritative_oracle = bool(
         current_oracle.get("version") == 1
         and int(current_oracle.get("revision") or 0) > 0
     )
     oracle_update = (
-        acceptance_manifest is not None
+        goal_update
+        or acceptance_manifest is not None
         or acceptance_required is not None
         or (acceptance_command is not None and authoritative_oracle)
     )
@@ -523,6 +539,35 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
             "required": required,
             "manifest_paths": manifest,
         }
+        if goal_update:
+            if accept_criterion and not accept_criterion.strip():
+                raise ValueError("an acceptance criterion cannot be blank")
+            if acceptance_command is not None and not command:
+                raise ValueError("cannot clear an acceptance v2 command")
+            if current_oracle.get("version") == 2 and current_oracle.get("env") != "default":
+                raise ValueError("unsupported acceptance profile")
+            project = resolve_project_id(conn, task["project_id"])
+            bound_repo = None
+            if task.get("worker_session_id"):
+                row = conn.execute(
+                    "SELECT spawn_repo_path FROM sessions WHERE id=? AND scope=?",
+                    (task["worker_session_id"], actor["scope"]),
+                ).fetchone()
+                if row and row[0]:
+                    bound_repo = goal_writer.Source(row[0])
+            source = _goal_source(project, actor, bound_repo)
+            if current_oracle.get("version") == 2:
+                if not current_oracle.get("base_sha"):
+                    raise ValueError("missing acceptance base")
+                source = goal_writer.Source(source.repo, current_oracle["base_sha"])
+            previous_contract.update(
+                version=current_oracle.get("version"), criterion=current_oracle.get("criterion"),
+                env=current_oracle.get("env"),
+            )
+            next_contract.update(
+                version=2, criterion=(accept_criterion or current_oracle.get("criterion") or "").strip(),
+                env=accept_env or current_oracle.get("env") or "default",
+            )
         if next_contract != previous_contract:
             oracle_json = _acceptance_oracle_json(
                 required=required,
@@ -530,6 +575,17 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
                 revision=previous_revision + 1,
                 actor=actor,
             )
+            if goal_update:
+                revised = {**json.loads(oracle_json), **next_contract}
+                if (previous_contract["version"] == 2 and command == previous_contract["command"]
+                        and manifest == previous_contract["manifest_paths"]):
+                    # A criterion edit preserves the original evidence even if the
+                    # checkout has moved or the assignment has ended.
+                    revised = {**current_oracle, **revised}
+                else:
+                    revised = goal_writer.resolve(revised, source)
+                revised.pop("command")
+                oracle_json = json.dumps(revised, sort_keys=True, separators=(",", ":"))
             updates.extend(("acceptance_command = ?", "acceptance_oracle_json = ?"))
             params.extend((command, oracle_json))
             changed.append("acceptance_oracle")
@@ -1439,33 +1495,56 @@ def list_tasks(conn: sqlite3.Connection, project_id: str = "",
 
 # --- High-level API for routes/MCP ---
 
+def _goal_source(project: dict, actor: dict, source: goal_writer.Source | None) -> goal_writer.Source:
+    scope = project.get("scope") if project else None
+    if not scope or scope.rstrip("/") != actor["scope"].rstrip("/"):
+        raise ValueError("acceptance is limited to the caller's project")
+    if not source:
+        return goal_writer.Source(scope)
+    try:
+        relative = Path(source.repo).resolve().relative_to(Path(scope).resolve())
+    except ValueError as exc:
+        raise ValueError("acceptance repository is outside the caller's project") from exc
+    return replace(source, requested_repo=str(relative))
+
+
 def api_create_task(project_id: str, title: str, price: int = 0,
                     description: str = '', assignee: str = '', status: str = 'new',
                     scope: str = '', priority: int = 2, acceptance_command: str = '',
                     acceptance_manifest: list[str] | None = None,
                     acceptance_required: bool = False, acceptance_actor: dict | None = None,
-                    request_key: str = '') -> dict:
+                    request_key: str = '', *, accept_criterion: str = '', accept_command: str = '',
+                    accept_env: str = '', goal_source: goal_writer.Source | None = None) -> dict:
     from app.acceptance import parse_acceptance_command
     request_key = normalize_task_create_request_key(request_key)
     if status not in VALID_STATUSES:
         raise ValueError(f'Invalid status: {status}')
-    command = (acceptance_command or '').strip()
+    goal_requested = bool(accept_criterion or accept_command or accept_env)
+    if goal_requested:
+        goal_writer.require_enabled()
+    command = goal_writer.command_alias(acceptance_command or '', accept_command)
     parse_acceptance_command(command)
     manifest = _normalize_acceptance_manifest(acceptance_manifest)
     acceptance = {'command': command, 'manifest_paths': manifest, 'required': acceptance_required}
-    if acceptance_required or manifest:
-        if not command:
+    if acceptance_required or manifest or goal_requested:
+        if not command and (acceptance_required or manifest):
             raise ValueError('required acceptance oracle has no command')
         acceptance.update(json.loads(_acceptance_oracle_json(
             required=acceptance_required, manifest=manifest, revision=1,
             actor=_normalize_acceptance_actor(acceptance_actor))))
+    if goal_requested:
+        acceptance.update(version=2, criterion=accept_criterion.strip(), env=accept_env or 'default')
     runtime = active_runtime()
     with runtime.operation():
         resolved = _resolve_task_create_project(project_id, scope)
         with _conn() as conn:
             project = resolve_project_id(conn, resolved)
+        if goal_requested:
+            source = _goal_source(project, acceptance['updated_by'], goal_source)
+            goal_source = replace(source, requested_env=accept_env)
         try:
             task = runtime.create(project, title, request_key=request_key, description=description,
+                goal_source=goal_source,
                 status=status, assignee=assignee, priority=priority, price_rub=price, acceptance=acceptance)
         except TaskCreateConflict as error:
             raise TaskCreateRequestError('IDEMPOTENCY_FINGERPRINT_MISMATCH', request_key, str(error)) from error
@@ -1487,7 +1566,8 @@ def api_update_task(par: str, title: str | None = None,
                     acceptance_required: bool | None = None,
                     acceptance_actor: dict | None = None,
                     tags: list[str] | None = None,
-                    catalog_scope: str = "") -> dict:
+                    catalog_scope: str = "", *, accept_criterion: str = "",
+                    accept_command: str = "", accept_env: str = "") -> dict:
     with active_runtime().operation():
         task_id = None
         with _conn() as conn:
@@ -1508,6 +1588,7 @@ def api_update_task(par: str, title: str | None = None,
                     acceptance_manifest=acceptance_manifest,
                     acceptance_required=acceptance_required,
                     acceptance_actor=acceptance_actor,
+                    accept_criterion=accept_criterion, accept_command=accept_command, accept_env=accept_env,
                     tags=tags,
                     catalog_scope=catalog_scope,
                 )

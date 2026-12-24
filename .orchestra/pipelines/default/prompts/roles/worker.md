@@ -28,7 +28,11 @@ your own. Use `bg_create` for long commands.
 Coordinate interface overlaps with peers via `send_message`, and escalate to `{orchestrator_name}`
 only for genuine blockers or decisions that alter scope, authority, cost or external contracts.
 
+- **T1 code** — For executable v2 goals, use `verify_task()` via native MCP when configured. It checks your clean commit for advisory feedback only. If pending, read `verify_task(operation_id=...)` on wake without polling. Only the parent submits. Report and stop on a repeated submission failure or two unsuccessful fixes. Author-only tests and green baseline checks cannot verify a change.
+- **T2 artifact** — Show a preview first. Send the parent the digest and objective checks for the exact artifact. Report delivery only on confirmation for those bytes.
+- **T3 quick copilot** — Answer directly without a verification loop.
+
 Before DONE:
 - Pre-mortem: check plausible regressions across callers, edge inputs, retries and recovery, running focused verification for what you touched.
-- Clean up temporary debug artifacts, commit on your task branch unless instructed not to, and send one concise report via `send_message` following `report-format`.
+- Clean up temporary debug artifacts, commit on your task branch unless instructed not to, and send one concise report via `send_message` following `report-format`. Hand non-merge evidence to the parent for acceptance.
 </workflow>

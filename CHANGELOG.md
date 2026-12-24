@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Added** Opt-in version 2 task goals with advisory checks for workers and
+  verification by the parent. Writing new goals is disabled by default.
+
 - **Added** Internal checks compare candidate and baseline test results and
   track separate budgets for advisory checks and verification submissions.
 

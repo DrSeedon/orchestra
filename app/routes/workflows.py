@@ -269,7 +269,7 @@ async def spawn(req, request, create):
             if (not child or child.is_orchestrator or req.is_orchestrator or req.standalone
                     or (req.role not in role.can_spawn and "*" not in role.can_spawn)
                     or req.pipeline or req.profile or req.mcp_servers or req.tg_topic or req.kesha_worker
-                    or req.auto_task_acceptance_command or req.model_policy_override_reason
+                    or req.auto_task_acceptance_command or req.goal_fields() or req.model_policy_override_reason
                     or req.scope != run["scope"] or req.parent_name != run["parent_name"]
                     or not req.initial_delivery_id or not req.initial_task_title or not req.use_worktree
                     or "model" not in req.model_fields_set):

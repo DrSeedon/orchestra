@@ -33,7 +33,16 @@ async def tm_projects(scope: str = ""):
     }
 
 
-class TmTaskCreate(BaseModel):
+class GoalFields(BaseModel):
+    accept_criterion: str = ""
+    accept_command: str = ""
+    accept_env: str = ""
+
+    def goal_fields(self) -> dict:
+        return {key: getattr(self, key) for key in GoalFields.model_fields if getattr(self, key)}
+
+
+class TmTaskCreate(GoalFields):
     title: str
     project: str = ""
     price: int = 0
@@ -47,7 +56,7 @@ class TmTaskCreate(BaseModel):
     acceptance_required: bool = False
 
 
-class TmTaskUpdate(BaseModel):
+class TmTaskUpdate(GoalFields):
     title: str | None = None
     description: str | None = None
     price: int | None = None
@@ -170,7 +179,8 @@ async def tm_create_task(req: TmTaskCreate, request: Request):
     command = (req.acceptance_command or "").strip()
     caller_scope = ""
     actor = None
-    oracle_requested = bool(req.acceptance_required or req.acceptance_manifest)
+    goal = req.goal_fields()
+    oracle_requested = bool(req.acceptance_required or req.acceptance_manifest or goal)
     if command or oracle_requested:
         from app.mcp_proof import caller_may_use_orchestrator_privilege
 
@@ -200,7 +210,7 @@ async def tm_create_task(req: TmTaskCreate, request: Request):
         def _do():
             project = req.project
             scope = req.scope
-            if command and caller_scope:
+            if (command or goal) and caller_scope:
                 resolved_project = _resolve_task_project_id("", caller_scope)
                 if project and _resolve_task_project_id(project, "") != resolved_project:
                     raise ValueError(
@@ -220,6 +230,7 @@ async def tm_create_task(req: TmTaskCreate, request: Request):
                 acceptance_required=req.acceptance_required,
                 acceptance_actor=actor,
                 request_key=request_key,
+                **goal,
             )
         return await asyncio.to_thread(_do)
     except _tm.TaskCreateRequestError as e:
@@ -318,7 +329,8 @@ async def tm_update_task(
     try:
         caller_scope = ""
         requested_command = (req.acceptance_command or "").strip()
-        if (req.clear_acceptance_command or req.clear_acceptance_oracle) and requested_command:
+        goal = req.goal_fields()
+        if (req.clear_acceptance_command or req.clear_acceptance_oracle) and (requested_command or goal):
             raise ValueError(
                 "acceptance_command and clear_acceptance_command are mutually exclusive"
             )
@@ -328,7 +340,7 @@ async def tm_update_task(
         )
         manifest_update = [] if req.clear_acceptance_oracle else req.acceptance_manifest
         required_update = False if req.clear_acceptance_oracle else req.acceptance_required
-        oracle_update = manifest_update is not None or required_update is not None
+        oracle_update = manifest_update is not None or required_update is not None or bool(goal)
         actor = None
         if command_update is not None or oracle_update:
             from app.mcp_proof import caller_may_use_orchestrator_privilege
@@ -372,6 +384,7 @@ async def tm_update_task(
                 acceptance_actor=actor,
                 tags=req.tags,
                 catalog_scope=scope,
+                **goal,
             )
         return await asyncio.to_thread(_do)
     except (ValueError, RuntimeError) as e:

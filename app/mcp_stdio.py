@@ -388,7 +388,7 @@ class OrchestraMCP(FastMCP):
                 continue
             if tool.name in descriptions:
                 tool = tool.model_copy(update={"description": descriptions[tool.name]})
-            if tool.name in _TIMER_TOOLS or tool.name == "spawn_worker":
+            if tool.name in _TIMER_TOOLS or tool.name in {"spawn_worker", "task_create", "task_update"}:
                 # Omit generated labels in the 16 KB compact catalog. Keep
                 # every argument, type, default and validation constraint.
                 tool = tool.model_copy(deep=True)
@@ -1787,7 +1787,9 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        auto_task_priority: int = 2,
                        auto_task_acceptance_command: str = "",
                        effort: Literal["max", "xhigh", "persistent"] | None = None,
-                       persistent_deadline_seconds: int | None = None) -> str:
+                       persistent_deadline_seconds: int | None = None,
+                       accept_criterion: str = "", accept_command: str = "",
+                       accept_env: str = "") -> str:
     """Spawn an isolated git worktree worker. Follow model-routing, with no paid fallback.
     Bind an existing task_id OR create auto_task_title (priority 0-3, orchestrator-only
     auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
@@ -1870,6 +1872,10 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         body["auto_task_priority"] = auto_task_priority
     elif auto_task_priority != 2 and not task_id:
         body["auto_task_priority"] = auto_task_priority
+    goal = _goal_fields(accept_criterion, accept_command, accept_env, auto_task_acceptance_command)
+    if goal and task_id:
+        raise ApiToolError(code="invalid_argument", message="use task_update for an existing goal")
+    body.update(goal)
     if not task_id:
         auto_cmd = _acceptance_command_from_caller(auto_task_acceptance_command)
         if auto_cmd:
@@ -2343,6 +2349,15 @@ async def cancel_message_delivery(delivery_id: str) -> dict[str, Any]:
 
 
 _ORCH_ROLES = frozenset({"orchestrator", "sub-orchestrator"})
+
+
+def _goal_fields(criterion: str, command: str, env: str, legacy: str) -> dict:
+    fields = {"accept_criterion": criterion, "accept_command": command, "accept_env": env}
+    if any(fields.values()) and ROLE not in _ORCH_ROLES:
+        raise ApiToolError(code="forbidden", status=403, message="acceptance is orchestrator-only")
+    if command and legacy and command.strip() != legacy.strip():
+        raise ApiToolError(code="invalid_argument", message="conflicting acceptance commands")
+    return {key: value for key, value in fields.items() if value}
 
 
 def _acceptance_command_from_caller(requested: str) -> str:
@@ -3970,6 +3985,24 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
 
 
 @mcp.tool()
+async def verify_task(worker: str = "", operation_id: str = "", submit: bool = False) -> str:
+    """Check your current clean commit, or a direct child's commit as its orchestrator.
+
+    Default checks are advisory. Only the parent can submit a candidate for gate
+    evidence. The server selects the assignment and command. A pending operation
+    wakes you on completion. Read it with operation_id alone. Do not poll.
+    """
+    if operation_id:
+        if worker or submit or not re.fullmatch("[a-f0-9]{32}", operation_id):
+            raise ToolError("Read verification with a valid operation_id alone.")
+        result = await _api("GET", f"/api/task-verifications/{operation_id}")
+    else:
+        result = await _api("POST", "/api/task-verifications",
+                            json={"worker": worker, "submit": submit})
+    return json.dumps(result, sort_keys=True)
+
+
+@mcp.tool()
 async def acquire_test_lock(reason: str = "") -> str:
     """Занять эксклюзивный лок проекта на полный прогон тестов (весь сьют).
     Нужен только для полного прогона и только после согласия PM; узкие тесты этапа идут без лока.
@@ -4106,7 +4139,8 @@ async def task_create(title: str, project: str = "", price: int = 0,
                       acceptance_command: str = "",
                       acceptance_manifest: list[str] | None = None,
                       acceptance_required: bool = False,
-                      request_key: str = "") -> str:
+                      request_key: str = "", accept_criterion: str = "",
+                      accept_command: str = "", accept_env: str = "") -> str:
     """Create a new task. Returns task number and details.
     project: registered project scope or id; omitted uses the caller's mapped scope.
     price in exact currency units (e.g. 20000 = 20 000). 0 is valid (no price).
@@ -4125,6 +4159,7 @@ async def task_create(title: str, project: str = "", price: int = 0,
         "scope": SCOPE, "priority": priority,
         "acceptance_command": command,
     }
+    payload.update(_goal_fields(accept_criterion, accept_command, accept_env, acceptance_command))
     if ROLE in _ORCH_ROLES and (acceptance_manifest or acceptance_required):
         payload["acceptance_manifest"] = list(acceptance_manifest or [])
         payload["acceptance_required"] = bool(acceptance_required)
@@ -4177,7 +4212,8 @@ async def task_update(par: str, title: str = "", description: str = "",
                       acceptance_required: bool | None = None,
                       clear_acceptance_command: bool = False,
                       clear_acceptance_oracle: bool = False,
-                      tags: list[str] | None = None) -> str:
+                      tags: list[str] | None = None, accept_criterion: str = "",
+                      accept_command: str = "", accept_env: str = "") -> str:
     """Update an existing task. Only provided fields are changed.
     par: '42' or 'PAR-42' (legacy). price in exact currency units (-1 = don't change, 0 = set to zero).
     Empty string = don't change for text fields. priority: 0-3 or -1=don't change.
@@ -4189,7 +4225,9 @@ async def task_update(par: str, title: str = "", description: str = "",
     none. An unknown tag, or a tag from another project's own catalog, is rejected.
     status: lifecycle statuses (in_progress/done) are platform-owned and rejected."""
     _reject_lifecycle_status(status, "task_update")
-    body: dict = {}
+    body = _goal_fields(accept_criterion, accept_command, accept_env, acceptance_command)
+    if body and (clear_acceptance_command or clear_acceptance_oracle):
+        raise ApiToolError(code="invalid_argument", message="cannot set and clear a goal together")
     if title:
         body["title"] = title
     if description:

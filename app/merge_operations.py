@@ -769,6 +769,9 @@ def _admission_evidence(
             "matched": None,
         },
     }
+    if oracle.get("source") == "goal_v2":
+        from app import goal_merge
+        evidence["oracle"].update(goal_merge.result(oracle), status=oracle_status)
     if admission.get("acceptance_decision"):
         evidence["acceptance_decision"] = dict(admission["acceptance_decision"])
     if "task_outcome" in admission:
@@ -857,6 +860,7 @@ def accept_operation_snapshot(
                 admission,
                 oracle_status=(
                     "pending" if admission.get("oracle", {}).get("required")
+                    or admission.get("oracle", {}).get("gate")
                     else "not_required"
                 ),
             )
@@ -1178,14 +1182,22 @@ def _prepare_admission_snapshot(
         path.startswith("app/") or path.startswith("tests/")
         for path in changed
     )
-    task_oracle = _merge_task_oracle(accepted["session_id"], accepted.get("task_id", ""), request)
+    try:
+        task_oracle = _merge_task_oracle(accepted["session_id"], accepted.get("task_id", ""), request)
+    except acceptance.AcceptanceCommandError as exc:
+        if exc.reason != "unsupported_oracle_version":
+            raise
+        from app import goal_merge
+        task_oracle = goal_merge.admit(accepted, review.get("task_run_id", ""))
     required = bool(task_oracle.get("required"))
     if nested_behavioral and not required:
         raise acceptance.AcceptanceCommandError(
             "oracle_missing",
             "nested behavioral merge requires an authoritative task oracle",
         )
-    if required:
+    if "goal" in task_oracle:
+        oracle = task_oracle["goal"]
+    elif required:
         oracle = acceptance.pin_task_oracle(
             task_id=str(task_oracle.get("task_id") or accepted.get("task_id") or ""),
             revision=int(task_oracle.get("revision") or 0),
@@ -1261,7 +1273,16 @@ def _verify_accepted_snapshot(record: dict[str, Any]) -> tuple[dict[str, Any] | 
         run = assignment(current["scope"], record["session_id"], str(current.get("task_id") or ""))
         if not run or run["receipt_id"] != decision.get("task_run_id") or run["status"] != "requested":
             mismatches.append("task_run")
-    if admission.get("contract") and not mismatches:
+    if (admission.get("oracle") or {}).get("source") == "goal_v2":
+        from app import goal_merge
+        try:
+            fresh = goal_merge.admit(current, (decision or {}).get("task_run_id", ""))
+            if (fresh["goal"] != admission["oracle"] or fresh["contract"] != admission.get("contract")
+                    or admission.get("task_outcome") not in {"continue", "complete"}):
+                mismatches.append("goal evidence")
+        except ValueError:
+            mismatches.append("invalid goal evidence")
+    elif admission.get("contract") and not mismatches:
         try:
             oracle = _merge_task_oracle(record["session_id"], record["accepted_task_id"], record["request"])
             if oracle.get("contract") != admission["contract"]:
@@ -2039,6 +2060,18 @@ async def _resume_finalization(record: dict[str, Any]) -> dict[str, Any]:
             or payload.get("outcome") != admission["task_outcome"]
         ):
             raise tm.MergeContractChanged("Merge journal does not match admission")
+        oracle = admission.get("oracle") or {}
+        if oracle.get("source") == "goal_v2":
+            from app import goal_merge
+            if payload.get("goal") != oracle:
+                raise tm.MergeContractChanged("Merge journal does not match submitted evidence")
+            result["acceptance"] = goal_merge.result(oracle)
+            if "admission" not in result:
+                result["admission"] = _admission_evidence(
+                    admission, oracle_status=result["acceptance"]["check_status"],
+                )
+            else:
+                result["admission"]["oracle"]["status"] = result["acceptance"]["check_status"]
         applied = await apply_merge_finalization(payload)
     except Exception as exc:
         detail = f"merge finalization replay failed: {err_text(exc)}"
@@ -2216,7 +2249,11 @@ async def _run_operation(operation_id: str) -> None:
                 target = dict(admission.get("target") or {})
                 oracle = dict(admission.get("oracle") or {})
             source = str(oracle.get("source") or "none")
-            if not legacy_unpinned and source == "task":
+            if source == "goal_v2":
+                from app import goal_merge
+                acceptance = goal_merge.result(oracle)
+                oracle_status = acceptance["check_status"]
+            elif not legacy_unpinned and source == "task":
                 acceptance = await asyncio.to_thread(
                     acceptance_module.evaluate_pinned_oracle,
                     oracle,
@@ -2367,6 +2404,7 @@ async def _run_operation(operation_id: str) -> None:
                                 "merge_schema_version": 2,
                                 "task_outcome": admission["task_outcome"],
                                 "contract": admission["contract"],
+                                **({"goal": oracle} if source == "goal_v2" else {}),
                             } if "task_outcome" in admission else {}),
                             "operation_id": operation_id,
                             "target": str(target.get("branch") or ""),
@@ -2944,6 +2982,9 @@ async def accept_merge_operation(
     review = dict(accepted.get("admission", {}).get("review") or {})
     from app.work_review import assignment
     task_run = assignment(request["scope"], str(accepted["session_id"]), str(accepted.get("task_id") or ""))
+    if task_run is None and accepted["admission"].get("oracle", {}).get("source") == "goal_v2":
+        error = _error("WORK_ASSIGNMENT_CHANGED", "Goal assignment lost", operation_id=canonical_id, status=409)
+        return _base_result(canonical_id, "FAILED", error=error), 409
     if task_run is not None:
         if not accepting_actor:
             return _base_result(canonical_id, "FAILED", error=_error("MERGE_ACCEPTOR_REQUIRED", "An authenticated acceptor is required (orchestrator, owner, or full-cycle parent into its own branch)", operation_id=canonical_id, status=403)), 403
