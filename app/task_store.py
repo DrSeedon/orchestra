@@ -299,6 +299,8 @@ class TaskStore:
             raise ValueError('unsupported task fields')
         body = {**copy.deepcopy(_DEFAULTS), **copy.deepcopy(fields), 'title': title}
         validate_acceptance(body['acceptance'])
+        if goal_source is not None and body['acceptance'].get('version') != 2:
+            raise ValueError('goal source requires acceptance v2')
         request_body = copy.deepcopy(body)
         request_body['acceptance'] = {k: body['acceptance'][k] for k in ('command', 'manifest_paths', 'required')}
         if body['acceptance'].get('version') == 2:
@@ -317,13 +319,17 @@ class TaskStore:
             records = self._records(project)
             existing = next((r for r in records if r['creation_key'] == request_key), None)
             if existing:
+                # Only a deliberate clear may replay a v2 creation key on
+                # a v1 record. Keep refusing silent downgrades.
+                current = existing['acceptance']
+                cleared = (current.get('version') == 1 and not current['command']
+                           and isinstance(current.get('updated_by'), dict)
+                           and current['updated_by'].get('action') == 'clear')
                 if (existing['creation_fingerprint'] != fingerprint
-                        or (goal_source is not None and existing['acceptance'].get('version') != 2)):
+                        or (goal_source is not None and current.get('version') != 2 and not cleared)):
                     raise TaskCreateConflict('creation key belongs to another task payload')
                 return _view(existing)
             if goal_source is not None:
-                if body['acceptance'].get('version') != 2:
-                    raise ValueError('goal source requires acceptance v2')
                 body['acceptance'] = goal_writer.resolve(body['acceptance'], goal_source)
             goal_writer.check_acceptance_write(None, body['acceptance'])
             number = max((r['number'] for r in records if r['origin'] == self.origin), default=0) + 1
@@ -341,7 +347,8 @@ class TaskStore:
             self._commit_files({self._path(record): _bytes(record)}, f'Create task {TaskRef(self.origin, number).display}')
             return _view(record)
 
-    def update(self, project: str, ref: str, *, expected_revision: str, **fields: Any) -> dict:
+    def update(self, project: str, ref: str, *, expected_revision: str,
+               goal_edit: goal_writer.Edit | None = None, **fields: Any) -> dict:
         if set(fields) - _MUTABLE:
             raise ValueError('task identity and creation metadata are immutable')
         with self._lock():
@@ -351,7 +358,7 @@ class TaskStore:
                 raise TaskConflict('task changed since it was read')
             if 'acceptance' in fields:
                 validate_acceptance(fields['acceptance'])
-                goal_writer.check_acceptance_write(old['acceptance'], fields['acceptance'])
+                goal_writer.check_acceptance_write(old['acceptance'], fields['acceptance'], goal_edit)
             if all(old[k] == v for k, v in fields.items()):
                 return _view(old)
             record = {**old, **copy.deepcopy(fields), 'updated_at': datetime.now(timezone.utc).isoformat()}

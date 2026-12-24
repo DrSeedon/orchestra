@@ -430,6 +430,55 @@ def discard_unbound_task(task_id: int) -> bool:
     return bool(api_update_task_if_current(identity, status="cancelled").get("ok"))
 
 
+def _goal_binding(conn, task: dict, actor: dict) -> goal_writer.Binding | None:
+    """Resolve the same live parent, task and run used for verification."""
+    project = resolve_project_id(conn, task["project_id"])
+    scope = _goal_source(project, actor, None).repo
+    worker = task.get("worker_session_id")
+    if _live_bindings(conn, scope, public_task_ref(task), worker or ""):
+        raise ValueError("ambiguous goal assignment")
+    if not worker:
+        return None
+
+    from app.task_verification import _assignment
+
+    row = conn.execute(
+        "SELECT name, spawn_repo_path, base_branch FROM sessions WHERE id=? AND scope=?",
+        (worker, actor["scope"]),
+    ).fetchone()
+    if not row:
+        raise ValueError("missing goal assignment")
+    subject = _assignment(conn, actor["session_id"], worker=row["name"], submit=True)
+    if (subject.worker["id"] != worker or subject.task["id"] != task["id"]
+            or subject.run["task_source"] != "canonical"
+            or subject.actor["role"] != actor["role"] or subject.actor["name"] != actor["name"]):
+        raise ValueError("goal assignment changed")
+    repo = _goal_source(project, actor, goal_writer.Source(row["spawn_repo_path"] or scope)).repo
+    return goal_writer.Binding(repo, subject.worker["spawn_git_common_dir"] or str(Path(repo) / ".git"),
+                               subject.worker["worktree_path"], subject.worker["branch"], row["base_branch"])
+
+
+def _goal_edit(conn, task, actor, action, expected_revision, rebase_base):
+    goal_writer.require_enabled()
+    if not expected_revision or task["task_revision"] != expected_revision:
+        raise ValueError("expected_revision must match the current task revision")
+    actor = _normalize_acceptance_actor(actor)
+    binding = _goal_binding(conn, task, actor)
+    if not binding:
+        # With no assigned worker there is no trusted rebase target. Only
+        # the live author can withdraw their own unassigned declaration.
+        oracle = parse_acceptance_oracle(task["acceptance_oracle_json"])
+        if (action != "clear" or task["status"] not in {"new", "backlog"}
+                or oracle.get("updated_by", {}).get("session_id") != actor["session_id"]
+                or not conn.execute(
+                    "SELECT 1 FROM sessions WHERE id=? AND scope=? AND role=? AND name=? "
+                    "AND is_orchestrator=1 AND status!='archived'",
+                    (actor["session_id"], actor["scope"], actor["role"], actor["name"]),
+                ).fetchone()):
+            raise ValueError("a current parent assignment is required")
+    return goal_writer.Edit(action, actor, _now(), binding, rebase_base)
+
+
 def update_task(conn: sqlite3.Connection, task_id: int, *,
                 title: str | None = None, description: str | None = None,
                 price_rub: int | None = None, status: str | None = None,
@@ -441,6 +490,7 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
                 acceptance_required: bool | None = None,
                 acceptance_actor: dict | None = None,
                 accept_criterion: str = "", accept_command: str = "", accept_env: str = "",
+                goal_edit: goal_writer.Edit | None = None,
                 tags: list[str] | None = None,
                 catalog_scope: str = "") -> dict:
     task = get_task_by_id(conn, task_id)
@@ -504,7 +554,15 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
         or acceptance_required is not None
         or (acceptance_command is not None and authoritative_oracle)
     )
-    if oracle_update:
+    if goal_edit:
+        if acceptance_touched:
+            raise ValueError("an explicit acceptance action cannot include other acceptance fields")
+        previous = parse_acceptance_oracle(task["acceptance_oracle_json"])
+        revised = goal_edit.apply(dict(previous, command=task["acceptance_command"]))
+        updates.extend(("acceptance_command = ?", "acceptance_oracle_json = ?"))
+        params.extend((revised.pop("command"), json.dumps(revised, sort_keys=True, separators=(",", ":"))))
+        changed.append("acceptance_oracle")
+    elif oracle_update:
         command = (
             acceptance_command.strip()
             if acceptance_command is not None
@@ -546,20 +604,14 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
                 raise ValueError("cannot clear an acceptance v2 command")
             if current_oracle.get("version") == 2 and current_oracle.get("env") != "default":
                 raise ValueError("unsupported acceptance profile")
-            project = resolve_project_id(conn, task["project_id"])
-            bound_repo = None
-            if task.get("worker_session_id"):
-                row = conn.execute(
-                    "SELECT spawn_repo_path FROM sessions WHERE id=? AND scope=?",
-                    (task["worker_session_id"], actor["scope"]),
-                ).fetchone()
-                if row and row[0]:
-                    bound_repo = goal_writer.Source(row[0])
-            source = _goal_source(project, actor, bound_repo)
+            binding = _goal_binding(conn, task, actor)
+            source = goal_writer.Source(binding.repo if binding else actor["scope"])
             if current_oracle.get("version") == 2:
                 if not current_oracle.get("base_sha"):
                     raise ValueError("missing acceptance base")
                 source = goal_writer.Source(source.repo, current_oracle["base_sha"])
+            elif binding:
+                source = binding.pin()
             previous_contract.update(
                 version=current_oracle.get("version"), criterion=current_oracle.get("criterion"),
                 env=current_oracle.get("env"),
@@ -1654,7 +1706,8 @@ def api_update_task(par: str, title: str | None = None,
                     acceptance_actor: dict | None = None,
                     tags: list[str] | None = None,
                     catalog_scope: str = "", *, accept_criterion: str = "",
-                    accept_command: str = "", accept_env: str = "") -> dict:
+                    accept_command: str = "", accept_env: str = "",
+                    accept_action: str = "", expected_revision: str = "", rebase_base: str = "") -> dict:
     with active_runtime().operation():
         task_id = None
         with _conn() as conn:
@@ -1665,6 +1718,13 @@ def api_update_task(par: str, title: str | None = None,
                     raise ValueError(f"{par} not found")
                 task_id = task["id"]
 
+                edit = None
+                if accept_action or expected_revision or rebase_base:
+                    if accept_action not in {"clear", "rebase_base"} or any(
+                        value is not None for value in (title, description, price, status, assignee, priority, tags)
+                    ):
+                        raise ValueError("use a standalone clear or rebase_base acceptance action")
+                    edit = _goal_edit(conn, task, acceptance_actor, accept_action, expected_revision, rebase_base)
                 price_rub = price if price is not None else None
                 result = update_task(
                     conn, task_id,
@@ -1676,6 +1736,7 @@ def api_update_task(par: str, title: str | None = None,
                     acceptance_required=acceptance_required,
                     acceptance_actor=acceptance_actor,
                     accept_criterion=accept_criterion, accept_command=accept_command, accept_env=accept_env,
+                    goal_edit=edit,
                     tags=tags,
                     catalog_scope=catalog_scope,
                 )
@@ -1688,7 +1749,7 @@ def api_update_task(par: str, title: str | None = None,
                         failure_code="task_cancelled",
                     )
 
-                active_runtime().publish(conn, task_id)
+                active_runtime().publish(conn, task_id, goal_edit=edit)
                 updated = get_task_by_id(conn, task_id)
                 current_tags = task_tags(updated)
                 task_ref = format_task_ref(conn, updated)

@@ -57,6 +57,9 @@ class TmTaskCreate(GoalFields):
 
 
 class TmTaskUpdate(GoalFields):
+    accept_action: str = ""
+    expected_revision: str = ""
+    rebase_base: str = ""
     title: str | None = None
     description: str | None = None
     price: int | None = None
@@ -332,6 +335,9 @@ async def tm_update_task(
         caller_scope = ""
         requested_command = (req.acceptance_command or "").strip()
         goal = req.goal_fields()
+        if req.accept_action or req.expected_revision or req.rebase_base:
+            goal.update(accept_action=req.accept_action, expected_revision=req.expected_revision,
+                        rebase_base=req.rebase_base)
         if (req.clear_acceptance_command or req.clear_acceptance_oracle) and (requested_command or goal):
             raise ValueError(
                 "acceptance_command and clear_acceptance_command are mutually exclusive"
@@ -345,14 +351,15 @@ async def tm_update_task(
         oracle_update = manifest_update is not None or required_update is not None or bool(goal)
         actor = None
         if command_update is not None or oracle_update:
-            from app.mcp_proof import caller_may_use_orchestrator_privilege
+            from app.mcp_proof import PROOF_HEADER, caller_may_use_orchestrator_privilege, check_mcp_proof
 
-            if not caller_may_use_orchestrator_privilege(request):
+            session_id = request.headers.get("x-orchestra-session-id", "").strip()
+            if (not caller_may_use_orchestrator_privilege(request)
+                    or (req.accept_action and not check_mcp_proof(session_id, request.headers.get(PROOF_HEADER, "")))):
                 return JSONResponse(
                     {"error": "acceptance_command is orchestrator-only"},
                     status_code=403,
                 )
-            session_id = request.headers.get("x-orchestra-session-id", "").strip()
             if oracle_update:
                 try:
                     actor, caller_scope = _acceptance_actor(request)

@@ -13,7 +13,8 @@ _LOOKUP_FAILURES = (RuntimeError, sqlite3.Error, OSError, subprocess.SubprocessE
 
 def _snapshot(session_id: str, scope: str, task_id: str, worker_head: str, task_run_id: str) -> dict:
     """Read under the canonical task lock, then a short SQLite read transaction."""
-    goal_writer.require_enabled()
+    if not goal_writer.execution_enabled():
+        raise ValueError("acceptance v2 execution is disabled")
     with db._conn() as conn:
         conn.execute("BEGIN")
         subject = task_verification._assignment(conn, session_id)
@@ -82,11 +83,19 @@ def check_reserved(payload: dict) -> None:
     try:
         current = _snapshot(payload["session_id"], payload["scope"], oracle["task_id"],
                             payload["worker_head"], oracle["task_run_id"])
-        if current["goal"] == oracle and current["contract"] == payload["contract"]:
-            return
+        matches = current["goal"] == oracle and current["contract"] == payload["contract"]
     except (ValueError, *_LOOKUP_FAILURES):
-        pass
-    raise tm.MergeContractChanged("Goal evidence changed. Re-verify the current assignment.")
+        matches = False
+    if not matches:
+        raise tm.MergeContractChanged("Goal evidence changed. Re-verify the current assignment.")
+
+    # A clean worker HEAD can still merge into a different tree on a diverged target.
+    gate = oracle.get("gate")
+    if gate is not None and gate["tree_id"] != payload.get("expected_tree"):
+        raise tm.MergeContractChanged(
+            "The merge tree differs from the verified tree. Refresh the worker branch "
+            "with the current target and have the parent submit a new verification before retrying."
+        )
 
 
 def result(oracle: dict) -> dict:
@@ -97,7 +106,7 @@ def result(oracle: dict) -> dict:
                 "independent": False}
     label = "passed"
     if not gate["independent"]:
-        label = "author_tested" if gate["provenance"] == "author_tested" else "invariant"
+        label = "author_tested" if gate["provenance"] == "author_tested" else gate["evidence"]
     return {"status": "passed", "check_status": label, "reason": gate["evidence"],
             "receipt_id": gate["receipt_id"], "provenance": gate["provenance"],
             "independent": gate["independent"]}

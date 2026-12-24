@@ -596,6 +596,7 @@ _VERIFICATION_COLUMNS = {
     "contract_revision": "INTEGER NOT NULL DEFAULT 0",
     "contract_digest": "TEXT NOT NULL DEFAULT ''",
     "candidate_digest": "TEXT NOT NULL DEFAULT ''",
+    "verification_retry_of": "TEXT NOT NULL DEFAULT ''",
 }
 
 
@@ -2977,6 +2978,7 @@ def review_receipt_reserve(receipt: dict, *, connection: sqlite3.Connection | No
         from app.work_review import reserve_budget, reserve_verification
         fields = _REVIEW_RECEIPT_COLUMNS
         if values.get("verification_kind"):
+            values.setdefault("verification_retry_of", "")
             replay = reserve_verification(c, values)
             if replay is not None:
                 return {**replay, "replayed": True}
@@ -3002,7 +3004,8 @@ def review_receipt_reserve(receipt: dict, *, connection: sqlite3.Connection | No
     return {**saved, "replayed": False} if values.get("verification_kind") else dict(saved)
 
 
-def review_receipt_finish(receipt_id: str, updates: dict, *, connection: sqlite3.Connection | None = None) -> bool:
+def review_receipt_finish(receipt_id: str, updates: dict, *, connection: sqlite3.Connection | None = None,
+                          verified_task_revision: str | None = None) -> bool:
     """Record terminal execution facts without allowing start provenance to drift."""
     allowed = {
         "job_id", "completed_at", "status", "return_code", "failure_code",
@@ -3035,7 +3038,16 @@ def review_receipt_finish(receipt_id: str, updates: dict, *, connection: sqlite3
             if status not in {"completed", "failed", "timed_out", "interrupted"}:
                 raise ValueError("verification finish requires a terminal outcome")
             if status != "interrupted":
-                _require_bound_task_run_for_review(c, dict(row))
+                binding = dict(row)
+                # The durable oracle revalidates the Git projection under the task lock.
+                # Keep the original receipt immutable and raw receipt callers revision-bound.
+                if verified_task_revision is not None and verified_task_revision != binding["task_revision"]:
+                    if connection is None or not c.execute(
+                        "SELECT 1 FROM task_verifications WHERE operation_id=? AND result IS NULL", (receipt_id,),
+                    ).fetchone():
+                        raise ValueError("revision revalidation requires an active verification transaction")
+                    binding["task_revision"] = verified_task_revision
+                _require_bound_task_run_for_review(c, binding)
             verdict = updates.get("verdict_value", "")
             if (verdict not in {"", "passed", "failed", "inconclusive"}
                     or (status != "completed" and verdict == "passed")

@@ -50,8 +50,8 @@ class Refused(ValueError):
 
 
 def _enabled():
-    from app.goal_writer import enabled
-    return enabled()
+    from app.goal_writer import execution_enabled
+    return execution_enabled()
 
 
 def _evaluate(**kwargs):
@@ -76,6 +76,16 @@ class Assignment:
     worker: dict
     task: dict
     run: dict
+
+    def same_binding(self, previous: Assignment) -> bool:
+        # _current checked both contracts. A new task revision must also
+        # come from a new Git projection, even for a title-only edit.
+        if self.task["task_revision"] != previous.task["task_revision"]:
+            if not self.task["task_commit"] or self.task["task_commit"] == previous.task["task_commit"]:
+                return False
+        return (self.actor == previous.actor and self.worker == previous.worker and self.run == previous.run
+                and self.task["id"] == previous.task["id"]
+                and self.task["canonical_id"] == previous.task["canonical_id"])
 
 
 def _assignment(conn, actor_id, *, worker="", receipt=None, submit=False):
@@ -108,7 +118,7 @@ def _assignment(conn, actor_id, *, worker="", receipt=None, submit=False):
                     or target["id"] != receipt["session_id"] or scope != receipt["scope"]):
         raise Refused("verification_forbidden", 403)
     row = conn.execute(
-        """SELECT t.id,t.stable_id,t.task_revision,t.acceptance_command,t.acceptance_oracle_json,
+        """SELECT t.id,t.stable_id,t.task_revision,t.task_commit,t.acceptance_command,t.acceptance_oracle_json,
                   p.canonical_id FROM tm_tasks t JOIN tm_projects p ON p.id=t.project_id
            WHERE t.stable_id=? AND RTRIM(p.scope,'/')=? AND t.worker_session_id=?
              AND t.status='in_progress'
@@ -173,6 +183,14 @@ def _candidate(worker):
     return head, tree
 
 
+def _check_snapshot(receipt, tree, fields):
+    # _contract already matched the live Git revision against the projection.
+    # A title or tag edit changes that revision without changing this evidence.
+    if (tree != receipt["tree_id"]
+            or any(receipt[k] != v for k, v in fields.items() if k != "task_revision")):
+        raise Refused("verification_stale")
+
+
 def _snapshot(subject, receipt=None):
     contract = _contract(subject)
     head, tree = _candidate(subject.worker)
@@ -184,8 +202,8 @@ def _snapshot(subject, receipt=None):
         worker_head=head, candidate_digest=hashlib.sha256(tree.encode("ascii")).hexdigest(),
         session_id=subject.worker["id"], worker_name=subject.worker["name"],
     )
-    if receipt and (tree != receipt["tree_id"] or any(receipt[k] != v for k, v in fields.items())):
-        raise Refused("verification_stale")
+    if receipt:
+        _check_snapshot(receipt, tree, fields)
     return contract, tree, fields
 
 
@@ -198,7 +216,7 @@ def _public(row, *, cached=False, stale=False):
     return data
 
 
-def _admit(actor_id, worker, submit):
+def _admit(actor_id, worker, submit, retry_of=""):
     if not _enabled():
         raise Refused("verification_disabled")
     with active_runtime().operation(), db._conn() as conn:
@@ -209,11 +227,21 @@ def _admit(actor_id, worker, submit):
         conn.execute("BEGIN IMMEDIATE")
         if subject != _assignment(conn, actor_id, worker=worker, submit=submit):
             raise Refused("assignment_changed")
+        if retry_of:
+            source = _operation(conn, retry_of)
+            if (source["verification_kind"] != mode or source["mode"] != mode
+                    or source["subject_kind"] != "implementation"
+                    or (submit and source["requested_by_session_id"] != actor_id)):
+                raise Refused("verification_retry_unavailable")
+            _check_snapshot(source, tree, fields)
+            if _candidate(subject.worker) != (fields["worker_head"], tree):
+                raise Refused("verification_stale")
         saved = db.review_receipt_reserve(dict(
             **fields, receipt_id=operation_id, runtime="oracle", reviewer_model="",
             model_source="unknown", task_source=subject.run["task_source"],
             subject_kind="implementation", artifact_path=f"verification/{operation_id}",
             job_id=operation_id, usage_event_id="", mode=mode, verification_kind=mode,
+            verification_retry_of=retry_of,
             requested_by_session_id=actor_id, requested_by_worker=subject.actor["name"],
         ), connection=conn)
         created = not saved["replayed"]
@@ -230,9 +258,9 @@ def _admit(actor_id, worker, submit):
             conn.execute("INSERT INTO task_verifications(operation_id,tree_id) VALUES(?,?)",
                          (operation_id, tree))
         row = _operation(conn, saved["receipt_id"])
-        if (row["tree_id"] != tree or row["verification_kind"] != mode
-                or (submit and row["requested_by_session_id"] != actor_id)
-                or any(row[k] != v for k, v in fields.items())):
+        _check_snapshot(row, tree, fields)
+        if (row["verification_kind"] != mode
+                or (submit and row["requested_by_session_id"] != actor_id)):
             raise Refused("verification_stale")
         if row["status"] == "requested":
             conn.execute("INSERT OR IGNORE INTO task_verification_watchers VALUES(?,?)",
@@ -266,8 +294,12 @@ def _passing_gate(conn, row, actor_id, scope, stable_id):
         raise Refused("submitted_gate_required")
     subject, contract = _current(conn, row)
     result = json.loads(row["result"] or "{}")
-    source = ("author_tested" if contract["absent_at_base"] else
-              "pinned" if contract["pinned_inputs"] else "unknown")
+    from app.goal_writer import selection
+    try:
+        selected = selection(subject.worker["worktree_path"], row["worker_head"], contract)
+    except ValueError as exc:
+        raise Refused("submitted_gate_required") from exc
+    source = selected.provenance
     if (result.get("status") != "passed" or result.get("candidate_status") != "passed"
             or result.get("exit_code") != 0 or result.get("provenance") != source):
         raise Refused("submitted_gate_required")
@@ -277,7 +309,8 @@ def _passing_gate(conn, row, actor_id, scope, stable_id):
     collection = evidence == "red_at_collection" and base in {("failed", 2), ("failed", 4)}
     invariant = evidence == "invariant" and base == ("passed", 0)
     independent = source == "pinned" and green
-    if not (independent or invariant or (source == "author_tested" and (green or collection))):
+    if ((selected.modified and not green)
+            or not (invariant or (source in {"author_tested", "pinned"} and (green or collection)))):
         raise Refused("submitted_gate_required")
     return subject, source, evidence, independent
 
@@ -289,7 +322,7 @@ def verified_run(conn, task, actor_id, scope, evidence_id):
     row = _operation(conn, evidence_id)
     subject, _, _, independent = _passing_gate(conn, row, actor_id, scope, task["stable_id"])
     if (not independent or subject.task["id"] != task["id"]
-            or row["task_revision"] != task["task_revision"]):
+            or subject.task["task_revision"] != task["task_revision"]):
         raise Refused("independent_evidence_required")
     return subject.run
 
@@ -321,7 +354,7 @@ def submitted_gate(*, scope: str, task_stable_id: str, task_run_id: str,
             connection, row, parent_session_id, scope, task_stable_id,
         )
         # Merge pins stable ID + command + metadata. The receipt separately
-        # pins the full acceptance object and task revision via _snapshot.
+        # pins the full acceptance object via _snapshot.
         current = merge_contract(subject.task)
         if current != contract:
             return None
@@ -367,7 +400,7 @@ def event_body(key, status, verdict):
             f"Read current evidence with verify_task(operation_id='{key}').")
 
 
-def _terminal(conn, row, result, *, interrupted=False, failure_signature=""):
+def _terminal(conn, row, result, *, interrupted=False, failure_signature="", verified_task_revision=None):
     if row["result"] is not None:
         return []
     key = row["receipt_id"]
@@ -383,7 +416,7 @@ def _terminal(conn, row, result, *, interrupted=False, failure_signature=""):
             failure_signature if isinstance(failure_signature, str)
             and re.fullmatch(r"[a-f0-9]{64}", failure_signature) else ""
         )
-    if not db.review_receipt_finish(key, updates, connection=conn):
+    if not db.review_receipt_finish(key, updates, connection=conn, verified_task_revision=verified_task_revision):
         raise Refused("verification_finish_conflict")
     conn.execute("UPDATE task_verifications SET result=? WHERE operation_id=?",
                  (json.dumps(result, sort_keys=True), key))
@@ -423,10 +456,11 @@ def _execute(operation_id):
             row = _operation(conn, operation_id)
             current, _ = _current(conn, row)
             conn.execute("BEGIN IMMEDIATE")
-            if (not _enabled() or current != subject or current != _assignment(
+            if (not _enabled() or not current.same_binding(subject) or current != _assignment(
                     conn, subject.actor["id"], receipt=row, submit=row["mode"] == "gate_verify")):
                 raise Refused("verification_stale")
-            return _terminal(conn, row, result, failure_signature=raw.get("failure_signature"))
+            return _terminal(conn, row, result, failure_signature=raw.get("failure_signature"),
+                             verified_task_revision=current.task["task_revision"])
     except Exception as error:
         # A failed validation or unknown runner outcome cannot become a green receipt.
         logger.warning("Verification %s interrupted (%s)", operation_id, type(error).__name__)
@@ -473,12 +507,12 @@ async def restore():
         _track(_wake(targets))
 
 
-async def start(actor_id, worker="", submit=False):
+async def start(actor_id, worker="", submit=False, retry_of=""):
     async def run(key):
         await _wake(await asyncio.to_thread(_execute, key))
 
     async def admit():
-        response, created = await asyncio.to_thread(_admit, actor_id, worker, submit)
+        response, created = await asyncio.to_thread(_admit, actor_id, worker, submit, retry_of)
         if created:
             _track(run(response["operation_id"]))
         return response

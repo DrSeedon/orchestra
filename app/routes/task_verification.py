@@ -20,6 +20,7 @@ class VerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     worker: str = Field(default="", max_length=128)
     submit: bool = False
+    retry_of: str = Field(default="", pattern=r"^[a-f0-9]{32}$")
 
 
 def _actor(request):
@@ -47,7 +48,7 @@ async def start(request: Request):
         body = VerifyRequest.model_validate_json(await request.body())
     except ValidationError:
         raise HTTPException(422, "invalid_verification_request") from None
-    return await _response(verification.start(actor, body.worker, body.submit))
+    return await _response(verification.start(actor, body.worker, body.submit, body.retry_of))
 
 
 @router.get("/{operation_id}")

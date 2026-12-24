@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Goal checks use trusted, structured pytest results, track the origin of mixed
+  and modified tests, and require the merge tree to match the verified tree. Parents can
+  revise contracts. Verification supports explicit drain mode and one retry for transient failures.
+
 - **Fixed** Workflow retries preserve worker identity. Task closure checks integration,
   and merge recovery respects task reservations. Checks use the project's Python.
   Limits show expired windows, and verification notices survive restarts.

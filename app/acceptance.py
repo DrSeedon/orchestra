@@ -228,6 +228,26 @@ def project_python(repo: str, *, timeout: float = 3.0) -> Path:
     return python
 
 
+_CLI_OPTION = re.compile(r"(?<!-)--([\w.-]+)(?:\s*=\s*|\s+)")
+_CLI_VALUE = re.compile(
+    r"""(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*(?:"|\\?\Z)|'[^']*(?:'|\Z))+""", re.S,
+)
+
+
+def _redact_options(text: str) -> str:
+    """Mask a sensitive option and one shell word, including quoted newlines."""
+    parts = []
+    start = 0
+    for option in _CLI_OPTION.finditer(text):
+        if option.start() < start or not secret_name(option[1]):
+            continue
+        value = _CLI_VALUE.match(text, option.end())
+        if value:
+            parts.extend((text[start:option.start()], "[redacted]"))
+            start = value.end()
+    return "".join(parts) + text[start:]
+
+
 def redact_diagnostic(text: str) -> str:
     """Strip credential values before truncation, including the display mask's tail."""
     # Use only in-memory literals. Do not load any project or service files here.
@@ -235,7 +255,7 @@ def redact_diagnostic(text: str) -> str:
         (name, value) for name, value in os.environ.items()
         if value and (secret_name(name) or name.endswith("_ACCESS_KEY"))
     ]
-    text = archive_safe_text(text, literals)
+    text = _redact_options(archive_safe_text(text, literals))
     text = re.sub(r"://[^\s/@]+@", "://[redacted]@", text)
     text = sanitize_sensitive_text(text)
     if "PRIVATE KEY-----" in text:
@@ -243,10 +263,6 @@ def redact_diagnostic(text: str) -> str:
     # Avoid quadratic matching on long runs of dashes in test separators.
     text = re.sub(r"-{128,}", "---", text)
     text = _NAMED.sub("[redacted]", text)
-    # A CLI option's argument can span multiple quoted words or lines.
-    for option in re.findall(r"--([\w.-]+)\s+", text):
-        if secret_name(option):
-            return "[redacted]"
     text = re.sub(r"""(?im)\b(?:\w+_)?ACCESS[_-]KEY['"]?\s*[:=].*""", "[redacted]", text)
     return text[-_OUTPUT_TAIL:]
 

@@ -8,7 +8,7 @@ import os
 import sqlite3
 import threading
 
-from app import db
+from app import db, goal_writer
 from app.task_refs import task_ref
 from app.task_store import TaskStore, TaskConflict
 
@@ -106,7 +106,8 @@ class TaskRuntime:
         connection.execute('INSERT INTO task_projection_meta(singleton,git_head) VALUES(1,?) '
                            'ON CONFLICT(singleton) DO UPDATE SET git_head=excluded.git_head', (head,))
 
-    def publish(self, connection: sqlite3.Connection, task_id: int) -> dict:
+    def publish(self, connection: sqlite3.Connection, task_id: int, *,
+                goal_edit: goal_writer.Edit | None = None) -> dict:
         if not getattr(self._operation, 'depth', 0):
             raise RuntimeError('task publication requires a Git operation before the SQL transaction')
         row = dict(connection.execute('SELECT * FROM tm_tasks WHERE id=?', (task_id,)).fetchone())
@@ -118,10 +119,18 @@ class TaskRuntime:
             raise TaskConflict('task reference points to another stable ID')
         oracle = json.loads(row['acceptance_oracle_json'] or '{}')
         acceptance = {'command': row['acceptance_command'], 'manifest_paths': [], 'required': False, **oracle}
+        if acceptance.get('version') == 2 and current['acceptance'].get('version') != 2:
+            # The task lock protects the assignment, but code refs can move
+            # independently while resolving acceptance inputs.
+            from app.tm import _goal_binding, _normalize_acceptance_actor
+            actor = _normalize_acceptance_actor(acceptance.get('updated_by'))
+            binding = _goal_binding(connection, row, actor)
+            if binding and binding.pin().ref != acceptance.get('base_sha'):
+                raise ValueError('acceptance merge base changed during publication')
         updated = self.store.update(project[0], task_ref(row), expected_revision=row['task_revision'],
             title=row['title'], description=row['description'], status=row['status'],
             priority=row['priority'], assignee=row['assignee'], price_rub=row['price_rub'],
-            acceptance=acceptance, git_commits=json.loads(row['git_commits'] or '[]'),
+            acceptance=acceptance, goal_edit=goal_edit, git_commits=json.loads(row['git_commits'] or '[]'),
             tags=json.loads(row['tags'] or '[]'), completed_at=row['completed_at'])
         head = self.store.head
         connection.execute('UPDATE tm_tasks SET task_revision=?,task_commit=? WHERE id=?',

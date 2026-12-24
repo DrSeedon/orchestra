@@ -148,7 +148,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "send_files": "Queue local files for Telegram album. Retry ambiguous sends with same event_id. Auto-splits mixed/long.",
     "merge_worker": "Squash worker branch durably with exact expected_head and acceptance_note. auto_archive=True archives on SUCCEEDED; STILL RUNNING wakes you.",
     "task_create": "Create task in project. Price in exact currency; lifecycle status platform-owned. Retry with same request_key.",
-    "task_update": "Update task fields (tags replace list). Lifecycle status platform-owned; acceptance_command orchestrator-only.",
+    "task_update": "Update fields (tags replace list). Platform owns lifecycle. Parent accept_action clear/rebase_base needs expected_revision.",
     "task_get": "Get task by par. Optional project overrides scope.",
     "bg_create": "Create durable run/timer/file/command/ssh/cron job; target wakes on trigger. Describe for options.",
     "set_timer": "Durable follow_up (<=8 active). Only *-cron luna schedules.",
@@ -3991,8 +3991,18 @@ async def verify_task(worker: str = "", operation_id: str = "", submit: bool = F
     Default checks are advisory. Only the parent can submit a candidate for gate
     evidence. The server selects the assignment and command. A pending operation
     wakes you on completion. Read it with operation_id alone. Do not poll.
+
+    For inconclusive timeout or snapshot_failed only, retry once with
+    operation_id="retry:<original id>" and the same worker and submit arguments.
+    For a gate retry the parent supplies worker="<child>" and submit=True.
     """
-    if operation_id:
+    if operation_id.startswith("retry:"):
+        retry_of = operation_id.removeprefix("retry:")
+        if not re.fullmatch("[a-f0-9]{32}", retry_of):
+            raise ToolError("Retry verification with retry:<original operation_id>.")
+        result = await _api("POST", "/api/task-verifications",
+                            json={"worker": worker, "submit": submit, "retry_of": retry_of})
+    elif operation_id:
         if worker or submit or not re.fullmatch("[a-f0-9]{32}", operation_id):
             raise ToolError("Read verification with a valid operation_id alone.")
         result = await _api("GET", f"/api/task-verifications/{operation_id}")
@@ -4215,12 +4225,16 @@ async def task_update(par: str, title: str = "", description: str = "",
                       clear_acceptance_command: bool = False,
                       clear_acceptance_oracle: bool = False,
                       tags: list[str] | None = None, accept_criterion: str = "",
-                      accept_command: str = "", accept_env: str = "") -> str:
+                      accept_command: str = "", accept_env: str = "",
+                      accept_action: str = "", expected_revision: str = "", rebase_base: str = "") -> str:
     """Update an existing task. Only provided fields are changed.
     par: '42' or 'PAR-42' (legacy). price in exact currency units (-1 = don't change, 0 = set to zero).
     Empty string = don't change for text fields. priority: 0-3 or -1=don't change.
     acceptance_command is orchestrator-only; empty means don't change.
     clear_acceptance_command=true explicitly clears it.
+    For v2 use a standalone parent accept_action="clear" or "rebase_base" with
+    expected_revision from task_get.task_revision. For rebase_base also supply
+    rebase_base as a full commit ID on the assigned target branch.
     project: explicit project returned by task_list; omitted uses the caller's mapped scope.
     tags: project tags from your own project's catalog (`<scope>/.orchestra/projects.yaml`);
     replaces the task's tags, so pass the full list. A task may carry several tags or
@@ -4228,6 +4242,10 @@ async def task_update(par: str, title: str = "", description: str = "",
     status: lifecycle statuses (in_progress/done) are platform-owned and rejected."""
     _reject_lifecycle_status(status, "task_update")
     body = _goal_fields(accept_criterion, accept_command, accept_env, acceptance_command)
+    if accept_action or expected_revision or rebase_base:
+        if ROLE not in _ORCH_ROLES:
+            raise ApiToolError(code="forbidden", status=403, message="acceptance is orchestrator-only")
+        body.update(accept_action=accept_action, expected_revision=expected_revision, rebase_base=rebase_base)
     if body and (clear_acceptance_command or clear_acceptance_oracle):
         raise ApiToolError(code="invalid_argument", message="cannot set and clear a goal together")
     if title:

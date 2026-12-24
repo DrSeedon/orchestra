@@ -291,7 +291,8 @@ CREATE TABLE review_receipts (
                 task_revision TEXT NOT NULL DEFAULT '',
                 contract_revision INTEGER NOT NULL DEFAULT 0,
                 contract_digest TEXT NOT NULL DEFAULT '',
-                candidate_digest TEXT NOT NULL DEFAULT ''
+                candidate_digest TEXT NOT NULL DEFAULT '',
+                verification_retry_of TEXT NOT NULL DEFAULT ''
             );
 
 CREATE TABLE runtime_handoff_attempts (

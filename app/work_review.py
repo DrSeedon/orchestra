@@ -82,33 +82,51 @@ def reserve_verification(connection, values: dict) -> dict | None:
     kind = values["mode"]
     if (not values.get("receipt_id") or values["status"] != "requested"
             or values.get("failure_signature") or values.get("verdict_value") or values.get("completed_at")
+            or not isinstance(values["verification_retry_of"], str)
             or not isinstance(values.get("candidate_digest"), str)
             or not re.fullmatch("[0-9a-f]{64}", values["candidate_digest"])
             or (values["subject_kind"] == "implementation" and not values["worker_head"])):
         raise ReviewBudgetError("invalid_verification", "Invalid verification reservation.")
 
     def cache_key(row):
-        return (row["task_run_id"], row["task_revision"], row["candidate_digest"],
+        # task_revision is audit provenance. The query pins the acceptance contract.
+        return (row["task_run_id"], row["candidate_digest"],
                 row["worker_head"], row["verification_kind"], row["subject_kind"])
 
     key = cache_key(values)
     rows = connection.execute(
         "SELECT * FROM review_receipts WHERE scope=? AND task_stable_id=? "
-        "AND contract_revision=? AND contract_digest=? AND verification_kind<>''",
+        "AND contract_revision=? AND contract_digest=? AND verification_kind<>'' ORDER BY rowid DESC",
         (values["scope"], values["task_stable_id"], values["contract_revision"], values["contract_digest"]),
     ).fetchall()
     existing = connection.execute(
         "SELECT * FROM review_receipts WHERE receipt_id=?", (values["receipt_id"],)
     ).fetchone()
+    retry_of = values["verification_retry_of"]
     if existing is not None:
-        if existing not in rows or cache_key(existing) != key:
+        if (existing not in rows or cache_key(existing) != key
+                or existing["verification_retry_of"] != retry_of):
             raise ReviewBudgetError("verification_id_conflict", "Verification id already has different provenance.")
         return dict(existing)
     advisory = kind == "advisory_check"
     bucket = [row for row in rows if (row["verification_kind"] == "advisory_check") == advisory]
-    for row in bucket:
-        if row["status"] != "interrupted" and cache_key(row) == key:
-            return dict(row)
+    latest = next((row for row in bucket if cache_key(row) == key
+                   and (row["status"] != "interrupted" or row["verification_retry_of"])), None)
+    if retry_of:
+        # The source ID is the idempotency key. A restart can interrupt the
+        # extra attempt, but cannot restore its allowance or erase its result.
+        if (not latest or kind not in {"gate_verify", "advisory_check"}
+                or latest["target_sha"] != values["target_sha"]
+                or (not advisory and latest["requested_by_session_id"] != values["requested_by_session_id"])):
+            raise ReviewBudgetError("verification_retry_unavailable", "Verification retry subject changed.")
+        if latest["verification_retry_of"] == retry_of:
+            return dict(latest)
+        if (latest["receipt_id"] != retry_of or latest["verification_retry_of"]
+                or latest["status"] != "completed" or latest["verdict_value"] != "inconclusive"
+                or latest["failure_code"] not in {"timeout", "snapshot_failed"}):
+            raise ReviewBudgetError("verification_retry_unavailable", "No transient verification to retry.")
+    elif latest:
+        return dict(latest)
     if any(row["status"] == "requested" for row in bucket):
         raise ReviewBudgetError("review_in_progress", "Another verification is in progress.")
     if advisory:

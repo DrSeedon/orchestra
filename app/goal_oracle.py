@@ -14,13 +14,14 @@ import re
 import shlex
 import subprocess
 import tempfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from app import acceptance as runner
+from app import goal_pytest
+from app import goal_writer
 
 _OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _REGULAR = {"100644", "100755"}
-_CONFIG = runner.PYTEST_CONFIG_NAMES | {"conftest.py"}
 # Each export temporarily stores both the batch and the extracted files.
 _MAX_TREE_BYTES = 512 * 1024 * 1024
 _Tree = dict[str, tuple[str, str]]  # repo-relative path -> (mode, object ID)
@@ -147,7 +148,7 @@ def _resolve(repo: str, contract: dict) -> dict:
     )
 
 
-def _snapshots(repo: str, head: str, contract: dict) -> tuple[_Tree, _Tree]:
+def _snapshots(repo: str, head: str, contract: dict) -> tuple[_Tree, _Tree, goal_writer.TestSelection]:
     base = contract["base_sha"]
     _check_head(repo, head)
     if _git(repo, "rev-parse", "--verify", base + "^{commit}").strip() != base.encode():
@@ -169,47 +170,63 @@ def _snapshots(repo: str, head: str, contract: dict) -> tuple[_Tree, _Tree]:
         raise _Refusal("invalid_contract") from exc
 
     old, candidate = _tree(repo, base), _tree(repo, head)
+    try:
+        selection = goal_writer.selection(repo, head, contract)
+    except ValueError as exc:
+        if str(exc) in {"oracle_input_mutated", "missing_candidate_test"}:
+            raise _Refusal(str(exc)) from exc
+        raise _Refusal("invalid_contract") from exc
     for name, blob in pins.items():
         if name not in old or old[name][0] not in _REGULAR or old[name][1] != blob:
             raise _Refusal("invalid_contract")
-        if candidate.get(name) != old[name]:
+        if name in selection.modified:
+            old[name] = candidate[name]
+        elif candidate.get(name) != old[name]:
             raise _Refusal("oracle_input_mutated")
-    # Also protect newly introduced configs and hooks that had no base blob.
-    protected_dirs = {PurePosixPath(".")}
-    for path in [*pins, *absent]:
-        protected_dirs.update(PurePosixPath(path).parents)
-    for name in candidate.keys() - old.keys():
-        path = PurePosixPath(name)
-        if path.name in _CONFIG and path.parent in protected_dirs:
-            raise _Refusal("oracle_input_mutated")
-    for name in absent:
+    for name in selection.added:
         if name in old or any(p.startswith(name + "/") for p in old):
             raise _Refusal("invalid_contract")
         if name not in candidate or candidate[name][0] not in _REGULAR:
             raise _Refusal("missing_candidate_test")
         old[name] = candidate[name]
-    return candidate, old
+    return candidate, old, selection
 
 
-def _command(command: str) -> tuple[str, bool]:
+def _command(command: str) -> tuple[str | list[str], bool]:
     parsed = runner.classify_command(command)
     if not parsed.argv:
         raise _Refusal("invalid_contract")
     if parsed.pytest_index is None:
         return shlex.join(parsed.launch(Path(".venv/bin/python"))), False
-    # Request node summaries on both runs without changing test selection.
-    args = parsed.argv[parsed.pytest_index:]
-    return shlex.join([".venv/bin/pytest", "-rA", "--color=no", *args]), True
+    return parsed.argv[parsed.pytest_index:], True
 
 
-def _run(repo: str, head: str, tree: _Tree, command: str, timeout: float | None) -> dict:
-    with tempfile.TemporaryDirectory(prefix="goal-") as directory:
-        _export(repo, tree, Path(directory))
+def _run(repo: str, head: str, tree: _Tree, command: str | list[str], timeout: float | None) -> dict:
+    with tempfile.TemporaryDirectory(prefix="goal-") as private:
+        root = Path(private) / "candidate"
+        root.mkdir()
+        directory = str(root)
+        _export(repo, tree, root)
         _check_head(repo, head)
+        if isinstance(command, list):
+            # Only _export can supply this launcher. Its interpreter is
+            # selected before any files from the snapshot can run.
+            invocation = shlex.join([
+                ".venv/bin/python", "-I", "-B", "-S", str(Path(goal_pytest.__file__).resolve()),
+                *command,
+            ])
+        else:
+            invocation = command
         try:
-            result = runner.run_command(command, directory, timeout=timeout)
+            result = runner.run_command(invocation, directory, timeout=timeout)
         except Exception as exc:
             raise _Refusal("runner_error") from exc
+        if isinstance(command, list) and isinstance(result, dict):
+            report = goal_pytest.read_report(root, result.get("exit_code"))
+            # The runner always supplies check_status, including launch errors.
+            # Only older diagnostic adapters can omit both fields.
+            if report is not None or "check_status" in result:
+                result = {**result, "pytest_report": report}
     _check_head(repo, head)
     if (not isinstance(result, dict) or not isinstance(result.get("output"), str)
             or (result.get("exit_code") is not None and type(result["exit_code"]) is not int)):
@@ -222,6 +239,9 @@ def _run(repo: str, head: str, tree: _Tree, command: str, timeout: float | None)
 
 
 def _nodes(result: dict, label: str) -> set[str]:
+    if "pytest_report" in result:
+        return (result["pytest_report"] or {}).get(label, set())
+    # Legacy output-only adapters support diagnostics, never a passing verdict.
     # Parametrized node IDs can contain spaces. Ignore changing assertions and
     # traceback text after the short-summary delimiter.
     nodes = set()
@@ -240,18 +260,24 @@ def _nodes(result: dict, label: str) -> set[str]:
     return nodes
 
 
+def _collection_paths(result: dict) -> set[str]:
+    return (result.get("pytest_report") or {}).get("collection", set())
+
+
 def _failure_signature(result: dict, pytest: bool) -> str:
     """Group failures without persisting even redacted runner output."""
     text = result["output"]
     if pytest:
         nodes = _nodes(result, "FAILED")
-        # A clipped tail can omit part of the failing set. Never group a
-        # partial report with a smaller, complete one.
-        counts = re.findall(r"^[= ]*(\d+) failed\b", text, re.MULTILINE)
-        if (not nodes or (counts and counts[-1] != str(len(nodes)))
-                or any("..." in node or "[redacted]" in node or node.startswith("/")
-                       or node.count("[") != node.count("]") for node in nodes)):
+        if not nodes:
             return ""
+        if "pytest_report" not in result:
+            # A clipped legacy diagnostic can omit part of the failing set.
+            counts = re.findall(r"^[= ]*(\d+) failed\b", text, re.MULTILINE)
+            if ((counts and counts[-1] != str(len(nodes)))
+                    or any("..." in node or "[redacted]" in node or node.startswith("/")
+                           or node.count("[") != node.count("]") for node in nodes)):
+                return ""
         key = "pytest\n" + "\n".join(sorted(nodes))
     else:
         # PR1 supplies only a bounded, redacted diagnostic. Normalize varying
@@ -265,6 +291,8 @@ def _failure_signature(result: dict, pytest: bool) -> str:
 
 
 def _status(result: dict, pytest: bool) -> str:
+    if pytest and "pytest_report" in result and not result["pytest_report"]:
+        return runner.INCONCLUSIVE
     code = result.get("exit_code")
     if type(code) is int:
         if result.get("status") == runner.PASSED and code == 0:
@@ -289,10 +317,9 @@ def _evaluate(contract: dict, repo: str, timeout: float | None, out: dict) -> No
         command, pytest = _command(contract["command"])
     except ValueError as exc:
         raise _Refusal("invalid_contract") from exc
-    candidate, rollback = _snapshots(repo, head, contract)
-    absent = set(contract["absent_at_base"])
-    targets = absent or set(contract["pinned_inputs"])
-    out["provenance"] = "author_tested" if absent else "pinned" if targets else "unknown"
+    candidate, rollback, selection = _snapshots(repo, head, contract)
+    targets = selection.targets
+    out["provenance"] = selection.provenance
     control = _run(repo, head, candidate, command, timeout)
     status = _status(control, pytest)
     out.update(candidate_status=status, exit_code=control.get("exit_code"))
@@ -307,31 +334,34 @@ def _evaluate(contract: dict, repo: str, timeout: float | None, out: dict) -> No
 
     passed = _nodes(control, "PASSED") if pytest else set()
     tested = {node.split("::", 1)[0] for node in passed}
-    if (pytest and not passed) or not absent <= tested:
+    if ((pytest and not passed) or not (selection.added | selection.modified) <= tested
+            or (out["provenance"] == "pinned" and not tested <= targets)):
         raise _Refusal("candidate_inconclusive")
     probe = _run(repo, head, rollback, command, timeout)
     base_status = _status(probe, pytest)
     code = probe.get("exit_code")
     out.update(base_status=base_status, base_exit_code=code)
     if base_status == runner.PASSED:
-        if pytest and not passed <= _nodes(probe, "PASSED"):
+        if selection.modified or (pytest and not passed <= _nodes(probe, "PASSED")):
             raise _Refusal("base_inconclusive")
         evidence = "invariant"
     elif candidate == rollback:
         # A different outcome on byte-identical trees is not sensitivity.
         raise _Refusal("base_inconclusive")
     elif base_status == runner.FAILED:
-        if not pytest or not any(node.split("::", 1)[0] in targets
-                                 for node in passed & _nodes(probe, "FAILED")):
+        # A pinned failure cannot justify weakening a different modified file.
+        red = {node.split("::", 1)[0] for node in passed & _nodes(probe, "FAILED")}
+        if not pytest or not red & targets or not selection.modified <= red:
             raise _Refusal("unattributed_failure")
         evidence = "red_green"
-    elif (pytest and probe.get("status") == runner.FAILED and code in (2, 4)
-          and any(re.search(rf"^_+ ERROR collecting {re.escape(path)} _+$", probe["output"], re.M)
-                  for path in tested & targets)):
+    elif (pytest and not selection.modified and probe.get("status") == runner.FAILED
+          and code in (2, 4) and _collection_paths(probe) & tested & targets):
         out["base_status"] = runner.FAILED
         evidence = "red_at_collection"
     else:
         raise _Refusal("timeout" if probe.get("reason") == "timeout" else "base_inconclusive")
+    if pytest and not (control.get("pytest_report") and probe.get("pytest_report")):
+        raise _Refusal("base_inconclusive")
     out.update(status=runner.PASSED, reason="", evidence=evidence)
 
 
