@@ -284,7 +284,14 @@ CREATE TABLE review_receipts (
                 task_snapshot_ref TEXT NOT NULL DEFAULT '',
                 prompt_template_start TEXT NOT NULL DEFAULT '',
                 prompt_template_end TEXT NOT NULL DEFAULT '',
-                terminal_operation_id TEXT NOT NULL DEFAULT ''
+                terminal_operation_id TEXT NOT NULL DEFAULT '',
+                failure_signature TEXT NOT NULL DEFAULT '',
+                verification_kind TEXT NOT NULL DEFAULT '',
+                task_run_id TEXT NOT NULL DEFAULT '',
+                task_revision TEXT NOT NULL DEFAULT '',
+                contract_revision INTEGER NOT NULL DEFAULT 0,
+                contract_digest TEXT NOT NULL DEFAULT '',
+                candidate_digest TEXT NOT NULL DEFAULT ''
             );
 
 CREATE TABLE runtime_handoff_attempts (
@@ -724,6 +731,10 @@ CREATE INDEX idx_restart_inbox_pending
 
 CREATE INDEX idx_review_receipts_artifact
                 ON review_receipts(artifact_path, round);
+
+CREATE INDEX idx_review_verification_budget
+                ON review_receipts(scope, task_stable_id, contract_revision, contract_digest)
+                WHERE verification_kind<>'';
 
 
 

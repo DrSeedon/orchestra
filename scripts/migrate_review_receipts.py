@@ -171,7 +171,7 @@ def _apply_receipts(db_path: Path, backup_path: Path, receipts: list[dict]) -> N
             )
             if cursor.rowcount == 0:
                 existing = source.execute(
-                    "SELECT * FROM review_receipts WHERE receipt_id=?",
+                    f"SELECT {columns} FROM review_receipts WHERE receipt_id=?",
                     (receipt["receipt_id"],),
                 ).fetchone()
                 incoming = tuple(receipt.get(key) for key in _REVIEW_RECEIPT_COLUMNS)

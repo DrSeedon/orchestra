@@ -472,7 +472,8 @@ async def bg_job_create(req: BgJobCreateRequest, request: Request = None):
         proof = request.headers.get(PROOF_HEADER, "") if request else ""
         if caller != session_id or not check_mcp_proof(caller, proof) or target.get("role") not in {"worker", "full-cycle"} or target.get("is_orchestrator"):
             return JSONResponse({"error": "review_requester_forbidden"}, status_code=403)
-        if not receipt or receipt["session_id"] != session_id or receipt["scope"] != scope:
+        if (not receipt or receipt.get("verification_kind")
+                or receipt["session_id"] != session_id or receipt["scope"] != scope):
             return JSONResponse({"error": "review_protocol_upgrade_required: reconnect MCP before requesting review"}, status_code=409)
         if config.get("success_file") != receipt["artifact_path"]:
             return JSONResponse({"error": "review_artifact_mismatch"}, status_code=409)

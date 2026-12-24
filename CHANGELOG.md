@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Added** Internal checks compare candidate and baseline test results and
+  track separate budgets for advisory checks and verification submissions.
+
 - **Added** Read-only support for version 2 task acceptance contracts and an
   offline rollback tool that creates a separate version 1 copy with a backup.
 

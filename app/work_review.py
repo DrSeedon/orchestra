@@ -1,7 +1,11 @@
-"""Advisory review for all assignments; execution history never authorizes a merge."""
+"""Assignment review and verification budgets. Execution history never authorizes a merge."""
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 from app.workspace import WorktreeRemovalError, bounded_git_env
@@ -9,6 +13,9 @@ from app.workspace import WorktreeRemovalError, bounded_git_env
 ASSIGNMENT_VERSION = 3
 POLICY = "work-review-v2"
 MAX_REVIEW_REQUESTS = 3
+MAX_ADVISORY_CANDIDATES = 10
+MAX_SUBMISSIONS = 3
+VERIFICATION_KINDS = frozenset({"advisory_check", "gate_verify", "critic_review"})
 
 
 class ReviewBudgetError(ValueError):
@@ -33,8 +40,91 @@ def assignment(scope: str, session_id: str, task_id: str, *, connection=None) ->
     return dict(row) if row else None
 
 
+def contract_digest(acceptance: dict) -> str:
+    """Hash the complete canonical contract, including command and pinned inputs."""
+    data = json.dumps(acceptance, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
+def require_verification_binding(receipt: dict, task, run) -> None:
+    """Check the current projection while the caller owns the SQLite writer."""
+    from app.tm import parse_acceptance_oracle
+
+    if (task is None or run is None or not receipt.get("task_stable_id")
+            or receipt["task_stable_id"] != task["stable_id"]
+            or receipt["task_stable_id"] != run["task_stable_id"]
+            or receipt.get("task_run_id") != run["receipt_id"]
+            or receipt["scope"] != run["scope"] or receipt["scope"] != task["scope"]
+            or receipt.get("worker_name") != task["name"]):
+        raise ReviewBudgetError("review_task_not_active", "Verification requires the current task assignment.")
+    if not task["task_revision"] or receipt.get("task_revision") != task["task_revision"]:
+        raise ReviewBudgetError("task_revision_changed", "Verification task revision changed.")
+    try:
+        contract = parse_acceptance_oracle(task["acceptance_oracle_json"])
+        if "command" in contract:
+            raise ValueError
+        contract["command"] = task["acceptance_command"]
+        digest = contract_digest(contract)
+    except (TypeError, ValueError) as error:
+        raise ReviewBudgetError("invalid_contract", "Malformed verification contract.") from error
+    revision = contract.get("revision")
+    if (type(contract.get("version")) is not int or contract["version"] != 2
+            or type(revision) is not int or revision < 1
+            or type(receipt.get("contract_revision")) is not int or receipt["contract_revision"] != revision
+            or receipt.get("contract_digest") != digest):
+        raise ReviewBudgetError("contract_changed", "Verification requires the current version 2 contract.")
+    receipt.update(task_snapshot_ref=run["task_snapshot_ref"], schema_version=ASSIGNMENT_VERSION,
+                   policy_ref="goal-verification-v2")
+
+
+def reserve_verification(connection, values: dict) -> dict | None:
+    """Replay before charging. Budgets span every run on the same contract."""
+    kind = values["mode"]
+    if (not values.get("receipt_id") or values["status"] != "requested"
+            or values.get("failure_signature") or values.get("verdict_value") or values.get("completed_at")
+            or not isinstance(values.get("candidate_digest"), str)
+            or not re.fullmatch("[0-9a-f]{64}", values["candidate_digest"])
+            or (values["subject_kind"] == "implementation" and not values["worker_head"])):
+        raise ReviewBudgetError("invalid_verification", "Invalid verification reservation.")
+
+    def cache_key(row):
+        return (row["task_run_id"], row["task_revision"], row["candidate_digest"],
+                row["worker_head"], row["verification_kind"], row["subject_kind"])
+
+    key = cache_key(values)
+    rows = connection.execute(
+        "SELECT * FROM review_receipts WHERE scope=? AND task_stable_id=? "
+        "AND contract_revision=? AND contract_digest=? AND verification_kind<>''",
+        (values["scope"], values["task_stable_id"], values["contract_revision"], values["contract_digest"]),
+    ).fetchall()
+    existing = connection.execute(
+        "SELECT * FROM review_receipts WHERE receipt_id=?", (values["receipt_id"],)
+    ).fetchone()
+    if existing is not None:
+        if existing not in rows or cache_key(existing) != key:
+            raise ReviewBudgetError("verification_id_conflict", "Verification id already has different provenance.")
+        return dict(existing)
+    advisory = kind == "advisory_check"
+    bucket = [row for row in rows if (row["verification_kind"] == "advisory_check") == advisory]
+    for row in bucket:
+        if row["status"] != "interrupted" and cache_key(row) == key:
+            return dict(row)
+    if any(row["status"] == "requested" for row in bucket):
+        raise ReviewBudgetError("review_in_progress", "Another verification is in progress.")
+    if advisory:
+        candidates = {row["candidate_digest"] for row in bucket}
+        if values["candidate_digest"] not in candidates and len(candidates) >= MAX_ADVISORY_CANDIDATES:
+            raise ReviewBudgetError("advisory_budget_exhausted", "Advisory candidate limit reached.")
+    else:
+        # A retry of an interrupted operation uses the same slot. A critic
+        # and a gate evaluation are separate submissions even for one tree.
+        attempts = {cache_key(row) for row in bucket}
+        failures = Counter(row["failure_signature"] for row in bucket if row["failure_signature"])
+        if any(count >= 2 for count in failures.values()):
+            raise ReviewBudgetError("repeated_failure", "Two submissions produced the same failure.")
+        if key not in attempts and len(attempts) >= MAX_SUBMISSIONS:
+            raise ReviewBudgetError("review_budget_exhausted", "Initial submission and two repairs used.")
+    return None
 
 
 def _task_reviews(connection, run: dict) -> list[dict]:

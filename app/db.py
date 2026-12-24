@@ -588,14 +588,40 @@ def _ensure_runtime_sink_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+_VERIFICATION_COLUMNS = {
+    "failure_signature": "TEXT NOT NULL DEFAULT ''",
+    "verification_kind": "TEXT NOT NULL DEFAULT ''",
+    "task_run_id": "TEXT NOT NULL DEFAULT ''",
+    "task_revision": "TEXT NOT NULL DEFAULT ''",
+    "contract_revision": "INTEGER NOT NULL DEFAULT 0",
+    "contract_digest": "TEXT NOT NULL DEFAULT ''",
+    "candidate_digest": "TEXT NOT NULL DEFAULT ''",
+}
+
+
+def _ensure_verification_receipts(connection: sqlite3.Connection) -> None:
+    """Additive migration. Empty kind keeps historical receipts out of verification."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(review_receipts)")}
+    for name, declaration in _VERIFICATION_COLUMNS.items():
+        if name not in columns:
+            connection.execute(f"ALTER TABLE review_receipts ADD COLUMN {name} {declaration}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_review_verification_budget "
+        "ON review_receipts(scope, task_stable_id, contract_revision, contract_digest) "
+        "WHERE verification_kind<>''"
+    )
+
+
 def init_db(path: Path | None = None) -> None:
     from app.workflow_candidates import ensure_schema as ensure_workflow_candidates
+    from app.task_verification import init_schema as init_verification_schema
 
     with _conn(path) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
         if version == SCHEMA_VERSION:
             connection.execute("BEGIN IMMEDIATE")
             _ensure_usage_analytics_schema(connection)
+            _ensure_verification_receipts(connection)
             _ensure_session_model_reasons_schema(connection)
             _ensure_codex_speed_schema(connection)
             _ensure_persistent_worker_schema(connection)
@@ -617,6 +643,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_message_delivery_indexes(connection)
             _ensure_runtime_attachments_schema(connection)
             ensure_workflow_candidates(connection)
+            init_verification_schema(connection)
             return
         if version or connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
             raise RuntimeError('database schema needs offline migration before starting Orchestra')
@@ -640,6 +667,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_runtime_attachments_schema(connection)
         ensure_workflow_candidates(connection)
         _ensure_runtime_sink_schema(connection)
+        init_verification_schema(connection)
         connection.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
 
@@ -2805,10 +2833,20 @@ def _require_bound_task_run_for_review(
     connection: sqlite3.Connection,
     receipt: dict,
 ) -> None:
-    if receipt.get("subject_kind") != "implementation" or not receipt.get("task_id"):
+    from app.work_review import ReviewBudgetError, VERIFICATION_KINDS, require_verification_binding
+
+    verification = receipt["mode"] in VERIFICATION_KINDS
+    if verification and (receipt.get("verification_kind") != receipt["mode"]
+                         or receipt.get("subject_kind") not in {"implementation", "deliverable"}
+                         or not receipt.get("task_id")):
+        raise ReviewBudgetError("invalid_verification", "Invalid verification kind or subject.")
+    if not verification and any(receipt.get(key) for key in _VERIFICATION_COLUMNS):
+        raise ValueError("verification fields require a verification mode")
+    if receipt.get("subject_kind") not in {"implementation", "deliverable"} or not receipt.get("task_id"):
         return
     bound = connection.execute(
-        "SELECT 1 FROM sessions s JOIN tm_projects p "
+        "SELECT s.name, RTRIM(s.scope,'/') AS scope, t.stable_id, t.task_revision, "
+        "t.acceptance_command, t.acceptance_oracle_json FROM sessions s JOIN tm_projects p "
         "ON RTRIM(p.scope,'/')=RTRIM(s.scope,'/') "
         "JOIN tm_tasks t ON t.project_id=p.id "
         "AND (CASE WHEN t.ref_prefix='' THEN '' ELSE t.ref_prefix || '-' END || CAST(t.par_number AS TEXT))=s.task_id "
@@ -2816,16 +2854,18 @@ def _require_bound_task_run_for_review(
         "AND t.status='in_progress' AND t.worker_session_id=s.id",
         (receipt["session_id"], str(receipt["task_id"])),
     ).fetchone()
-    if bound is None:
+    if bound is None and not verification:
         return
     runs = connection.execute(
-        "SELECT receipt_id FROM review_receipts WHERE subject_kind='task_run' "
+        "SELECT * FROM review_receipts WHERE subject_kind='task_run' "
         "AND session_id=? AND task_id=? AND status='requested'",
         (receipt["session_id"], str(receipt["task_id"])),
     ).fetchall()
-    if len(runs) != 1:
+    if verification:
+        require_verification_binding(receipt, bound, runs[0] if len(runs) == 1 else None)
+    elif len(runs) != 1:
         raise ValueError(
-            "implementation review requires exactly one open task-run receipt"
+            f"{receipt['subject_kind']} review requires exactly one open task-run receipt"
         )
 
 
@@ -2842,6 +2882,9 @@ def review_receipt_create(receipt: dict) -> bool:
     ]
     if missing:
         raise ValueError("review receipt missing fields: " + ", ".join(missing))
+    from app.work_review import VERIFICATION_KINDS
+    if receipt["mode"] in VERIFICATION_KINDS or any(receipt.get(key) for key in _VERIFICATION_COLUMNS):
+        raise ValueError("verification requires review_receipt_reserve")
     if receipt["model_source"] not in _REVIEW_RECEIPT_SOURCES:
         raise ValueError("invalid review receipt model_source")
     values = {key: receipt.get(key) for key in _REVIEW_RECEIPT_COLUMNS}
@@ -2897,8 +2940,8 @@ def review_receipt_get(receipt_id: str) -> dict | None:
 
 
 
-def review_receipt_reserve(receipt: dict) -> dict:
-    """Allocate the next artifact round and insert its start receipt atomically."""
+def review_receipt_reserve(receipt: dict, *, connection: sqlite3.Connection | None = None) -> dict:
+    """Reserve atomically or return a verification replay. Borrowers own BEGIN IMMEDIATE."""
     if not isinstance(receipt, dict):
         raise TypeError("review receipt must be a dict")
     artifact_path = str(receipt.get("artifact_path") or "")
@@ -2925,36 +2968,47 @@ def review_receipt_reserve(receipt: dict) -> dict:
     values.setdefault("prompt_template_start", "")
     values.setdefault("prompt_template_end", "")
     values.setdefault("terminal_operation_id", "")
-    with _conn() as c:
-        c.execute("BEGIN IMMEDIATE")
+    with nullcontext(connection) if connection is not None else _conn() as c:
+        if connection is None:
+            c.execute("BEGIN IMMEDIATE")
+        elif not c.in_transaction:
+            raise ValueError("review reservation requires a write transaction")
         _require_bound_task_run_for_review(c, values)
-        from app.work_review import reserve_budget
-        reserve_budget(c, values)
+        from app.work_review import reserve_budget, reserve_verification
+        fields = _REVIEW_RECEIPT_COLUMNS
+        if values.get("verification_kind"):
+            replay = reserve_verification(c, values)
+            if replay is not None:
+                return {**replay, "replayed": True}
+            values["failure_signature"] = ""
+            fields += tuple(_VERIFICATION_COLUMNS)
+        else:
+            reserve_budget(c, values)
         row = c.execute(
             "SELECT COALESCE(MAX(round), 0) FROM review_receipts WHERE artifact_path=?",
             (artifact_path,),
         ).fetchone()
         values["round"] = int(row[0] or 0) + 1
-        placeholders = ", ".join("?" for _ in _REVIEW_RECEIPT_COLUMNS)
-        columns = ", ".join(_REVIEW_RECEIPT_COLUMNS)
+        placeholders = ", ".join("?" for _ in fields)
+        columns = ", ".join(fields)
         c.execute(
             f"INSERT INTO review_receipts ({columns}) VALUES ({placeholders})",
-            tuple(values.get(key) for key in _REVIEW_RECEIPT_COLUMNS),
+            tuple(values.get(key) for key in fields),
         )
         saved = c.execute(
             "SELECT * FROM review_receipts WHERE receipt_id=?",
             (values["receipt_id"],),
         ).fetchone()
-    return dict(saved)
+    return {**saved, "replayed": False} if values.get("verification_kind") else dict(saved)
 
 
-def review_receipt_finish(receipt_id: str, updates: dict) -> bool:
+def review_receipt_finish(receipt_id: str, updates: dict, *, connection: sqlite3.Connection | None = None) -> bool:
     """Record terminal execution facts without allowing start provenance to drift."""
     allowed = {
         "job_id", "completed_at", "status", "return_code", "failure_code",
         "artifact_exists", "artifact_bytes", "artifact_sha256", "verdict_present",
         "verdict_value", "jsonl_response_present", "recovery_source",
-        "notification_event_id",
+        "notification_event_id", "failure_signature",
     }
     unknown = set(updates) - allowed
     if unknown:
@@ -2964,7 +3018,38 @@ def review_receipt_finish(receipt_id: str, updates: dict) -> bool:
     if not updates:
         return False
     assignments = ", ".join(f"{key}=?" for key in updates)
-    with _conn() as c:
+    with nullcontext(connection) if connection is not None else _conn() as c:
+        if connection is None:
+            c.execute("BEGIN IMMEDIATE")
+        elif not c.in_transaction:
+            raise ValueError("review finish requires a write transaction")
+        row = c.execute("SELECT * FROM review_receipts WHERE receipt_id=?", (receipt_id,)).fetchone()
+        if row is None:
+            return False
+        if row["verification_kind"]:
+            if row["status"] != "requested":
+                if all(row[key] == value for key, value in updates.items()):
+                    return True
+                raise ValueError("verification already has a different outcome")
+            status = updates.get("status")
+            if status not in {"completed", "failed", "timed_out", "interrupted"}:
+                raise ValueError("verification finish requires a terminal outcome")
+            if status != "interrupted":
+                _require_bound_task_run_for_review(c, dict(row))
+            verdict = updates.get("verdict_value", "")
+            if (verdict not in {"", "passed", "failed", "inconclusive"}
+                    or (status != "completed" and verdict == "passed")
+                    or (status in {"timed_out", "interrupted"} and verdict == "failed")):
+                raise ValueError("verification verdict conflicts with terminal status")
+            signature = updates.get("failure_signature", "")
+            failed = verdict == "failed" or (status == "failed" and not verdict)
+            # An explicit empty signature records a confirmed failure without
+            # enough diagnostic evidence to identify a repeated cause.
+            if failed and "failure_signature" not in updates:
+                raise ValueError("verification failure requires an explicit failure signature field")
+            if (not isinstance(signature, str) or signature != signature.strip()
+                    or (signature and not failed)):
+                raise ValueError("invalid verification failure signature")
         cursor = c.execute(
             f"UPDATE review_receipts SET {assignments} WHERE receipt_id=?",
             tuple(updates[key] for key in updates) + (receipt_id,),
