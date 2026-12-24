@@ -16,7 +16,7 @@ from app.acceptance import PYTEST_CONFIG_NAMES
 from app.db import _conn, task_run_receipt_finish, task_run_receipt_open
 from app.project_catalog import CatalogError, catalog, own_catalog
 from app.task_runtime import active_runtime
-from app.task_store import TaskCreateConflict
+from app.task_store import TaskCreateConflict, validate_acceptance_oracle
 from app.task_refs import project_key
 
 VALID_STATUSES = frozenset({'backlog', 'new', 'in_progress', 'done', 'cancelled'})
@@ -111,6 +111,7 @@ def parse_acceptance_oracle(raw: str | None) -> dict:
         raise ValueError("acceptance_oracle_json is malformed") from exc
     if not isinstance(value, dict):
         raise ValueError("acceptance_oracle_json must be an object")
+    validate_acceptance_oracle(value)
     return value
 
 
@@ -476,6 +477,8 @@ def update_task(conn: sqlite3.Connection, task_id: int, *,
         parse_acceptance_oracle(task.get("acceptance_oracle_json"))
         if acceptance_touched else {}
     )
+    if current_oracle.get("version") == 2:
+        raise ValueError("acceptance v2 is read-only")
     authoritative_oracle = bool(
         current_oracle.get("version") == 1
         and int(current_oracle.get("revision") or 0) > 0

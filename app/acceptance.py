@@ -492,6 +492,8 @@ def task_oracle_for_session(session_id: str, *, explicit_ref: str = "") -> dict:
     if not task:
         return {}
     oracle = tm.parse_acceptance_oracle(task.get("acceptance_oracle_json"))
+    if oracle.get("version") == 2:
+        raise AcceptanceCommandError("unsupported_oracle_version", "Acceptance v2 needs a compatible verifier")
     return {
         "contract": tm.merge_contract(task),
         "task_id": ref,

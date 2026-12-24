@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Added** Read-only support for version 2 task acceptance contracts and an
+  offline rollback tool that creates a separate version 1 copy with a backup.
+
 - **Fixed** Merges recheck task requirements before committing and closing a task.
   Parents can accept saved workflow results after worker cleanup and safely
   retry task completion without a merge.

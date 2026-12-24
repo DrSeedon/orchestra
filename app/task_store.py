@@ -39,6 +39,8 @@ _DEFAULTS = {
 }
 _MUTABLE = frozenset({'title', *_DEFAULTS})
 _STATUSES = frozenset({'backlog', 'new', 'in_progress', 'done', 'cancelled', 'paid'})
+_ORACLE_FIELDS = {'manifest_paths', 'required', 'version', 'revision', 'updated_at', 'updated_by'}
+GOAL_FIELDS = frozenset({'criterion', 'env', 'base_sha', 'absent_at_base', 'pinned_inputs'})
 
 
 def _bytes(value: dict) -> bytes:
@@ -57,7 +59,79 @@ def _view(record: dict) -> dict:
             'revision': hashlib.sha256(_bytes(record)).hexdigest()}
 
 
-def _validate(record: dict) -> None:
+def _validate_goal_paths(paths: list) -> None:
+    for path in paths:
+        if (not isinstance(path, str) or not path or path != path.strip()
+                or re.search(r'[\\:*?\[\x00-\x1f\x7f]', path)
+                or any(part.lower() in {'', '.', '..', '.git'} for part in path.split('/'))):
+            raise ValueError('invalid acceptance path')
+    if len(set(paths)) != len(paths):
+        raise ValueError('duplicate acceptance path')
+
+
+def _validate_git_id(value: str) -> None:
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', value) or not value.strip('0'):
+        raise ValueError('invalid acceptance Git object ID')
+
+
+def validate_acceptance_oracle(oracle: dict) -> None:
+    """Validate the projected metadata without resolving profiles or reading a repository."""
+    version = oracle.get('version', 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError('unsupported acceptance version')
+    allowed = _ORACLE_FIELDS | GOAL_FIELDS if version == 2 else _ORACLE_FIELDS
+    if set(oracle) - allowed:
+        raise ValueError('invalid acceptance shape')
+    if version == 1:
+        return
+    if type(oracle.get('required')) is not bool or not isinstance(oracle.get('manifest_paths'), list):
+        raise ValueError('invalid acceptance values')
+    if 'revision' in oracle and (type(oracle['revision']) is not int or oracle['revision'] < 1):
+        raise ValueError('invalid acceptance revision')
+    if not isinstance(oracle.get('updated_by', {}), dict) or not isinstance(oracle.get('updated_at', ''), str):
+        raise ValueError('invalid acceptance audit metadata')
+    if not isinstance(oracle.get('criterion', ''), str):
+        raise ValueError('invalid acceptance criterion')
+    # A name may be round-tripped by an older reader. Execution needs its own allowlist.
+    if 'env' in oracle and (not isinstance(oracle['env'], str)
+                            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', oracle['env'])):
+        raise ValueError('invalid acceptance profile name')
+    if 'base_sha' in oracle:
+        _validate_git_id(oracle['base_sha'])
+    absent = oracle.get('absent_at_base', [])
+    pinned = oracle.get('pinned_inputs', {})
+    if not isinstance(absent, list) or not isinstance(pinned, dict):
+        raise ValueError('invalid acceptance inputs')
+    _validate_goal_paths(oracle['manifest_paths'])
+    _validate_goal_paths(absent)
+    _validate_goal_paths(list(pinned))
+    if set(absent).intersection(pinned):
+        raise ValueError('acceptance input cannot be both pinned and absent')
+    for blob in pinned.values():
+        _validate_git_id(blob)
+
+
+def validate_acceptance(acceptance: dict) -> None:
+    if not isinstance(acceptance, dict) or not {'command', 'manifest_paths', 'required'} <= set(acceptance):
+        raise ValueError('invalid acceptance shape')
+    if (not isinstance(acceptance['command'], str) or type(acceptance['required']) is not bool
+            or not isinstance(acceptance['manifest_paths'], list)
+            or not all(isinstance(p, str) for p in acceptance['manifest_paths'])):
+        raise ValueError('invalid acceptance values')
+    validate_acceptance_oracle({k: v for k, v in acceptance.items() if k != 'command'})
+    if acceptance.get('version') == 2 and acceptance['required'] and not acceptance['command'].strip():
+        raise ValueError('required acceptance oracle has no command')
+
+
+def check_acceptance_write(previous: dict | None, incoming: dict) -> None:
+    """Only carry an existing v2 contract through an unrelated update, byte for byte."""
+    validate_acceptance(incoming)
+    if incoming.get('version') == 2 or (previous and previous.get('version') == 2):
+        if previous is None or _bytes(previous) != _bytes(incoming):
+            raise ValueError('acceptance v2 is read-only')
+
+
+def _validate(record: dict, *, allow_v2: bool = False) -> None:
     required = {'schema_version', 'id', 'project_id', 'origin', 'number', 'created_at',
                 'updated_at', 'creation_key', 'creation_fingerprint', *_MUTABLE}
     if set(record) != required or record['schema_version'] != SCHEMA_VERSION:
@@ -80,13 +154,9 @@ def _validate(record: dict) -> None:
     if type(record['price_rub']) is not int or record['price_rub'] < 0:
         raise ValueError('task price must be a nonnegative integer')
     acceptance = record['acceptance']
-    if (not isinstance(acceptance, dict) or not {'command', 'manifest_paths', 'required'} <= set(acceptance)
-            or set(acceptance) - {'command', 'manifest_paths', 'required', 'version', 'revision', 'updated_at', 'updated_by'}):
-        raise ValueError('invalid acceptance shape')
-    if (not isinstance(acceptance['command'], str) or type(acceptance['required']) is not bool
-            or not isinstance(acceptance['manifest_paths'], list)
-            or not all(isinstance(p, str) for p in acceptance['manifest_paths'])):
-        raise ValueError('invalid acceptance values')
+    validate_acceptance(acceptance)
+    if not allow_v2 and acceptance.get('version') == 2:
+        raise ValueError('acceptance v2 is read-only')
     if not isinstance(record['git_commits'], list) or not isinstance(record['evidence_refs'], list):
         raise ValueError('task references must be lists')
     tags = record['tags']
@@ -188,7 +258,7 @@ class TaskStore:
         records = []
         identities, refs, requests = set(), set(), set()
         for path, record in entries:
-            _validate(record)
+            _validate(record, allow_v2=True)
             if path != self._path(record):
                 raise TaskConflict('task identity does not match its file')
             ref = (record['project_id'], record['origin'], record['number'])
@@ -233,6 +303,7 @@ class TaskStore:
         if set(fields) - (_MUTABLE - {'title'}):
             raise ValueError('unsupported task fields')
         body = {**copy.deepcopy(_DEFAULTS), **copy.deepcopy(fields), 'title': title}
+        check_acceptance_write(None, body['acceptance'])
         request_body = copy.deepcopy(body)
         request_body['acceptance'] = {k: body['acceptance'][k] for k in ('command', 'manifest_paths', 'required')}
         fingerprint = hashlib.sha256(_bytes(request_body)).hexdigest()
@@ -255,7 +326,7 @@ class TaskStore:
                       'creation_fingerprint': fingerprint}
             if record['status'] in {'done', 'paid'}:
                 record['completed_at'] = record['completed_at'] or now
-            _validate(record)
+            _validate(record, allow_v2=True)
             self._commit_files({self._path(record): _bytes(record)}, f'Create task {TaskRef(self.origin, number).display}')
             return _view(record)
 
@@ -267,12 +338,14 @@ class TaskStore:
             old = self._find(project, ref)
             if _view(old)['revision'] != expected_revision:
                 raise TaskConflict('task changed since it was read')
+            if 'acceptance' in fields:
+                check_acceptance_write(old['acceptance'], fields['acceptance'])
             if all(old[k] == v for k, v in fields.items()):
                 return _view(old)
             record = {**old, **copy.deepcopy(fields), 'updated_at': datetime.now(timezone.utc).isoformat()}
             if 'status' in fields and 'completed_at' not in fields:
                 record['completed_at'] = (old['completed_at'] or record['updated_at']) if record['status'] in {'done', 'paid'} else None
-            _validate(record)
+            _validate(record, allow_v2=True)
             self._commit_files({self._path(record): _bytes(record)}, f'Update task {TaskRef(record["origin"], record["number"]).display}')
             return _view(record)
 
@@ -333,6 +406,8 @@ class TaskStore:
                 new = merged.get(old['id'])
                 if new is None or any(old[k] != new[k] for k in immutable):
                     raise TaskConflict('sync cannot remove or rename existing task identities')
+                if old['acceptance'].get('version') == 2 and new['acceptance'].get('version') != 2:
+                    raise TaskConflict('sync cannot downgrade acceptance v2')
             # Only a validated native merge may advance the branch/worktree.
             self._git('merge', '--no-edit', remote_head)
             head = self.head
