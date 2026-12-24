@@ -358,6 +358,7 @@ class OrchestraMCP(FastMCP):
         offered = role_tool_names(_tool_names_for_access_mode(names, ACCESS_MODE), ROLE)
         if ROLE not in WORKFLOW_ROLES:
             offered.discard("workflow_run")
+            offered.discard("complete_task")
         if "restart_orchestra" in offered and not _is_orchestra_orchestrator_caller():
             offered.discard("restart_orchestra")
         return offered
@@ -1052,6 +1053,8 @@ def _is_keyed_mutation(
         return _nonempty_key(body.get("initial_delivery_id"))
     if clean_path == "/api/tm/tasks":
         return _nonempty_key(idempotency_key) or _nonempty_key(body.get("request_key"))
+    if re.fullmatch(r"/api/tm/tasks/(?:V-)?[0-9]+/complete", clean_path):
+        return _nonempty_key(body.get("request_key")) and body["request_key"] == idempotency_key
     if clean_path == "/api/merge-operations":
         return _nonempty_key(body.get("operation_id")) and _nonempty_key(body.get("expected_head"))
     return False
@@ -4067,6 +4070,33 @@ def _reject_lifecycle_status(status: str, tool: str) -> None:
             ),
             status=409,
         )
+
+
+@mcp.tool()
+async def complete_task(task_id: str, outcome: Literal["reported", "verified", "abandoned", "superseded"],
+                        evidence_id: str, request_key: str) -> dict:
+    """Accept your child's non-merge result without stopping or archiving the worker.
+    Use task_get's active task_run_id for reported, abandoned or superseded.
+    Preserved workflow candidate IDs support reported only, including after archive.
+    Verified requires independent proof. Retry with the identical key and arguments.
+    """
+    from app.task_refs import parse_task_ref
+
+    if ROLE not in WORKFLOW_ROLES:
+        raise ApiToolError(code="tool_not_allowed", message="parent role required", status=403)
+    try:
+        ref = parse_task_ref(task_id).key
+    except ValueError as exc:
+        raise ApiToolError(code="invalid_argument", message="invalid task ID") from exc
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_key):
+        raise ApiToolError(code="invalid_argument", message="invalid completion request key")
+    result = await _api(
+        "POST", f"/api/tm/tasks/{ref}/complete", idempotency_key=request_key,
+        json={"outcome": outcome, "evidence_id": evidence_id, "request_key": request_key},
+    )
+    if not isinstance(result, dict):
+        raise ApiToolError(code="invalid_response", message="retry with the same key and arguments")
+    return result
 
 
 @mcp.tool()

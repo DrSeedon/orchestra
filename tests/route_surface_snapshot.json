@@ -859,6 +859,12 @@
   ]
  ],
  [
+  "/api/tm/tasks/{task_id}/complete",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/transcribe",
   [
    "POST"
@@ -958,6 +964,12 @@
   "/api/workflows/{run_id}",
   [
    "GET"
+  ]
+ ],
+ [
+  "/api/workflows/{run_id}/candidate-result",
+  [
+   "POST"
   ]
  ],
  [

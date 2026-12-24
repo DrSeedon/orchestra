@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app import db, initial_deliveries, message_deliveries, workflow_runs as runs
+from app import db, initial_deliveries, message_deliveries, workflow_candidates, workflow_runs as runs
 from app.auth import check_internal_token
 from app.bg_jobs import bg_manager
 from app.mcp_proof import (
@@ -134,7 +134,13 @@ async def status(run_id: str, request: Request):
         raise HTTPException(403, "different parent")
     folder = runs.directory(run_id)
     events = bg._workflow_journal(folder / "journal.jsonl")
+    with db._conn() as connection:
+        candidates = [dict(row) for row in connection.execute(
+            "SELECT * FROM candidate_result_receipts WHERE workflow_run_id=? AND parent_session_id=?",
+            (run_id, parent["id"]),
+        )]
     return dict(state, results_path=str(folder / "results.json"), workers=list(runs.workers(run_id).values()),
+                candidate_result_receipts=candidates,
                 phases=[event.get("phase") for event in events if event.get("type") == "phase"],
                 journal=events[-20:])
 
@@ -153,14 +159,41 @@ def receipt(run, delivery_id, target_id=None):
         if not initial:
             raise PermissionError("unknown delivery")
         session_id = initial["session_id"]
-    if ((target_id and target_id != session_id)
-            or not any(worker["session_id"] == session_id and worker["scope"] == run["scope"]
-                       for worker in runs.workers(run["run_id"]).values())):
+    worker = next((w for w in runs.workers(run["run_id"]).values()
+                   if w["session_id"] == session_id and w["scope"] == run["scope"]), None)
+    if (target_id and target_id != session_id) or not worker:
         raise PermissionError("unrelated delivery")
     resource = (message_deliveries._resource(row, acceptance="ALREADY_ACCEPTED") if row
                 else initial_deliveries._resource(initial))
     return dict(resource, user_log_id=(row or initial)["user_log_id"],
+                candidate_result_required=bool(worker.get("assignment")),
                 restart_pending=runs.restart_pending(session_id))
+
+
+class CandidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: str
+    name: str
+    delivery_id: str
+    result_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+@router.post("/{run_id}/candidate-result")
+async def candidate_result(run_id: str, req: CandidateRequest, request: Request):
+    run = getattr(request.state, "workflow_run", None)
+    if not run or run["run_id"] != run_id or req.scope != run["scope"]:
+        raise HTTPException(403, "workflow grant required")
+    try:
+        runs.active(run_id)
+        worker = runs.member(run, req.name)
+        if runs.restart_pending(worker["session_id"]):
+            raise ValueError("worker recovering")
+        proof = workflow_candidates.preserve(run, worker, req.delivery_id, req.result_sha256)
+    except (PermissionError, KeyError) as error:
+        raise HTTPException(403, "workflow grant denied") from error
+    except ValueError as error:
+        raise HTTPException(409, "workflow result could not be confirmed") from error
+    return {"candidate_result_receipt": proof}
 
 
 async def authorize(request):
@@ -190,6 +223,9 @@ async def authorize(request):
         runs.active(run_id)
         if not isinstance(body, dict) or body.get("scope") != run["scope"]:
             raise PermissionError("wrong scope")
+        if path == f"/api/workflows/{run_id}/candidate-result":
+            runs.member(run, body["name"])
+            return
         if path == "/api/sessions":
             if body.get("parent_name") != run["parent_name"] or body.get("is_orchestrator"):
                 raise PermissionError("wrong parent or session kind")
@@ -205,6 +241,8 @@ async def authorize(request):
             receipt(run, query["delivery_id"], worker["session_id"])
         return
     if method == "DELETE" and not action and not worker["keep_branch"] and "force" not in query:
+        if not runs.restart_pending(worker["session_id"]):
+            runs.recover_candidate(run, worker)
         return
     if method == "POST":
         if action == "stop":

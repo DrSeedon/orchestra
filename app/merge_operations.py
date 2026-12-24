@@ -771,6 +771,9 @@ def _admission_evidence(
     }
     if admission.get("acceptance_decision"):
         evidence["acceptance_decision"] = dict(admission["acceptance_decision"])
+    if "task_outcome" in admission:
+        evidence["task_outcome"] = admission["task_outcome"]
+        evidence["contract"] = admission["contract"]
     if review:
         evidence["review"] = review
     return evidence
@@ -1136,6 +1139,14 @@ def _review_for_snapshot(accepted: dict[str, Any], request: dict[str, Any]) -> d
                             worker_head=str(accepted["worker_head"]))
 
 
+def _merge_task_oracle(session_id: str, bound_ref: str, request: dict) -> dict:
+    from app import acceptance
+
+    if not bound_ref and request.get("task_id"):
+        return acceptance.task_oracle_for_session(session_id, explicit_ref=request["task_id"])
+    return acceptance.task_oracle_for_session(session_id)
+
+
 def _prepare_admission_snapshot(
     accepted: dict[str, Any], request: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1167,7 +1178,7 @@ def _prepare_admission_snapshot(
         path.startswith("app/") or path.startswith("tests/")
         for path in changed
     )
-    task_oracle = acceptance.task_oracle_for_session(accepted["session_id"])
+    task_oracle = _merge_task_oracle(accepted["session_id"], accepted.get("task_id", ""), request)
     required = bool(task_oracle.get("required"))
     if nested_behavioral and not required:
         raise acceptance.AcceptanceCommandError(
@@ -1216,6 +1227,7 @@ def _prepare_admission_snapshot(
     return {
         "target": {"branch": target_branch, "sha": target_sha},
         "oracle": oracle,
+        **({"contract": task_oracle["contract"]} if "contract" in task_oracle else {}),
         "review": review,
     }
 
@@ -1242,12 +1254,20 @@ def _verify_accepted_snapshot(record: dict[str, Any]) -> tuple[dict[str, Any] | 
         f"{key} (accepted {value!r}, now {current.get(key)!r})"
         for key, value in expected.items() if current.get(key) != value
     ]
-    decision = (record.get("accepted_admission") or {}).get("acceptance_decision")
+    admission = record.get("accepted_admission") or {}
+    decision = admission.get("acceptance_decision")
     if decision:
         from app.work_review import assignment
         run = assignment(current["scope"], record["session_id"], str(current.get("task_id") or ""))
         if not run or run["receipt_id"] != decision.get("task_run_id") or run["status"] != "requested":
             mismatches.append("task_run")
+    if admission.get("contract") and not mismatches:
+        try:
+            oracle = _merge_task_oracle(record["session_id"], record["accepted_task_id"], record["request"])
+            if oracle.get("contract") != admission["contract"]:
+                mismatches.append("acceptance contract")
+        except ValueError:
+            mismatches.append("invalid acceptance contract")
     if mismatches:
         return current, f"session identity changed before merge: {', '.join(mismatches)}"
     status = _current_session_status(record["session_id"])
@@ -1381,6 +1401,10 @@ def _classify_failure(raw: dict[str, Any], message: str) -> tuple[str, dict[str,
         "upstream_state": raw.get("state"),
         "normalization": "LEGACY_UPSTREAM_ERROR",
     }
+    if raw.get("code") == "MERGE_CONTRACT_CHANGED":
+        return "MERGE_CONTRACT_CHANGED", details, _action(
+            "REVERIFY_TASK", "Verify the current task contract before starting a new merge.",
+        )
     if raw.get("code") == "TARGET_HEAD_CHANGED":
         details["target_recheck"] = raw.get("target_recheck") or {}
         return "TARGET_HEAD_CHANGED", details, _action(
@@ -1505,6 +1529,7 @@ def normalize_merge_result(
         and raw.get("target_before") == raw.get("target_after")
         and int(raw.get("commits_merged") or 0) == 0
         and not raw.get("conflicts")
+        and raw.get("code") != "MERGE_CONTRACT_CHANGED"
     )
     if no_commits_merged:
         raw = {
@@ -1687,7 +1712,23 @@ def normalize_merge_result(
         result["finalization"] = finalization
     if isinstance(raw.get("receipt"), dict):
         result["receipt"] = copy.deepcopy(raw["receipt"])
+    if state == "PARTIAL" and raw.get("code") == "MERGE_CONTRACT_CHANGED":
+        _require_reverification(result)
     return result
+
+
+def _require_reverification(result: dict) -> None:
+    result["retryable"] = False
+    result["error"] = _error(
+        "MERGE_CONTRACT_CHANGED",
+        "Git integration succeeded but verification does not cover the current task contract.",
+        operation_id=result["operation_id"],
+    )
+    result["next_action"] = _blocking_action(
+        "REVERIFY_TASK",
+        "Reconcile the landed commit and re-verify the revised task before completion.",
+        result["operation_id"],
+    )
 
 
 def _hub_archive_action(record: dict, result: dict, terminal: dict) -> dict:
@@ -1979,12 +2020,25 @@ def _recover_lost_checkpoint(operation_id: str, raw: dict[str, Any]) -> dict[str
 
 async def _resume_finalization(record: dict[str, Any]) -> dict[str, Any]:
     """Finish the DB stage of an operation whose Git commit already exists."""
+    from app import tm
     from app.routes.sessions import apply_merge_finalization
 
     operation_id = record["operation_id"]
     payload = json.loads(record["finalization_json"] or "{}")
     result = dict(record["result"])
+    # A crash just after checkpointing can leave the result JSON at RUNNING.
+    result["commit_point"] = "REACHED"
+    result["git"] = {**result.get("git", {}), "status": "SUCCEEDED"}
+    for key in ("target_before", "target_after"):
+        if payload.get(key):
+            result["git"][key] = payload[key]
     try:
+        admission = record.get("accepted_admission") or {}
+        if "contract" in admission and (
+            payload.get("contract") != admission["contract"]
+            or payload.get("outcome") != admission["task_outcome"]
+        ):
+            raise tm.MergeContractChanged("Merge journal does not match admission")
         applied = await apply_merge_finalization(payload)
     except Exception as exc:
         detail = f"merge finalization replay failed: {err_text(exc)}"
@@ -2005,8 +2059,8 @@ async def _resume_finalization(record: dict[str, Any]) -> dict[str, Any]:
                 {"code": "TASK_LINK_NOT_FOUND", "message": text}
                 for text in link_warnings
             ]
-        if result.get("commit_point") == "REACHED":
-            result["git"]["status"] = "SUCCEEDED"
+        if isinstance(exc, tm.MergeContractChanged):
+            _require_reverification(result)
         return result
     payload["stage"] = "APPLIED"
     await asyncio.to_thread(mark_finalization_applied, operation_id, payload)
@@ -2309,6 +2363,11 @@ async def _run_operation(operation_id: str) -> None:
                         expected_target_head=str(target.get("sha") or ""),
                         req={
                             **record["request"],
+                            **({
+                                "merge_schema_version": 2,
+                                "task_outcome": admission["task_outcome"],
+                                "contract": admission["contract"],
+                            } if "task_outcome" in admission else {}),
                             "operation_id": operation_id,
                             "target": str(target.get("branch") or ""),
                         },
@@ -2431,14 +2490,30 @@ def _can_auto_archive(record: dict[str, Any], result: dict[str, Any]) -> bool:
     if result.get("error"):
         return False
     finalization = result.get("finalization")
-    if isinstance(finalization, dict) and finalization.get("stage") != "APPLIED":
+    if not isinstance(finalization, dict):
+        return (
+            not record.get("accepted_task_id") and not request.get("task_id")
+            and record.get("finalization_stage") not in {"PENDING", "PREPARED"}
+        )
+    if finalization.get("stage") != "APPLIED" or request.get("next_task_id"):
         return False
-    if (
-        record.get("finalization_stage") in {"PENDING", "PREPARED"}
-        and not (isinstance(finalization, dict) and finalization.get("stage") == "APPLIED")
-    ):
-        return False
-    return True
+    admission = record.get("accepted_admission") or {}
+    if "contract" in admission:
+        return (
+            admission.get("task_outcome") == finalization.get("outcome") == "complete"
+            and finalization.get("contract") == admission["contract"]
+        )
+    # Older applied journals may omit the disposition. Also check the actual
+    # bindings just before removal so an incomplete task can never be requeued.
+    return finalization.get("outcome", request.get("task_outcome")) in {None, "complete"}
+
+
+def _has_open_merge_binding(session_id: str) -> bool:
+    with _conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM tm_tasks WHERE worker_session_id=? AND status='in_progress' LIMIT 1",
+            (session_id,),
+        ).fetchone() is not None
 
 
 async def _auto_archive_after_merge(
@@ -2546,6 +2621,8 @@ async def _auto_archive_after_merge(
                             f"({reason}); archive with kill_worker"
                         ),
                     }
+        if await asyncio.to_thread(_has_open_merge_binding, session_id):
+            return {"status": "FAILED", "error": "worker still owns an unfinished task"}
         await manager.remove(session_id, force=False)
         return {"status": "ARCHIVED"}
     except Exception as exc:
@@ -2761,6 +2838,7 @@ async def accept_merge_operation(
             existing["state"] == "PARTIAL"
             and existing["finalization_stage"] == "PENDING"
             and existing["commit_point"] == "REACHED"
+            and (existing["result"].get("error") or {}).get("code") != "MERGE_CONTRACT_CHANGED"
         ):
             # Отдельно от drift-проверки и ДО неё: воркер уже не там, где его приняли,
             # ровно потому, что этот мерж его подвинул. Замороженный payload описывает
@@ -2871,6 +2949,25 @@ async def accept_merge_operation(
             return _base_result(canonical_id, "FAILED", error=_error("MERGE_ACCEPTOR_REQUIRED", "An authenticated acceptor is required (orchestrator, owner, or full-cycle parent into its own branch)", operation_id=canonical_id, status=403)), 403
     if not _head_matches(request["expected_head"], accepted["worker_head"]):
         return _base_result(canonical_id, "FAILED", error=_error("WORK_HEAD_CHANGED", f"Worker HEAD is {accepted['worker_head']}, you accepted {request['expected_head']}; inspect the new result", operation_id=canonical_id, status=409)), 409
+    if accepted.get("task_id") or request.get("task_id"):
+        # Freeze the server decision separately from the caller hash. Old callers
+        # can continue work but never implicitly close it or give up the binding.
+        outcome = request.get("task_outcome") or "continue"
+        if (
+            outcome not in {"continue", "complete"}
+            or (task_outcome.strip() and merge_schema_version != 2)
+            or (outcome != "complete" and (auto_archive or request.get("next_task_id") or request.get("task_id")))
+        ):
+            error = _error(
+                "TASK_OUTCOME_REQUIRED",
+                "Use merge_schema_version=2 and task_outcome='complete' for archive or handoff. "
+                "An omitted outcome continues the bound task.",
+                operation_id=canonical_id, status=400,
+            )
+            return _base_result(canonical_id, "FAILED", error=error), 400
+        accepted["admission"]["task_outcome"] = outcome
+        # An unresolved binding cannot acquire a newly created contract at execution.
+        accepted["admission"].setdefault("contract", {})
     if task_run is not None:
         if task_run["status"] != "requested" or review.get("task_run_id") != task_run["receipt_id"]:
             return _base_result(canonical_id, "FAILED", error=_error("WORK_ASSIGNMENT_CHANGED", "Cannot bind acceptance to the current task and snapshot; inspect worker_wip again", operation_id=canonical_id, status=409)), 409

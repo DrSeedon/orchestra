@@ -473,13 +473,13 @@ def command_for_session(session_id: str) -> str:
     return str(task.get("command") or "")
 
 
-def task_oracle_for_session(session_id: str) -> dict:
+def task_oracle_for_session(session_id: str, *, explicit_ref: str = "") -> dict:
     from app import tm
 
     row = get_session(session_id)
     if not row:
         return {}
-    ref = str(row.get("task_id") or "").strip()
+    ref = str(row.get("task_id") or explicit_ref).strip()
     scope = (row.get("scope") or "").rstrip("/")
     if not ref or not scope:
         return {}
@@ -493,6 +493,7 @@ def task_oracle_for_session(session_id: str) -> dict:
         return {}
     oracle = tm.parse_acceptance_oracle(task.get("acceptance_oracle_json"))
     return {
+        "contract": tm.merge_contract(task),
         "task_id": ref,
         "command": str(task.get("acceptance_command") or "").strip(),
         "required": bool(oracle.get("required")),

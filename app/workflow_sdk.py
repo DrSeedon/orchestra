@@ -1,6 +1,7 @@
 """Python primitives for a single native Orchestra workflow process."""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -16,7 +17,11 @@ import httpx
 
 from app.antigravity_acp import REQUEST_TOO_LARGE, is_acp_error_banner, is_request_too_large
 from app.mcp_proof import WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER
+from app.runner.spool import atomic_write_json
 from app.session_state import RESTART_INPUTS
+
+TURN_END = re.compile(r"turn ended \(([^,)]+)[,)]")
+SUCCESS_REASONS = {"end_turn", "ok", "success", "completed", "stop"}
 
 
 @dataclass
@@ -34,6 +39,7 @@ class WorkflowResult:
     elapsed_s: float = 0
     error: str | None = None
     phase: str = ""
+    candidate_result_receipt: dict | None = None
 
     def __str__(self):
         return self.text
@@ -175,6 +181,8 @@ class WorkflowAgent:
         self.cursor = 0
         self.turns = []
         self.branch = ""
+        self.candidate_pending = False
+        self.candidate_required = False
         slug = re.sub("[^a-z0-9]+", "-", str(name or model).lower()).strip("-")[:26]
         self.name = f"{RUN_ID}-{slug}-{len(_workflow.agents) + 1}"
         self.path = f"/api/sessions/{self.name}"
@@ -217,6 +225,17 @@ class WorkflowAgent:
                             if attempt:
                                 raise
                             prompt = f"Repair the JSON: {error}. Return only valid JSON for {json.dumps(schema)}"
+                    if self.candidate_required:
+                        self.candidate_pending = True
+                        claim = dict(delivery_id=self.delivery_id,
+                                     result_sha256=hashlib.sha256(result.text.encode()).hexdigest())
+                        # The runner can be cut between validating a reply and receiving the ACK.
+                        # Recovery treats this hint as untrusted and checks the same server logs.
+                        atomic_write_json(_workflow.folder / f"candidate-{self.initial_delivery_id}.json", claim)
+                        response = await _api("POST", f"/api/workflows/{RUN_ID}/candidate-result",
+                                              json=dict(scope=SCOPE, name=self.name, **claim))
+                        result.candidate_result_receipt = response["candidate_result_receipt"]
+                        self.candidate_pending = False
                     result.ok = True
             except asyncio.CancelledError:
                 result.error = "cancelled"
@@ -237,9 +256,11 @@ class WorkflowAgent:
 
     async def _deliver(self, prompt):
         delivery_id = str(uuid.uuid4())
+        self.delivery_id = delivery_id
         initial = self.session_id is None
         parent = _workflow.request["parent_name"]
         if initial:
+            self.initial_delivery_id = delivery_id
             _workflow.record("worker", worker=self.name, model=self.model)
             info = await _api("POST", "/api/sessions", json=dict(
                 self.spawn, name=self.name, scope=SCOPE, parent_name=parent, model=self.model,
@@ -319,7 +340,7 @@ class WorkflowAgent:
                             raise WorkflowError("interrupted_by_restart")
                         # A submitted receipt plus idle is also visible during
                         # auto-resume. Only a persisted turn end proves completion.
-                        terminal = kind == "status" and row_id and re.match(r"turn ended \(([^,)]+)[,)]", content)
+                        terminal = kind == "status" and row_id and TURN_END.match(content)
                         if terminal:
                             if not submitted:
                                 submitted = submission(await _api("GET", path))
@@ -328,9 +349,7 @@ class WorkflowAgent:
                             if terminal[1] == REQUEST_TOO_LARGE:
                                 self.turns[-1].text = text
                                 raise WorkflowError(REQUEST_TOO_LARGE)
-                            if event.get("ok") is False or terminal[1] not in {
-                                "end_turn", "ok", "success", "completed", "stop",
-                            }:
+                            if event.get("ok") is False or terminal[1] not in SUCCESS_REASONS:
                                 if not text and submitted and terminal[1] == "provider_error":
                                     try:
                                         text = await logged_reply(row_id)
@@ -356,6 +375,7 @@ class WorkflowAgent:
             raise WorkflowError("interrupted_by_restart")
         if not submission(final) or ended_at <= baseline:
             raise WorkflowError("worker completion no longer matches delivery")
+        self.candidate_required = final.get("candidate_result_required", False)
         return text or await logged_reply(ended_at)
 
     async def _inspect(self):
@@ -375,6 +395,9 @@ class WorkflowAgent:
             return
         self.closed = True
         if not self.session_id:
+            return
+        if self.candidate_pending:
+            _workflow.record("cleanup_pending", worker=self.name, error="candidate receipt pending")
             return
         try:
             wip = await self._inspect()

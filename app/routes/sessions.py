@@ -12,7 +12,7 @@ import subprocess
 import time
 import uuid
 from collections import Counter
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Literal
@@ -3316,7 +3316,7 @@ async def _finalize_committed_merge(
     merged_commits: dict,
 ) -> dict:
     """Run the durable checkpoint and the DB stage of a merge that already committed."""
-    from app import merge_operations as _ops
+    from app import merge_operations as _ops, tm as _tm
     from app.ia import merge_receipts
 
     finalization["commits"] = merged_commits
@@ -3370,6 +3370,8 @@ async def _finalize_committed_merge(
     except Exception as error:
         detail = err_text(error)
         logger.error("merge finalization failed operation_id=%s: %s", operation_id, detail)
+        if isinstance(error, _tm.MergeContractChanged):
+            result["code"] = "MERGE_CONTRACT_CHANGED"
         result.update(
             ok=False,
             state="partial",
@@ -3745,15 +3747,19 @@ async def execute_merge_session(
                         next_task=task_identity,
                         operation_id=operation_id,
                         explicit_task_binding=bool(req.get("task_id")),
+                        contract=req.get("contract"),
                     )
                 except ValueError as e:
-                    return _merge_not_reached(
+                    refused = _merge_not_reached(
                         str(e),
                         target_branch=target,
                         worker_branch=pinned_branch,
                         worker_head=merge_head,
                         http_status=409,
                     )
+                    if isinstance(e, _tm.MergeContractChanged):
+                        refused["code"] = "MERGE_CONTRACT_CHANGED"
+                    return refused
                 finalization["target_branch"] = target
                 finalization["worker_head"] = merge_head
 
@@ -3782,17 +3788,38 @@ async def execute_merge_session(
                 finalization["candidate_refs"] = canonical
                 return canonical
 
-            def _prepare_finalization(target_before: str, expected_tree: str) -> None:
-                """Freeze the pre-Git journal under the repo lock, before any mutation."""
-                finalization["target_before"] = target_before
-                finalization["expected_tree"] = expected_tree
-                if operation_id:
-                    _ops.save_prepared_finalization(operation_id, finalization)
+            def _merge(*args, **kwargs):
+                # Enter at the last pre-mutation callback under the repo lock.
+                # Keep the canonical task lock through update-ref (including hooks)
+                # on this same thread, without holding a SQLite transaction.
+                with ExitStack() as locks:
+                    drifted = False
+
+                    def prepare(target_before: str, expected_tree: str) -> None:
+                        nonlocal drifted
+                        finalization["target_before"] = target_before
+                        finalization["expected_tree"] = expected_tree
+                        if operation_id:
+                            _ops.save_prepared_finalization(operation_id, finalization)
+                        if "contract" in finalization:
+                            locks.enter_context(_tm.active_runtime().operation())
+                            try:
+                                _tm.check_merge_reservation(finalization)
+                            except _tm.MergeContractChanged:
+                                drifted = True
+                                raise
+
+                    result = merge_worktree_to_main(
+                        *args, prepare=prepare if finalization is not None else None, **kwargs,
+                    )
+                    if drifted:
+                        result["code"] = "MERGE_CONTRACT_CHANGED"
+                    return result
 
             git_started = time.perf_counter()
             try:
                 result = await asyncio.to_thread(
-                    merge_worktree_to_main,
+                    _merge,
                     worktree_path,
                     row_scope,
                     target_branch=target,
@@ -3803,7 +3830,6 @@ async def execute_merge_session(
                     waived_by=str(req.get("waived_by") or ""),
                     primary_task_ref=primary_task_ref,
                     operation_id=operation_id if finalization is not None else "",
-                    prepare=_prepare_finalization if finalization is not None else None,
                     resolve_refs=(
                         _resolve_candidate_refs if finalization is not None else None
                     ),

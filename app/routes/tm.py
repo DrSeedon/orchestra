@@ -102,8 +102,55 @@ def _acceptance_actor(request: Request) -> tuple[dict, str]:
     return actor, caller_scope
 
 
+def _agent_completion(request: Request, status: str | None) -> bool:
+    """Keep dashboard edits intact. Agent completion must have an acceptance receipt."""
+    if status not in {"done", "paid"}:
+        return False
+    from app.auth import check_internal_token, validate_session
+    from app.mcp_proof import PROOF_HEADER
+
+    agent = ("x-orchestra-session-id" in request.headers or PROOF_HEADER in request.headers
+             or check_internal_token(request.headers.get("authorization", "")))
+    return agent and not validate_session(request.cookies.get("session", ""))
+
+
+class TaskCompletionRequest(BaseModel, extra="forbid"):
+    outcome: str
+    evidence_id: str = Field(min_length=1, max_length=256)
+    request_key: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/tasks/{task_id}/complete")
+async def tm_complete_task(task_id: str, req: TaskCompletionRequest, request: Request):
+    from app.auth import check_internal_token
+    from app.mcp_proof import PROOF_HEADER, check_mcp_proof
+    from app.task_completion import CompletionConflict, complete_task
+    from app.task_store import TaskConflict
+
+    actor_id = request.headers.get("x-orchestra-session-id", "").strip()
+    if (not check_internal_token(request.headers.get("authorization", ""))
+            or not check_mcp_proof(actor_id, request.headers.get(PROOF_HEADER, ""))):
+        return JSONResponse({"error": "parent MCP authentication required"}, status_code=403)
+    if request.headers.get("idempotency-key", req.request_key) != req.request_key:
+        return JSONResponse({"error": "conflicting request keys"}, status_code=400)
+    try:
+        return await asyncio.to_thread(
+            complete_task, task_id, req.outcome, req.evidence_id, req.request_key, actor_id=actor_id,
+        )
+    except PermissionError:
+        return JSONResponse({"error": "unauthorized task completion"}, status_code=403)
+    except CompletionConflict as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    except TaskConflict:
+        return JSONResponse({"error": "task storage conflict, retry with the same key"}, status_code=409)
+    except ValueError:
+        return JSONResponse({"error": "invalid task completion request"}, status_code=400)
+
+
 @router.post("/tasks")
 async def tm_create_task(req: TmTaskCreate, request: Request):
+    if _agent_completion(request, req.status):
+        return JSONResponse({"error": "use complete_task for non-merge acceptance"}, status_code=403)
     raw_request_key = (
         request.headers.get("idempotency-key")
         or request.headers.get("x-request-id")
@@ -266,6 +313,8 @@ async def tm_update_task(
     project: str = "",
     scope: str = "",
 ):
+    if _agent_completion(request, req.status):
+        return JSONResponse({"error": "use complete_task for non-merge acceptance"}, status_code=403)
     try:
         caller_scope = ""
         requested_command = (req.acceptance_command or "").strip()

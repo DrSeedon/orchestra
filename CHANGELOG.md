@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Merges recheck task requirements before committing and closing a task.
+  Parents can accept saved workflow results after worker cleanup and safely
+  retry task completion without a merge.
+
 - **Changed** Telegram `/limits` includes all dashboard quota profiles, OpenRouter
   counters and fresh cached relay capacity in the live card.
 

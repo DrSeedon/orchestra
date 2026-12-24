@@ -178,6 +178,35 @@ def _ensure_persistent_worker_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_task_completion_schema(connection: sqlite3.Connection) -> None:
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS task_completions (
+            operation_id TEXT PRIMARY KEY,
+            actor_id TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            task_stable_id TEXT NOT NULL,
+            task_revision TEXT NOT NULL,
+            sync_revision INTEGER NOT NULL,
+            task_run_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            evidence_id TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK(outcome IN ('reported','verified','abandoned','superseded')),
+            created_at TEXT NOT NULL,
+            applied_at TEXT,
+            UNIQUE(actor_id, request_key)
+        )
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS task_archive_revisions (
+            task_run_id TEXT PRIMARY KEY,
+            before_revision TEXT NOT NULL,
+            after_revision TEXT NOT NULL
+        )
+    """)
+
+
 def _ensure_codex_speed_schema(connection: sqlite3.Connection) -> None:
     if not any(row[1] == "codex_speed" for row in connection.execute("PRAGMA table_info(sessions)")):
         connection.execute("ALTER TABLE sessions ADD COLUMN codex_speed TEXT NOT NULL DEFAULT 'standard'")
@@ -560,6 +589,8 @@ def _ensure_runtime_sink_schema(connection: sqlite3.Connection) -> None:
 
 
 def init_db(path: Path | None = None) -> None:
+    from app.workflow_candidates import ensure_schema as ensure_workflow_candidates
+
     with _conn(path) as connection:
         version = connection.execute('PRAGMA user_version').fetchone()[0]
         if version == SCHEMA_VERSION:
@@ -568,6 +599,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_session_model_reasons_schema(connection)
             _ensure_codex_speed_schema(connection)
             _ensure_persistent_worker_schema(connection)
+            _ensure_task_completion_schema(connection)
             if not any(row[1] == "effort_pinned" for row in connection.execute("PRAGMA table_info(sessions)")):
                 connection.execute("ALTER TABLE sessions ADD COLUMN effort_pinned INTEGER NOT NULL DEFAULT 0")
             columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
@@ -584,6 +616,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_merge_recovery_index(connection)
             _ensure_message_delivery_indexes(connection)
             _ensure_runtime_attachments_schema(connection)
+            ensure_workflow_candidates(connection)
             return
         if version or connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
             raise RuntimeError('database schema needs offline migration before starting Orchestra')
@@ -595,6 +628,7 @@ def init_db(path: Path | None = None) -> None:
             [(key, now) for key in ('tool_error_collector_started_at','turn_usage_collector_started_at')])
         _ensure_usage_analytics_schema(connection)
         _ensure_persistent_worker_schema(connection)
+        _ensure_task_completion_schema(connection)
         _ensure_session_model_reasons_schema(connection)
         _ensure_restart_cut_turns_schema(connection)
         _ensure_antigravity_quota_wakes_schema(connection)
@@ -604,6 +638,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_dashboard_sessions_schema(connection)
         _ensure_message_delivery_indexes(connection)
         _ensure_runtime_attachments_schema(connection)
+        ensure_workflow_candidates(connection)
         _ensure_runtime_sink_schema(connection)
         connection.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 

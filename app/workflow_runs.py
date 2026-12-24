@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import re
+import stat
 import weakref
+from contextlib import nullcontext
 from pathlib import Path
 
-from app import db
+from app import db, workflow_candidates
 from app.deps import manager
 from app.mcp_proof import issue_workflow_token
 from app.runner.spool import atomic_write_json
@@ -84,6 +86,10 @@ def register(run, session, req):
         "keep_branch": req.keep_branch, "initial_delivery_id": req.initial_delivery_id,
         "model": req.model, "branch": session.branch, "intent": intent(req),
     }
+    if session.task_id:
+        with db._conn() as connection:
+            worker = roster[req.name]
+            worker["assignment"] = workflow_candidates.assignment(connection, run, worker)
     save(run_id, "workers.json", {"workers": roster})
     db.kv_set(f"workflow_child:{session.id}", run_id)
 
@@ -117,13 +123,13 @@ def runner_command(run_id, job_id):
     return [PYTHON, "-I", "-S", "-c", bootstrap, PYTHON, "-m", "app.workflow_runner", folder], env
 
 
-def restart_pending(session_id):
+def restart_pending(session_id, *, connection=None):
     """Startup publishes idle before the staggered wake, then retires the cut at submit."""
     live = manager.get(session_id)
     if live and (live.status == "interrupted" or live._restart_cut_pending
                  or (live.status == "running" and live._restart_recovery_turn)):
         return True
-    with db._conn() as connection:
+    with nullcontext(connection) if connection is not None else db._conn() as connection:
         return bool(connection.execute(
             """SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND status='interrupted')
                 OR EXISTS(SELECT 1 FROM restart_cut_turns WHERE session_id=?)
@@ -156,6 +162,27 @@ def cancel_pending(run, worker):
         message_deliveries.cancel_message_delivery(row["delivery_id"], run["parent_session_id"])
 
 
+def recover_candidate(run, worker):
+    """Replay only the SDK's last validated result, including after grant expiry."""
+    if not worker.get("assignment"):
+        return
+    path = directory(run["run_id"]) / f"candidate-{worker['initial_delivery_id']}.json"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return  # Failed or interrupted SDK turns publish no result.
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("invalid candidate file")
+        raw = stream.read(513)
+    if len(raw) > 512:
+        raise ValueError("invalid candidate size")
+    claim = json.loads(raw)
+    if not isinstance(claim, dict) or set(claim) != {"delivery_id", "result_sha256"}:
+        raise ValueError("invalid candidate record")
+    return workflow_candidates.preserve(run, worker, claim["delivery_id"], claim["result_sha256"])
+
+
 async def cleanup_worker(run, worker):
     from app.routes.sessions import archive_session_checked, session_wip
     from app.workflow_sdk import clean_wip
@@ -168,6 +195,7 @@ async def cleanup_worker(run, worker):
     found = manager.get_by_name(name, scope)
     if not found or found.id != worker["session_id"]:
         return
+    recover_candidate(run, worker)
     if found.loaded and found.status.value == "running":
         await manager.stop_worker(found.id)
     if not worker["keep_branch"] and clean_wip(await session_wip(name, scope)):
@@ -177,21 +205,26 @@ async def cleanup_worker(run, worker):
 
 
 async def finish(run_id, job_id, status):
-    run = read(run_id)
-    if run["bg_job_id"] != job_id or run["status"] != "active":
-        return
-    run["status"] = status
-    save(run_id, "state.json", run)
     async with lock(run_id):
+        run = read(run_id)
+        if run["bg_job_id"] != job_id or (run["status"] != "active" and not run.get("cleanup_pending")):
+            return
+        # Revoke callbacks first. A controller cut here must still allow the job's
+        # terminal notification to resume cleanup using the signed roster.
+        if run["status"] == "active":
+            run.update(status=status, cleanup_pending=True)
+            save(run_id, "state.json", run)
         roster = workers(run_id)
-    for worker in roster.values():
-        try:
-            await cleanup_worker(run, worker)
-        except Exception:
-            logger.exception("workflow cleanup failed for %s/%s", run_id, worker["name"])
-    folder = directory(run_id)
-    if not (folder / "results.json").exists():
-        result = dict(run, ok=False, error=status, elapsed_s=None, phases=[], logs=[],
-                      workers=list(roster.values()), results=[], output_truncated=False)
-        atomic_write_json(folder / "results.json", result)
-        atomic_write_json(folder / "manifest.json", dict(result, finished=True, complete=False))
+        for worker in roster.values():
+            try:
+                await cleanup_worker(run, worker)
+            except Exception:
+                logger.exception("workflow cleanup failed for %s/%s", run_id, worker["name"])
+        run.pop("cleanup_pending")
+        folder = directory(run_id)
+        if not (folder / "results.json").exists():
+            result = dict(run, ok=False, error=run["status"], elapsed_s=None, phases=[], logs=[],
+                          workers=list(roster.values()), results=[], output_truncated=False)
+            atomic_write_json(folder / "results.json", result)
+            atomic_write_json(folder / "manifest.json", dict(result, finished=True, complete=False))
+        save(run_id, "state.json", run)
