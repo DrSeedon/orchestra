@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Acceptance checks isolate their environment, redact and bound output,
+  stop their process group on timeout and catch failures in shell pipelines.
+  Merge receipts distinguish completed checks from skipped or unverified checks.
+
 - **Fixed** Direct Hub Codex and Grok sessions count each native turn once.
   Session details accept `include_usage=true` to show cached and fresh input
   together, with separate counts for reported, estimated and unknown usage.

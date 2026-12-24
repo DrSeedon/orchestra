@@ -3286,6 +3286,12 @@ def _compact_merge_result(result: dict[str, Any]) -> dict[str, Any]:
         "status", "target_branch", "target_after", "worker_branch", "commits_merged",
         "head_drift", "worker_head", "worker_head_pinned", "diff_insertions", "diff_excluded_insertions",
     ) if key in git}
+    acceptance = result.get("acceptance") or {}
+    if "check_status" in acceptance:
+        compact["acceptance"] = {
+            "check_status": acceptance["check_status"],
+            "reason": acceptance.get("reason", ""),
+        }
     compact["test_gate"] = gate(test)
     compact["mutation_gate"] = gate(mutation)
     error = result.get("error")

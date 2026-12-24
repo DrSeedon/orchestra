@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
+import re
+import selectors
 import shlex
+import signal
 import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
 
 from app.db import get_session
+from app.publication_secrets import archive_safe_text, secret_name
+from app.runtime_history import sanitize_sensitive_text
+from app.secret_mask import _NAMED
 
 PASSED = "passed"
 FAILED = "failed"
@@ -87,7 +98,7 @@ def _apparent_shell_syntax(command: str) -> str:
 
 
 def parse_acceptance_command(command: str) -> list[str]:
-    """Return the exact argv executed by the shell=False acceptance runner."""
+    """Parse literal argv. The runner hardens explicit shell wrappers at launch."""
     cmd = (command or "").strip()
     if not cmd:
         return []
@@ -112,6 +123,12 @@ def parse_acceptance_command(command: str) -> list[str]:
             "or clear the acceptance command explicitly.",
         )
 
+    if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", argv[0]):
+        raise AcceptanceCommandError(
+            "environment_assignment",
+            "acceptance_command must start with an executable. Remove the KEY=VALUE "
+            "prefix or set non-sensitive variables inside an explicit bash -c script.",
+        )
     if argv[0] in _SHELL_EXECUTABLES:
         if len(argv) != 3 or argv[1] not in {"-c", "-lc"} or not argv[2].strip():
             raise AcceptanceCommandError(
@@ -133,10 +150,104 @@ def parse_acceptance_command(command: str) -> list[str]:
     return argv
 
 
-def _tail(text: str) -> str:
-    if len(text) <= _OUTPUT_TAIL:
-        return text
+def redact_diagnostic(text: str) -> str:
+    """Strip credential values before truncation, including the display mask's tail."""
+    # Use only in-memory literals. Do not load any project or service files here.
+    literals = [
+        (name, value) for name, value in os.environ.items()
+        if value and (secret_name(name) or name.endswith("_ACCESS_KEY"))
+    ]
+    text = archive_safe_text(text, literals)
+    text = re.sub(r"://[^\s/@]+@", "://[redacted]@", text)
+    text = sanitize_sensitive_text(text)
+    if "PRIVATE KEY-----" in text:
+        return "[redacted]"
+    # Avoid quadratic matching on long runs of dashes in test separators.
+    text = re.sub(r"-{128,}", "---", text)
+    text = _NAMED.sub("[redacted]", text)
+    # A CLI option's argument can span multiple quoted words or lines.
+    for option in re.findall(r"--([\w.-]+)\s+", text):
+        if secret_name(option):
+            return "[redacted]"
+    text = re.sub(r"""(?im)\b(?:\w+_)?ACCESS[_-]KEY['"]?\s*[:=].*""", "[redacted]", text)
     return text[-_OUTPUT_TAIL:]
+
+
+def _environment(home: str) -> dict[str, str]:
+    """Disposable service state and no inherited credentials or startup hooks."""
+    return {
+        "PATH": os.pathsep.join((str(Path(sys.executable).parent), "/usr/local/bin", os.defpath)),
+        "HOME": home, "TMPDIR": home, "LANG": "C.UTF-8",
+        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "ORCHESTRA_DB_PATH": os.path.join(home, "checks.db"),
+        "ORCHESTRA_TASK_REPOSITORY": os.path.join(home, "tasks"),
+        "ORCHESTRA_RUNNER_SOCKET": os.path.join(home, "runner.sock"),
+        "ORCHESTRA_ACP_MUX_SOCKET": os.path.join(home, "mux.sock"),
+        "ORCHESTRA_ACP_OFFLINE": "1",
+    }
+
+
+def _launch_argv(argv: list[str]) -> list[str]:
+    if argv[0] not in _SHELL_EXECUTABLES:
+        return argv
+    # Some /bin/sh implementations lack pipefail. Use Bash in POSIX mode for sh.
+    # Even -lc must not run a profile that resets HOME/PATH or imports secrets.
+    posix = ["--posix"] if Path(argv[0]).name == "sh" else []
+    return ["/bin/bash", "--noprofile", "--norc", *posix, "-o", "pipefail", *argv[1:]]
+
+
+def _capture(argv: list[str], cwd: str, home: str, budget: float) -> tuple[int | None, str]:
+    """Drain both pipes fairly under one deadline, even after the leader exits."""
+    deadline = time.monotonic() + budget
+    proc = subprocess.Popen(
+        _launch_argv(argv), cwd=cwd, env=_environment(home), shell=False,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    tails = [bytearray(), bytearray()]
+    limit = 4 * _OUTPUT_TAIL
+    code = None
+    try:
+        with proc.stdout, proc.stderr, selectors.DefaultSelector() as selector:
+            for stream, tail in zip((proc.stdout, proc.stderr), tails):
+                selector.register(stream, selectors.EVENT_READ, tail)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                for key, _ in selector.select(remaining):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    key.data.extend(chunk)
+                    del key.data[:-(limit + 1)]
+            else:
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        # Keep the leader unreaped until EOF or timeout so its PGID cannot be
+        # reused while a descendant still holds a pipe. Never wait for more EOFs.
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def diagnostic(tail: bytearray) -> str:
+        # The beginning of a clipped line may have held a credential label.
+        if len(tail) > limit:
+            tail = tail.partition(b"\n")[2]
+        return redact_diagnostic(tail.decode("utf-8", "replace"))
+
+    # Also cover a credential split between the two concatenated streams.
+    return code, redact_diagnostic("".join(map(diagnostic, tails)))
 
 
 def run_command(
@@ -145,78 +256,52 @@ def run_command(
     *,
     timeout: float | None = None,
 ) -> dict:
-    """Run an operator-registered command. Never reads DONE text.
-
-    passed — process started and exited 0
-    failed — process started and exited non-zero
-    inconclusive — did not start or did not finish (timeout, missing cwd, bad argv)
-    skipped — empty command (caller decides whether to merge)
-    """
+    """Run a registered check. Isolation covers process state, not filesystem access."""
     budget = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
     cmd = (command or "").strip()
     if not cmd:
-        return {"status": SKIPPED, "reason": "no_command", "exit_code": None, "output": ""}
+        return {
+            "status": SKIPPED, "check_status": "unverified", "reason": "no_command",
+            "exit_code": None, "output": "",
+        }
+    unknown = {"status": INCONCLUSIVE, "check_status": "unverified", "exit_code": None}
     try:
         argv = parse_acceptance_command(cmd)
     except AcceptanceCommandError as exc:
         return {
-            "status": INCONCLUSIVE,
-            "reason": "invalid_acceptance_command",
+            **unknown, "reason": "invalid_acceptance_command",
             "validation_error": exc.reason,
             "guidance": FIX_ACCEPTANCE_THEN_RETRY,
-            "exit_code": None,
-            "output": str(exc),
+            "output": redact_diagnostic(str(exc)),
         }
     if not cwd or not Path(cwd).is_dir():
-        return {
-            "status": INCONCLUSIVE, "reason": "cwd_missing",
-            "exit_code": None, "output": "",
-        }
+        return {**unknown, "reason": "cwd_missing", "output": ""}
+    if not math.isfinite(budget) or budget <= 0:
+        return {**unknown, "reason": "timeout", "output": ""}
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=budget,
-            check=False,
-            shell=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="acceptance-") as home:
+            code, output = _capture(argv, cwd, home, budget)
     except FileNotFoundError:
-        return {
-            "status": INCONCLUSIVE, "reason": "not_found",
-            "exit_code": None, "output": argv[0],
-        }
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") + (exc.stderr or "")
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", "replace")
-        return {
-            "status": INCONCLUSIVE, "reason": "timeout",
-            "exit_code": None, "output": _tail(out),
-        }
-    except OSError as exc:
-        return {
-            "status": INCONCLUSIVE, "reason": "os_error",
-            "exit_code": None, "output": str(exc),
-        }
-    output = _tail((proc.stdout or "") + (proc.stderr or ""))
-    if proc.returncode == 0:
-        return {"status": PASSED, "reason": "", "exit_code": 0, "output": output}
+        return {**unknown, "reason": "not_found", "output": "Executable or interpreter missing."}
+    except (OSError, ValueError, OverflowError):
+        return {**unknown, "reason": "os_error", "output": "Cannot run acceptance check."}
+    if code is None:
+        return {**unknown, "reason": "timeout", "output": output}
+    status = PASSED if code == 0 else FAILED
     return {
-        "status": FAILED, "reason": "exit_nonzero",
-        "exit_code": proc.returncode, "output": output,
+        "status": status, "check_status": status, "reason": "" if code == 0 else "exit_nonzero",
+        "exit_code": code, "output": output,
     }
 
 
 def _git(worktree: str, *args: str, timeout: float = 30.0) -> str:
     proc = subprocess.run(
-        ["git", *args], cwd=worktree, capture_output=True, text=True,
-        timeout=timeout, check=False,
+        ["git", *args], cwd=worktree, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"},
+        text=True, timeout=timeout, check=False,
     )
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        raise ValueError(f"git {' '.join(args)} failed: {detail}")
+        raise ValueError(f"git {args[0]} failed with exit {proc.returncode}")
     return proc.stdout
 
 
@@ -354,27 +439,32 @@ def evaluate_pinned_oracle(
 ) -> dict:
     if not isinstance(oracle, dict) or not oracle.get("command"):
         return {
-            "status": FAILED, "reason": "oracle_missing", "exit_code": None,
+            "status": FAILED, "check_status": "unverified",
+            "reason": "oracle_missing", "exit_code": None,
             "output": "", "command": "",
         }
+    command = str(oracle["command"])
+    unchecked = {
+        "check_status": "unverified", "exit_code": None,
+        "command": redact_diagnostic(command),
+    }
     try:
         mutated = _verify_pinned_inputs(oracle, worktree_path)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return {
-            "status": INCONCLUSIVE, "reason": "oracle_verification_failed",
-            "exit_code": None, "output": str(exc),
-            "command": str(oracle.get("command") or ""),
+            **unchecked, "status": INCONCLUSIVE, "reason": "oracle_verification_failed",
+            "output": "Cannot compare the pinned inputs with the candidate.",
         }
     if mutated:
+        paths = [redact_diagnostic(path) for path in mutated]
         return {
-            "status": FAILED, "reason": "oracle_input_mutated", "exit_code": None,
-            "output": ", ".join(mutated), "mutated_inputs": mutated,
-            "command": str(oracle["command"]),
+            **unchecked, "status": FAILED, "reason": "oracle_input_mutated",
+            "output": ", ".join(paths)[-_OUTPUT_TAIL:], "mutated_inputs": paths,
         }
-    result = run_command(str(oracle["command"]), worktree_path, timeout=timeout)
+    result = run_command(command, worktree_path, timeout=timeout)
     if result["status"] == SKIPPED:
         result = {**result, "status": FAILED, "reason": "oracle_skipped"}
-    result["command"] = str(oracle["command"])
+    result["command"] = unchecked["command"]
     return result
 
 
@@ -415,5 +505,5 @@ def task_oracle_for_session(session_id: str) -> dict:
 def evaluate_for_merge(*, session_id: str, worktree_path: str) -> dict:
     command = command_for_session(session_id)
     result = run_command(command, worktree_path)
-    result["command"] = command
+    result["command"] = redact_diagnostic(command)
     return result

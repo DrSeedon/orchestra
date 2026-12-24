@@ -151,6 +151,39 @@ def _action(code: str, message: str) -> dict[str, str]:
     return {"code": code, "message": _text(message, code)}
 
 
+def _acceptance_action(result: dict[str, Any]) -> dict[str, str]:
+    from app.acceptance import FIX_ACCEPTANCE_THEN_RETRY
+
+    reason = result.get("reason")
+    if reason == "exit_nonzero":
+        return _action(
+            "INSPECT_ACCEPTANCE_FAILURE",
+            "Reproduce the failing check and fix the candidate or its setup. "
+            "Keep the acceptance criteria intact and start a new merge.",
+        )
+    if reason == "oracle_input_mutated":
+        return _action(
+            "RESTORE_ORACLE_INPUTS",
+            "Restore the pinned tests and configuration, then start a new merge.",
+        )
+    if reason == "invalid_acceptance_command":
+        return _action(
+            FIX_ACCEPTANCE_THEN_RETRY,
+            "Correct the registered command syntax, then start a new merge.",
+        )
+    if reason == "timeout":
+        return _action(
+            "INSPECT_ACCEPTANCE_TIMEOUT",
+            "Check for blocked subprocesses or slow tests and confirm the time budget "
+            "before starting a new merge.",
+        )
+    return _action(
+        "INVESTIGATE_ACCEPTANCE",
+        "Check the executable, dependencies, worktree and pinned inputs. "
+        "Resolve the incomplete check before starting a new merge.",
+    )
+
+
 def _test_gate_recovery(test_gate: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
     """Diagnose structured gate evidence; FAILED operations only replay their receipt."""
     reason = str(test_gate.get("reason") or "unknown")
@@ -2142,11 +2175,14 @@ async def _run_operation(operation_id: str) -> None:
                     str(oracle.get("command") or ""),
                     current["worktree_path"],
                 )
-                acceptance["command"] = str(oracle.get("command") or "")
+                acceptance["command"] = acceptance_module.redact_diagnostic(
+                    str(oracle.get("command") or ""),
+                )
                 oracle_status = str(acceptance.get("status") or INCONCLUSIVE)
             elif not legacy_unpinned:
                 acceptance = {
-                    "status": PASSED,
+                    "status": PASSED,  # Legacy gate disposition, no check was run.
+                    "check_status": "not_required",
                     "reason": "not_required",
                     "exit_code": 0,
                     "output": "",
@@ -2189,10 +2225,7 @@ async def _run_operation(operation_id: str) -> None:
                     worker_branch=record["accepted_worker_branch"],
                     worker_head=record["accepted_worker_head"],
                     error=error,
-                    next_action=_action(
-                        "FIX_ACCEPTANCE_THEN_RETRY",
-                        "Fix the registered acceptance command, then start a new merge.",
-                    ),
+                    next_action=_acceptance_action(acceptance),
                 )
                 result["acceptance"] = acceptance
                 result["admission"] = _admission_evidence(
@@ -2806,11 +2839,13 @@ async def accept_merge_operation(
             _prepare_admission_snapshot, accepted, request,
         )
     except Exception as exc:
+        from app.acceptance import redact_diagnostic
+
         reason = getattr(exc, "reason", "")
         code = "ORACLE_MISSING" if reason == "oracle_missing" else "ORACLE_METADATA_INVALID"
         error = _error(
             code,
-            str(exc),
+            redact_diagnostic(str(exc)),
             operation_id=canonical_id,
             status=409,
             details={"exception_type": type(exc).__name__},
