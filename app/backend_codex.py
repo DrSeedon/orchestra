@@ -3513,6 +3513,10 @@ class CodexBackend(JsonRpcStdioTransport):
             "model_error": model_error,
             "errors": [model_error] if model_error else [],
         }
+        # A direct Hub turn may contain many calls and steers. Only the
+        # native terminal closes it, independently of token availability.
+        if self._relay_spec and turn_id:
+            metadata["num_turns"] = 1
         events = []
         if self._last_call_cache and self._last_call_cache[0] == turn_id:
             metadata["last_call_cache_read"] = self._last_call_cache[1]

@@ -24,6 +24,16 @@ class CostTracker:
     def __init__(self, s: "AgentSession") -> None:
         self.s = s
         self._cost_gap = False
+        self._last_relay_terminal = ""
+
+    @property
+    def direct_relay_turns(self) -> bool:
+        return (getattr(self.s, "backend_type", None) in ("codex", "grok")
+                and (getattr(self.s, "model", "") or "").startswith("hub-"))
+
+    def restore_relay_terminal(self, event_id: str) -> None:
+        """A runner can replay the unacknowledged terminal after restart."""
+        self._last_relay_terminal = event_id
 
     def adopt_session_id(self, sid: str | None) -> bool:
         """Switch to the native session id; True when it changed."""
@@ -49,6 +59,12 @@ class CostTracker:
         nt = meta.get("num_turns", 0)
         s._last_turn_ok = ok
         s._last_stop_reason = sr
+        event_id = meta.get("event_id")
+        if event_id and nt and self.direct_relay_turns:
+            if event_id == self._last_relay_terminal:
+                s._turn_cost = 0.0
+                return ok, sr, 0
+            self._last_relay_terminal = event_id
 
         self.adopt_session_id(meta.get("session_id"))
         new_cost = meta.get("cost_usd", 0)

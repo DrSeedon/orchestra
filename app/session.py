@@ -790,6 +790,7 @@ class AgentSession:
     _handoff_config_dir: str = field(default="", repr=False)
     _handoff_recovery_required: bool = field(default=False, repr=False)
     _persist_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    _relay_usage_write: asyncio.Future | None = field(default=None, repr=False)
     _auto_report_task: Optional[asyncio.Task] = field(default=None, repr=False)
     _persist_dirty: bool = field(default=False, repr=False)
     _turn_finished_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -1393,6 +1394,10 @@ class AgentSession:
                 backend = self._backend
                 created_runner_candidate = None
                 if runtime_kind == "runner_jsonrpc":
+                    if self._cost.direct_relay_turns:
+                        event_id = f"rt:runner:{turn_ref}:turn_end"
+                        if await asyncio.to_thread(db.turn_usage_recorded, self.id, event_id):
+                            self._cost.restore_relay_terminal(event_id)
                     if backend is None:
                         runner_resume = str(
                             payload.get("thread_id")
@@ -7906,6 +7911,11 @@ class AgentSession:
             self._persist_dirty = False
             snapshot = self._to_db_dict()
             try:
+                # The replay key and counters commit together. Do not let an
+                # idle snapshot with those counters get there first.
+                pending = self._relay_usage_write
+                if pending is not None and not pending.done():
+                    await asyncio.wait((pending,))
                 await asyncio.get_running_loop().run_in_executor(_db_executor(), save_session, snapshot)
                 if (
                     self._prompt_injected
@@ -7952,9 +7962,13 @@ class AgentSession:
             partial(operation, *args, **kwargs),
         )
         self._log_futures.add(future)
+        if operation is db.turn_usage_add and kwargs.get("session_totals") is not None:
+            self._relay_usage_write = future
 
         def completed(done) -> None:
             self._log_futures.discard(done)
+            if self._relay_usage_write is done:
+                self._relay_usage_write = None
             try:
                 done.result()
             except Exception as error:

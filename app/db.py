@@ -954,7 +954,13 @@ def save_session(
                 runtime_handoff=excluded.runtime_handoff,
                 history_import_source=excluded.history_import_source,
                 last_summary=excluded.last_summary
-            WHERE NOT :preserve_archive OR sessions.status != 'archived'
+            WHERE NOT :preserve_archive OR (
+                sessions.status != 'archived'
+                -- A queued snapshot from before a direct relay terminal
+                -- must not rewind its counters or restore its running status.
+                AND (sessions.model NOT LIKE 'hub-%' OR sessions.backend_type NOT IN ('codex', 'grok')
+                     OR COALESCE(sessions.total_turns, 0) <= excluded.total_turns)
+            )
         """, dict(s, preserve_archive=preserve_archive))
         if not cursor.rowcount:
             return
@@ -3264,6 +3270,13 @@ def tool_error_add(
         return False
 
 
+def turn_usage_recorded(session_id: str, event_id: str) -> bool:
+    with _conn() as c:
+        return c.execute(
+            "SELECT 1 FROM turn_usage WHERE session_id=? AND event_id=?", (session_id, event_id),
+        ).fetchone() is not None
+
+
 def turn_usage_add(
     *,
     event_id: str,
@@ -3304,6 +3317,7 @@ def turn_usage_add(
     provider_source_records: list[dict] | None = None,
     normalized_usage: dict | None = None,
     runtime_turn_ref: str | None = None,
+    session_totals: tuple[int, int, int, int, int] | None = None,
     ts: str | None = None,
 ) -> bool:
     """Persist one provider-identified terminal turn; return false on replay."""
@@ -3418,6 +3432,15 @@ def turn_usage_add(
                 "INSERT INTO turn_usage_measurements(event_id, normalized_json) VALUES (?, ?)",
                 (event_id, json.dumps(measurement, separators=(",", ":"))),
             )
+            if session_totals is not None:
+                # The runner can ACK this write before the coalesced session
+                # save. Commit the same absolute counters, never another delta.
+                c.execute(
+                    """UPDATE sessions SET total_turns=?, total_input_tokens=?, total_output_tokens=?,
+                       total_cache_read_tokens=?, total_cache_create_tokens=?
+                       WHERE id=? AND COALESCE(total_turns, 0) < ?""",
+                    (*session_totals, session_id, session_totals[0]),
+                )
         if inserted and native_session_id and provider_cost_usd is not None:
             # The provider total and its native session id are one baseline.  Commit
             # them with the terminal usage row so a crash cannot leave a durable

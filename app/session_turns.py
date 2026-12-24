@@ -970,6 +970,11 @@ class TurnManager:
                         else meta.get("cost_usd")
                     ),
                 }
+            if nt and event_id.startswith("rt:runner:") and s._cost.direct_relay_turns:
+                baseline_fields["session_totals"] = (
+                    s.total_turns, s.total_input_tokens, s.total_output_tokens,
+                    s.total_cache_read_tokens, s.total_cache_create_tokens,
+                )
             s._submit_db_write(
                 turn_usage_add,
                 **lineage,

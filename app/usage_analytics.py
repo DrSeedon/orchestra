@@ -316,9 +316,12 @@ def _daily_usage(
     return result
 
 
+_USAGE_FIELDS = ("prompt_total", "fresh_input", "cache_read", "cache_write", "output")
+
+
 def summarize_usage_measurements(measurements: list[dict], turns: int) -> dict:
     """Only publish complete totals; expose partial observed sums separately."""
-    names = ("prompt_total", "fresh_input", "cache_read", "cache_write", "output")
+    names = _USAGE_FIELDS
     known = [item for item in measurements if item.get("accuracy") in {"reported", "estimated"}
              and all(isinstance(item.get(name), int) for name in names)]
     sums = {name: sum(item[name] for item in known) for name in names}
@@ -332,6 +335,42 @@ def summarize_usage_measurements(measurements: list[dict], turns: int) -> dict:
         "accuracy": accuracy, "measured_turns": len(known),
         "unknown_turns": max(0, turns - len(known)),
         "observed_totals": sums if known else None,
+    }
+
+
+def session_usage(session_id: str, scope: str) -> dict:
+    """Summarize scoped events only, across model changes. Never infer usage from session totals."""
+    measurements = []
+    recorded = estimated = 0
+    with _conn() as conn:
+        rows = conn.execute(
+            """SELECT m.normalized_json
+               FROM turn_usage u
+               LEFT JOIN turn_usage_measurements m ON m.event_id = u.event_id
+               WHERE u.session_id = ? AND u.scope = ?""",
+            (session_id, scope),
+        )
+        for row in rows:
+            recorded += 1
+            try:
+                item = json.loads(row["normalized_json"] or "{}")
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if (not isinstance(item, dict) or item.get("accuracy") not in ("estimated", "reported")
+                    or not all(type(item.get(k)) is int and 0 <= item[k] < 2**63 for k in _USAGE_FIELDS)
+                    or item["prompt_total"] != item["fresh_input"] + item["cache_read"] + item["cache_write"]):
+                continue
+            if item["accuracy"] == "estimated":
+                # ACP can estimate output from text alone, without any prompt observation.
+                if not item["prompt_total"]:
+                    continue
+                estimated += 1
+            measurements.append(item)
+    return {
+        "recorded_turns": recorded,
+        "reported_turns": len(measurements) - estimated,
+        "estimated_turns": estimated,
+        **summarize_usage_measurements(measurements, recorded),
     }
 
 

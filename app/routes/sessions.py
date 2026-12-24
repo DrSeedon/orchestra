@@ -797,7 +797,7 @@ async def spawn_resume(name: str, req: SpawnResumeRequest):
 
 
 @router.get("/api/sessions/{name}")
-async def get_session(name: str, scope: str, request: Request = None):
+async def get_session(name: str, scope: str, request: Request = None, include_usage: bool = False):
     resolved_scope, error_response = await asyncio.to_thread(
         _resolve_authorized_scope, request, scope,
     )
@@ -813,6 +813,10 @@ async def get_session(name: str, scope: str, request: Request = None):
     from app.work_review import assignment
     if assignment(resolved_scope, str(info.get("id") or ""), str(info.get("task_id") or "")) is not None:
         info["work_review_version"] = 3
+    if include_usage:
+        from app.usage_analytics import session_usage
+
+        info["normalized_usage"] = await asyncio.to_thread(session_usage, found.id, resolved_scope)
     return info
 
 

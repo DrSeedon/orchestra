@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** Direct Hub Codex and Grok sessions count each native turn once.
+  Session details accept `include_usage=true` to show cached and fresh input
+  together, with separate counts for reported, estimated and unknown usage.
+
 - **Fixed** Private backups recover traversal permissions on saved task
   directories that inherited file permissions.
 

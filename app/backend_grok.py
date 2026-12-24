@@ -2027,9 +2027,11 @@ class GrokBackend(JsonRpcStdioTransport):
         ok = reason == "end_turn"
         model_error = "" if ok else ("interrupted" if reason == "cancelled" else "error")
         usage = (meta or {}).get("usage") or {}
-        return self._flush_open_streams() + [
-            self._turn_end_event(ok, reason, model_error, usage, key)
-        ]
+        events = self._flush_open_streams()
+        end = self._turn_end_event(ok, reason, model_error, usage, key)
+        if self._relay_spec:
+            end.metadata["num_turns"] = 1
+        return events + [end]
 
     def _turn_completed(self, update: dict) -> list[AgentEvent]:
         """Record usage; the turn_end itself is emitted by _finish_prompt.
