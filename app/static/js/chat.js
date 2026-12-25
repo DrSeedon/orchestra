@@ -2865,6 +2865,16 @@ function renderRichMarkdown(text, live = false) {
     return DOMPurify.sanitize(html);
 }
 
+// Only generated answers use this path. Reports, prompts and file previews
+// always use renderRichMarkdown directly. Return prose for image discovery.
+function _setAssistantMarkdown(el, text, live = false, truncated = false) {
+    if (typeof window.setRichMarkdown === 'function') {
+        return window.setRichMarkdown(el, text, {allowVisuals: true, live, truncated}) ?? text;
+    }
+    el.innerHTML = renderRichMarkdown(text, live);
+    return text;
+}
+
 const _STREAM_PARSE_INTERVAL = 50;  // ms between Markdown renders
 
 function _selectionTouchesStream() {
@@ -2874,9 +2884,10 @@ function _selectionTouchesStream() {
         && selection.getRangeAt(0).intersectsNode(streamBubble);
 }
 
-function _finalizeStreamBubble(finalText, ts) {
+function _finalizeStreamBubble(finalText, ts, payload) {
     streamBubble.classList.remove('streaming');
-    streamBubble.innerHTML = renderRichMarkdown(finalText);
+    _setAssistantMarkdown(streamBubble, finalText, false, Boolean(payload?.trunc));
+    if (payload?.trunc) _attachTruncNotice(streamBubble, payload, 'text', ts);
     addCopyBtn(streamBubble, finalText);
     addTimestamp(streamBubble, ts);
     streamBubble.dataset.chatTimelineType = 'text';
@@ -2890,14 +2901,14 @@ function _finalizeStreamBubble(finalText, ts) {
     _streamDeferredFinal = null;
 }
 
-function _completeStreamBubble(content, ts) {
+function _completeStreamBubble(content, ts, payload) {
     _streamFlush();
     const finalText = content || streamContent;
     if (_selectionTouchesStream()) {
-        _streamDeferredFinal = { finalText, ts };
+        _streamDeferredFinal = { finalText, ts, payload };
         return;
     }
-    _finalizeStreamBubble(finalText, ts);
+    _finalizeStreamBubble(finalText, ts, payload);
 }
 
 function _resumeStreamAfterSelection() {
@@ -2905,7 +2916,7 @@ function _resumeStreamAfterSelection() {
     if (_streamDeferredFinal) {
         const deferred = _streamDeferredFinal;
         _streamDeferredFinal = null;
-        _finalizeStreamBubble(deferred.finalText, deferred.ts);
+        _finalizeStreamBubble(deferred.finalText, deferred.ts, deferred.payload);
     } else if (streamPending && !_streamRafId) {
         _streamRafId = requestAnimationFrame(_streamRenderTick);
     }
@@ -2931,7 +2942,7 @@ function _streamRenderTick() {
     const sinceLastParse = now - _streamLastParse;
     if (sinceLastParse >= _STREAM_PARSE_INTERVAL || !streamPending) {
         _streamLastParse = now;
-        streamBubble.innerHTML = renderRichMarkdown(streamContent, true);
+        _setAssistantMarkdown(streamBubble, streamContent, true, streamBubble._streamTruncated);
     }
     // Typing cursor — remove stale one before adding
     const oldCur = streamBubble.querySelector('.typing-cursor');
@@ -2940,7 +2951,8 @@ function _streamRenderTick() {
     const cur = document.createElement('span');
     cur.className = 'typing-cursor';
     cur.textContent = '▍';
-    lastEl.appendChild(cur);
+    // A card can survive the final parse, so keep the transient cursor outside it.
+    (lastEl.classList?.contains('viz-card') ? streamBubble : lastEl).appendChild(cur);
     const canFollow = wasAtBottom
         && (typeof _chatFollow === 'undefined' || _chatFollow)
         && (typeof _chatIsDocumentVisible !== 'function' || _chatIsDocumentVisible());
@@ -2966,7 +2978,7 @@ function _sealLiveStreamForChronologicalEntry(chat) {
     if (!streamBubble) return;
     if (targetChat && streamBubble.parentNode !== targetChat) return;
     if (_streamDeferredFinal) {
-        _finalizeStreamBubble(_streamDeferredFinal.finalText, _streamDeferredFinal.ts);
+        _finalizeStreamBubble(_streamDeferredFinal.finalText, _streamDeferredFinal.ts, _streamDeferredFinal.payload);
         return;
     }
     _streamFlush();
@@ -2980,6 +2992,7 @@ function _sealLiveStreamForChronologicalEntry(chat) {
     streamPending = '';
     _streamDeferredFinal = null;
     if (!hasContent) {
+        window.disposeVisuals?.(bubble);
         bubble.remove();
         return;
     }
@@ -2987,7 +3000,8 @@ function _sealLiveStreamForChronologicalEntry(chat) {
     const oldCur = bubble.querySelector('.typing-cursor');
     if (oldCur) oldCur.remove();
     const id = bubble.dataset.segmentId;
-    bubble.innerHTML = renderRichMarkdown(text, Boolean(id));
+    // The durable row can still replace either kind of sealed draft.
+    _setAssistantMarkdown(bubble, text, true, bubble._streamTruncated);
     bubble.dataset.chatTimelineType = 'text';
     // A runtime segment can still receive deltas and its authoritative row.
     // Only anonymous streams need the cumulative-prefix heuristic.
@@ -9285,6 +9299,7 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
     );
     const effectiveLive = live && !supersededByFollowing;
     segment.node.dataset.acpSegmentLive = effectiveLive ? '1' : '0';
+    let prose;
     if (isThought) {
         _syncThinkingCard(segment.node, segment.content, live ? T('◇ Reasoning live') : T('◇ Reasoning'), {live});
         segment.node.classList.toggle('streaming', live);
@@ -9296,7 +9311,7 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         }
     } else {
         segment.node.classList.toggle('streaming', effectiveLive);
-        segment.node.innerHTML = renderRichMarkdown(segment.content, live);
+        prose = _setAssistantMarkdown(segment.node, segment.content, live, Boolean(payload?.trunc));
     }
     if (!isThought && typeof _tagChatTimelineNode === 'function') _tagChatTimelineNode(segment.node, type, ts);
     if (!live) {
@@ -9307,7 +9322,7 @@ function _renderAcpSegment(type, content, ts, anchor, payload) {
         if (type === 'text') {
             addCopyBtn(segment.node, segment.content);
             if (sealedRuntime) {
-                renderImages(segment.node, segment.content);
+                renderImages(segment.node, prose);
                 if (typeof _recomputeChatTimelineFinals === 'function') _recomputeChatTimelineFinals();
                 if (typeof _syncChatTimelineControls === 'function') _syncChatTimelineControls();
             }
@@ -9462,7 +9477,13 @@ function addChatEntry(type, content, ts, anchor, payload) {
     if (!_t3BypassCollapse && _t3HandleRestartClusterEntry(chat, type, content, ts, anchor, payload)) return;
 
     // Heuristic: detect base64 image payloads from tool results (e.g. screenshot tools)
-    const _isBase64Image = _isChatImageContent(content);
+    // A JSON example or chart can itself contain an image descriptor.
+    // Do not swallow a fenced answer (or an individual delta in that answer).
+    let _isBase64Image = _isChatImageContent(content);
+    if (_isBase64Image && (type === 'text' || type === 'assistant' || type === 'stream')) {
+        const answer = type === 'stream' ? streamContent + streamPending + content : content;
+        if (/^ {0,3}(?:```|~~~)/m.test(answer)) _isBase64Image = false;
+    }
 
     if (type === 'tool_input_stream') {
         removeWaitingIndicator();
@@ -9734,6 +9755,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
             streamPending = '';
             _streamPacer = new LivePacer();
         }
+        if (payload?.trunc || payload?.replace) streamBubble._streamTruncated = Boolean(payload.trunc);
         streamPending += content;
         _streamPacer.push(streamContent.length + streamPending.length, performance.now());
         if (!_streamRafId) _streamRafId = requestAnimationFrame(_streamRenderTick);
@@ -9765,6 +9787,9 @@ function addChatEntry(type, content, ts, anchor, payload) {
             const combinedPrefix = activeSealed.map(f => f.text || '').join('');
             const finishSealedMeta = (list) => {
                 for (const frag of list) {
+                    if (frag.node.querySelector('.viz-skeleton')) {
+                        _setAssistantMarkdown(frag.node, frag.text, false, Boolean(payload?.trunc));
+                    }
                     addCopyBtn(frag.node, frag.text || '');
                     addTimestamp(frag.node, ts);
                     frag.node.dataset.chatTimelineType = 'text';
@@ -9773,7 +9798,8 @@ function addChatEntry(type, content, ts, anchor, payload) {
             if (!matchingStream && textStr.trim() && textStr.trim() === (lastSealed.text || '').trim()) {
                 finishSealedMeta(activeSealed.slice(0, -1));
                 lastSealed.node.classList.remove('streaming');
-                lastSealed.node.innerHTML = renderRichMarkdown(textStr);
+                _setAssistantMarkdown(lastSealed.node, textStr, false, Boolean(payload?.trunc));
+                if (payload?.trunc) _attachTruncNotice(lastSealed.node, payload, type, ts);
                 _stampChatLogNode(lastSealed.node, payload);
                 addCopyBtn(lastSealed.node, textStr);
                 addTimestamp(lastSealed.node, ts);
@@ -9792,6 +9818,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
                 if (!remainder.trim()) {
                     if (matchingStream) {
                         _streamFlush();
+                        window.disposeVisuals?.(streamBubble);
                         streamBubble.remove();
                         streamBubble = null;
                         streamContent = '';
@@ -9814,7 +9841,7 @@ function addChatEntry(type, content, ts, anchor, payload) {
         if (matchingStream) {
             _lastFinalizedStreamHasLogId = Boolean(payload && payload.id != null);
             _stampChatLogNode(streamBubble, payload);
-            _completeStreamBubble(content, ts);
+            _completeStreamBubble(content, ts, payload);
             _scheduleChatReadCapture();
             if (typeof _syncChatJumpButton === 'function') _syncChatJumpButton();
             return;
@@ -10167,10 +10194,15 @@ function addChatEntry(type, content, ts, anchor, payload) {
     else {
         _t3SealPrecedingGroup(chat, anchor, ts);
         if (runtimeId) div.dataset.segmentId = runtimeId;
-        div.innerHTML = renderRichMarkdown(content);
+        let prose = content;
+        if (type === 'text' || type === 'assistant') {
+            prose = _setAssistantMarkdown(div, content, false, Boolean(payload?.trunc));
+        } else {
+            div.innerHTML = renderRichMarkdown(content);
+        }
         const agentColor = agentColors[selectedAgent];
         if (agentColor) div.style.borderLeft = `3px solid ${agentColor}`;
-        renderImages(div, content);
+        renderImages(div, prose);
     }
 
     if (!div.dataset.chatInterAgent) {
@@ -10179,6 +10211,9 @@ function addChatEntry(type, content, ts, anchor, payload) {
     }
     if (type === 'tool' && div.dataset.toolUseId) liveRemoveToolInput(div.dataset.toolUseId);
     _insertAndFollow(div, () => {
+        if (div.isConnected && (type === 'text' || type === 'assistant') && div.querySelector('.viz-card')) {
+            window.rebindVisualObserver?.(div);
+        }
         _trimChatNodes(chat);
         if (type === 'tool' && div.dataset.lastTool) liveStartToolClock(div, div.dataset.toolRawName, content, ts);
         if (type === 'tool') _adoptOrphanResults(chat, div);

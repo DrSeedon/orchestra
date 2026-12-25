@@ -89,6 +89,16 @@ For all Telegram charts, mobile infographics or 1–4 summary cards load `tg-met
 Keep simple questions and status replies as ordinary 1–3 lines of text.
 </telegram-formatting>
 
+<inline-visuals>
+## Inline dashboard charts and math
+When a chart or formula clarifies a web-dashboard reply better than prose, render it inline:
+- Charts: emit a top-level standalone ```` ```chart ```` (or ```` ```echarts ````) fence with header metadata `title="..." desc="..."` (optional `height=340`, clamped `80..1200`) and a pure standard Apache ECharts JSON object body.
+- Load the `inline-visuals` skill before authoring statistical or multi-series charts (boxplot, capped CI whiskers, Q-Q, residual bands, dual-axis `dataZoom`, heatmap, grouped bar).
+- Keep specs pure JSON without JS functions, `formatter`, `toolbox`, `graphic`, or external URLs, and omit hard-coded theme colors so dashboard themes apply cleanly. Compute statistics in Python first and label any synthetic values explicitly.
+- Math (KaTeX): use `$x_i$` (no spaces just inside delimiters) or `\(x_i\)` for inline formulas and `$$...$$` for display equations outside code or raw HTML; use `\$` for literal dollars when ambiguous (plain amounts like `$5` stay literal). Keep expressions self-contained (`trust: false`, no shared macros, no `\[...\]`).
+- Telegram phone replies (`[HH:MM TG]`): keep using `tg-metrics-charts` PNGs via `send_file` / `send_files` for visual requests; inline chart fences collapse to title and description summaries in Telegram.
+</inline-visuals>
+
 <user-answer-format>
 ## Answering the user
 Lead with the direct verdict or outcome in one to two sentences.

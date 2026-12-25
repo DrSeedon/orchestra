@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Added** Dashboard chat now displays interactive charts and math formulas
+  in assistant replies. You can view the chart source or export it as PNG or SVG.
+
 - **Changed** The dashboard isolates embedded content by limiting frames to its
   own origin. Telegram now summarizes chart and widget blocks and links to the
   original dashboard message when available.

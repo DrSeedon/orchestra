@@ -3,7 +3,7 @@ description: Upstream-derived v2.18 pipeline with local models and runtime modul
 validation: fail-open
 defaults:
   model: hubsol
-  skills: [html-artifacts, video-artifact, explainer-craft, skillcache, tg-metrics-charts, pragmatic-audit]
+  skills: [html-artifacts, video-artifact, explainer-craft, skillcache, tg-metrics-charts, pragmatic-audit, inline-visuals]
   mcp_servers: []
   inherit_claude_md: true
   prompt_layers:

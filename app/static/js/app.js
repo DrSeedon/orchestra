@@ -443,12 +443,16 @@ function _attachTruncNotice(node, row, type, ts, segment = null) {
                     throw new TypeError('Changed chat detail');
                 }
                 const body = document.createElement('div');
-                body.innerHTML = renderRichMarkdown(full.content);
-                renderImages(body, full.content);
+                let prose = full.content;
+                if (typeof _setAssistantMarkdown === 'function') prose = _setAssistantMarkdown(body, full.content);
+                else body.innerHTML = renderRichMarkdown(full.content);
+                renderImages(body, prose);
                 addCopyBtn(body, full.content);
                 const stamp = node.querySelector(':scope > .chat-time');
                 const top = chat.scrollTop;
+                window.disposeVisuals?.(node);
                 node.replaceChildren(...body.childNodes, ...(stamp ? [stamp] : []));
+                window.rebindVisualObserver?.(node);
                 if (segment) segment.content = full.content;
                 chat.scrollTop = top;
                 _atBottomCache = null;
@@ -461,6 +465,7 @@ function _attachTruncNotice(node, row, type, ts, segment = null) {
                 addChatEntry(type, full.content, ts, node, {...full, id: null, trunc: 0});
                 if (node.previousSibling === before) throw new TypeError('Unchanged detail');
                 _stampChatLogNode(node.previousSibling, full);
+                window.disposeVisuals?.(node);
                 node.remove();
             }
         } catch (e) {
@@ -802,6 +807,7 @@ function _trimChatNodes(chat) {
             chat._deferredTail.firstId = Math.min(chat._deferredTail.firstId, id);
             if (_chatIsStampedMessage(node) && node.getBoundingClientRect().height > 0) chat._deferredTail.messages++;
         }
+        window.disposeVisuals?.(node);
         chat.removeChild(node);
     }
 }
@@ -5824,6 +5830,7 @@ function _renderHistory(agent, rows, options = {}) {
         if (chat) {
             for (const group of frag.querySelectorAll('.t3-activity-group')) _t3UpdateGroupHeader(group);
             chat.appendChild(frag);
+            window.rebindVisualObserver?.(chat);
         }
     }
     if (chat && meta.expandedUnread) {
@@ -6529,6 +6536,7 @@ function _renderChatLoadState(name, error = null) {
         error && Connection.ownsErrors()
     );
     const localError = error && !connectionOwns;
+    window.disposeVisuals?.(chat);
     chat.replaceChildren();
     chat.setAttribute('aria-busy', String(!localError));
     chat.dataset.agent = name || '';
@@ -6797,6 +6805,7 @@ function _renderChatOfflineSnapshot(name, scope, snapshot) {
     const chat = $('#chat');
     if (!chat || !snapshot || !Array.isArray(snapshot.rows) || !snapshot.rows.length) return false;
     _resetChatFrameState();
+    window.disposeVisuals?.(chat);
     chat.replaceChildren();
     chat._deferredTail = null;
     chat.dataset.offlineSnapshot = '1';
@@ -6814,6 +6823,7 @@ function _renderChatOfflineSnapshot(name, scope, snapshot) {
         _historyRenderRoot = null;
         _replayingHistory = false;
         chat.appendChild(frag);
+        window.rebindVisualObserver?.(chat);
     }
     if (typeof _reconcileAndMountPendingSendsForChat === 'function') {
         _reconcileAndMountPendingSendsForChat(scope, name, []);
@@ -6826,6 +6836,7 @@ function _renderChatOfflineSnapshot(name, scope, snapshot) {
 
 function _disposeParkedChat() {
     if (!_parkedChat) return;
+    window.disposeVisuals?.(_parkedChat.chat);
     _parkedChat.chat.remove();
     _parkedChat.chat._snapshot = null;
     _parkedChat = null;
@@ -6855,6 +6866,7 @@ function _resetChatAuth(error = null) {
     resetChatTransientState();
     _showChatOfflineBanner(false);
     delete chat.dataset.offlineSnapshot;
+    window.disposeVisuals?.(chat);
     chat.replaceChildren();
     chat._nodeCount = 1;
     chat.setAttribute('aria-busy', 'false');
@@ -6969,6 +6981,9 @@ function _switchChatPanel(scope, agent) {
     _captureChatReadFrontier();
     _closeEventSource();
     _chatLoadController?.abort();
+    // Managed frames must come out before counting nodes and testing parking.
+    // Any remaining iframe still vetoes parking, regardless of CSS classes.
+    window.suspendVisuals?.(chat);
     _trackChatNodeBudget(chat, chat._chatMutation?.takeRecords() || []);
     const target = _lookupChatSnapshot(scope, agent);
     const incoming = target && _parkedChat?.entry === target && _parkedChat.chat.isConnected ? _parkedChat : null;
@@ -7004,6 +7019,7 @@ function _switchChatPanel(scope, agent) {
         _parkedChat = frame;
     } else {
         chat._snapshot = null;
+        window.disposeVisuals?.(chat);
         if (next !== chat) chat.remove();
     }
     if (!next.isConnected) {
@@ -7017,6 +7033,7 @@ function _switchChatPanel(scope, agent) {
         const more = next.querySelector('.chat-load-more');
         if (more) more.id = 'load-more-btn';
         _showChatFramePreview(incoming);
+        window.rebindVisualObserver?.(next);
     } else {
         next._nodeCount ??= 1;
         initChatPositionMemory();
@@ -7049,6 +7066,7 @@ function _scrollChatFrame(frame) {
 
 function _mountChatMemoryPreview(chat, entry, receipt, receiptSession) {
     _suspendChatBindings(chat);
+    window.disposeVisuals?.(chat);
     chat.replaceChildren();
     chat._snapshot = entry;
     chat._trimmed = false;
@@ -7236,6 +7254,7 @@ async function _showChatFor(name, scope, options = {}) {
             freshChat.dataset.scope = scope;
             if (!promote) {
                 freshChat._trimmed = false;
+                window.disposeVisuals?.(freshChat);
                 freshChat.replaceChildren();
             }
         }
