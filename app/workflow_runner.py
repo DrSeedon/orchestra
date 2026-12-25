@@ -16,7 +16,8 @@ from app import workflow_sdk as sdk
 from app.runner.spool import atomic_write_json
 
 EXPORTS = ("agent", "parallel", "pipeline", "phase", "log", "args", "RUN_ID", "SCOPE", "CWD",
-           "RESULTS_PATH", "WorkflowResult", "WorkflowError", "SchemaValidationError")
+           "RESULTS_PATH", "WorkflowResult", "WorkflowError", "SchemaValidationError",
+           "render_template", "RenderedTemplate")
 
 
 async def execute(folder):

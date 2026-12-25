@@ -11,7 +11,7 @@ and never modify ``MessageProvenance.origin_detail``.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import logging
@@ -35,6 +35,10 @@ TemplateTier = Literal["project", "overlay-global", "overlay-project"]
 TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 TEMPLATE_SHA8_RE = re.compile(r"^[a-f0-9]{8}$")
 INPUT_KEY_RE = re.compile(r"^[^\s:\x00-\x1f\x7f<>]+$")
+RENDERED_HEADER_RE = re.compile(
+    r"^\[Template:\s*([a-z0-9][a-z0-9_-]{0,47})@([a-f0-9]{8})\s+"
+    r"\((project|overlay-global|overlay-project)\)\](?:\r?\n|$)"
+)
 
 MAX_TEMPLATE_BYTES = 8192
 MAX_SUMMARY_CHARS = 100
@@ -587,6 +591,76 @@ def parse_template_inputs(task: str, declared_inputs: Sequence[str]) -> dict[str
     return parsed
 
 
+def parse_rendered_template_header(text: str) -> tuple[str, str, str] | None:
+    """Extract ``(template_id, sha8, tier)`` if ``text`` starts with a rendered template header."""
+    if not isinstance(text, str) or not text:
+        return None
+    match = RENDERED_HEADER_RE.match(text)
+    if not match:
+        return None
+    return match.group(1), match.group(2), match.group(3)
+
+
+def format_template_inputs(
+    inputs_or_task: str | Mapping[str, Any],
+    declared_inputs: Sequence[str] = (),
+) -> str:
+    """Format a raw task string or ``dict[str, str | list[str]]`` deterministically as ``key: value`` lines."""
+    if isinstance(inputs_or_task, str):
+        return inputs_or_task
+    if not isinstance(inputs_or_task, Mapping):
+        raise TemplateInputError(
+            "template inputs must be a string or mapping of key -> str | list[str]"
+        )
+
+    normalized: dict[str, Any] = {}
+    for raw_key, value in inputs_or_task.items():
+        if not isinstance(raw_key, str):
+            raise TemplateInputError("template input keys must be strings")
+        key = raw_key.strip()
+        if not key or not INPUT_KEY_RE.fullmatch(key):
+            raise TemplateInputError(f"invalid template input key {raw_key!r}")
+        if key in normalized:
+            raise TemplateInputError(f"duplicate template input key '{key}' in task")
+        normalized[key] = value
+
+    ordered_keys = [k for k in declared_inputs if k in normalized]
+    extra_keys = sorted(k for k in normalized if k not in set(ordered_keys))
+    blocks: list[str] = []
+    for key in (*ordered_keys, *extra_keys):
+        val = normalized[key]
+        if val is None:
+            blocks.append(f"{key}:")
+        elif isinstance(val, str):
+            text = val.replace("\r\n", "\n").replace("\r", "\n")
+            if "\n" in text:
+                blocks.append(f"{key}:\n{text}" if text.strip() else f"{key}:")
+            else:
+                blocks.append(f"{key}: {text}" if text else f"{key}:")
+        elif isinstance(val, (list, tuple)):
+            items: list[str] = []
+            for item in val:
+                if not isinstance(item, str):
+                    raise TemplateInputError(
+                        f"template input '{key}' list items must be strings"
+                    )
+                item_text = item.replace("\r\n", "\n").replace("\r", "\n").strip()
+                if not item_text:
+                    raise TemplateInputError(
+                        f"empty list item for template input '{key}'"
+                    )
+                items.append(f"- {item_text}")
+            if items:
+                blocks.append(f"{key}:\n" + "\n".join(items))
+            else:
+                blocks.append(f"{key}:")
+        else:
+            raise TemplateInputError(
+                f"template input '{key}' must be a string or list of strings"
+            )
+    return "\n".join(blocks)
+
+
 def render_template_message(template: WorkerTemplate, raw_task: str) -> str:
     """Validate ``raw_task`` against ``template.inputs`` and render the initial delivery message."""
     parse_template_inputs(raw_task, template.inputs)
@@ -596,6 +670,30 @@ def render_template_message(template: WorkerTemplate, raw_task: str) -> str:
         f"## Входные данные\n"
         f"{raw_task}"
     )
+
+
+def render_template_payload(
+    payload: Mapping[str, Any],
+    inputs_or_task: str | Mapping[str, Any],
+) -> tuple[str, str]:
+    """Validate ``inputs_or_task`` against an API template payload and return ``(rendered_message, raw_task)``."""
+    raw_inputs = payload.get("inputs") or ()
+    declared_inputs = tuple(str(item) for item in raw_inputs)
+    raw_task = format_template_inputs(inputs_or_task, declared_inputs)
+    tpl = WorkerTemplate(
+        id=str(payload["id"]),
+        sha8=str(payload["sha8"]),
+        tier=payload["tier"],
+        path=Path(""),
+        summary=str(payload.get("summary") or ""),
+        inputs=declared_inputs,
+        body=str(payload["body"]),
+        description=str(payload.get("description") or ""),
+        owned_dirs=tuple(str(d) for d in (payload.get("owned_dirs") or ())),
+        models=tuple(str(m) for m in (payload.get("models") or ())),
+        accept_criterion=str(payload.get("accept_criterion") or ""),
+    )
+    return render_template_message(tpl, raw_task), raw_task
 
 
 # ── Caller- & child-gated server access (R3 Defect 7) ─────────────────────
@@ -610,12 +708,20 @@ def resolve_template_for_request(
     target_is_orchestrator: bool | None = None,
     pipeline: str = "default",
 ) -> tuple[WorkerTemplate, str]:
-    """Authenticate caller via MCP proof / owner cookie and gate overlay access for caller AND target.
+    """Authenticate caller via workflow grant, MCP proof, or owner cookie and gate overlay access.
 
-    Returns ``(template, resolved_scope)``. Raises ``WorkerTemplateError`` subclasses on failure.
+    Enforces ``should_inject_overlay_context()`` for BOTH caller (or workflow parent) AND target
+    child session. Returns ``(template, resolved_scope)``. Raises ``WorkerTemplateError`` subclasses
+    on failure.
     """
+    from app import db
     from app.auth import validate_session
-    from app.mcp_proof import _verified_live_mcp_caller, resolve_and_authorize_scope
+    from app.mcp_proof import (
+        ACP_MCP_TOKEN_HEADER,
+        PROOF_HEADER,
+        _verified_live_mcp_caller,
+        resolve_and_authorize_scope,
+    )
     from app.prompting import is_orchestrator_role
 
     if request is None:
@@ -624,57 +730,119 @@ def resolve_template_for_request(
             code="mcp_proof_required",
         )
 
-    has_headers, caller = _verified_live_mcp_caller(request)
-    if has_headers:
-        if caller is None:
+    workflow_run = getattr(getattr(request, "state", None), "workflow_run", None)
+    if isinstance(workflow_run, dict):
+        req_headers = getattr(request, "headers", None) or {}
+        if any(
+            key in req_headers
+            for key in ("authorization", "cookie", "x-orchestra-session-id", PROOF_HEADER, ACP_MCP_TOKEN_HEADER)
+        ):
             raise TemplateAccessDeniedError(
-                "valid Orchestra MCP session proof is required",
-                code="mcp_proof_required",
+                "mixed workflow credentials are forbidden",
+                code="workflow_grant_denied",
             )
-        effective_raw_scope = (raw_scope or "").strip() or str(caller.get("scope") or "").strip()
-        resolved_scope, status_code, err = resolve_and_authorize_scope(request, effective_raw_scope)
-        if err is not None:
-            raise WorkerTemplateError(
-                str(err.get("error") or "scope authorization failed"),
-                code=str(err.get("code") or "cross_scope_forbidden"),
-                status_code=status_code,
+        run_scope = str(workflow_run.get("scope") or "").strip()
+        if not run_scope:
+            raise TemplateAccessDeniedError(
+                "workflow run scope is missing",
+                code="workflow_grant_denied",
             )
+        requested_scope = (raw_scope or "").strip()
+        if requested_scope and requested_scope != run_scope:
+            raise TemplateAccessDeniedError(
+                f"requested scope '{requested_scope}' does not match workflow scope",
+                code="cross_scope_forbidden",
+            )
+        resolved_scope = run_scope
+        parent = db.get_session(str(workflow_run.get("parent_session_id") or ""))
+        if (
+            not parent
+            or parent.get("status") in {"archived", "closed"}
+            or parent.get("scope") != run_scope
+            or parent.get("name") != workflow_run.get("parent_name")
+        ):
+            raise TemplateAccessDeniedError(
+                "workflow parent session is unavailable",
+                code="workflow_grant_denied",
+            )
+        parent_role_str = str(
+            parent.get("role") or ("orchestrator" if parent.get("is_orchestrator") else "worker")
+        )
+        parent_is_orch = bool(parent.get("is_orchestrator"))
         caller_allow_overlay = overlay.should_inject_overlay_context(
-            role=str(caller.get("role") or ""),
+            role=parent_role_str,
             scope=resolved_scope,
-            is_orchestrator=bool(caller.get("is_orchestrator")),
+            is_orchestrator=parent_is_orch,
         )
-    elif validate_session(request.cookies.get("session", "")):
-        effective_raw_scope = (raw_scope or "").strip()
-        if not effective_raw_scope:
-            raise WorkerTemplateError("scope is required", code="invalid_argument", status_code=400)
-        resolved_scope, status_code, err = resolve_and_authorize_scope(request, effective_raw_scope)
-        if err is not None:
-            raise WorkerTemplateError(
-                str(err.get("error") or "scope authorization failed"),
-                code=str(err.get("code") or "cross_scope_forbidden"),
-                status_code=status_code,
+        eff_pipeline = str(parent.get("pipeline") or pipeline or "default")
+        eff_role = (target_role or "").strip() or "worker"
+        eff_is_orch = (
+            bool(target_is_orchestrator)
+            if target_is_orchestrator is not None
+            else (_role_is_orchestrator(eff_pipeline, eff_role) or is_orchestrator_role(eff_role))
+        )
+        if eff_is_orch:
+            raise TemplateAccessDeniedError(
+                f"workflow children cannot target orchestrator role '{eff_role}'",
+                code="workflow_target_forbidden",
             )
-        caller_allow_overlay = overlay.overlay_root() is not None
-    else:
-        raise TemplateAccessDeniedError(
-            "valid Orchestra MCP session proof or owner session is required",
-            code="mcp_proof_required",
-        )
-
-    if target_role or target_is_orchestrator is not None:
-        eff_role = target_role or ("orchestrator" if target_is_orchestrator else "worker")
-        if target_is_orchestrator is not None:
-            eff_is_orch = bool(target_is_orchestrator)
-        else:
-            eff_is_orch = _role_is_orchestrator(pipeline or "default", eff_role) or is_orchestrator_role(eff_role)
         child_allow_overlay = overlay.should_inject_overlay_context(
             role=eff_role,
             scope=resolved_scope,
-            is_orchestrator=eff_is_orch,
+            is_orchestrator=False,
         )
     else:
-        child_allow_overlay = caller_allow_overlay
+        has_headers, caller = _verified_live_mcp_caller(request)
+        if has_headers:
+            if caller is None:
+                raise TemplateAccessDeniedError(
+                    "valid Orchestra MCP session proof is required",
+                    code="mcp_proof_required",
+                )
+            effective_raw_scope = (raw_scope or "").strip() or str(caller.get("scope") or "").strip()
+            resolved_scope, status_code, err = resolve_and_authorize_scope(request, effective_raw_scope)
+            if err is not None:
+                raise WorkerTemplateError(
+                    str(err.get("error") or "scope authorization failed"),
+                    code=str(err.get("code") or "cross_scope_forbidden"),
+                    status_code=status_code,
+                )
+            caller_allow_overlay = overlay.should_inject_overlay_context(
+                role=str(caller.get("role") or ""),
+                scope=resolved_scope,
+                is_orchestrator=bool(caller.get("is_orchestrator")),
+            )
+        elif validate_session(request.cookies.get("session", "")):
+            effective_raw_scope = (raw_scope or "").strip()
+            if not effective_raw_scope:
+                raise WorkerTemplateError("scope is required", code="invalid_argument", status_code=400)
+            resolved_scope, status_code, err = resolve_and_authorize_scope(request, effective_raw_scope)
+            if err is not None:
+                raise WorkerTemplateError(
+                    str(err.get("error") or "scope authorization failed"),
+                    code=str(err.get("code") or "cross_scope_forbidden"),
+                    status_code=status_code,
+                )
+            caller_allow_overlay = overlay.overlay_root() is not None
+        else:
+            raise TemplateAccessDeniedError(
+                "valid Orchestra MCP session proof or owner session is required",
+                code="mcp_proof_required",
+            )
+
+        if target_role or target_is_orchestrator is not None:
+            eff_role = target_role or ("orchestrator" if target_is_orchestrator else "worker")
+            if target_is_orchestrator is not None:
+                eff_is_orch = bool(target_is_orchestrator)
+            else:
+                eff_is_orch = _role_is_orchestrator(pipeline or "default", eff_role) or is_orchestrator_role(eff_role)
+            child_allow_overlay = overlay.should_inject_overlay_context(
+                role=eff_role,
+                scope=resolved_scope,
+                is_orchestrator=eff_is_orch,
+            )
+        else:
+            child_allow_overlay = caller_allow_overlay
 
     tid, _pin = parse_template_ref(template_ref)
 
@@ -689,11 +857,18 @@ def resolve_template_for_request(
             raise
         return tpl, resolved_scope
 
+    if not child_allow_overlay:
+        try:
+            tpl = load_template(resolved_scope, template_ref, allow_overlay=False)
+        except TemplateNotFoundError:
+            if template_exists_in_overlay(resolved_scope, tid):
+                raise TemplateAccessDeniedError(
+                    f"overlay template '{tid}' cannot be injected into a target session without overlay context"
+                ) from None
+            raise
+        return tpl, resolved_scope
+
     tpl = load_template(resolved_scope, template_ref, allow_overlay=True)
-    if tpl.tier != "project" and not child_allow_overlay:
-        raise TemplateAccessDeniedError(
-            f"overlay template '{tid}' cannot be injected into a target session without overlay context"
-        )
     return tpl, resolved_scope
 
 

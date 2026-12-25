@@ -13,6 +13,12 @@
   and compact `<worker-templates-index>` delta prompt refreshes for spawning roles.
 - **Fixed** Task verification snapshots now apply trusted sparse-worktree exclusions while always materializing pinned, changed, task-owned, and symlink-referenced files within the 512 MiB cap, and allow validated in-repo relative `..` file and directory symlinks without permitting root escapes, `.git`/`.venv` targets, or symlink-chain escapes.
 
+- **Added** Workflow template integration: `workflow_sdk.render_template()` helper
+  (with `str` and `dict` inputs and `@sha8` version pins), scoped workflow allowlist
+  for `GET /api/worker-templates/{id}` gated by parent and child overlay policy,
+  explicit workflow `accept_criterion` rejection on template spawns, and
+  `script_path` recording in workflow `request.json`.
+
 - **Added** Dashboard chat now renders isolated interactive widgets from `widget`
   and `html-widget` fences with a bounded lifecycle and optional local ECharts,
   and supports authorized `#log=<id>` message navigation from Telegram links.

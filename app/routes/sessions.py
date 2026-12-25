@@ -704,6 +704,13 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
             effective_description = resolved_template.description
         if "owned_dirs" not in req.model_fields_set and resolved_template.owned_dirs:
             effective_owned_dirs = list(resolved_template.owned_dirs)
+        if resolved_template.accept_criterion.strip() and _workflow(request):
+            code = "workflow_template_accept_criterion_forbidden"
+            msg = (
+                f"workflow children cannot use template '{resolved_template.id}' because it declares "
+                "accept_criterion (workflow children do not support task goal/acceptance fields)"
+            )
+            return JSONResponse({"error": {"code": code, "message": msg}, "code": code}, status_code=403)
         if not effective_accept_criterion.strip() and resolved_template.accept_criterion:
             effective_accept_criterion = resolved_template.accept_criterion
 

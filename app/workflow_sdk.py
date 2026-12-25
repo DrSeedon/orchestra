@@ -8,13 +8,16 @@ import re
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
+from app import worker_templates
 from app.antigravity_acp import REQUEST_TOO_LARGE, is_acp_error_banner, is_request_too_large
 from app.mcp_proof import WORKFLOW_ID_HEADER, WORKFLOW_TOKEN_HEADER
 from app.runner.spool import atomic_write_json
@@ -51,6 +54,54 @@ class WorkflowError(Exception):
 
 class SchemaValidationError(WorkflowError):
     pass
+
+
+class _WorkflowTemplateError(worker_templates.WorkerTemplateError, WorkflowError):
+    pass
+
+
+class _WorkflowTemplateNotFoundError(worker_templates.TemplateNotFoundError, WorkflowError):
+    pass
+
+
+class _WorkflowTemplateChangedError(worker_templates.TemplateChangedError, WorkflowError):
+    pass
+
+
+class _WorkflowTemplateAccessDeniedError(worker_templates.TemplateAccessDeniedError, WorkflowError):
+    pass
+
+
+class _WorkflowTemplateInputError(worker_templates.TemplateInputError, WorkflowError):
+    pass
+
+
+@dataclass
+class RenderedTemplate:
+    """Rendered worker template returned by ``render_template()``.
+
+    Note: if ``accept_criterion`` is non-empty, workflow children cannot spawn with this
+    template because workflow spawns do not support task goal/acceptance fields.
+    """
+
+    rendered_message: str
+    template_id: str
+    sha8: str
+    tier: str
+    summary: str = ""
+    inputs: tuple[str, ...] = ()
+    description: str = ""
+    owned_dirs: list[str] = field(default_factory=list)
+    models: list[str] = field(default_factory=list)
+    accept_criterion: str = ""
+    raw_task: str = ""
+
+    @property
+    def template_ref(self) -> str:
+        return f"{self.template_id}@{self.sha8}"
+
+    def __str__(self) -> str:
+        return self.rendered_message
 
 
 def wip_fields(wip):
@@ -139,17 +190,107 @@ async def _backoff(start, attempt, error):
     await asyncio.sleep(delay)
 
 
-async def _api(method, path, **kwargs):
+async def _api_raw(method, path, **kwargs):
     start = time.monotonic()
     attempt = 0
     while True:
         try:
             response = await _workflow.client.request(method, path, **kwargs)
-            _check(response)
-            return response.json()
+            if response.status_code in {502, 503, 504}:
+                raise httpx.TransportError(f"HTTP {response.status_code}")
+            return response
         except httpx.TransportError as error:
             await _backoff(start, attempt, error)
             attempt += 1
+
+
+async def _api(method, path, **kwargs):
+    response = await _api_raw(method, path, **kwargs)
+    _check(response)
+    return response.json()
+
+
+def _raise_template_http_error(response) -> None:
+    code = ""
+    message = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or body.get("code") or "")
+                message = str(err.get("message") or "")
+            elif isinstance(err, str):
+                code = str(body.get("code") or "")
+                message = err
+            elif isinstance(body.get("detail"), str):
+                message = body["detail"]
+    except ValueError:
+        pass
+    text = message or response.text[:1000]
+    detail = f"HTTP {response.status_code}" + (f" ({code})" if code else "") + f": {text}"
+    if response.status_code == 409 and code == "TEMPLATE_CHANGED":
+        raise _WorkflowTemplateChangedError(detail)
+    if response.status_code == 403:
+        raise _WorkflowTemplateAccessDeniedError(detail, code=code or "overlay_template_forbidden")
+    if response.status_code == 404:
+        raise _WorkflowTemplateNotFoundError(detail)
+    raise _WorkflowTemplateError(
+        detail,
+        code=code or "invalid_template",
+        status_code=response.status_code,
+    )
+
+
+async def render_template(
+    template_id: str,
+    inputs_or_task: str | Mapping[str, Any],
+    *,
+    target_role: str = "worker",
+) -> RenderedTemplate:
+    """Fetch a worker template via ``GET /api/worker-templates/{id}`` and render inputs cleanly.
+
+    Supports ``template_id`` as ``<id>`` or ``<id>@<sha8>`` version pin, and accepts either a raw
+    ``key: value`` task string or a ``dict[str, str | list[str]]`` formatted deterministically.
+    Exposes ``accept_criterion`` on the returned ``RenderedTemplate``; workflow children cannot
+    spawn with templates that declare a non-empty ``accept_criterion``.
+    """
+    try:
+        tid, pin = worker_templates.parse_template_ref(template_id)
+    except worker_templates.WorkerTemplateError as exc:
+        raise _WorkflowTemplateError(str(exc), code=exc.code, status_code=exc.status_code) from exc
+
+    ref = f"{tid}@{pin}" if pin else tid
+    eff_role = (target_role or "").strip() or "worker"
+    response = await _api_raw(
+        "GET",
+        f"/api/worker-templates/{quote(ref, safe='@')}",
+        params={"scope": SCOPE, "target_role": eff_role},
+    )
+    if not response.is_success:
+        _raise_template_http_error(response)
+
+    payload = response.json()
+    try:
+        rendered_message, raw_task = worker_templates.render_template_payload(payload, inputs_or_task)
+    except worker_templates.TemplateInputError as exc:
+        raise _WorkflowTemplateInputError(str(exc)) from exc
+    except worker_templates.WorkerTemplateError as exc:
+        raise _WorkflowTemplateError(str(exc), code=exc.code, status_code=exc.status_code) from exc
+
+    return RenderedTemplate(
+        rendered_message=rendered_message,
+        template_id=str(payload["id"]),
+        sha8=str(payload["sha8"]),
+        tier=str(payload["tier"]),
+        summary=str(payload.get("summary") or ""),
+        inputs=tuple(str(item) for item in (payload.get("inputs") or ())),
+        description=str(payload.get("description") or ""),
+        owned_dirs=[str(d) for d in (payload.get("owned_dirs") or ())],
+        models=[str(m) for m in (payload.get("models") or ())],
+        accept_criterion=str(payload.get("accept_criterion") or ""),
+        raw_task=raw_task,
+    )
 
 
 def _submitted(receipt):
@@ -270,9 +411,12 @@ class WorkflowAgent:
             self.session_id = info["id"]
             self.branch = info.get("branch", "")
             self.turns[-1].branch = self.branch
+            delivery_message = info.get("rendered_initial_message") or prompt
+        else:
+            delivery_message = prompt
         endpoint = "initial-deliveries" if initial else "send"
         receipt = await _api("POST", f"{self.path}/{endpoint}", json={
-            "scope": SCOPE, "sender": parent, "delivery_id": delivery_id, "message": prompt,
+            "scope": SCOPE, "sender": parent, "delivery_id": delivery_id, "message": delivery_message,
         })
         _submitted(receipt)
         return await self._wait(delivery_id)
@@ -417,12 +561,28 @@ class WorkflowAgent:
 
 def agent(prompt=None, *, model, role="worker", name=None, owned_dirs=None, schema=None,
           keep_branch=False, timeout=1800, effort=None, repo_path=None, base_branch=None,
-          auto_task_title=None, task_id=None, model_reason=""):
+          auto_task_title=None, task_id=None, model_reason="", template=None):
+    if isinstance(prompt, RenderedTemplate):
+        if prompt.accept_criterion.strip():
+            raise _WorkflowTemplateAccessDeniedError(
+                f"workflow children cannot use template '{prompt.template_id}' because it declares "
+                "accept_criterion (workflow children do not support task goal/acceptance fields)",
+                code="workflow_template_accept_criterion_forbidden",
+            )
+        if owned_dirs is None and prompt.owned_dirs:
+            owned_dirs = list(prompt.owned_dirs)
+        prompt = prompt.rendered_message
     title = f"lifecycle=one-shot [workflow {RUN_ID}] {_workflow.request['description']}"
-    spawn = dict(role=role, owned_dirs=owned_dirs or [], effort=effort, repo_path=repo_path or SCOPE,
+    spawn = dict(role=role, effort=effort, repo_path=repo_path or SCOPE,
                  cwd=repo_path or SCOPE, base_branch=base_branch or "", description=title,
                  auto_task_title=auto_task_title or ("" if task_id else title), task_id=task_id or "",
                  model_reason=model_reason)
+    if template:
+        spawn["template"] = str(template)
+        if owned_dirs is not None:
+            spawn["owned_dirs"] = owned_dirs
+    else:
+        spawn["owned_dirs"] = owned_dirs or []
     return WorkflowAgent(prompt, model, name, schema, timeout, keep_branch, spawn)
 
 

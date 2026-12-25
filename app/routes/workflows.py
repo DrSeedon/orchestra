@@ -1,5 +1,6 @@
 """Launch native workflows and confine their callbacks to the run roster."""
 
+import asyncio
 import hmac
 import json
 import re
@@ -9,9 +10,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app import db, initial_deliveries, message_deliveries, workflow_candidates, workflow_runs as runs
+from app import (
+    db,
+    initial_deliveries,
+    message_deliveries,
+    worker_templates,
+    workflow_candidates,
+    workflow_runs as runs,
+)
 from app.auth import check_internal_token
 from app.bg_jobs import bg_manager
 from app.mcp_proof import (
@@ -106,7 +115,10 @@ async def launch(req: WorkflowRequest, request: Request):
                  parent_name=parent["name"], scope=parent["scope"], max_workers=req.max_workers,
                  created_at=datetime.now(timezone.utc).isoformat())
     (folder / "script.py").write_text(script, encoding="utf-8")
-    atomic_write_json(folder / "request.json", dict(state, args=req.args, cwd=str(cwd), timeout_s=req.timeout_s))
+    atomic_write_json(
+        folder / "request.json",
+        dict(state, args=req.args, cwd=str(cwd), timeout_s=req.timeout_s, script_path=req.script_path),
+    )
     runs.save(run_id, "workers.json", {"workers": {}})
     config = {"workflow_run_id": run_id, "agent_workload": True, "cwd": str(runs.ROOT),
               "command": shlex.join([runs.PYTHON, "-m", "app.workflow_runner", str(folder)])}
@@ -218,6 +230,9 @@ async def authorize(request):
     if method == "GET" and (match := re.fullmatch(r"/api/message-deliveries/([\da-f-]+)", path)):
         request.state.workflow_receipt = receipt(run, match[1])
         return
+    if method == "GET" and re.fullmatch(r"/api/worker-templates/([^/]+)", path):
+        parent_role(parent)
+        return
     if method == "POST":
         body = await request.json()
         runs.active(run_id)
@@ -258,6 +273,15 @@ async def authorize(request):
     raise PermissionError("forbidden workflow operation")
 
 
+def _workflow_template_accept_criterion_response(template_id: str) -> JSONResponse:
+    code = "workflow_template_accept_criterion_forbidden"
+    msg = (
+        f"workflow children cannot use template '{template_id}' because it declares "
+        "accept_criterion (workflow children do not support task goal/acceptance fields)"
+    )
+    return JSONResponse({"error": {"code": code, "message": msg}, "code": code}, status_code=403)
+
+
 async def spawn(req, request, create):
     run = request.state.workflow_run
     async with runs.lock(run["run_id"]):
@@ -265,14 +289,80 @@ async def spawn(req, request, create):
             runs.active(run["run_id"])
             parent = db.get_session(run["parent_session_id"])
             role = parent_role(parent)
-            child = get_role(parent.get("pipeline") or "default", req.role)
+            parent_pipeline = parent.get("pipeline") or "default"
+            child = get_role(parent_pipeline, req.role)
             if (not child or child.is_orchestrator or req.is_orchestrator or req.standalone
                     or (req.role not in role.can_spawn and "*" not in role.can_spawn)
                     or req.pipeline or req.profile or req.mcp_servers or req.tg_topic or req.kesha_worker
-                    or req.auto_task_acceptance_command or req.goal_fields() or req.model_policy_override_reason
+                    or req.auto_task_acceptance_command or req.model_policy_override_reason
                     or req.scope != run["scope"] or req.parent_name != run["parent_name"]
                     or not req.initial_delivery_id or not req.initial_task_title or not req.use_worktree
                     or "model" not in req.model_fields_set):
+                raise PermissionError("workflow child not permitted")
+
+            template_ref = (req.template or "").strip()
+            if template_ref:
+                try:
+                    tpl, _ = await asyncio.to_thread(
+                        worker_templates.resolve_template_for_request,
+                        request,
+                        template_ref,
+                        raw_scope=run["scope"],
+                        target_role=req.role,
+                        target_is_orchestrator=False,
+                        pipeline=parent_pipeline,
+                    )
+                except worker_templates.WorkerTemplateError as exc:
+                    return JSONResponse(
+                        {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+                        status_code=exc.status_code,
+                    )
+                if tpl.accept_criterion.strip():
+                    return _workflow_template_accept_criterion_response(tpl.id)
+            else:
+                rendered_hdr = worker_templates.parse_rendered_template_header(req.initial_task_title)
+                if rendered_hdr is not None:
+                    hdr_tid, hdr_sha8, _hdr_tier = rendered_hdr
+                    tpl = None
+                    try:
+                        tpl, _ = await asyncio.to_thread(
+                            worker_templates.resolve_template_for_request,
+                            request,
+                            f"{hdr_tid}@{hdr_sha8}",
+                            raw_scope=run["scope"],
+                            target_role=req.role,
+                            target_is_orchestrator=False,
+                            pipeline=parent_pipeline,
+                        )
+                    except worker_templates.TemplateChangedError:
+                        try:
+                            tpl, _ = await asyncio.to_thread(
+                                worker_templates.resolve_template_for_request,
+                                request,
+                                hdr_tid,
+                                raw_scope=run["scope"],
+                                target_role=req.role,
+                                target_is_orchestrator=False,
+                                pipeline=parent_pipeline,
+                            )
+                        except worker_templates.TemplateAccessDeniedError as exc:
+                            return JSONResponse(
+                                {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+                                status_code=exc.status_code,
+                            )
+                        except worker_templates.WorkerTemplateError:
+                            tpl = None
+                    except worker_templates.TemplateAccessDeniedError as exc:
+                        return JSONResponse(
+                            {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+                            status_code=exc.status_code,
+                        )
+                    except worker_templates.WorkerTemplateError:
+                        tpl = None
+                    if tpl is not None and tpl.accept_criterion.strip():
+                        return _workflow_template_accept_criterion_response(tpl.id)
+
+            if req.goal_fields():
                 raise PermissionError("workflow child not permitted")
             project_path(parent, req.cwd)
             repo = project_path(parent, req.repo_path)
