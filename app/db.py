@@ -3,6 +3,7 @@
 from app.task_refs import task_ref as public_task_ref
 
 import asyncio
+import heapq
 import json
 import logging
 import math
@@ -2244,16 +2245,125 @@ def _log_matcher(query: str):
     return literal_match
 
 
-def search_logs(query: str, *, scope: str | None, agent: str | None = None,
-                date_from: str | None = None, date_to: str | None = None,
-                limit: int = 20, kinds: str | None = None) -> dict:
-    """Search a bounded newest-first slice of project logs, including voice transcripts.
+def _next_log_in_range(c, date_from, before):
+    """Return the newest remaining ID across projects and the number of eligible UTC days.
 
-    Only conversation (user_message, text) is scanned unless ``kinds`` names other log types.
-    The query is a case-insensitive regex (``a|b`` alternatives); regex matching looks at the
-    first LOG_SEARCH_TEXT_CAP characters of each row, plain text at the whole row.
+    Step between distinct days with idx_logs_day, then seek within each day's
+    rowids. A lower ID can have a much later timestamp, even a future date.
     """
-    kind_list = parse_log_kinds(kinds)
+    return c.execute(
+        """WITH RECURSIVE days(day) AS (
+               SELECT min(date(ts)) FROM logs WHERE date(ts) >= date(?)
+               UNION ALL
+               SELECT (SELECT min(date(ts)) FROM logs WHERE date(ts) > days.day)
+               FROM days WHERE day IS NOT NULL
+           )
+           SELECT max((SELECT id FROM logs WHERE date(ts) = days.day AND id < ?
+                       ORDER BY id DESC LIMIT 1)), count(day)
+           FROM days""",
+        (date_from, before),
+    ).fetchone()
+
+
+def _scoped_log_candidates(c, scope, date_from, kind_list):
+    """Merge session-index walks by descending ID. Keep payloads out of the merge."""
+    scope_filter = " WHERE s.scope = ?" if scope is not None else ""
+    scope_args = (scope,) if scope is not None else ()
+    recent = "date(l.ts) >= date(?)" if date_from else "1"
+    kinds = "1" if kind_list is None else "l.type IN (%s)" % ",".join("?" * len(kind_list))
+    params = ([date_from] if date_from else []) + list(kind_list or ())
+
+    many_sessions = c.execute(
+        "SELECT 1 FROM sessions s" + scope_filter + " LIMIT 1 OFFSET 63", scope_args,
+    ).fetchone()
+    if scope is None and many_sessions:
+        # All projects can use one ordered walk regardless of session count.
+        # Exclude orphan logs as the sessions join does on the other paths.
+        heads = [(None, (1 << 63) - 1)]
+        source = "NOT INDEXED WHERE EXISTS (SELECT 1 FROM sessions s WHERE s.id = l.session_id)"
+    else:
+        # A short rowid walk can satisfy the result limit before probing many
+        # session indexes. Count raw rows, including foreign and old ones.
+        before = None
+        if many_sessions:
+            prefix = c.execute(
+                f"""SELECT l.id, {recent}, {kinds},
+                           EXISTS (SELECT 1 FROM sessions s WHERE s.id = l.session_id AND s.scope = ?)
+                    FROM logs l NOT INDEXED ORDER BY l.id DESC LIMIT 64""",
+                (*params, scope),
+            )
+            for row in prefix:
+                before = row[0]
+                if row[1] and row[2] and row[3]:
+                    yield row
+            if before is None:
+                return
+
+        # Resolve one index-only head per session. Finding the first *filtered*
+        # row per session here could exhaust old histories before the first hit.
+        bound = " AND id < ?" if before is not None else ""
+        heads = c.execute(
+            f"""SELECT s.id, (SELECT id FROM logs WHERE session_id = s.id {bound}
+                              ORDER BY id DESC LIMIT 1)
+                FROM sessions s""" + scope_filter,
+            (before, *scope_args) if before is not None else scope_args,
+        )
+        source = "WHERE l.session_id = ?"
+
+    sql = f"""SELECT l.id, {recent}, {kinds} FROM logs l {source}
+              AND l.id <= ? ORDER BY l.id DESC LIMIT ?"""
+    ceiling = None
+
+    def stream(session_id, head):
+        # Merge a pointer first. Page metadata only when this session reaches
+        # the front, without retaining an open SQLite cursor per session.
+        yield head, None
+        args = [*params, session_id] if session_id is not None else params
+        size = 1
+        while True:
+            if ceiling is not None:
+                head = min(head, ceiling)
+            rows = c.execute(sql, (*args, head, size)).fetchall()
+            for row in rows:
+                if ceiling is not None and row[0] > ceiling:
+                    head = ceiling
+                    break
+                yield row[0], row
+            else:
+                if len(rows) < size or rows[-1][0] == -(1 << 63):
+                    return
+                head = rows[-1][0] - 1
+                size = min(size * 4, 64)
+
+    probe_after = 16
+    missed = 0
+    streams = (stream(sid, head) for sid, head in heads if head is not None)
+    for log_id, row in heapq.merge(*streams, key=lambda pair: pair[0], reverse=True):
+        if row is None or (ceiling is not None and log_id > ceiling):
+            continue
+        if row[1]:
+            missed = 0
+            if row[2]:
+                yield row
+        else:
+            # Stay on the ordered walk for dense ranges and early matches. After
+            # a run of old rows, skip the gap in every session using a safe ID
+            # ceiling from the day index, without assuming timestamp order.
+            missed += 1
+            if missed == probe_after:
+                ceiling, days = _next_log_in_range(c, date_from, log_id)
+                if ceiling is None:
+                    return
+                # Amortize repeated probes if a wide date range is interleaved
+                # with older rows. Each probe costs one seek per distinct day.
+                probe_after = max(16, days)
+                missed = 0
+
+
+def _log_search_candidates(c, scope, agent, date_from, date_to, kind_list):
+    if not agent and not date_to and (scope is not None or date_from):
+        return _scoped_log_candidates(c, scope, date_from, kind_list)
+
     clauses = []
     params: list[object] = []
     # A single day retains V-1078's ordered day-index lookup: a session can have
@@ -2290,27 +2400,39 @@ def search_logs(query: str, *, scope: str | None, agent: str | None = None,
         clauses.append("l.type IN (%s)" % ",".join("?" * len(kind_list)))
         params.extend(kind_list)
     where = " AND ".join(clauses) or "1"
+    tables = "logs AS l" if exact_session else "logs AS l CROSS JOIN sessions AS s"
+    if not exact_session:
+        where = "s.id = l.session_id AND " + where
+    return iter(c.execute(
+        f"""SELECT l.id
+            FROM {tables}
+            WHERE {where}
+            ORDER BY l.id DESC LIMIT ?""",
+        (*params, LOG_SEARCH_SCAN_LIMIT + 1),
+    ))
+
+
+def search_logs(query: str, *, scope: str | None, agent: str | None = None,
+                date_from: str | None = None, date_to: str | None = None,
+                limit: int = 20, kinds: str | None = None) -> dict:
+    """Search a bounded newest-first slice of project logs, including voice transcripts.
+
+    Only conversation (user_message, text) is scanned unless ``kinds`` names other log types.
+    The query is a case-insensitive regex (``a|b`` alternatives); regex matching looks at the
+    first LOG_SEARCH_TEXT_CAP characters of each row, plain text at the whole row.
+    """
+    kind_list = parse_log_kinds(kinds)
     match = _log_matcher(query)
     results = []
     scanned = 0
     oldest_scanned = None
     # Keep payloads out of any range-query sorter. Load only the bounded ids, then
     # fetch content on demand so an early result limit never materializes old blobs.
-    # Broad searches keep logs outer so they can stop at the candidate bound.
     # One explicit read transaction keeps both phases in the same WAL snapshot.
-    tables = "logs AS l" if exact_session else "logs AS l CROSS JOIN sessions AS s"
-    if not exact_session:
-        where = "s.id = l.session_id AND " + where
     with _conn() as c:
         c.execute("BEGIN")
-        candidates = c.execute(
-            f"""SELECT l.id
-                FROM {tables}
-                WHERE {where}
-                ORDER BY l.id DESC LIMIT ?""",
-            (*params, LOG_SEARCH_SCAN_LIMIT + 1),
-        )
-        while scanned < LOG_SEARCH_SCAN_LIMIT and (candidate := candidates.fetchone()) is not None:
+        candidates = _log_search_candidates(c, scope, agent, date_from, date_to, kind_list)
+        while scanned < LOG_SEARCH_SCAN_LIMIT and (candidate := next(candidates, None)) is not None:
             row = c.execute(
                 """SELECT l.id, l.ts, l.type, l.content, l.origin,
                           s.name AS agent, s.scope AS project
@@ -2343,7 +2465,7 @@ def search_logs(query: str, *, scope: str | None, agent: str | None = None,
             })
             if len(results) >= limit:
                 break
-        scan_truncated = scanned == LOG_SEARCH_SCAN_LIMIT and candidates.fetchone() is not None
+        scan_truncated = scanned == LOG_SEARCH_SCAN_LIMIT and next(candidates, None) is not None
     return {
         "results": results,
         "scanned": scanned,
