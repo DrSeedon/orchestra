@@ -136,7 +136,7 @@ async def transcribe_audio(
     for attempt in range(3):
         try:
             async with httpx.AsyncClient(
-                timeout=120,
+                timeout=300,
                 verify=_DEEPGRAM_SSL_CONTEXT,
             ) as client:
                 response = await client.post(

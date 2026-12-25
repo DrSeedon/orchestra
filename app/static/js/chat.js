@@ -850,7 +850,6 @@ function finalizePending() {
     showWaitingIndicator();
 }
 
-const _VOICE_MAX_MS = 5 * 60 * 1000;
 let _voiceRecorder = null;
 let _voiceStream = null;
 let _voiceAudioContext = null;
@@ -1055,6 +1054,17 @@ function _stopVoiceCapture() {
     $('#voice-level')?.style.setProperty('--voice-level', '1');
 }
 
+function _formatVoiceTimer(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hours > 0) {
+        return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 function _drawVoiceLevel(now) {
     if (!_voiceAnalyser || !_voiceRecorder || _voiceRecorder.state !== 'recording') return;
     if (now - _voiceLastFrame < 33) {
@@ -1070,13 +1080,9 @@ function _drawVoiceLevel(now) {
     }
     const level = Math.min(1, Math.sqrt(energy / _voiceSamples.length) * 4);
     $('#voice-level')?.style.setProperty('--voice-level', (1 + level * 1.25).toFixed(2));
-    const elapsed = now - _voiceStartedAt;
+    const elapsed = Math.max(0, now - _voiceStartedAt);
     const seconds = Math.floor(elapsed / 1000);
-    $('#voice-timer').textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    if (elapsed >= _VOICE_MAX_MS) {
-        stopVoiceInput();
-        return;
-    }
+    $('#voice-timer').textContent = _formatVoiceTimer(seconds);
     _voiceFrame = requestAnimationFrame(_drawVoiceLevel);
 }
 
@@ -1183,7 +1189,7 @@ async function _sendVoiceBlob(blob, mimeType) {
             const xhr = new XMLHttpRequest();
             _voiceXhr = xhr;
             xhr.open('POST', '/api/transcribe');
-            xhr.timeout = 60000;
+            xhr.timeout = 10 * 60 * 1000;
             xhr.upload.addEventListener('progress', event => {
                 if (event.lengthComputable && event.total > 0) {
                     const percent = Math.round(event.loaded / event.total * 100);
@@ -1260,9 +1266,17 @@ async function startVoiceInput() {
     try {
         _voiceStream = await navigator.mediaDevices.getUserMedia({audio: true});
         const mimeType = _voiceMimeType();
-        const recorder = mimeType
-            ? new MediaRecorder(_voiceStream, {mimeType, audioBitsPerSecond: 64000})
-            : new MediaRecorder(_voiceStream);
+        let recorder;
+        try {
+            recorder = new MediaRecorder(
+                _voiceStream,
+                mimeType ? {mimeType, audioBitsPerSecond: 32000} : {audioBitsPerSecond: 32000},
+            );
+        } catch {
+            recorder = mimeType
+                ? new MediaRecorder(_voiceStream, {mimeType})
+                : new MediaRecorder(_voiceStream);
+        }
         const chunks = [];
         _voiceRecorder = recorder;
         _voiceCancelled = false;

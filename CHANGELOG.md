@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+- **Fixed** Dashboard voice recording no longer auto-stops at 5 minutes, formats
+  timers beyond one hour as `H:MM:SS`, uses 32 kbps Opus with safe fallback and
+  a 10-minute upload timeout, streams uploads to disk up to 200 MB with raised
+  media/transcription timeouts, and splits long or large native audio into
+  sequential `.ogg` parts automatically.
 - **Added** Worker Templates (`.orchestra/worker-templates/<id>.md` and optional
   private overlay tiers) with closed-schema frontmatter validation, secret and
   public-boundary checks, caller- and child-gated `GET /api/worker-templates/{id}`,

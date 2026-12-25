@@ -145,6 +145,22 @@ class TestBuildCodexLocalAudioInputs:
         assert native_voice.extract_native_audio_paths(text, uploads, max_bytes=100) == []
         assert native_voice.build_codex_local_audio_inputs(text, uploads, max_bytes=100) == []
 
+    def test_multipart_native_voice_tag_builds_ordered_local_audio_inputs(self, tmp_path):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        parts = []
+        for idx in (1, 2, 3):
+            p = uploads / f"dashboard-voice-long-part0{idx}.ogg"
+            p.write_bytes(f"OggS-part-{idx}".encode())
+            parts.append((p, 1200.0 if idx < 3 else 300.0))
+
+        tag = native_voice.format_native_voice_parts_tag(parts, total_duration=2700.0, source="dashboard")
+        items = native_voice.build_codex_local_audio_inputs(tag, uploads)
+        assert items == [
+            {"type": "localAudio", "path": str(p.resolve())}
+            for p, _ in parts
+        ]
+
 
 class TestCodexBackendNativeAudio:
     def _make_voice_uploads(self, tmp_path: Path):

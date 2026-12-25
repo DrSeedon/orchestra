@@ -677,20 +677,25 @@ console.log(JSON.stringify(out));
         assert seen_paths == [body["path"]]
         assert body["path"].endswith(".ogg")
         assert 3 <= body["duration"] <= 4
+        assert body["parts"] == [{
+            "path": body["path"],
+            "url": body["url"],
+            "duration": body["duration"],
+        }]
 
-        # Too-long duration after conversion deletes the newly created .ogg file and returns 413.
-        monkeypatch.setattr(tg_routes, "VOICE_MAX_SECONDS", 2)
+        # Invalid duration (<= 0) after conversion deletes the newly created .ogg file and returns 400.
+        monkeypatch.setattr(tg_routes, "_audio_duration_seconds", AsyncMock(return_value=0.0))
         with (
             patch.object(transcription, "transcribe_audio", new=AsyncMock(side_effect=AssertionError("Deepgram must not be called"))),
             patch("app.tg_bridge._cleanup_uploads", lambda: None),
         ):
             with TestClient(fastapi_app) as client:
-                resp_long = client.post(
+                resp_bad = client.post(
                     "/api/transcribe",
                     data={"send": "false", "session_name": "gem-1", "scope": "/s"},
                     files={"audio": ("mic.webm", chunked_webm, "audio/webm")},
                 )
-        assert resp_long.status_code == 413
+        assert resp_bad.status_code == 400
         assert len(list(uploads.glob("dashboard-voice-*.ogg"))) == 1
 
     def test_chat_js_native_audio_skips_transcribing_labels(self):
@@ -836,4 +841,210 @@ for (const model of ["hubhelium", "hub-gemini-4-helium", "Hub: Gemini 4 Helium",
 """
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
         assert "CHAT_JS_NATIVE_AUDIO_OK" in proc.stdout
+
+
+def _make_synthetic_ogg(dst: Path, duration_s: float = 6.0, bitrate: str = "64k") -> Path:
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y",
+            "-f", "lavfi", "-i", f"sine=frequency=440:duration={duration_s}",
+            "-ac", "1", "-c:a", "libopus", "-b:a", bitrate,
+            str(dst),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return dst
+
+
+class TestLongNativeVoiceChunking:
+    def test_prepare_native_voice_parts_noop_under_limits_and_splits_by_duration_and_size(self, tmp_path):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+
+        # 1. Under limits: zero overhead, returns original file unchanged and exact single-part tag.
+        short_ogg = _make_synthetic_ogg(uploads / "short.ogg", duration_s=4.0, bitrate="32k")
+        parts_short = asyncio.run(native_voice.prepare_native_voice_parts(short_ogg, 4.0))
+        assert parts_short == [(short_ogg, 4.0)]
+        assert short_ogg.is_file()
+        assert native_voice.format_native_voice_parts_tag(
+            parts_short, total_duration=4.0, source="dashboard",
+        ) == native_voice.format_native_voice_tag(short_ogg, 4.0, source="dashboard")
+
+        # 2. Exceeding max_seconds: splits into sequential -part01.ogg, -part02.ogg, ... and unlinks original.
+        long_ogg = _make_synthetic_ogg(uploads / "long-dur.ogg", duration_s=6.0, bitrate="32k")
+        parts_dur = asyncio.run(
+            native_voice.prepare_native_voice_parts(
+                long_ogg, 6.0, max_bytes=15 * 1024 * 1024, max_seconds=2,
+            )
+        )
+        assert len(parts_dur) >= 3
+        assert not long_ogg.exists()
+        names = [p.name for p, _ in parts_dur]
+        assert names == [f"long-dur-part{i:02d}.ogg" for i in range(1, len(parts_dur) + 1)]
+        for part_path, part_dur in parts_dur:
+            assert part_path.is_file() and part_path.stat().st_size > 0
+            assert 0.5 <= part_dur <= 2.3
+        tag = native_voice.format_native_voice_parts_tag(parts_dur, total_duration=6.0, source="dashboard")
+        lines = tag.splitlines()
+        assert len(lines) == len(parts_dur)
+        for idx, (line, (part_path, _)) in enumerate(zip(lines, parts_dur), 1):
+            assert f"часть {idx}/{len(parts_dur)}" in line
+            assert str(part_path) in line
+        expected_paths = [p.resolve() for p, _ in parts_dur]
+        assert native_voice.extract_native_voice_paths(tag, uploads) == expected_paths
+        assert native_voice.extract_native_audio_paths(tag, uploads) == expected_paths
+        assert native_voice.build_codex_local_audio_inputs(tag, uploads) == [
+            {"type": "localAudio", "path": str(p)} for p in expected_paths
+        ]
+        blocks = native_voice.build_inline_audio_blocks(tag, uploads)
+        assert len(blocks) == len(parts_dur)
+        assert all(b["type"] == "audio" and b["mimeType"] == "audio/ogg" for b in blocks)
+
+        # 3. Exceeding max_bytes (high bitrate): splits (re-encoding to compact 24k mono if needed) under max_bytes.
+        big_ogg = _make_synthetic_ogg(uploads / "big-bytes.ogg", duration_s=6.0, bitrate="96k")
+        assert big_ogg.stat().st_size > 8000
+        parts_size = asyncio.run(
+            native_voice.prepare_native_voice_parts(
+                big_ogg, 6.0, max_bytes=8000, max_seconds=1200,
+            )
+        )
+        assert len(parts_size) >= 2
+        assert not big_ogg.exists()
+        for part_path, part_dur in parts_size:
+            assert part_path.is_file()
+            assert 0 < part_path.stat().st_size <= 8000
+            assert part_dur > 0
+
+    def test_transcribe_upload_and_process_dashboard_voice_accept_over_5min_and_split(self, tmp_path, monkeypatch):
+        from app import deps
+
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        monkeypatch.setattr(tg_routes, "UPLOADS_DIR", uploads)
+        monkeypatch.setattr(transcription, "DEEPGRAM_API_KEY", "", raising=False)
+
+        gem_session = SimpleNamespace(id="sid-long", name="gem-long", scope="/s", model="hub-gemini-4-neon")
+        monkeypatch.setattr(deps.manager, "get_by_name", lambda name, scope: gem_session if name == "gem-long" else None)
+
+        # 1. Recording > 5 min (12 min = 720s, under 20 min chunk limit) succeeds without 413.
+        monkeypatch.setattr(tg_routes, "_audio_duration_seconds", AsyncMock(return_value=720.0))
+        with (
+            patch.object(transcription, "transcribe_audio", new=AsyncMock(side_effect=AssertionError("Deepgram must not be called"))),
+            patch("app.tg_bridge._cleanup_uploads", lambda: None),
+        ):
+            with TestClient(fastapi_app) as client:
+                resp_12m = client.post(
+                    "/api/transcribe",
+                    data={"send": "false", "session_name": "gem-long", "scope": "/s"},
+                    files={"audio": ("long12.ogg", b"OggS-12m-placeholder", "audio/ogg")},
+                )
+        assert resp_12m.status_code == 200
+        b12 = resp_12m.json()
+        assert b12["native_audio"] is True
+        assert b12["duration"] == 720
+        assert len(b12["parts"]) == 1
+
+        # 2. Recording exceeding NATIVE_AUDIO_CHUNK_MAX_SECONDS splits end-to-end in /api/transcribe.
+        synth = _make_synthetic_ogg(tmp_path / "six-sec.ogg", duration_s=6.0, bitrate="32k")
+        synth_bytes = synth.read_bytes()
+        monkeypatch.setattr(tg_routes, "_audio_duration_seconds", tg_routes._audio_duration_seconds)
+        monkeypatch.setattr(native_voice, "NATIVE_AUDIO_CHUNK_MAX_SECONDS", 2)
+        with (
+            patch.object(transcription, "transcribe_audio", new=AsyncMock(side_effect=AssertionError("Deepgram must not be called"))),
+            patch("app.tg_bridge._cleanup_uploads", lambda: None),
+        ):
+            with TestClient(fastapi_app) as client:
+                resp_split = client.post(
+                    "/api/transcribe",
+                    data={"send": "false", "session_name": "gem-long", "scope": "/s"},
+                    files={"audio": ("six.ogg", synth_bytes, "audio/ogg")},
+                )
+        assert resp_split.status_code == 200
+        bsplit = resp_split.json()
+        assert bsplit["native_audio"] is True
+        assert len(bsplit["parts"]) >= 3
+        assert bsplit["path"] == bsplit["parts"][0]["path"]
+        assert bsplit["url"] == bsplit["parts"][0]["url"]
+        for idx, part in enumerate(bsplit["parts"], 1):
+            assert Path(part["path"]).is_file()
+            assert part["url"].startswith("/uploads/")
+            assert f"часть {idx}/{len(bsplit['parts'])}" in bsplit["text"]
+        assert len(native_voice.extract_native_voice_paths(bsplit["text"], uploads)) == len(bsplit["parts"])
+
+        # 3. _process_dashboard_voice also splits and sends multi-part native tags without 5-min cap.
+        bg_src = uploads / "bg-six.ogg"
+        bg_src.write_bytes(synth_bytes)
+        sent = []
+        statuses = []
+        monkeypatch.setattr(deps.manager, "ensure_loaded_by_id", AsyncMock(return_value=gem_session))
+        monkeypatch.setattr(deps.manager, "send", AsyncMock(side_effect=lambda sid, msg, **kw: sent.append(msg)))
+        monkeypatch.setattr(db, "dashboard_voice_mark_running", lambda vid: statuses.append(("running", vid)))
+        monkeypatch.setattr(db, "dashboard_voice_mark_sent", lambda vid: statuses.append(("sent", vid)))
+        monkeypatch.setattr(db, "dashboard_voice_mark_failed", lambda vid, err: statuses.append(("failed", vid, err)))
+        row = {
+            "voice_id": "v-long",
+            "session_id": "sid-long",
+            "session_name": "gem-long",
+            "scope": "/s",
+            "path": str(bg_src),
+            "content_type": "audio/ogg",
+        }
+        with (
+            patch.object(transcription, "transcribe_audio", new=AsyncMock(side_effect=AssertionError("Deepgram must not be called"))),
+            patch("app.tg_bridge._cleanup_uploads", lambda: None),
+        ):
+            asyncio.run(tg_routes._process_dashboard_voice(row))
+        assert ("sent", "v-long") in statuses
+        assert len(sent) == 1
+        extracted = native_voice.extract_native_voice_paths(sent[0], uploads)
+        assert len(extracted) >= 3
+        assert not bg_src.exists()
+
+    @pytest.mark.browser
+    def test_browser_multipart_native_voice_badges_render_all_audio_controls(self, browser):
+        root = Path(__file__).resolve().parents[1]
+        parts = [
+            ("/home/exampleuser/orchestra/data/uploads/dashboard-voice-abc-part01.ogg", 1200),
+            ("/home/exampleuser/orchestra/data/uploads/dashboard-voice-abc-part02.ogg", 1200),
+            ("/home/exampleuser/orchestra/data/uploads/dashboard-voice-abc-part03.ogg", 415),
+        ]
+        tag = native_voice.format_native_voice_parts_tag(parts, total_duration=2815, source="dashboard")
+        page = browser.new_page(viewport={"width": 800, "height": 600})
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.route("http://localhost/**", lambda route: route.fulfill(
+            status=200, content_type="text/html", body="<!doctype html><html><body><div id='host'></div></body></html>",
+        ))
+        try:
+            page.goto("http://localhost/", wait_until="domcontentloaded")
+            page.add_script_tag(path=str(root / "app/static/css/vendor/marked.min.js"))
+            page.add_script_tag(path=str(root / "app/static/css/vendor/purify.min.js"))
+            page.add_script_tag(path=str(root / "app/static/js/i18n.js"))
+            page.add_script_tag(path=str(root / "app/static/js/utils.js"))
+            page.add_script_tag(path=str(root / "app/static/js/live-activity.js"))
+            page.add_script_tag(path=str(root / "app/static/js/chat.js"))
+            rendered = page.evaluate("""(text) => {
+                const {cleanText, items} = _extractNativeVoiceBadges(text);
+                const host = document.getElementById('host');
+                _renderNativeVoiceBadges(host, items);
+                const audios = [...host.querySelectorAll('audio.chat-native-voice-audio')];
+                return {
+                    cleanText,
+                    count: items.length,
+                    srcs: audios.map(a => a.getAttribute('src')),
+                    controls: audios.map(a => a.controls),
+                };
+            }""", tag)
+            assert rendered["cleanText"] == ""
+            assert rendered["count"] == 3
+            assert rendered["srcs"] == [
+                "/uploads/dashboard-voice-abc-part01.ogg",
+                "/uploads/dashboard-voice-abc-part02.ogg",
+                "/uploads/dashboard-voice-abc-part03.ogg",
+            ]
+            assert rendered["controls"] == [True, True, True]
+            assert page_errors == []
+        finally:
+            page.close()
 

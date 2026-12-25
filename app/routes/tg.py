@@ -18,7 +18,11 @@ from starlette.types import Message, Receive, Scope, Send
 from app.events import MessageProvenance
 from app.tg_project_channels import Label, Slug
 from app.models import supports_native_audio_input
-from app.native_voice import convert_to_ogg_opus, format_native_voice_tag
+from app.native_voice import (
+    convert_to_ogg_opus,
+    format_native_voice_parts_tag,
+    prepare_native_voice_parts,
+)
 from app.charts import CHART_DIR
 from app.routes.errors import keyed_auth_required
 from app.routes.image_preview import IMAGE_EXTENSIONS, image_response
@@ -31,8 +35,9 @@ UPLOADS_DIR = Path(__file__).parent.parent.parent / "data" / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 _BLOCKED_UPLOAD_EXTS = {".exe", ".sh", ".bat", ".cmd", ".ps1", ".py", ".js", ".php", ".rb", ".pl"}
-VOICE_MAX_BYTES = 10 * 1024 * 1024
-VOICE_MAX_SECONDS = 5 * 60
+VOICE_MAX_MB = 200
+VOICE_MAX_BYTES = VOICE_MAX_MB * 1024 * 1024
+_VOICE_STREAM_CHUNK_BYTES = 1024 * 1024
 _VOICE_TYPES = {
     "audio/webm": ".webm",
     "audio/mp4": ".m4a",
@@ -50,7 +55,7 @@ async def _audio_duration_seconds(path: str) -> float:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
     except TimeoutError:
         process.kill()
         await process.communicate()
@@ -75,7 +80,7 @@ async def _decoded_audio_duration(path: str) -> float:
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=180)
     except TimeoutError:
         process.kill()
         await process.communicate()
@@ -140,26 +145,27 @@ async def _process_dashboard_voice(row: dict) -> None:
                 await convert_to_ogg_opus(path, ogg_path)
             else:
                 ogg_path = path
+            parts: list[tuple[Path, float]] = []
             try:
                 duration = await _audio_duration_seconds(str(ogg_path))
                 if not math.isfinite(duration) or duration <= 0:
                     raise ValueError("audio duration is invalid")
-                if duration > VOICE_MAX_SECONDS:
-                    raise ValueError("recording is too long (max 5 minutes)")
+                parts = await prepare_native_voice_parts(ogg_path, duration)
             except Exception:
                 if ogg_path != path:
                     ogg_path.unlink(missing_ok=True)
+                for part_path, _ in parts:
+                    if part_path != path:
+                        part_path.unlink(missing_ok=True)
                 raise
             if ogg_path != path:
                 path.unlink(missing_ok=True)
-            text = format_native_voice_tag(ogg_path, duration, source="dashboard")
+            text = format_native_voice_parts_tag(parts, total_duration=duration, source="dashboard")
             keep_audio_file = True
         else:
             duration = await _audio_duration_seconds(str(path))
             if not math.isfinite(duration) or duration <= 0:
                 raise ValueError("audio duration is invalid")
-            if duration > VOICE_MAX_SECONDS:
-                raise ValueError("recording is too long (max 5 minutes)")
             text, error = await transcribe_audio(
                 str(path),
                 f"dashboard-{voice_id}",
@@ -209,25 +215,60 @@ async def resume_dashboard_voice_transcriptions() -> None:
         _schedule_dashboard_voice(row)
 
 
+def _voice_max_limit_label() -> str:
+    if VOICE_MAX_BYTES >= 1024 * 1024 and VOICE_MAX_BYTES % (1024 * 1024) == 0:
+        return f"{VOICE_MAX_BYTES // (1024 * 1024)} MB"
+    return f"{VOICE_MAX_MB} MB"
+
+
 async def _read_voice_upload(
     audio: UploadFile, *, reject_before_read: JSONResponse | None = None,
-) -> tuple[bytes, str, str] | JSONResponse:
+) -> tuple[Path, str, str, str] | JSONResponse:
+    """Validate content type and stream uploaded voice audio to disk in O(1) RAM."""
     content_type = (audio.content_type or "").split(";", 1)[0].lower()
     suffix = _VOICE_TYPES.get(content_type)
     if not suffix:
+        await audio.close()
         return JSONResponse(
             {"error": f"unsupported audio type: {content_type or 'unknown'}"},
             status_code=415,
         )
     if reject_before_read is not None:
+        await audio.close()
         return reject_before_read
-    content = await audio.read(VOICE_MAX_BYTES + 1)
-    await audio.close()
-    if not content:
-        return JSONResponse({"error": "audio is empty"}, status_code=400)
-    if len(content) > VOICE_MAX_BYTES:
-        return JSONResponse({"error": "audio is too large (max 10 MB)"}, status_code=413)
-    return content, content_type, suffix
+
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    # Hidden files are ignored by concurrent _cleanup_uploads sweeps.
+    tmp = tempfile.NamedTemporaryFile(
+        dir=UPLOADS_DIR, prefix=".voice-", suffix=suffix, delete=False,
+    )
+    tmp_path = Path(tmp.name)
+    digest = hashlib.sha256()
+    total = 0
+    keep = False
+    try:
+        with tmp:
+            while True:
+                remaining = VOICE_MAX_BYTES - total + 1
+                chunk = await audio.read(min(_VOICE_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > VOICE_MAX_BYTES:
+                    return JSONResponse(
+                        {"error": f"audio is too large (max {_voice_max_limit_label()})"},
+                        status_code=413,
+                    )
+                digest.update(chunk)
+                await asyncio.to_thread(tmp.write, chunk)
+        if total == 0:
+            return JSONResponse({"error": "audio is empty"}, status_code=400)
+        keep = True
+        return tmp_path, content_type, suffix, digest.hexdigest()
+    finally:
+        await audio.close()
+        if not keep:
+            tmp_path.unlink(missing_ok=True)
 
 
 async def _submit_voice_for_sending(
@@ -249,14 +290,18 @@ async def _submit_voice_for_sending(
     )
     if isinstance(upload, JSONResponse):
         return upload
-    content, content_type, suffix = upload
-    from app.owner_activity import note_owner_activity
+    tmp_path, content_type, suffix, _digest = upload
+    try:
+        from app.owner_activity import note_owner_activity
 
-    note_owner_activity("dashboard_voice")
+        note_owner_activity("dashboard_voice")
 
-    voice_id = uuid.uuid4().hex
-    path = UPLOADS_DIR / f"dashboard-voice-{voice_id}{suffix}"
-    await asyncio.to_thread(path.write_bytes, content)
+        voice_id = uuid.uuid4().hex
+        path = UPLOADS_DIR / f"dashboard-voice-{voice_id}{suffix}"
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     await asyncio.to_thread(
         dashboard_voice_enqueue,
         voice_id, target.id, target.name, target.scope, str(path), content_type,
@@ -285,17 +330,12 @@ async def transcribe_upload(
     upload = await _read_voice_upload(audio)
     if isinstance(upload, JSONResponse):
         return upload
-    content, content_type, suffix = upload
+    tmp_path, content_type, suffix, digest = upload
     from app.owner_activity import note_owner_activity
 
     note_owner_activity("dashboard_voice")
 
-    temp_path = ""
     try:
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
-            temp.write(content)
-            temp_path = temp.name
-
         from app.deps import manager
         target = None
         if session_name and scope and getattr(manager, "get_by_name", None):
@@ -309,41 +349,48 @@ async def transcribe_upload(
             voice_id = uuid.uuid4().hex
             ogg_path = UPLOADS_DIR / f"dashboard-voice-{voice_id}.ogg"
             if suffix.lower() == ".ogg":
-                await asyncio.to_thread(ogg_path.write_bytes, content)
+                os.replace(tmp_path, ogg_path)
             else:
-                await convert_to_ogg_opus(temp_path, ogg_path)
+                await convert_to_ogg_opus(tmp_path, ogg_path)
+            parts: list[tuple[Path, float]] = []
             try:
                 duration = await _audio_duration_seconds(str(ogg_path))
+                if not math.isfinite(duration) or duration <= 0:
+                    ogg_path.unlink(missing_ok=True)
+                    return JSONResponse({"error": "audio duration is invalid"}, status_code=400)
+                parts = await prepare_native_voice_parts(ogg_path, duration)
             except Exception:
                 ogg_path.unlink(missing_ok=True)
+                for part_path, _ in parts:
+                    part_path.unlink(missing_ok=True)
                 raise
-            if not math.isfinite(duration) or duration <= 0:
-                ogg_path.unlink(missing_ok=True)
-                return JSONResponse({"error": "audio duration is invalid"}, status_code=400)
-            if duration > VOICE_MAX_SECONDS:
-                ogg_path.unlink(missing_ok=True)
-                return JSONResponse({"error": "recording is too long (max 5 minutes)"}, status_code=413)
             from app.tg_bridge import _cleanup_uploads
             await asyncio.to_thread(_cleanup_uploads)
-            text = format_native_voice_tag(ogg_path, duration, source="dashboard")
+            text = format_native_voice_parts_tag(parts, total_duration=duration, source="dashboard")
+            first_path = parts[0][0]
             return {
                 "text": text,
                 "native_audio": True,
-                "path": str(ogg_path),
-                "url": f"/uploads/{ogg_path.name}",
+                "path": str(first_path),
+                "url": f"/uploads/{first_path.name}",
                 "duration": int(round(duration)),
+                "parts": [
+                    {
+                        "path": str(part_path),
+                        "url": f"/uploads/{part_path.name}",
+                        "duration": int(round(part_dur)),
+                    }
+                    for part_path, part_dur in parts
+                ],
             }
 
-        duration = await _audio_duration_seconds(temp_path)
+        duration = await _audio_duration_seconds(str(tmp_path))
         if not math.isfinite(duration) or duration <= 0:
             return JSONResponse({"error": "audio duration is invalid"}, status_code=400)
-        if duration > VOICE_MAX_SECONDS:
-            return JSONResponse({"error": "recording is too long (max 5 minutes)"}, status_code=413)
 
         from app.transcription import transcribe_audio
-        digest = hashlib.sha256(content).hexdigest()
         text, error = await transcribe_audio(
-            temp_path,
+            str(tmp_path),
             f"dashboard-{digest}",
             session_name=session_name,
             scope=scope,
@@ -358,8 +405,7 @@ async def transcribe_upload(
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     finally:
-        if temp_path:
-            Path(temp_path).unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
 
 
 # Larger frames already amortize the spool write. Pass them through unchanged.
