@@ -107,16 +107,22 @@ def test_local_previews(dashboard_page, tmp_path):
 @pytest.mark.browser
 def test_srcdoc_cannot_navigate_off_origin(dashboard_page):
     page = dashboard_page
-    page.evaluate("""() => {
+    page.evaluate("""() => new Promise(resolve => {
         window.violations = [];
         document.addEventListener('securitypolicyviolation', event => {
             violations.push([event.effectiveDirective, new URL(event.blockedURI).origin, event.disposition]);
         });
         const frame = document.createElement('iframe');
         frame.sandbox = 'allow-scripts';
+        frame.style.cssText = 'position:fixed;left:0;top:0;width:240px;height:120px;z-index:2147483647;border:0;';
+        frame.addEventListener('load', () => resolve(), {once: true});
         frame.srcdoc = `<button onclick="location.href='https://other.invalid/'">Go</button>`;
         document.body.append(frame);
-    }""")
-    page.frame_locator("iframe[srcdoc]").get_by_role("button", name="Go").click()
-    page.wait_for_function("violations.length > 0")
+    })""")
+    button = page.frame_locator("iframe[srcdoc]").get_by_role("button", name="Go")
+    expect(button).to_be_visible()
+    # Trigger inside the sandboxed OOPIF context so Chromium's cross-process
+    # Viz hit-test warmup under CI load cannot silently drop the mouse click.
+    button.evaluate("el => el.click()")
+    page.wait_for_function("violations.length > 0", timeout=10000)
     assert page.evaluate("violations") == [["frame-src", "https://other.invalid", "enforce"]]

@@ -1283,23 +1283,26 @@ function _cancelFastScrollChat() {
 function _fastSmoothScrollChat(chat, targetTop, durationMs = 160) {
     if (!chat) return;
     _cancelFastScrollChat();
-    const maxTop = Math.max(0, chat.scrollHeight - chat.clientHeight);
-    const goal = Math.max(0, Math.min(maxTop, targetTop));
+    const liveGoal = () => {
+        const maxTop = Math.max(0, chat.scrollHeight - chat.clientHeight);
+        return Math.max(0, Math.min(maxTop, targetTop));
+    };
+    const initialGoal = liveGoal();
     const start = chat.scrollTop;
-    const delta = goal - start;
     const reduced = typeof window.matchMedia === 'function'
         && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || durationMs <= 0 || Math.abs(delta) < 1) {
-        chat.scrollTop = goal;
+    if (reduced || durationMs <= 0 || Math.abs(initialGoal - start) < 1) {
+        chat.scrollTop = initialGoal;
         _atBottomCache = null;
         _syncChatJumpButton();
         return;
     }
     const t0 = performance.now();
     const step = (now) => {
-        const p = Math.min(1, (now - t0) / durationMs);
+        const p = Math.max(0, Math.min(1, (now - t0) / durationMs));
         const eased = 1 - Math.pow(1 - p, 3);
-        chat.scrollTop = start + delta * eased;
+        const goal = liveGoal();
+        chat.scrollTop = start + (goal - start) * eased;
         _atBottomCache = null;
         if (p < 1) {
             _chatFastScrollRaf = requestAnimationFrame(step);

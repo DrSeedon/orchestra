@@ -274,11 +274,27 @@ def _install_mock_routes(page, state):
     def handle_stream(route):
         route.fulfill(status=200, content_type="text/event-stream", body=": keepalive\n\n")
 
+    def handle_usage(route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"anthropic": {}, "codex": {}}),
+        )
+
+    def handle_quota_map(route):
+        route.fulfill(status=200, content_type="application/json", body="{}")
+
+    def handle_usage_history(route):
+        route.fulfill(status=200, content_type="application/json", body='{"points": []}')
+
     page.route("**/api/orchestrators", handle_orchs)
     page.route("**/api/sessions?*", handle_sessions)
     page.route("**/api/stats?*", handle_stats)
     page.route("**/api/sessions/*/logs?*", handle_logs)
     page.route("**/api/sessions/*/stream?*", handle_stream)
+    page.route("**/api/usage", handle_usage)
+    page.route("**/api/usage/quota-map", handle_quota_map)
+    page.route("**/api/usage/history?*", handle_usage_history)
 
 
 def test_sidebar_states_svg_icons_unread_reload_and_3_themes(dashboard_browser: Browser):  # noqa: F811
@@ -599,6 +615,50 @@ def test_minimap_pill_fit_and_fast_smooth_scroll(dashboard_browser: Browser):  #
         assert curve["stillRunning"] is True
         assert abs(curve["end"] - 1.0) < 0.001, curve
         assert curve["finished"] is True
+
+        # Mid-scroll viewport shrink (e.g. top bar appearing mid-animation) must still land on updated maxTop
+        mid_shrink = page.evaluate("""() => {
+            const chat = $('#chat');
+            const banner = $('#connection-banner');
+            banner.classList.add('hidden');
+            banner.replaceChildren();
+            chat.scrollTop = 0;
+            const initialMax = chat.scrollHeight - chat.clientHeight;
+            let queued = null;
+            const origRaf = window.requestAnimationFrame;
+            const origNow = performance.now.bind(performance);
+            let fakeNow = 2000;
+            performance.now = () => fakeNow;
+            window.requestAnimationFrame = cb => { queued = cb; return 4243; };
+            try {
+                // Target beyond initialMax (as _jumpChatTimelineNode computes for the final message)
+                _fastSmoothScrollChat(chat, initialMax + 300, 160);
+                fakeNow = 2080;
+                queued(fakeNow);
+                banner.dataset.phase = 'degraded';
+                banner.textContent = 'Layout shift mid-scroll';
+                banner.classList.remove('hidden');
+                const expandedMax = chat.scrollHeight - chat.clientHeight;
+                fakeNow = 2160;
+                queued(fakeNow);
+                return {
+                    initialMax,
+                    expandedMax,
+                    scrollTop: chat.scrollTop,
+                    finished: _chatFastScrollRaf === 0,
+                };
+            } finally {
+                banner.classList.add('hidden');
+                banner.replaceChildren();
+                delete banner.dataset.phase;
+                window.requestAnimationFrame = origRaf;
+                performance.now = origNow;
+                _chatFastScrollRaf = 0;
+            }
+        }""")
+        assert mid_shrink["expandedMax"] > mid_shrink["initialMax"], mid_shrink
+        assert mid_shrink["finished"] is True
+        assert abs(mid_shrink["scrollTop"] - mid_shrink["expandedMax"]) <= 1, mid_shrink
 
         # Verify wheel immediately cancels an active fast scroll animation
         cancelled = page.evaluate("""() => {
