@@ -8341,11 +8341,11 @@ function _refreshContextAfterTurn(name, status) {
 function _refreshContextAfterCompact(name, entry) {
     if (!currentScope || entry.type !== 'status') return;
     const reset = entry.context_reset;
-    const hidden = entry.origin_detail?.subtype === 'hidden_autocompact'
+    const hiddenCompact = entry.origin_detail?.subtype === 'hidden_autocompact'
         || reset?.detected || reset?.kind === 'hidden_autocompact' || entry.kind === 'hidden_autocompact'
         || /^🗜[\uFE0E\uFE0F]?\s*Antigravity\b/i.test(entry.content || '');
-    if (!hidden && !/^compact done(?: \(native Codex\))?:/i.test(entry.content || '')) return;
-    if (hidden && Number.isFinite(entry.id) && entry.id <= chatLogs[name]?.lastId) return;
+    if (!hiddenCompact && !/^compact done(?: \(native Codex\))?:/i.test(entry.content || '')) return;
+    if (hiddenCompact && Number.isFinite(entry.id) && entry.id <= chatLogs[name]?.lastId) return;
     delete contextCache[`${currentScope}:${name}`];
     if (name === selectedAgent) fetchAgentContext(name);
 }
