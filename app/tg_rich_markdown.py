@@ -1,8 +1,12 @@
 """Convert dashboard semantic markup before Telegram creates UTF-16 entities."""
 
 import copy
+import json
 import re
+import shlex
 from bisect import bisect_right
+from html import unescape
+from html.parser import HTMLParser
 
 import pyromark
 
@@ -572,8 +576,142 @@ def _semantic_edits(text: str, source: bytes) -> list[tuple[int, int, bytes]]:
     return edits
 
 
-def telegram_rich_fallback(text: str) -> str:
-    """Rewrite semantic markup and wide Markdown tables before Telegram entity conversion."""
+class _WidgetMetadata(HTMLParser):
+    """Only take a complete title and a description meta tag from the fragment."""
+
+    def __init__(self):
+        super().__init__()
+        self.title = self.desc = ""
+        self._title = None
+
+    def handle_starttag(self, tag, attrs):
+        self._title = [] if tag == "title" else None
+        if tag == "meta":
+            fields = dict(attrs)
+            if (fields.get("name") or "").lower() == "description":
+                self.desc = fields.get("content") or ""
+
+    def handle_data(self, data):
+        if self._title is not None:
+            self._title.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "title" and self._title is not None:
+            self.title = "".join(self._title)
+        self._title = None
+
+
+def _visual_metadata(widget: bool, body: str) -> tuple[object, object]:
+    try:
+        if widget:
+            parser = _WidgetMetadata()
+            parser.feed(body)
+            parser.close()
+            return parser.title, parser.desc
+        option = json.loads(body)
+        if isinstance(option, dict):
+            title = option.get("title")
+            if isinstance(title, list):
+                title = title[0] if title else None
+            if isinstance(title, dict):
+                return title.get("text"), option.get("description") or title.get("subtext")
+            return "", option.get("description")
+    except (ValueError, RecursionError, AssertionError):
+        # Broken, truncated or deeply nested input still gets a summary.
+        pass
+    return "", ""
+
+
+def _visual_literal(value: object, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    # JSON strings may contain lone surrogates, control characters or newlines.
+    value = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+    if len(value) > limit:
+        value = value[:limit - 1] + "…"
+    # Also protect math, character references and block markers on the desc line.
+    value = re.sub(r"([$&]|^[#=+-])", r"\\\1", _literal(value))
+    return re.sub(r"^(\d+)([.)])", r"\1\\\2", value)
+
+
+def _visual_summary(widget: bool, header: str, body: str, log_url: str | None) -> str:
+    try:
+        attrs = dict(word.split("=", 1) for word in shlex.split(header) if "=" in word)
+    except ValueError:
+        attrs = {}
+    title = unescape(attrs.get("title", ""))
+    desc = unescape(attrs.get("desc", ""))
+    if not (title and desc) and body:
+        body_title, body_desc = _visual_metadata(widget, body)
+        title, desc = title or body_title, desc or body_desc
+    title = _visual_literal(title, 160)
+    desc = _visual_literal(desc, 400)
+    if widget:
+        heading = f"⚡ Виджет: {title}" if title else "⚡ Интерактивный виджет"
+    else:
+        heading = f"📊 График: {title}" if title else "📊 Интерактивный график"
+    link = (f"↗️ Интерактивно в дашборде: {log_url}" if log_url
+            else "↗️ Интерактивно в веб-дашборде Orchestra")
+    return "\n".join(filter(None, (heading, desc, link)))
+
+
+_VISUAL_INFO = re.compile(
+    r"(?<!`)(`{3,}[ \t]*(?:chart|echarts|widget|html-widget)[ \t]+)([^\r\n]*)",
+    re.IGNORECASE,
+)
+
+
+def _mask_metadata_ticks(match: re.Match) -> str:
+    # A stray inline code span in an info string invalidates the entire opener
+    # in CommonMark. Mask only its ticks for parsing, keeping byte offsets intact.
+    # A same-line closing fence may instead delimit an ordinary inline example.
+    if "```" in match[2]:
+        return match[0]
+    return match[1] + match[2].replace("`", " ")
+
+
+def collapse_visuals(text: str, *, log_url: str | None = None) -> str:
+    """Replace visual fences by UTF-8 source range, including unclosed fences."""
+    if "```" not in text and "~~~" not in text:
+        return text
+    source = text.encode()
+    parts = []
+    offset = 0
+    events = iter(pyromark.events_with_range(_VISUAL_INFO.sub(_mask_metadata_ticks, text)))
+    for event, span in events:
+        block = event.get("Start") if isinstance(event, dict) else None
+        code = block.get("CodeBlock") if isinstance(block, dict) else None
+        if not isinstance(code, dict):
+            continue
+        info = code.get("Fenced", "").split(None, 1)
+        if not info or info[0].lower() not in ("chart", "echarts", "widget", "html-widget"):
+            continue
+        widget = info[0].lower() in ("widget", "html-widget")
+        start, end = span["start"], span["end"]
+        # The AST already unescaped quotes in the info string. Read the original
+        # attributes, but use AST text for the body to drop quote/list prefixes.
+        header = source[start:min(end, start + 4096)].splitlines()[0].decode(errors="ignore")
+        body = []
+        for child, _ in events:
+            if child == {"End": "CodeBlock"}:
+                break
+            if end - start <= 256 * 1024 and isinstance(child, dict) and "Text" in child:
+                body.append(child["Text"])
+        summary = _visual_summary(widget, header, "".join(body), log_url)
+        parts.extend((source[offset:start], summary.encode()))
+        # An unclosed fence may end with the line break that ends its container.
+        if source[end - 1:end] in (b"\r", b"\n"):
+            parts.append(b"\r\n" if source[end - 2:end] == b"\r\n" else source[end - 1:end])
+        offset = end
+    if not parts:
+        return text
+    parts.append(source[offset:])
+    return b"".join(parts).decode()
+
+
+def telegram_rich_fallback(text: str, *, log_url: str | None = None) -> str:
+    """Rewrite visual fences, semantic markup and tables before Telegram entity conversion."""
+    text = collapse_visuals(text, log_url=log_url)
     source = text.encode()
     edits = _semantic_edits(text, source)
     if not edits and b"|" not in source:

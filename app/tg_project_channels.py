@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -386,6 +387,19 @@ def _relay_batch(binding: Binding) -> list[tuple[int, str | None]]:
     return [(row["id"], _relay_text(db._decode_log_provenance(dict(row)), rules)) for row in rows]
 
 
+def _relay_chunks(format_chunks, text: str, log_id: int):
+    if "```" not in text and "~~~" not in text:
+        return format_chunks(text)
+    # Keep one-argument formatters usable without retrying a failed conversion.
+    try:
+        inspect.signature(format_chunks).bind(text, log_id=log_id)
+    except (TypeError, ValueError):
+        from app.tg_rich_markdown import collapse_visuals
+
+        return format_chunks(collapse_visuals(text))
+    return format_chunks(text, log_id=log_id)
+
+
 async def relay_project_text(bot, binding: Binding, bridge_config: dict, format_chunks) -> None:
     if binding.mirror_from_log_id is None or not protected_destination(binding, bridge_config):
         return
@@ -396,7 +410,7 @@ async def relay_project_text(bot, binding: Binding, bridge_config: dict, format_
         return
     for log_id, text in rows:
         if text is not None:
-            for chunk, entities in format_chunks(text):
+            for chunk, entities in _relay_chunks(format_chunks, text, log_id):
                 await _send(bot, binding, chunk, entities=entities)
         from app import db
 

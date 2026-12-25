@@ -115,7 +115,12 @@ async def dashboard(request: Request):
         "client_name": os.getenv("CLIENT_NAME", "Client"),
     # Кешировать HTML нельзя: в нём лежат версии статики, устареет он — версии
     # не обновятся, и весь механизм из #9 перестанет работать
-    }, headers={"Cache-Control": "no-cache"})
+    }, headers={
+        "Cache-Control": "no-cache",
+        "Content-Security-Policy": "frame-src 'self'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    })
 
 
 @router.get("/login", response_class=HTMLResponse)

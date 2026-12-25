@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Changed** The dashboard isolates embedded content by limiting frames to its
+  own origin. Telegram now summarizes chart and widget blocks and links to the
+  original dashboard message when available.
+
 - **Fixed** The optional loop check before an MCP tool call now makes one
   request with a 0.5-second total timeout. Tool calls keep their own time limits.
 

@@ -15,7 +15,9 @@ import sqlite3
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone, timedelta
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -38,6 +40,7 @@ from app.status_policy import is_internal_telemetry_status
 from app.tasks import spawn_supervised
 from app import tg_project_channels, tg_read_registry as reads
 from app.tg_rich_markdown import (
+    collapse_visuals,
     split_utf16_entities,
     telegram_rich_fallback,
     truncate_utf16_entities,
@@ -930,9 +933,33 @@ def _utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
-def _md_entities(text: str, base_offset: int = 0):
+def _visual_log_url(log_id: int | None) -> str | None:
+    """Only operator-configured public HTTPS origins can supply dashboard links."""
+    if type(log_id) is not int or not 0 < log_id <= 2**63 - 1:
+        return None
+    raw = os.environ.get("PUBLIC_BASE_URL", "")
+    if not raw:
+        return None
+    from app.artifacts import _origin
+
+    origin = _origin(raw)
+    if not origin or raw.lower().removesuffix("/") != origin:
+        return None
+    host = urlsplit(origin).hostname
+    try:
+        if not ip_address(host).is_global:
+            return None
+    except ValueError:
+        if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*", host):
+            return None
+        if host.endswith((".localhost", ".local")):
+            return None
+    return f"{origin}/#log={log_id}"
+
+
+def _md_entities(text: str, base_offset: int = 0, *, log_id: int | None = None):
     from aiogram.types import MessageEntity as AioEntity
-    text = telegram_rich_fallback(text)
+    text = telegram_rich_fallback(text, log_url=_visual_log_url(log_id))
     try:
         converted, raw_ents = md_convert(text)
         ents = [AioEntity(**{**entity.to_dict(), "offset": entity.offset + base_offset}) for entity in raw_ents] if raw_ents else []
@@ -1466,14 +1493,19 @@ def _truncate_utf16(text: str, limit: int) -> str:
     return text[:lo]
 
 
-def _expandable_message(header: str, body: str, *, markdown: bool = True) -> tuple[str, list]:
+def _expandable_message(
+    header: str, body: str, *, markdown: bool = True, log_id: int | None = None,
+) -> tuple[str, list]:
     """Build one Telegram-sized message with a collapsed body quote."""
     from aiogram.types import MessageEntity
     from aiogram.enums import MessageEntityType
 
     body = body.rstrip()
     body_offset = _utf16_len(header) + 1
-    conv_body, body_ents = _md_entities(body, body_offset) if markdown else (body, [])
+    if markdown:
+        conv_body, body_ents = _md_entities(body, body_offset, log_id=log_id)
+    else:
+        conv_body, body_ents = collapse_visuals(body, log_url=_visual_log_url(log_id)), []
     body_limit = TG_MSG_LIMIT - body_offset
     if _utf16_len(conv_body) > body_limit:
         notice = "\n\n[… полный текст в дашборде …]"
@@ -1590,7 +1622,7 @@ async def _owner_input_text(
     log: dict, primary_chat: int | None, thread_id: int, mirror_name: str | None, delivery=None,
 ) -> str:
     """Deliver owner attachments in order and return any remaining formatted text."""
-    body = user_message_display_content(log)
+    body = collapse_visuals(user_message_display_content(log), log_url=_visual_log_url(log.get("id")))
     telegram = _is_telegram_owner_input(log)
     media: list[tuple[str, bool]] = []
     missing_voice = False
@@ -1686,9 +1718,9 @@ def _split_message(text: str, limit: int = TG_MSG_LIMIT) -> list[str]:
     return [chunk for chunk, _ in split_utf16_entities(text, None, limit=limit)]
 
 
-def _formatted_chunks(text: str) -> list[tuple[str, list | None]]:
+def _formatted_chunks(text: str, *, log_id: int | None = None) -> list[tuple[str, list | None]]:
     """Convert first, then enforce Telegram's UTF-16 limit while preserving entities."""
-    converted, entities = _md_entities(text)
+    converted, entities = _md_entities(text, log_id=log_id)
     return split_utf16_entities(converted, entities, limit=TG_MSG_LIMIT)
 
 
@@ -1783,17 +1815,22 @@ async def _send_formatted_response(
     orch_name: str | None = None,
     important: bool = True,
     raw_markdown: str | None = None,
+    log_id: int | None = None,
     filename_prefix: str = "response",
     telemetry_key_prefix: tuple | None = None,
     delivery=None,
 ) -> dict:
     """Send formatted chunks inline when <= TG_MAX_INLINE_CHUNKS, else teaser + .md document."""
-    chunks = list(_formatted_chunks(raw_text))
+    if "```" in raw_text or "~~~" in raw_text:
+        chunks = list(_formatted_chunks(raw_text, log_id=log_id))
+    else:
+        chunks = list(_formatted_chunks(raw_text))
     inline = len(chunks) <= TG_MAX_INLINE_CHUNKS
     if inline:
         messages = chunks
     else:
         md_body = raw_markdown if raw_markdown is not None else raw_text.removeprefix("💬\n")
+        md_body = collapse_visuals(md_body, log_url=_visual_log_url(log_id))
         filename = _safe_md_filename(filename_prefix)
         caption = f"📄 Полный ответ ({len(chunks)} ч.)"
         messages = [_build_md_teaser(
@@ -3817,6 +3854,8 @@ async def send_text_to_tg(
     orch_name, thread_id = _resolve_topic(scope, sender)
     if not thread_id:
         return {"error": f"no TG topic for scope: {scope}"}
+    # Direct outbox messages have no journal row and bypass Markdown conversion.
+    text = collapse_visuals(text)
     delivery = reads.direct(orch_name, config["group_id"], thread_id, read_artifact)
     msg = await _primary_send(delivery, "artifact" if read_artifact else "direct", _tg_send_safe,
         config["group_id"], text[:4096], thread_id, important=True,
@@ -4669,7 +4708,9 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 if notice is not None:
                                     # Explicit entities + parse_mode=None preserve literal
                                     # Markdown/HTML and prevent nested quote entities.
-                                    text, entities = _expandable_message(*notice, markdown=False)
+                                    text, entities = _expandable_message(
+                                        *notice, markdown=False, log_id=last_id,
+                                    )
                                     chat_id = config["group_id"]
                                     await _primary_send(delivery, "text", _tg_send_safe,
                                         chat_id, text, thread_id, entities=entities,
@@ -4678,7 +4719,9 @@ async def stream_logs(orch_name: str, thread_id: int):
                                     await delivery.finish()
                                     await _mirror_notice(orch_name, chat_id, thread_id, text, entities)
                                     continue
-                            c = user_message_display_content(log)
+                            c = collapse_visuals(
+                                user_message_display_content(log), log_url=_visual_log_url(last_id),
+                            )
                             img_match = re.search(r'(/\S+\.(?:png|jpg|jpeg|gif|webp))', c, re.IGNORECASE)
                             if img_match and Path(img_match.group(1)).is_file():
                                 img_path = img_match.group(1)
@@ -4706,7 +4749,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                                 continue
                             if incoming_header is not None:
                                 expanded_text, expanded_entities = _expandable_message(
-                                    incoming_header, incoming_body,
+                                    incoming_header, incoming_body, log_id=last_id,
                                 )
                                 await _primary_send(delivery, "text", _tg_send_safe,
                                     config["group_id"], expanded_text, thread_id,
@@ -4727,7 +4770,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                             await _update_progress(turn, thread_id, orch_name)
                             continue
                         expanded_text, expanded_entities = _expandable_message(
-                            incoming_header, incoming_body,
+                            incoming_header, incoming_body, log_id=last_id,
                         )
                         await _primary_send(delivery, "text", _tg_send_safe,
                             config["group_id"], expanded_text, thread_id,
@@ -4752,7 +4795,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                             thread_id,
                             orch_name=orch_name,
                             important=True,
-                            raw_markdown=c, delivery=delivery,
+                            raw_markdown=c, delivery=delivery, log_id=last_id,
                             filename_prefix=f"{orch_name}_response_{log['id']}",
                         )
                         await delivery.finish()
@@ -4789,7 +4832,9 @@ async def stream_logs(orch_name: str, thread_id: int):
                         if is_orch and outgoing and not action.mirror_sent:
                             recipient, message = outgoing
                             header = _shorten(f"📨 {orch_name} → {recipient}", _ACTION_LINE_MAX)
-                            text, entities = _expandable_message(header, message, markdown=False)
+                            text, entities = _expandable_message(
+                                header, message, markdown=False, log_id=last_id,
+                            )
                             if not action.primary_sent:
                                 await _primary_send(delivery, "text", _tg_send_safe,
                                     primary_chat, text, thread_id, entities=entities,
@@ -4815,7 +4860,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                             _nmarkup = native_markup(_nreq)
                             await _update_progress(turn, thread_id, orch_name, force=True)
                             turn.new_block()
-                            for _ni, (_nconv, _nents) in enumerate(_formatted_chunks(_ntext)):
+                            for _ni, (_nconv, _nents) in enumerate(_formatted_chunks(_ntext, log_id=last_id)):
                                 await _primary_send(delivery, "native", _acp_send_once,
                                     config["group_id"], _nconv,
                                     message_thread_id=thread_id, entities=_nents,
@@ -4883,7 +4928,7 @@ async def stream_logs(orch_name: str, thread_id: int):
                         await _update_progress(turn, thread_id, orch_name)
                         continue
                     elif t == "error":
-                        text = f"❌ {c}"
+                        text = "❌ " + collapse_visuals(c, log_url=_visual_log_url(last_id))
                     elif t == "status":
                         if is_internal_telemetry_status(c):
                             continue
@@ -4961,13 +5006,13 @@ async def stream_logs(orch_name: str, thread_id: int):
                             thread_id,
                             orch_name=mirror_name,
                             important=is_important,
-                            raw_markdown=text, delivery=delivery,
+                            raw_markdown=text, delivery=delivery, log_id=last_id,
                             filename_prefix=f"{orch_name}_{t}_{log['id']}",
                             telemetry_key_prefix=("stream", thread_id, log["id"]),
                         )
                     elif text:
                         for chunk_no, (converted, aio_ents) in enumerate(
-                            _formatted_chunks(text)
+                            _formatted_chunks(text, log_id=last_id)
                         ):
                             await _primary_send(delivery, "anchor", _tg_send_safe,
                                 config["group_id"], converted, thread_id,
@@ -4993,8 +5038,10 @@ async def stream_logs(orch_name: str, thread_id: int):
                         # косметической полосе (important=False) и может быть дропнут,
                         # а дропнутое уведомление хуже отсутствующего.
                         if TG_USER_MENTION:
+                            reason = collapse_visuals(_notify_reason or "", log_url=_visual_log_url(attention_id))
                             for converted, aio_ents in _formatted_chunks(
-                                _mention_markup(TG_USER_MENTION, _notify_reason or "")
+                                _mention_markup(TG_USER_MENTION, reason),
+                                log_id=attention_id or last_id,
                             ):
                                 await _primary_send(delivery, "notify", _tg_send_safe,
                                     config["group_id"], converted, thread_id,
