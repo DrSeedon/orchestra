@@ -391,3 +391,41 @@ def test_rebuilt_source_and_corrupt_full_partial_are_retryable(receiver, tmp_pat
         assert not _partial(target).exists() and not target.exists()
     assert backup.main() == 0
     assert target.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_replication_aware_retention_keeps_two_until_newest_replicates_then_keeps_one(
+    receiver, tmp_path, monkeypatch, private,
+):
+    backups_dir = tmp_path / "backups"
+    previous, current = [_archive(backups_dir, day, private=private) for day in (1, 2)]
+    if private:
+        monkeypatch.setattr(sys, "argv", ["backup", "--sync-auxiliary-laptop"])
+        (tmp_path / "extras" / "events-20260102-013000.db.gz").write_bytes(gzip.compress(b"ok"))
+        remote_dir = receiver / "private"
+        remote_dir.mkdir()
+    else:
+        remote_dir = receiver
+
+    # Pending previous-day partial triggers rollover resume on run 1.
+    _partial(remote_dir / previous.name).write_bytes(previous.read_bytes()[:8])
+
+    # Run 1 finishes previous (day 1). Newest (day 2) is NOT yet replicated -> both stay locally.
+    assert backup.main() == 0
+    assert (remote_dir / previous.name).is_file()
+    assert previous.exists() and current.exists()
+
+    # Run 2 replicates newest (day 2) -> verified & stamped -> day 1 is pruned, day 2 remains.
+    assert backup.main() == 0
+    assert (remote_dir / current.name).read_bytes() == current.read_bytes()
+    assert current.exists()
+    assert not previous.exists()
+
+    # Next day's local archive (day 3) arrives before off-VPS sync -> keeps 2 (day 2 + day 3).
+    newer = _archive(backups_dir, 3, private=private)
+    if private:
+        assert backup._private_retention(backups_dir, apply=True)[0] == 0
+    else:
+        backup._retain_local(backups_dir)
+    assert current.exists() and newer.exists()
+

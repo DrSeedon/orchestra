@@ -6,6 +6,16 @@
 
 ## Unreleased
 
+- **Changed** VPS retention (`scripts/vps_retention.py`) and backup retention
+  (`scripts/orchestra_backup.py`) now cover secondary Antigravity profile homes
+  (`ORCHESTRA_ACP_EXTRA_HOMES` and default local profile homes, preserving all
+  non-archived sessions, history, and `acp_session_bindings`), prune local DB
+  and private backup archives down to 1 generation only after the newest local
+  generation is verified and recorded as replicated off-VPS (keeping 2
+  generations whenever unreplicated or resuming), and prune old heavy temporary
+  artifacts (`>= 10 MiB` archives, raw dumps/media/SQLite files, and ELF
+  binaries) under `.orchestra/private/tasks` while preserving report files.
+
 - **Fixed** Dashboard voice recording no longer auto-stops at 5 minutes, formats
   timers beyond one hour as `H:MM:SS`, uses 32 kbps Opus with safe fallback and
   a 10-minute upload timeout, streams uploads to disk up to 200 MB with raised

@@ -282,15 +282,118 @@ def _verify_archive(archive: Path, manifest_path: Path) -> dict[str, Any]:
     return manifest
 
 
-def _retain_local(directory: Path, keep: int = 2) -> None:
-    archives = sorted(
-        directory.glob("orchestra-db-????-??-??.sqlite.zst"), reverse=True
+REPLICATION_STATE_NAME = ".replication-state.json"
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _read_replication_state(directory: Path) -> dict[str, Any]:
+    state_path = directory / REPLICATION_STATE_NAME
+    try:
+        if state_path.is_symlink() or not state_path.is_file():
+            return {}
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_replicated(directory: Path, kind: str, archive: Path, digest: str) -> None:
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        return
+    if archive.is_symlink() or not archive.is_file():
+        return
+    state_path = directory / REPLICATION_STATE_NAME
+    if state_path.is_symlink():
+        return
+    state = _read_replication_state(directory)
+    state[kind] = {
+        "archive": archive.name,
+        "sha256": digest,
+        "size": archive.stat().st_size,
+        "replicated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_json_atomic(state_path, state)
+
+
+def _has_replicated_stamp(directory: Path, kind: str, archive: Path, digest: str) -> bool:
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        return False
+    try:
+        if archive.is_symlink() or not archive.is_file():
+            return False
+        size = archive.stat().st_size
+    except OSError:
+        return False
+    entry = _read_replication_state(directory).get(kind)
+    if not isinstance(entry, dict):
+        return False
+    replicated_at = entry.get("replicated_at_utc")
+    return (
+        entry.get("archive") == archive.name
+        and entry.get("sha256") == digest
+        and entry.get("size") == size
+        and isinstance(replicated_at, str)
+        and bool(replicated_at.strip())
     )
-    for archive in archives[keep:]:
-        manifest = _manifest_path(archive)
-        archive.unlink()
-        if manifest.exists():
-            manifest.unlink()
+
+
+def _is_db_replicated(directory: Path, archive: Path) -> bool:
+    try:
+        if archive.is_symlink() or not archive.is_file():
+            return False
+        manifest_path = _manifest_path(archive)
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return False
+        metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict):
+            return False
+        digest = metadata.get("sha256_zstd")
+        created = metadata.get("created_at_utc")
+        if (
+            not isinstance(digest, str)
+            or not _SHA256_RE.fullmatch(digest)
+            or not isinstance(created, str)
+            or not created.strip()
+            or metadata.get("compressed_bytes") != archive.stat().st_size
+        ):
+            return False
+    except (OSError, ValueError):
+        return False
+    return _has_replicated_stamp(directory, "db", archive, digest)
+
+
+def _is_private_replicated(directory: Path, archive: Path, digest: str) -> bool:
+    return _has_replicated_stamp(directory, "private", archive, digest)
+
+
+def _db_retention(
+    directory: Path, *, apply: bool, keep: int | None = None,
+) -> tuple[int, int]:
+    """Keep 1 local DB backup when the newest is verified and replicated off-VPS, else 2."""
+    archives = [
+        archive for archive in sorted(
+            directory.glob("orchestra-db-????-??-??.sqlite.zst"), reverse=True,
+        )
+        if not archive.is_symlink() and archive.is_file()
+    ]
+    if not archives:
+        return 0, 0
+    if keep is None:
+        keep = 1 if _is_db_replicated(directory, archives[0]) else 2
+    obsolete = archives[keep:]
+    bytes_on_disk = sum(
+        path.stat().st_blocks * 512 for path in obsolete if path.stat().st_nlink == 1
+    )
+    if apply:
+        for archive in obsolete:
+            manifest = _manifest_path(archive)
+            archive.unlink()
+            manifest.unlink(missing_ok=True)
+    return len(obsolete), bytes_on_disk
+
+
+def _retain_local(directory: Path, keep: int | None = None) -> None:
+    _db_retention(directory, apply=True, keep=keep)
 
 
 def _require_free_space(directory: Path, step: str, needed: int, detail: str) -> None:
@@ -313,7 +416,7 @@ def _newest_size(directory: Path, pattern: str) -> int | None:
 _OWN_TEMP_PATTERNS = (
     ".????-??-??-*.sqlite", ".????-??-??-*.sqlite-journal", ".????-??-??-*.sqlite-wal",
     ".????-??-??-*.sqlite-shm", ".????-??-??-*.zst", ".private-????-??-??-*.zst",
-    ".orchestra-db-????-??-??.json-*.tmp",
+    ".orchestra-db-????-??-??.json-*.tmp", "..replication-state.json-*.tmp",
 )
 STALE_TEMP_SECONDS = 3600
 
@@ -798,6 +901,10 @@ def _sync_latest_laptop_backup(db_path: Path) -> None:
         if remote_manifest == local_manifest:
             if created is None:
                 raise BackupError("local-database", "missing backup manifest timestamp")
+            digest = metadata.get("sha256_zstd")
+            if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
+                _record_replicated(directory, "db", archive, digest)
+                _retain_local(directory)
             if local_stale:
                 raise BackupError("laptop", "laptop copy is older than 3 days")
             return
@@ -817,6 +924,12 @@ def _sync_latest_laptop_backup(db_path: Path) -> None:
             raise
         except Exception as error:
             raise BackupError("laptop", str(error)) from error
+
+        if complete is True:
+            digest = metadata.get("sha256_zstd")
+            if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
+                _record_replicated(directory, "db", archive, digest)
+                _retain_local(directory)
 
         if local_stale:
             raise BackupError("local-database", "database snapshot is older than 3 days")
@@ -865,14 +978,22 @@ def _aux_manifest(archive: Path) -> Path:
 
 
 def _private_retention(directory: Path, *, apply: bool) -> tuple[int, int]:
-    """Keep the newest representative of each of the two newest distinct hashes."""
+    """Keep 1 local generation when the newest is replicated off-VPS, else 2 distinct hashes."""
+    archives = [
+        archive for archive in sorted(directory.glob(PRIVATE_PATTERN), reverse=True)
+        if not archive.is_symlink() and archive.is_file()
+    ]
+    keep = 2
     seen: set[str] = set()
     obsolete: list[Path] = []
-    for archive in sorted(directory.glob(PRIVATE_PATTERN), reverse=True):
-        if archive.is_symlink() or not archive.is_file():
+    for index, archive in enumerate(archives):
+        if len(seen) >= keep:
+            obsolete.append(archive)
             continue
         digest = _sha256(archive)
-        if digest in seen or len(seen) == 2:
+        if index == 0 and _is_private_replicated(directory, archive, digest):
+            keep = 1
+        if digest in seen:
             obsolete.append(archive)
             continue
         seen.add(digest)
@@ -1146,11 +1267,15 @@ def _sync_auxiliary_laptop(db_path: Path) -> None:
                     if not _copy_auxiliary(archive, manifest, digest, kind):
                         break
                     verified.setdefault(kind, {})[archive.name] = digest
+                    if kind == "private":
+                        _record_replicated(directory, "private", archive, digest)
                 except (OSError, RuntimeError) as error:
                     failures.append(f"{kind}: {error}")
         for kind, digests in verified.items():
             try:
                 _laptop_retention(kind, digests, protected[kind])
+                if kind == "private":
+                    _private_retention(directory, apply=True)
             except RuntimeError as error:
                 failures.append(f"{kind}: {error}")
         if failures:

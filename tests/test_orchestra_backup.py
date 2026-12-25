@@ -1183,3 +1183,48 @@ def test_git_https_passes_bounded_network_timeout(tmp_path: Path, monkeypatch: p
     assert captured["timeout"] == backup.GIT_NETWORK_TIMEOUT_SECONDS
     assert "ls-remote" in captured["args"]
 
+
+def _write_verified_db_pair(directory: Path, day: str, payload: bytes) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    archive = directory / f"orchestra-db-{day}.sqlite.zst"
+    archive.write_bytes(payload)
+    manifest = backup._manifest_path(archive)
+    backup._write_json_atomic(manifest, {
+        "schema_version": 1,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "compressed_bytes": len(payload),
+        "sha256_zstd": backup._sha256(archive),
+    })
+    return archive
+
+
+def test_db_retention_keeps_one_when_newest_replicated_and_two_when_unreplicated(tmp_path: Path):
+    directory = tmp_path / "backups"
+    d1 = _write_verified_db_pair(directory, "2026-12-23", b"day-1-payload")
+    d2 = _write_verified_db_pair(directory, "2026-12-24", b"day-2-payload")
+    d3 = _write_verified_db_pair(directory, "2026-12-25", b"day-3-payload")
+
+    # Unreplicated: keeps 2 (d2, d3), marks only d1 obsolete.
+    assert backup._db_retention(directory, apply=False)[0] == 1
+
+    # Older archive (d2) stamped as replicated: newest (d3) is still unreplicated -> keeps 2.
+    backup._record_replicated(directory, "db", d2, backup._sha256(d2))
+    assert backup._db_retention(directory, apply=False)[0] == 1
+
+    # Newest archive (d3) stamped as replicated: keeps 1 (d3), marks d1 + d2 obsolete.
+    backup._record_replicated(directory, "db", d3, backup._sha256(d3))
+    assert backup._db_retention(directory, apply=False)[0] == 2
+
+    # If d3 changes on disk (size mismatch against manifest/stamp), fails closed back to keep=2.
+    d3.write_bytes(b"day-3-rebuilt-longer")
+    assert backup._db_retention(directory, apply=False)[0] == 1
+
+    # Re-write matching manifest + stamp for d3 and apply retention: prunes d1 + d2, keeps d3.
+    d3 = _write_verified_db_pair(directory, "2026-12-25", b"day-3-rebuilt-longer")
+    backup._record_replicated(directory, "db", d3, backup._sha256(d3))
+    backup._retain_local(directory)
+    assert d3.exists() and backup._manifest_path(d3).exists()
+    assert not d1.exists() and not backup._manifest_path(d1).exists()
+    assert not d2.exists() and not backup._manifest_path(d2).exists()
+
+

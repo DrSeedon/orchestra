@@ -307,3 +307,278 @@ def test_corrupt_upload_clears_partial_without_publishing(tmp_path, monkeypatch)
         backup._upload_verified(archive, remote)
     assert not remote.exists()
     assert not remote.with_suffix(".partial").exists()
+
+
+def test_acp_retention_protects_acp_session_bindings_even_when_session_id_is_null(tmp_path):
+    db = tmp_path / "orchestra.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE sessions (id, session_id, session_id_history, status)")
+        conn.execute(
+            "CREATE TABLE acp_session_bindings (profile_key, native_id, owner_id, epoch)"
+        )
+        conn.executemany(
+            "INSERT INTO sessions VALUES (?, ?, ?, ?)",
+            [
+                ("owner-live", None, "[]", "running"),
+                ("owner-archived", None, "[]", "archived"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO acp_session_bindings VALUES (?, ?, ?, ?)",
+            [
+                ("prof", _uuid(10), "owner-live", "e1"),
+                ("prof", _uuid(11), "owner-archived", "e1"),
+            ],
+        )
+    acp = tmp_path / "antigravity-acp"
+    live_brain = _file(acp / "brain" / _uuid(10) / "notes.md")
+    live_conv = _file(acp / "conversations" / f"{_uuid(10)}.db")
+    old_brain = _file(acp / "brain" / _uuid(11) / "notes.md")
+    old_conv = _file(acp / "conversations" / f"{_uuid(11)}.db")
+
+    retention._acp_retention(db, acp, time.time() + 1, apply=True)
+
+    assert live_brain.exists() and live_conv.exists()
+    assert not old_brain.exists() and not old_conv.exists()
+
+
+def test_discover_acp_homes_deduplicates_and_skips_symlinks(tmp_path, monkeypatch):
+    db = tmp_path / "data" / "orchestra.db"
+    primary = db.parent / "antigravity-auth-home"
+    primary.mkdir(parents=True)
+    fake_home = tmp_path / "userhome"
+    secondary = fake_home / ".local" / "share" / "t3-vps" / "antigravity-home"
+    secondary.mkdir(parents=True)
+    extra = tmp_path / "extra-profile"
+    extra.mkdir()
+    target = tmp_path / "symlink-target"
+    target.mkdir()
+    symlink_home = tmp_path / "symlink-profile"
+    symlink_home.symlink_to(target, target_is_directory=True)
+    missing = tmp_path / "does-not-exist"
+
+    monkeypatch.setenv(
+        "ORCHESTRA_ACP_EXTRA_HOMES",
+        f"{primary}:{secondary}:{extra}:{extra}:{symlink_home}:{missing}:relative/path",
+    )
+    monkeypatch.delenv("T3_VPS_ROOT", raising=False)
+
+    homes = retention._discover_acp_homes(
+        db, include_default_secondary=True, user_home=fake_home,
+    )
+    assert homes == [primary, secondary, extra]
+
+
+def test_run_retention_covers_secondary_profile_acp_uv_and_trash(tmp_path, monkeypatch):
+    db = tmp_path / "data" / "orchestra.db"
+    db.parent.mkdir(parents=True)
+    _sessions(db, [
+        (_uuid(1), _uuid(2), "[]", "running"),
+        (_uuid(3), _uuid(4), "[]", "archived"),
+    ])
+    primary = db.parent / "antigravity-auth-home"
+    fake_home = tmp_path / "userhome"
+    secondary = fake_home / ".local" / "share" / "t3-vps" / "antigravity-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("T3_VPS_ROOT", raising=False)
+    monkeypatch.delenv("ORCHESTRA_ACP_EXTRA_HOMES", raising=False)
+
+    kept: list[Path] = []
+    obsolete: list[Path] = []
+    for home in (primary, secondary):
+        (home / ".cache" / "uv").mkdir(parents=True)
+        (home / ".local" / "share" / "Trash").mkdir(parents=True)
+        acp = home / ".gemini" / "antigravity-acp"
+        kept.append(_file(acp / "conversations" / f"{_uuid(2)}.db"))
+        obsolete.append(_file(acp / "conversations" / f"{_uuid(4)}.db"))
+        obsolete.append(_file(acp / "brain" / _uuid(4) / "artifact.bin", b"x" * 100))
+
+    future_now = time.time() + 10 * retention.DAY
+    # Force cutoff past newly created ctime via monkeypatching time.time.
+    monkeypatch.setattr(retention.time, "time", lambda: future_now)
+
+    commands: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        commands.append(list(args))
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(retention.subprocess, "run", fake_run)
+
+    retention._run_retention(db, apply=False, include_default_secondary=True)
+    assert all(p.exists() for p in obsolete)
+    assert commands == [
+        ["trash-empty", "-f", "--trash-dir", str(primary / ".local/share/Trash"), "--dry-run", "3"],
+        ["trash-empty", "-f", "--trash-dir", str(secondary / ".local/share/Trash"), "--dry-run", "3"],
+    ]
+
+    commands.clear()
+    retention._run_retention(db, apply=True, include_default_secondary=True)
+    assert all(p.exists() for p in kept)
+    assert all(not p.exists() for p in obsolete)
+    assert commands == [
+        ["uv", "cache", "prune", "--cache-dir", str(primary / ".cache/uv")],
+        ["trash-empty", "-f", "--trash-dir", str(primary / ".local/share/Trash"), "3"],
+        ["uv", "cache", "prune", "--cache-dir", str(secondary / ".cache/uv")],
+        ["trash-empty", "-f", "--trash-dir", str(secondary / ".local/share/Trash"), "3"],
+    ]
+
+
+def test_private_retention_keeps_one_when_newest_replicated_and_two_when_not(tmp_path):
+    first = _private(tmp_path, 1, b"day-1")
+    second = _private(tmp_path, 2, b"day-2")
+    third = _private(tmp_path, 3, b"day-3")
+
+    # Unreplicated: keeps 2 distinct generations (second + third), marks first obsolete.
+    assert backup._private_retention(tmp_path, apply=False)[0] == 1
+
+    # Only older archive replicated: newest is NOT confirmed off-VPS, so still keeps 2.
+    backup._record_replicated(tmp_path, "private", second, backup._sha256(second))
+    assert backup._private_retention(tmp_path, apply=False)[0] == 1
+
+    # Newest archive replicated: keeps 1 (third), marks first + second obsolete.
+    backup._record_replicated(tmp_path, "private", third, backup._sha256(third))
+    assert backup._private_retention(tmp_path, apply=False)[0] == 2
+
+    # Corrupted/modified newest archive fails closed back to keeping 2.
+    third.write_bytes(b"day-3-rebuilt")
+    assert backup._private_retention(tmp_path, apply=False)[0] == 1
+
+    # Re-stamp verified newest archive and apply: prunes first + second, keeps third.
+    backup._record_replicated(tmp_path, "private", third, backup._sha256(third))
+    assert backup._private_retention(tmp_path, apply=True)[0] == 2
+    assert third.exists() and backup._aux_manifest(third).exists()
+    assert not first.exists() and not second.exists()
+
+    # Symlinked replication state file must fail closed (keep=2).
+    fourth = _private(tmp_path, 4, b"day-4")
+    real_state = tmp_path / "real-state.json"
+    real_state.write_text(json.dumps({
+        "private": {
+            "archive": fourth.name,
+            "sha256": backup._sha256(fourth),
+            "size": fourth.stat().st_size,
+            "replicated_at_utc": "2026-12-25T00:00:00+00:00",
+        }
+    }))
+    state_link = tmp_path / backup.REPLICATION_STATE_NAME
+    state_link.unlink()
+    state_link.symlink_to(real_state)
+    assert backup._private_retention(tmp_path, apply=False)[0] == 0
+
+
+def test_private_tasks_retention_prunes_old_heavy_artifacts_and_preserves_reports(tmp_path):
+    assert retention.PRIVATE_TASK_HEAVY_MIN_BYTES == 10 * 1024 * 1024
+    tasks_dir = tmp_path / ".orchestra" / "private" / "tasks"
+    old_task = tasks_dir / "V-100"
+    fresh_task = tasks_dir / "V-200"
+
+    # Reports and small files that MUST always be preserved.
+    preserved_reports = [
+        _file(old_task / "report.md", b"# Report\n" * 20),
+        _file(old_task / "plan.rst", b"plan\n" * 20),
+        _file(old_task / "notes.txt", b"notes\n" * 20),
+        _file(old_task / "check.py", b"print('ok')\n" * 20),
+        _file(old_task / "run.sh", b"#!/bin/sh\necho ok\n" * 20),
+        _file(old_task / "cfg.yaml", b"k: v\n" * 20),
+        _file(old_task / "cfg.yml", b"k: v\n" * 20),
+        _file(old_task / "summary.json", b'{"ok": true}\n' * 20),
+        # Even a report file whose content starts with ELF magic is preserved under 1 MiB.
+        _file(old_task / "elf-note.md", b"\x7fELF" + b"x" * 2048),
+        # Small heavy-extension files below min_bytes stay.
+        _file(old_task / "tiny.tar.zst", b"x" * 512),
+        _file(old_task / "small.log", b"x" * 512),
+        # Non-targeted heavy image stays.
+        _file(old_task / "sheet.jpg", b"J" * 4096),
+    ]
+
+    # Heavy temporary artifacts >= min_bytes (2048 in this test) older than cutoff.
+    obsolete_heavy = [
+        _file(old_task / "stand.tar.zst", b"A" * 2048),
+        _file(old_task / "cli.tar.gz", b"B" * 2048),
+        _file(old_task / "archive.zip", b"C" * 2048),
+        _file(old_task / "before.bundle", b"D" * 2048),
+        _file(old_task / "trace.jsonl", b"E" * 2048),
+        _file(old_task / "raw.log", b"F" * 2048),
+        _file(old_task / "capture.webm", b"G" * 2048),
+        _file(old_task / "probe.sqlite", b"H" * 2048),
+        _file(old_task / "bin" / "antigravity", b"\x7fELF" + b"\x00" * 3000),
+    ]
+
+    # Symlink pointing to an external heavy file must never touch the target.
+    external_target = _file(tmp_path / "external.tar.zst", b"Z" * 4096)
+    symlink_artifact = old_task / "link.tar.zst"
+    symlink_artifact.symlink_to(external_target)
+
+    cutoff = time.time() + 1.0
+    # Fresh heavy files created after cutoff must be preserved.
+    fresh_heavy = [
+        _file(fresh_task / "new.tar.zst", b"N" * 4096),
+        _file(fresh_task / "bin" / "codex", b"\x7fELF" + b"\x00" * 4096),
+    ]
+    import os
+    future = cutoff + 60.0
+    for path in fresh_heavy:
+        os.utime(path, (future, future))
+
+    expected_bytes = sum(p.stat().st_size for p in obsolete_heavy)
+    dry_files, dry_bytes = retention._private_tasks_retention(
+        tasks_dir, cutoff, apply=False, min_bytes=2048,
+    )
+    assert dry_files == len(obsolete_heavy)
+    assert dry_bytes == expected_bytes
+    assert all(p.exists() for p in obsolete_heavy)
+
+    applied_files, applied_bytes = retention._private_tasks_retention(
+        tasks_dir, cutoff, apply=True, min_bytes=2048,
+    )
+    assert applied_files == len(obsolete_heavy)
+    assert applied_bytes == expected_bytes
+    assert all(not p.exists() for p in obsolete_heavy)
+    # Emptied subdirectory inside task dir is cleaned up; task dir and root remain.
+    assert not (old_task / "bin").exists()
+    assert old_task.is_dir() and tasks_dir.is_dir()
+    assert all(p.exists() for p in preserved_reports)
+    assert all(p.exists() for p in fresh_heavy)
+    assert symlink_artifact.is_symlink() and external_target.exists()
+
+
+def test_private_tasks_retention_refuses_symlinked_root_and_cross_device(tmp_path, monkeypatch):
+    real_dir = tmp_path / "real-tasks"
+    victim = _file(real_dir / "V-1" / "dump.tar.zst", b"X" * 4096)
+    link_dir = tmp_path / "linked-tasks"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="refusing redirected retention path"):
+        retention._private_tasks_retention(link_dir, time.time() + 10, apply=True, min_bytes=1024)
+    assert victim.exists()
+
+    # Cross-device entry (different st_dev) must be skipped.
+    other_dev_dir = real_dir / "V-2"
+    other_file = _file(other_dev_dir / "dump.tar.zst", b"Y" * 4096)
+    orig_lstat = Path.lstat
+
+    def fake_lstat(self: Path):
+        st = orig_lstat(self)
+        if self == other_dev_dir:
+            fields = list(st)
+            fields[2] = st.st_dev + 1
+            return type(st)(fields)
+        return st
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    files, _bytes = retention._private_tasks_retention(
+        real_dir, time.time() + 10, apply=True, min_bytes=1024,
+    )
+    assert files == 1
+    assert not victim.exists()
+    assert other_file.exists()
+
+
+def test_vps_retention_invalid_days_fails_closed(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "orchestra.db"
+    _sessions(db, [])
+    monkeypatch.setattr(retention, "_service_paths", lambda: (db, tmp_path))
+    monkeypatch.setattr(sys, "argv", ["vps_retention.py", "--dry-run", "--acp-days", "0"])
+    assert retention.main() == 1
+    assert "VPS_RETENTION_FAILURE" in capsys.readouterr().err
+
