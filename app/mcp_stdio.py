@@ -132,7 +132,7 @@ EAGER_ORCHESTRA_TOOLS = frozenset({
 # Keep the normal entry-point guidance in compact mode. Describe exposes the full contract.
 _COMPACT_TOOL_DESCRIPTIONS = {
     "spawn_worker": (
-        "Spawn worktree worker with task_id OR auto_task_title and owned_dirs array. Reuse delivery_id on retry. "
+        "Spawn worktree worker with task_id OR auto_task_title and owned_dirs array. Optional template=id[@sha8]. Reuse delivery_id on retry. "
         "Default pipeline Hub effort is high. Hub Opus and Sonnet require a designated studio and "
         "Direct Relay, and respect deny_hub. Hub Opus 5.6 (hubopus, hubopus5.6) accepts explicit xhigh/max. "
         "hubneon accepts xhigh, hubastra max or persistent with acceptance_command."
@@ -1693,6 +1693,7 @@ async def _quota_refusal(model: str) -> ApiToolError | None:
 
 async def _resume_cut_off_spawn(
     name: str, task: str, scope: str, delivery_id: str, cause: ApiToolError,
+    *, template: str = "",
 ) -> dict[str, Any]:
     """Create call was cut off (V-695): the server may still have made the worker.
 
@@ -1703,12 +1704,17 @@ async def _resume_cut_off_spawn(
     taken = cause.status == 409 and "already exists" in cause.message
     if not (cut_off or taken):
         raise cause
+    payload: dict[str, Any] = {"scope": scope, "delivery_id": delivery_id, "task": task}
+    if template:
+        payload["template"] = template
     try:
         return await _api(
             "POST", f"/api/sessions/{name}/spawn-resume",
-            json={"scope": scope, "delivery_id": delivery_id, "task": task},
+            json=payload,
         )
     except ApiToolError as verdict:
+        if verdict.code == "TEMPLATE_CHANGED":
+            raise verdict from cause
         if verdict.code == "SPAWN_DELIVERY_ID_MISMATCH" and cause.code == "WORKER_NAME_IN_USE":
             raise cause from verdict
         if verdict.status == 404 and cut_off:
@@ -1795,11 +1801,14 @@ async def spawn_worker(name: str, task: str, repo_path: str,
                        effort: Literal["max", "xhigh", "persistent"] | None = None,
                        persistent_deadline_seconds: int | None = None,
                        accept_criterion: str = "", accept_command: str = "",
-                       accept_env: str = "") -> str:
+                       accept_env: str = "",
+                       template: str = "") -> str:
     """Spawn an isolated git worktree worker. Follow model-routing, with no paid fallback.
     Bind an existing task_id OR create auto_task_title (priority 0-3, orchestrator-only
     auto_task_acceptance_command). Pass owned_dirs as an advisory array, disabled_tools
-    as exact names and mcp_servers as a JSON object. Empty base_branch uses pipeline policy.
+    as exact names and mcp_servers as a JSON object. Pass optional template="id" or "id@sha8"
+    to prepend a validated worker recipe to the initial task (task provides key: value inputs;
+    caller args override template defaults). Empty base_branch uses pipeline policy.
     Retry ambiguous calls with the same delivery_id and inputs. Quota gates precede allocation.
     Omit effort to follow the pipeline (high for all Hub aliases in the default pipeline).
     Hub Opus (hubopus, hubopus5.6) and Hub Sonnet (hubsonnet) require a designated studio
@@ -1890,6 +1899,9 @@ async def spawn_worker(name: str, task: str, repo_path: str,
         body["description"] = description
     if tg_topic:
         body["tg_topic"] = True
+    template_ref = template.strip() if isinstance(template, str) else ""
+    if template_ref:
+        body["template"] = template_ref
     delivery_id = delivery_id.strip() if isinstance(delivery_id, str) else ""
     if not delivery_id:
         delivery_id = str(uuid.uuid4())
@@ -1908,7 +1920,9 @@ async def spawn_worker(name: str, task: str, repo_path: str,
             "POST", "/api/sessions", json=body, timeout=SPAWN_CREATE_TIMEOUT_S,
         )
     except ApiToolError as exc:
-        result = await _resume_cut_off_spawn(name, task, scope, delivery_id, exc)
+        result = await _resume_cut_off_spawn(
+            name, task, scope, delivery_id, exc, template=template_ref,
+        )
     if isinstance(result, dict) and result.get("error"):
         raise ApiToolError(code="domain_error", message=f"Spawn failed: {result['error']}")
     required = ("worktree_path", "branch", "repo_path", "git_common_dir")
@@ -1945,10 +1959,15 @@ async def spawn_worker(name: str, task: str, repo_path: str,
     )
     # Предупреждение уходит и САМОМУ воркеру, а не только вызывающему: сегодня в
     # чужой репозиторий закоммитил именно ребёнок, который своего расхождения не знал.
-    worker_task = task
+    rendered_initial = (
+        result.get("rendered_initial_message")
+        if isinstance(result, dict) and isinstance(result.get("rendered_initial_message"), str)
+        else ""
+    )
+    worker_task = rendered_initial or task
     note_for_worker = _cross_repo_note(scope, mapping_data)
     if note_for_worker:
-        worker_task = f"{task}\n\n{note_for_worker}"
+        worker_task = f"{worker_task}\n\n{note_for_worker}"
     try:
         delivery = await _post_initial_delivery(name, worker_task, delivery_id, scope)
     except ApiToolError as exc:
@@ -1958,6 +1977,13 @@ async def spawn_worker(name: str, task: str, repo_path: str,
             name, mapping_data, exc, task=worker_task, delivery_id=delivery_id,
         ) from exc
     out = _delivery_receipt_text(name, model, mapping_data, delivery)
+    if isinstance(result, dict) and isinstance(result.get("template"), dict):
+        tpl_meta = result["template"]
+        tpl_id = tpl_meta.get("id")
+        tpl_sha8 = tpl_meta.get("sha8")
+        tpl_tier = tpl_meta.get("tier")
+        if tpl_id and tpl_sha8:
+            out += f"\nTemplate: {tpl_id}@{tpl_sha8} ({tpl_tier or 'project'})"
     recommendation = result.get("route_recommendation", {})
     if recommendation.get("recommended_model") not in {None, model, recommendation.get("current_model")}:
         out += (f"\nAdvisory route for future simple subtasks: {recommendation['recommended_model']}. "

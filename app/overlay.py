@@ -71,9 +71,10 @@ class ProjectOverlayDirs:
     rules_dir: Path | None = None
     prompts_dir: Path | None = None
     kb_dir: Path | None = None
+    worker_templates_dir: Path | None = None
 
     def __bool__(self) -> bool:
-        return any((self.rules_dir, self.prompts_dir, self.kb_dir))
+        return any((self.rules_dir, self.prompts_dir, self.kb_dir, self.worker_templates_dir))
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class OverlaySnapshot:
     rejected_widgets: tuple[dict[str, str], ...]
     widget_error: str | None = None
     layout_file: Path | None = None
+    global_worker_templates_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -768,6 +770,7 @@ def _load_and_validate_snapshot(raw_dir: str) -> OverlaySnapshot:
     global_rules_dir = _optional_dir(root, "global", "rules.d")
     global_prompts_dir = _optional_dir(root, "global", "prompts.d")
     global_kb_dir = _optional_dir(root, "global", "kb.d")
+    global_worker_templates_dir = _optional_dir(root, "global", "worker-templates")
 
     scope_map, project_ids = _load_project_mappings(root, manifest, projects_file)
 
@@ -780,11 +783,13 @@ def _load_and_validate_snapshot(raw_dir: str) -> OverlaySnapshot:
         p_rules = _optional_dir(root, "projects", pid, "rules.d")
         p_prompts = _optional_dir(root, "projects", pid, "prompts.d")
         p_kb = _optional_dir(root, "projects", pid, "kb.d")
+        p_worker_templates = _optional_dir(root, "projects", pid, "worker-templates")
         project_dirs[pid] = ProjectOverlayDirs(
             project_id=pid,
             rules_dir=p_rules,
             prompts_dir=p_prompts,
             kb_dir=p_kb,
+            worker_templates_dir=p_worker_templates,
         )
         project_rules_snippets[pid] = _load_snippets_dir(root, p_rules)
         project_prompts_snippets[pid] = _load_snippets_dir(root, p_prompts)
@@ -818,6 +823,7 @@ def _load_and_validate_snapshot(raw_dir: str) -> OverlaySnapshot:
         rejected_widgets=rejected_widgets,
         widget_error=widget_error,
         layout_file=layout_file,
+        global_worker_templates_dir=global_worker_templates_dir,
     )
 
 
@@ -992,6 +998,15 @@ def overlay_global_prompts_dir() -> Path | None:
 def overlay_global_kb_dir() -> Path | None:
     snap = _current_state().snapshot
     return snap.global_kb_dir if snap is not None else None
+
+
+def overlay_global_worker_templates_dir() -> Path | None:
+    snap = _current_state().snapshot
+    return snap.global_worker_templates_dir if snap is not None else None
+
+
+def overlay_project_worker_templates_dir(scope: str) -> Path | None:
+    return overlay_project_dirs(scope).worker_templates_dir
 
 
 def overlay_pipelines_dir() -> Path | None:

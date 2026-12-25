@@ -543,6 +543,34 @@ async def get_pipelines():
     ]
 
 
+@router.get("/api/worker-templates/{template_id}")
+async def get_worker_template(
+    template_id: str,
+    request: Request,
+    scope: Optional[str] = None,
+    target_role: str = "",
+    target_is_orchestrator: Optional[bool] = None,
+):
+    """Caller- and child-gated worker template lookup (overlay tiers gated via should_inject_overlay_context)."""
+    from app import worker_templates
+
+    try:
+        tpl, _resolved_scope = await asyncio.to_thread(
+            worker_templates.resolve_template_for_request,
+            request,
+            template_id,
+            raw_scope=scope,
+            target_role=target_role,
+            target_is_orchestrator=target_is_orchestrator,
+        )
+    except worker_templates.WorkerTemplateError as exc:
+        return JSONResponse(
+            {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+            status_code=exc.status_code,
+        )
+    return tpl.to_api_dict()
+
+
 @router.get("/api/profiles")
 async def get_profiles():
     """Все профили Claude: ``[{name, config_dir}]``."""

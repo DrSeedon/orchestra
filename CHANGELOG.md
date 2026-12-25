@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Added** Worker Templates (`.orchestra/worker-templates/<id>.md` and optional
+  private overlay tiers) with closed-schema frontmatter validation, secret and
+  public-boundary checks, caller- and child-gated `GET /api/worker-templates/{id}`,
+  `spawn_worker(template=...)` rendering with drift detection on cut-off retries,
+  and compact `<worker-templates-index>` delta prompt refreshes for spawning roles.
+
 - **Added** Dashboard chat now renders isolated interactive widgets from `widget`
   and `html-widget` fences with a bounded lifecycle and optional local ECharts,
   and supports authorized `#log=<id>` message navigation from Telegram links.

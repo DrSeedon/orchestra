@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app import agentic_compact, background_turns, db, temp_rules, timers
+from app import agentic_compact, background_turns, db, temp_rules, timers, worker_templates
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
@@ -112,7 +112,9 @@ def _prompt_parts_fingerprint(prompt: str) -> tuple[str, str, str, str]:
     """Return (full_hash, static_hash, rules_fp, memory_hash) for a role prompt."""
     text = prompt or ""
     memory_blocks = re.findall(r"<worker-memory>.*?</worker-memory>", text, re.S)
-    static_text = temp_rules.strip_block(strip_worker_memory(text)).strip()
+    static_text = worker_templates.strip_index_block(
+        temp_rules.strip_block(strip_worker_memory(text))
+    ).strip()
     rules_fp = temp_rules.block_fingerprint(text)
     return (
         _prompt_sha256(text),
@@ -153,6 +155,7 @@ def _save_persisted_prompt_state(
         "static_hash": static_hash,
         "rules_fp": rules_fp,
         "memory_hash": memory_hash,
+        "templates_index_fp": worker_templates.index_block_fingerprint(prompt),
         "template_hash": template_hash or "",
     }
     try:
@@ -742,6 +745,7 @@ class AgentSession:
     _current_prompt: str = field(default="", repr=False)
     _template_hash: str = field(default="", repr=False)
     _temp_rules_fp: str | None = field(default=None, repr=False)
+    _worker_templates_fp: str | None = field(default=None, repr=False)
     _turn_start: float = field(default=0.0, repr=False)
     _last_msg_time: float = field(default=0.0, repr=False)
     _last_event: str = field(default="", repr=False)
@@ -2591,6 +2595,7 @@ class AgentSession:
             inject_prefix = ""
             prompt_started = time.monotonic()
             rules_changed = False
+            templates_index_changed = False
             if self.backend_type == "hub":
                 # HubBackend owns its compact sandbox preamble; the native CLI
                 # prompt must never be replayed into a Hub worker's user turn.
@@ -2601,8 +2606,21 @@ class AgentSession:
                 if self._temp_rules_fp is None:
                     self._temp_rules_fp = temp_rules.block_fingerprint(self._current_prompt or "")
                 rules_changed = rules_now != self._temp_rules_fp
+                tpl_idx_now = worker_templates.index_fingerprint(
+                    scope=self.scope,
+                    pipeline=self.pipeline or "default",
+                    role=self.role,
+                    is_orchestrator=self.is_orchestrator,
+                )
+                if self._worker_templates_fp is None:
+                    self._worker_templates_fp = worker_templates.index_block_fingerprint(
+                        self._current_prompt or ""
+                    )
+                templates_index_changed = tpl_idx_now != self._worker_templates_fp
             if self.backend_type != "hub" and self._current_prompt and (
-                rules_changed or (self.session_id and not self._prompt_injected)
+                rules_changed
+                or templates_index_changed
+                or (self.session_id and not self._prompt_injected)
             ):
                 # Inject updated system prompt once per session — workers list, role
                 # catalog, and template content drift as other agents spawn/die.
@@ -2611,7 +2629,7 @@ class AgentSession:
                 old_th = self._template_hash or current_th
                 prompt_before_refresh = self._current_prompt
                 role_changed = old_th != current_th
-                templates_changed = role_changed or rules_changed
+                templates_changed = role_changed or rules_changed or templates_index_changed
                 pending_th = current_th
                 # Personal memory is re-read here, not reused from the assembled string:
                 # the prompt is built at spawn / _load_from_db, so anything the agent
@@ -2664,13 +2682,27 @@ class AgentSession:
                             allow_missing_layout=delivery is not None,
                             _resume_cwd=resume_cwd,
                         )
+                self._current_prompt = worker_templates.with_index_block(
+                    self._current_prompt,
+                    scope=self.scope,
+                    pipeline=self.pipeline or "default",
+                    role=self.role,
+                    is_orchestrator=self.is_orchestrator,
+                )
                 self._current_prompt = temp_rules.with_block(
                     self._current_prompt, role=self.role, is_orch=self.is_orchestrator,
                     scope=self.scope, name=self.name)
                 old_memory = re.findall(r"<worker-memory>.*?</worker-memory>", prompt_before_refresh, re.S)
                 new_memory = re.findall(r"<worker-memory>.*?</worker-memory>", self._current_prompt, re.S)
-                static_before = temp_rules.strip_block(strip_worker_memory(prompt_before_refresh)).strip()
-                static_after = temp_rules.strip_block(strip_worker_memory(self._current_prompt)).strip()
+                old_templates_index = worker_templates.current_index_block(prompt_before_refresh)
+                new_templates_index = worker_templates.current_index_block(self._current_prompt)
+                new_templates_index_fp = worker_templates.index_block_fingerprint(self._current_prompt)
+                static_before = worker_templates.strip_index_block(
+                    temp_rules.strip_block(strip_worker_memory(prompt_before_refresh))
+                ).strip()
+                static_after = worker_templates.strip_index_block(
+                    temp_rules.strip_block(strip_worker_memory(self._current_prompt))
+                ).strip()
                 new_full_hash, new_static_hash, new_rules_fp, new_memory_hash = _prompt_parts_fingerprint(
                     self._current_prompt
                 )
@@ -2685,7 +2717,12 @@ class AgentSession:
                     and persisted_state.get("native_session_id") == self.session_id
                 )
 
-                def _build_delta_prefix(*, include_rules: bool, include_memory: bool) -> str:
+                def _build_delta_prefix(
+                    *,
+                    include_rules: bool,
+                    include_memory: bool,
+                    include_templates_index: bool = False,
+                ) -> str:
                     blocks = []
                     changed = []
                     if include_rules:
@@ -2697,6 +2734,11 @@ class AgentSession:
                         changed.append("worker-memory")
                         blocks.append("\n\n".join(new_memory) or (
                             "<worker-memory>\n(no current personal memory)\n</worker-memory>"
+                        ))
+                    if include_templates_index:
+                        changed.append("worker-templates-index")
+                        blocks.append(new_templates_index or (
+                            "<worker-templates-index>\n(no worker templates)\n</worker-templates-index>"
                         ))
                     if not changed:
                         return ""
@@ -2716,12 +2758,16 @@ class AgentSession:
                     persisted_memory_changed = (
                         persisted_state.get("memory_hash", "") != new_memory_hash
                     )
+                    persisted_templates_index_changed = templates_index_changed or (
+                        persisted_state.get("templates_index_fp", "") != new_templates_index_fp
+                    )
                     persisted_static_unchanged = (
                         persisted_state.get("static_hash", "") == new_static_hash
                     )
                     templates_changed = (
                         persisted_role_changed
                         or persisted_rules_changed
+                        or persisted_templates_index_changed
                         or not persisted_static_unchanged
                     )
                     if (
@@ -2734,11 +2780,16 @@ class AgentSession:
                     elif (
                         not persisted_role_changed
                         and persisted_static_unchanged
-                        and (persisted_rules_changed or persisted_memory_changed)
+                        and (
+                            persisted_rules_changed
+                            or persisted_memory_changed
+                            or persisted_templates_index_changed
+                        )
                     ):
                         inject_prefix = _build_delta_prefix(
                             include_rules=persisted_rules_changed,
                             include_memory=persisted_memory_changed,
+                            include_templates_index=persisted_templates_index_changed,
                         )
                     else:
                         inject_prefix = (
@@ -2749,13 +2800,22 @@ class AgentSession:
                 elif (
                     not role_changed
                     and static_before == static_after
-                    and (rules_changed or old_memory != new_memory)
-                    and (self._prompt_injected or old_memory != new_memory)
+                    and (
+                        rules_changed
+                        or old_memory != new_memory
+                        or old_templates_index != new_templates_index
+                    )
+                    and (
+                        self._prompt_injected
+                        or old_memory != new_memory
+                        or old_templates_index != new_templates_index
+                    )
                 ):
                     # Deliver only changed dynamic layers; keep the full rebuilt role for reconnects.
                     inject_prefix = _build_delta_prefix(
                         include_rules=rules_changed,
                         include_memory=old_memory != new_memory,
+                        include_templates_index=old_templates_index != new_templates_index,
                     )
                 elif (
                     self.backend_type == "antigravity"
@@ -2764,7 +2824,9 @@ class AgentSession:
                     and not self._prompt_injected
                     and not role_changed
                     and not rules_changed
+                    and not templates_index_changed
                     and old_memory == new_memory
+                    and old_templates_index == new_templates_index
                     and static_before == static_after
                     and self.system_prompt == self._current_prompt
                 ):
@@ -2971,6 +3033,9 @@ class AgentSession:
                     self._log("status", f"prompt updated → {pending_th}")
                 self._template_hash = pending_th
                 self._temp_rules_fp = temp_rules.block_fingerprint(self._current_prompt)
+                self._worker_templates_fp = worker_templates.index_block_fingerprint(
+                    self._current_prompt
+                )
                 self._prompt_injected = True
                 self.system_prompt = self._current_prompt
                 native_sid = self.session_id or getattr(backend, "session_id", None) or ""
@@ -2986,6 +3051,9 @@ class AgentSession:
                 # and persist its hash so turn 2 and post-restart resumes do not replay it.
                 self._template_hash = self._template_hash or prompt_template_hash(self.role)
                 self._temp_rules_fp = temp_rules.block_fingerprint(self._current_prompt)
+                self._worker_templates_fp = worker_templates.index_block_fingerprint(
+                    self._current_prompt
+                )
                 self._prompt_injected = True
                 native_sid = self.session_id or getattr(backend, "session_id", None) or ""
                 _save_persisted_prompt_state(

@@ -973,6 +973,12 @@
   ]
  ],
  [
+  "/api/worker-templates/{template_id}",
+  [
+   "GET"
+  ]
+ ],
+ [
   "/api/workflows/run",
   [
    "POST"

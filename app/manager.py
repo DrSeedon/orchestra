@@ -25,7 +25,7 @@ from app.session_state import (
 )
 from app.events import InjectedMessage, MessageProvenance
 from app.kb_index import kb_index_block
-from app import private_folder, temp_rules
+from app import private_folder, temp_rules, worker_templates
 from app.prompting import (
     is_orchestrator_role, safe_format_prompt,
     prompt_template_hash, inject_skills_to_worktree,
@@ -792,7 +792,9 @@ class SessionManager:
     ) -> tuple[str, str | None]:
         """Build a prompt with only the ownership block for the new task."""
         old_prompt = session._current_prompt or session.system_prompt or ""
-        prompt_without_memory = temp_rules.strip_block(strip_worker_memory(old_prompt))
+        prompt_without_memory = worker_templates.strip_index_block(
+            temp_rules.strip_block(strip_worker_memory(old_prompt))
+        )
         new_ownership = self._ownership_prompt(owned_dirs)
         prompt = self._without_ownership_prompt(prompt_without_memory) + new_ownership
         if session.prompt_overlay is None:
@@ -806,6 +808,13 @@ class SessionManager:
             prompt, session.name, session.role, session.scope,
             session.worktree_path or session.cwd,
             allow_absent_project=True,
+        )
+        prompt = worker_templates.with_index_block(
+            prompt,
+            scope=session.scope,
+            pipeline=session.pipeline or DEFAULT_PIPELINE,
+            role=session.role,
+            is_orchestrator=session.is_orchestrator,
         )
         return prompt, new_overlay
 
@@ -2812,7 +2821,9 @@ class SessionManager:
                 scope=scope, branch=branch,
             )
         if stored_overlay is None:
-            old_without_memory = temp_rules.strip_block(strip_worker_memory(old_prompt))
+            old_without_memory = worker_templates.strip_index_block(
+                temp_rules.strip_block(strip_worker_memory(old_prompt))
+            )
             if not old_without_memory:
                 prompt_overlay = self._ownership_prompt(parse_owned_dirs(owned_dirs))
                 prompt_without_memory = current_base + prompt_overlay
@@ -2852,6 +2863,14 @@ class SessionManager:
             allow_absent_project=True,
             allow_missing_layout=allow_missing_layout,
             _resume_cwd=_resume_cwd,
+        )
+        refreshed = worker_templates.with_index_block(
+            refreshed,
+            scope=scope,
+            pipeline=pipeline,
+            role=role,
+            is_orchestrator=is_orch,
+            allow_overlay_context=allow_overlay_context,
         )
         # Last on purpose: the volatile block must not invalidate the cached stable prefix.
         return temp_rules.with_block(

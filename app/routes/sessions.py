@@ -299,6 +299,7 @@ class CreateSessionRequest(GoalFields):
     model_policy_override_reason: str = ""
     model_reason: str = ""
     kesha_worker: bool = False
+    template: str = ""
 
     @field_validator("name")
     @classmethod
@@ -403,6 +404,7 @@ class SpawnResumeRequest(BaseModel):
     scope: str
     delivery_id: str
     task: str
+    template: str = ""
 
 
 class ScopeRequest(BaseModel):
@@ -626,8 +628,89 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
             {"error": "auto_task_priority must be between 0 and 3", "code": "invalid_argument"},
             status_code=400,
         )
+    if not _is_safe_path(req.cwd):
+        return JSONResponse({"error": f"cwd not in allowed paths: {req.cwd}"}, status_code=403)
+    scope = req.scope or req.cwd
+
+    resolved_template = None
+    rendered_initial_message = ""
+    effective_description = req.description
+    effective_owned_dirs = req.owned_dirs
+    effective_accept_criterion = req.accept_criterion
+    template_ref = (req.template or "").strip()
+    if template_ref:
+        from app import initial_deliveries, worker_templates
+        from app.prompting import is_orchestrator_role
+
+        eff_role = req.role or ("orchestrator" if req.is_orchestrator else "worker")
+        eff_pipeline = req.pipeline or (
+            manager._resolve_pipeline(req.parent_name, scope) if req.parent_name else ""
+        ) or "default"
+        try:
+            eff_is_orch = bool(req.is_orchestrator) or manager._role_is_orchestrator(eff_pipeline, eff_role)
+        except Exception:
+            eff_is_orch = bool(req.is_orchestrator) or is_orchestrator_role(eff_role)
+
+        # If a cut-off retry arrives after the template was edited/broken/removed, detect
+        # the matching spawn_intent before failing with a generic 400 so the caller gets
+        # an explicit 409 TEMPLATE_CHANGED instead of opaque retry errors (R3 Defect 5).
+        def _resolve_and_render_template():
+            tpl, tpl_scope = worker_templates.resolve_template_for_request(
+                request,
+                template_ref,
+                raw_scope=scope,
+                target_role=eff_role,
+                target_is_orchestrator=eff_is_orch,
+                pipeline=eff_pipeline,
+            )
+            rendered = worker_templates.render_template_message(tpl, req.initial_task_title)
+            return tpl, tpl_scope, rendered
+
+        try:
+            resolved_template, scope, rendered_initial_message = await asyncio.to_thread(
+                _resolve_and_render_template
+            )
+        except worker_templates.WorkerTemplateError as exc:
+            if (
+                req.initial_delivery_id
+                and not isinstance(
+                    exc,
+                    (worker_templates.TemplateAccessDeniedError, worker_templates.TemplateChangedError),
+                )
+            ):
+                existing = get_session_by_name(req.name, scope)
+                if existing:
+                    intent = initial_deliveries.get_spawn_intent(str(existing.get("id") or ""))
+                    if intent.get("delivery_id") == req.initial_delivery_id and intent.get("template_id"):
+                        return JSONResponse(
+                            {
+                                "error": {
+                                    "code": "TEMPLATE_CHANGED",
+                                    "message": (
+                                        f"template '{intent['template_id']}' changed or became incompatible "
+                                        f"since spawn creation: {exc}"
+                                    ),
+                                },
+                                "code": "TEMPLATE_CHANGED",
+                            },
+                            status_code=409,
+                        )
+            return JSONResponse(
+                {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+                status_code=exc.status_code,
+            )
+
+        if not effective_description.strip() and resolved_template.description:
+            effective_description = resolved_template.description
+        if "owned_dirs" not in req.model_fields_set and resolved_template.owned_dirs:
+            effective_owned_dirs = list(resolved_template.owned_dirs)
+        if not effective_accept_criterion.strip() and resolved_template.accept_criterion:
+            effective_accept_criterion = resolved_template.accept_criterion
+
     auto_acceptance_command = (req.auto_task_acceptance_command or "").strip()
     goal = req.goal_fields()
+    if not goal.get("accept_criterion") and effective_accept_criterion.strip():
+        goal["accept_criterion"] = effective_accept_criterion.strip()
     if goal and (req.task_id or not req.use_worktree):
         return JSONResponse({"error": "a goal requires a new worktree task"}, status_code=400)
     if goal and request is None:
@@ -639,9 +722,6 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
                 {"error": "auto_task_acceptance_command is orchestrator-only"},
                 status_code=403,
             )
-    if not _is_safe_path(req.cwd):
-        return JSONResponse({"error": f"cwd not in allowed paths: {req.cwd}"}, status_code=403)
-    scope = req.scope or req.cwd
     run = _workflow(request)
     create_kwargs: dict[str, Any] = {}
     if goal:
@@ -685,7 +765,7 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
             is_orchestrator=req.is_orchestrator,
             role=req.role,
             task_id=req.task_id,
-            description=req.description,
+            description=effective_description,
             base_branch=req.base_branch,
             parent_name=req.parent_name,
             **create_kwargs,
@@ -693,7 +773,7 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
             disabled_tools=req.disabled_tools,
             pipeline=req.pipeline,
             profile=req.profile,
-            owned_dirs=req.owned_dirs,
+            owned_dirs=effective_owned_dirs,
             tg_topic=req.tg_topic,
             planned_initial_turn=req.planned_initial_turn,
             initial_task_title=req.initial_task_title,
@@ -706,7 +786,11 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
         if req.initial_delivery_id:
             from app import initial_deliveries
             initial_deliveries.record_spawn_intent(
-                session.id, req.initial_delivery_id, req.initial_task_title,
+                session.id,
+                req.initial_delivery_id,
+                req.initial_task_title,
+                template_id=resolved_template.id if resolved_template is not None else "",
+                template_sha8=resolved_template.sha8 if resolved_template is not None else "",
             )
         if getattr(session, "tg_topic", 0):
             topic_updater = getattr(manager, "tg_topic_updater", None)
@@ -716,6 +800,13 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
             from app.db import kv_set as _kv_set
             _kv_set(f"kesha_notify:{session.id}", "1")
         d = session.to_dict()
+        if resolved_template is not None:
+            d["template"] = {
+                "id": resolved_template.id,
+                "sha8": resolved_template.sha8,
+                "tier": resolved_template.tier,
+            }
+            d["rendered_initial_message"] = rendered_initial_message
         if req.initial_task_title:
             from app.models import recommend_task_route
             d["route_recommendation"] = recommend_task_route(
@@ -764,20 +855,82 @@ async def _create_session(req: CreateSessionRequest, request: Request = None):
 
 
 @router.post("/api/sessions/{name}/spawn-resume")
-async def spawn_resume(name: str, req: SpawnResumeRequest):
+async def spawn_resume(name: str, req: SpawnResumeRequest, request: Request = None):
     """Verdict for a spawn retried after the create call was cut off (V-695)."""
     found = manager.get_by_name(name, req.scope)
     if not found:
         return JSONResponse({"error": "not found"}, status_code=404)
     from app import initial_deliveries
     info = found.to_dict() if found.loaded else dict(found.db_row)
+    sid = str(info.get("id") or "")
+    template_ref = (req.template or "").strip()
+    resolved_template = None
+    rendered_initial_message = ""
+    if template_ref:
+        from app import worker_templates
+
+        intent = initial_deliveries.get_spawn_intent(sid)
+        try:
+            resolved_template, _tpl_scope = await asyncio.to_thread(
+                worker_templates.resolve_template_for_request,
+                request,
+                template_ref,
+                raw_scope=req.scope,
+                target_role=str(info.get("role") or "worker"),
+                target_is_orchestrator=_is_orchestrator_row(info),
+                pipeline=str(info.get("pipeline") or "default"),
+            )
+        except worker_templates.TemplateChangedError as exc:
+            return JSONResponse(
+                {"error": {"code": "TEMPLATE_CHANGED", "message": str(exc)}, "code": "TEMPLATE_CHANGED"},
+                status_code=409,
+            )
+        except worker_templates.TemplateAccessDeniedError as exc:
+            return JSONResponse(
+                {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+                status_code=exc.status_code,
+            )
+        except worker_templates.WorkerTemplateError as exc:
+            if intent.get("delivery_id") == req.delivery_id and intent.get("template_id"):
+                return JSONResponse(
+                    {
+                        "error": {
+                            "code": "TEMPLATE_CHANGED",
+                            "message": (
+                                f"template '{intent['template_id']}' changed or was removed "
+                                f"since spawn creation: {exc}"
+                            ),
+                        },
+                        "code": "TEMPLATE_CHANGED",
+                    },
+                    status_code=409,
+                )
+            return JSONResponse(
+                {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+                status_code=exc.status_code,
+            )
+
     verdict = initial_deliveries.spawn_resume_verdict(
-        str(info.get("id") or ""), req.delivery_id, req.task, req.scope,
+        sid, req.delivery_id, req.task, req.scope,
         status=str(info.get("status") or ""),
         total_turns=int(info.get("total_turns") or 0),
+        template_id=resolved_template.id if resolved_template is not None else "",
+        template_sha8=resolved_template.sha8 if resolved_template is not None else "",
     )
     if verdict is not None:
-        return JSONResponse({"error": verdict}, status_code=409)
+        return JSONResponse({"error": verdict, "code": verdict.get("code")}, status_code=409)
+    if resolved_template is not None:
+        from app import worker_templates
+
+        try:
+            rendered_initial_message = worker_templates.render_template_message(
+                resolved_template, req.task
+            )
+        except worker_templates.WorkerTemplateError as exc:
+            return JSONResponse(
+                {"error": {"code": exc.code, "message": str(exc)}, "code": exc.code},
+                status_code=exc.status_code,
+            )
     worktree_path = str(info.get("worktree_path") or "")
     common = ""
     if worktree_path:
@@ -796,6 +949,13 @@ async def spawn_resume(name: str, req: SpawnResumeRequest):
         "repo_path": str(Path(common).parent) if common else "",
         "git_common_dir": common,
     }
+    if resolved_template is not None:
+        res["template"] = {
+            "id": resolved_template.id,
+            "sha8": resolved_template.sha8,
+            "tier": resolved_template.tier,
+        }
+        res["rendered_initial_message"] = rendered_initial_message
     if info.get("task_id"):
         from app import tm as _tm
         res["task_id"] = str(info["task_id"])
