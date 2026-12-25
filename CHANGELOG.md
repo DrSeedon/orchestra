@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** The optional loop check before an MCP tool call now makes one
+  request with a 0.5-second total timeout. Tool calls keep their own time limits.
+
 - **Fixed** Project log searches skip unrelated history and find recent conversations
   faster, including searches with only a start date.
 

@@ -488,11 +488,16 @@ class OrchestraMCP(FastMCP):
         warn_streak = LOOP_WARN_STREAK
         if LOOP_DETECT_ENABLED and SESSION_ID and _MCP_PROOF:
             try:
-                binding = await _api("GET", "/api/mcp/guard-turn", timeout=0.5)
+                # HTTP timeouts apply per phase. Bound the entire advisory lookup.
+                async with asyncio.timeout(_GUARD_LOOKUP_TIMEOUT_S):
+                    binding = await _api(
+                        "GET", "/api/mcp/guard-turn", timeout=_GUARD_LOOKUP_TIMEOUT_S,
+                        retry_on_restart=False,
+                    )
                 if isinstance(binding, dict):
                     turn = binding.get("turn", "")
                     warn_streak = binding.get("warn_streak", warn_streak)
-            except ApiToolError:
+            except (ApiToolError, TimeoutError):
                 pass  # Optional diagnostic; ordinary admission still applies below.
         if turn != self._guard_turn:
             self._guard_turn = turn
@@ -994,6 +999,7 @@ _PYTEST_DEFAULT_RESTART_RETRY_BUDGET_S = 1.5
 _RETRY_BASE_DELAY_S = 0.5
 _RETRY_MAX_DELAY_S = 4.0
 _ATTEMPT_CONNECT_TIMEOUT_S = 5.0
+_GUARD_LOOKUP_TIMEOUT_S = 0.5
 CLIENT_DEADLINE_HEADER = "X-Orchestra-Client-Deadline"
 
 _PRE_SEND_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -1175,7 +1181,7 @@ def _retry_backoff_delay_s(attempt_index: int, remaining_s: float) -> float:
     return max(0.0, min(jittered, _RETRY_MAX_DELAY_S, remaining_s))
 
 
-async def _api(method: str, path: str, **kwargs) -> dict | list | None:
+async def _api(method: str, path: str, *, retry_on_restart: bool = True, **kwargs) -> dict | list | None:
     # New client per call: avoids shared state across tool invocations in the same MCP session
     method = method.upper()
     request_id = str(kwargs.pop("request_id", "") or uuid.uuid4().hex)
@@ -1202,7 +1208,7 @@ async def _api(method: str, path: str, **kwargs) -> dict | list | None:
     ):
         effective_idem_key = str(json_payload["request_key"]).strip()
 
-    retry_budget_s = _restart_retry_budget_seconds()
+    retry_budget_s = _restart_retry_budget_seconds() if retry_on_restart else 0.0
     started = time.monotonic()
     retry_deadline = started + retry_budget_s
     attempt = 0
