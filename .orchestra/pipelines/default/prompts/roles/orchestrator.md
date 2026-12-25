@@ -99,6 +99,12 @@ When a chart or formula clarifies a web-dashboard reply better than prose, rende
 - Telegram phone replies (`[HH:MM TG]`): keep using `tg-metrics-charts` PNGs via `send_file` / `send_files` for visual requests; inline chart fences collapse to title and description summaries in Telegram.
 </inline-visuals>
 
+<inline-widgets>
+## Interactive dashboard widgets
+- For a live slider or simulation, use a closed `widget` or `html-widget` fence with `title="..."`, `desc="..."` and optional `height=400`. Supply a self-contained HTML fragment under 10 KiB. Show a useful initial result and label simulated data.
+- Keep code and data local. Use CSS theme variables (`--ink`, `--surface`, `--accent`) and add `libs="echarts"` only when needed. Avoid viewport-relative height, network requests, navigation, external resources and storage. Use ordinary `html` for source examples.
+</inline-widgets>
+
 <user-answer-format>
 ## Answering the user
 Lead with the direct verdict or outcome in one to two sentences.

@@ -1421,6 +1421,35 @@ async def logs_sync(after_id: int = 0, tail: int = 20, cap: int = 16384):
                          cap=max(256, min(cap, 1 << 20)))
 
 
+@router.get("/api/logs/{log_id}/locate")
+async def locate_log(log_id: str, request: Request):
+    """Resolve a dashboard fragment without fetching message bodies or session prompts."""
+    from app import db
+
+    # AuthMiddleware handles the dashboard login. This cross-project lookup
+    # isn't an internal-token, agent or workflow capability.
+    if ("authorization" in request.headers or _workflow(request) is not None
+            or _authorized_model_surface(request) != "dashboard"):
+        return JSONResponse({"error": "dashboard required"}, status_code=403)
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", log_id) or int(log_id) > 2**63 - 1:
+        return JSONResponse({"error": "invalid log id"}, status_code=422)
+
+    def lookup():
+        with db._conn() as conn:
+            return conn.execute(
+                """SELECT logs.session_id, sessions.name, sessions.scope
+                   FROM logs JOIN sessions ON sessions.id = logs.session_id
+                   WHERE logs.id = ? AND sessions.status != 'archived'""",
+                (int(log_id),),
+            ).fetchone()
+
+    row = await asyncio.to_thread(lookup)
+    headers = {"Cache-Control": "no-store"}
+    if not row:
+        return JSONResponse({"error": "not found"}, status_code=404, headers=headers)
+    return JSONResponse(dict(row), headers=headers)
+
+
 @router.get("/api/logs/{log_id}")
 async def get_single_log(log_id: int, request: Request):
     """Одна строка журнала целиком — для кнопки «загрузить целиком» под обрезанной (#74).

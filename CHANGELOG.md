@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Added** Dashboard chat now renders isolated interactive widgets from `widget`
+  and `html-widget` fences with a bounded lifecycle and optional local ECharts,
+  and supports authorized `#log=<id>` message navigation from Telegram links.
+
 - **Added** Dashboard chat now displays interactive charts and math formulas
   in assistant replies. You can view the chart source or export it as PNG or SVG.
 

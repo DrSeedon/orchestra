@@ -410,7 +410,7 @@ function _attachTruncNotice(node, row, type, ts, segment = null) {
     btn.type = 'button';
     btn.className = 'trunc-load';
     btn.textContent = T('load full');
-    btn.addEventListener('click', async () => {
+    const loadDetail = async () => {
         const chat = $('#chat');
         if (!chat?.contains(node) || chat.inert || btn.disabled) return;
         const generation = _chatLoadGeneration;
@@ -475,7 +475,10 @@ function _attachTruncNotice(node, row, type, ts, segment = null) {
             _chatDetailReads.delete(key);
             if (!signal?.aborted) btn.disabled = false;
         }
-    });
+    };
+    btn.addEventListener('click', loadDetail);
+    // A direct link can await this exact loader without clicking markup from a reply.
+    notice._loadDetail = loadDetail;
     notice.append(text, btn);
     node.appendChild(notice);
 }
@@ -2286,7 +2289,14 @@ function updateLoadMoreBtn() {
 }
 
 const _OLDER_PAGE_SIZE = 100;
-async function loadMoreLogs() {
+function loadMoreLogs() {
+    // A link and the history button can request the same page concurrently.
+    const meta = _chatLogView();
+    if (!meta) return;
+    return meta.olderRequest ??= _loadOlderChatPage().finally(() => { delete meta.olderRequest; });
+}
+
+async function _loadOlderChatPage() {
     if (!selectedAgent || !currentScope) return;
     const targetAgent = selectedAgent;
     const targetScope = currentScope;
@@ -5205,7 +5215,7 @@ function _renderOrchestrators(allOrchs, fromNetwork = false) {
         const match = orchData.find(o => o.scope === lastScope && o.name === lastName)
             || recent.map(name => orchData.find(o => o.name === name)).find(Boolean)
             || orchData[0];
-        selectOrchestrator(match.name, match.scope);
+        if (!window.OrchestraLogLocate?.initial?.(match)) selectOrchestrator(match.name, match.scope);
     }
     if (fromNetwork) _prefetchUpdatedChats(previous, fresh);
 }
@@ -5773,7 +5783,7 @@ function _syncActiveOrchTab(name, scope) {
     return matched;
 }
 
-function selectOrchestrator(name, scope) {
+function selectOrchestrator(name, scope, agent = null) {
     const picker = $('#orch-picker');
     picker.value = scope;
     const opt = [...picker.options].find(o => o.dataset.name === name && o.value === scope);
@@ -5786,7 +5796,7 @@ function selectOrchestrator(name, scope) {
     filtered.unshift(name);
     localStorage.setItem('recentOrchs', JSON.stringify(filtered.slice(0, 10)));
 
-    onOrchestratorChange();
+    onOrchestratorChange(null, agent);
     if (!_syncActiveOrchTab(name, scope)) renderOrchTabs(orchData);
 }
 
@@ -6946,7 +6956,7 @@ function _canParkChat(chat, entry) {
         && !(typeof _sealedStreamFragments !== 'undefined' && _sealedStreamFragments.length)
         && !_codexLiveThoughts.size && !_pendingCodexToolUpdates.size && !_pendingAcpToolInputs.size
         && !localMessages.size && !pendingBubble && !chat.querySelector(
-            '[id]:not(#load-more-btn), iframe, video, audio, img, [data-live-tool-input], .streaming, '
+            '[id]:not(#load-more-btn), iframe:not(.viz-widget-frame), video, audio, img, [data-live-tool-input], .streaming, '
             + '[data-acp-segment-live="1"], .native-request-card, .tool-running, .sa-clock, '
             + '[data-workflow-run-id], [data-image-restore], button:disabled:not(.trunc-load)');
 }
@@ -6982,7 +6992,7 @@ function _switchChatPanel(scope, agent) {
     _closeEventSource();
     _chatLoadController?.abort();
     // Managed frames must come out before counting nodes and testing parking.
-    // Any remaining iframe still vetoes parking, regardless of CSS classes.
+    // Other frames still veto parking.
     window.suspendVisuals?.(chat);
     _trackChatNodeBudget(chat, chat._chatMutation?.takeRecords() || []);
     const target = _lookupChatSnapshot(scope, agent);
@@ -7130,7 +7140,13 @@ function _promoteChatFrame(frame, {append, unreadAfter, unreadGap}) {
     _scheduleChatReadCapture();
 }
 
-async function _showChatFor(name, scope, options = {}) {
+let _activeChatLoad = null;
+function _showChatFor(name, scope, options = {}) {
+    _activeChatLoad = _loadChatFor(name, scope, options);
+    return _activeChatLoad;
+}
+
+async function _loadChatFor(name, scope, options) {
     if (!name || !scope) return false;
     _cancelChatPrefetch(scope, name);
     if (_TG_READ_ACK_ENABLED) _leaveTgReadView();
@@ -7335,7 +7351,7 @@ async function _showChatFor(name, scope, options = {}) {
     }
 }
 
-async function onOrchestratorChange() {
+async function onOrchestratorChange(event, agent = null) {
     saveDraft();
     if (currentScope && selectedAgent && _chatSnapshotReady && _chatFollow && _chatAtBottom()) {
         const leavingOrch = orchData.find(o => o.scope === currentScope && o.name === selectedAgent);
@@ -7348,16 +7364,17 @@ async function onOrchestratorChange() {
     if (typeof Connection?.beginSwitch === 'function') Connection.beginSwitch(2000);
     const picker = $('#orch-picker');
     const opt = picker.selectedOptions[0];
-    _switchChatPanel(picker.value, opt?.dataset?.name);
+    const nextAgent = agent || opt?.dataset?.name || null;
+    _switchChatPanel(picker.value, nextAgent);
     currentScope = picker.value || null;
     // V-621: чипы тегов другого оркестратора не должны пережить переключение scope.
     _taskTagFilter.clear();
     chatLogs = {};
     currentSessions = [];
-    selectedAgent = opt?.dataset?.name || null;
+    selectedAgent = nextAgent;
     if (currentScope && selectedAgent) {
         localStorage.setItem('lastOrchScope', currentScope);
-        localStorage.setItem('lastOrchName', selectedAgent);
+        localStorage.setItem('lastOrchName', opt.dataset.name);
     }
     // Dispatch the primary GET before presence, sidebar work and optional panels.
     _showChatFor(selectedAgent, currentScope);
