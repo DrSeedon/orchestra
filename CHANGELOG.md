@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Restart checks now allow 15 seconds for schema validation on slower systems.
+
 - **Fixed** The runner now preserves evidence of dropped output across restarts.
   It can expire old Codex and Grok startup spools after a verified handoff and
   process exit. Unconfirmed user turns and output after an ACK remain replayable.

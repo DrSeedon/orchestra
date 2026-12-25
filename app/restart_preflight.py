@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_TIMEOUT_S = 5.0
+_TIMEOUT_S = 15.0
 _DIAGNOSTIC_LIMIT = 512
 _SUCCESS = b"ORCHESTRA_MCP_SCHEMA_OK_V1\n"
 
