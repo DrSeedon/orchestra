@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Changed** The browser safety prompt now distinguishes owner-supplied sign-in codes from challenges the owner must complete personally.
+
 - **Fixed** Restart checks now allow 15 seconds for schema validation on slower systems.
 
 - **Fixed** The runner now preserves evidence of dropped output across restarts.
