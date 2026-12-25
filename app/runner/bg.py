@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from .cgroups import CgroupManager, ProcessPlacement
 from .procs import merge_env, parse_signal, process_start_ticks
-from .protocol import ERR_CONFLICT, ERR_INVALID_PARAMS, ERR_SPAWN_FAILED, ERR_UNKNOWN_JOB, RpcError, sha256_hex, validate_id
+from .protocol import ERR_CONFLICT, ERR_INVALID_PARAMS, ERR_SPAWN_FAILED, ERR_UNKNOWN_JOB, RpcError, fields_of, sha256_hex, validate_id
 from .spool import SpoolStore, atomic_write_bytes
 logger = logging.getLogger(__name__)
 @dataclass
@@ -18,13 +18,8 @@ class ManagedBgJob:
     exited_at: float | None = None; exit_code: int | None = None; state: str = "running"
     wait_task: asyncio.Task[None] | None = None; timeout_task: asyncio.Task[None] | None = None
     def summary(self) -> dict[str, Any]:
-        return {
-            "job_id": self.job_id, "state": self.state, "pid": self.pid, "start_ticks": self.start_ticks,
-            "exit_code": self.exit_code, "stdout_path": str(self.stdout_path), "rc_path": str(self.rc_path),
-            "cgroup_leaf": self.placement.leaf,
-            "cgroup_path": str(self.placement.cgroup_path) if self.placement.cgroup_path else None,
-            "started_at": self.started_at, "exited_at": self.exited_at,
-        }
+        info = fields_of(self, "job_id", "state", "pid", "start_ticks", "exit_code", "started_at", "exited_at")
+        return dict(info, **self.placement.summary(), stdout_path=str(self.stdout_path), rc_path=str(self.rc_path))
 class BgJobManager:
     """Spawns and monitors background run jobs in the agents/jobs cgroup leaf."""
     def __init__(self, instance_id: str, spool_store: SpoolStore, cgroups: CgroupManager) -> None:
@@ -106,9 +101,4 @@ class BgJobManager:
             if job.timeout_task is not None and not job.timeout_task.done():
                 job.timeout_task.cancel()
         if kill_children:
-            for job in list(self._jobs.values()):
-                if job.state == "running":
-                    self.cgroups.kill_group(job.placement, job.pid, signal.SIGKILL)
-            if tasks := [j.wait_task for j in self._jobs.values() if j.wait_task is not None]:
-                with suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
+            await self.cgroups.stop_children(self._jobs.values())

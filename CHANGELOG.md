@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- **Fixed** The runner now preserves evidence of dropped output across restarts.
+  It can expire old Codex and Grok startup spools after a verified handoff and
+  process exit. Unconfirmed user turns and output after an ACK remain replayable.
+
 - **Fixed** Goal checks use trusted, structured pytest results, track the origin of mixed
   and modified tests, and require the merge tree to match the verified tree. Parents can
   revise contracts. Verification supports explicit drain mode and one retry for transient failures.

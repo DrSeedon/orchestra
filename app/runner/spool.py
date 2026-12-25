@@ -5,10 +5,11 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from .protocol import ERR_DIGEST_MISMATCH, ERR_SPOOL_GAP, RpcError, b64_decode, b64_encode, sha256_hex
+from .protocol import MAX_FRAME_BYTES, ERR_DIGEST_MISMATCH, ERR_SPOOL_GAP, RpcError, b64_decode, b64_encode, sha256_hex
 VALID_STREAMS = frozenset({"stdout", "stderr", "meta", "terminal"})
 DEFAULT_DONE_RETENTION_S = DEFAULT_UNACKED_RETENTION_S = 72 * 3600.0
 DEFAULT_MAX_SPOOL_BYTES, DEFAULT_MAX_TURN_BYTES = 1024 * 1024 * 1024, 256 * 1024 * 1024
+LEGACY_TURN_CAP = 256 * 1024 * 1024
 @contextmanager
 def _open_fd(path: Path | str, flags: int, *, dir_fd: int | None = None):
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
@@ -24,9 +25,7 @@ def atomic_write_bytes(path: Path, raw: bytes, *, tmp_name: str | None = None, d
             raise OSError("short write to reservation")
         os.fsync(fd)
     os.replace(tmp, path)
-    fsync_dir(path.parent)
-def fsync_dir(path: Path) -> None:
-    with _open_fd(path, os.O_RDONLY | os.O_DIRECTORY) as fd:
+    with _open_fd(path.parent, os.O_RDONLY | os.O_DIRECTORY) as fd:
         os.fsync(fd)
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     atomic_write_bytes(path, json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
@@ -39,11 +38,12 @@ class SpoolState:
     spool_gap: bool = False; gap_reason: str | None = None; torn_tail_bytes: int = 0
     terminal_seq: int | None = None; terminal_ts: float | None = None; terminal_digest: str | None = None
     last_stdout: tuple[int, str] | None = None
-    snapshot: os.stat_result | None = None
+    snapshot: os.stat_result | None = None; latest_ts: float = 0; detached_at: float = 0; has_meta: bool = False
     validation_pending: bool = False; recovered: bool = False; readers: int = 0
     def observe(self, rec):
         seq, digest = rec["seq"], rec["sha256"]
-        self.last_seq = seq
+        self.last_seq, self.latest_ts = seq, max(self.latest_ts, rec["ts"])
+        self.has_meta |= rec["stream"] == "meta"
         if rec["stream"] == "stdout":
             self.last_stdout = (seq, digest)
         if rec["stream"] == "terminal":
@@ -56,13 +56,11 @@ def _validate_record(line: bytes) -> dict[str, Any] | None:
         return None
     try:
         rec = json.loads(line.decode("utf-8"))
-        if not isinstance(rec, dict):
-            return None
         seq, ts, stream, b64, digest = rec.get("seq"), rec.get("ts"), rec.get("stream"), rec.get("data_b64"), rec.get("sha256")
         if type(seq) is not int or seq <= 0 or type(ts) not in (int, float) or not math.isfinite(ts) or stream not in VALID_STREAMS or not isinstance(b64, str) or not isinstance(digest, str):
             return None
         return rec if sha256_hex(b64_decode(b64)) == digest else None
-    except (ValueError, TypeError, RecursionError, OverflowError, RpcError):
+    except (ValueError, TypeError, AttributeError, RecursionError, OverflowError, RpcError):
         return None
 class SpoolStore:
     """Manages active/done per-turn JSONL spools and keyed reservations."""
@@ -73,7 +71,7 @@ class SpoolStore:
         self.done_retention_s, self.unacked_retention_s = done_retention_s, unacked_retention_s
         self.max_total_bytes, self.max_turn_bytes = max_total_bytes, max_turn_bytes
         self._spools: dict[str, SpoolState] = {}
-        self.receipt_budget, self.deferred = 16 * 1024 * 1024, set()
+        self.receipt_budget, self.deferred, self.cursor = 16 * 1024 * 1024, set(), 0
     def ensure_dirs(self) -> None:
         for d in (self.state_dir, self.state_dir / "turns", self.active_dir, self.done_dir, self.quarantine_dir, self.reservations_dir):
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -83,13 +81,13 @@ class SpoolStore:
                 os.chmod(d, 0o700, follow_symlinks=False)
     def save_reservation(self, kind: str, key: str, payload: dict[str, Any]) -> None:
         atomic_write_json(self.reservations_dir / f"{kind}-{key}.json", payload)
-    def load_reservation(self, kind: str, key: str) -> dict[str, Any] | None:
-        with suppress(OSError, ValueError, RecursionError):
-            fd = os.open(self.reservations_dir / f"{kind}-{key}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as file:
-                data = json.load(file) if stat.S_ISREG(os.fstat(fd).st_mode) else None
-            return data if isinstance(data, dict) else None
-        return None
+    def load_reservation(self, kind: str, key: str, cutoff=None) -> dict[str, Any] | None:
+        with suppress(OSError, ValueError, RecursionError), _open_fd(self.reservations_dir, os.O_RDONLY | os.O_DIRECTORY) as root:
+            with _open_fd(f"{kind}-{key}.json", os.O_RDONLY, dir_fd=root) as fd, os.fdopen(fd, "rb", closefd=False) as file:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (cutoff is None or info.st_size <= 256 * 1024 and max(info.st_mtime, info.st_ctime) < cutoff):
+                    data = json.load(file)
+                    return data if isinstance(data, dict) else None
     def active_path(self, turn_id: str) -> Path:
         return self.active_dir / f"{turn_id}.jsonl"
     def done_path(self, turn_id: str) -> Path:
@@ -164,7 +162,9 @@ class SpoolStore:
                 atomic_write_bytes(self.quarantine_dir / f"{st.turn_id}.{time.time_ns()}.torn", torn)
                 os.ftruncate(fd, result.size_bytes); os.fsync(fd)
                 result.snapshot = os.fstat(fd)
-        vars(st).update(vars(result), recovered=True, readers=st.readers)
+        if os.path.lexists(self.quarantine_dir / f"{st.turn_id}.cap.torn"):
+            result.spool_gap, result.gap_reason = True, "turn_spool_max_bytes"
+        vars(st).update(vars(result), recovered=True, readers=st.readers, detached_at=st.detached_at)
         return records
     def append(self, turn_id: str, stream: str, data: bytes) -> dict[str, Any]:
         if stream not in VALID_STREAMS:
@@ -173,8 +173,14 @@ class SpoolStore:
         seq, digest, ts = st.last_seq + 1, sha256_hex(data), time.time()
         rec = {"seq": seq, "ts": ts, "stream": stream, "data_b64": b64_encode(data), "sha256": digest}
         line = json.dumps(rec, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
-        if stream != "terminal" and st.size_bytes + len(line) > self.max_turn_bytes:
-            st.spool_gap, st.gap_reason, st.last_seq = True, st.gap_reason or "turn_spool_max_bytes", seq
+        over_limit = stream != "terminal" and st.size_bytes + len(line) > self.max_turn_bytes
+        st.spool_gap |= over_limit
+        if st.spool_gap and not st.gap_reason:
+            with self._turn_dir(self.quarantine_dir) as root, _open_fd(f"{turn_id}.cap.torn", os.O_CREAT | os.O_WRONLY, dir_fd=root) as fd:
+                os.fsync(fd); os.fsync(root)
+            st.gap_reason = "turn_spool_max_bytes"
+        if over_limit:
+            st.last_seq = seq
             return rec
         with _open_fd(st.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND) as fd:
             pos = 0
@@ -192,13 +198,10 @@ class SpoolStore:
     def read_after(self, turn_id: str, after_seq: int) -> list[dict[str, Any]]:
         if (st := self._spools.get(turn_id)) and st.validation_pending:
             return self.finish(st, self.scan(st, after_seq))
-        path = self.active_path(turn_id)
-        if not path.exists():
-            path = self.done_path(turn_id)
-            if not path.exists():
-                return []
-        with _open_fd(path, os.O_RDONLY) as fd, os.fdopen(fd, "rb", closefd=False) as fh:
+        path = self.active_path(turn_id) if self.active_path(turn_id).exists() else self.done_path(turn_id)
+        with suppress(FileNotFoundError), _open_fd(path, os.O_RDONLY) as fd, os.fdopen(fd, "rb", closefd=False) as fh:
             return [r for line in fh if (r := _validate_record(line)) is not None and r["seq"] > after_seq]
+        return []
     def ack_turn(self, turn_id: str, through_seq: int, terminal_digest: str | None = None, committed_sha256: str | None = None) -> dict[str, Any]:
         if turn_id not in self._spools:
             if self.done_path(turn_id).exists():
@@ -209,13 +212,13 @@ class SpoolStore:
             st.acked_seq = max(st.acked_seq, min(through_seq, st.last_seq))
             result = {"turn_id": turn_id, "released": False, "acked_seq": st.acked_seq, "last_seq": st.last_seq, "state": "terminal_unacked" if st.terminal_seq is not None else "active"}
             proof = self._completion(st)
-            if proof == {"seq": through_seq, "sha256": committed_sha256} and (reservation := self.load_reservation("turn", turn_id)):
+            if proof == {"seq": through_seq, "sha256": committed_sha256} and not self.quarantined(st) and (reservation := self.load_reservation("turn", turn_id)):
                 self.save_reservation("turn", turn_id, {**reservation, "completion": proof})
                 result["committed"] = True
             return result
         if not terminal_digest or terminal_digest != st.terminal_digest:
             raise RpcError(ERR_DIGEST_MISMATCH, "terminal_digest mismatch; refusing to archive unacked terminal", {"expected_seq": st.terminal_seq})
-        if st.spool_gap or st.torn_tail_bytes or st.terminal_seq != st.last_seq or self.quarantined(st):
+        if st.readers or st.spool_gap or st.torn_tail_bytes or st.terminal_seq != st.last_seq or self.quarantined(st):
             raise RpcError(ERR_SPOOL_GAP, "cannot archive an incomplete terminal spool")
         st.acked_seq = max(st.acked_seq, through_seq)
         self._archive(st)
@@ -226,19 +229,24 @@ class SpoolStore:
             return {"seq": st.last_stdout[0], "sha256": st.last_stdout[1]}
         return None
     def quarantined(self, st):
-        return any(self.quarantine_dir.glob(f"{st.turn_id}.*.torn"))
+        with suppress(OSError), self._turn_dir(self.quarantine_dir) as fd:
+            return any(name.startswith(st.turn_id + ".") for name in os.listdir(fd))
+        return True
     def retire_committed(self, st: SpoolState, reservation: dict[str, Any]) -> bool:
         receipt = reservation.get("completion")
         if reservation.get("turn_id") != st.turn_id or not isinstance(receipt, dict) or type(receipt.get("seq")) is not int:
             return False
-        if st.validation_pending and (not st.last_seq or st.last_stdout == (receipt["seq"], receipt.get("sha256"))):
-            if receipt["seq"] > 0 and re.fullmatch("[0-9a-f]{64}", str(receipt.get("sha256"))):
-                if st.size_bytes > self.receipt_budget:
-                    self.deferred.add(st.turn_id)
-                    return False
-                self.receipt_budget -= st.size_bytes
-                self.open_turn(st.turn_id)
+        if st.validation_pending and receipt["seq"] > 0 and re.fullmatch("[0-9a-f]{64}", str(receipt.get("sha256"))) and (
+                not st.last_seq or st.last_stdout == (receipt["seq"], receipt["sha256"])):
+            if st.size_bytes > self.receipt_budget:
+                self.deferred.add(st.turn_id)
+                return False
+            self.receipt_budget -= st.size_bytes
+            self.open_turn(st.turn_id)
         proof = self._completion(st)
+        # Legacy writers could omit a final frame without leaving a sequence gap.
+        if st.readers or st.recovered and (self.max_turn_bytes != LEGACY_TURN_CAP or st.size_bytes + 2 * MAX_FRAME_BYTES > LEGACY_TURN_CAP):
+            return False
         if proof is None or proof["seq"] != st.last_seq or receipt != proof or self.quarantined(st):
             return False
         with suppress(OSError):
@@ -257,25 +265,57 @@ class SpoolStore:
             os.replace(name, name, src_dir_fd=active, dst_dir_fd=done)
             self._spools.pop(st.turn_id, None); self.deferred.discard(st.turn_id)
             os.fsync(active); os.fsync(done)
-    def run_gc(self, *, now: float | None = None, running_turn_ids: set[str] | None = None, inventory=None, limit: int | None = None) -> dict[str, Any]:
+    def retired_boot(self, st, cutoff):
+        # A bootstrap has no provider turn or replay attachment. Require a written
+        # successor and a durable exit of this exact process in its original runner.
+        with suppress(TypeError, KeyError, AttributeError, StopIteration):
+            boot = self.load_reservation("turn", st.turn_id, cutoff)
+            proc, instance = boot["proc_id"], boot["instance_id"]
+            owner = {"proc_id": proc, "instance_id": instance}
+            if not re.fullmatch(r"(codex|grok)-[a-zA-Z0-9_-]{1,12}-[a-f0-9]{12}", proc) or not re.fullmatch("[a-f0-9]{32}", instance):
+                return False
+            if boot != dict(owner, turn_id=f"boot-{proc}", command_id=f"turn-start:{st.turn_id}", deadline_at=None,
+                            started_at=boot["started_at"], stdin_sha256=sha256_hex(b""), write_state="none") or st.turn_id != boot["turn_id"]:
+                return False
+            exited = self.load_reservation("proc", proc, cutoff)
+            if not owner.items() <= exited.items() or exited["status"] != "exited" or type(exited["exit_code"]) is not int:
+                return False
+            command = next(k for k in exited["commands"] if re.fullmatch("start-" + proc[:-12] + "[a-f0-9]{12}", k))
+            write, tid = exited["commands"][command], command[6:]
+            successor = self.load_reservation("turn", tid, cutoff)
+            return (not os.path.lexists(self.done_path(st.turn_id)) and all(type(v) in (float, int) for v in (boot["started_at"], successor["started_at"], write["ts"]))
+                    and dict(owner, turn_id=tid, command_id=command, write_state="written", stdin_sha256=write["sha256"]).items() <= successor.items()
+                    and write["status"] == "written" and type(write["bytes"]) is int and write["bytes"] > 0
+                    and write["sha256"] != sha256_hex(b"") and re.fullmatch("[a-f0-9]{64}", write["sha256"])
+                    and 0 < boot["started_at"] <= st.latest_ts <= successor["started_at"] <= write["ts"] < cutoff)
+        return False
+    def run_gc(self, *, now: float | None = None, running_turn_ids: set[str] | None = None, inventory=None, candidates=(), limit: int | None = None) -> dict[str, Any]:
         now, running = time.time() if now is None else now, running_turn_ids or set()
+        cutoff = now - max(DEFAULT_UNACKED_RETENTION_S, self.unacked_retention_s)
         active, done, quarantine = self.gc_inventory() if inventory is None else inventory
         total = sum({(info.st_dev, info.st_ino): info.st_size for entries in (active, done, quarantine) for info, _ in entries}.values())
-        del_done = del_unacked = checked = 0
+        counts, checked = dict(deleted_done=0, deleted_unacked_expired=0, deleted_orphan_expired=0, deleted_quarantine=0), 0
         for info, path in (*active, *done):
-            if limit is not None and del_done + del_unacked >= limit:
+            if limit is not None and sum(counts.values()) >= limit:
                 break
             if path.suffix != ".jsonl":
                 continue
-            is_active = path.parent == self.active_dir
-            st = self._spools.get(path.stem)
+            is_active, st = path.parent == self.active_dir, self._spools.get(path.stem)
             if is_active:
-                if st is None or st.readers or path.stem in running or not _same_file(st.snapshot, info) or not st.expired(now - self.unacked_retention_s):
+                if st is None or st.readers or path.stem in running or not _same_file(st.snapshot, info) or st.spool_gap or st.torn_tail_bytes:
                     continue
-                if st.validation_pending and inventory is None and checked < 64:
+                if st.validation_pending and inventory is None and checked < 64 and st.expired(now - self.unacked_retention_s):
                     checked += 1
                     self.open_turn(st.turn_id)
-                if st.validation_pending or not st.expired(now - self.unacked_retention_s) or self.quarantined(st):
+                if st.terminal_seq is None:
+                    if self.max_turn_bytes != LEGACY_TURN_CAP or st.turn_id not in candidates or st.detached_at >= cutoff or max(info.st_ctime, info.st_mtime) >= cutoff:
+                        continue
+                    original, scan = candidates[st.turn_id]
+                    if original is not st or scan.terminal_seq or scan.spool_gap or scan.torn_tail_bytes or scan.has_meta or not self.retired_boot(scan, cutoff):
+                        continue
+                elif st.validation_pending or not st.expired(now - self.unacked_retention_s):
+                    continue
+                if self.quarantined(st):
                     continue
             elif st is not None or (now - info.st_mtime <= self.done_retention_s and total <= self.max_total_bytes):
                 continue
@@ -286,14 +326,20 @@ class SpoolStore:
                         continue
                     os.unlink(path.name, dir_fd=fd)
                 total -= info.st_size
-                if is_active:
-                    self._spools.pop(path.stem, None); del_unacked += 1
-                else:
-                    del_done += 1
-        return {"deleted_done": del_done, "deleted_unacked_expired": del_unacked, "deleted_quarantine": 0, "total_bytes": total, "over_cap": total > self.max_total_bytes}
-    def pending_gc(self, active):
+                self._spools.pop(path.stem, None)
+                counts["deleted_done" if not is_active else "deleted_unacked_expired" if st.terminal_seq else "deleted_orphan_expired"] += 1
+        return dict(counts, total_bytes=total, over_cap=total > self.max_total_bytes)
+    def boot_batch(self, active, protected=()):
+        cutoff = time.time() - max(DEFAULT_UNACKED_RETENTION_S, self.unacked_retention_s)
+        eligible = [s for i, p in active if p.name.startswith("boot-") and max(i.st_mtime, i.st_ctime) < cutoff
+                    and self.max_turn_bytes == LEGACY_TURN_CAP and 0 < i.st_size <= 1024 * 1024
+                    and (s := self._spools.get(p.stem)) and p == s.path and p.stem not in protected and not s.terminal_seq and not s.readers and _same_file(s.snapshot, i)]
+        start = self.cursor % max(1, len(eligible))
+        self.cursor = start + 16
+        return eligible[start:self.cursor]
+    def pending_gc(self, active, protected=()):
         cutoff = time.time() - self.unacked_retention_s
-        return [s for info, p in active if (s := self._spools.get(p.stem)) and p == s.path and not s.readers and _same_file(s.snapshot, info)
+        return [s for info, p in active if (s := self._spools.get(p.stem)) and p == s.path and not s.readers and p.stem not in protected and _same_file(s.snapshot, info)
                 and (s.turn_id in self.deferred or s.validation_pending and s.expired(cutoff))][:64]
     def gc_inventory(self):
         return tuple(self._dir_entries(d) for d in (self.active_dir, self.done_dir, self.quarantine_dir))

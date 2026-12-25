@@ -49,11 +49,8 @@ class RunnerDaemon:
         self.procs = ProcessManager(self.instance_id, self.spool_store, self.cgroups, deadline_int_grace_s=deadline_int_grace_s, deadline_term_grace_s=deadline_term_grace_s)
         self.bg = BgJobManager(self.instance_id, self.spool_store, self.cgroups)
         self.controller_generation = 0
-        self._active_controller: _ControllerConn | None = None
         self._connections: set[_ControllerConn] = set()
-        self._server: asyncio.AbstractServer | None = None
-        self._gc_task: asyncio.Task[None] | None = None
-        self._owner: ExitStack | None = None
+        self._server = self._gc_task = self._owner = self._active_controller = None
         self._gc_lock, self._stop_lock = asyncio.Lock(), asyncio.Lock()
     async def start(self) -> None:
         self.spool_store.ensure_dirs()
@@ -82,23 +79,19 @@ class RunnerDaemon:
             self._gc_task.cancel()
             with suppress(asyncio.CancelledError, asyncio.TimeoutError):
                 await asyncio.wait_for(self._gc_task, timeout=1.0)
-        if self._server is not None:
-            self._server.close()
-        tasks: list[asyncio.Task[None]] = []
+        self._server.close()
+        tasks = [c.task for c in self._connections if c.task and not c.task.done()]
         for conn in list(self._connections):
             conn.closed = True
             with suppress(Exception):
                 conn.writer.close()
-            if conn.task is not None and not conn.task.done():
-                conn.task.cancel(); tasks.append(conn.task)
-        if tasks:
-            with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
-        if self._server is not None:
-            with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
-            self._server = None
-        self._connections.clear(); self._active_controller = None
+        for task in tasks:
+            task.cancel()
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.0)
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
+        self._connections.clear(); self._server = self._active_controller = None
         for manager in (self.procs, self.bg):
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(manager.shutdown(kill_children=kill_children), timeout=5.0)
@@ -114,14 +107,19 @@ class RunnerDaemon:
         async with self._gc_lock:
             store = self.spool_store
             inventory = await asyncio.to_thread(store.gc_inventory)
-            for st in store.pending_gc(inventory[0]):
+            candidates, protected = {}, self.procs.running_turn_ids()
+            for st in store.boot_batch(inventory[0], protected):
+                with suppress(OSError):
+                    candidates[st.turn_id] = st, (await asyncio.to_thread(store.scan, st))[0]
+            for st in store.pending_gc(inventory[0], protected - store.deferred):
                 with suppress(OSError):
                     await self._validate(st.turn_id)
-                    if st.turn_id in store.deferred and not st.readers:
+                    if st.turn_id in store.deferred and not st.readers and (turn := self.procs._turns[st.turn_id]).proc_id not in self.procs._procs:
+                        reservation = store.load_reservation("turn", st.turn_id) or {}
                         store.deferred.discard(st.turn_id)
-                        if store.retire_committed(st, store.load_reservation("turn", st.turn_id) or {}):
-                            self.procs._turns[st.turn_id].state = "done"
-            return store.run_gc(running_turn_ids=self.procs.running_turn_ids(), inventory=inventory, limit=64)
+                        if (not turn.subscriber or reservation.get("instance_id") == turn.instance_id != self.instance_id) and store.retire_committed(st, reservation):
+                            turn.state, turn.subscriber = "done", None
+            return store.run_gc(running_turn_ids=self.procs.running_turn_ids(), inventory=inventory, candidates=candidates, limit=64)
     async def _validate(self, turn_id, after_seq=None, conn=None):
         store = self.spool_store
         st = store._spools.get(turn_id)

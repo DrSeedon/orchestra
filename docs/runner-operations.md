@@ -252,3 +252,56 @@ cleanup, verify the turn identity, an intact sequence through its terminal
 boundary, durable controller evidence covering that sequence, and proof the
 writer has relinquished the spool. Use those checks even when the file is old
 and no attachment is listed.
+
+### Retired startup spools and output limits
+
+An empty `turns/done` directory can be normal. The default 1 GiB threshold
+counts active, archived and quarantined bytes together. When active files
+alone exceed it, the next collection can reclaim newly archived files.
+Pressure never shortens the active retention window.
+
+The client opens a bootstrap turn to stream startup output before the first
+Codex or Grok request. The controller registers the user request for replay
+under a separate ID. Only the current writer receives a process exit frame.
+A successful handoff can therefore leave a startup file without a terminal
+frame or a controller receipt.
+
+The periodic sweep considers up to 16 startup files of at most 1 MiB each
+per pass, including legacy files. It advances past inconclusive candidates.
+Each reservation used as evidence is limited to 256 KiB. Expiry requires
+all of the following.
+
+- The original empty-input bootstrap has the generated process and command
+  identifiers, no deadline and no completion receipt.
+- An exited process in the same runner instance records a successful write
+  for a subsequent provider request. That request's reservation confirms the
+  same command, process, instance and input digest. Its write completed after
+  the writer switched.
+- The full file has contiguous, valid stdout or stderr records. The latest
+  record precedes the successor write. At least 72 hours must have elapsed
+  since all applicable timestamps, including the handoff, exit reservation,
+  file changes and any subscriber detach observed by the current runner.
+  Longer configured active retention also applies.
+- The original file is unchanged, with a single link, no quarantine evidence,
+  active process, subscriber or reader. The runner rechecks these conditions
+  after background validation.
+
+`spool/gc` reports these expirations as `deleted_orphan_expired`. They do not
+create a completion receipt or enter the archive. A later stdout, stderr or
+metadata record after a user turn's ACK still prevents receipt-based rotation.
+User turns without a receipt or a clean process terminal stay available.
+
+The stock runner has used a fixed 256 MiB per-turn limit. Legacy writers could
+omit an oversized final record without leaving a gap in the surviving prefix.
+The reader splits at 32 MiB and adds at most one 64 KiB chunk before splitting.
+Even after base64 and the JSON envelope a record fits within 64 MiB. Recovery
+requires that much headroom before using a terminal-less receipt. The startup
+file limit leaves more headroom. These checks assume stock writer history.
+Keep custom stores separate, especially those written with smaller limits.
+A nonstandard current per-turn limit blocks both legacy paths.
+
+Before omitting a frame, the runner syncs a `<turn_id>.cap.torn` marker in
+quarantine and its directory. A failed sync blocks the skip and surfaces a
+write error. Preserve these markers alongside torn tails during recovery.
+Changing runner code requires an authorized runner restart. Restarting only
+the controller leaves the existing runner in place.
