@@ -16,6 +16,9 @@
 
 - **Fixed** Restart checks now allow 15 seconds for schema validation on slower systems.
 
+- **Fixed** Codex MCP failures now appear in tool logs and error summaries even
+  when the server returns the error alongside a result.
+
 - **Fixed** Background jobs retry completion notifications when Codex is finishing
   a turn, without rerunning the command or duplicating the chat entry.
 

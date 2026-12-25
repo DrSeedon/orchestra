@@ -442,6 +442,33 @@ def _tool_arguments_json(arguments) -> str:
     )
 
 
+def _mcp_failure(item: dict) -> str | None:
+    """Return a diagnostic only for a signalled MCP failure."""
+    error = item.get("error")
+    if error:
+        return str(error.get("message") or error) if isinstance(error, dict) else str(error)
+
+    result = item.get("result")
+    if not isinstance(result, dict):
+        result = {}
+    flag = result.get("isError")
+    failed = item.get("status") == "failed" or flag is True
+    # App-server may omit isError. Only Orchestra defines this envelope.
+    # An explicit false can accompany a partial result with a diagnostic.
+    structured = result.get("structuredContent")
+    if (
+        item.get("server") == "orchestra"
+        and isinstance(structured, dict)
+        and (failed or flag is not False)
+    ):
+        detail = structured.get("error")
+        if isinstance(detail, dict) and (detail.get("code") or detail.get("message")):
+            return ": ".join(str(detail[key]) for key in ("code", "message") if detail.get(key))
+        if isinstance(detail, str) and detail.strip():
+            return detail
+    return "MCP tool call failed" if failed else None
+
+
 _SAFE_HOME_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,63}$")
 _CODEX_HOME_ROOT = Path.home() / ".orchestra" / "codex-home"
 _MANAGED_HOME_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -3238,42 +3265,27 @@ class CodexBackend(JsonRpcStdioTransport):
             server, tool = item.get("server", ""), item.get("tool", "")
             name = f"mcp__{server}__{tool}" if server else tool
             if unseen:
-                events.append(self._tool_use(
-                    name,
-                    _tool_arguments_json(item.get("arguments")),
-                    item_id,
-                    short_name=tool, guard_args=item.get("arguments"),
-                ))
-            if item.get("result") is not None:
+                events.extend(self._item_started(item))
+            result = item.get("result")
+            failure = _mcp_failure(item)
+            if result is not None or failure is not None:
+                text = self._result_text(result) if result is not None else ""
+                if failure is not None:
+                    if not text.strip():
+                        text = failure
+                    elif item.get("error") and text != failure:
+                        text = f"{failure}\n{text}"
                 events.append(AgentEvent(
                     "tool_result",
-                    self._result_text(item["result"]),
+                    text,
                     metadata={
                         "tool_use_id": item_id,
                         "tool_name": name,
-                        "is_error": False,
+                        "is_error": failure is not None,
                     },
                 ))
-            if item.get("error"):
-                error = item["error"]
-                error_text = (
-                    error.get("message", str(error))
-                    if isinstance(error, dict)
-                    else str(error)
-                )
-                events.append(AgentEvent(
-                    "tool_result",
-                    error_text,
-                    metadata={
-                        "tool_use_id": item_id,
-                        "tool_name": name,
-                        "is_error": True,
-                    },
-                ))
-                events.append(AgentEvent(
-                    "error",
-                    error_text,
-                ))
+            if item.get("error") and failure is not None:
+                events.append(AgentEvent("error", failure))
         elif item_type == "dynamicToolCall":
             if unseen:
                 events.extend(self._item_started(item))
