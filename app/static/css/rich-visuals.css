@@ -121,6 +121,12 @@
 }
 .viz-card:is(:fullscreen, .viz-fullscreen) > :is(.viz-stage, pre.viz-source) { flex: 1 1 0; min-height: 0; }
 .markdown-body .viz-math-display { display: block; max-width: 100%; overflow-x: auto; overflow-y: hidden; }
+.markdown-body pre code.hljs {
+    display: inline;
+    overflow-x: visible;
+    padding: 0;
+    background: transparent;
+}
 
 @container (max-width: 480px) {
     .viz-head { padding: 10px; }
