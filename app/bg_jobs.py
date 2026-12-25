@@ -37,7 +37,7 @@ from app.runner_client import (
     RunnerUnavailableError,
     get_shared_runner_client,
 )
-from app.session_state import AgentStatus
+from app.session_state import AgentStatus, DeliveryDeferred, require_target
 from app.events import InjectedMessage, MessageProvenance
 from app.tasks import spawn_supervised
 
@@ -50,6 +50,7 @@ OUTPUT_PROGRESS_INTERVAL = 30
 _DB_LOCK_RETRY_ATTEMPTS = 6
 _DB_LOCK_RETRY_BASE_DELAY = 0.25
 _DB_LOCK_RETRY_MAX_DELAY = 4.0
+_SETTLING_RETRY_DELAYS = (0.1, 0.25, 0.5, 1, 2, 4)
 _CRON_COMMAND_TIMEOUT_SECONDS = 600
 _CRON_COMMAND_MAX_TIMEOUT_SECONDS = 3600
 _NO_EXPIRY_TYPES = frozenset({"file", "command", "ssh", "cron", "cron_command"})
@@ -1202,13 +1203,7 @@ class BgJobManager:
             injected = self._terminal_message(job_id, outcome, body)
             if outcome == "completed":
                 await _run_db_with_lock_retry(bg_watchdog.begin_dispatch, job_id, output, job_id=job_id)
-            await self._session_manager.send(
-                session.id,
-                injected,
-                provenance=injected.provenance,
-                origin_key=f"bg:{job_id}:{outcome}",
-                message_kind="background_task",
-            )
+            await self._send_job_notification(session, injected, job_id, outcome)
             return None
         except (Exception, asyncio.CancelledError) as error:
             if isinstance(error, asyncio.CancelledError) and outcome == "completed":
@@ -1226,6 +1221,43 @@ class BgJobManager:
                 job_id, target_name, target_scope, reason,
             )
             return reason
+
+    async def _send_job_notification(
+        self, session, injected: InjectedMessage, job_id: str, outcome: str,
+    ) -> None:
+        from app.message_deliveries import TargetTaskChangedError, _direct_deferral
+        from app.restart_drain import _session_generation
+
+        sid = session.id
+        generation = _session_generation(session)
+        delays = _SETTLING_RETRY_DELAYS if outcome == "completed" else ()
+        retry_options = {}
+        for attempt in range(len(delays) + 1):
+            try:
+                await self._session_manager.send(
+                    sid, injected, provenance=injected.provenance,
+                    origin_key=f"bg:{job_id}:{outcome}", message_kind="background_task",
+                    **retry_options,
+                )
+                return
+            except DeliveryDeferred as error:
+                # With no receipt callback, only the direct Codex settling
+                # rejection proves that no provider input was submitted.
+                if attempt == len(delays) or not _direct_deferral(error, dispatched=True):
+                    raise
+
+            await asyncio.sleep(delays[attempt])
+            if self._shutting_down:
+                raise asyncio.CancelledError
+            stored = await _run_db_with_lock_retry(get_session, sid, job_id=job_id)
+            require_target(stored, check_paths=False)
+            current = await self._session_manager.ensure_loaded_by_id(sid)
+            require_target(current, check_paths=False)
+            if _session_generation(current) != generation:
+                raise TargetTaskChangedError("background job target changed during delivery")
+            # Direct sends log before calling Codex. Reuse that chat entry even
+            # if drain parks the retry, and pin the task under the manager lock.
+            retry_options = dict(chat_text="", chat_logged=True, _expected_generation=generation)
 
     async def _report_undelivered_job(
         self, job_id: str, target_name: str, target_scope: str, reason: str,

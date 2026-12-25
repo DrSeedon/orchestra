@@ -1505,7 +1505,7 @@ class SessionManager:
 
     async def send(
         self, session_id: str, message: str | InjectedMessage, *,
-        provenance: MessageProvenance, **send_options,
+        provenance: MessageProvenance, _expected_generation: str | None = None, **send_options,
     ):
         session = self.sessions.get(session_id)
         if not session:
@@ -1517,23 +1517,36 @@ class SessionManager:
         }:
             origin_key = f"{provenance.subtype}:{session.id}:{provenance.ref}"
 
+        def check_generation():
+            if _expected_generation is None:
+                return
+            from app.restart_drain import _session_generation
+
+            if _session_generation(session) != _expected_generation:
+                from app.message_deliveries import TargetTaskChangedError
+
+                raise TargetTaskChangedError("target task generation changed before delivery")
+
         async def deliver():
             from app.restart_drain import DrainingRefused, park_execution
 
             async with self.get_session_lock(session_id):
                 if self.sessions.get(session_id) is not session:
                     raise TargetUnavailable("session_removed")
+                check_generation()
                 if provenance.subtype in {"restart", "restart_wake"}:
                     self._check_restart_target(session)
                 ensure_hub_worker_allowed(session.model, **hub_worker_context(session))
                 try:
                     await self._auto_switch_before_delivery(session)
+                    check_generation()
                     return await session.send(message, provenance=provenance, **send_options)
                 except DrainingRefused as refusal:
                     if (
                         send_options.get("delivery") is None
                         and not send_options.get("require_submit", False)
                     ):
+                        check_generation()
                         return await park_execution(
                             session,
                             message,
