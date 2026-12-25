@@ -20,6 +20,9 @@
 
 - **Fixed** Restart checks now allow 15 seconds for schema validation on slower systems.
 
+- **Fixed** The session inspector now shows current context usage and clears
+  stale warnings after automatic compaction.
+
 - **Fixed** Codex MCP failures now appear in tool logs and error summaries even
   when the server returns the error alongside a result.
 

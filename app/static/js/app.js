@@ -2515,22 +2515,23 @@ function closePromptModal() {
 
 async function compactAgent() {
     if (!selectedAgent || !currentScope) return;
-    const target = [currentScope, selectedAgent];
+    const scope = currentScope;
+    const name = selectedAgent;
     const btn = $('#compact-btn');
     btn.disabled = true;
     btn.textContent = '⏳';
     try {
-        const res = await api(`/api/sessions/${encodeURIComponent(selectedAgent)}/compact`, {
+        const res = await api(`/api/sessions/${encodeURIComponent(name)}/compact`, {
             method: 'POST',
             // Native compact has a 600s backend budget; allow the response to drain.
             timeoutMs: 660000,
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({scope: currentScope}),
+            body: JSON.stringify({scope}),
         });
         if (res.error) throw new Error(res.error);
-        _forgetChatSession(...target);
-        delete contextCache[`${currentScope}:${selectedAgent}`];
-        await fetchAgentContext(selectedAgent);
+        _forgetChatSession(scope, name);
+        delete contextCache[`${scope}:${name}`];
+        if (scope === currentScope && name === selectedAgent) await fetchAgentContext(name);
         btn.textContent = '✅';
         setTimeout(() => { btn.textContent = '🗜'; btn.disabled = false; }, 1500);
     } catch (e) {
@@ -7367,7 +7368,6 @@ async function selectAgent(name) {
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateInputState();
     restoreDraft();
-    const hadContext = Boolean(contextCache[`${currentScope}:${name}`]);
     const selected = currentSessions.find(session => session.name === name);
     const agentItem = agent => $('#agent-list')?.querySelector(`[data-agent-name="${CSS.escape(agent)}"]`);
     const selectedItem = agentItem(name);
@@ -7382,7 +7382,6 @@ async function selectAgent(name) {
         renderAgentList(currentSessions);
     }
     if (_infoTabActive) loadInfoPanel();
-    if (hadContext) fetchAgentContext(name);
     await history;
 }
 
@@ -7939,15 +7938,9 @@ function updateAgentInfo(session) {
         if (session.description) { descEl.textContent = session.description; descEl.title = session.description; descEl.classList.remove('hidden'); descLabel.classList.remove('hidden'); }
         else { descEl.classList.add('hidden'); descLabel.classList.add('hidden'); }
     }
-    const ctxKey = `${currentScope}:${session.name}`;
-    const cached = contextCache[ctxKey];
-    if (cached && (typeof cached === 'string' || cached.model === session.model)) {
-        setContextDisplay(cached.text ?? cached, cached.hint);
-    } else {
-        delete contextCache[ctxKey];
-        setContextDisplay('...');
-        fetchAgentContext(session.name);
-    }
+    const entry = _agentContextEntry(session.name, currentScope, session);
+    setContextDisplay(entry.text ?? '...', entry.hint);
+    if (!entry.text || entry.generation !== _chatLoadGeneration) fetchAgentContext(session.name);
 }
 
 function _antigravityCompactHint(ctx, session) {
@@ -8010,32 +8003,53 @@ function formatContext(ctx) {
     return `${usage} · ${T('cache')} ${ctx.cache_hit.toFixed(2)}%`;
 }
 
-async function _fetchAgentContextNow(name, scope) {
-    if (!scope) return;
+// A session poll can recover a missed reset. Compare successive list snapshots,
+// never substitute their rounded percentage for the detailed /context response.
+function _agentContextEntry(name, scope, session = currentSessions.find(s => s.name === name && s.scope === scope)) {
+    const key = `${scope}:${name}`;
+    const cached = contextCache[key];
+    if (cached && typeof cached !== 'string' && cached.sessionId === session?.id && cached.model === session?.model
+        && cached.backend_type === session?.backend_type && cached.pct === session?.context_pct
+        && cached.known === session?.context_known) return cached;
+    return contextCache[key] = {
+        sessionId: session?.id, model: session?.model, backend_type: session?.backend_type,
+        pct: session?.context_pct, known: session?.context_known, generation: _chatLoadGeneration,
+        text: typeof cached === 'string' ? cached : undefined,
+    };
+}
+
+async function _fetchAgentContextNow(name, scope, entry = _agentContextEntry(name, scope)) {
+    const key = `${scope}:${name}`;
+    const current = () => contextCache[key] === entry && entry.generation === _chatLoadGeneration;
+    if (!scope || !current()) return;
     try {
         const ctx = await api(`/api/sessions/${name}/context?scope=${encodeURIComponent(scope)}`, {pollKey: 'context'});
+        if (!current()) return;
         const text = formatContext(ctx);
-        const session = currentSessions.find(s => s.name === name && s.scope === scope);
-        const hint = _antigravityCompactHint(ctx, session);
-        contextCache[`${scope}:${name}`] = {text, hint, model: session?.model};
+        const hint = _antigravityCompactHint(ctx, entry);
+        Object.assign(entry, {text, hint});
         if (scope === currentScope && name === selectedAgent) setContextDisplay(text, hint);
     } catch (e) {
+        if (!current()) return;
         console.warn(`context ${name}: ${e.name}: ${e.message}`);
         // Прошлое значение показать честнее, чем прочерк: контекст растёт медленно, и
         // цифра минутной давности осмысленна, а «-» неотличим от «агент только что создан».
-        const known = contextCache[`${scope}:${name}`];
-        if (known && scope === currentScope && name === selectedAgent) {
-            setContextDisplay(`${known.text ?? known} ${T('(not updated)')}`, known.hint);
+        if (entry.text && scope === currentScope && name === selectedAgent) {
+            setContextDisplay(`${entry.text} ${T('(not updated)')}`, entry.hint);
         }
     }
 }
 
 function fetchAgentContext(name) {
     const scope = currentScope;
-    return _pollCoalesce(
-        `context-request:${scope}:${name}`,
-        () => _fetchAgentContextNow(name, scope),
-    );
+    let entry = _agentContextEntry(name, scope);
+    // Coalesce only within this selection and cache lifetime. A reset must
+    // supersede even a request already in flight for the same name.
+    if (entry.generation !== _chatLoadGeneration) {
+        entry = contextCache[`${scope}:${name}`] = {...entry, generation: _chatLoadGeneration};
+    }
+    if (!entry.text && name === selectedAgent) setContextDisplay('...');
+    return _pollCoalesce(entry, () => _fetchAgentContextNow(name, scope, entry));
 }
 
 // === Agent List ===
@@ -8325,8 +8339,13 @@ function _refreshContextAfterTurn(name, status) {
 }
 
 function _refreshContextAfterCompact(name, entry) {
-    if (!currentScope || entry.type !== 'status'
-        || !String(entry.content || '').startsWith('compact done (native Codex):')) return;
+    if (!currentScope || entry.type !== 'status') return;
+    const reset = entry.context_reset;
+    const hidden = entry.origin_detail?.subtype === 'hidden_autocompact'
+        || reset?.detected || reset?.kind === 'hidden_autocompact' || entry.kind === 'hidden_autocompact'
+        || /^🗜[\uFE0E\uFE0F]?\s*Antigravity\b/i.test(entry.content || '');
+    if (!hidden && !/^compact done(?: \(native Codex\))?:/i.test(entry.content || '')) return;
+    if (hidden && Number.isFinite(entry.id) && entry.id <= chatLogs[name]?.lastId) return;
     delete contextCache[`${currentScope}:${name}`];
     if (name === selectedAgent) fetchAgentContext(name);
 }
