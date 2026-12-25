@@ -14,52 +14,142 @@
         + "img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; "
         + "object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none';";
 
-    function theme() {
-        const styles = getComputedStyle(document.documentElement);
-        const names = ['--bg', '--surface', '--surface-2', '--surface-3', '--border', '--ink',
-            '--ink-strong', '--ink-body', '--ink-muted', '--accent', '--accent-alt', '--ok',
-            '--warn', '--danger', '--info', '--font-sans', '--font-mono'];
-        return Object.fromEntries(names.map(name => [name, styles.getPropertyValue(name).trim()]));
+    const THEME_TOKENS = [
+        '--bg', '--surface', '--surface-2', '--surface-3',
+        '--border', '--border-soft', '--border-strong',
+        '--ink', '--ink-strong', '--ink-body', '--ink-soft', '--ink-faint', '--ink-muted', '--ink-dim',
+        '--accent', '--accent-strong', '--accent-ink', '--accent-mute', '--accent-alt', '--accent-soft',
+        '--ok', '--warn', '--danger', '--danger-ink', '--info',
+        '--font-sans', '--font-mono',
+        '--r-sm', '--r-md', '--r-lg', '--r-pill',
+    ];
+
+    const NAMED_LUMINANCE = {
+        white: 1, snow: 0.99, ivory: 0.99, ghostwhite: 0.97, whitesmoke: 0.96,
+        aliceblue: 0.96, beige: 0.94, linen: 0.96, seashell: 0.97, oldlace: 0.97,
+        floralwhite: 0.99, honeydew: 0.97, mintcream: 0.99, azure: 0.98,
+        lightgray: 0.83, lightgrey: 0.83, silver: 0.75, gainsboro: 0.86,
+        black: 0, midnightblue: 0.14, navy: 0.04, darkslategray: 0.27, darkslategrey: 0.27,
+        dimgray: 0.41, dimgrey: 0.41,
+    };
+
+    function parseColorLuminance(raw) {
+        if (typeof raw !== 'string') return null;
+        const value = raw.trim().toLowerCase();
+        if (!value) return null;
+        if (Object.prototype.hasOwnProperty.call(NAMED_LUMINANCE, value)) {
+            return NAMED_LUMINANCE[value];
+        }
+        const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(value);
+        if (hex) {
+            const digits = hex[1];
+            const pair = digits.length <= 4
+                ? i => parseInt(digits[i] + digits[i], 16)
+                : i => parseInt(digits.slice(i * 2, i * 2 + 2), 16);
+            return (0.2126 * pair(0) + 0.7152 * pair(1) + 0.0722 * pair(2)) / 255;
+        }
+        const rgb = /^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*[0-9.]+%?)?\s*\)$/.exec(value);
+        if (rgb) {
+            const channel = part => part.endsWith('%') ? parseFloat(part) * 2.55 : parseFloat(part);
+            const r = channel(rgb[1]), g = channel(rgb[2]), b = channel(rgb[3]);
+            if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+                return Math.max(0, Math.min(1, (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255));
+            }
+        }
+        const hsl = /^hsla?\(\s*[-0-9.a-z]+\s*[,\s]\s*[0-9.]+%\s*[,\s]\s*([0-9.]+)%(?:\s*[,/]\s*[0-9.]+%?)?\s*\)$/.exec(value);
+        if (hsl) {
+            const lightness = parseFloat(hsl[1]);
+            if (Number.isFinite(lightness)) return Math.max(0, Math.min(1, lightness / 100));
+        }
+        return null;
+    }
+
+    function resolveColorScheme(tokens, styles) {
+        const declared = (styles?.colorScheme || '').trim().toLowerCase();
+        if (declared === 'dark' || declared === 'only dark') return 'dark';
+        if (declared === 'light' || declared === 'only light') return 'light';
+        const bgLum = parseColorLuminance(tokens['--surface']) ?? parseColorLuminance(tokens['--bg']);
+        if (bgLum !== null) return bgLum < 0.5 ? 'dark' : 'light';
+        const inkLum = parseColorLuminance(tokens['--ink']);
+        if (inkLum !== null) return inkLum >= 0.5 ? 'dark' : 'light';
+        return 'dark';
+    }
+
+    function safeCssValue(value) {
+        if (typeof value !== 'string') return '';
+        const trimmed = value.trim();
+        if (!trimmed || /[{};<>\\\x00-\x1f\x7f]|\/\*|\*\//.test(trimmed)) return '';
+        return trimmed;
+    }
+
+    function rootThemeCss(tokens, colorScheme) {
+        const scheme = colorScheme === 'light' ? 'light' : 'dark';
+        const parts = [`color-scheme:${scheme}`, 'color:var(--ink)', 'background:var(--surface)'];
+        for (const name of THEME_TOKENS) {
+            const value = safeCssValue(tokens[name]);
+            if (value) parts.push(`${name}:${value}`);
+        }
+        return `:root{${parts.join(';')}}`;
+    }
+
+    function theme(styles = getComputedStyle(document.documentElement)) {
+        return Object.fromEntries(THEME_TOKENS.map(name => [name, styles.getPropertyValue(name).trim()]));
     }
 
     // Serialized into the first script in the opaque frame. Bind native methods
     // now, before either library or widget code shares this realm.
-    function bootstrap(token, hostOrigin, tokens) {
+    function bootstrap(token, hostOrigin, tokens, colorScheme) {
         'use strict';
         const host = window.parent;
         const post = host.postMessage.bind(host);
         const RO = window.ResizeObserver;
+        const docEl = document.documentElement;
         const select = document.querySelector.bind(document);
         const rect = Function.call.bind(Element.prototype.getBoundingClientRect);
         const scroll = Function.call.bind(Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight').get);
+        const hasOwn = Function.call.bind(Object.prototype.hasOwnProperty);
         const max = Math.max;
-        const style = document.documentElement.style;
+        const style = docEl.style;
         const set = style.setProperty.bind(style);
         const keys = Object.keys(tokens);
         document.currentScript.remove();
 
-        function apply(values) {
-            for (let i = 0; i < keys.length; i++) set(keys[i], values[keys[i]]);
+        function apply(values, scheme) {
+            if (scheme === 'dark' || scheme === 'light') set('color-scheme', scheme);
+            if (!values || typeof values !== 'object') return;
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                if (hasOwn(values, key) && typeof values[key] === 'string') set(key, values[key]);
+            }
         }
-        apply(tokens);
+        apply(tokens, colorScheme);
         window.addEventListener('message', event => {
             if (event.source === host && event.origin === hostOrigin && event.data?.type === 'orch:theme') {
-                apply(event.data.tokens);
+                apply(event.data.tokens, event.data.colorScheme);
             }
         });
 
         function measure(interaction) {
             const body = select('body');
             if (!body) return;
-            const height = max(rect(body).height, scroll(body));
+            const height = max(rect(body).height, scroll(body), rect(docEl).height);
             post({type: 'orch:resize', token, height, interaction}, hostOrigin);
         }
         const observer = new RO(() => measure(false));
         const observe = observer.observe.bind(observer);
-        document.addEventListener('DOMContentLoaded', () => {
+        function ready() {
             const body = select('body');
-            if (body) observe(body);
-        }, {once: true, capture: true});
+            if (!body) return;
+            observe(body);
+            if (docEl !== body) observe(docEl);
+            measure(false);
+        }
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', ready, {once: true, capture: true});
+        } else {
+            ready();
+        }
+        window.addEventListener('load', () => measure(false), {once: true});
         const input = event => {
             if (event.isTrusted) measure(true);
         };
@@ -88,13 +178,18 @@
     }
 
     function frameDocument(source, token, vendor) {
-        const args = JSON.stringify([token, location.origin, theme()]).replace(/</g, '\\u003c');
+        const styles = getComputedStyle(document.documentElement);
+        const tokens = theme(styles);
+        const colorScheme = resolveColorScheme(tokens, styles);
+        const args = JSON.stringify([token, location.origin, tokens, colorScheme]).replace(/</g, '\\u003c');
         return '<!doctype html><html><head>'
             + `<meta http-equiv="Content-Security-Policy" content="${policy}">`
             + `<script>(${bootstrap})(...${args})<\/script>`
-            + '<style>body{display:flow-root;margin:0;background:var(--surface);color:var(--ink);'
+            + '<style>'
+            + rootThemeCss(tokens, colorScheme)
+            + 'body{display:flow-root;margin:0;background:var(--surface);color:var(--ink);'
             + 'font:14px/1.5 var(--font-sans,system-ui);accent-color:var(--accent)}'
-            + 'input,button,select,textarea{font:inherit}</style>'
+            + 'input,button,select,textarea{font:inherit;color:inherit}</style>'
             + (vendor ? `<script>${vendor}\n<\/script>` : '')
             + '</head><body>' + source + '</body></html>';
     }
@@ -146,9 +241,11 @@
     });
 
     window.addEventListener('orchestra:theme-change', () => {
-        const tokens = theme();
+        const styles = getComputedStyle(document.documentElement);
+        const tokens = theme(styles);
+        const colorScheme = resolveColorScheme(tokens, styles);
         for (const state of running) {
-            state.frame?.contentWindow?.postMessage({type: 'orch:theme', tokens}, '*');
+            state.frame?.contentWindow?.postMessage({type: 'orch:theme', tokens, colorScheme}, '*');
         }
     });
 

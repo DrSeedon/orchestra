@@ -65,7 +65,7 @@
     color: var(--accent-ink);
     background: var(--accent-soft);
 }
-.viz-card button[data-action="fullscreen"] { font-size: 19px; line-height: 1; }
+.viz-chart button[data-action="fullscreen"] { font-size: 19px; line-height: 1; }
 .viz-card :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .viz-stage { position: relative; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .viz-plot, .viz-widget-frame { display: block; width: 100%; height: 100%; border: 0; }

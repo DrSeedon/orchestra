@@ -11,6 +11,8 @@
   a 10-minute upload timeout, streams uploads to disk up to 200 MB with raised
   media/transcription timeouts, and splits long or large native audio into
   sequential `.ogg` parts automatically.
+- **Fixed** Interactive dashboard widgets in dark themes now inherit light root text color, `color-scheme`, and full design-system tokens declaratively and on live theme switches, measure full document height reliably without clipping, and render the widget Fullscreen header button at standard toolbar text size while keeping the larger glyph size scoped to chart cards.
+
 - **Added** Worker Templates (`.orchestra/worker-templates/<id>.md` and optional
   private overlay tiers) with closed-schema frontmatter validation, secret and
   public-boundary checks, caller- and child-gated `GET /api/worker-templates/{id}`,
