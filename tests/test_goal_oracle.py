@@ -324,3 +324,275 @@ def test_non_pytest_signature_uses_normalized_redacted_diagnostic(create, monkey
     assert sig != failure("<cwd>/source: unexpected return")
     assert failure("  [redacted]\n") is None
     assert failure("") is None
+
+
+def _make_contract(repo: Path, base_sha: str, manifest_paths: list[str], command: str) -> dict:
+    from app.goal_writer import resolve_inputs
+
+    inputs = resolve_inputs(repo=str(repo), base_sha=base_sha, command=command, manifest_paths=manifest_paths)
+    return dict(
+        version=2, base_sha=base_sha, env="default", required=True,
+        manifest_paths=manifest_paths, criterion="check", command=command,
+        **inputs,
+    )
+
+
+def _init_repo(tmp_path: Path, monkeypatch, *, branch: str = "worker") -> Path:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", branch)
+    return repo
+
+
+def test_sparse_exclusion_allows_oversized_excluded_history(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, monkeypatch, branch="task-V-42/worker")
+    (repo / "tests").mkdir()
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "feature.py").write_text("value = 1\n")
+    (repo / "artifacts/V-1").mkdir(parents=True)
+    (repo / "artifacts/V-1/big.bin").write_bytes(b"A" * (48 * 1024))
+    (repo / ".orchestra/tasks/V-2").mkdir(parents=True)
+    (repo / ".orchestra/tasks/V-2/archive.bin").write_bytes(b"B" * (48 * 1024))
+    base = commit(repo)
+
+    (repo / "feature.py").write_text("value = 2\n")
+    (repo / TEST).write_text(
+        "from feature import value\n"
+        "from pathlib import Path\n\n"
+        "def test_feature():\n"
+        "    assert not Path('artifacts/V-1/big.bin').exists()\n"
+        "    assert not Path('.orchestra/tasks/V-2/archive.bin').exists()\n"
+        "    assert value == 2\n"
+    )
+    head = commit(repo)
+    contract = _make_contract(repo, base, [TEST], f".venv/bin/pytest -q {TEST}")
+
+    monkeypatch.setattr(oracle, "_MAX_TREE_BYTES", 64 * 1024)
+    result = oracle.evaluate_candidate(acceptance=contract, worktree_path=str(repo), worker_head=head)
+    assert result["status"] == "passed"
+    assert result["evidence"] == "red_green"
+    assert result["candidate_status"] == "passed"
+    assert result["base_status"] == "failed"
+
+    # Without sparse exclusion, the same oversized repo must still fail closed.
+    monkeypatch.setattr(oracle, "_sparse_rule", lambda _repo: None)
+    rejected = oracle.evaluate_candidate(acceptance=contract, worktree_path=str(repo), worker_head=head)
+    assert rejected["status"] == "inconclusive"
+    assert rejected["reason"] == "snapshot_failed"
+
+
+def test_sparse_keeps_pinned_changed_own_and_included_paths(tmp_path, monkeypatch):
+    from app.sparse_worktree import Rule
+
+    repo = _init_repo(tmp_path, monkeypatch, branch="task-V-777/worker")
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "artifacts/V-1").mkdir(parents=True)
+    (repo / "artifacts/V-1/huge.bin").write_bytes(b"X" * (80 * 1024))
+    # Own task directories (both exact and glob suffix)
+    (repo / ".orchestra/tasks/V-777").mkdir(parents=True)
+    (repo / ".orchestra/tasks/V-777/spec.txt").write_text("own-task\n")
+    (repo / "artifacts/V-777-extra").mkdir(parents=True)
+    (repo / "artifacts/V-777-extra/meta.txt").write_text("own-glob\n")
+    # Explicitly included directory under excluded prefix
+    (repo / "artifacts/shared").mkdir(parents=True)
+    (repo / "artifacts/shared/lib.txt").write_text("shared-lib\n")
+    # Changed path under another task's excluded prefix
+    (repo / ".orchestra/tasks/V-50").mkdir(parents=True)
+    (repo / ".orchestra/tasks/V-50/data.txt").write_text("old\n")
+    # Pinned test under an excluded prefix
+    (repo / "artifacts/pinned").mkdir(parents=True)
+    pinned_test = "artifacts/pinned/test_sparse_keep.py"
+    (repo / pinned_test).write_text(
+        "from pathlib import Path\n\n"
+        "def test_sparse_keep():\n"
+        "    assert not Path('artifacts/V-1/huge.bin').exists()\n"
+        "    assert Path('.orchestra/tasks/V-777/spec.txt').read_text().strip() == 'own-task'\n"
+        "    assert Path('artifacts/V-777-extra/meta.txt').read_text().strip() == 'own-glob'\n"
+        "    assert Path('artifacts/shared/lib.txt').read_text().strip() == 'shared-lib'\n"
+        "    assert Path('.orchestra/tasks/V-50/data.txt').read_text().strip() == 'new'\n"
+    )
+    base = commit(repo)
+
+    (repo / ".orchestra/tasks/V-50/data.txt").write_text("new\n")
+    head = commit(repo)
+    contract = _make_contract(repo, base, [pinned_test], f".venv/bin/pytest -q {pinned_test}")
+
+    rule = Rule(
+        exclude=["artifacts/", ".orchestra/tasks/"],
+        include=["artifacts/shared/"],
+        own=[".orchestra/tasks/{id}", "artifacts/{id}-*"],
+    )
+    monkeypatch.setattr(oracle, "_sparse_rule", lambda _repo: rule)
+    monkeypatch.setattr(oracle, "_MAX_TREE_BYTES", 64 * 1024)
+
+    result = oracle.evaluate_candidate(acceptance=contract, worktree_path=str(repo), worker_head=head)
+    assert result["status"] == "passed"
+    assert result["evidence"] == "red_green"
+    assert result["provenance"] == "pinned"
+
+
+def test_relative_parent_file_and_sparse_target_symlinks(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, monkeypatch, branch="task-V-88/worker")
+    (repo / "tests").mkdir()
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "subdir").mkdir()
+    (repo / "subdir/helper.py").write_text("VALUE = 1\n")
+    (repo / ".orchestra/tasks/V-725/runtime").mkdir(parents=True)
+    (repo / ".orchestra/tasks/V-725/runtime/helper.py").write_text("TAG = 'from-excluded'\n")
+    (repo / ".orchestra/tasks/V-725/runtime/huge.bin").write_bytes(b"Z" * (80 * 1024))
+    (repo / "tools").mkdir()
+    (repo / "tools/helper.py").symlink_to("../subdir/helper.py")
+    (repo / "tools/sparse_helper.py").symlink_to("../.orchestra/tasks/V-725/runtime/helper.py")
+    base = commit(repo)
+
+    (repo / "subdir/helper.py").write_text("VALUE = 2\n")
+    (repo / TEST).write_text(
+        "from pathlib import Path\n"
+        "import importlib.util\n\n"
+        "def _load(path):\n"
+        "    spec = importlib.util.spec_from_file_location('mod', path)\n"
+        "    mod = importlib.util.module_from_spec(spec)\n"
+        "    spec.loader.exec_module(mod)\n"
+        "    return mod\n\n"
+        "def test_feature():\n"
+        "    assert Path('tools/helper.py').is_symlink()\n"
+        "    assert Path('tools/sparse_helper.py').is_symlink()\n"
+        "    assert not Path('.orchestra/tasks/V-725/runtime/huge.bin').exists()\n"
+        "    assert _load('tools/sparse_helper.py').TAG == 'from-excluded'\n"
+        "    assert _load('tools/helper.py').VALUE == 2\n"
+    )
+    head = commit(repo)
+    contract = _make_contract(repo, base, [TEST], f".venv/bin/pytest -q {TEST}")
+
+    monkeypatch.setattr(oracle, "_MAX_TREE_BYTES", 64 * 1024)
+    result = oracle.evaluate_candidate(acceptance=contract, worktree_path=str(repo), worker_head=head)
+    assert result["status"] == "passed"
+    assert result["evidence"] == "red_green"
+
+
+def test_sparse_symlink_target_still_enforces_max_tree_bytes(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, monkeypatch, branch="task-V-89/worker")
+    (repo / "tests").mkdir()
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / ".orchestra/tasks/V-725/runtime").mkdir(parents=True)
+    (repo / ".orchestra/tasks/V-725/runtime/huge.bin").write_bytes(b"Z" * (80 * 1024))
+    (repo / "tools").mkdir()
+    (repo / "tools/big_link.bin").symlink_to("../.orchestra/tasks/V-725/runtime/huge.bin")
+    base = commit(repo)
+
+    (repo / TEST).write_text("def test_feature(): assert True\n")
+    head = commit(repo)
+    contract = _make_contract(repo, base, [TEST], f".venv/bin/pytest -q {TEST}")
+
+    monkeypatch.setattr(oracle, "_MAX_TREE_BYTES", 64 * 1024)
+    monkeypatch.setattr(oracle.runner, "run_command", lambda *a, **k: pytest.fail("ran"))
+    result = oracle.evaluate_candidate(acceptance=contract, worktree_path=str(repo), worker_head=head)
+    assert result["status"] == "inconclusive"
+    assert result["reason"] == "snapshot_failed"
+
+
+def test_relative_parent_directory_symlink_is_exported(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path, monkeypatch)
+    (repo / "tests").mkdir()
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / ".claude/skills/my-skill").mkdir(parents=True)
+    (repo / ".claude/skills/my-skill/SKILL.md").write_text("v1\n")
+    (repo / ".codex/skills").mkdir(parents=True)
+    (repo / ".codex/skills/my-skill").symlink_to("../../.claude/skills/my-skill")
+    base = commit(repo)
+
+    (repo / ".claude/skills/my-skill/SKILL.md").write_text("v2\n")
+    (repo / TEST).write_text(
+        "from pathlib import Path\n\n"
+        "def test_feature():\n"
+        "    link = Path('.codex/skills/my-skill')\n"
+        "    assert link.is_symlink() and link.is_dir()\n"
+        "    assert (link / 'SKILL.md').read_text().strip() == 'v2'\n"
+    )
+    head = commit(repo)
+    contract = _make_contract(repo, base, [TEST], f".venv/bin/pytest -q {TEST}")
+
+    result = oracle.evaluate_candidate(acceptance=contract, worktree_path=str(repo), worker_head=head)
+    assert result["status"] == "passed"
+    assert result["evidence"] == "red_green"
+
+
+@pytest.mark.parametrize(("link_path", "target"), [
+    ("a/escape", "../../etc/passwd"),
+    ("a/mid_escape", "../../candidate/feature.py"),
+    ("abs_link", "/etc/passwd"),
+    ("a/git_link", "../.git/config"),
+    ("a/venv_link", "../.venv/bin/python"),
+    ("a/root_link", ".."),
+    ("a/dangling", "../does_not_exist.py"),
+    ("a/trailing_file", "../feature.py/"),
+])
+def test_unsafe_symlinks_fail_closed(create, monkeypatch, link_path, target):
+    request = create()
+    repo = Path(request["worktree_path"])
+    full = repo / link_path
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.symlink_to(target)
+    request["worker_head"] = commit(repo)
+    monkeypatch.setattr(oracle.runner, "run_command", lambda *a, **k: pytest.fail("ran"))
+    result = oracle.evaluate_candidate(**request)
+    assert result["status"] == "inconclusive"
+    assert result["reason"] == "snapshot_failed"
+
+
+def test_symlink_to_symlink_and_chain_escape_fail_closed(create, monkeypatch):
+    # Direct symlink-to-symlink must fail closed.
+    request = create()
+    repo = Path(request["worktree_path"])
+    (repo / "a").mkdir()
+    (repo / "b").mkdir()
+    (repo / "a/link1").symlink_to("../feature.py")
+    (repo / "b/link2").symlink_to("../a/link1")
+    request["worker_head"] = commit(repo)
+    monkeypatch.setattr(oracle.runner, "run_command", lambda *a, **k: pytest.fail("ran"))
+    result = oracle.evaluate_candidate(**request)
+    assert result["status"] == "inconclusive"
+    assert result["reason"] == "snapshot_failed"
+
+
+def test_symlink_chain_traversal_escape_fails_closed(tmp_path, monkeypatch):
+    # Lexical normpath of a/b/c/escape -> dirlink/../../../etc/passwd would land on tracked
+    # a/etc/passwd, while OS resolution follows a/b/c/dirlink -> x and escapes the export root.
+    repo = _init_repo(tmp_path, monkeypatch)
+    (repo / "tests").mkdir()
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "x").mkdir()
+    (repo / "x/dummy.txt").write_text("ok\n")
+    (repo / "a/etc").mkdir(parents=True)
+    (repo / "a/etc/passwd").write_text("decoy\n")
+    (repo / "a/b/c").mkdir(parents=True)
+    (repo / "a/b/c/dirlink").symlink_to("../../../x")
+    base = commit(repo)
+
+    (repo / "a/b/c/escape").symlink_to("dirlink/../../../etc/passwd")
+    (repo / TEST).write_text("def test_feature(): assert True\n")
+    head = commit(repo)
+    contract = _make_contract(repo, base, [TEST], f".venv/bin/pytest -q {TEST}")
+
+    monkeypatch.setattr(oracle.runner, "run_command", lambda *a, **k: pytest.fail("ran"))
+    result = oracle.evaluate_candidate(acceptance=contract, worktree_path=str(repo), worker_head=head)
+    assert result["status"] == "inconclusive"
+    assert result["reason"] == "snapshot_failed"
+
+    # Also verify _export enforces the same invariant directly.
+    tree = {
+        "x/dummy.txt": ("100644", git(repo, "rev-parse", f"{head}:x/dummy.txt")),
+        "a/etc/passwd": ("100644", git(repo, "rev-parse", f"{head}:a/etc/passwd")),
+        "a/b/c/dirlink": ("120000", git(repo, "rev-parse", f"{head}:a/b/c/dirlink")),
+        "a/b/c/escape": ("120000", git(repo, "rev-parse", f"{head}:a/b/c/escape")),
+    }
+    dest = tmp_path / "direct-export"
+    dest.mkdir()
+    with pytest.raises(oracle._Refusal, match="snapshot_failed"):
+        oracle._export(str(repo), tree, dest)

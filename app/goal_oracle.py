@@ -7,24 +7,35 @@ Fresh Git snapshots isolate inputs. They are not a sandbox for hostile programs.
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
+import fnmatch
 import hashlib
 import math
 import os
+import posixpath
 import re
 import shlex
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Iterable
 
 from app import acceptance as runner
 from app import goal_pytest
 from app import goal_writer
+from app import pipeline
+from app import sparse_worktree
 
 _OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _REGULAR = {"100644", "100755"}
 # Each export temporarily stores both the batch and the extracted files.
 _MAX_TREE_BYTES = 512 * 1024 * 1024
+_MAX_SYMLINK_BYTES = 4096
 _Tree = dict[str, tuple[str, str]]  # repo-relative path -> (mode, object ID)
+_GIT_ENV = {
+    "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
+}
 
 
 class _Refusal(Exception):
@@ -36,16 +47,174 @@ def _oid(value: object) -> str:
 
 
 def _git(repo: str, *args: str, data: bytes = b"", stdout=subprocess.PIPE) -> bytes:
-    env = {
-        "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
-    }
     proc = subprocess.run(
         ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *args],
-        cwd=repo, env=env, timeout=30, check=True, stderr=subprocess.DEVNULL,
+        cwd=repo, env=_GIT_ENV, timeout=30, check=True, stderr=subprocess.DEVNULL,
         stdout=stdout, input=data,
     )
     return proc.stdout or b""
+
+
+def _git_probe(cmd: list[str], *, cwd: str, **_kwargs) -> subprocess.CompletedProcess[str]:
+    if not cmd or cmd[0] != "git":
+        raise _Refusal("snapshot_failed")
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *cmd[1:]],
+        cwd=cwd, env=_GIT_ENV, timeout=30, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+    )
+
+
+def _repo_root(repo: str) -> Path:
+    try:
+        common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode("utf-8").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return Path(repo).resolve()
+    git_dir = Path(common)
+    return git_dir.parent if git_dir.name == ".git" else Path(repo).resolve()
+
+
+def _branch_name(repo: str) -> str:
+    try:
+        return _git(repo, "symbolic-ref", "--quiet", "--short", "HEAD").decode("utf-8").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return ""
+
+
+def _sparse_rule(repo: str) -> sparse_worktree.Rule | None:
+    try:
+        cfg = pipeline.load_pipeline(pipeline.DEFAULT_PIPELINE)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    return sparse_worktree.resolve_rule(cfg.defaults.worktree.sparse, _repo_root(repo))
+
+
+def _dir_pattern_parts(patterns: Iterable[str]) -> tuple[tuple[str, ...], ...]:
+    out: list[tuple[str, ...]] = []
+    for raw in patterns:
+        stripped = raw.strip("/")
+        if stripped:
+            out.append(tuple(stripped.split("/")))
+    return tuple(out)
+
+
+def _parts_match_dir(parts: list[str], pat: tuple[str, ...]) -> bool:
+    return len(parts) > len(pat) and all(
+        fnmatch.fnmatchcase(seg, pattern) for seg, pattern in zip(parts, pat)
+    )
+
+
+@dataclass(frozen=True)
+class _SparseFilter:
+    exclude: tuple[tuple[str, ...], ...] = ()
+    keep_dirs: tuple[tuple[str, ...], ...] = ()
+    keep_paths: frozenset[str] = frozenset()
+
+    def is_excluded(self, parts: list[str], name: str) -> bool:
+        if not self.exclude or name in self.keep_paths:
+            return False
+        if not any(_parts_match_dir(parts, pat) for pat in self.exclude):
+            return False
+        return not any(_parts_match_dir(parts, pat) for pat in self.keep_dirs)
+
+
+def _sparse_filter(
+    repo: str, *, refs: Iterable[str] = (), keep_paths: Iterable[str] = (),
+) -> _SparseFilter:
+    rule = _sparse_rule(repo)
+    if rule is None:
+        return _SparseFilter()
+    keep_dirs: list[str] = list(rule.include)
+    task_id = sparse_worktree.task_id_from_branch(_branch_name(repo))
+    if task_id:
+        keep_dirs.extend(sparse_worktree.own_patterns(rule, task_id))
+    if rule.reference_scan:
+        seen_refs: set[str] = set()
+        repo_path = Path(repo)
+        for ref in refs:
+            if ref and ref not in seen_refs:
+                seen_refs.add(ref)
+                keep_dirs.extend(sparse_worktree.referenced_dirs(rule, _git_probe, repo_path, ref))
+    return _SparseFilter(
+        exclude=_dir_pattern_parts(rule.exclude),
+        keep_dirs=_dir_pattern_parts(keep_dirs),
+        keep_paths=frozenset(keep_paths),
+    )
+
+
+def _changed_paths(repo: str, base: str, head: str) -> set[str]:
+    raw = _git(
+        repo, "diff-tree", "-r", "--name-only", "--no-commit-id", "--no-renames",
+        "-z", base, head, "--",
+    )
+    return {entry.decode("utf-8") for entry in raw.split(b"\0") if entry}
+
+
+def _tracked_dirs(tree: _Tree) -> set[str]:
+    dirs: set[str] = set()
+    for name in tree:
+        parent = posixpath.dirname(name)
+        while parent and parent not in dirs:
+            dirs.add(parent)
+            parent = posixpath.dirname(parent)
+    return dirs
+
+
+def _resolve_symlink_target(name: str, target: str, symlink_names: set[str]) -> str:
+    if (not target or len(target.encode("utf-8")) > _MAX_SYMLINK_BYTES or "\x00" in target
+            or target.startswith("/") or posixpath.isabs(target)):
+        raise _Refusal("snapshot_failed")
+    parent = posixpath.dirname(name)
+    cur = parent.split("/") if parent else []
+    for idx in range(1, len(cur) + 1):
+        if "/".join(cur[:idx]) in symlink_names:
+            raise _Refusal("snapshot_failed")
+    for seg in target.split("/"):
+        if seg in {"", "."}:
+            continue
+        if seg == "..":
+            if not cur:
+                raise _Refusal("snapshot_failed")
+            cur.pop()
+            continue
+        if seg == ".git":
+            raise _Refusal("snapshot_failed")
+        cur.append(seg)
+        if cur[0] == ".venv" or "/".join(cur) in symlink_names:
+            raise _Refusal("snapshot_failed")
+    if not cur:
+        raise _Refusal("snapshot_failed")
+    norm = "/".join(cur)
+    if norm in {".", ".."} or norm.startswith("../"):
+        raise _Refusal("snapshot_failed")
+    return norm
+
+
+def _read_symlink_targets(repo: str, symlinks: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    with tempfile.TemporaryFile() as batch:
+        ids = "".join(oid + "\n" for _, oid in symlinks).encode("ascii")
+        _git(repo, "cat-file", "--batch", data=ids, stdout=batch)
+        batch.seek(0)
+        for name, oid in symlinks:
+            header = batch.readline(128).split()
+            if len(header) != 3:
+                raise _Refusal("snapshot_failed")
+            obj, kind, size_b = header
+            if obj != oid.encode("ascii") or kind != b"blob":
+                raise _Refusal("snapshot_failed")
+            size = int(size_b)
+            if size == 0 or size > _MAX_SYMLINK_BYTES:
+                raise _Refusal("snapshot_failed")
+            raw = batch.read(size)
+            if len(raw) != size or batch.read(1) != b"\n":
+                raise _Refusal("snapshot_failed")
+            try:
+                target = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _Refusal("snapshot_failed") from exc
+            out.append((name, target))
+    return out
 
 
 def _check_head(repo: str, head: str) -> None:
@@ -58,8 +227,14 @@ def _check_head(repo: str, head: str) -> None:
         raise _Refusal("dirty_worktree")
 
 
-def _tree(repo: str, sha: str) -> _Tree:
-    tree = {}
+def _tree(repo: str, sha: str, *, sparse_filter: _SparseFilter | None = None) -> _Tree:
+    if sparse_filter is None:
+        sparse_filter = _sparse_filter(repo, refs=(sha,))
+    tree: _Tree = {}
+    excluded_regular: dict[str, tuple[str, str, int]] = {}
+    excluded_symlinks: set[str] = set()
+    kept_symlinks: list[tuple[str, str]] = []
+    seen: set[str] = set()
     remaining = _MAX_TREE_BYTES
     # Use raw blobs. Archive attributes may omit or substitute committed inputs,
     # and checking out an index can execute filters or populate external links.
@@ -67,23 +242,55 @@ def _tree(repo: str, sha: str) -> _Tree:
         if not entry:
             continue
         meta, raw = entry.split(b"\t", 1)
-        mode, kind, oid, size = meta.decode("ascii").split()
+        mode, kind, oid, size_text = meta.decode("ascii").split()
         name = raw.decode("utf-8")
         parts = name.split("/")
-        if (kind != "blob" or mode not in _REGULAR | {"120000"} or not _oid(oid)
-                or any(p in {"", ".", "..", ".git"} for p in parts)
-                or parts[0] == ".venv" or name in tree):
+        if (any(p in {"", ".", "..", ".git"} for p in parts)
+                or parts[0] == ".venv" or name in seen):
             raise _Refusal("snapshot_failed")
-        remaining -= int(size)
+        seen.add(name)
+        if sparse_filter.is_excluded(parts, name):
+            if kind == "blob" and mode in _REGULAR and _oid(oid):
+                excluded_regular[name] = (mode, oid, int(size_text))
+            elif kind == "blob" and mode == "120000" and _oid(oid):
+                excluded_symlinks.add(name)
+            continue
+        if kind != "blob" or mode not in _REGULAR | {"120000"} or not _oid(oid):
+            raise _Refusal("snapshot_failed")
+        remaining -= int(size_text)
         if remaining < 0:
             raise _Refusal("snapshot_failed")
         tree[name] = (mode, oid)
+        if mode == "120000":
+            kept_symlinks.append((name, oid))
+
+    if kept_symlinks:
+        all_symlinks = {name for name, _ in kept_symlinks} | excluded_symlinks
+        targets = _read_symlink_targets(repo, kept_symlinks)
+        resolved: list[tuple[str, str, str]] = []
+        for name, target in targets:
+            norm = _resolve_symlink_target(name, target, all_symlinks)
+            resolved.append((name, target, norm))
+            if not target.endswith("/") and norm not in tree and norm in excluded_regular:
+                t_mode, t_oid, t_size = excluded_regular.pop(norm)
+                remaining -= t_size
+                if remaining < 0:
+                    raise _Refusal("snapshot_failed")
+                tree[norm] = (t_mode, t_oid)
+        tracked_dirs = _tracked_dirs(tree)
+        for _name, target, norm in resolved:
+            is_reg = tree.get(norm, ("",))[0] in _REGULAR
+            is_dir = norm in tracked_dirs
+            if (target.endswith("/") and not is_dir) or not (is_reg or is_dir):
+                raise _Refusal("snapshot_failed")
     return tree
 
 
 def _export(repo: str, tree: _Tree, dest: Path) -> None:
     # Batch over immutable object IDs without holding repository contents in RAM.
     links = {}
+    symlink_names = {name for name, (mode, _) in tree.items() if mode == "120000"}
+    tracked_dirs = _tracked_dirs(tree)
     with tempfile.TemporaryFile() as batch:
         ids = "".join(oid + "\n" for _, oid in tree.values()).encode()
         _git(repo, "cat-file", "--batch", data=ids, stdout=batch)
@@ -96,13 +303,20 @@ def _export(repo: str, tree: _Tree, dest: Path) -> None:
             path = dest / name
             path.parent.mkdir(parents=True, exist_ok=True)
             if mode == "120000":
-                if remaining > 4096:
+                if remaining == 0 or remaining > _MAX_SYMLINK_BYTES:
                     raise _Refusal("snapshot_failed")
-                target = batch.read(remaining).decode()
-                # Create links last, only to regular files inside this export.
-                relative = path.parent / target
-                if (Path(target).is_absolute() or ".." in Path(target).parts
-                        or tree.get(str(relative.relative_to(dest)), ("",))[0] not in _REGULAR):
+                raw_target = batch.read(remaining)
+                if len(raw_target) != remaining:
+                    raise _Refusal("snapshot_failed")
+                try:
+                    target = raw_target.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise _Refusal("snapshot_failed") from exc
+                # Create links last, only to regular files or tracked dirs inside this export.
+                norm = _resolve_symlink_target(name, target, symlink_names)
+                is_reg = tree.get(norm, ("",))[0] in _REGULAR
+                is_dir = norm in tracked_dirs
+                if (target.endswith("/") and not is_dir) or not (is_reg or is_dir):
                     raise _Refusal("snapshot_failed")
                 links[path] = target
             else:
@@ -169,13 +383,24 @@ def _snapshots(repo: str, head: str, contract: dict) -> tuple[_Tree, _Tree, goal
     except (ValueError, KeyError, TypeError) as exc:
         raise _Refusal("invalid_contract") from exc
 
-    old, candidate = _tree(repo, base), _tree(repo, head)
     try:
         selection = goal_writer.selection(repo, head, contract)
     except ValueError as exc:
         if str(exc) in {"oracle_input_mutated", "missing_candidate_test"}:
             raise _Refusal(str(exc)) from exc
         raise _Refusal("invalid_contract") from exc
+
+    keep_paths = (
+        set(pins)
+        | set(absent)
+        | selection.targets
+        | selection.added
+        | selection.modified
+        | _changed_paths(repo, base, head)
+    )
+    sparse_filter = _sparse_filter(repo, refs=(base, head), keep_paths=keep_paths)
+    old = _tree(repo, base, sparse_filter=sparse_filter)
+    candidate = _tree(repo, head, sparse_filter=sparse_filter)
     for name, blob in pins.items():
         if name not in old or old[name][0] not in _REGULAR or old[name][1] != blob:
             raise _Refusal("invalid_contract")

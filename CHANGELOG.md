@@ -11,6 +11,7 @@
   public-boundary checks, caller- and child-gated `GET /api/worker-templates/{id}`,
   `spawn_worker(template=...)` rendering with drift detection on cut-off retries,
   and compact `<worker-templates-index>` delta prompt refreshes for spawning roles.
+- **Fixed** Task verification snapshots now apply trusted sparse-worktree exclusions while always materializing pinned, changed, task-owned, and symlink-referenced files within the 512 MiB cap, and allow validated in-repo relative `..` file and directory symlinks without permitting root escapes, `.git`/`.venv` targets, or symlink-chain escapes.
 
 - **Added** Dashboard chat now renders isolated interactive widgets from `widget`
   and `html-widget` fences with a bounded lifecycle and optional local ECharts,
