@@ -936,8 +936,10 @@ class AcpProfile:
                 if self.relay_spec is not None and isinstance(exc, AcpRelayOAuthError):
                     self._note_relay_failure()
                 await self.close(reason)
-                if isinstance(exc, (AcpRelayOAuthError, AcpShutdown, asyncio.CancelledError)):
+                if isinstance(exc, (AcpRelayOAuthError, AcpShutdown)):
                     raise
+                if self._shutdown:
+                    raise self._transport_error() from None
                 raise AcpError(reason) from None
 
     async def _write(self, message, *, before_write=None, on_written=None, on_started=None):

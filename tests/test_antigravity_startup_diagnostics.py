@@ -103,6 +103,21 @@ async def test_cancellation_keeps_existing_cleanup_and_wrapper(home, caplog):
     profile = acp.AcpProfile(home)
     with pytest.raises(acp.AcpError) as caught:
         await profile.start(before_spawn=AsyncMock(side_effect=asyncio.CancelledError(_PRIVATE)))
+    assert not isinstance(caught.value, acp.AcpShutdown)
+    assert str(caught.value) == profile.failure == _GENERIC
+    check_warnings(caplog, profile)
+
+
+async def test_cancellation_during_shutdown_raises_acp_shutdown(home, caplog):
+    profile = acp.AcpProfile(home)
+
+    async def shutdown_and_cancel():
+        profile._shutdown = True
+        raise asyncio.CancelledError(_PRIVATE)
+
+    with pytest.raises(acp.AcpShutdown) as caught:
+        await profile.start(before_spawn=shutdown_and_cancel)
+    assert isinstance(caught.value, acp.AcpError)
     assert str(caught.value) == profile.failure == _GENERIC
     check_warnings(caplog, profile)
 
