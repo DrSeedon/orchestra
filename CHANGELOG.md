@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Fixed** `scripts/secret_scan.py` no longer prints `"Репозиторий публичный"` on
+  findings from private repositories, `--secrets-only` runs, or direct file scans.
+  It now reports the actual scan scope (public with Layer 2 vs. private/`--secrets-only`
+  checking Layer 1 secrets and provider patterns only vs. neutral direct file guidance)
+  without weakening Layer 1 or public-repo protections.
+
 - **Fixed** Parent `orchestra.service` cgroup drop-in (`55-controller-protection.conf`)
   now keeps `MemorySwapMax=infinity` so `orchestra.service/agents/workers` is never
   swap-capped, while `apply_controller_subgroup_limits()` (invoked at controller

@@ -272,8 +272,17 @@ def main() -> int:
     print("СЕКРЕТ В ГИТ НЕ ПОПАДЁТ. Найдено:", file=sys.stderr)
     for item in findings:
         print(f"  {item}", file=sys.stderr)
+    if include_public:
+        scope_note = "Репозиторий публичный, история необратима."
+    elif args.all_files or args.staged or args.pre_push or args.commit_msg:
+        scope_note = (
+            "Репозиторий приватный (или режим --secrets-only): "
+            "проверены только секреты/Layer 1 (без public-only Layer 2), история необратима."
+        )
+    else:
+        scope_note = "Проверьте значение перед коммитом или публикацией."
     print(
-        "\nУбери значение из файла. Репозиторий публичный, история необратима.\n"
+        f"\nУбери значение из файла. {scope_note}\n"
         "Ложное срабатывание чинится ФОРМАТОМ в scripts/secret_scan.py, а не обходом гейта.",
         file=sys.stderr,
     )

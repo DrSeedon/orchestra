@@ -1,7 +1,9 @@
 """Exercise the actual scanner process against isolated Git indexes and commits."""
 
 import gzip
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -9,7 +11,8 @@ import pytest
 
 from app import forbidden_strings
 
-SCANNER = Path(__file__).resolve().parents[1] / "scripts" / "secret_scan.py"
+ROOT = Path(__file__).resolve().parents[1]
+SCANNER = ROOT / "scripts" / "secret_scan.py"
 TERMS = ["acmeorg", "AcmeOrg", "ACMEORG", "y0_" + "Z" * 40]
 
 
@@ -173,3 +176,200 @@ def test_scanner_fails_closed_when_configured_dictionary_missing_or_empty(tmp_pa
     res_empty = subprocess.run([sys.executable, SCANNER, "--staged"], capture_output=True, text=True)
     assert res_empty.returncode == 2
     assert "0 active rules" in res_empty.stderr
+
+
+def _init_repo(path: Path, *, branch: str = "main") -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.check_call(["git", "-C", str(path), "init", "-q", "-b", branch])
+    subprocess.check_call(["git", "-C", str(path), "config", "user.name", "Fixture"])
+    subprocess.check_call(["git", "-C", str(path), "config", "user.email", "test@example.invalid"])
+
+
+def _git_at(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def test_pre_push_external_private_repo_scope_and_ranges(tmp_path):
+    """External private repo skips Layer 2, still blocks Layer 1/regexes with accurate stderr,
+    and --pre-push scans only the pushed commit range across existing/new/delete ref cases."""
+    zero = "0" * 40
+    l1_term = "ci:synthetic-l1-credential"
+    l2_term = "ci:example-public-brand"
+    token = "y0_" + "Z" * 40
+
+    # Isolated core (public) repo hosting the scanner and both dictionaries.
+    core = tmp_path / "example-org" / "public-core"
+    _init_repo(core)
+    for rel in (
+        "app/__init__.py",
+        "app/forbidden_strings.py",
+        "app/publication_secrets.py",
+        "scripts/secret_scan.py",
+    ):
+        dst = core / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dst)
+    sec_dir = core / "data" / "secrets"
+    sec_dir.mkdir(parents=True)
+    (sec_dir / "forbidden-strings.txt").write_text(l1_term + "\n", encoding="utf-8")
+    (sec_dir / "public-forbidden-strings.txt").write_text(l2_term + "\n", encoding="utf-8")
+    _git_at(core, "add", "app", "scripts")
+    _git_at(core, "commit", "-qm", "core base")
+
+    # Separate external private repo + bare origin remote.
+    remote = tmp_path / "example-org" / "private-repo.git"
+    subprocess.check_call(["git", "init", "-q", "--bare", str(remote)])
+    priv = tmp_path / "example-org" / "private-repo"
+    _init_repo(priv)
+    _git_at(priv, "remote", "add", "origin", str(remote))
+    (priv / "history.txt").write_text("historical SYNTHETIC-L1-CREDENTIAL\n", encoding="utf-8")
+    _git_at(priv, "add", "history.txt")
+    _git_at(priv, "commit", "-qm", "already pushed historical commit")
+    _git_at(priv, "push", "-q", "-u", "origin", "main")
+    pushed_base = _git_at(priv, "rev-parse", "HEAD")
+
+    # Isolated env mirroring real `git push` hook invocation (GIT_PREFIX exported).
+    base_env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_PREFIX": "",
+        forbidden_strings.PUBLIC_ENV_VAR: str(sec_dir / "public-forbidden-strings.txt"),
+    }
+    scanner = [sys.executable, "-I", "-S", str(core / "scripts" / "secret_scan.py")]
+
+    # 1. Existing branch push with Layer 2 term only -> allowed in private repo;
+    #    already-pushed historical Layer 1 commit is outside remote_sha..local_sha.
+    (priv / "notes.txt").write_text("mentions Example-Public-Brand\n", encoding="utf-8")
+    _git_at(priv, "add", "notes.txt")
+    _git_at(priv, "commit", "-qm", "example-public-brand update")
+    l2_head = _git_at(priv, "rev-parse", "HEAD")
+    res_priv_l2 = subprocess.run(
+        [*scanner, "--pre-push"],
+        cwd=priv,
+        env=base_env,
+        input=f"refs/heads/main {l2_head} refs/heads/main {pushed_base}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_priv_l2.returncode == 0, res_priv_l2.stderr
+
+    # 2. Explicit --public on private repo STILL blocks Layer 2 and says "Репозиторий публичный".
+    res_priv_forced_pub = subprocess.run(
+        [*scanner, "--pre-push", "--public"],
+        cwd=priv,
+        env=base_env,
+        input=f"refs/heads/main {l2_head} refs/heads/main {pushed_base}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_priv_forced_pub.returncode == 1
+    assert "Репозиторий публичный" in res_priv_forced_pub.stderr
+    assert "example-public-brand" not in res_priv_forced_pub.stderr.lower()
+
+    # 3. Private repo STILL blocks Layer 1 and provider regexes WITHOUT claiming it is public.
+    (priv / "leak.txt").write_text("val=SYNTHETIC-L1-CREDENTIAL\n", encoding="utf-8")
+    _git_at(priv, "add", "leak.txt")
+    _git_at(priv, "commit", "-qm", "add l1")
+    l1_head = _git_at(priv, "rev-parse", "HEAD")
+    res_priv_l1 = subprocess.run(
+        [*scanner, "--pre-push"],
+        cwd=priv,
+        env=base_env,
+        input=f"refs/heads/main {l1_head} refs/heads/main {l2_head}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_priv_l1.returncode == 1
+    assert "forbidden-string" in res_priv_l1.stderr
+    assert "synthetic-l1-credential" not in res_priv_l1.stderr.lower()
+    assert "Репозиторий публичный" not in res_priv_l1.stderr
+    assert "приватный" in res_priv_l1.stderr
+
+    (priv / "leak.txt").write_text(f"token={token}\n", encoding="utf-8")
+    _git_at(priv, "add", "leak.txt")
+    _git_at(priv, "commit", "-qm", "add token")
+    tok_head = _git_at(priv, "rev-parse", "HEAD")
+    res_priv_tok = subprocess.run(
+        [*scanner, "--pre-push"],
+        cwd=priv,
+        env=base_env,
+        input=f"refs/heads/main {tok_head} refs/heads/main {l1_head}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_priv_tok.returncode == 1
+    assert "yandex-oauth" in res_priv_tok.stderr
+    assert token not in res_priv_tok.stderr
+    assert "Репозиторий публичный" not in res_priv_tok.stderr
+    assert "приватный" in res_priv_tok.stderr
+
+    # 4. New branch push (remote_sha == ZERO): already-remote historical commit is skipped;
+    #    new unpushed secret commit on the branch is blocked.
+    res_new_clean = subprocess.run(
+        [*scanner, "--pre-push"],
+        cwd=priv,
+        env=base_env,
+        input=f"refs/heads/clean-topic {pushed_base} refs/heads/clean-topic {zero}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_new_clean.returncode == 0, res_new_clean.stderr
+
+    res_new_bad = subprocess.run(
+        [*scanner, "--pre-push"],
+        cwd=priv,
+        env=base_env,
+        input=f"refs/heads/bad-topic {tok_head} refs/heads/bad-topic {zero}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_new_bad.returncode == 1
+    assert "yandex-oauth" in res_new_bad.stderr
+    assert "Репозиторий публичный" not in res_new_bad.stderr
+
+    # 5. Delete ref (local_sha == ZERO) skips scanning even when remote_sha had Layer 1 secret.
+    res_delete = subprocess.run(
+        [*scanner, "--pre-push"],
+        cwd=priv,
+        env=base_env,
+        input=f"(delete) {zero} refs/heads/main {pushed_base}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_delete.returncode == 0, res_delete.stderr
+
+    # 6. Core public repo (without --public) STILL enforces Layer 2 and prints "Репозиторий публичный".
+    core_base = _git_at(core, "rev-parse", "HEAD")
+    (core / "public_note.txt").write_text("Example-Public-Brand\n", encoding="utf-8")
+    _git_at(core, "add", "public_note.txt")
+    _git_at(core, "commit", "-qm", "public doc")
+    core_head = _git_at(core, "rev-parse", "HEAD")
+    res_core = subprocess.run(
+        [*scanner, "--pre-push"],
+        cwd=core,
+        env=base_env,
+        input=f"refs/heads/main {core_head} refs/heads/main {core_base}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert res_core.returncode == 1
+    assert "public-forbidden-string" in res_core.stderr
+    assert "Репозиторий публичный" in res_core.stderr
+    assert "example-public-brand" not in res_core.stderr.lower()
+
+    # 7. Direct file path scan uses neutral stderr wording (neither public nor private repo claim).
+    plain_file = tmp_path / "standalone.txt"
+    plain_file.write_text(f"token={token}\n", encoding="utf-8")
+    res_plain = subprocess.run(
+        [*scanner, str(plain_file)],
+        cwd=priv,
+        env=base_env,
+        input="",
+        capture_output=True,
+        text=True,
+    )
+    assert res_plain.returncode == 1
+    assert "Репозиторий публичный" not in res_plain.stderr
+    assert "Репозиторий приватный" not in res_plain.stderr
+    assert "yandex-oauth" in res_plain.stderr
