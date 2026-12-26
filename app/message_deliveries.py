@@ -12,6 +12,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from weakref import WeakSet
 
 from app import db
 from app.errtext import err_text
@@ -31,6 +32,7 @@ _CODEX_SETTLING = "Codex turn is settling; queue this message"
 _ACP_ENDING = "Antigravity turn is ending; delivery deferred"
 _ACP_DETACHED = "ACP backend detached for web restart"
 _target_runner_tasks: dict[str, asyncio.Task[bool]] = {}
+_stopping_loops: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
 _target_delivery_locks: dict[str, asyncio.Lock] = {}
 _failure_notice_tasks: dict[str, asyncio.Task] = {}
 
@@ -1422,6 +1424,10 @@ async def run_message_delivery(delivery_id: str, manager=None) -> DeliveryDeferr
 
         if context.dispatched:
             mark_message_delivery_unknown(delivery_id, error)
+        elif asyncio.get_running_loop() in _stopping_loops:
+            # A final event-loop cancellation can reach the runner itself.
+            # Preserve the prepared input and propagate cancellation.
+            raise
         elif (row["source_principal"] == BACKGROUND_FAILURE_PRINCIPAL
               or _is_cron_delivery(row, context.provenance) or is_draining(manager)):
             # Runtime teardown or drain may cancel a runner before it reaches the
@@ -1447,9 +1453,14 @@ async def run_message_delivery(delivery_id: str, manager=None) -> DeliveryDeferr
                 fan_barrier.rearm_wake(intercepted["fan_id"])
         raise
     except Exception as error:
+        from app.antigravity_acp import AcpShutdown
         from app.quota_gate import QuotaGateError
         from app.restart_drain import DrainingRefused
 
+        if isinstance(error, AcpShutdown) and not context.dispatched:
+            # Keep PREPARING and its original history row. Boot recovery owns
+            # this FIFO head. A started write still takes the unknown path.
+            return
         if _direct_deferral(error, dispatched=context.dispatched):
             # AgentSession may already have applied this transition under its lock.
             outcome = mark_message_delivery_unknown(delivery_id, error)
@@ -1712,11 +1723,22 @@ async def _unblock_waiting_head(target_session_id, manager=None):
     return head is None or head["state"] != "WAITING_NEXT_TURN"
 
 
+def pause_delivery_runners(paused: bool) -> None:
+    """Fence new FIFO work while owned sends settle during application teardown."""
+    loop = asyncio.get_running_loop()
+    if paused:
+        _stopping_loops.add(loop)
+    else:
+        _stopping_loops.discard(loop)
+
+
 async def run_target_message_deliveries(target_session_id: str, manager=None) -> bool:
     lock = _target_delivery_locks.setdefault(target_session_id, asyncio.Lock())
     async with lock:
         retried = None
         while True:
+            if asyncio.get_running_loop() in _stopping_loops:
+                return False
             head = _next_target_delivery(target_session_id)
             if head is None:
                 return True
@@ -1759,6 +1781,8 @@ async def run_target_message_deliveries(target_session_id: str, manager=None) ->
 
 
 def ensure_target_runner(target_session_id: str, manager=None) -> None:
+    if asyncio.get_running_loop() in _stopping_loops:
+        return
     current = _target_runner_tasks.get(target_session_id)
     if current is not None and not current.done():
         return

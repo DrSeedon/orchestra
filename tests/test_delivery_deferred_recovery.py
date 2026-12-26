@@ -207,6 +207,47 @@ class DeferredDeliveryRecovery(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(attempt[0] == "target" for attempt in self.attempts))
 
+    async def test_shutdown_runner_cancellation_keeps_prepared_head_and_fifo(self):
+        entered = asyncio.Event()
+
+        async def pending_send(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        head = (await self.accept("target", "first"))["delivery_id"]
+        second = (await self.accept("target", "second"))["delivery_id"]
+        with patch.object(self, "send_message_delivery", pending_send):
+            message_deliveries.ensure_target_runner("target", manager=self)
+            runner = message_deliveries._target_runner_tasks["target"]
+            await asyncio.wait_for(entered.wait(), 3)
+            original = self.row(head)
+            message_deliveries.pause_delivery_runners(True)
+            runner.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await runner
+        self.assertEqual(self.row(head), original)
+        self.assertEqual(self.row(second)["state"], "QUEUED")
+        message_deliveries.pause_delivery_runners(False)
+        self.assertEqual(await self.recover(), 0)
+        self.assert_drained("target", [head, second], original)
+
+    async def test_shutdown_after_dispatch_never_replays_even_when_ack_is_missing(self):
+        from app.antigravity_acp import AcpShutdown
+
+        async def shutdown_after_dispatch(target, message, *, delivery, **kwargs):
+            await delivery.before_submit()
+            raise AcpShutdown("server shutdown")
+
+        key = (await self.accept("target", "in flight"))["delivery_id"]
+        with patch.object(self, "send_message_delivery", shutdown_after_dispatch):
+            with self.assertRaises(AcpShutdown):
+                await message_deliveries.run_message_delivery(key, manager=self)
+        self.assertEqual(self.row(key)["state"], "DELIVERY_UNKNOWN")
+        self.assertEqual(await self.recover(), 1)
+        self.assertEqual(self.row(key)["state"], "DELIVERY_UNKNOWN_ORPHANED")
+        self.assertEqual(await self.recover(), 0)
+        self.assertEqual(self.attempts, [])
+
     async def test_ordinary_orphan_policy_keeps_uncertain_payloads_out_of_the_drain(self):
         ambiguous = await self.dispatching_head("target", "provider response lost")
         message_deliveries.mark_message_delivery_unknown(ambiguous, TimeoutError("response lost"))

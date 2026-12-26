@@ -13,6 +13,9 @@
   keeps nodes with any failing subtest in `FAILED` (never `PASSED`), and fails closed
   on non-boolean or out-of-phase `subtest` records.
 
+- **Fixed** Pending ACP messages interrupted by server shutdown now resume after
+  restart. Messages whose dispatch already began are never automatically resent.
+
 - **Fixed** Keyed sends now look up matching session names without loading and
   sorting every archived prompt. Receipt status reads run off the event loop.
 

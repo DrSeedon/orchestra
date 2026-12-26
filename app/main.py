@@ -25,7 +25,7 @@ _fdstore.seal_activation_fds()
 
 from app.deps import manager
 from app.initial_deliveries import recover_initial_deliveries
-from app.message_deliveries import recover_message_deliveries
+from app.message_deliveries import pause_delivery_runners, recover_message_deliveries
 from app import restart_guard
 from app.static_gzip import COMPRESS_LEVEL, MINIMUM_SIZE, GZipMiddleware, VersionedStatic
 
@@ -738,6 +738,7 @@ async def lifespan(app: FastAPI):
         if not under_pytest:
             writer_lock = acquire_web_writer_lock(web_writer_lock_path(database.DB_PATH))
         app.state.web_writer_lock = writer_lock
+        pause_delivery_runners(False)
         if canary:
             await canary.arm()
         if "pytest" in _sys.modules:
@@ -974,6 +975,9 @@ async def lifespan(app: FastAPI):
                     always_on_tasks.append(asyncio.create_task(static_files.prewarm()))
                 yield
             finally:
+                # The manager shields owned sends. Let shutdown settle them at
+                # the backend boundary before any new FIFO work can start.
+                pause_delivery_runners(True)
                 if canary:
                     await canary.stop()
                 await manager.cancel_restart_wake_tasks()

@@ -120,6 +120,10 @@ class AcpError(RuntimeError):
     stream_reason: str | None = None
 
 
+class AcpShutdown(AcpError):
+    """Application teardown interrupted ACP. The receipt owns dispatch certainty."""
+
+
 _TOKEN_STORE_ERRORS = (
     "ACP credential must be the canonical regular file",
     "CLI credential link points outside canonical ACP store",
@@ -446,6 +450,10 @@ async def shutdown_profiles():
     owners = list(_owners.values())
     # App shutdown is the only automatic registry reset. Sessions never evict owners.
     for owner in owners:
+        # Set the cause before close wakes waiters. An earlier failure keeps
+        # its own cause even if cleanup overlaps application shutdown.
+        if not owner.failure:
+            owner._shutdown = True
         await owner.close("ACP application shutdown")
     _owners.clear()
 
@@ -534,6 +542,12 @@ class AcpProfile:
         self.session_last_turn_at = {}
         self.capabilities = {}
         self.failure = ""
+        self._shutdown = False
+
+    def _transport_error(self):
+        if self._shutdown:
+            return AcpShutdown(self.failure)
+        return AcpError(self.failure or "ACP daemon unavailable")
 
     @asynccontextmanager
     async def turn_slot(self, backend):
@@ -749,6 +763,8 @@ class AcpProfile:
     async def start(self, *, before_spawn=None, executable=None):
         from app import backend_antigravity as backend
         async with self._start_lock:
+            if self._shutdown:
+                raise self._transport_error()
             if self._permanent_failure:
                 raise AcpError(self.failure)
             if self.relay_spec is not None and self.loop.time() < self._relay_blocked_until:
@@ -920,14 +936,14 @@ class AcpProfile:
                 if self.relay_spec is not None and isinstance(exc, AcpRelayOAuthError):
                     self._note_relay_failure()
                 await self.close(reason)
-                if isinstance(exc, AcpRelayOAuthError):
+                if isinstance(exc, (AcpRelayOAuthError, AcpShutdown, asyncio.CancelledError)):
                     raise
                 raise AcpError(reason) from None
 
     async def _write(self, message, *, before_write=None, on_written=None, on_started=None):
         process = self.process
         if self.failure or process is None or process.returncode is not None:
-            raise AcpError(self.failure or "ACP daemon unavailable")
+            raise self._transport_error()
         ceiling = 1024 * 1024
         if (self.capabilities.get("promptCapabilities", {}).get("audio") is True
                 and message.get("method") == "session/prompt" and any(
@@ -940,11 +956,11 @@ class AcpProfile:
             raise AcpSessionError("ACP message exceeds frame limit")
         async with self._write_lock:
             if self.failure or process is not self.process or process.returncode is not None:
-                raise AcpError(self.failure or "ACP daemon unavailable")
+                raise self._transport_error()
             if before_write is not None:
                 await before_write()
             if self.failure or process is not self.process or process.returncode is not None:
-                raise AcpError(self.failure or "ACP daemon unavailable")
+                raise self._transport_error()
             if on_started is not None:
                 on_started()
             process.stdin.write(payload)
@@ -1565,7 +1581,7 @@ class AcpProfile:
         self.mux_idle_tasks.clear()
         for future in list(self._pending.values()):
             if not future.done():
-                error = AcpError(self.failure)
+                error = self._transport_error()
                 error.stream_reason = stream_reason
                 future.set_exception(error)
         if self._cleanup_task is None:

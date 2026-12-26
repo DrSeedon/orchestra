@@ -24,7 +24,7 @@ from app.acp_mux_client import (
     MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
 from app.antigravity_acp import (
-    REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpRelayOAuthError, acp_stop_reason, is_acp_error_banner,
+    REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpRelayOAuthError, AcpShutdown, acp_stop_reason, is_acp_error_banner,
     is_compact_recovery_session, native_session_params, orchestra_mcp_revision, request_prompt,
 )
 from app.antigravity_auth import (
@@ -1572,6 +1572,7 @@ class AntigravityBackend:
         self._compact_ack = False
         self._compact_role_pending = False
         self._submission = None
+        self._shutdown_task = None
         self._pending_submissions = []
         self._submission_acks = {}
         self._before_submit = None
@@ -2303,10 +2304,15 @@ class AntigravityBackend:
             await self.interrupt()
             raise
 
+    def _submission_cancelled(self, error):
+        if self._shutdown_task is self._task and self._task is not None:
+            return AcpShutdown("ACP turn stopped for server shutdown")
+        return error
+
     def _cancelled_before_run(self, task):
         if task is self._task and task.cancelled() and not self._stream_finished:
             self._stream_finished = True
-            err = RuntimeError("ACP submission cancelled before task start")
+            err = self._submission_cancelled(RuntimeError("ACP submission cancelled before task start"))
             self._settle_submission(err)
             self._fail_pending_steers(err)
             self._queue.put_nowait(self._end(reason="interrupt", error="interrupted"))
@@ -2753,7 +2759,7 @@ class AntigravityBackend:
             # Cancellation while retiring a poisoned generation is outside the
             # prompt cancellation handler. Never start the replacement turn.
             if not self._detached:
-                err = RuntimeError("ACP submission cancelled")
+                err = self._submission_cancelled(RuntimeError("ACP submission cancelled"))
                 self._settle_submission(err)
                 self._fail_pending_steers(err)
                 self._queue.put_nowait(self._end(reason="interrupt", error="interrupted"))
@@ -3286,7 +3292,7 @@ class AntigravityBackend:
                                 fut = item.get("future")
                                 if fut is not None:
                                     if not fut.done():
-                                        fut.set_exception(AcpError("ACP submission cancelled"))
+                                        fut.set_exception(self._submission_cancelled(AcpError("ACP submission cancelled")))
                                     try:
                                         self._pending_submissions.remove(fut)
                                     except ValueError:
@@ -3413,7 +3419,7 @@ class AntigravityBackend:
             self._accepting_steer = False
             if self._detached:
                 return
-            cancel_err = AcpError("ACP submission cancelled")
+            cancel_err = self._submission_cancelled(AcpError("ACP submission cancelled"))
             self._settle_submission(cancel_err)
             self._fail_pending_steers(cancel_err)
             if external and self._active_turn_ref:
@@ -3695,6 +3701,9 @@ class AntigravityBackend:
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        # A steer can already have moved out of the queue into the write
+        # batch. Only settle the remaining waiters once that writer is gone.
+        self._settle_submission(AcpShutdown("ACP backend detached for web restart"))
         self._mux_lease = None
         return True
 
@@ -4311,7 +4320,8 @@ class AntigravityBackend:
             self._accepting_steer = False
             if self._detached:
                 return
-            cancel_err = AcpError("ACP reattached turn cancelled")
+            cancel_err = self._submission_cancelled(AcpError("ACP reattached turn cancelled"))
+            self._settle_submission(cancel_err)
             self._fail_pending_steers(cancel_err)
             if self._active_turn_ref:
                 self._notify_attachment(
@@ -4365,6 +4375,13 @@ class AntigravityBackend:
             await self._drain_submission_acks()
             self._stream_finished = True
             self._queue.put_nowait(None)
+
+    async def disconnect_for_shutdown(self):
+        # A concurrent user interrupt owns its cancellation if it got here first.
+        task = self._task
+        if task is not None and not task.done() and not task.cancelling():
+            self._shutdown_task = task
+        await self.disconnect()
 
     async def disconnect(self):
         # Temporary adapter detachment must preserve native idle/resume state.

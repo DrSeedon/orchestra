@@ -7867,7 +7867,7 @@ class AgentSession:
             "changed": True,
         }
 
-    async def _disconnect_backend(self) -> None:
+    async def _disconnect_backend(self, *, shutdown: bool = False) -> None:
         if self._output_tails is not None:
             self._output_tails.stop_all()
         if self._hibernate_task and not self._hibernate_task.done() and self._hibernate_task is not asyncio.current_task():
@@ -7875,7 +7875,8 @@ class AgentSession:
             self._hibernate_task = None
         backend = self._backend
         if backend:
-            await backend.disconnect()
+            disconnect = getattr(backend, "disconnect_for_shutdown", None) if shutdown else None
+            await (disconnect or backend.disconnect)()
             if self._backend is backend:
                 self._backend = None
         if (self._heartbeat_task and not self._heartbeat_task.done()
@@ -7952,7 +7953,7 @@ class AgentSession:
             else:
                 if interrupted:
                     self._log("status", "⏹️ stopped (server shutdown)")
-                await self._disconnect_backend()
+                await self._disconnect_backend(shutdown=True)
         finally:
             self._stopping = False
         self._hibernated = False

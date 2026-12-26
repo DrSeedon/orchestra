@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+import socket
 import uuid
 
 import httpx
@@ -30,22 +31,30 @@ async def http_stand(real_session, monkeypatch):
     @asynccontextmanager
     async def lifespan(app): yield
     app = FastAPI(lifespan=lifespan); app.include_router(sessions.router)
-    server = uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=18889,log_level="critical"))
-    runner = asyncio.create_task(server.serve())
-    try:
-        async with asyncio.timeout(3):
-            while not server.started: await asyncio.sleep(.01)
-        async with httpx.AsyncClient(base_url="http://127.0.0.1:18889",trust_env=False,timeout=5,
-            cookies={"session":"submission-operator"}) as client:
-            yield s,client,manager
-    finally:
-        server.should_exit=True
-        await asyncio.wait_for(runner,3)
+    # Keep the port reserved until Uvicorn takes over, even with parallel workers.
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical"))
+        runner = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(3):
+                while not server.started:
+                    await asyncio.sleep(.01)
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5,
+                cookies={"session": "submission-operator"},
+            ) as client:
+                yield s, client, manager
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(runner, 3)
 
 
-async def settle(delivery_id,s):
+async def settle(delivery_id, s, *, timeout=4):
     from app import message_deliveries
-    async with asyncio.timeout(4):
+    async with asyncio.timeout(timeout):
         while True:
             row=message_deliveries._row(delivery_id)
             if row and row["state"] in {"SUBMITTED","FAILED_BEFORE_SUBMIT","DELIVERY_UNKNOWN"}: break
@@ -83,9 +92,9 @@ async def test_http_pre_submit_refusal_is_not_a_submitted_receipt(stand,http_sta
     assert Counter(r["method"] for r in stand.trace())["spawn"] == 1
 
 
-async def wait_receipt(delivery_id,states):
+async def wait_receipt(delivery_id, states, *, timeout=4):
     from app import message_deliveries
-    async with asyncio.timeout(4):
+    async with asyncio.timeout(timeout):
         while True:
             row=message_deliveries._row(delivery_id)
             if row and row["state"] in states:return row
@@ -291,3 +300,72 @@ async def test_mcp_send_accepts_while_recipient_awaits_profile_slot(stand, http_
     assert (await settle(delivery_id, recipient))["state"] == "SUBMITTED"
     starts = [r["text"] for r in stand.trace() if r["method"] == "prompt_start"]
     assert sum("worker report" in text for text in starts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "profile", "interrupt", "transport"])
+async def test_open_tool_steer_receipt_at_teardown(stand, http_stand, stop):
+    from app import antigravity_acp, message_deliveries as deliveries
+    from app.session import AgentStatus
+
+    session, client, manager = http_stand
+    # Persist a native session before the interrupted turn so the new fake
+    # process resumes it instead of reusing its first synthetic session ID.
+    async with asyncio.timeout(20):
+        await session.send("warmup", provenance=USER)
+        await session._listen_task
+        await session._drain_persist()
+    assert session.status == AgentStatus.IDLE
+    url = f"/api/sessions/{session.name}/send"
+    first = payload(session, "HTTP_BLOCK")
+    followup = payload(session, "pending steer")
+    key = followup["delivery_id"]
+    assert (await client.post(url, json=first, timeout=20)).status_code == 202
+    await wait_receipt(first["delivery_id"], {"SUBMITTED"}, timeout=20)
+    await wait_prompt(stand, 2)
+    backend = session._backend
+    backend._update({
+        "sessionUpdate": "tool_call", "toolCallId": "busy", "name": "run_command",
+        "status": "in_progress",
+    })
+    assert (await client.post(url, json=followup, timeout=20)).status_code == 202
+    async with asyncio.timeout(20):
+        await backend._steer_event.wait()
+        runner = deliveries._target_runner_tasks[session.id]
+        prepared = deliveries._row(key)
+        assert prepared["state"] == "PREPARING" and prepared["user_log_id"]
+        deliveries.pause_delivery_runners(True)
+        if stop == "shutdown":
+            await manager.shutdown_all()
+        elif stop == "profile":
+            await antigravity_acp.shutdown_profiles()
+            await manager.shutdown_all()
+        elif stop == "interrupt":
+            await session.interrupt()
+        else:
+            await backend._owner.close("synthetic transport failure")
+        await runner
+        if session._listen_task:
+            await session._listen_task
+    row = deliveries._row(key)
+    if stop in ("interrupt", "transport"):
+        assert row["state"] == "FAILED_BEFORE_SUBMIT"
+        assert json.loads(row["error_json"])["code"] == "DELIVERY_NOT_SUBMITTED"
+        return
+
+    assert row["state"] in {"PREPARING", "QUEUED"} and not row["error_json"]
+    assert deliveries._failure_notice(key) is None
+    assert deliveries._row(first["delivery_id"])["state"] == "SUBMITTED"
+    assert Counter(r["method"] for r in stand.trace())["session/prompt"] == 2
+    deliveries.ensure_target_runner(session.id)
+    assert session.id not in deliveries._target_runner_tasks
+    await session._drain_persist()
+    manager.sessions[session.id] = session
+    deliveries.pause_delivery_runners(False)
+    await deliveries.recover_message_deliveries()
+    recovered = await settle(key, session, timeout=20)
+    assert recovered["state"] == "SUBMITTED", recovered["error_json"]
+    assert recovered["user_log_id"] == prepared["user_log_id"]
+    await deliveries.recover_message_deliveries()
+    starts = [r["text"] for r in stand.trace() if r["method"] == "prompt_start"]
+    assert len(starts) == 3 and "pending steer" in starts[2]
