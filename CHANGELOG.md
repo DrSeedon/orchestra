@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **Fixed** Keyed sends now look up matching session names without loading and
+  sorting every archived prompt. Receipt status reads run off the event loop.
+
 - **Fixed** `scripts/secret_scan.py` no longer prints `"Репозиторий публичный"` on
   findings from private repositories, `--secrets-only` runs, or direct file scans.
   It now reports the actual scan scope (public with Layer 2 vs. private/`--secrets-only`

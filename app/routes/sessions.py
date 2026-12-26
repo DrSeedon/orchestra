@@ -36,6 +36,7 @@ from app.db import (
     get_runtime_handoff,
     get_session as get_session_row,
     get_session_by_name,
+    get_session_scopes_by_name,
     parse_log_kinds,
     search_logs,
 )
@@ -1764,7 +1765,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 source_id = run["parent_session_id"]
             proof = (request.headers.get("x-orchestra-mcp-proof", "")
                      if request is not None else "")
-            source = get_session_row(source_id) if source_id else None
+            source = await run_in_threadpool(get_session_row, source_id) if source_id else None
             operator = bool(
                 request is not None
                 and validate_session(request.cookies.get("session", ""))
@@ -1837,7 +1838,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
 
                 note_owner_activity("dashboard_send")
 
-            existing = message_deliveries._row(delivery_id)
+            existing = await run_in_threadpool(message_deliveries._row, delivery_id)
             if existing is not None:
                 if not operator and existing["source_session_id"] != source_id:
                     return keyed_auth_required()
@@ -1888,29 +1889,23 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     )
                 return JSONResponse(resource, status_code=status_code)
 
-            known_targets = get_all_sessions(include_archived=True)
+            # Use one indexed snapshot for both local and cross-project resolution.
+            known_targets = await run_in_threadpool(get_session_scopes_by_name, name)
             exact_archived = any(
-                row["name"] == name
-                and row["scope"].rstrip("/") == req.scope.rstrip("/")
+                row["scope"].rstrip("/") == req.scope.rstrip("/")
                 and row["status"] == "archived"
                 for row in known_targets
             )
             exact_active = any(
-                row["name"] == name
-                and row["scope"].rstrip("/") == req.scope.rstrip("/")
+                row["scope"].rstrip("/") == req.scope.rstrip("/")
                 and row["status"] != "archived"
                 for row in known_targets
             )
-            target = manager.get_by_name(name, req.scope)
-            if not exact_active:
-                target = None
+            target = manager.get_by_name(name, req.scope) if exact_active else None
             if _wrong_workflow_target(request, target.id if target else None):
                 return JSONResponse({"error": "workflow target changed"}, status_code=403)
             if target is None:
-                candidates = [
-                    row for row in get_all_sessions(include_archived=True)
-                    if row["name"] == name and row["status"] != "archived"
-                ]
+                candidates = [row for row in known_targets if row["status"] != "archived"]
                 if exact_archived or not candidates:
                     return JSONResponse(
                         {
@@ -1937,8 +1932,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                         },
                         status_code=409,
                     )
-                candidate = candidates[0]
-                target = manager.get_by_name(candidate["name"], candidate["scope"])
+                target = manager.get_by_name(name, candidates[0]["scope"])
             if target is None:
                 return JSONResponse(
                     {
@@ -2462,7 +2456,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
         verification_succeeded = False
         try:
             delivery_id = message_deliveries._validate_id(req.delivery_id)
-            committed = message_deliveries._row(delivery_id)
+            committed = await run_in_threadpool(message_deliveries._row, delivery_id)
         except (ValueError, sqlite3.DatabaseError):
             committed = None
         else:
@@ -2552,6 +2546,10 @@ async def cancel_queued_message(name: str, message_id: int, request: Request = N
 @router.get("/api/message-deliveries/{delivery_id}")
 async def get_message_delivery_status(delivery_id: str, request: Request = None):
     """Return a direct-message receipt only to its MCP owner or an operator."""
+    return await run_in_threadpool(_message_delivery_status, delivery_id, request)
+
+
+def _message_delivery_status(delivery_id: str, request: Request | None):
     from app import message_deliveries
     from app.auth import validate_session
     from app.mcp_proof import check_mcp_proof
@@ -2579,12 +2577,11 @@ async def get_message_delivery_status(delivery_id: str, request: Request = None)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     row = message_deliveries._row(validated_id)
-    if row is not None and row["source_session_id"] != source_id:
-        return keyed_auth_required()
-    resource = message_deliveries.get_message_delivery(validated_id, source_id)
-    if resource is None:
+    if row is None:
         return JSONResponse({"error": "not found"}, status_code=404)
-    return resource
+    if row["source_session_id"] != source_id:
+        return keyed_auth_required()
+    return message_deliveries._resource(row, acceptance="ALREADY_ACCEPTED")
 
 
 def _delivery_caller(request: Request | None) -> tuple[bool, str] | None:

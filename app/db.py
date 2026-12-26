@@ -1310,6 +1310,14 @@ def get_all_sessions(scope: str | None = None, include_archived: bool = False) -
         return [dict(r) for r in rows]
 
 
+def get_session_scopes_by_name(name: str) -> list[sqlite3.Row]:
+    """Include archived matches so a retired local name blocks cross-project fallback."""
+    with _conn() as c:
+        return c.execute(
+            "SELECT scope, status FROM sessions WHERE name = ?", (name,),
+        ).fetchall()
+
+
 def get_session_scopes() -> set[str]:
     """Known project scopes, including archived sessions, without loading session prompts."""
     with _conn() as c:

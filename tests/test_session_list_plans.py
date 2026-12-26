@@ -214,3 +214,52 @@ async def test_orchestrator_turn_lookup_uses_live_and_cold_ids(sql_trace, monkey
     with db._conn() as connection:
         plan = [row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + query)]
     assert any("SEARCH logs USING INDEX idx_logs_last_turn (session_id=?)" in line for line in plan), plan
+
+
+@pytest.mark.asyncio
+async def test_keyed_send_resolves_archived_local_name_off_loop_without_scanning(monkeypatch):
+    import threading
+
+    from app.mcp_proof import issue_mcp_proof
+    from app.routes import sessions
+
+    db.init_db()
+    with db._conn() as connection:
+        _seed_session(connection, "sender", "/example", "orchestrator")
+        _seed_session(connection, "recipient", "/example/", status="archived")
+        _seed_session(connection, "other", "/other")
+        connection.execute("UPDATE sessions SET name='recipient' WHERE id='other'")
+        _seed_delivery(connection, 1, "sender", "other", "QUEUED")
+
+    loop_thread = threading.get_ident()
+    reads = []
+    original = db._conn
+
+    def connect(*args, **kwargs):
+        connection = original(*args, **kwargs)
+        connection.set_trace_callback(lambda sql: reads.append((threading.get_ident(), sql)))
+        return connection
+
+    monkeypatch.setattr(db, "_conn", connect)
+    request = SimpleNamespace(headers={
+        "x-orchestra-session-id": "sender",
+        "x-orchestra-mcp-proof": issue_mcp_proof("sender"),
+    }, cookies={})
+    response = await sessions.send_message("recipient", sessions.SendRequest(
+        delivery_id=str(UUID(int=2)), message="hello", sender="sender", scope="/example",
+    ), request=request)
+    assert response.status_code == 404
+    assert json.loads(response.body)["error"]["code"] == "TARGET_NOT_FOUND"
+    assert reads and all(thread != loop_thread for thread, _ in reads)
+    with original() as connection:
+        plans = [
+            row[3] for _, query in reads if "FROM sessions" in query
+            for row in connection.execute("EXPLAIN QUERY PLAN " + query)
+        ]
+    assert sum("SEARCH sessions" in line and "name=?" in line for line in plans) == 1, plans
+    assert not any("SCAN sessions" in line or "TEMP B-TREE" in line for line in plans), plans
+
+    reads.clear()
+    receipt = await sessions.get_message_delivery_status(str(UUID(int=1)), request=request)
+    assert receipt["delivery_state"] == "QUEUED"
+    assert reads and all(thread != loop_thread for thread, _ in reads)
