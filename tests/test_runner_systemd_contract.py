@@ -574,7 +574,7 @@ def test_controller_and_runner_isolation_dropin_contracts(tmp_path: Path):
     ctrl = _parse_systemd_unit(CONTROLLER_PROTECTION_DROPIN)["Service"]
     assert ctrl["MemoryMin"] == ["1G"]
     assert ctrl["MemoryLow"] == ["3G"]
-    assert ctrl["MemorySwapMax"] == ["512M"]
+    assert ctrl["MemorySwapMax"] == ["infinity"]
     assert ctrl["CPUWeight"] == ["400"]
     assert ctrl["Nice"] == ["-5"]
     assert "OOMScoreAdjust" not in ctrl, "controller drop-in must leave OOMScoreAdjust untouched"
@@ -654,8 +654,19 @@ def _write_fake_proc(
 def test_apply_controller_isolation_preflight_gate_and_staged_apply(tmp_path: Path):
     """Hard refusal when heavy processes or >512 MiB swap remain in orchestra-api; clean apply once evacuated."""
     cg_root = tmp_path / "cgroup"
-    api_cg = cg_root / "system.slice" / "orchestra.service" / "orchestra-api"
+    service_cg = cg_root / "system.slice" / "orchestra.service"
+    api_cg = service_cg / "orchestra-api"
     api_cg.mkdir(parents=True)
+    for knob in ("memory.min", "memory.low", "memory.swap.max", "cpu.weight"):
+        (api_cg / knob).write_text("0" if knob.startswith("memory.") else "100", encoding="utf-8")
+    agents_cg = service_cg / "agents"
+    workers_cg = agents_cg / "workers"
+    workers_cg.mkdir(parents=True)
+    for cg in (agents_cg, workers_cg):
+        (cg / "memory.min").write_text("123", encoding="utf-8")
+        (cg / "memory.low").write_text("456", encoding="utf-8")
+        (cg / "memory.swap.max").write_text("1073741824", encoding="utf-8")
+        (cg / "cpu.weight").write_text("100", encoding="utf-8")
     runner_agents = cg_root / "system.slice" / "orchestra-runner.service" / "agents"
     runner_agents.mkdir(parents=True)
     (runner_agents / "cgroup.controllers").write_text("cpu io memory\n", encoding="utf-8")
@@ -711,16 +722,43 @@ def test_apply_controller_isolation_preflight_gate_and_staged_apply(tmp_path: Pa
     assert refused_swap.returncode == 1
     assert "exceeds 512.0 MiB gate" in refused_swap.stdout
 
-    # 5. Once evacuated (only controller uvicorn remains), --apply --zero-swap installs both drop-ins cleanly.
+    # 5. Historical unmigrated cgroup v2 swap charge (>512 MiB) with 0 heavy procs and
+    # <=512 MiB resident non-controller VmSwap MUST PASS with residual_migrated_swap_mib note.
+    _write_fake_proc(proc_root, 3004, ppid=1, comm="ssh", cmdline="ssh -N -D 127.0.0.1:40000", swap_kb=10 * 1024)
+    (api_cg / "cgroup.procs").write_text("1000\n3004\n", encoding="utf-8")
+    (api_cg / "memory.swap.current").write_text(str(1075 * 1024 * 1024), encoding="utf-8")
+    dry_residual = subprocess.run([*base_args, "--dry-run"], capture_output=True, text=True, check=True, timeout=15)
+    assert "PASS" in dry_residual.stdout
+    assert "residual_migrated_swap_mib=1015.0 MiB" in dry_residual.stdout
+
+    # 6. Once evacuated (only controller uvicorn remains), --apply --zero-swap installs both drop-ins cleanly,
+    # keeps parent MemorySwapMax=infinity, protects orchestra-api subgroup, and leaves agents/workers uncapped.
     (api_cg / "cgroup.procs").write_text("1000\n", encoding="utf-8")
     (api_cg / "memory.swap.current").write_text(str(50 * 1024 * 1024), encoding="utf-8")
     ok_apply = subprocess.run([*base_args, "--apply", "--zero-swap"], capture_output=True, text=True, timeout=15)
     assert ok_apply.returncode == 0, ok_apply.stderr
     ctrl_installed = systemd_dir / "orchestra.service.d" / "55-controller-protection.conf"
     assert ctrl_installed.is_file()
-    assert "MemorySwapMax=0" in ctrl_installed.read_text(encoding="utf-8")
+    ctrl_text = ctrl_installed.read_text(encoding="utf-8")
+    assert "MemorySwapMax=infinity" in ctrl_text
+    assert "MemorySwapMax=0" not in ctrl_text
+    assert (api_cg / "memory.min").read_text(encoding="utf-8") == str(1024 ** 3)
+    assert (api_cg / "memory.low").read_text(encoding="utf-8") == str(3 * 1024 ** 3)
+    assert (api_cg / "memory.swap.max").read_text(encoding="utf-8") == "0"
+    assert (api_cg / "cpu.weight").read_text(encoding="utf-8") == "400"
+    for cg in (agents_cg, workers_cg):
+        assert (cg / "memory.min").read_text(encoding="utf-8") == "0"
+        assert (cg / "memory.low").read_text(encoding="utf-8") == "0"
+        assert (cg / "memory.swap.max").read_text(encoding="utf-8") == "max"
+        assert (cg / "cpu.weight").read_text(encoding="utf-8") == "50"
 
-    # 6. --verify runs read-only and prints PASS + controller VmSwap.
+    # 6. --verify runs read-only and prints PASS, orchestra-api and agents/workers limits, and controller VmSwap.
     ver = subprocess.run([*base_args, "--verify"], capture_output=True, text=True, check=True, timeout=15)
     assert "PASS" in ver.stdout
     assert "VmSwap=50.0 MiB" in ver.stdout
+    assert "[orchestra.service/orchestra-api]" in ver.stdout
+    assert "[orchestra.service/agents/workers]" in ver.stdout
+    assert "memory.swap.max          = max" in ver.stdout
+    assert "memory.swap.max          = 0" in ver.stdout
+    assert "cpu.weight               = 50" in ver.stdout
+    assert "cpu.weight               = 400" in ver.stdout

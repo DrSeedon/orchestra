@@ -6,6 +6,16 @@
 
 ## Unreleased
 
+- **Fixed** Parent `orchestra.service` cgroup drop-in (`55-controller-protection.conf`)
+  now keeps `MemorySwapMax=infinity` so `orchestra.service/agents/workers` is never
+  swap-capped, while `apply_controller_subgroup_limits()` (invoked at controller
+  startup and by `scripts/apply_controller_isolation.py --apply`) applies positive
+  floor protection and gate-checked `memory.swap.max=0` exclusively to the
+  `orchestra-api` child subgroup (`memory.min=1G`, `memory.low=3G`, `cpu.weight=400`)
+  and keeps `agents` / `agents/workers` uncapped (`memory.min=0`, `memory.low=0`,
+  `memory.swap.max=max`, `cpu.weight=50`). `--verify` now also reports
+  `orchestra.service/agents/workers`.
+
 - **Added** Positive cgroup resource protection for the Orchestra web controller and
   runner daemon without imposing tight hard caps on worker workloads: in-process
   Antigravity ACP spawns now enter the isolated `agents/workers` cgroup instead of

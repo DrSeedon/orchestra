@@ -12,9 +12,12 @@ Safety guarantees:
     `telegram-bot-api.service` (Priority #1 stays untouched).
   - NEVER restarts `orchestra.service`, `orchestra-runner.service`, or
     `agy-hub-mux.service`.
-  - HARD REFUSAL to install `MemorySwapMax` on `orchestra.service` while any
-    heavy non-controller process (e.g. `antigravity`, `1cv8`) or >512 MiB of
-    non-controller swap remains inside `orchestra.service/orchestra-api`.
+  - HARD REFUSAL to install `55-controller-protection.conf` or apply
+    `orchestra-api/memory.swap.max=0` while any heavy non-controller process
+    (e.g. `antigravity`, `1cv8`) or >512 MiB of non-controller swap remains
+    inside `orchestra.service/orchestra-api`.
+  - Parent `orchestra.service` keeps `MemorySwapMax=infinity` so
+    `orchestra.service/agents/workers` is NEVER swap-capped.
 """
 from __future__ import annotations
 
@@ -31,22 +34,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from app.agent_cgroups import (
+    CONTROLLER_SWAP_GATE_MIB,
+    HEAVY_PROCESS_PATTERNS,
+    _is_controller_uvicorn_proc,
+    _is_heavy_non_controller_proc,
+    apply_controller_subgroup_limits,
+)
 from app.runner.cgroups import DEFAULT_AGENTS_IO_SPEC, resolve_block_device
 
 PROTECTED_UNITS = ("kesha-bot-vps.service", "telegram-bot-api.service")
 CONTROLLER_DROPIN_NAME = "55-controller-protection.conf"
 RUNNER_DROPIN_NAME = "55-runner-isolation.conf"
-DEFAULT_SWAP_THRESHOLD_MIB = 512.0
-
-# Heavy non-controller process patterns that must be evacuated from `orchestra-api`
-# before tightening `MemorySwapMax` on `orchestra.service`.
-HEAVY_PROCESS_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bantigravity\b", re.IGNORECASE),
-    re.compile(r"\b1cv8\b", re.IGNORECASE),
-    re.compile(r"\b(?:chromium|chrome|playwright)\b", re.IGNORECASE),
-    re.compile(r"\bmcp_stdio\.py\b", re.IGNORECASE),
-    re.compile(r"\b(?:codex|claude|grok)\b", re.IGNORECASE),
-)
+DEFAULT_SWAP_THRESHOLD_MIB = CONTROLLER_SWAP_GATE_MIB
 
 _CGROUP_FIELDS = (
     "cgroup.controllers",
@@ -95,6 +95,7 @@ class PreflightResult:
     cgroup_swap_current_mib: float | None
     threshold_mib: float
     reasons: tuple[str, ...]
+    residual_migrated_swap_mib: float = 0.0
 
 
 def _read_text(path: Path) -> str | None:
@@ -175,15 +176,11 @@ def inspect_proc(pid: int, *, proc_root: Path = Path("/proc")) -> ProcSnapshot |
 
 
 def _is_controller_uvicorn(proc: ProcSnapshot, main_pid: int | None) -> bool:
-    if main_pid is not None and proc.pid == main_pid:
-        return True
-    cmd = proc.cmdline.lower()
-    return "uvicorn" in cmd and "app.main:app" in cmd
+    return _is_controller_uvicorn_proc(proc.pid, proc.cmdline, main_pid)
 
 
 def _is_heavy_non_controller(proc: ProcSnapshot) -> bool:
-    haystack = f"{proc.comm} {proc.cmdline}"
-    return any(pat.search(haystack) for pat in HEAVY_PROCESS_PATTERNS)
+    return _is_heavy_non_controller_proc(proc.comm, proc.cmdline)
 
 
 def check_orchestra_api_preflight(
@@ -224,7 +221,7 @@ def check_orchestra_api_preflight(
             if snap is not None:
                 snaps.append(snap)
 
-    controller_swap_mib = 0.0
+    controller_swap_bytes = 0
     non_controller: list[ProcSnapshot] = []
     heavy: list[ProcSnapshot] = []
     resolved_controller_pid = main_pid
@@ -232,7 +229,7 @@ def check_orchestra_api_preflight(
     for snap in snaps:
         if _is_controller_uvicorn(snap, main_pid):
             resolved_controller_pid = snap.pid
-            controller_swap_mib += snap.swap_mib
+            controller_swap_bytes += snap.swap_kb * 1024
             continue
         non_controller.append(snap)
         if _is_heavy_non_controller(snap):
@@ -240,25 +237,32 @@ def check_orchestra_api_preflight(
 
     non_controller.sort(key=lambda s: (s.swap_kb, s.rss_kb), reverse=True)
     heavy.sort(key=lambda s: (s.swap_kb, s.rss_kb), reverse=True)
-    proc_non_ctrl_swap_mib = sum(s.swap_mib for s in non_controller)
+    resident_non_ctrl_swap_bytes = sum(s.swap_kb for s in non_controller) * 1024
+    resident_non_ctrl_swap_mib = resident_non_ctrl_swap_bytes / (1024.0 * 1024.0)
 
+    cg_swap_bytes: int | None = None
     cg_swap_mib: float | None = None
     if swap_cur := _read_text(target_cg / "memory.swap.current"):
         if swap_cur.isdigit():
-            cg_swap_mib = int(swap_cur) / (1024.0 * 1024.0)
+            cg_swap_bytes = int(swap_cur)
+            cg_swap_mib = cg_swap_bytes / (1024.0 * 1024.0)
 
-    effective_non_ctrl_swap_mib = proc_non_ctrl_swap_mib
-    if cg_swap_mib is not None:
-        effective_non_ctrl_swap_mib = max(proc_non_ctrl_swap_mib, max(0.0, cg_swap_mib - controller_swap_mib))
+    # In Linux cgroup v2, live-migrating a process does not move its historical
+    # `memory.swap.current` charge. Gate only currently resident non-controller
+    # VmSwap and surface excess charge as informational residual_migrated_swap_mib.
+    residual_migrated_swap_mib = 0.0
+    if cg_swap_bytes is not None:
+        residual_bytes = max(0, cg_swap_bytes - (controller_swap_bytes + resident_non_ctrl_swap_bytes))
+        residual_migrated_swap_mib = residual_bytes / (1024.0 * 1024.0)
 
     reasons: list[str] = []
     if heavy:
         reasons.append(
             f"{len(heavy)} heavy non-controller process(es) still reside in {target_cg.name}"
         )
-    if effective_non_ctrl_swap_mib > swap_threshold_mib:
+    if resident_non_ctrl_swap_mib > swap_threshold_mib:
         reasons.append(
-            f"non-controller swap in {target_cg.name} is {effective_non_ctrl_swap_mib:.1f} MiB "
+            f"resident non-controller swap in {target_cg.name} is {resident_non_ctrl_swap_mib:.1f} MiB "
             f"(exceeds {swap_threshold_mib:.1f} MiB gate)"
         )
 
@@ -269,10 +273,11 @@ def check_orchestra_api_preflight(
         total_procs=len(snaps),
         non_controller_procs=tuple(non_controller),
         heavy_offenders=tuple(heavy),
-        non_controller_swap_mib=effective_non_ctrl_swap_mib,
+        non_controller_swap_mib=resident_non_ctrl_swap_mib,
         cgroup_swap_current_mib=cg_swap_mib,
         threshold_mib=swap_threshold_mib,
         reasons=tuple(reasons),
+        residual_migrated_swap_mib=residual_migrated_swap_mib,
     )
 
 
@@ -309,6 +314,11 @@ def _print_preflight(res: PreflightResult) -> None:
     )
     if res.cgroup_swap_current_mib is not None:
         print(f"  cgroup memory.swap.current={res.cgroup_swap_current_mib:.1f} MiB")
+    if res.residual_migrated_swap_mib > 0.0:
+        print(
+            f"  NOTE: residual_migrated_swap_mib={res.residual_migrated_swap_mib:.1f} MiB "
+            "(historical unmigrated cgroup v2 swap charge; safe for orchestra-api/memory.swap.max=0)"
+        )
     if res.reasons:
         for reason in res.reasons:
             print(f"  REFUSAL REASON: {reason}")
@@ -363,6 +373,7 @@ def run_verify(
         ("orchestra.service", cgroup_root / "system.slice" / "orchestra.service"),
         ("orchestra.service/orchestra-api", cgroup_root / "system.slice" / "orchestra.service" / "orchestra-api"),
         ("orchestra.service/agents", cgroup_root / "system.slice" / "orchestra.service" / "agents"),
+        ("orchestra.service/agents/workers", cgroup_root / "system.slice" / "orchestra.service" / "agents" / "workers"),
         ("orchestra-runner.service", cgroup_root / "system.slice" / "orchestra-runner.service"),
         ("orchestra-runner.service/runner", cgroup_root / "system.slice" / "orchestra-runner.service" / "runner"),
         ("orchestra-runner.service/orchestrators", cgroup_root / "system.slice" / "orchestra-runner.service" / "orchestrators"),
@@ -396,8 +407,9 @@ def run_verify(
 
 def _render_controller_dropin(src: Path, *, zero_swap: bool) -> str:
     text = src.read_text(encoding="utf-8")
-    if zero_swap:
-        text = re.sub(r"^MemorySwapMax=.*$", "MemorySwapMax=0", text, flags=re.MULTILINE)
+    # Keep parent `orchestra.service` swap unlimited so `agents/workers` is never
+    # swap-capped; `--zero-swap` applies `memory.swap.max=0` only to `orchestra-api`.
+    text = re.sub(r"^MemorySwapMax=.*$", "MemorySwapMax=infinity", text, flags=re.MULTILINE)
     return text
 
 
@@ -440,7 +452,11 @@ def run_dry_run_or_apply(
     print("Planned drop-in installations:")
     print(f"  1. {runner_src} -> {runner_dst}")
     if not runner_only:
-        swap_note = "MemorySwapMax=0 (--zero-swap)" if zero_swap else "MemorySwapMax=512M"
+        swap_note = (
+            "parent MemorySwapMax=infinity; orchestra-api/memory.swap.max=0 (--zero-swap)"
+            if zero_swap
+            else "parent MemorySwapMax=infinity; orchestra-api/memory.swap.max=0 (gated subgroup)"
+        )
         print(f"  2. {ctrl_src} -> {ctrl_dst} ({swap_note})")
     else:
         print("  2. (skipped by --runner-only) orchestra.service drop-in")
@@ -480,6 +496,28 @@ def run_dry_run_or_apply(
     if not runner_only:
         _install_file(ctrl_dst, _render_controller_dropin(ctrl_src, zero_swap=zero_swap))
         print(f"Installed {ctrl_dst}")
+        service_cg = cgroup_root / "system.slice" / "orchestra.service"
+        subgroup_env = dict(os.environ)
+        if zero_swap:
+            subgroup_env["ORCHESTRA_API_MEMORY_SWAP_MAX"] = "0"
+        subgroup_result = apply_controller_subgroup_limits(
+            service=service_cg,
+            root=cgroup_root,
+            proc_root=proc_root,
+            env=subgroup_env,
+            swap_threshold_mib=swap_threshold_mib,
+            main_pid=preflight.controller_pid,
+        )
+        print(
+            f"Controller subgroup limits: applied={len(subgroup_result['applied'])} "
+            f"skipped={len(subgroup_result['skipped'])} errors={len(subgroup_result['errors'])}"
+        )
+        for key, value in sorted(subgroup_result["applied"].items()):
+            print(f"  APPLIED {key}={value}")
+        for key, reason in sorted(subgroup_result["skipped"].items()):
+            print(f"  SKIPPED {key}: {reason}")
+        for key, err in sorted(subgroup_result["errors"].items()):
+            print(f"  ERROR   {key}: {err}", file=sys.stderr)
 
     if systemd_dir == Path("/etc/systemd/system"):
         subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
@@ -494,7 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--apply", action="store_true", help="Install drop-in(s) after passing pre-flight gate + daemon-reload (no restarts).")
     mode.add_argument("--verify", action="store_true", help="Read-only live cgroup, io.max, and VmSwap verification.")
     parser.add_argument("--runner-only", action="store_true", help="Install/plan only 55-runner-isolation.conf without touching orchestra.service.d.")
-    parser.add_argument("--zero-swap", action="store_true", help="Render MemorySwapMax=0 in 55-controller-protection.conf (only after orchestra-api is clean).")
+    parser.add_argument("--zero-swap", action="store_true", help="Force ORCHESTRA_API_MEMORY_SWAP_MAX=0 on the orchestra-api subgroup (parent stays MemorySwapMax=infinity so agents/workers is never swap-capped).")
     parser.add_argument("--systemd-dir", type=Path, default=Path("/etc/systemd/system"), help="Target systemd directory (default: /etc/systemd/system).")
     parser.add_argument("--cgroup-root", type=Path, default=Path("/sys/fs/cgroup"), help="cgroup v2 root (default: /sys/fs/cgroup).")
     parser.add_argument("--proc-root", type=Path, default=Path("/proc"), help="procfs root (default: /proc).")

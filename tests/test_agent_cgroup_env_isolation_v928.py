@@ -152,3 +152,141 @@ async def test_acp_profile_start_applies_worker_cgroup_only_when_isolated(tmp_pa
         await prof2.start()
     assert len(captured) == 2
     assert "preexec_fn" not in captured[1]
+
+
+def _make_fake_service_tree(tmp_path):
+    cg_root = tmp_path / "cgroup"
+    service = cg_root / "system.slice" / "orchestra.service"
+    api = service / "orchestra-api"
+    agents = service / "agents"
+    workers = agents / "workers"
+    for cg in (api, agents, workers):
+        cg.mkdir(parents=True)
+        (cg / "memory.min").write_text("0", encoding="utf-8")
+        (cg / "memory.low").write_text("0", encoding="utf-8")
+        (cg / "memory.swap.max").write_text("max", encoding="utf-8")
+        (cg / "cpu.weight").write_text("100", encoding="utf-8")
+    (api / "cgroup.procs").write_text("", encoding="utf-8")
+    (api / "memory.swap.current").write_text("0", encoding="utf-8")
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    return cg_root, service, api, agents, workers, proc_root
+
+
+def _write_proc_entry(proc_root, pid: int, comm: str, cmdline: str, swap_kb: int = 0):
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(cmdline.encode("utf-8").replace(b" ", b"\x00"))
+    (pdir / "status").write_text(f"Name:\t{comm}\nVmSwap:\t{swap_kb} kB\n", encoding="utf-8")
+
+
+def test_apply_controller_subgroup_limits_noop_outside_orchestra_api(tmp_path):
+    from app import agent_cgroups
+
+    cg_root, _service, _api, _agents, _workers, proc_root = _make_fake_service_tree(tmp_path)
+    proc_cg = tmp_path / "proc_self_cgroup"
+    proc_cg.write_text("0::/user.slice/user-1000.slice/session-1.scope\n", encoding="utf-8")
+    res = agent_cgroups.apply_controller_subgroup_limits(proc_cgroup=proc_cg, root=cg_root, proc_root=proc_root)
+    assert res["applied"] == {}
+    assert "scope" in res["skipped"]
+    assert res["errors"] == {}
+
+
+def test_apply_controller_subgroup_limits_clean_and_env_overrides(tmp_path):
+    from app import agent_cgroups
+
+    cg_root, _service, api, agents, workers, proc_root = _make_fake_service_tree(tmp_path)
+    (agents / "memory.swap.max").write_text("1073741824", encoding="utf-8")
+    (workers / "memory.swap.max").write_text("1073741824", encoding="utf-8")
+    (agents / "memory.min").write_text("999", encoding="utf-8")
+    (workers / "memory.low").write_text("999", encoding="utf-8")
+    _write_proc_entry(proc_root, 1000, "python", "/usr/bin/python -m uvicorn app.main:app --fd 3", swap_kb=0)
+    (api / "cgroup.procs").write_text("1000\n", encoding="utf-8")
+    proc_cg = tmp_path / "proc_self_cgroup"
+    proc_cg.write_text("0::/system.slice/orchestra.service/orchestra-api\n", encoding="utf-8")
+
+    # Defaults: orchestra-api protected (1G/3G/swap=0/weight=400), agents & workers uncapped (0/0/max/weight=50).
+    res = agent_cgroups.apply_controller_subgroup_limits(proc_cgroup=proc_cg, root=cg_root, proc_root=proc_root, env={})
+    assert res["errors"] == {}
+    assert res["skipped"] == {}
+    assert (api / "memory.min").read_text(encoding="utf-8") == str(1024 ** 3)
+    assert (api / "memory.low").read_text(encoding="utf-8") == str(3 * 1024 ** 3)
+    assert (api / "memory.swap.max").read_text(encoding="utf-8") == "0"
+    assert (api / "cpu.weight").read_text(encoding="utf-8") == "400"
+    for cg in (agents, workers):
+        assert (cg / "memory.min").read_text(encoding="utf-8") == "0"
+        assert (cg / "memory.low").read_text(encoding="utf-8") == "0"
+        assert (cg / "memory.swap.max").read_text(encoding="utf-8") == "max"
+        assert (cg / "cpu.weight").read_text(encoding="utf-8") == "50"
+
+    # Env overrides take effect cleanly.
+    res_override = agent_cgroups.apply_controller_subgroup_limits(
+        proc_cgroup=proc_cg,
+        root=cg_root,
+        proc_root=proc_root,
+        env={
+            "ORCHESTRA_API_MEMORY_MIN": "512M",
+            "ORCHESTRA_API_MEMORY_LOW": "2G",
+            "ORCHESTRA_API_MEMORY_SWAP_MAX": "256M",
+            "ORCHESTRA_API_CPU_WEIGHT": "500",
+            "ORCHESTRA_AGENTS_CPU_WEIGHT": "25",
+        },
+    )
+    assert res_override["errors"] == {}
+    assert (api / "memory.min").read_text(encoding="utf-8") == str(512 * 1024 ** 2)
+    assert (api / "memory.low").read_text(encoding="utf-8") == str(2 * 1024 ** 3)
+    assert (api / "memory.swap.max").read_text(encoding="utf-8") == str(256 * 1024 ** 2)
+    assert (api / "cpu.weight").read_text(encoding="utf-8") == "500"
+    assert (agents / "cpu.weight").read_text(encoding="utf-8") == "25"
+    assert (workers / "cpu.weight").read_text(encoding="utf-8") == "25"
+
+
+def test_apply_controller_subgroup_limits_skips_swap_zero_on_gate_failure(tmp_path):
+    from app import agent_cgroups
+
+    cg_root, _service, api, agents, workers, proc_root = _make_fake_service_tree(tmp_path)
+    (api / "memory.swap.max").write_text("max", encoding="utf-8")
+    _write_proc_entry(proc_root, 1000, "python", "/usr/bin/python -m uvicorn app.main:app --fd 3", swap_kb=0)
+    _write_proc_entry(proc_root, 2001, "antigravity", "/opt/bin/antigravity acp", swap_kb=100 * 1024)
+    (api / "cgroup.procs").write_text("1000\n2001\n", encoding="utf-8")
+    (api / "memory.swap.current").write_text(str(100 * 1024 ** 2), encoding="utf-8")
+    proc_cg = tmp_path / "proc_self_cgroup"
+    proc_cg.write_text("0::/system.slice/orchestra.service/orchestra-api\n", encoding="utf-8")
+
+    # Heavy offender blocks orchestra-api/memory.swap.max=0 while keeping positive floors & uncapped workers.
+    res_heavy = agent_cgroups.apply_controller_subgroup_limits(
+        proc_cgroup=proc_cg, root=cg_root, proc_root=proc_root, env={},
+    )
+    assert "orchestra-api/memory.swap.max" in res_heavy["skipped"]
+    assert "heavy non-controller" in res_heavy["skipped"]["orchestra-api/memory.swap.max"]
+    assert (api / "memory.swap.max").read_text(encoding="utf-8") == "max"
+    assert (api / "memory.min").read_text(encoding="utf-8") == str(1024 ** 3)
+    assert (api / "memory.low").read_text(encoding="utf-8") == str(3 * 1024 ** 3)
+    assert (api / "cpu.weight").read_text(encoding="utf-8") == "400"
+    assert (workers / "memory.swap.max").read_text(encoding="utf-8") == "max"
+    assert (agents / "cpu.weight").read_text(encoding="utf-8") == "50"
+
+    # Non-controller swap > 512 MiB without heavy name also blocks memory.swap.max=0.
+    _write_proc_entry(proc_root, 3003, "helper_blob", "/usr/bin/helper", swap_kb=600 * 1024)
+    (api / "cgroup.procs").write_text("1000\n3003\n", encoding="utf-8")
+    (api / "memory.swap.current").write_text(str(600 * 1024 ** 2), encoding="utf-8")
+    res_swap = agent_cgroups.apply_controller_subgroup_limits(
+        proc_cgroup=proc_cg, root=cg_root, proc_root=proc_root, env={},
+    )
+    assert "orchestra-api/memory.swap.max" in res_swap["skipped"]
+    assert "exceeds 512.0 MiB gate" in res_swap["skipped"]["orchestra-api/memory.swap.max"]
+    assert (api / "memory.swap.max").read_text(encoding="utf-8") == "max"
+
+    # Historical unmigrated cgroup v2 swap charge (>512 MiB) with 0 heavy procs and
+    # low resident non-controller VmSwap MUST pass and report residual_migrated_swap_mib.
+    _write_proc_entry(proc_root, 4004, "ssh", "ssh -N -D 127.0.0.1:40000", swap_kb=11 * 1024)
+    (api / "cgroup.procs").write_text("1000\n4004\n", encoding="utf-8")
+    (api / "memory.swap.current").write_text(str(1075 * 1024 ** 2), encoding="utf-8")
+    res_residual = agent_cgroups.apply_controller_subgroup_limits(
+        proc_cgroup=proc_cg, root=cg_root, proc_root=proc_root, env={},
+    )
+    assert res_residual["skipped"] == {}
+    assert res_residual["errors"] == {}
+    assert res_residual["residual_migrated_swap_mib"] == pytest.approx(1064.0, abs=0.1)
+    assert (api / "memory.swap.max").read_text(encoding="utf-8") == "0"

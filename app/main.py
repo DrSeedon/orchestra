@@ -748,8 +748,12 @@ async def lifespan(app: FastAPI):
             agent_cgroup_error = "disabled under pytest"
             agent_cgroup_required = False
         else:
-            from app.agent_cgroups import initialize_agent_cgroup
+            from app.agent_cgroups import apply_controller_subgroup_limits, initialize_agent_cgroup
             agent_cgroup, agent_cgroup_error, agent_cgroup_required = initialize_agent_cgroup()
+            try:
+                apply_controller_subgroup_limits()
+            except Exception as exc:
+                logger.warning("controller subgroup cgroup limits skipped: %s", exc)
         app.state.agent_cgroup = str(agent_cgroup) if agent_cgroup else ""
         app.state.agent_cgroup_error = agent_cgroup_error
         app.state.agent_cgroup_required = agent_cgroup_required

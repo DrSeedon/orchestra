@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import logging
+import re
 import subprocess
 from pathlib import Path
+from typing import Any, Mapping
 
 
 # Fixed shares of the service limits, independent of current usage, so every startup
@@ -25,6 +27,23 @@ AGENTS_SWAP_MAX_CAP_BYTES = 1024 ** 3
 AGENT_OOM_SCORE_ADJ = 1000
 HOST_MEMINFO_PATH = Path("/proc/meminfo")
 OOM_SCORE_ADJ_PATH = Path("/proc/self/oom_score_adj")
+DEFAULT_API_MEMORY_MIN = "1G"
+DEFAULT_API_MEMORY_LOW = "3G"
+DEFAULT_API_MEMORY_SWAP_MAX = "0"
+DEFAULT_API_CPU_WEIGHT = "400"
+DEFAULT_AGENTS_CPU_WEIGHT = "50"
+CONTROLLER_SWAP_GATE_MIB = 512.0
+# Heavy non-controller process patterns that must be evacuated from `orchestra-api`
+# before tightening `orchestra-api/memory.swap.max`.
+HEAVY_PROCESS_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bantigravity\b", re.IGNORECASE),
+    re.compile(r"\b1cv8\b", re.IGNORECASE),
+    re.compile(r"\b(?:chromium|chrome|playwright)\b", re.IGNORECASE),
+    re.compile(r"\bmcp_stdio\.py\b", re.IGNORECASE),
+    re.compile(r"\b(?:codex|claude|grok)\b", re.IGNORECASE),
+)
+_CGROUP_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+_CGROUP_SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMGT])?B?$", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
 
@@ -366,6 +385,265 @@ def acp_worker_process_options(
                 pass
 
     return {"preexec_fn": _preexec}
+
+
+def _parse_cgroup_bytes(raw: str | int | None) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val or val.lower() in {"none", "off", "unset"}:
+        return None
+    if val.lower() in {"max", "infinity"}:
+        return "max"
+    match = _CGROUP_SIZE_RE.fullmatch(val)
+    if match is None:
+        raise ValueError(f"invalid cgroup byte limit: {raw!r}")
+    return str(int(float(match.group(1)) * _CGROUP_SIZE_UNITS[(match.group(2) or "").upper()]))
+
+
+def _parse_cpu_weight(raw: str | int | None) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    weight = int(val)
+    if not 1 <= weight <= 10000:
+        raise ValueError(f"cpu.weight out of range [1, 10000]: {weight}")
+    return str(weight)
+
+
+def _is_controller_uvicorn_proc(pid: int, cmdline: str, main_pid: int | None) -> bool:
+    if main_pid is not None and pid == main_pid:
+        return True
+    cmd = cmdline.lower()
+    return "uvicorn" in cmd and "app.main:app" in cmd
+
+
+def _is_heavy_non_controller_proc(comm: str, cmdline: str) -> bool:
+    haystack = f"{comm} {cmdline}"
+    return any(pat.search(haystack) for pat in HEAVY_PROCESS_PATTERNS)
+
+
+def _check_controller_swap_gate(
+    api_cg: Path,
+    *,
+    proc_root: Path = Path("/proc"),
+    main_pid: int | None = None,
+    swap_threshold_mib: float = CONTROLLER_SWAP_GATE_MIB,
+) -> tuple[bool, list[str], float]:
+    """Verify no heavy non-controller process or >threshold resident swap sits in `orchestra-api`.
+
+    In Linux cgroup v2, live-migrating a process out of `orchestra-api` leaves its
+    historical `memory.swap.current` charge behind (no-charge-migration). Only
+    currently resident non-controller `VmSwap` is gated; excess cgroup charge is
+    surfaced as informational `residual_migrated_swap_mib`.
+    """
+    procs_file = api_cg / "cgroup.procs"
+    if not procs_file.exists():
+        return True, [], 0.0
+    try:
+        raw_pids = procs_file.read_text(encoding="utf-8").split()
+    except OSError as exc:
+        return False, [f"cannot read {procs_file}: {exc}"], 0.0
+
+    controller_swap_bytes = 0
+    resident_non_ctrl_swap_bytes = 0
+    heavy_pids: list[str] = []
+    for token in raw_pids:
+        if not token.isdigit():
+            continue
+        pid = int(token)
+        pdir = proc_root / token
+        if not pdir.is_dir():
+            continue
+        try:
+            comm = (pdir / "comm").read_text(encoding="utf-8").strip()
+        except OSError:
+            comm = ""
+        try:
+            cmdline = (pdir / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            cmdline = ""
+        swap_kb = 0
+        try:
+            for line in (pdir / "status").read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmSwap:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        swap_kb = int(parts[1])
+                    break
+        except OSError:
+            pass
+        if _is_controller_uvicorn_proc(pid, cmdline, main_pid):
+            controller_swap_bytes += swap_kb * 1024
+            continue
+        resident_non_ctrl_swap_bytes += swap_kb * 1024
+        if _is_heavy_non_controller_proc(comm, cmdline):
+            heavy_pids.append(f"{pid}:{comm or '?'}")
+
+    resident_non_ctrl_swap_mib = resident_non_ctrl_swap_bytes / (1024.0 * 1024.0)
+    residual_migrated_swap_mib = 0.0
+    swap_cur_file = api_cg / "memory.swap.current"
+    if swap_cur_file.exists():
+        try:
+            swap_cur_raw = swap_cur_file.read_text(encoding="utf-8").strip()
+            if swap_cur_raw.isdigit():
+                cg_swap_bytes = int(swap_cur_raw)
+                residual_bytes = max(0, cg_swap_bytes - (controller_swap_bytes + resident_non_ctrl_swap_bytes))
+                residual_migrated_swap_mib = residual_bytes / (1024.0 * 1024.0)
+        except OSError:
+            pass
+
+    reasons: list[str] = []
+    if heavy_pids:
+        reasons.append(
+            f"{len(heavy_pids)} heavy non-controller process(es) still reside in {api_cg.name} "
+            f"({', '.join(heavy_pids[:5])})"
+        )
+    if resident_non_ctrl_swap_mib > swap_threshold_mib:
+        reasons.append(
+            f"resident non-controller swap in {api_cg.name} is {resident_non_ctrl_swap_mib:.1f} MiB "
+            f"(exceeds {swap_threshold_mib:.1f} MiB gate)"
+        )
+    if residual_migrated_swap_mib > 0.0:
+        logger.info(
+            "%s has residual_migrated_swap_mib=%.1f MiB (historical unmigrated cgroup v2 swap charge; safe for memory.swap.max=0)",
+            api_cg.name,
+            residual_migrated_swap_mib,
+        )
+    return not reasons, reasons, residual_migrated_swap_mib
+
+
+def _current_orchestra_api_service(
+    *,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    try:
+        lines = proc_cgroup.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith("0::"):
+            rel = line[3:].lstrip("/").rstrip("/")
+            if not rel:
+                return None
+            current = root / rel
+            if current.name == "orchestra-api" and current.parent.name == "orchestra.service":
+                return current.parent
+            return None
+    return None
+
+
+def _write_subgroup_knob(path: Path, value: str, *, label: str, applied: dict[str, str], errors: dict[str, str]) -> None:
+    if not path.exists():
+        return
+    try:
+        if path.read_text(encoding="utf-8").strip() != value:
+            path.write_text(value, encoding="utf-8")
+        applied[label] = value
+    except OSError as exc:
+        logger.warning("controller subgroup cgroup write failed (%s=%s): %s", label, value, exc)
+        errors[label] = str(exc)
+
+
+def apply_controller_subgroup_limits(
+    *,
+    service: Path | None = None,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    root: Path = Path("/sys/fs/cgroup"),
+    proc_root: Path = Path("/proc"),
+    env: Mapping[str, str] | None = None,
+    swap_threshold_mib: float = CONTROLLER_SWAP_GATE_MIB,
+    main_pid: int | None = None,
+) -> dict[str, Any]:
+    """Apply fail-safe subgroup limits so `orchestra-api` is protected without swap-capping workers."""
+    if service is None:
+        service = _current_orchestra_api_service(proc_cgroup=proc_cgroup, root=root)
+        if service is None:
+            return {"applied": {}, "skipped": {"scope": "not running in orchestra.service/orchestra-api"}, "errors": {}}
+    elif not service.is_dir():
+        return {"applied": {}, "skipped": {"scope": f"cgroup not present: {service}"}, "errors": {}}
+
+    cfg = os.environ if env is None else env
+    applied: dict[str, str] = {}
+    skipped: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    residual_migrated_swap_mib = 0.0
+
+    try:
+        agents_cpu_weight = _parse_cpu_weight(cfg.get("ORCHESTRA_AGENTS_CPU_WEIGHT", DEFAULT_AGENTS_CPU_WEIGHT))
+    except ValueError as exc:
+        logger.warning("invalid ORCHESTRA_AGENTS_CPU_WEIGHT: %s", exc)
+        agents_cpu_weight = DEFAULT_AGENTS_CPU_WEIGHT
+
+    try:
+        api_cpu_weight = _parse_cpu_weight(cfg.get("ORCHESTRA_API_CPU_WEIGHT", DEFAULT_API_CPU_WEIGHT))
+    except ValueError as exc:
+        logger.warning("invalid ORCHESTRA_API_CPU_WEIGHT: %s", exc)
+        api_cpu_weight = DEFAULT_API_CPU_WEIGHT
+
+    # 1. Keep `agents` and `agents/workers` completely un-capped on memory/swap and lower CPU priority.
+    for rel, label_prefix in (("agents", "agents"), ("agents/workers", "agents/workers")):
+        cg = service / rel
+        if not cg.is_dir():
+            continue
+        _write_subgroup_knob(cg / "memory.min", "0", label=f"{label_prefix}/memory.min", applied=applied, errors=errors)
+        _write_subgroup_knob(cg / "memory.low", "0", label=f"{label_prefix}/memory.low", applied=applied, errors=errors)
+        _write_subgroup_knob(cg / "memory.swap.max", "max", label=f"{label_prefix}/memory.swap.max", applied=applied, errors=errors)
+        if agents_cpu_weight is not None:
+            _write_subgroup_knob(cg / "cpu.weight", agents_cpu_weight, label=f"{label_prefix}/cpu.weight", applied=applied, errors=errors)
+
+    # 2. Protect `orchestra-api` positively; tighten `memory.swap.max` ONLY after pre-flight gate passes.
+    api_cg = service / "orchestra-api"
+    if api_cg.is_dir():
+        for fname, env_key, default in (
+            ("memory.min", "ORCHESTRA_API_MEMORY_MIN", DEFAULT_API_MEMORY_MIN),
+            ("memory.low", "ORCHESTRA_API_MEMORY_LOW", DEFAULT_API_MEMORY_LOW),
+        ):
+            raw = cfg.get(env_key, default)
+            try:
+                val = _parse_cgroup_bytes(raw)
+            except ValueError as exc:
+                logger.warning("invalid %s=%r: %s", env_key, raw, exc)
+                skipped[f"orchestra-api/{fname}"] = str(exc)
+                continue
+            if val is not None:
+                _write_subgroup_knob(api_cg / fname, val, label=f"orchestra-api/{fname}", applied=applied, errors=errors)
+        if api_cpu_weight is not None:
+            _write_subgroup_knob(api_cg / "cpu.weight", api_cpu_weight, label="orchestra-api/cpu.weight", applied=applied, errors=errors)
+
+        raw_swap = cfg.get("ORCHESTRA_API_MEMORY_SWAP_MAX", DEFAULT_API_MEMORY_SWAP_MAX)
+        try:
+            swap_val = _parse_cgroup_bytes(raw_swap)
+        except ValueError as exc:
+            logger.warning("invalid ORCHESTRA_API_MEMORY_SWAP_MAX=%r: %s", raw_swap, exc)
+            skipped["orchestra-api/memory.swap.max"] = str(exc)
+            swap_val = None
+        if swap_val is not None:
+            if swap_val == "max":
+                _write_subgroup_knob(api_cg / "memory.swap.max", swap_val, label="orchestra-api/memory.swap.max", applied=applied, errors=errors)
+            else:
+                gate_ok, reasons, residual_migrated_swap_mib = _check_controller_swap_gate(
+                    api_cg,
+                    proc_root=proc_root,
+                    main_pid=main_pid,
+                    swap_threshold_mib=swap_threshold_mib,
+                )
+                if gate_ok:
+                    _write_subgroup_knob(api_cg / "memory.swap.max", swap_val, label="orchestra-api/memory.swap.max", applied=applied, errors=errors)
+                else:
+                    reason = "; ".join(reasons)
+                    logger.warning("skipping orchestra-api/memory.swap.max=%s: %s", swap_val, reason)
+                    skipped["orchestra-api/memory.swap.max"] = reason
+
+    return {
+        "applied": applied,
+        "skipped": skipped,
+        "errors": errors,
+        "residual_migrated_swap_mib": residual_migrated_swap_mib,
+    }
 
 
 def agent_process_options(orchestrator: bool = False) -> dict:
