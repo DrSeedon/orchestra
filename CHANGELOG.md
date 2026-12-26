@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **Fixed** Direct file path scans in `scripts/secret_scan.py` now respect `--public`,
+  `--secrets-only`, and repository public scope instead of ignoring flags and running
+  only provider regexes. Paths are scanned with Layer 1/Layer 2 dictionary rules,
+  archive inspection, and `_safe_diagnostic` redaction, with accurate `--secrets-only`
+  scope notes and fail-closed `exit 2` handling on unreadable inputs or broken rules.
+
 - **Fixed** Verification report parsing (`app/goal_pytest.py`) now accepts pytest 9
   `SubtestReport` events during the active `"call"` phase without prematurely ending
   the parent test or marking clean subtest suites as `candidate_inconclusive`. It

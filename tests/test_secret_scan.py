@@ -373,3 +373,200 @@ def test_pre_push_external_private_repo_scope_and_ranges(tmp_path):
     assert "Репозиторий публичный" not in res_plain.stderr
     assert "Репозиторий приватный" not in res_plain.stderr
     assert "yandex-oauth" in res_plain.stderr
+
+
+def _make_isolated_core_and_private(tmp_path: Path, l1_entry: str, l2_entry: str):
+    core = tmp_path / "example-org" / "public-core"
+    _init_repo(core)
+    for rel in (
+        "app/__init__.py",
+        "app/forbidden_strings.py",
+        "app/publication_secrets.py",
+        "scripts/secret_scan.py",
+    ):
+        dst = core / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dst)
+    sec_dir = core / "data" / "secrets"
+    sec_dir.mkdir(parents=True)
+    l1_file = sec_dir / "forbidden-strings.txt"
+    l2_file = sec_dir / "public-forbidden-strings.txt"
+    l1_file.write_text(l1_entry + "\n", encoding="utf-8")
+    l2_file.write_text(l2_entry + "\n", encoding="utf-8")
+    _git_at(core, "add", "app", "scripts")
+    _git_at(core, "commit", "-qm", "core base")
+
+    priv = tmp_path / "example-org" / "private-repo"
+    _init_repo(priv)
+    (priv / "base.txt").write_text("clean\n", encoding="utf-8")
+    _git_at(priv, "add", "base.txt")
+    _git_at(priv, "commit", "-qm", "priv base")
+
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        forbidden_strings.ENV_VAR: str(l1_file),
+    }
+    scanner = [sys.executable, "-I", "-S", str(core / "scripts" / "secret_scan.py")]
+    return core, priv, sec_dir, env, scanner
+
+
+def test_paths_public_enforces_layer1_and_layer2_with_redaction(tmp_path):
+    _, priv, _, env, scanner = _make_isolated_core_and_private(
+        tmp_path, "ci:synthetic-l1-path-entry", "ci:synthetic-l2-path-brand"
+    )
+    target_dir = tmp_path / "files"
+    target_dir.mkdir()
+    clean = target_dir / "clean.txt"
+    clean.write_text("harmless content\n", encoding="utf-8")
+    l2_hit = target_dir / "note.txt"
+    l2_hit.write_text("mentions Synthetic-L2-Path-Brand\n", encoding="utf-8")
+    l1_named_l2 = target_dir / "synthetic-l2-path-brand.txt"
+    l1_named_l2.write_text("value=SYNTHETIC-L1-PATH-ENTRY\n", encoding="utf-8")
+    bin_l2 = target_dir / "blob.bin"
+    bin_l2.write_bytes(b"\x80\xff\x00Synthetic-L2-Path-Brand\n")
+    gz_l2 = target_dir / "bundle.gz"
+    gz_l2.write_bytes(gzip.compress(b"Synthetic-L2-Path-Brand\n"))
+
+    # Without --public in a private repo, Layer 2 is skipped.
+    res_priv_no_flag = subprocess.run([*scanner, str(l2_hit)], cwd=priv, env=env, capture_output=True, text=True)
+    assert res_priv_no_flag.returncode == 0, res_priv_no_flag.stderr
+
+    res_clean = subprocess.run([*scanner, "--public", str(clean)], cwd=priv, env=env, capture_output=True, text=True)
+    assert res_clean.returncode == 0, res_clean.stderr
+
+    for bad, expected_label in (
+        (l2_hit, "public-forbidden-string"),
+        (l1_named_l2, "forbidden-string"),
+        (bin_l2, "public-forbidden-string"),
+        (gz_l2, "public-forbidden-string"),
+    ):
+        res = subprocess.run([*scanner, "--public", str(bad)], cwd=priv, env=env, capture_output=True, text=True)
+        assert res.returncode == 1, f"{bad}: {res.stderr}"
+        assert expected_label in res.stderr
+        assert "synthetic-l1-path-entry" not in res.stderr.lower()
+        assert "synthetic-l2-path-brand" not in res.stderr.lower()
+        assert "Репозиторий публичный" in res.stderr
+
+    res_multi = subprocess.run(
+        [*scanner, "--public", str(clean), str(l2_hit)],
+        cwd=priv, env=env, capture_output=True, text=True,
+    )
+    assert res_multi.returncode == 1
+    assert "public-forbidden-string" in res_multi.stderr
+    assert "synthetic-l2-path-brand" not in res_multi.stderr.lower()
+
+
+def test_paths_secrets_only_enforces_layer1_and_regex_skips_layer2(tmp_path):
+    core, priv, sec_dir, env, scanner = _make_isolated_core_and_private(
+        tmp_path, "ci:synthetic-l1-only", "ci:synthetic-l2-skip"
+    )
+    # Even with explicit PUBLIC_ENV_VAR set, --secrets-only must skip Layer 2.
+    env = {**env, forbidden_strings.PUBLIC_ENV_VAR: str(sec_dir / "public-forbidden-strings.txt")}
+    token = "y0_" + "Z" * 40
+    l2_file = tmp_path / "l2.txt"
+    l2_file.write_text("Synthetic-L2-Skip\n", encoding="utf-8")
+    l1_file = tmp_path / "l1.txt"
+    l1_file.write_text("Synthetic-L1-Only\n", encoding="utf-8")
+    rx_file = tmp_path / "rx.txt"
+    rx_file.write_text(f"token={token}\n", encoding="utf-8")
+
+    for cwd in (core, priv):
+        res_l2 = subprocess.run(
+            [*scanner, "--secrets-only", str(l2_file)], cwd=cwd, env=env, capture_output=True, text=True
+        )
+        assert res_l2.returncode == 0, res_l2.stderr
+
+        res_l1 = subprocess.run(
+            [*scanner, "--secrets-only", str(l1_file)], cwd=cwd, env=env, capture_output=True, text=True
+        )
+        assert res_l1.returncode == 1
+        assert "forbidden-string" in res_l1.stderr
+        assert "synthetic-l1-only" not in res_l1.stderr.lower()
+        assert "--secrets-only" in res_l1.stderr
+        assert "Репозиторий публичный" not in res_l1.stderr
+        assert "Репозиторий приватный" not in res_l1.stderr
+
+        res_rx = subprocess.run(
+            [*scanner, "--secrets-only", str(rx_file)], cwd=cwd, env=env, capture_output=True, text=True
+        )
+        assert res_rx.returncode == 1
+        assert "yandex-oauth" in res_rx.stderr
+        assert token not in res_rx.stderr
+        assert "--secrets-only" in res_rx.stderr
+
+
+def test_paths_without_flags_follow_repo_scope(tmp_path):
+    core, priv, sec_dir, env, scanner = _make_isolated_core_and_private(
+        tmp_path, "ci:synthetic-l1-scope", "ci:synthetic-l2-scope"
+    )
+    l2_file = tmp_path / "l2.txt"
+    l2_file.write_text("Synthetic-L2-Scope\n", encoding="utf-8")
+    l1_file = tmp_path / "l1.txt"
+    l1_file.write_text("Synthetic-L1-Scope\n", encoding="utf-8")
+
+    res_core_l2 = subprocess.run([*scanner, str(l2_file)], cwd=core, env=env, capture_output=True, text=True)
+    assert res_core_l2.returncode == 1
+    assert "public-forbidden-string" in res_core_l2.stderr
+    assert "synthetic-l2-scope" not in res_core_l2.stderr.lower()
+    assert "Репозиторий публичный" in res_core_l2.stderr
+
+    res_priv_l2 = subprocess.run([*scanner, str(l2_file)], cwd=priv, env=env, capture_output=True, text=True)
+    assert res_priv_l2.returncode == 0, res_priv_l2.stderr
+
+    # Explicit PUBLIC_ENV_VAR override on direct CLI call (no GIT_PREFIX) enforces Layer 2.
+    env_override = {**env, forbidden_strings.PUBLIC_ENV_VAR: str(sec_dir / "public-forbidden-strings.txt")}
+    res_priv_override = subprocess.run(
+        [*scanner, str(l2_file)], cwd=priv, env=env_override, capture_output=True, text=True
+    )
+    assert res_priv_override.returncode == 1
+    assert "public-forbidden-string" in res_priv_override.stderr
+    assert "Репозиторий публичный" in res_priv_override.stderr
+
+    res_priv_l1 = subprocess.run([*scanner, str(l1_file)], cwd=priv, env=env, capture_output=True, text=True)
+    assert res_priv_l1.returncode == 1
+    assert "forbidden-string" in res_priv_l1.stderr
+    assert "synthetic-l1-scope" not in res_priv_l1.stderr.lower()
+    assert "Репозиторий публичный" not in res_priv_l1.stderr
+    assert "Репозиторий приватный" not in res_priv_l1.stderr
+
+
+def test_paths_fail_closed_on_bad_input_or_rules(tmp_path):
+    _, priv, _, env, scanner = _make_isolated_core_and_private(
+        tmp_path, "ci:synthetic-l1-err", "ci:synthetic-l2-err"
+    )
+    clean = tmp_path / "clean.txt"
+    clean.write_text("ok\n", encoding="utf-8")
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+
+    for bad_path in (tmp_path / "missing.txt", subdir):
+        res = subprocess.run([*scanner, "--public", str(bad_path)], cwd=priv, env=env, capture_output=True, text=True)
+        assert res.returncode == 2, res.stderr
+
+    if os.geteuid() != 0:
+        unreadable = tmp_path / "unreadable.txt"
+        unreadable.write_text("secret\n", encoding="utf-8")
+        unreadable.chmod(0)
+        try:
+            res_unreadable = subprocess.run(
+                [*scanner, "--public", str(unreadable)], cwd=priv, env=env, capture_output=True, text=True
+            )
+            assert res_unreadable.returncode == 2, res_unreadable.stderr
+        finally:
+            unreadable.chmod(0o600)
+
+    env_missing_l1 = {**env, forbidden_strings.ENV_VAR: str(tmp_path / "no-such-l1.txt")}
+    res_l1 = subprocess.run([*scanner, str(clean)], cwd=priv, env=env_missing_l1, capture_output=True, text=True)
+    assert res_l1.returncode == 2
+    assert "not found" in res_l1.stderr
+
+    empty_l2 = tmp_path / "empty-l2.txt"
+    empty_l2.write_text("# comment only\n", encoding="utf-8")
+    env_empty_l2 = {**env, forbidden_strings.PUBLIC_ENV_VAR: str(empty_l2)}
+    res_l2 = subprocess.run(
+        [*scanner, "--public", str(clean)], cwd=priv, env=env_empty_l2, capture_output=True, text=True
+    )
+    assert res_l2.returncode == 2
+    assert "0 active rules" in res_l2.stderr

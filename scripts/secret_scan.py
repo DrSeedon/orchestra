@@ -247,7 +247,9 @@ def main() -> int:
     ap.add_argument("paths", nargs="*", help="файлы на диске")
     args = ap.parse_args()
     include_public = False
-    if not args.secrets_only and (args.all_files or args.staged or args.pre_push or args.commit_msg):
+    if not args.secrets_only and (
+        args.all_files or args.staged or args.pre_push or args.commit_msg or args.paths
+    ):
         include_public = args.public or _include_public()
 
     findings: list[str] = []
@@ -263,9 +265,14 @@ def main() -> int:
             message = fh.read().decode("utf-8", "replace")
             findings += [_safe_diagnostic(item, rules)
                          for item in _scan_text(message, "commit message", rules)]
-    for path in args.paths:
-        with open(path, "rb") as fh:
-            findings += scan_text(fh.read().decode("utf-8", "replace"), path)
+    if args.paths:
+        rules = _forbidden_rules(include_public=include_public)
+        for path in args.paths:
+            with open(path, "rb") as fh:
+                data = fh.read()
+            found = _scan_text(data.decode("utf-8", "replace"), path, rules)
+            found += forbidden_strings.scan_archive(data, path, rules, scan_extra=scan_text)
+            findings += [_safe_diagnostic(item, rules) for item in found]
 
     if not findings:
         return 0
@@ -278,6 +285,11 @@ def main() -> int:
         scope_note = (
             "Репозиторий приватный (или режим --secrets-only): "
             "проверены только секреты/Layer 1 (без public-only Layer 2), история необратима."
+        )
+    elif args.secrets_only:
+        scope_note = (
+            "Режим --secrets-only: "
+            "проверены только секреты/Layer 1 (без public-only Layer 2)."
         )
     else:
         scope_note = "Проверьте значение перед коммитом или публикацией."
