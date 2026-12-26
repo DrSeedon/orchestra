@@ -6,6 +6,17 @@
 
 ## Unreleased
 
+- **Added** Positive cgroup resource protection for the Orchestra web controller and
+  runner daemon without imposing tight hard caps on worker workloads: in-process
+  Antigravity ACP spawns now enter the isolated `agents/workers` cgroup instead of
+  inheriting `orchestra-api`; `orchestra-runner` protects its `runner/` daemon subgroup
+  (`memory.min=128M`, `memory.swap.max=0`, `cpu.weight=400`), separates `orchestrators/`
+  (`cpu.weight=200`) from `agents/` (`cpu.weight=50`, child `Nice=10`), keeps worker
+  memory/swap/IO limits unset and opt-in by default with dynamic partition-to-whole-disk
+  `MAJOR:MINOR` resolution for `io.max`, and ships systemd drop-in templates under
+  `deploy/systemd/` alongside a `--dry-run`-first staged installer and verifier
+  (`scripts/apply_controller_isolation.py`) with a hard pre-flight evacuation gate.
+
 - **Fixed** Background job APIs (`POST/GET/DELETE /api/bg/jobs`), `BgJobManager`
   file I/O, `POST /api/report_bug` notification delivery, and `GET /api/logs/{id}/context`
   now offload synchronous SQLite and filesystem work off the asyncio event loop,

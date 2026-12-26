@@ -12,13 +12,10 @@ from .protocol import MAX_FRAME_BYTES, fields_of, RpcError, b64_decode, sha256_h
 from .spool import SpoolState, SpoolStore
 _IDLE_RING_MAX_BYTES, _READ_CHUNK_BYTES = 1024 * 1024, 65536
 def parse_signal(sig: str | int) -> int:
-    if isinstance(sig, int) and not isinstance(sig, bool):
-        return sig
+    if isinstance(sig, int) and not isinstance(sig, bool): return sig
     if isinstance(sig, str):
         name = sig.strip().upper()
-        val = getattr(signal, name if name.startswith("SIG") else f"SIG{name}", None)
-        if isinstance(val, int):
-            return int(val)
+        if isinstance(val := getattr(signal, name if name.startswith("SIG") else f"SIG{name}", None), int): return int(val)
     raise RpcError(ERR_INVALID_PARAMS, f"invalid signal: {sig!r}")
 def process_start_ticks(pid: int) -> str:
     with suppress(OSError):
@@ -26,8 +23,7 @@ def process_start_ticks(pid: int) -> str:
         return fields[19] if len(fields) > 19 else ""
     return ""
 def merge_env(env: dict[str, str] | None) -> dict[str, str]:
-    if env is not None and not isinstance(env, dict):
-        raise RpcError(ERR_INVALID_PARAMS, "env must be an object")
+    if env is not None and not isinstance(env, dict): raise RpcError(ERR_INVALID_PARAMS, "env must be an object")
     return dict(os.environ) | {str(k): str(v) for k, v in (env or {}).items()}
 @dataclass
 class TurnSubscriber:
@@ -109,33 +105,25 @@ class ProcessManager:
         return {**mp.summary(), "idempotent": False}
     async def write_stdin(self, *, proc_id: str, command_id: str, data_b64: str) -> dict[str, Any]:
         proc_id, command_id, raw = validate_id("proc_id", proc_id), validate_id("command_id", command_id), b64_decode(data_b64)
-        if (mp := self._procs.get(proc_id)) is None:
-            raise RpcError(ERR_UNKNOWN_PROC, f"unknown proc_id: {proc_id}")
+        if (mp := self._procs.get(proc_id)) is None: raise RpcError(ERR_UNKNOWN_PROC, f"unknown proc_id: {proc_id}")
         return await self._write_stdin_locked(mp, command_id, raw)
     async def _write_stdin_locked(self, mp: ManagedProcess, command_id: str, raw: bytes) -> dict[str, Any]:
         digest = sha256_hex(raw)
         async with mp.stdin_lock:
             if (existing := mp.commands.get(command_id)) is not None:
-                if existing["sha256"] != digest:
-                    raise RpcError(ERR_CONFLICT, f"command_id {command_id!r} reused with different payload")
+                if existing["sha256"] != digest: raise RpcError(ERR_CONFLICT, f"command_id {command_id!r} reused with different payload")
                 return {"proc_id": mp.proc_id, "command_id": command_id, "status": existing["status"], "deduped": True, "bytes_written": existing["bytes"]}
-            if mp.state != "running" or mp.process.stdin is None or mp.process.stdin.is_closing():
-                raise RpcError(ERR_PROC_DEAD, f"process {mp.proc_id!r} stdin unavailable")
+            if mp.state != "running" or mp.process.stdin is None or mp.process.stdin.is_closing(): raise RpcError(ERR_PROC_DEAD, f"process {mp.proc_id!r} stdin unavailable")
             entry = {"status": "intent", "sha256": digest, "bytes": len(raw), "ts": time.time()}
-            mp.commands[command_id] = entry
-            self._save_res("proc", mp.proc_id, status="running", pid=mp.pid, commands=mp.commands)
-            try:
-                mp.process.stdin.write(raw); await asyncio.wait_for(mp.process.stdin.drain(), timeout=5.0)
+            mp.commands[command_id] = entry; self._save_res("proc", mp.proc_id, status="running", pid=mp.pid, commands=mp.commands)
+            try: mp.process.stdin.write(raw); await asyncio.wait_for(mp.process.stdin.drain(), timeout=5.0)
             except (BrokenPipeError, ConnectionResetError, OSError, asyncio.TimeoutError) as exc:
-                entry["status"] = "failed"
-                self._save_res("proc", mp.proc_id, status=mp.state, pid=mp.pid, commands=mp.commands)
+                entry["status"] = "failed"; self._save_res("proc", mp.proc_id, status=mp.state, pid=mp.pid, commands=mp.commands)
                 raise RpcError(ERR_PROC_DEAD, f"stdin write failed: {exc}") from exc
-            entry["status"] = "written"
-            self._save_res("proc", mp.proc_id, status="running", pid=mp.pid, commands=mp.commands)
+            entry["status"] = "written"; self._save_res("proc", mp.proc_id, status="running", pid=mp.pid, commands=mp.commands)
             return {"proc_id": mp.proc_id, "command_id": command_id, "status": "written", "deduped": False, "bytes_written": len(raw)}
     async def kill(self, *, proc_id: str, sig: str | int = "SIGTERM", grace_s: float = 5.0) -> dict[str, Any]:
-        if (mp := self._procs.get(validate_id("proc_id", proc_id))) is None:
-            raise RpcError(ERR_UNKNOWN_PROC, f"unknown proc_id: {proc_id}")
+        if (mp := self._procs.get(validate_id("proc_id", proc_id))) is None: raise RpcError(ERR_UNKNOWN_PROC, f"unknown proc_id: {proc_id}")
         signum = parse_signal(sig)
         if mp.state == "running":
             if mp.active_turn is not None:
@@ -143,8 +131,7 @@ class ProcessManager:
                 mp.active_turn.terminal_reason = mp.active_turn.terminal_reason or "killed"
             await self.cgroups.terminate_and_reap(mp.placement, mp.process, mp.pid, signum, grace_s, mp.wait_task)
         return mp.summary()
-    def list_procs(self) -> list[dict[str, Any]]:
-        return [mp.summary() for mp in self._procs.values()]
+    def list_procs(self) -> list[dict[str, Any]]: return [mp.summary() for mp in self._procs.values()]
     async def start_turn(self, *, turn_id: str, proc_id: str, command_id: str | None = None, stdin_frame_b64: str = "", deadline_at: float | None = None) -> dict[str, Any]:
         turn_id, proc_id = validate_id("turn_id", turn_id), validate_id("proc_id", proc_id)
         cmd_id = validate_id("command_id", command_id or f"turn-start:{turn_id}")
@@ -152,69 +139,51 @@ class ProcessManager:
         stdin_sha = sha256_hex(raw_stdin)
         fp = sha256_hex(json.dumps({"proc_id": proc_id, "command_id": cmd_id, "stdin_sha": stdin_sha}, sort_keys=True).encode())
         if turn_id in self._turns:
-            if self._turn_fp.get(turn_id) not in (None, fp):
-                raise RpcError(ERR_CONFLICT, f"turn_id {turn_id!r} already reserved with different params")
+            if self._turn_fp.get(turn_id) not in (None, fp): raise RpcError(ERR_CONFLICT, f"turn_id {turn_id!r} already reserved with different params")
             return {**self._turns[turn_id].summary(), "idempotent": True}
-        if (mp := self._procs.get(proc_id)) is None:
-            raise RpcError(ERR_UNKNOWN_PROC, f"unknown proc_id: {proc_id}")
-        if mp.state != "running":
-            raise RpcError(ERR_PROC_DEAD, f"process {proc_id!r} is not running")
+        if (mp := self._procs.get(proc_id)) is None: raise RpcError(ERR_UNKNOWN_PROC, f"unknown proc_id: {proc_id}")
+        if mp.state != "running": raise RpcError(ERR_PROC_DEAD, f"process {proc_id!r} is not running")
         started_at, dl = time.time(), float(deadline_at) if deadline_at is not None else None
         self._save_res("turn", turn_id, proc_id=proc_id, command_id=cmd_id, stdin_sha256=stdin_sha, write_state="intent" if raw_stdin else "none", deadline_at=dl, started_at=started_at)
         turn = ManagedTurn(turn_id, proc_id, cmd_id, self.instance_id, self.spool_store.open_turn(turn_id), dl, started_at)
-        previous = mp.active_turn
-        self._turns[turn_id], self._turn_fp[turn_id], mp.active_turn = turn, fp, turn
+        previous = mp.active_turn; self._turns[turn_id], self._turn_fp[turn_id], mp.active_turn = turn, fp, turn
         if previous is not None:
-            if previous.deadline_task is not None:
-                previous.deadline_task.cancel()
+            if previous.deadline_task is not None: previous.deadline_task.cancel()
             reservation = self.spool_store.load_reservation("turn", previous.turn_id) or {}
-            if self.spool_store.retire_committed(previous.spool, reservation):
-                previous.state, previous.subscriber = "done", None
+            if self.spool_store.retire_committed(previous.spool, reservation): previous.state, previous.subscriber = "done", None
         if raw_stdin:
             await self._write_stdin_locked(mp, cmd_id, raw_stdin)
             self._save_res("turn", turn_id, proc_id=proc_id, command_id=cmd_id, stdin_sha256=stdin_sha, write_state="written", deadline_at=dl, started_at=started_at)
-        if turn.deadline_at is not None:
-            turn.deadline_task = asyncio.create_task(self._enforce_deadline(mp, turn))
+        if turn.deadline_at is not None: turn.deadline_task = asyncio.create_task(self._enforce_deadline(mp, turn))
         return {**turn.summary(), "idempotent": False}
     def attach_turn(self, *, turn_id: str, after_seq: int, generation: int, send_frame: Callable[[str, dict[str, Any], str | None], None], records=None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         turn_id = validate_id("turn_id", turn_id)
-        if type(after_seq) is not int or after_seq < 0:
-            raise RpcError(ERR_INVALID_PARAMS, "after_seq must be a non-negative integer")
+        if type(after_seq) is not int or after_seq < 0: raise RpcError(ERR_INVALID_PARAMS, "after_seq must be a non-negative integer")
         if (turn := self._turns.get(turn_id)) is None:
             if self.spool_store.done_path(turn_id).exists():
                 recs = self.spool_store.read_after(turn_id, after_seq)
                 return {"turn_id": turn_id, "proc_id": "", "state": "done", "first_seq": 1 if recs else 0, "last_seq": recs[-1]["seq"] if recs else after_seq, "after_seq": after_seq, "spool_gap": False, "gap_reason": None, "terminal_digest": None, "deadline_at": None, "instance_id": self.instance_id}, recs
             raise RpcError(ERR_UNKNOWN_TURN, f"unknown turn_id: {turn_id}")
-        if turn_id not in self.spool_store._spools and not (turn.state == "done" and self.spool_store.done_path(turn_id).exists()):
-            raise RpcError(ERR_UNKNOWN_TURN, f"expired turn_id: {turn_id}")
+        if turn_id not in self.spool_store._spools and not (turn.state == "done" and self.spool_store.done_path(turn_id).exists()): raise RpcError(ERR_UNKNOWN_TURN, f"expired turn_id: {turn_id}")
         recs = records if records is not None else self.spool_store.read_after(turn_id, after_seq)
-        if turn.state == "active" and turn.spool.terminal_seq is not None:
-            turn.state = "terminal_unacked"
-        if turn.state == "active":
-            turn.subscriber = TurnSubscriber(generation, send_frame, recs[-1]["seq"] if recs else after_seq)
+        if turn.state == "active" and turn.spool.terminal_seq is not None: turn.state = "terminal_unacked"
+        if turn.state == "active": turn.subscriber = TurnSubscriber(generation, send_frame, recs[-1]["seq"] if recs else after_seq)
         return {**turn.summary(), "after_seq": after_seq}, recs
     def detach_controller(self, generation: int) -> None:
         for turn in self._turns.values():
-            if turn.subscriber is not None and turn.subscriber.generation == generation:
-                turn.subscriber, turn.spool.detached_at = None, time.time()
+            if turn.subscriber is not None and turn.subscriber.generation == generation: turn.subscriber, turn.spool.detached_at = None, time.time()
     def ack_turn(self, *, turn_id: str, through_seq: int, terminal_digest: str | None = None, committed_sha256: str | None = None) -> dict[str, Any]:
         turn_id = validate_id("turn_id", turn_id)
-        if type(through_seq) is not int or through_seq < 0:
-            raise RpcError(ERR_INVALID_PARAMS, "through_seq must be a non-negative integer")
-        try:
-            res = self.spool_store.ack_turn(turn_id, through_seq, terminal_digest, committed_sha256)
-        except KeyError as exc:
-            raise RpcError(ERR_UNKNOWN_TURN, f"unknown turn_id: {turn_id}") from exc
+        if type(through_seq) is not int or through_seq < 0: raise RpcError(ERR_INVALID_PARAMS, "through_seq must be a non-negative integer")
+        try: res = self.spool_store.ack_turn(turn_id, through_seq, terminal_digest, committed_sha256)
+        except KeyError as exc: raise RpcError(ERR_UNKNOWN_TURN, f"unknown turn_id: {turn_id}") from exc
         turn = self._turns.get(turn_id)
-        if turn is not None and res.get("committed") and turn.deadline_task is not None:
-            turn.deadline_task.cancel()
+        if turn is not None and res.get("committed") and turn.deadline_task is not None: turn.deadline_task.cancel()
         if turn is not None and res.get("released"):
             turn.state, turn.subscriber = "done", None
-            if (mp := self._procs.get(turn.proc_id)) is not None and mp.active_turn is turn:
-                mp.active_turn = None
+            if (mp := self._procs.get(turn.proc_id)) is not None and mp.active_turn is turn: mp.active_turn = None
         return res
-    def list_active_turns(self) -> list[dict[str, Any]]:
-        return [t.summary() for t in self._turns.values() if t.turn_id in self.spool_store._spools and t.state in ("active", "terminal_unacked")]
+    def list_active_turns(self) -> list[dict[str, Any]]: return [t.summary() for t in self._turns.values() if t.turn_id in self.spool_store._spools and t.state in ("active", "terminal_unacked")]
     def _emit_record(self, turn: ManagedTurn, stream: str, data: bytes) -> dict[str, Any]:
         rec = self.spool_store.append(turn.turn_id, stream, data)
         if (sub := turn.subscriber) is not None and rec["seq"] > sub.last_sent_seq:
@@ -225,58 +194,46 @@ class ProcessManager:
                 turn.subscriber = None
         return rec
     async def _read_stream(self, mp: ManagedProcess, stream_name: str, reader: asyncio.StreamReader | None) -> None:
-        if reader is None:
-            return
+        if reader is None: return
         buf = bytearray()
         while chunk := await reader.read(_READ_CHUNK_BYTES):
             buf.extend(chunk)
             while (nl := buf.find(b"\n")) != -1 or len(buf) >= MAX_FRAME_BYTES:
                 cut = nl + 1 if nl != -1 else MAX_FRAME_BYTES
                 self._handle_output(mp, stream_name, bytes(buf[:cut])); del buf[:cut]
-        if buf:
-            self._handle_output(mp, stream_name, bytes(buf))
+        if buf: self._handle_output(mp, stream_name, bytes(buf))
     def _handle_output(self, mp: ManagedProcess, stream_name: str, frame: bytes) -> None:
         if mp.active_turn is not None and mp.active_turn.state == "active":
-            self._emit_record(mp.active_turn, stream_name, frame)
-            return
+            self._emit_record(mp.active_turn, stream_name, frame); return
         mp.idle_buffer.append((stream_name, frame)); mp.idle_bytes += len(frame)
-        while mp.idle_bytes > _IDLE_RING_MAX_BYTES and mp.idle_buffer:
-            mp.idle_bytes -= len(mp.idle_buffer.popleft()[1])
+        while mp.idle_bytes > _IDLE_RING_MAX_BYTES and mp.idle_buffer: mp.idle_bytes -= len(mp.idle_buffer.popleft()[1])
     async def _wait_exit(self, mp: ManagedProcess) -> None:
         rc = await mp.process.wait()
         if tasks := [t for t in (mp.stdout_task, mp.stderr_task) if t is not None]:
-            with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
+            with suppress(asyncio.TimeoutError): await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
         mp.exit_code, mp.exited_at, mp.state = rc, time.time(), "exited"
         self.cgroups.cleanup_group(mp.placement)
         self._save_res("proc", mp.proc_id, status="exited", pid=mp.pid, exit_code=rc, commands=mp.commands)
         if (turn := mp.active_turn) is not None and turn.state == "active":
-            if turn.deadline_task is not None:
-                turn.deadline_task.cancel()
+            if turn.deadline_task is not None: turn.deadline_task.cancel()
             payload = {"reason": turn.terminal_reason or "proc_exit", "exit_code": rc, "proc_id": mp.proc_id}
             self._emit_record(turn, "terminal", json.dumps(payload, separators=(",", ":")).encode())
             turn.state, turn.subscriber = "terminal_unacked", None
     async def _enforce_deadline(self, mp: ManagedProcess, turn: ManagedTurn) -> None:
         with suppress(asyncio.CancelledError):
             assert turn.deadline_at is not None
-            if (wait_s := turn.deadline_at - time.time()) > 0:
-                await asyncio.sleep(wait_s)
+            if (wait_s := turn.deadline_at - time.time()) > 0: await asyncio.sleep(wait_s)
             turn.terminal_reason = "deadline_exceeded"
             for sig, grace_s in ((signal.SIGINT, self.deadline_int_grace_s), (signal.SIGTERM, self.deadline_term_grace_s), (signal.SIGKILL, 0.0)):
-                if turn.state != "active" or mp.active_turn is not turn or mp.state != "running":
-                    return
+                if turn.state != "active" or mp.active_turn is not turn or mp.state != "running": return
                 self._emit_record(turn, "meta", json.dumps({"event": "deadline_signal", "signal": sig.name}).encode())
                 self.cgroups.kill_group(mp.placement, mp.pid, int(sig))
                 if grace_s > 0:
                     with suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(mp.process.wait(), timeout=grace_s)
-                        return
+                        await asyncio.wait_for(mp.process.wait(), timeout=grace_s); return
     async def shutdown(self, *, kill_children: bool = True) -> None:
         for turn in self._turns.values():
-            if turn.deadline_task is not None:
-                turn.deadline_task.cancel()
-        if kill_children:
-            await self.cgroups.stop_children(self._procs.values())
+            if turn.deadline_task is not None: turn.deadline_task.cancel()
+        if kill_children: await self.cgroups.stop_children(self._procs.values())
         for mp in self._procs.values():
-            for task in filter(None, (mp.wait_task, mp.stdout_task, mp.stderr_task)):
-                task.cancel()
+            for task in filter(None, (mp.wait_task, mp.stdout_task, mp.stderr_task)): task.cancel()

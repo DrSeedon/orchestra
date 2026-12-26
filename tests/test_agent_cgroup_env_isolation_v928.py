@@ -44,3 +44,111 @@ def test_explicit_required_group_still_refuses_provider_launch(monkeypatch):
     monkeypatch.setenv("ORCHESTRA_AGENT_CGROUP_REQUIRED", "1")
     with pytest.raises(RuntimeError, match="delegated agent cgroup is unavailable"):
         agent_process_options()
+
+
+def test_acp_worker_cgroup_placement_and_discovery(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from app import acp_mux, agent_cgroups
+
+    # 1. Discovery from fake orchestra.service cgroup tree when env vars are absent.
+    cg_root = tmp_path / "cgroup"
+    workers = cg_root / "system.slice" / "orchestra.service" / "agents" / "workers"
+    workers.mkdir(parents=True)
+    procs_file = workers / "cgroup.procs"
+    procs_file.write_text("", encoding="utf-8")
+    proc_cg = tmp_path / "proc_self_cgroup"
+    proc_cg.write_text("0::/system.slice/orchestra.service/orchestra-api\n", encoding="utf-8")
+
+    monkeypatch.delenv("ORCHESTRA_AGENT_CGROUP", raising=False)
+    monkeypatch.delenv("ORCHESTRA_AGENT_ROOT", raising=False)
+    assert agent_cgroups.ensure_worker_cgroup(proc_cgroup=proc_cg, root=cg_root) == workers
+
+    # Standalone mux service (outside orchestra.service) returns None -> no-op.
+    standalone_cg = tmp_path / "proc_standalone_cgroup"
+    standalone_cg.write_text("0::/system.slice/agy-hub-mux.service\n", encoding="utf-8")
+    assert agent_cgroups.ensure_worker_cgroup(proc_cgroup=standalone_cg, root=cg_root) is None
+    assert agent_cgroups.acp_worker_process_options(proc_cgroup=standalone_cg, root=cg_root) == {}
+
+    # 2. Spawning a subprocess with acp_worker_process_options writes child PID into agents/workers/cgroup.procs.
+    monkeypatch.setenv("ORCHESTRA_AGENT_CGROUP", str(workers))
+    opts = agent_cgroups.acp_worker_process_options()
+    assert "preexec_fn" in opts
+    proc = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.getpid())"],
+        check=True,
+        capture_output=True,
+        text=True,
+        **opts,
+    )
+    child_pid = proc.stdout.strip()
+    assert child_pid.isdigit()
+    assert procs_file.read_text(encoding="utf-8").strip() == child_pid
+
+    # 3. Post-spawn defense-in-depth placement in app/acp_mux.py writes owner.process.pid into agents/workers.
+    procs_file.write_text("", encoding="utf-8")
+    fake_owner = SimpleNamespace(process=SimpleNamespace(pid=987654321, returncode=None))
+    assert acp_mux._ensure_acp_worker_isolation(fake_owner) is True
+    assert procs_file.read_text(encoding="utf-8").strip() == "987654321"
+
+
+@pytest.mark.asyncio
+async def test_acp_profile_start_applies_worker_cgroup_only_when_isolated(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app import antigravity_acp, backend_antigravity
+
+    workers = tmp_path / "workers"
+    workers.mkdir()
+    (workers / "cgroup.procs").write_text("", encoding="utf-8")
+    monkeypatch.setenv("ORCHESTRA_AGENT_CGROUP", str(workers))
+    monkeypatch.setattr(backend_antigravity, "_ensure_relay_profile", lambda _h: None)
+    monkeypatch.setattr(
+        backend_antigravity,
+        "relay_cli_environment",
+        lambda _h, _s: {"HOME": str(tmp_path)},
+    )
+
+    captured: list[dict] = []
+
+    class _FakeProc:
+        pid = 424242
+        returncode = None
+        stdin = AsyncMock()
+        stdout = AsyncMock()
+        stderr = AsyncMock()
+
+        def terminate(self):
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            return 0
+
+    async def _fake_exec(*cmd, **kwargs):
+        captured.append(kwargs)
+        raise OSError("stop-after-capture")
+
+    monkeypatch.setattr(antigravity_acp.asyncio, "create_subprocess_exec", _fake_exec)
+    relay_spec = {"binary_path": "/usr/bin/antigravity", "gateway_url": "http://127.0.0.1:9999"}
+
+    # In-process profile (_isolate_worker_cgroup=True default) receives preexec_fn.
+    prof1 = antigravity_acp.AcpProfile(tmp_path, relay_spec=relay_spec)
+    monkeypatch.setattr(prof1, "_check_settings", lambda: None)
+    with pytest.raises(antigravity_acp.AcpError):
+        await prof1.start()
+    assert len(captured) == 1
+    assert callable(captured[0].get("preexec_fn"))
+
+    # Standalone mux profile (_isolate_worker_cgroup=False) does NOT inject preexec_fn.
+    prof2 = antigravity_acp.AcpProfile(tmp_path, relay_spec=relay_spec)
+    prof2._isolate_worker_cgroup = False
+    monkeypatch.setattr(prof2, "_check_settings", lambda: None)
+    with pytest.raises(antigravity_acp.AcpError):
+        await prof2.start()
+    assert len(captured) == 2
+    assert "preexec_fn" not in captured[1]

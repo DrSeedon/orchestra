@@ -875,12 +875,17 @@ class AcpProfile:
                     use_par_server = False
                     client_info = {"name": "orchestra", "version": "1"}
                 stage = "spawn"
+                spawn_options: dict = {}
+                if getattr(self, "_isolate_worker_cgroup", True):
+                    from app.agent_cgroups import acp_worker_process_options
+                    spawn_options = acp_worker_process_options()
                 self.process = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(self.home), env=env,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, start_new_session=True,
                     limit=_STDIO_LIMIT,
+                    **spawn_options,
                 )
                 stage = "initialize"
                 self._reader = asyncio.create_task(self._read())

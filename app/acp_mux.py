@@ -355,6 +355,16 @@ def _orchestra_mcp_servers(configs, app_sid, token, *, replacement=False):
     return servers, mcp_name
 
 
+def _ensure_acp_worker_isolation(owner) -> bool:
+    """Defense-in-depth placement of an in-process ACP daemon into `agents/workers`."""
+    proc = getattr(owner, "process", None)
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0 or getattr(proc, "returncode", None) is not None:
+        return False
+    from app.agent_cgroups import move_pid_to_worker_cgroup
+    return move_pid_to_worker_cgroup(pid)
+
+
 def _profile_status(home):
     owner = cached_profile(home)
     process = owner.process if owner else None
@@ -2006,6 +2016,8 @@ class Connection:
                 from app.backend_antigravity import _ensure_relay_profile
                 _ensure_relay_profile(self.home)
             owner._check_settings()
+            standalone = bool(self.mux and self.mux.standalone)
+            owner._isolate_worker_cgroup = not standalone
             if self.fallback:
                 executable = Path.home() / ".local/bin/agy.real"
                 if executable.resolve() != Path("/usr/local/libexec/orchestra-agy-ipc.py"):
@@ -2014,6 +2026,8 @@ class Connection:
             else:
                 await _check_egress_for_policy(self.policy)
                 await owner.start()
+            if not standalone:
+                _ensure_acp_worker_isolation(owner)
             config_hash = mcp_config_hash(cwd, servers, revision=self.mcp_revision)
             status = "attached"
             if sid is None or sid not in owner.sessions or owner.mux_config_hashes.get(sid) != config_hash:

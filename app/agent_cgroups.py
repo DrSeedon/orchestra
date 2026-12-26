@@ -268,6 +268,106 @@ def leave_workflow_cgroup(group: Path | None) -> None:
             pass
 
 
+def ensure_worker_cgroup(
+    *,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Resolve and verify a writable delegated `agents/workers` cgroup if available."""
+    candidates: list[Path] = []
+    if env_cg := os.environ.get("ORCHESTRA_AGENT_CGROUP", "").strip():
+        candidates.append(Path(env_cg))
+    if env_root := os.environ.get("ORCHESTRA_AGENT_ROOT", "").strip():
+        candidates.append(Path(env_root) / "workers")
+    try:
+        service = delegated_service_cgroup(proc_cgroup=proc_cgroup, root=root)
+    except (OSError, RuntimeError):
+        service = None
+    if service is not None:
+        candidates.append(service / "agents" / "workers")
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if not candidate.exists():
+            try:
+                if candidate.parent.exists() and os.access(candidate.parent, os.W_OK):
+                    candidate.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
+        procs = candidate / "cgroup.procs"
+        if procs.exists() and os.access(procs, os.W_OK):
+            return candidate
+    return None
+
+
+def move_pid_to_worker_cgroup(
+    pid: int,
+    target: Path | None = None,
+    *,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    root: Path = Path("/sys/fs/cgroup"),
+) -> bool:
+    """Place an existing child PID into the isolated `agents/workers` cgroup (fail-safe)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    cg = target if target is not None else ensure_worker_cgroup(proc_cgroup=proc_cgroup, root=root)
+    if cg is None:
+        return False
+    procs = cg / "cgroup.procs"
+    if not procs.exists():
+        return False
+    try:
+        rel_target = "/" + str(cg.resolve().relative_to(root.resolve())).lstrip("/")
+        pid_cg_path = Path(f"/proc/{pid}/cgroup")
+        if pid_cg_path.exists():
+            for line in pid_cg_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("0::") and line[3:].rstrip("/") == rel_target.rstrip("/"):
+                    return True
+    except (OSError, ValueError):
+        pass
+    try:
+        fd = os.open(str(procs), os.O_WRONLY)
+        try:
+            os.write(fd, str(pid).encode("ascii"))
+        finally:
+            os.close(fd)
+        return True
+    except OSError as exc:
+        logger.warning("cannot move pid %s to worker cgroup %s: %s", pid, cg, exc)
+        return False
+
+
+def acp_worker_process_options(
+    *,
+    target: Path | None = None,
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    root: Path = Path("/sys/fs/cgroup"),
+) -> dict:
+    """Return subprocess `preexec_fn` placing in-process ACP children into `agents/workers`."""
+    cg = target if target is not None else ensure_worker_cgroup(proc_cgroup=proc_cgroup, root=root)
+    if cg is None:
+        return {}
+    procs_path = str(cg / "cgroup.procs")
+    oom_path = str(OOM_SCORE_ADJ_PATH)
+    oom_bytes = str(AGENT_OOM_SCORE_ADJ).encode("ascii")
+
+    def _preexec() -> None:
+        for path, payload in ((oom_path, oom_bytes), (procs_path, str(os.getpid()).encode("ascii"))):
+            try:
+                fd = os.open(path, os.O_WRONLY)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
+    return {"preexec_fn": _preexec}
+
+
 def agent_process_options(orchestrator: bool = False) -> dict:
     # Orchestrators stay beside the API: they are part of the service the agent limits protect.
     if orchestrator:

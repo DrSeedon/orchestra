@@ -554,3 +554,173 @@ def test_runbook_and_rollback_drill_contracts():
         if mutating_re.search(line):
             for svc in protected:
                 assert svc not in line, f"cutover_runner.sh must never mutate {svc}: {line}"
+
+
+# ── 5. V-1960 / V-1964 Controller Protection Drop-ins & Staged Rollout Gate ──
+
+
+CONTROLLER_PROTECTION_DROPIN = DEPLOY_DIR / "systemd" / "55-controller-protection.conf"
+RUNNER_ISOLATION_DROPIN = DEPLOY_DIR / "systemd" / "55-runner-isolation.conf"
+ISOLATION_SCRIPT = SCRIPTS_DIR / "apply_controller_isolation.py"
+
+
+def test_controller_and_runner_isolation_dropin_contracts(tmp_path: Path):
+    """Verify positive-protection drop-ins, Priority #1 preservation, and systemd-analyze verify."""
+    assert CONTROLLER_PROTECTION_DROPIN.is_file()
+    assert RUNNER_ISOLATION_DROPIN.is_file()
+    assert ISOLATION_SCRIPT.is_file()
+    assert bool(ISOLATION_SCRIPT.stat().st_mode & stat.S_IXUSR)
+
+    ctrl = _parse_systemd_unit(CONTROLLER_PROTECTION_DROPIN)["Service"]
+    assert ctrl["MemoryMin"] == ["1G"]
+    assert ctrl["MemoryLow"] == ["3G"]
+    assert ctrl["MemorySwapMax"] == ["512M"]
+    assert ctrl["CPUWeight"] == ["400"]
+    assert ctrl["Nice"] == ["-5"]
+    assert "OOMScoreAdjust" not in ctrl, "controller drop-in must leave OOMScoreAdjust untouched"
+
+    run = _parse_systemd_unit(RUNNER_ISOLATION_DROPIN)["Service"]
+    assert run["Delegate"] == ["yes"]
+    assert run["DelegateSubgroup"] == ["runner"]
+    assert run["MemoryMin"] == ["128M"]
+    assert run["MemoryLow"] == ["256M"]
+    assert run["MemoryHigh"] == ["infinity"]
+    assert run["MemoryMax"] == ["infinity"]
+    envs = dict(item.split("=", 1) for item in run["Environment"])
+    assert envs["ORCHESTRA_RUNNER_DAEMON_MEMORY_MIN"] == "128M"
+    assert envs["ORCHESTRA_RUNNER_DAEMON_MEMORY_SWAP_MAX"] == "0"
+    assert envs["ORCHESTRA_RUNNER_DAEMON_CPU_WEIGHT"] == "400"
+    assert envs["ORCHESTRA_RUNNER_ORCHESTRATORS_CPU_WEIGHT"] == "200"
+    assert envs["ORCHESTRA_RUNNER_AGENTS_CPU_WEIGHT"] == "50"
+    assert envs["ORCHESTRA_RUNNER_AGENTS_NICE"] == "10"
+    assert "ORCHESTRA_RUNNER_AGENTS_IO_MAX" not in envs
+    assert "ORCHESTRA_RUNNER_AGENTS_MEMORY_MAX" not in envs
+
+    # Script must never invoke systemctl restart/stop/start/set-property on any service.
+    script_src = ISOLATION_SCRIPT.read_text(encoding="utf-8")
+    for forbidden in ('"restart"', '"stop"', '"set-property"', "'restart'", "'stop'", "'set-property'"):
+        assert forbidden not in script_src, f"apply_controller_isolation.py must not call {forbidden}"
+
+    if shutil.which("systemd-analyze") is None:
+        return
+    local_web = tmp_path / "orchestra.service"
+    local_web.write_text(_adapt_unit_for_local_verify(ORCHESTRA_UNIT.read_text(encoding="utf-8")), encoding="utf-8")
+    (tmp_path / "orchestra.socket").write_text(ORCHESTRA_SOCKET.read_text(encoding="utf-8"), encoding="utf-8")
+    local_runner = tmp_path / "orchestra-runner.service"
+    local_runner.write_text(_adapt_unit_for_local_verify(RUNNER_UNIT.read_text(encoding="utf-8")), encoding="utf-8")
+    (tmp_path / "orchestra.service.d").mkdir()
+    (tmp_path / "orchestra.service.d" / "55-controller-protection.conf").write_text(
+        CONTROLLER_PROTECTION_DROPIN.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (tmp_path / "orchestra-runner.service.d").mkdir()
+    (tmp_path / "orchestra-runner.service.d" / "55-runner-isolation.conf").write_text(
+        RUNNER_ISOLATION_DROPIN.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    proc = subprocess.run(
+        ["systemd-analyze", "verify", str(local_web), str(tmp_path / "orchestra.socket"), str(local_runner)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"systemd-analyze verify failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def _write_fake_proc(
+    proc_root: Path,
+    pid: int,
+    *,
+    ppid: int = 1,
+    comm: str,
+    cmdline: str,
+    rss_kb: int = 102400,
+    swap_kb: int = 0,
+    cgroup: str = "/system.slice/orchestra.service/orchestra-api",
+) -> None:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+    (pdir / "status").write_text(
+        f"Name:\t{comm}\nPPid:\t{ppid}\nVmRSS:\t{rss_kb} kB\nVmSwap:\t{swap_kb} kB\n",
+        encoding="utf-8",
+    )
+    stat_fields = ["0"] * 20
+    stat_fields[16] = "0"
+    (pdir / "stat").write_text(f"{pid} ({comm}) S {' '.join(stat_fields)}\n", encoding="utf-8")
+    (pdir / "oom_score_adj").write_text("800\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(cmdline.encode("utf-8").replace(b" ", b"\x00"))
+    (pdir / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
+
+
+def test_apply_controller_isolation_preflight_gate_and_staged_apply(tmp_path: Path):
+    """Hard refusal when heavy processes or >512 MiB swap remain in orchestra-api; clean apply once evacuated."""
+    cg_root = tmp_path / "cgroup"
+    api_cg = cg_root / "system.slice" / "orchestra.service" / "orchestra-api"
+    api_cg.mkdir(parents=True)
+    runner_agents = cg_root / "system.slice" / "orchestra-runner.service" / "agents"
+    runner_agents.mkdir(parents=True)
+    (runner_agents / "cgroup.controllers").write_text("cpu io memory\n", encoding="utf-8")
+    (runner_agents / "io.max").write_text("", encoding="utf-8")
+
+    proc_root = tmp_path / "proc"
+    systemd_dir = tmp_path / "systemd"
+    _write_fake_proc(
+        proc_root, 1000, comm="python", cmdline="/usr/bin/python -m uvicorn app.main:app --fd 3", swap_kb=50 * 1024
+    )
+    _write_fake_proc(
+        proc_root, 2001, ppid=1000, comm="antigravity", cmdline="/opt/bin/antigravity acp", swap_kb=900 * 1024
+    )
+    _write_fake_proc(
+        proc_root, 2002, ppid=1, comm="1cv8", cmdline="/opt/app/1cv8 ENTERPRISE", swap_kb=400 * 1024
+    )
+    (api_cg / "cgroup.procs").write_text("1000\n2001\n2002\n", encoding="utf-8")
+    (api_cg / "memory.swap.current").write_text(str(1350 * 1024 * 1024), encoding="utf-8")
+
+    base_args = [
+        sys.executable,
+        str(ISOLATION_SCRIPT),
+        "--cgroup-root", str(cg_root),
+        "--proc-root", str(proc_root),
+        "--systemd-dir", str(systemd_dir),
+        "--main-pid", "1000",
+    ]
+
+    # 1. --dry-run reports BLOCKED with exact offending PIDs + swap without mutating anything.
+    dry = subprocess.run([*base_args, "--dry-run"], capture_output=True, text=True, check=True, timeout=15)
+    assert "BLOCKED" in dry.stdout
+    assert "2001" in dry.stdout and "antigravity" in dry.stdout
+    assert "2002" in dry.stdout and "1cv8" in dry.stdout
+    assert not systemd_dir.exists()
+
+    # 2. --apply MUST refuse (rc=1) and NOT write 55-controller-protection.conf.
+    refused = subprocess.run([*base_args, "--apply"], capture_output=True, text=True, timeout=15)
+    assert refused.returncode == 1
+    assert "REFUSING" in refused.stderr
+    assert not (systemd_dir / "orchestra.service.d" / "55-controller-protection.conf").exists()
+
+    # 3. --apply --runner-only installs ONLY 55-runner-isolation.conf safely while orchestra-api is still blocked.
+    runner_only = subprocess.run([*base_args, "--apply", "--runner-only"], capture_output=True, text=True, timeout=15)
+    assert runner_only.returncode == 0, runner_only.stderr
+    assert (systemd_dir / "orchestra-runner.service.d" / "55-runner-isolation.conf").is_file()
+    assert not (systemd_dir / "orchestra.service.d" / "55-controller-protection.conf").exists()
+
+    # 4. Even with 0 heavy-pattern matches, non-controller swap > 512 MiB still triggers HARD REFUSAL.
+    _write_fake_proc(proc_root, 3003, ppid=1, comm="worker_blob", cmdline="/usr/bin/blob", swap_kb=600 * 1024)
+    (api_cg / "cgroup.procs").write_text("1000\n3003\n", encoding="utf-8")
+    (api_cg / "memory.swap.current").write_text(str(650 * 1024 * 1024), encoding="utf-8")
+    refused_swap = subprocess.run([*base_args, "--apply"], capture_output=True, text=True, timeout=15)
+    assert refused_swap.returncode == 1
+    assert "exceeds 512.0 MiB gate" in refused_swap.stdout
+
+    # 5. Once evacuated (only controller uvicorn remains), --apply --zero-swap installs both drop-ins cleanly.
+    (api_cg / "cgroup.procs").write_text("1000\n", encoding="utf-8")
+    (api_cg / "memory.swap.current").write_text(str(50 * 1024 * 1024), encoding="utf-8")
+    ok_apply = subprocess.run([*base_args, "--apply", "--zero-swap"], capture_output=True, text=True, timeout=15)
+    assert ok_apply.returncode == 0, ok_apply.stderr
+    ctrl_installed = systemd_dir / "orchestra.service.d" / "55-controller-protection.conf"
+    assert ctrl_installed.is_file()
+    assert "MemorySwapMax=0" in ctrl_installed.read_text(encoding="utf-8")
+
+    # 6. --verify runs read-only and prints PASS + controller VmSwap.
+    ver = subprocess.run([*base_args, "--verify"], capture_output=True, text=True, check=True, timeout=15)
+    assert "PASS" in ver.stdout
+    assert "VmSwap=50.0 MiB" in ver.stdout

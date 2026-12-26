@@ -956,3 +956,222 @@ async def test_daemon_stop_with_open_clients_does_not_deadlock(tmp_path: Path) -
     finally:
         await c1.close()
         await c2.close()
+
+
+# ---------------------------------------------------------------------------
+# 16. Cgroup Positive Protection, Whole-Disk io.max Resolver & Child Nice=10
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_block_device_and_opt_in_io_max(tmp_path: Path) -> None:
+    from app.runner.cgroups import (
+        DEFAULT_AGENTS_IO_SPEC,
+        format_agents_io_max,
+        parse_cgroup_bytes,
+        resolve_block_device,
+    )
+
+    # Synthetic sysfs layout: /sys/devices/.../block/sda/sda1 with partition -> whole disk 8:0.
+    dev_sda = tmp_path / "sys_devices" / "block" / "sda"
+    dev_sda1 = dev_sda / "sda1"
+    dev_sda1.mkdir(parents=True)
+    (dev_sda / "dev").write_text("8:0\n", encoding="utf-8")
+    (dev_sda1 / "dev").write_text("8:1\n", encoding="utf-8")
+    (dev_sda1 / "partition").write_text("1\n", encoding="utf-8")
+
+    # Whole-disk dm device without partition file (253:0).
+    dev_dm0 = tmp_path / "sys_devices" / "virtual" / "block" / "dm-0"
+    dev_dm0.mkdir(parents=True)
+    (dev_dm0 / "dev").write_text("253:0\n", encoding="utf-8")
+
+    sys_dev_block = tmp_path / "sys_dev_block"
+    sys_dev_block.mkdir()
+    (sys_dev_block / "8:1").symlink_to(dev_sda1)
+    (sys_dev_block / "253:0").symlink_to(dev_dm0)
+
+    assert resolve_block_device(sys_dev_block=sys_dev_block, dev_override=(8, 1)) == "8:0"
+    assert resolve_block_device(sys_dev_block=sys_dev_block, dev_override=(253, 0)) == "253:0"
+    assert resolve_block_device(sys_dev_block=sys_dev_block, dev_override=(0, 42)) is None
+
+    # Disabled by default (positive-protection mode: workers breathe freely unless opted in).
+    assert format_agents_io_max(sys_dev_block=sys_dev_block, dev_override=(8, 1), env={}) is None
+    assert format_agents_io_max(sys_dev_block=sys_dev_block, dev_override=(8, 1), env={"ORCHESTRA_RUNNER_AGENTS_IO_MAX": "0"}) is None
+
+    # Opt-in default profile resolves partition 8:1 -> whole disk 8:0.
+    assert (
+        format_agents_io_max(
+            sys_dev_block=sys_dev_block,
+            dev_override=(8, 1),
+            env={"ORCHESTRA_RUNNER_AGENTS_IO_MAX": "1"},
+        )
+        == f"8:0 {DEFAULT_AGENTS_IO_SPEC}"
+    )
+    # Opt-in individual knobs + explicit device override.
+    assert (
+        format_agents_io_max(
+            sys_dev_block=sys_dev_block,
+            dev_override=(8, 1),
+            env={
+                "ORCHESTRA_RUNNER_AGENTS_IO_RBPS": "125829120",
+                "ORCHESTRA_RUNNER_AGENTS_IO_WBPS": "62914560",
+                "ORCHESTRA_RUNNER_AGENTS_IO_DEV": "259:0",
+            },
+        )
+        == "259:0 rbps=125829120 wbps=62914560"
+    )
+
+    assert parse_cgroup_bytes("128M") == str(128 * 1024 * 1024)
+    assert parse_cgroup_bytes("8G") == str(8 * 1024 ** 3)
+    assert parse_cgroup_bytes("0") == "0"
+    assert parse_cgroup_bytes("max") == "max"
+    assert parse_cgroup_bytes("none") is None
+
+
+def test_cgroup_subgroup_policies_defaults_opt_in_and_failsafe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _make_fake_cg(base: Path, *, with_io: bool = True) -> Path:
+        base.mkdir(parents=True)
+        ctrls = "cpu io memory\n" if with_io else "cpu memory\n"
+        (base / "cgroup.controllers").write_text(ctrls, encoding="utf-8")
+        (base / "cgroup.subtree_control").write_text("", encoding="utf-8")
+        runner_dir = base / "runner"
+        runner_dir.mkdir()
+        for f, init in (("memory.min", "0"), ("memory.swap.max", "max"), ("cpu.weight", "100")):
+            (runner_dir / f).write_text(f"{init}\n", encoding="utf-8")
+        orch_dir = base / "orchestrators"
+        orch_dir.mkdir()
+        (orch_dir / "cpu.weight").write_text("100\n", encoding="utf-8")
+        agents_dir = base / "agents"
+        agents_dir.mkdir()
+        (agents_dir / "cgroup.controllers").write_text(ctrls, encoding="utf-8")
+        (agents_dir / "cgroup.subtree_control").write_text("", encoding="utf-8")
+        for f, init in (
+            ("cpu.weight", "100"),
+            ("memory.high", "max"),
+            ("memory.max", "max"),
+            ("memory.swap.max", "max"),
+            ("io.max", ""),
+        ):
+            (agents_dir / f).write_text(f"{init}\n", encoding="utf-8")
+        return base
+
+    # Clear opt-in env vars.
+    for key in (
+        "ORCHESTRA_RUNNER_DAEMON_MEMORY_MIN",
+        "ORCHESTRA_RUNNER_DAEMON_MEMORY_SWAP_MAX",
+        "ORCHESTRA_RUNNER_DAEMON_CPU_WEIGHT",
+        "ORCHESTRA_RUNNER_ORCHESTRATORS_CPU_WEIGHT",
+        "ORCHESTRA_RUNNER_AGENTS_CPU_WEIGHT",
+        "ORCHESTRA_RUNNER_AGENTS_MEMORY_HIGH",
+        "ORCHESTRA_RUNNER_AGENTS_MEMORY_MAX",
+        "ORCHESTRA_RUNNER_AGENTS_MEMORY_SWAP_MAX",
+        "ORCHESTRA_RUNNER_AGENTS_IO_MAX",
+        "ORCHESTRA_RUNNER_AGENTS_IO_DEV",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # 1. Default positive-protection mode: runner protected, agents relative priority only (NO hard caps / io.max).
+    cg1 = _make_fake_cg(tmp_path / "cg-default", with_io=True)
+    mgr1 = CgroupManager(service_cgroup=cg1)
+    assert mgr1.setup() is True
+    assert (cg1 / "runner" / "memory.min").read_text().strip() == str(128 * 1024 * 1024)
+    assert (cg1 / "runner" / "memory.swap.max").read_text().strip() == "0"
+    assert (cg1 / "runner" / "cpu.weight").read_text().strip() == "400"
+    assert (cg1 / "orchestrators" / "cpu.weight").read_text().strip() == "200"
+    assert (cg1 / "agents" / "cpu.weight").read_text().strip() == "50"
+    # Workers breathe freely by default: memory.high/max/swap.max and io.max untouched!
+    assert (cg1 / "agents" / "memory.high").read_text().strip() == "max"
+    assert (cg1 / "agents" / "memory.max").read_text().strip() == "max"
+    assert (cg1 / "agents" / "memory.swap.max").read_text().strip() == "max"
+    assert (cg1 / "agents" / "io.max").read_text().strip() == ""
+
+    # 2. Opt-in caps + io.max applied cleanly when env vars are set.
+    monkeypatch.setenv("ORCHESTRA_RUNNER_AGENTS_MEMORY_HIGH", "8G")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_AGENTS_MEMORY_MAX", "10G")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_AGENTS_MEMORY_SWAP_MAX", "1G")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_AGENTS_IO_MAX", "1")
+    monkeypatch.setenv("ORCHESTRA_RUNNER_AGENTS_IO_DEV", "8:0")
+    cg2 = _make_fake_cg(tmp_path / "cg-optin", with_io=True)
+    mgr2 = CgroupManager(service_cgroup=cg2)
+    assert mgr2.setup() is True
+    assert (cg2 / "agents" / "memory.high").read_text().strip() == str(8 * 1024 ** 3)
+    assert (cg2 / "agents" / "memory.max").read_text().strip() == str(10 * 1024 ** 3)
+    assert (cg2 / "agents" / "memory.swap.max").read_text().strip() == str(1024 ** 3)
+    assert (cg2 / "agents" / "io.max").read_text().strip() == "8:0 rbps=125829120 wbps=62914560 riops=1500 wiops=800"
+
+    # 3. Fail-safe fallback when `io` controller is absent (e.g. containers/CI) & EACCES on runner/memory.min.
+    cg3 = _make_fake_cg(tmp_path / "cg-no-io", with_io=False)
+    (cg3 / "runner" / "memory.min").chmod(0o444)
+    try:
+        with caplog.at_level("WARNING"):
+            mgr3 = CgroupManager(service_cgroup=cg3)
+            assert mgr3.setup() is True
+        assert (cg3 / "agents" / "io.max").read_text().strip() == ""
+        assert any("io controller unavailable" in rec.message for rec in caplog.records)
+        assert any("runner/memory.min" in rec.message for rec in caplog.records)
+    finally:
+        (cg3 / "runner" / "memory.min").chmod(0o644)
+
+
+@pytest.mark.asyncio
+async def test_runner_child_nice_only_for_agents_never_daemon_or_orchestrators(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ORCHESTRA_RUNNER_AGENTS_NICE", "10")
+    parent_nice_before = os.nice(0)
+
+    daemon = RunnerDaemon(socket_path=_short_sock(tmp_path, "nice.sock"), state_dir=tmp_path / "state", gc_interval_s=0)
+    await daemon.start()
+    try:
+        c = await _JsonRpcClient.connect(daemon.socket_path)
+        await c.call("hello", {"protocol_version": 1})
+
+        # 1. agents/workers child receives nice >= 10.
+        worker_out = tmp_path / "worker_nice.txt"
+        await c.call("proc/spawn", {
+            "proc_id": "p-worker-nice",
+            "cgroup_leaf": "workers",
+            "cmd": [sys.executable, "-c", f"import os; open({str(worker_out)!r}, 'w').write(str(os.nice(0)))"],
+        })
+        for _ in range(80):
+            if worker_out.exists() and worker_out.read_text().strip():
+                break
+            await asyncio.sleep(0.05)
+
+        # 2. orchestrators child keeps daemon/parent nice (not reniced to 10).
+        orch_out = tmp_path / "orch_nice.txt"
+        await c.call("proc/spawn", {
+            "proc_id": "p-orch-nice",
+            "cgroup_leaf": "orchestrators",
+            "cmd": [sys.executable, "-c", f"import os; open({str(orch_out)!r}, 'w').write(str(os.nice(0)))"],
+        })
+        for _ in range(80):
+            if orch_out.exists() and orch_out.read_text().strip():
+                break
+            await asyncio.sleep(0.05)
+
+        # 3. agents/jobs bg job receives nice >= 10.
+        bg_out, bg_rc = tmp_path / "bg_nice.out", tmp_path / "bg_nice.rc"
+        await c.call("bg/spawn", {
+            "job_id": "j-bg-nice",
+            "cmd": [sys.executable, "-c", "import os; print(os.nice(0))"],
+            "stdout_path": str(bg_out),
+            "rc_path": str(bg_rc),
+        })
+        for _ in range(80):
+            if bg_rc.exists():
+                break
+            await asyncio.sleep(0.05)
+
+        assert int(worker_out.read_text().strip()) == max(parent_nice_before, 10)
+        assert int(orch_out.read_text().strip()) == parent_nice_before
+        assert int(bg_out.read_text().strip()) == max(parent_nice_before, 10)
+        # Daemon/parent process nice itself is NEVER altered.
+        assert os.nice(0) == parent_nice_before
+        await c.close()
+    finally:
+        await daemon.stop()

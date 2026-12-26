@@ -25,22 +25,16 @@ class BgJobManager:
     def __init__(self, instance_id: str, spool_store: SpoolStore, cgroups: CgroupManager) -> None:
         self.instance_id, self.spool_store, self.cgroups = instance_id, spool_store, cgroups
         self._jobs: dict[str, ManagedBgJob] = {}; self._fp: dict[str, str] = {}
-    def _save(self, job_id: str, **fields: Any) -> None:
-        self.spool_store.save_reservation("bg", job_id, {"job_id": job_id, "instance_id": self.instance_id, **fields})
+    def _save(self, job_id: str, **fields: Any) -> None: self.spool_store.save_reservation("bg", job_id, {"job_id": job_id, "instance_id": self.instance_id, **fields})
     async def spawn(self, *, job_id: str, cmd: list[str] | str, cwd: str | None = None, env: dict[str, str] | None = None, stdout_path: str, rc_path: str, timeout_s: float | None = None) -> dict[str, Any]:
         job_id = validate_id("job_id", job_id)
-        if isinstance(cmd, str) and cmd.strip():
-            argv = ["/bin/sh", "-c", cmd]
-        elif isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd):
-            argv = list(cmd)
-        else:
-            raise RpcError(ERR_INVALID_PARAMS, "cmd must be a non-empty string or list of strings")
-        if not isinstance(stdout_path, str) or not stdout_path or not isinstance(rc_path, str) or not rc_path:
-            raise RpcError(ERR_INVALID_PARAMS, "stdout_path and rc_path are required")
+        if isinstance(cmd, str) and cmd.strip(): argv = ["/bin/sh", "-c", cmd]
+        elif isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd): argv = list(cmd)
+        else: raise RpcError(ERR_INVALID_PARAMS, "cmd must be a non-empty string or list of strings")
+        if not isinstance(stdout_path, str) or not stdout_path or not isinstance(rc_path, str) or not rc_path: raise RpcError(ERR_INVALID_PARAMS, "stdout_path and rc_path are required")
         fp = sha256_hex(json.dumps({"argv": argv, "cwd": cwd, "out": stdout_path, "rc": rc_path}, sort_keys=True).encode())
         if job_id in self._jobs:
-            if self._fp.get(job_id) != fp:
-                raise RpcError(ERR_CONFLICT, f"job_id {job_id!r} already reserved with different params")
+            if self._fp.get(job_id) != fp: raise RpcError(ERR_CONFLICT, f"job_id {job_id!r} already reserved with different params")
             return {**self._jobs[job_id].summary(), "idempotent": True}
         out_p, rc_p = Path(stdout_path), Path(rc_path)
         out_p.parent.mkdir(parents=True, exist_ok=True); rc_p.parent.mkdir(parents=True, exist_ok=True); rc_p.unlink(missing_ok=True)
@@ -63,30 +57,23 @@ class BgJobManager:
             job.timeout_task = asyncio.create_task(self._enforce_timeout(job))
         return {**job.summary(), "idempotent": False}
     def status(self, *, job_id: str) -> dict[str, Any]:
-        if (job := self._jobs.get(validate_id("job_id", job_id))) is None:
-            raise RpcError(ERR_UNKNOWN_JOB, f"unknown job_id: {job_id}")
+        if (job := self._jobs.get(validate_id("job_id", job_id))) is None: raise RpcError(ERR_UNKNOWN_JOB, f"unknown job_id: {job_id}")
         return job.summary()
     async def kill(self, *, job_id: str, sig: str | int = "SIGTERM", grace_s: float = 5.0) -> dict[str, Any]:
-        if (job := self._jobs.get(validate_id("job_id", job_id))) is None:
-            raise RpcError(ERR_UNKNOWN_JOB, f"unknown job_id: {job_id}")
+        if (job := self._jobs.get(validate_id("job_id", job_id))) is None: raise RpcError(ERR_UNKNOWN_JOB, f"unknown job_id: {job_id}")
         signum = parse_signal(sig)
         if job.state == "running":
             job.state = "killed"
             await self.cgroups.terminate_and_reap(job.placement, job.process, job.pid, signum, grace_s, job.wait_task)
         return job.summary()
-    def list_jobs(self) -> list[dict[str, Any]]:
-        return [j.summary() for j in self._jobs.values()]
+    def list_jobs(self) -> list[dict[str, Any]]: return [j.summary() for j in self._jobs.values()]
     async def _wait_job(self, job: ManagedBgJob) -> None:
         rc = await job.process.wait()
-        if job.timeout_task is not None and not job.timeout_task.done():
-            job.timeout_task.cancel()
+        if job.timeout_task is not None and not job.timeout_task.done(): job.timeout_task.cancel()
         job.exit_code, job.exited_at = rc, time.time()
-        if job.state == "running":
-            job.state = "exited"
-        try:
-            atomic_write_bytes(job.rc_path, f"{rc}\n".encode("ascii"), tmp_name=f"{job.rc_path.name}.tmp", dir_mode=0o755)
-        except OSError as exc:
-            logger.error("bg job %s failed to write rc_path %s: %s", job.job_id, job.rc_path, exc)
+        if job.state == "running": job.state = "exited"
+        try: atomic_write_bytes(job.rc_path, f"{rc}\n".encode("ascii"), tmp_name=f"{job.rc_path.name}.tmp", dir_mode=0o755)
+        except OSError as exc: logger.error("bg job %s failed to write rc_path %s: %s", job.job_id, job.rc_path, exc)
         self.cgroups.cleanup_group(job.placement)
         self._save(job.job_id, status=job.state, pid=job.pid, exit_code=rc, stdout_path=str(job.stdout_path), rc_path=str(job.rc_path))
     async def _enforce_timeout(self, job: ManagedBgJob) -> None:
@@ -98,7 +85,5 @@ class BgJobManager:
                 await self.cgroups.terminate_and_reap(job.placement, job.process, job.pid, signal.SIGTERM, 2.0, None)
     async def shutdown(self, *, kill_children: bool = True) -> None:
         for job in self._jobs.values():
-            if job.timeout_task is not None and not job.timeout_task.done():
-                job.timeout_task.cancel()
-        if kill_children:
-            await self.cgroups.stop_children(self._jobs.values())
+            if job.timeout_task is not None and not job.timeout_task.done(): job.timeout_task.cancel()
+        if kill_children: await self.cgroups.stop_children(self._jobs.values())
