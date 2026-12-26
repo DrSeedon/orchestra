@@ -996,6 +996,8 @@
     '± Live turn diff': '± Изменения текущего хода',
     '↓ New messages below': '↓ Новые ниже',
     '↪ Message steered into the current Codex turn': '↪ Сообщение вставлено в текущий ход Codex',
+    '⏳ Message queued. Waiting for {tools} to finish.': '⏳ Сообщение в очереди. Ждём завершения {tools}.',
+    '⏳ Message queued while the tool batch settles': '⏳ Сообщение в очереди. Агент завершает работу с инструментами.',
     '↻ Refresh': '↻ обновить',
     '↻ Restoring generated image': '↻ Восстановление созданного изображения',
     '⌁ Codex still working': '⌁ Codex ещё работает',

@@ -13,6 +13,8 @@
   without weakening Layer 1 or public-repo protections.
 - **Fixed** The mutation gate retries other selected tests when a module fails
   collection on the base revision. Collection errors alone remain advisory.
+- **Fixed** The dashboard now explains in English and Russian which Antigravity
+  tools are delaying a queued message. Command previews omit paths and arguments.
 
 - **Fixed** Parent `orchestra.service` cgroup drop-in (`55-controller-protection.conf`)
   now keeps `MemorySwapMax=infinity` so `orchestra.service/agents/workers` is never

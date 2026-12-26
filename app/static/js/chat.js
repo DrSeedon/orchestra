@@ -4939,6 +4939,7 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload,
     const rateLimit = _parseRateLimitStatus(content);
     const codexReconnect = content.startsWith('codex reconnecting:');
     const codexSteer = content === 'message steered into active Codex turn';
+    const queuedSteer = content.match(/^message accepted and queued(?: — waiting for (.+))?$/);
     const codexReroute = content.startsWith('model rerouted:');
     const codexHook = content.startsWith('codex hook ');
     const codexMcp = content.startsWith('codex mcp ');
@@ -4953,6 +4954,11 @@ function _renderStatusEntry(type, content, ts, anchor, insertAndFollow, payload,
     } else if (codexReconnect) {
         badge.className = 'text-center text-xs py-1 text-amber-400 italic';
         badge.textContent = `🔌 ${T('Codex reconnecting')} — ${content.slice('codex reconnecting:'.length).trim()}`;
+    } else if (queuedSteer) {
+        badge.className = 'text-center text-xs py-1 text-amber-400 italic';
+        badge.textContent = queuedSteer[1]
+            ? T('⏳ Message queued. Waiting for {tools} to finish.', {tools: queuedSteer[1]})
+            : T('⏳ Message queued while the tool batch settles');
     } else if (codexSteer) {
         badge.className = 'text-center text-xs py-1 text-cyan-400 italic';
         badge.textContent = T('↪ Message steered into the current Codex turn');

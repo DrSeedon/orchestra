@@ -740,6 +740,39 @@ def test_bug1_live_sse_read_reply_and_genuine_unselected_reply_lifecycle(
         state["context"].close()
 
 
+@pytest.mark.parametrize("lang,waiting,settling", [
+    ("ru", "Ждём завершения", "Агент завершает работу с инструментами"),
+    ("en", "Waiting for", "while the tool batch settles"),
+])
+def test_queued_tool_status_in_history_and_live_chat(dashboard_browser, lang, waiting, settling):
+    logs = _base_logs()
+    status = {
+        "id": 100, "session_id": "sess-alpha", "type": "status", "ts": "2026-12-14T09:58:24Z",
+        "content": "message accepted and queued — waiting for run_command (pytest), read_file",
+    }
+    logs[("/tmp/proj-a", "alpha-orch")].insert(0, status)
+    page, state, console_errors, page_errors = _open_v1520_harness(
+        dashboard_browser, orchestrators=_base_orchs(), sessions_by_scope=_base_sessions(),
+        logs_by_key=logs, lang=lang,
+    )
+    try:
+        expect(page.locator("#chat")).to_contain_text(f"{waiting} run_command (pytest), read_file")
+        page.evaluate("""() => {
+            addChatEntry('stream', 'Before queue', null, null, {});
+            addChatEntry('status', 'message accepted and queued — waiting for run_command (git) ×2',
+                         '2026-12-14T11:00:01Z', null, {id: 9101});
+            addChatEntry('status', 'message accepted and queued',
+                         '2026-12-14T11:00:02Z', null, {id: 9102});
+        }""")
+        rows = page.locator("#chat > *").all_inner_texts()
+        assert "Before queue" in rows[-3]
+        assert f"{waiting} run_command (git) ×2" in rows[-2]
+        assert settling in rows[-1]
+        assert not console_errors and not page_errors
+    finally:
+        state["context"].close()
+
+
 def test_bug2_mid_turn_steer_and_queued_messages_stay_below_live_stream(
     dashboard_browser: Browser,
 ):

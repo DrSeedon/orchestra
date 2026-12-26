@@ -2500,7 +2500,11 @@ class AgentSession:
                                 self._ack_pending_facts(fact_keys)
 
                         self._exclude_skillcache_turn("steered")
-                        self._log("status", "message accepted and queued until the current tool batch finishes")
+                        tools = getattr(backend, "active_tool_summary", "")
+                        status = "message accepted and queued"
+                        if isinstance(tools, str) and tools:
+                            status += f" — waiting for {tools}"
+                        self._log("status", status)
                         await backend.send(InjectedMessage(injected, provenance, message_event_id))
                         backend.on_submission_settled(submitted)
                         return

@@ -548,6 +548,55 @@ async def start_tool_turn(owner, backend):
 
 
 @pytest.mark.asyncio
+async def test_background_commands_keep_steers_queued_until_both_finish(tool_steer_backend, tmp_path):
+    from app.session import AgentSession, AgentStatus
+
+    db.init_db()
+    owner, backend = tool_steer_backend
+    session = AgentSession(id="queue", name="queue", scope=str(tmp_path), cwd=str(tmp_path),
+                           backend_type="antigravity", model="antigravity/gemini-4-neon-high")
+    session.status = AgentStatus.RUNNING
+    session._ensure_backend = AsyncMock(return_value=backend)
+    session._log = MagicMock()
+    async with asyncio.timeout(4):
+        await start_tool_turn(owner, backend)
+        for tid in ("t1", "t2"):
+            backend._update({
+                "sessionUpdate": "tool_call_update" if tid == "t1" else "tool_call",
+                "toolCallId": tid, "name": "run_command", "status": "in_progress",
+                "rawInput": {"CommandLine": "export VAR=private\nexec /tmp/bin/python3.12 job.py --key private",
+                             "WaitMsBeforeAsync": 1, "toolSummary": "private"},
+                "title": "private",
+            })
+        backend._update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "progress"}})
+        await session.send("first", provenance=USER)
+        session._log.assert_any_call("status", "message accepted and queued — waiting for run_command (python3.12) ×2")
+        update_tool(backend, "t2", "completed")
+        await session.send("second", provenance=USER)
+        session._log.assert_any_call("status", "message accepted and queued — waiting for run_command (python3.12)")
+        assert len(mailbox.pending(session.name, session.scope)) == 2
+        assert owner.cancels == 0 and len(owner.prompts) == 1
+        update_tool(backend, "t1", "failed")
+        assert backend.active_tool_turn_id and not backend.active_tool_summary
+        await session.send("third", provenance=USER)
+        session._log.assert_any_call("status", "message accepted and queued")
+        await backend.wait_for_submission()
+        assert owner.cancels == 1 and len(owner.prompts) == 2
+        assert owner.prompts[1]["prompt"][-1]["text"] == "first\n\nsecond\n\nthird"
+        assert not mailbox.pending(session.name, session.scope)
+        owner.step_futures[1].set_result({"stopReason": "end_turn"})
+        await backend._task
+
+
+def test_queued_tool_labels_omit_untrusted_values():
+    assert agy._queued_tool_label({"name": "read_file", "title": "private"}) == "read_file"
+    assert agy._queued_tool_label({"name": "bad\nname", "title": "private"}) == "tool"
+    for command in ("curl -H private", "private", "private " * 800, None):
+        label = agy._queued_tool_label({"name": "run_command", "rawInput": {"CommandLine": command}})
+        assert label == ("run_command (curl)" if command == "curl -H private" else "run_command")
+
+
+@pytest.mark.asyncio
 async def test_long_tool_and_late_parallel_frames_delay_steer(tool_steer_backend, monkeypatch):
     monkeypatch.setenv("ORCHESTRA_ACP_TOOL_BATCH_SETTLE_MS", "150")
     owner, backend = tool_steer_backend

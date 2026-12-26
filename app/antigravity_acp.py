@@ -37,7 +37,7 @@ _DIAGNOSTIC = re.compile(
     rb"(?:\[(?:DEBUG|INFO|WARN|WARNING|ERROR)\]|(?:DEBUG|INFO|WARN|WARNING|ERROR):?)[ \t]+([\x20-\x7e]+)"
 )
 
-_TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _OPEN_TOOL_STATUSES = frozenset({"in_progress", "pending"})
 REQUEST_TOO_LARGE = "request_too_large"
 _SIZE_LIMIT = r"Maximum request body size [1-9][0-9]* exceeded\.?"
@@ -1198,7 +1198,7 @@ class AcpProfile:
         if not isinstance(tid, str) or not tid:
             return
         status = update.get("status")
-        if status in _TERMINAL_TOOL_STATUSES:
+        if status in TERMINAL_TOOL_STATUSES:
             open_set = self._open_tools.get(sid)
             if open_set is not None:
                 open_set.discard(tid)

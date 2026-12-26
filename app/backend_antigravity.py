@@ -24,7 +24,7 @@ from app.acp_mux_client import (
     MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
 from app.antigravity_acp import (
-    REQUEST_TOO_LARGE, AcpRelayOAuthError, acp_stop_reason, is_acp_error_banner,
+    REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpRelayOAuthError, acp_stop_reason, is_acp_error_banner,
     is_compact_recovery_session, native_session_params, orchestra_mcp_revision, request_prompt,
 )
 from app.antigravity_auth import (
@@ -1431,6 +1431,33 @@ async def antigravity_readiness(context):
         ("" if available and credentials else "Antigravity cached credentials/catalog unknown; no probe performed"))
 
 
+def _queued_tool_label(state: dict) -> str:
+    """Only show tool identifiers and recognized executables, never titles or arguments."""
+    from app.acp_tools import canonical_name
+
+    name = canonical_name(state)
+    if not re.fullmatch(r"[a-z][a-z_]{0,47}", name):
+        return "tool"
+    raw = state.get("rawInput")
+    if name != "run_command" or not isinstance(raw, dict):
+        return name
+    command = raw.get("CommandLine")
+    if not isinstance(command, str):
+        return name
+    # Skip common shell setup lines. Do not copy arbitrary shell tokens, even
+    # the first one (it could be a credential, assignment or private path).
+    for line in command[:2048].splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "export ")):
+            continue
+        match = re.match(
+            r"(?:exec\s+)?(?:\S*/)?(python[23]?(?:\.\d{1,2})?|pytest|uv|node|npm|npx|"
+            r"git|rg|grep|find|curl|ssh|bash|sh|make|cargo|go|docker|sleep)(?:\s|$)", line,
+        )
+        return f"{name} ({match[1]})" if match else name
+    return name
+
+
 def _steer_cancel_settle_s() -> float:
     try:
         seconds = float(os.environ.get("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", "20"))
@@ -2034,14 +2061,25 @@ class AntigravityBackend:
             metadata.update(model_error=error, errors=[error])
         return AgentEvent("turn_end", metadata=metadata, usage=typed)
 
-    def _has_open_tool(self) -> bool:
+    def _open_tool_states(self):
         tools = getattr(self, "_tools", None)
-        if tools is None:
-            return False
-        return any(
-            state.get("status") not in {"completed", "failed", "cancelled"}
-            for state in tools.states.values()
-        )
+        if tools is not None:
+            for state in tools.states.values():
+                if state.get("status") not in TERMINAL_TOOL_STATUSES:
+                    yield state
+
+    def _has_open_tool(self) -> bool:
+        return next(self._open_tool_states(), None) is not None
+
+    @property
+    def active_tool_summary(self) -> str:
+        states = list(self._open_tool_states())
+        labels = [_queued_tool_label(state) for state in states[:2]]
+        if len(labels) == 2 and labels[0] == labels[1]:
+            labels = [f"{labels[0]} ×2"]
+        if len(states) > 2:
+            labels.append(f"+{len(states) - 2}")
+        return self._redact(", ".join(labels))
 
     @property
     def active_tool_turn_id(self) -> str | None:
