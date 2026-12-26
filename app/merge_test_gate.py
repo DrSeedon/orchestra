@@ -946,6 +946,60 @@ def _mutation_tree(
         temporary.cleanup()
 
 
+def _collection_errors(tree: Path, output: str, nodes: list[str]) -> set[str]:
+    """Match only selected modules, even when the diagnostic lost its summary."""
+    selected = {node.partition("::")[0] for node in nodes}
+    broken = set()
+    for line in output.splitlines():
+        match = re.fullmatch(
+            r"(?:_+ )?ERROR (?:collecting )?(.+?\.py)(?: _+| - .*)?"
+            r"|ERROR: found no collectors for (.+?\.py)::.+", line,
+        )
+        if match:
+            path = (match[1] or match[2]).removeprefix(f"{tree}/")
+            if path in selected:
+                broken.add(path)
+    return broken
+
+
+def _retry_mutation_collection(
+    tree: Path, nodes: list[str], second: dict, *, interpreter: str,
+    exclude_orchestra_markers: bool,
+) -> dict:
+    # A clipped diagnostic may reveal another broken module on the next pass.
+    # Share one extra probe budget across at most three retries.
+    max_retries = 3
+    deadline = time.monotonic() + MUTATION_MAX_TIMEOUT_SECONDS
+    broken: set[str] = set()
+    remaining = nodes
+    for attempt in range(max_retries + 1):
+        if second["status"] != INCONCLUSIVE or second.get("reason") != "pytest_usage_error":
+            break
+        found = _collection_errors(tree, second.get("output") or "", remaining)
+        if not found:
+            break
+        broken.update(found)
+        remaining = [node for node in remaining if node.partition("::")[0] not in found]
+        budget = deadline - time.monotonic()
+        if not remaining or attempt == max_retries or budget <= 0:
+            second = {**second, "reason": "red_at_collection"}
+            break
+        second = run_pytest(
+            str(tree), remaining, timeout=budget, interpreter=interpreter,
+            exclude_orchestra_markers=exclude_orchestra_markers,
+        )
+    if not broken:
+        return second
+    # A green or empty subset cannot establish that the full selection is unguarded.
+    if second["status"] == PASSED or second.get("reason") == "no_tests_after_deselect":
+        second = {**second, "status": INCONCLUSIVE, "reason": "red_at_collection"}
+    return {
+        **second,
+        "red_at_collection": sorted(broken),
+        "red_at_collection_nodes": [node for node in nodes if node.partition("::")[0] in broken],
+    }
+
+
 def evaluate_mutation_gate(
     worktree: str,
     changed: list[str],
@@ -973,6 +1027,7 @@ def evaluate_mutation_gate(
         "interpreter": interpreter or _pytest_interpreter(worktree),
         "selected_nodes": [],
         "fallback_files": [],
+        "red_at_collection": [],
     }
     if not tests or not sources:
         return result
@@ -1036,6 +1091,11 @@ def evaluate_mutation_gate(
                     interpreter=result["interpreter"],
                     exclude_orchestra_markers=exclude_orchestra_markers,
                 )
+                if control["status"] == PASSED and second.get("reason") == "pytest_usage_error":
+                    second = _retry_mutation_collection(
+                        tree, selected_tests, second, interpreter=result["interpreter"],
+                        exclude_orchestra_markers=exclude_orchestra_markers,
+                    )
     except (OSError, RuntimeError, subprocess.TimeoutExpired, tarfile.TarError) as exc:
         return {
             **result,
@@ -1044,6 +1104,7 @@ def evaluate_mutation_gate(
             "output": str(exc),
         }
     mutation = {
+        "red_at_collection": [],
         **second,
         "changed_tests": tests,
         "test_artifacts": test_artifacts,

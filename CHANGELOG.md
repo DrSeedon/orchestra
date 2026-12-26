@@ -11,6 +11,8 @@
   It now reports the actual scan scope (public with Layer 2 vs. private/`--secrets-only`
   checking Layer 1 secrets and provider patterns only vs. neutral direct file guidance)
   without weakening Layer 1 or public-repo protections.
+- **Fixed** The mutation gate retries other selected tests when a module fails
+  collection on the base revision. Collection errors alone remain advisory.
 
 - **Fixed** Parent `orchestra.service` cgroup drop-in (`55-controller-protection.conf`)
   now keeps `MemorySwapMax=infinity` so `orchestra.service/agents/workers` is never
