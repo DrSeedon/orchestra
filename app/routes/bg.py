@@ -418,9 +418,10 @@ def _load_bg_create_context(
     caller_session_id: str,
     *,
     resolve_local_run: bool,
-) -> tuple[dict, dict | None, str | None]:
-    """Fetch target/caller session once and resolve local run cwd off the event loop."""
-    from app.db import get_session
+    review_receipt_id: str = "",
+) -> tuple[dict, dict | None, str | None, dict | None]:
+    """Fetch target/caller session, optional review receipt, and resolve local run cwd off the event loop."""
+    from app.db import get_session, review_receipt_get
 
     target = get_session(session_id) or {}
     caller_session = None
@@ -436,7 +437,8 @@ def _load_bg_create_context(
         candidates = (caller.get("worktree_path"), caller.get("cwd"), caller.get("scope"))
         cwd = next((Path(path) for path in candidates if path and Path(path).is_dir()), None)
         resolved_cwd = str(cwd) if cwd is not None else None
-    return target, caller_session, resolved_cwd
+    receipt = review_receipt_get(review_receipt_id) if review_receipt_id else None
+    return target, caller_session, resolved_cwd, receipt
 
 
 @router.post("/jobs")
@@ -477,11 +479,13 @@ async def bg_job_create(req: BgJobCreateRequest, request: Request = None):
         return JSONResponse({"error": "reserved workflow job configuration"}, status_code=403)
     caller_session_id = request.headers.get("x-orchestra-session-id", "") if request else ""
     resolve_local_run = req.type == "run" and not config.get("host")
-    target, caller_session, resolved_cwd = await _run_db_with_lock_retry(
+    review_job = req.type == "run" and bool(req.receipt_id)
+    target, caller_session, resolved_cwd, receipt = await _run_db_with_lock_retry(
         _load_bg_create_context,
         session_id,
         caller_session_id,
         resolve_local_run=resolve_local_run,
+        review_receipt_id=req.receipt_id if review_job else "",
         op_name="_load_bg_create_context",
     )
     from app.antigravity_acp import is_consumer_model
@@ -502,7 +506,6 @@ async def bg_job_create(req: BgJobCreateRequest, request: Request = None):
             )
         config["cwd"] = resolved_cwd
     config.pop("review_receipt_id", None)
-    review_job = req.type == "run" and bool(req.receipt_id)
     review_check = None
     if review_job:
         from app.mcp_proof import check_mcp_proof, PROOF_HEADER
@@ -514,6 +517,18 @@ async def bg_job_create(req: BgJobCreateRequest, request: Request = None):
             or target.get("is_orchestrator")
         ):
             return JSONResponse({"error": "review_requester_forbidden"}, status_code=403)
+        if (
+            not receipt
+            or receipt.get("verification_kind")
+            or receipt["session_id"] != session_id
+            or receipt["scope"] != scope
+        ):
+            return JSONResponse(
+                {"error": "review_protocol_upgrade_required: reconnect MCP before requesting review"},
+                status_code=409,
+            )
+        if config.get("success_file") != receipt["artifact_path"]:
+            return JSONResponse({"error": "review_artifact_mismatch"}, status_code=409)
         review_check = {
             "receipt_id": req.receipt_id,
             "session_id": session_id,
