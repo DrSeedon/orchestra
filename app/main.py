@@ -104,6 +104,29 @@ _delivery_recovery_task: "asyncio.Task | None" = None
 _restart_failure = ""
 _STARTUP_MIGRATION_DONE = "v1"
 _STARTUP_PHASE_LOG_THRESHOLD_S = 0.5
+WAL_CHECKPOINT_INTERVAL_S = 60.0
+
+
+async def _wal_checkpoint_loop(interval_s: float = WAL_CHECKPOINT_INTERVAL_S) -> None:
+    """Periodically run non-blocking PASSIVE WAL checkpoints off the event loop."""
+    from app.db import wal_checkpoint_passive
+
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            busy, log_frames, checkpointed = await asyncio.to_thread(wal_checkpoint_passive)
+            if log_frames > 0:
+                logger.debug(
+                    "wal_checkpoint(PASSIVE): busy=%d log=%d checkpointed=%d",
+                    busy, log_frames, checkpointed,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Periodic WAL PASSIVE checkpoint failed: %s: %s",
+                type(exc).__name__, exc,
+            )
 
 
 def _run_once_startup_migration(key: str, fn, *, default=None):
@@ -920,6 +943,7 @@ async def lifespan(app: FastAPI):
                 from app.dreaming import start_dreaming_loop
                 always_on_tasks = [
                     start_scheduler(manager), start_outbox_dispatcher(manager), start_dreaming_loop(manager),
+                    asyncio.create_task(_wal_checkpoint_loop()),
                 ]
                 notified = _fdstore.notify_ready()
                 if notified:

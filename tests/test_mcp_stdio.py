@@ -2908,6 +2908,7 @@ async def test_bg_create_cron_command_sends_fail_closed_type(monkeypatch):
             timeout_seconds=0,
         )
 
+    assert captured.pop("request_key")
     assert captured == {
         "type": "cron_command",
         "config": {
@@ -3314,3 +3315,61 @@ async def test_temp_rule_list_protocol_forwards_all_projects_and_flags_legacy(mo
                                  params={"all_projects": True, "include_inactive": True})
     assert "legacy_permanent / overdue" in result.content[0].text
     assert "Audit reason" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_bg_create_and_report_bug_idempotency_keys_and_retry_hints(monkeypatch):
+    import app.mcp_stdio as m
+
+    monkeypatch.setattr(m, "SCOPE", "/scope")
+    monkeypatch.setattr(m, "WORKER_NAME", "worker-idem")
+
+    # _is_keyed_mutation allowlist covers keyed bg_create and report_bug, rejects unkeyed.
+    assert m._is_keyed_mutation("POST", "/api/bg/jobs", {"type": "run"}, "rk-bg") is True
+    assert m._is_keyed_mutation("POST", "/api/bg/jobs", {"type": "run", "request_key": "rk-bg"}, "") is True
+    assert m._is_keyed_mutation("POST", "/api/bg/jobs", {"type": "run"}, "") is False
+    assert m._is_keyed_mutation("POST", "/api/report_bug", {"title": "x"}, "rk-bug") is True
+    assert m._is_keyed_mutation("POST", "/api/report_bug", {"title": "x", "request_key": "rk-bug"}, "") is True
+    assert m._is_keyed_mutation("POST", "/api/report_bug", {"title": "x"}, "") is False
+
+    # Custom request_key is forwarded in both idempotency_key header kwarg and JSON body.
+    seen = []
+
+    async def capture_api(method, path, **kwargs):
+        seen.append((method, path, kwargs))
+        if path == "/api/bg/jobs":
+            return {"id": "bg-idem-1", "type": "run", "status": "active", "deduplicated": True}
+        return {"result": "Bug reported: test", "record_id": "idem-abc.md", "deduplicated": True}
+
+    with patch.object(m, "_api", side_effect=capture_api):
+        bg_out = await m.bg_create(type="run", command="echo 1", request_key="my-bg-key")
+        bug_out = await m.report_bug("title", "desc", request_key="my-bug-key")
+
+    assert '"deduplicated": true' in bg_out
+    assert bug_out == "Bug reported: test"
+    assert seen[0][2]["idempotency_key"] == "my-bg-key"
+    assert seen[0][2]["json"]["request_key"] == "my-bg-key"
+    assert seen[1][2]["idempotency_key"] == "my-bug-key"
+    assert seen[1][2]["json"]["request_key"] == "my-bug-key"
+
+    # On ApiToolError(outcome_unknown=True), both tools attach request_key + next_action hint.
+    async def timeout_api(method, path, **kwargs):
+        raise m.ApiToolError(
+            code="read_timeout",
+            message="Controller read timeout",
+            outcome_unknown=True,
+        )
+
+    with patch.object(m, "_api", side_effect=timeout_api):
+        with pytest.raises(m.ApiToolError) as bg_exc:
+            await m.bg_create(type="run", command="echo 1", request_key="retry-bg-key")
+        with pytest.raises(m.ApiToolError) as bug_exc:
+            await m.report_bug("title", "desc", request_key="retry-bug-key")
+
+    assert bg_exc.value.details["request_key"] == "retry-bg-key"
+    assert bg_exc.value.result["next_action"]["code"] == "REPEAT_BG_CREATE_SAME_KEY"
+    assert "request_key=retry-bg-key" in bg_exc.value.message
+    assert bug_exc.value.details["request_key"] == "retry-bug-key"
+    assert bug_exc.value.result["next_action"]["code"] == "REPEAT_REPORT_BUG_SAME_KEY"
+    assert "request_key=retry-bug-key" in bug_exc.value.message
+

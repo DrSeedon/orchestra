@@ -138,6 +138,40 @@ class TestConnection:
             fk = c.execute("PRAGMA foreign_keys").fetchone()[0]
         assert fk == 1
 
+    def test_synchronous_normal_and_wal_checkpoint_helper(self, db):
+        import asyncio
+        from app.db import SQLITE_WAL_AUTOCHECKPOINT_PAGES, _conn, kv_set, wal_checkpoint_passive
+
+        with _conn() as c:
+            sync_mode = c.execute("PRAGMA synchronous").fetchone()[0]
+            wal_auto = c.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        assert sync_mode == 1  # NORMAL
+        assert wal_auto == SQLITE_WAL_AUTOCHECKPOINT_PAGES
+
+        kv_set("wal_probe", "1")
+        result = asyncio.run(asyncio.to_thread(wal_checkpoint_passive))
+        assert isinstance(result, tuple) and len(result) == 3
+        assert all(isinstance(v, int) for v in result)
+
+    def test_bg_jobs_idempotency_migration_on_existing_v3_db(self, tmp_path, monkeypatch):
+        import app.db as db_mod
+
+        legacy_path = tmp_path / "legacy_bg_idem.db"
+        monkeypatch.setattr(db_mod, "DB_PATH", legacy_path)
+        db_mod.init_db()
+        with sqlite3.connect(legacy_path) as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_bg_jobs_idem")
+            conn.execute("ALTER TABLE bg_jobs DROP COLUMN idempotency_key")
+            conn.commit()
+        db_mod.init_db()
+        with db_mod._conn() as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(bg_jobs)").fetchall()}
+            idxs = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='bg_jobs'"
+            ).fetchall()}
+        assert "idempotency_key" in cols
+        assert "idx_bg_jobs_idem" in idxs
+
 
 class TestVoiceCosts:
     def test_add_and_total(self, db):

@@ -79,6 +79,24 @@ async def test_lookup_is_indexed_off_loop_and_body_free(journal, monkeypatch):
     assert len(plans) == 2 and all("SEARCH" in plan for plan in plans), plans
 
 
+@pytest.mark.asyncio
+async def test_log_context_offloads_to_worker_thread(journal, monkeypatch):
+    from app.routes import sessions as sessions_routes
+
+    loop_thread = threading.get_ident()
+    seen_threads: list[int] = []
+    real_get_log_context = sessions_routes.get_log_context
+
+    def tracked_get_log_context(*args, **kwargs):
+        seen_threads.append(threading.get_ident())
+        return real_get_log_context(*args, **kwargs)
+
+    monkeypatch.setattr(sessions_routes, "get_log_context", tracked_get_log_context)
+    response = await sessions_routes.log_context_endpoint(1, scope="/test/1")
+    assert response.status_code == 200
+    assert seen_threads and all(tid != loop_thread for tid in seen_threads)
+
+
 ORIGIN = "https://dashboard.invalid/"
 APP = Path(__file__).resolve().parents[1] / "app"
 

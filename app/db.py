@@ -49,6 +49,10 @@ def _db_path_from_env() -> Path:
 
 DB_PATH = _db_path_from_env()
 SQLITE_BUSY_TIMEOUT_MS = 30000
+# ~64 MiB safety cap at 4 KiB page size: hot commits skip 4 MiB inline checkpoints
+# while periodic PASSIVE checkpointing handles steady-state WAL flushing and
+# standalone/CLI/test connections remain bounded.
+SQLITE_WAL_AUTOCHECKPOINT_PAGES = 16384
 _worker_busy_ms = ContextVar("worker_busy_ms", default=None)
 
 
@@ -74,11 +78,22 @@ def _conn(path: Path | None = None) -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={busy_ms}")
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(f"PRAGMA wal_autocheckpoint={SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
         conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def wal_checkpoint_passive(path: Path | None = None) -> tuple[int, int, int]:
+    """Run a non-blocking PASSIVE WAL checkpoint and return (busy, log_frames, checkpointed_frames)."""
+    with _conn(path) as connection:
+        row = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
 
 
 async def run_write(operation, /, *args, **kwargs):
@@ -614,6 +629,17 @@ def _ensure_verification_receipts(connection: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_bg_jobs_idempotency_schema(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(bg_jobs)")}
+    if "idempotency_key" not in columns:
+        connection.execute("ALTER TABLE bg_jobs ADD COLUMN idempotency_key TEXT")
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_bg_jobs_idem "
+        "ON bg_jobs(target_scope, idempotency_key) "
+        "WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''"
+    )
+
+
 def init_db(path: Path | None = None) -> None:
     from app.workflow_candidates import ensure_schema as ensure_workflow_candidates
     from app.task_verification import init_schema as init_verification_schema
@@ -644,6 +670,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_merge_recovery_index(connection)
             _ensure_message_delivery_indexes(connection)
             _ensure_runtime_attachments_schema(connection)
+            _ensure_bg_jobs_idempotency_schema(connection)
             ensure_workflow_candidates(connection)
             init_verification_schema(connection)
             return
@@ -667,6 +694,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_dashboard_sessions_schema(connection)
         _ensure_message_delivery_indexes(connection)
         _ensure_runtime_attachments_schema(connection)
+        _ensure_bg_jobs_idempotency_schema(connection)
         ensure_workflow_candidates(connection)
         _ensure_runtime_sink_schema(connection)
         init_verification_schema(connection)
@@ -3195,20 +3223,61 @@ def review_receipt_finish(receipt_id: str, updates: dict, *, connection: sqlite3
 
 # ── Background Jobs ──
 
+_BG_IDEM_INTERNAL_CONFIG_KEYS = frozenset({
+    "_process",
+    "_progress",
+    "_creator_session_id",
+    "_wake_started",
+    "last_fired_at",
+    "fire_count",
+    "last_delivery_id",
+})
+
+
+def _bg_config_without_internal(raw_config: dict | str | None) -> dict:
+    if isinstance(raw_config, str):
+        try:
+            parsed = json.loads(raw_config or "{}")
+        except (TypeError, ValueError):
+            parsed = {}
+    elif isinstance(raw_config, dict):
+        parsed = raw_config
+    else:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        key: value
+        for key, value in parsed.items()
+        if not str(key).startswith("_") and key not in _BG_IDEM_INTERNAL_CONFIG_KEYS
+    }
+
+
+def _bg_idempotency_signature(job_type: str, target_name: str, raw_config: dict | str | None, message: str) -> tuple:
+    return (
+        str(job_type or ""),
+        str(target_name or ""),
+        _bg_config_without_internal(raw_config),
+        str(message or ""),
+    )
+
+
 def bg_save_job(job: dict) -> None:
+    params = {**job, "idempotency_key": (str(job.get("idempotency_key") or "").strip() or None)}
     with _conn() as c:
         c.execute("""
             INSERT INTO bg_jobs (id, type, config, message, target_session_id,
                 target_name, target_scope, created_by_name, status, expires_at,
-                trigger_at, created_at, last_output)
+                trigger_at, created_at, last_output, idempotency_key)
             VALUES (:id, :type, :config, :message, :target_session_id,
                 :target_name, :target_scope, :created_by_name, :status, :expires_at,
-                :trigger_at, :created_at, :last_output)
-        """, job)
+                :trigger_at, :created_at, :last_output, :idempotency_key)
+        """, params)
 
 
 def bg_replace_job(job: dict, replace_key: str) -> list[str]:
     """Atomically cancel an earlier keyed job and insert its replacement."""
+    params = {**job, "idempotency_key": (str(job.get("idempotency_key") or "").strip() or None)}
     with _conn() as c:
         c.execute("BEGIN IMMEDIATE")
         rows = c.execute(
@@ -3228,13 +3297,189 @@ def bg_replace_job(job: dict, replace_key: str) -> list[str]:
         c.execute("""
             INSERT INTO bg_jobs (id, type, config, message, target_session_id,
                 target_name, target_scope, created_by_name, status, expires_at,
-                trigger_at, created_at, last_output)
+                trigger_at, created_at, last_output, idempotency_key)
             VALUES (:id, :type, :config, :message, :target_session_id,
                 :target_name, :target_scope, :created_by_name, :status, :expires_at,
-                :trigger_at, :created_at, :last_output)
-        """, job)
+                :trigger_at, :created_at, :last_output, :idempotency_key)
+        """, params)
         c.execute("COMMIT")
         return replaced_ids
+
+
+def bg_create_job_atomic(
+    job: dict,
+    *,
+    max_jobs_per_scope: int,
+    replace_key: str = "",
+    idempotency_key: str = "",
+    merge_operation_id: str = "",
+    review_check: dict | None = None,
+) -> dict:
+    """Atomically check idempotency/review/merge/quota and insert a bg_jobs row under BEGIN IMMEDIATE."""
+    norm_key = str(idempotency_key or "").strip()
+    params = {**job, "idempotency_key": norm_key or None}
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+
+        if norm_key:
+            existing = c.execute(
+                "SELECT * FROM bg_jobs WHERE target_scope=? AND idempotency_key=? LIMIT 1",
+                (job["target_scope"], norm_key),
+            ).fetchone()
+            if existing is not None:
+                existing_dict = dict(existing)
+                existing_sig = _bg_idempotency_signature(
+                    existing_dict.get("type", ""),
+                    existing_dict.get("target_name", ""),
+                    existing_dict.get("config"),
+                    existing_dict.get("message", ""),
+                )
+                incoming_sig = _bg_idempotency_signature(
+                    job.get("type", ""),
+                    job.get("target_name", ""),
+                    job.get("config"),
+                    job.get("message", ""),
+                )
+                c.rollback()
+                if existing_sig == incoming_sig:
+                    return {"status": "deduplicated", "existing": existing_dict}
+                return {
+                    "status": "conflict",
+                    "http_status": 409,
+                    "error": "IDEMPOTENCY_CONFLICT",
+                    "existing_id": existing_dict["id"],
+                }
+
+        if review_check is not None:
+            from app.work_review import MAX_REVIEW_REQUESTS, _task_reviews, assignment
+
+            receipt_id = review_check["receipt_id"]
+            session_id = review_check["session_id"]
+            scope = review_check["scope"]
+            task_id = review_check["task_id"]
+            receipt_row = c.execute(
+                "SELECT * FROM review_receipts WHERE receipt_id=?",
+                (receipt_id,),
+            ).fetchone()
+            receipt = dict(receipt_row) if receipt_row is not None else None
+            if (
+                not receipt
+                or receipt.get("verification_kind")
+                or receipt["session_id"] != session_id
+                or receipt["scope"] != scope
+            ):
+                c.rollback()
+                return {
+                    "status": "error",
+                    "http_status": 409,
+                    "error": "review_protocol_upgrade_required: reconnect MCP before requesting review",
+                }
+            if review_check.get("success_file") != receipt["artifact_path"]:
+                c.rollback()
+                return {
+                    "status": "error",
+                    "http_status": 409,
+                    "error": "review_artifact_mismatch",
+                }
+            prior_rows = c.execute(
+                "SELECT * FROM bg_jobs WHERE target_session_id=? "
+                "ORDER BY (status IN ('active','triggering')) DESC, created_at DESC LIMIT 200",
+                (session_id,),
+            ).fetchall()
+            for row in prior_rows:
+                try:
+                    previous = json.loads(row["config"] or "{}")
+                except (TypeError, ValueError):
+                    previous = {}
+                if previous.get("review_receipt_id") == receipt_id:
+                    c.rollback()
+                    if previous.get("command") != review_check.get("command"):
+                        return {
+                            "status": "error",
+                            "http_status": 409,
+                            "error": "review_job_payload_changed",
+                        }
+                    return {"status": "review_replay", "existing": dict(row)}
+            run = assignment(scope, session_id, task_id, connection=c)
+            if run is None or run["status"] != "requested" or receipt["task_id"] != task_id:
+                c.rollback()
+                return {
+                    "status": "error",
+                    "http_status": 409,
+                    "error": "review_task_not_active",
+                }
+            rows = _task_reviews(c, run)
+            if (
+                receipt["status"] != "requested"
+                or len(rows) > MAX_REVIEW_REQUESTS
+                or any(r["status"] == "requested" and r["receipt_id"] != receipt_id for r in rows)
+            ):
+                c.rollback()
+                return {
+                    "status": "error",
+                    "http_status": 409,
+                    "error": "review_budget_or_active_request_conflict",
+                }
+
+        if merge_operation_id:
+            active_merges = c.execute(
+                "SELECT * FROM bg_jobs WHERE target_session_id=? "
+                "AND status IN ('active','triggering') AND type='merge'",
+                (job["target_session_id"],),
+            ).fetchall()
+            for row in active_merges:
+                try:
+                    existing_cfg = json.loads(row["config"] or "{}")
+                except (TypeError, ValueError):
+                    existing_cfg = {}
+                if existing_cfg.get("operation_id") == merge_operation_id:
+                    c.rollback()
+                    return {"status": "merge_replay", "existing": dict(row)}
+
+        replaced_ids: list[str] = []
+        if replace_key:
+            rows = c.execute(
+                "SELECT id FROM bg_jobs "
+                "WHERE status IN ('active','triggering') "
+                "AND json_extract(config, '$.replace_key')=?",
+                (replace_key,),
+            ).fetchall()
+            replaced_ids = [row["id"] for row in rows]
+            if replaced_ids:
+                placeholders = ",".join("?" for _ in replaced_ids)
+                c.execute(
+                    f"UPDATE bg_jobs SET status='cancelled' WHERE id IN ({placeholders})",
+                    replaced_ids,
+                )
+        else:
+            count = c.execute(
+                "SELECT COUNT(*) FROM bg_jobs WHERE target_scope=? AND status IN ('active','triggering')",
+                (job["target_scope"],),
+            ).fetchone()[0]
+            if count >= max_jobs_per_scope:
+                c.rollback()
+                return {
+                    "status": "error",
+                    "http_status": 400,
+                    "error": f"too many active jobs ({count}/{max_jobs_per_scope})",
+                }
+
+        c.execute("""
+            INSERT INTO bg_jobs (id, type, config, message, target_session_id,
+                target_name, target_scope, created_by_name, status, expires_at,
+                trigger_at, created_at, last_output, idempotency_key)
+            VALUES (:id, :type, :config, :message, :target_session_id,
+                :target_name, :target_scope, :created_by_name, :status, :expires_at,
+                :trigger_at, :created_at, :last_output, :idempotency_key)
+        """, params)
+        if review_check is not None:
+            review_receipt_finish(
+                review_check["receipt_id"],
+                {"job_id": job["id"]},
+                connection=c,
+            )
+        c.execute("COMMIT")
+        return {"status": "created", "replaced_ids": replaced_ids}
 
 
 def bg_cron_should_fire(job_id: str) -> bool:

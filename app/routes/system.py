@@ -3,6 +3,7 @@ orchestrators, test-lock, restart, GitHub webhook."""
 
 import asyncio
 import contextlib
+import errno
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -4270,6 +4271,89 @@ def _publish_bug_record(entry: str) -> tuple[str, str]:
         return str(inbox / "records" / record_name), record_name
 
 
+def _bug_idem_record_name(scope: str, reporter: str, request_key: str) -> str:
+    digest = hashlib.sha256(
+        f"{scope}:{reporter}:{request_key}".encode("utf-8")
+    ).hexdigest()[:24]
+    return f"idem-{digest}.md"
+
+
+def _publish_bug_record_keyed(
+    entry: str,
+    *,
+    scope: str,
+    reporter: str,
+    request_key: str,
+) -> tuple[str, str, bool]:
+    """Atomically publish a keyed bug record once; replay returns existing (path, record_id, True)."""
+    payload = entry.encode("utf-8")
+    record_name = _bug_idem_record_name(scope, reporter, request_key)
+    token = uuid.uuid4().hex
+    temp_name = f".{token}.tmp"
+
+    with _open_bug_store() as (inbox, _inbox_fd, tmp_fd, records_fd):
+        record_path = str(inbox / "records" / record_name)
+        try:
+            existing_fd, _info = _open_regular_at(records_fd, record_name)
+        except FileNotFoundError:
+            pass
+        else:
+            os.close(existing_fd)
+            return record_path, record_name, True
+
+        fd = os.open(
+            temp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_NOFOLLOW,
+            0o600,
+            dir_fd=tmp_fd,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all(fd, payload)
+            _sync_fd(fd)
+        finally:
+            os.close(fd)
+
+        try:
+            os.link(
+                temp_name,
+                record_name,
+                src_dir_fd=tmp_fd,
+                dst_dir_fd=records_fd,
+            )
+            _sync_fd(records_fd)
+            return record_path, record_name, False
+        except FileExistsError:
+            return record_path, record_name, True
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+            # Fallback if filesystem forbids hardlinks: atomic O_CREAT|O_EXCL in records/.
+            try:
+                rec_fd = os.open(
+                    record_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_NOFOLLOW,
+                    0o600,
+                    dir_fd=records_fd,
+                )
+            except FileExistsError:
+                return record_path, record_name, True
+            try:
+                os.fchmod(rec_fd, 0o600)
+                _write_all(rec_fd, payload)
+                _sync_fd(rec_fd)
+            finally:
+                os.close(rec_fd)
+            _sync_fd(records_fd)
+            return record_path, record_name, False
+        finally:
+            try:
+                os.unlink(temp_name, dir_fd=tmp_fd)
+                _sync_fd(tmp_fd)
+            except FileNotFoundError:
+                pass
+
+
 def _regular_metadata(dir_fd: int, name: str) -> dict:
     fd, info = _open_regular_at(dir_fd, name)
     try:
@@ -4334,32 +4418,87 @@ def _stream_bug_snapshot(snapshot: dict) -> Iterator[bytes]:
             yield from _stream_snapshot_file(records_fd, metadata)
 
 
+BUG_NOTIFY_INLINE_TIMEOUT_S = 1.0
+
+
 @router.post("/api/report_bug")
 async def report_bug_endpoint(req: Request):
+    from app.tasks import spawn_supervised
+
     data = await req.json()
     title = data.get("title", "Untitled")
     description = data.get("description", "")
     reporter = data.get("reporter", "unknown")
     scope = data.get("scope", "")
+    headers = getattr(req, "headers", None)
+    header_idem = headers.get("idempotency-key", "").strip() if headers else ""
+    body_idem = str(data.get("request_key") or "").strip()
+    if header_idem and body_idem and header_idem != body_idem:
+        return JSONResponse(
+            {"error": "Idempotency-Key header and request_key mismatch"},
+            status_code=400,
+        )
+    request_key = header_idem or body_idem
+    if len(request_key) > 128:
+        return JSONResponse(
+            {"error": "request_key exceeds 128 characters"},
+            status_code=400,
+        )
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     entry = f"\n## [{ts}] {title}\n- **Reporter:** {reporter}\n- **Scope:** {scope}\n{description}\n"
     try:
-        record_path, record_id = await asyncio.to_thread(_publish_bug_record, entry)
+        if request_key:
+            record_path, record_id, deduplicated = await asyncio.to_thread(
+                _publish_bug_record_keyed,
+                entry,
+                scope=scope,
+                reporter=reporter,
+                request_key=request_key,
+            )
+        else:
+            record_path, record_id = await asyncio.to_thread(_publish_bug_record, entry)
+            deduplicated = False
     except Exception as exc:
         error = err_text(exc)
         logger.exception(f"report_bug failed: {error}")
         return JSONResponse({"error": error}, status_code=500)
+
+    if deduplicated:
+        return {
+            "result": f"Bug reported: {title}. Read: /api/report_bug",
+            "record_id": record_id,
+            "path": record_path,
+            "view_url": "/api/report_bug",
+            "notified": "skipped (deduplicated)",
+            "deduplicated": True,
+        }
+
     # Запись в стор уже состоялась и не должна зависеть от судьбы уведомления (#56):
     # репорт зарегистрирован, даже если сообщать о нём некому или не вышло.
-    try:
-        from app.notify import notify_bug_report
+    # Медленная доставка продолжается фоном через spawn_supervised, не вешая HTTP 200.
+    async def _deliver_bug_notice() -> str:
+        try:
+            from app.notify import notify_bug_report
 
-        notified = await notify_bug_report(
-            manager, scope=scope, reporter=reporter, title=title, record_id=record_id,
+            return await notify_bug_report(
+                manager, scope=scope, reporter=reporter, title=title, record_id=record_id,
+            )
+        except Exception as notify_error:
+            outcome = f"уведомление упало: {type(notify_error).__name__}: {notify_error}"
+            logger.warning("bug report %s notification failed: %s", record_id, outcome)
+            return outcome
+
+    notify_task = spawn_supervised(
+        _deliver_bug_notice(),
+        f"bug report notification {record_id}",
+    )
+    try:
+        notified = await asyncio.wait_for(
+            asyncio.shield(notify_task),
+            timeout=BUG_NOTIFY_INLINE_TIMEOUT_S,
         )
-    except Exception as notify_error:
-        notified = f"уведомление упало: {type(notify_error).__name__}: {notify_error}"
-        logger.warning("bug report %s notification failed: %s", record_id, notified)
+    except asyncio.TimeoutError:
+        notified = "queued"
     return {
         "result": f"Bug reported: {title}. Read: /api/report_bug",
         "record_id": record_id,

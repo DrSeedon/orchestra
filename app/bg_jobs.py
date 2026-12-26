@@ -19,14 +19,14 @@ from croniter import croniter
 
 from app.db import (
     get_session,
-    bg_save_job, bg_claim_trigger, bg_finish_trigger, bg_fail_job,
+    bg_save_job, bg_create_job_atomic, bg_claim_trigger, bg_finish_trigger, bg_fail_job,
     bg_cancel_job, bg_cancel_removed_idle, bg_expire_job, bg_update_output, bg_get_active_all,
     bg_expire_overdue, bg_count_active, bg_cancel_by_session,
     bg_reset_stale_triggering, bg_cleanup_old,
     bg_cron_should_fire,
     bg_get_jobs, bg_get_job, bg_fail_job_if_active, bg_replace_job,
     bg_reset_wake_triggering, bg_record_process, bg_record_progress,
-    is_sqlite_lock_error,
+    is_sqlite_lock_error, run_write,
 )
 from app import bg_progress, bg_watchdog
 from app.pidfd_exec import pidfd_send_group
@@ -441,6 +441,27 @@ def _unlink_run_files(process: dict | None) -> None:
             Path(process[key]).unlink(missing_ok=True)
 
 
+def _prepare_run_paths(out_path: Path, rc_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    rc_path.unlink(missing_ok=True)
+
+
+def _validate_success_file(success_file: str, success_pattern: str) -> str:
+    try:
+        if not os.path.isfile(success_file) or os.path.getsize(success_file) == 0:
+            return f"Required output artifact is missing or empty: {success_file}"
+        with open(success_file, encoding="utf-8", errors="replace") as fh:
+            artifact = fh.read()
+        if success_pattern and re.search(success_pattern, artifact) is None:
+            return (
+                f"Required output artifact does not match success pattern: "
+                f"{success_file}"
+            )
+    except OSError as e:
+        return f"Cannot validate output artifact {success_file}: {e}"
+    return ""
+
+
 def _read_run_tail(path: Path) -> str:
     try:
         with open(path, "rb") as fh:
@@ -675,11 +696,17 @@ class BgJobManager:
     async def create(self, job_type: str, config: dict, message: str,
                      target_session_id: str, target_name: str, target_scope: str,
                      created_by: str, timeout_seconds: int = DEFAULT_TIMEOUT,
-                     replace_key: str = "", creator_session_id: str = "") -> dict:
+                     replace_key: str = "", creator_session_id: str = "",
+                     idempotency_key: str = "", target_session: dict | None = None,
+                     review_check: dict | None = None) -> dict:
         # The progress record is written only by the platform sampler, never by a caller.
         config = {key: value for key, value in config.items() if key not in {"_progress", "_creator_session_id", "_wake_started"}}
         from app.antigravity_acp import is_consumer_model
-        target = get_session(target_session_id)
+        target = (
+            target_session
+            if target_session is not None
+            else await _run_db_with_lock_retry(get_session, target_session_id, op_name="get_session")
+        )
         if target and is_consumer_model(target.get("model")):
             ordinary_timer = job_type == "timer" and not config.get("action")
             if creator_session_id != target_session_id or (
@@ -700,21 +727,14 @@ class BgJobManager:
                 config["command_timeout_seconds"] = _resolve_cron_command_timeout(
                     config["command_timeout_seconds"]
                 )
+        merge_operation_id = ""
         if job_type == "merge":
             from app.merge_operations import get_operation_record
 
-            record = await asyncio.to_thread(get_operation_record, config["operation_id"])
+            merge_operation_id = config["operation_id"]
+            record = await asyncio.to_thread(get_operation_record, merge_operation_id)
             if not record or record["scope"] != target_scope:
                 return {"error": "merge operation not found in target scope"}
-            # No await between this lookup and saving the job: concurrent requests on
-            # this manager cannot install two active watches for the same recipient.
-            for existing in bg_get_jobs(session_id=target_session_id, active_only=True):
-                if (existing["type"] == "merge"
-                        and json.loads(existing["config"]).get("operation_id") == config["operation_id"]):
-                    return {"id": existing["id"], "type": "merge", "status": existing["status"]}
-        count = bg_count_active(target_scope)
-        if not replace_key and count >= MAX_JOBS_PER_SCOPE:
-            return {"error": f"too many active jobs ({count}/{MAX_JOBS_PER_SCOPE})"}
 
         now = datetime.now(timezone.utc)
         no_expiry = job_type in _NO_EXPIRY_TYPES and timeout_seconds <= 0
@@ -738,6 +758,7 @@ class BgJobManager:
         if job_type == "timer":
             trigger_at = (now + timedelta(seconds=config["delay_seconds"])).isoformat()
 
+        norm_idem_key = str(idempotency_key or "").strip()
         stored_config = {**config, "replace_key": replace_key} if replace_key else config
         job = {
             "id": job_id, "type": job_type, "config": json.dumps(stored_config),
@@ -747,17 +768,62 @@ class BgJobManager:
             "expires_at": expires_at,
             "trigger_at": trigger_at, "created_at": now.isoformat(),
             "last_output": "",
+            "idempotency_key": norm_idem_key or None,
         }
-        if replace_key:
-            replaced_ids = bg_replace_job(job, replace_key)
-            if replaced_ids:
-                self._cancel_epoch = object()
+        outcome = await run_write(
+            bg_create_job_atomic,
+            job,
+            max_jobs_per_scope=MAX_JOBS_PER_SCOPE,
+            replace_key=replace_key,
+            idempotency_key=norm_idem_key,
+            merge_operation_id=merge_operation_id,
+            review_check=review_check,
+        )
+        status = outcome["status"]
+        if status == "deduplicated":
+            existing = outcome["existing"]
+            try:
+                existing_cfg = json.loads(existing.get("config") or "{}")
+            except (TypeError, ValueError):
+                existing_cfg = {}
+            return {
+                "id": existing["id"],
+                "type": existing["type"],
+                "status": existing["status"],
+                "config": existing_cfg,
+                "target_name": existing["target_name"],
+                "target_scope": existing["target_scope"],
+                "timeout_seconds": timeout_seconds,
+                "expires_at": existing.get("expires_at"),
+                "trigger_at": existing.get("trigger_at"),
+                "deduplicated": True,
+            }
+        if status == "conflict":
+            return {
+                "error": outcome["error"],
+                "existing_id": outcome.get("existing_id"),
+                "_http_status": outcome.get("http_status", 409),
+            }
+        if status == "review_replay":
+            existing = outcome["existing"]
+            return {"id": existing["id"], "type": "run", "status": existing["status"]}
+        if status == "merge_replay":
+            existing = outcome["existing"]
+            return {"id": existing["id"], "type": "merge", "status": existing["status"]}
+        if status == "error":
+            result = {"error": outcome["error"]}
+            if outcome.get("http_status") and outcome["http_status"] != 400:
+                result["_http_status"] = outcome["http_status"]
+            return result
+
+        replaced_ids = outcome.get("replaced_ids") or []
+        if replaced_ids:
+            self._cancel_epoch = object()
             for replaced_id in replaced_ids:
                 previous = self._tasks.pop(replaced_id, None)
                 if previous and not previous.done():
                     previous.cancel()
-        else:
-            bg_save_job(job)
+
         self._start_task(job_id, job_type, stored_config, message, target_session_id,
                          target_name, target_scope, timeout_seconds,
                          trigger_at)
@@ -873,8 +939,8 @@ class BgJobManager:
                 logger.exception("workflow finalization failed: %s", job_id)
 
     async def cancel(self, job_id: str) -> dict:
-        row = bg_get_job(job_id) or {}
-        ok = bg_cancel_job(job_id)
+        row = await _run_db_with_lock_retry(bg_get_job, job_id, job_id=job_id) or {}
+        ok = await _run_db_with_lock_retry(bg_cancel_job, job_id, job_id=job_id)
         if not ok:
             return {"error": "job not found or not active"}
         self._cancel_epoch = object()
@@ -893,7 +959,7 @@ class BgJobManager:
             if runner_job_id:
                 await self._kill_runner_job(runner_job_id)
             if _is_runner_process(process):
-                _unlink_run_files(process)
+                await asyncio.to_thread(_unlink_run_files, process)
         if row.get("type") == "run":
             await self._interrupt_run_notify(
                 job_id, row.get("message") or "Background run", row.get("target_name") or "?",
@@ -904,9 +970,13 @@ class BgJobManager:
         return {"ok": True}
 
     async def cancel_by_session(self, session_id: str) -> None:
-        active = bg_get_jobs(session_id=session_id, active_only=True)
+        active = await _run_db_with_lock_retry(
+            bg_get_jobs, session_id=session_id, active_only=True, op_name="bg_get_jobs",
+        )
         job_ids = [j["id"] for j in active]
-        cancelled_count = bg_cancel_by_session(session_id)
+        cancelled_count = await _run_db_with_lock_retry(
+            bg_cancel_by_session, session_id, op_name="bg_cancel_by_session",
+        )
         if cancelled_count:
             self._cancel_epoch = object()
         for jid in job_ids:
@@ -926,7 +996,7 @@ class BgJobManager:
                 if runner_job_id:
                     await self._kill_runner_job(runner_job_id)
                 if _is_runner_process(process):
-                    _unlink_run_files(process)
+                    await asyncio.to_thread(_unlink_run_files, process)
             if row.get("type") == "run":
                 await self._report_undelivered_job(
                     jid, row.get("target_name") or "?", row.get("target_scope") or "",
@@ -1817,8 +1887,9 @@ class BgJobManager:
                 if state == "running":
                     now = time.time()
                     if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
+                        tail = await asyncio.to_thread(_read_run_tail, out_path)
                         await _try_best_effort_db_write(
-                            bg_update_output, job_id, _read_run_tail(out_path),
+                            bg_update_output, job_id, tail,
                             job_id=job_id, op_name="bg_update_output",
                         )
                         last_progress = now
@@ -1831,21 +1902,22 @@ class BgJobManager:
                     return "timed_out", st.get("exit_code"), ""
                 if state == "killed":
                     return "killed", st.get("exit_code"), ""
-                exit_code = _read_run_rc(rc_path)
+                exit_code = await asyncio.to_thread(_read_run_rc, rc_path)
                 if exit_code is None and st.get("exit_code") is not None:
                     exit_code = int(st["exit_code"])
                 return "exited", exit_code, ""
             except RunnerRpcError as exc:
                 if not exc.is_unknown_job:
                     raise
-                exit_code = _read_run_rc(rc_path)
+                exit_code = await asyncio.to_thread(_read_run_rc, rc_path)
                 if exit_code is not None:
                     return "exited", exit_code, ""
-                if _run_leader_alive(process):
+                if await asyncio.to_thread(_run_leader_alive, process):
                     now = time.time()
                     if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
+                        tail = await asyncio.to_thread(_read_run_tail, out_path)
                         await _try_best_effort_db_write(
-                            bg_update_output, job_id, _read_run_tail(out_path),
+                            bg_update_output, job_id, tail,
                             job_id=job_id, op_name="bg_update_output",
                         )
                         last_progress = now
@@ -1860,7 +1932,7 @@ class BgJobManager:
             except (RunnerUnavailableError, RunnerConnectionError) as exc:
                 if self._shutting_down:
                     raise asyncio.CancelledError
-                exit_code = _read_run_rc(rc_path)
+                exit_code = await asyncio.to_thread(_read_run_rc, rc_path)
                 if exit_code is not None:
                     return "exited", exit_code, ""
                 now = time.time()
@@ -1871,16 +1943,17 @@ class BgJobManager:
                     )
                     last_unavail_log = now
                 if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
+                    tail = await asyncio.to_thread(_read_run_tail, out_path)
                     await _try_best_effort_db_write(
-                        bg_update_output, job_id, _read_run_tail(out_path),
+                        bg_update_output, job_id, tail,
                         job_id=job_id, op_name="bg_update_output",
                     )
                     last_progress = now
-                if process.get("pid") and not _run_leader_alive(process):
+                if process.get("pid") and not await asyncio.to_thread(_run_leader_alive, process):
                     if dead_unavail_since is None:
                         dead_unavail_since = time.monotonic()
                     elif time.monotonic() - dead_unavail_since >= _RUNNER_UNAVAILABLE_DEAD_GRACE_S:
-                        exit_code = _read_run_rc(rc_path)
+                        exit_code = await asyncio.to_thread(_read_run_rc, rc_path)
                         if exit_code is not None:
                             return "exited", exit_code, ""
                         return (
@@ -1907,7 +1980,7 @@ class BgJobManager:
         success_file: str | None,
         success_pattern: str,
     ) -> None:
-        output = _read_run_tail(out_path)
+        output = await asyncio.to_thread(_read_run_tail, out_path)
         if state == "timed_out":
             await self._expire_notify(
                 job_id, message, target_name, target_scope, timeout, output,
@@ -1958,8 +2031,7 @@ class BgJobManager:
         cancelled = False
         try:
             inner = ["ssh", *_SSH_OPTS, host, command] if host else ["/bin/sh", "-c", command]
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            rc_path.unlink(missing_ok=True)
+            await asyncio.to_thread(_prepare_run_paths, out_path, rc_path)
             runner_env = {"ORCHESTRA_AGENT_WORKLOAD": "1"} if agent_workload else None
             if job_id in self._workflows:
                 from app.workflow_runs import runner_command
@@ -2016,7 +2088,7 @@ class BgJobManager:
                     await self._kill_runner_job(runner_job_id, raise_on_error=True)
                 except Exception as error:
                     kill_error = f"; process kill failed: {type(error).__name__}: {error}"
-            output = _read_run_tail(out_path)
+            output = await asyncio.to_thread(_read_run_tail, out_path)
             if kill_error:
                 output += f"\n{kill_error}"
             await self._expire_notify(
@@ -2031,12 +2103,12 @@ class BgJobManager:
             logger.error("bg_job %s: orchestra-runner unavailable: %s", job_id, exc)
             await self._fail_notify(
                 job_id, message, target_name, target_scope,
-                f"runner_unavailable: {exc}", _read_run_tail(out_path),
+                f"runner_unavailable: {exc}", await asyncio.to_thread(_read_run_tail, out_path),
             )
         except Exception as e:
             await self._fail_notify(
                 job_id, message, target_name, target_scope,
-                f"{type(e).__name__}: {e}", _read_run_tail(out_path),
+                f"{type(e).__name__}: {e}", await asyncio.to_thread(_read_run_tail, out_path),
             )
         finally:
             await self._stop_progress(sampler)
@@ -2049,7 +2121,7 @@ class BgJobManager:
                     job_id, runner_job_id, process.get("pid"),
                 )
             else:
-                _unlink_run_files(process)
+                await asyncio.to_thread(_unlink_run_files, process)
 
     async def _adopt_runner_run(
         self, job_id, process, message, target_name, target_scope, timeout,
@@ -2091,7 +2163,7 @@ class BgJobManager:
                 await self._kill_runner_job(runner_job_id, raise_on_error=True)
             except Exception as error:
                 kill_error = f"; process kill failed: {type(error).__name__}: {error}"
-            output = _read_run_tail(out_path)
+            output = await asyncio.to_thread(_read_run_tail, out_path)
             if kill_error:
                 output += f"\n{kill_error}"
             await self._expire_notify(
@@ -2102,7 +2174,7 @@ class BgJobManager:
         except Exception as e:
             await self._fail_notify(
                 job_id, message, target_name, target_scope,
-                f"{type(e).__name__}: {e}", _read_run_tail(out_path),
+                f"{type(e).__name__}: {e}", await asyncio.to_thread(_read_run_tail, out_path),
             )
         finally:
             await self._stop_progress(sampler)
@@ -2110,7 +2182,7 @@ class BgJobManager:
             if not detached:
                 if not terminal_seen and tracked_runner_id:
                     await self._kill_runner_job(tracked_runner_id)
-                _unlink_run_files(process)
+                await asyncio.to_thread(_unlink_run_files, process)
 
     async def _owns_run_result(self, job_id, process):
         # Check after exit: legacy recovery can signal the group while the old
@@ -2136,8 +2208,7 @@ class BgJobManager:
         detached = False
         try:
             inner = ["ssh", *_SSH_OPTS, host, command] if host else ["/bin/sh", "-c", command]
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            rc_path.unlink(missing_ok=True)
+            await asyncio.to_thread(_prepare_run_paths, out_path, rc_path)
             with open(out_path, "wb") as out:
                 proc = await self._spawn_managed_process(
                     job_id,
@@ -2179,7 +2250,7 @@ class BgJobManager:
             if not await self._owns_run_result(job_id, process):
                 return
             await self._finish_run(
-                job_id, proc.returncode, _read_run_tail(out_path), message,
+                job_id, proc.returncode, await asyncio.to_thread(_read_run_tail, out_path), message,
                 target_name, target_scope, success_file, success_pattern,
             )
         except asyncio.TimeoutError:
@@ -2189,7 +2260,7 @@ class BgJobManager:
                     await _kill_proc(proc)
                 except Exception as error:
                     kill_error = f"; process kill failed: {type(error).__name__}: {error}"
-            output = _read_run_tail(out_path)
+            output = await asyncio.to_thread(_read_run_tail, out_path)
             if kill_error:
                 output += f"\n{kill_error}"
             await self._expire_notify(
@@ -2205,7 +2276,7 @@ class BgJobManager:
         except Exception as e:
             await self._fail_notify(
                 job_id, message, target_name, target_scope,
-                f"{type(e).__name__}: {e}", _read_run_tail(out_path),
+                f"{type(e).__name__}: {e}", await asyncio.to_thread(_read_run_tail, out_path),
             )
         finally:
             await self._stop_progress(sampler)
@@ -2218,7 +2289,7 @@ class BgJobManager:
             if detached:
                 logger.info(f"bg_job {job_id}: left running across shutdown pid={proc.pid}")
             else:
-                _unlink_run_files(process)
+                await asyncio.to_thread(_unlink_run_files, process)
 
     async def _adopt_run(self, job_id, process, message, target_name, target_scope,
                          timeout, success_file=None, success_pattern="", progress=None,
@@ -2250,8 +2321,8 @@ class BgJobManager:
             sampler = None
             if not await self._owns_run_result(job_id, process):
                 return
-            exit_code = _read_run_rc(rc_path)
-            output = _read_run_tail(out_path)
+            exit_code = await asyncio.to_thread(_read_run_rc, rc_path)
+            output = await asyncio.to_thread(_read_run_tail, out_path)
             if exit_code is None:
                 await self._interrupt_run_notify(
                     job_id, message, target_name, target_scope,
@@ -2267,20 +2338,21 @@ class BgJobManager:
         except asyncio.TimeoutError:
             await _reap_orphan_run(process)
             await self._expire_notify(
-                job_id, message, target_name, target_scope, timeout, _read_run_tail(out_path),
+                job_id, message, target_name, target_scope, timeout,
+                await asyncio.to_thread(_read_run_tail, out_path),
             )
         except asyncio.CancelledError:
             detached = self._shutting_down
         except Exception as e:
             await self._fail_notify(
                 job_id, message, target_name, target_scope,
-                f"{type(e).__name__}: {e}", _read_run_tail(out_path),
+                f"{type(e).__name__}: {e}", await asyncio.to_thread(_read_run_tail, out_path),
             )
         finally:
             await self._stop_progress(sampler)
             if not detached:
                 await _reap_orphan_run(process)
-                _unlink_run_files(process)
+                await asyncio.to_thread(_unlink_run_files, process)
 
     async def _read_progress_command(self, progress, host, cwd, agent_workload) -> str:
         """Run the read-only sampler once under the job's own env/cgroup; bounded time and bytes."""
@@ -2432,8 +2504,9 @@ class BgJobManager:
             await asyncio.sleep(interval)
             now = time.time()
             if now - last_progress > OUTPUT_PROGRESS_INTERVAL:
+                tail = await asyncio.to_thread(_read_run_tail, out_path)
                 await _try_best_effort_db_write(
-                    bg_update_output, job_id, _read_run_tail(out_path),
+                    bg_update_output, job_id, tail,
                     job_id=job_id, op_name="bg_update_output",
                 )
                 last_progress = now
@@ -2449,19 +2522,9 @@ class BgJobManager:
 
         validation_error = ""
         if success_file:
-            try:
-                if not os.path.isfile(success_file) or os.path.getsize(success_file) == 0:
-                    validation_error = f"Required output artifact is missing or empty: {success_file}"
-                else:
-                    with open(success_file, encoding="utf-8", errors="replace") as fh:
-                        artifact = fh.read()
-                    if success_pattern and re.search(success_pattern, artifact) is None:
-                        validation_error = (
-                            f"Required output artifact does not match success pattern: "
-                            f"{success_file}"
-                        )
-            except OSError as e:
-                validation_error = f"Cannot validate output artifact {success_file}: {e}"
+            validation_error = await asyncio.to_thread(
+                _validate_success_file, success_file, success_pattern,
+            )
         if validation_error:
             await self._fail_notify(
                 job_id, message, target_name, target_scope,

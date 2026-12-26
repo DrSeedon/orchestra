@@ -114,8 +114,13 @@ async def log_context_endpoint(log_id: int, scope: str | None = None,
         return JSONResponse({"error": "scope cannot be combined with all_projects"}, status_code=400)
     if not all_projects and not scope:
         return JSONResponse({"error": "scope is required unless all_projects=true"}, status_code=400)
-    rows = get_log_context(log_id, scope=None if all_projects else scope,
-                           before=max(0, min(before, 10)), after=max(0, min(after, 10)))
+    rows = await run_in_threadpool(
+        get_log_context,
+        log_id,
+        scope=None if all_projects else scope,
+        before=max(0, min(before, 10)),
+        after=max(0, min(after, 10)),
+    )
     if rows is None:
         return JSONResponse({"error": "not found"}, status_code=404)
     return JSONResponse([

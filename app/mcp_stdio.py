@@ -150,7 +150,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "task_create": "Create task in project. Price in exact currency; lifecycle status platform-owned. Retry with same request_key.",
     "task_update": "Update fields (tags replace list). Platform owns lifecycle. Parent accept_action clear/rebase_base needs expected_revision.",
     "task_get": "Get task by par. Optional project overrides scope.",
-    "bg_create": "Create durable run/timer/file/command/ssh/cron job; target wakes on trigger. Describe for options.",
+    "bg_create": "Durable bg job; wakes target.",
     "set_timer": "Durable follow_up (<=8 active). Only *-cron luna schedules.",
     "list_timers": "List active/fired durable timers.",
     "cancel_timer": "Cancel an active durable timer.",
@@ -1063,6 +1063,10 @@ def _is_keyed_mutation(
         return _nonempty_key(body.get("request_key")) and body["request_key"] == idempotency_key
     if clean_path == "/api/merge-operations":
         return _nonempty_key(body.get("operation_id")) and _nonempty_key(body.get("expected_head"))
+    if clean_path == "/api/bg/jobs":
+        return _nonempty_key(idempotency_key) or _nonempty_key(body.get("request_key"))
+    if clean_path == "/api/report_bug":
+        return _nonempty_key(idempotency_key) or _nonempty_key(body.get("request_key"))
     return False
 
 
@@ -1202,7 +1206,7 @@ async def _api(method: str, path: str, *, retry_on_restart: bool = True, **kwarg
     if (
         not effective_idem_key
         and method == "POST"
-        and path.split("?", 1)[0] == "/api/tm/tasks"
+        and path.split("?", 1)[0] in {"/api/tm/tasks", "/api/bg/jobs", "/api/report_bug"}
         and isinstance(json_payload, dict)
         and _nonempty_key(json_payload.get("request_key"))
     ):
@@ -4083,9 +4087,42 @@ async def test_lock_status() -> str:
 
 
 @mcp.tool()
-async def report_bug(title: str, description: str) -> str:
-    """Report an Orchestra platform bug immediately without approval. description must include: exact file:line/function/commit; verbatim error, stop_reason or HTTP/tool status; exception class (N/A only without an exception); reproduction command/steps; checks and excluded causes; turns/tokens/cost/counts or N/A; model/runtime/version/project. Empty exception strings still require the class. Missing trace means incomplete report. Project-code bugs go to their task evidence and orchestrator instead."""
-    r = await _api("POST", "/api/report_bug", json={"title": title, "description": description, "reporter": WORKER_NAME, "scope": SCOPE})
+async def report_bug(title: str, description: str, request_key: str = "") -> str:
+    """Report an Orchestra platform bug immediately without approval. description must include: exact file:line/function/commit; verbatim error, stop_reason or HTTP/tool status; exception class (N/A only without an exception); reproduction command/steps; checks and excluded causes; turns/tokens/cost/counts or N/A; model/runtime/version/project. Empty exception strings still require the class. Missing trace means incomplete report. Project-code bugs go to their task evidence and orchestrator instead. Optional request_key deduplicates retries on ambiguous outcomes."""
+    key = request_key.strip() or uuid.uuid4().hex
+    try:
+        r = await _api(
+            "POST",
+            "/api/report_bug",
+            json={
+                "title": title,
+                "description": description,
+                "reporter": WORKER_NAME,
+                "scope": SCOPE,
+                "request_key": key,
+            },
+            request_id=key,
+            idempotency_key=key,
+        )
+    except ApiToolError as error:
+        if error.outcome_unknown:
+            error.details = {**error.details, "request_key": key}
+            error.result = {
+                "request_key": key,
+                "next_action": {
+                    "code": "REPEAT_REPORT_BUG_SAME_KEY",
+                    "request_key": key,
+                    "message": (
+                        "Repeat the same report_bug call with this request_key and "
+                        "identical inputs; it returns the existing bug record without a duplicate."
+                    ),
+                },
+            }
+            error.message = (
+                f"{error.message}; repeat report_bug with request_key={key} "
+                "and the same inputs"
+            )
+        raise
     return r.get("result", f"Bug reported: {title}")
 
 
@@ -4390,8 +4427,9 @@ async def bg_create(type: str, message: str = "", target: str = "",
                     timeout_seconds: int = 3600,
                     command_timeout_seconds: int | None = None,
                     progress_command: str = "", progress_from_output: bool = False,
-                    progress_interval_seconds: int = 5) -> str:
-    """Create a durable job and wake its target on trigger; survives hibernate. Returns a job receipt, not command completion. Types: run executes command (optional host); timer uses delay_seconds; file watches path for regex pattern; command checks command output for pattern every interval_seconds; ssh streams host command for pattern; cron uses 5-field UTC cron_expr; cron_command runs on cron_expr and wakes for matching completed output; each run defaults to a 600 s timeout (override via command_timeout_seconds, 1-3600). cron types recur, skip missed downtime fires without backfill. target defaults to caller. timeout_seconds defaults to 3600, max 86400; 0 means no expiry only for file/command/ssh/cron/cron_command. Progress (run only; the model starts it once and is not woken per sample): set progress_command (a short read-only command run every progress_interval_seconds, min 5, 10 s limit, same host/cwd/limits as the run) or progress_from_output=True (read the run's own output). Each sample is one JSON object, either the last stdout line or a line `ORCHESTRA_PROGRESS {json}`: {"status":"running|paused|waiting|done|error","label":"text","completed":N,"total":N,"unit":"MB","percent":0-100,"rate":N per second,"eta_seconds":N}; every field is optional, send only what is really known (no guessed total or ETA). The dashboard job card shows percent, rate, approximate ETA and freshness; only job completion or failure wakes the target."""
+                    progress_interval_seconds: int = 5,
+                    request_key: str = "") -> str:
+    """Create a durable job and wake its target on trigger; survives hibernate. Returns a job receipt, not command completion. Types: run executes command (optional host); timer uses delay_seconds; file watches path for regex pattern; command checks command output for pattern every interval_seconds; ssh streams host command for pattern; cron uses 5-field UTC cron_expr; cron_command runs on cron_expr and wakes for matching completed output; each run defaults to a 600 s timeout (override via command_timeout_seconds, 1-3600). cron types recur, skip missed downtime fires without backfill. target defaults to caller. timeout_seconds defaults to 3600, max 86400; 0 means no expiry only for file/command/ssh/cron/cron_command. request_key: optional idempotency key (<=128 chars) — on an ambiguous outcome, repeat with the same request_key and inputs to return the existing job without duplicating. Progress (run only; the model starts it once and is not woken per sample): set progress_command (a short read-only command run every progress_interval_seconds, min 5, 10 s limit, same host/cwd/limits as the run) or progress_from_output=True (read the run's own output). Each sample is one JSON object, either the last stdout line or a line `ORCHESTRA_PROGRESS {json}`: {"status":"running|paused|waiting|done|error","label":"text","completed":N,"total":N,"unit":"MB","percent":0-100,"rate":N per second,"eta_seconds":N}; every field is optional, send only what is really known (no guessed total or ETA). The dashboard job card shows percent, rate, approximate ETA and freshness; only job completion or failure wakes the target."""
     config = {}
     if type == "timer":
         config = {"delay_seconds": delay_seconds}
@@ -4419,12 +4457,40 @@ async def bg_create(type: str, message: str = "", target: str = "",
         }
         if command_timeout_seconds is not None:
             config["command_timeout_seconds"] = command_timeout_seconds
+    key = request_key.strip() or uuid.uuid4().hex
     target_name = target or WORKER_NAME
-    result = await _api("POST", "/api/bg/jobs", json={
-        "type": type, "config": config, "message": message,
-        "target_name": target_name, "target_scope": SCOPE,
-        "timeout_seconds": timeout_seconds, "created_by": WORKER_NAME,
-    })
+    try:
+        result = await _api(
+            "POST",
+            "/api/bg/jobs",
+            json={
+                "type": type, "config": config, "message": message,
+                "target_name": target_name, "target_scope": SCOPE,
+                "timeout_seconds": timeout_seconds, "created_by": WORKER_NAME,
+                "request_key": key,
+            },
+            request_id=key,
+            idempotency_key=key,
+        )
+    except ApiToolError as error:
+        if error.outcome_unknown:
+            error.details = {**error.details, "request_key": key}
+            error.result = {
+                "request_key": key,
+                "next_action": {
+                    "code": "REPEAT_BG_CREATE_SAME_KEY",
+                    "request_key": key,
+                    "message": (
+                        "Repeat the same bg_create call with this request_key and "
+                        "identical inputs; it returns the existing job without a duplicate."
+                    ),
+                },
+            }
+            error.message = (
+                f"{error.message}; repeat bg_create with request_key={key} "
+                "and the same inputs"
+            )
+        raise
     if isinstance(result, dict) and result.get("error"):
         return f"Error: {result['error']}"
     receipt = {
@@ -4438,6 +4504,8 @@ async def bg_create(type: str, message: str = "", target: str = "",
         "expires_at": result.get("expires_at"),
         "trigger_at": result.get("trigger_at"),
     }
+    if result.get("deduplicated"):
+        receipt["deduplicated"] = True
     return f"Background job created: {json.dumps(receipt, ensure_ascii=False, sort_keys=True)}"
 
 

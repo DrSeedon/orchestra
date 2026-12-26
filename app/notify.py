@@ -4,6 +4,7 @@
 Получателя по умолчанию здесь НЕТ намеренно: выдуманный адресат хуже отсутствующего,
 потому что создаёт ложное ощущение, что кто-то узнал. Нет оркестратора — так и говорим.
 """
+import asyncio
 import logging
 from pathlib import Path
 
@@ -49,7 +50,7 @@ async def report_undelivered(session_manager, *, scope: str, worker: str,
     Рекурсии нет: если не доставлено само уведомление, второго уведомления не будет —
     только строка в журнале.
     """
-    orch = orchestrator_for_scope(scope)
+    orch = await asyncio.to_thread(orchestrator_for_scope, scope)
     if not orch:
         outcome = f"некому сообщить: в scope {scope} нет оркестратора (воркер {worker})"
         logger.warning("undelivered %s for %s: %s", what, worker, outcome)
@@ -75,8 +76,12 @@ async def report_undelivered(session_manager, *, scope: str, worker: str,
         # успешным сообщением (#50). Без ключа очередь не заводим: невидимая склейка
         # двух разных событий в одно хуже двух записей.
         if dedupe_key:
-            _queue_fact(orch["id"], dedupe_key,
-                        f"{what} для воркера «{worker}» не доставлено: {reason}")
+            await asyncio.to_thread(
+                _queue_fact,
+                orch["id"],
+                dedupe_key,
+                f"{what} для воркера «{worker}» не доставлено: {reason}",
+            )
         return outcome
     logger.warning("undelivered %s for %s: reported to %s", what, worker, orch["name"])
     return f"сообщено оркестратору {orch['name']}"
@@ -100,7 +105,7 @@ async def notify_bug_report(session_manager, *, scope: str, reporter: str,
     а не дубль. Автору собственного репорта не шлём: он и так знает.
     """
     owner_scope = platform_scope()
-    orch = orchestrator_for_scope(owner_scope)
+    orch = await asyncio.to_thread(orchestrator_for_scope, owner_scope)
     if not orch:
         outcome = f"некому сообщить: в scope платформы {owner_scope} нет оркестратора"
         logger.warning("bug report %s from %s: %s", record_id, reporter, outcome)
@@ -124,7 +129,7 @@ async def notify_bug_report(session_manager, *, scope: str, reporter: str,
     except Exception as error:
         outcome = f"уведомить {orch['name']} не удалось: {type(error).__name__}: {error}"
         logger.warning("bug report %s from %s: %s", record_id, reporter, outcome)
-        _record_undelivered_bug(orch, reporter, title, record_id, outcome)
+        await asyncio.to_thread(_record_undelivered_bug, orch, reporter, title, record_id, outcome)
         return outcome
     logger.info("bug report %s from %s reported to %s", record_id, reporter, orch["name"])
     return f"сообщено оркестратору {orch['name']}"

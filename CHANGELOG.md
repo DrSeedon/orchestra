@@ -6,6 +6,16 @@
 
 ## Unreleased
 
+- **Fixed** Background job APIs (`POST/GET/DELETE /api/bg/jobs`), `BgJobManager`
+  file I/O, `POST /api/report_bug` notification delivery, and `GET /api/logs/{id}/context`
+  now offload synchronous SQLite and filesystem work off the asyncio event loop,
+  decouple slow bug-report notifications via supervised background tasks, add
+  idempotent `request_key` / `Idempotency-Key` deduplication for `bg_create` and
+  `report_bug` (with atomic SQLite `BEGIN IMMEDIATE` creation and `409 IDEMPOTENCY_CONFLICT`
+  on mismatched payloads), and configure SQLite WAL with `PRAGMA synchronous=NORMAL`,
+  bounded `wal_autocheckpoint=16384`, and periodic background `PASSIVE` WAL checkpointing
+  to prevent 30-second controller timeouts under heavy disk I/O.
+
 - **Changed** VPS retention (`scripts/vps_retention.py`) and backup retention
   (`scripts/orchestra_backup.py`) now cover secondary Antigravity profile homes
   (`ORCHESTRA_ACP_EXTRA_HOMES` and default local profile homes, preserving all

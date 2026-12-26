@@ -216,3 +216,90 @@ def test_cross_project_report_goes_to_the_platform_owner(env, client, monkeypatc
     body = _post(client, reporter="seo-cro", scope="/home/exampleuser/projects/seedon")
     assert sent == [owner_id], f"уведомление ушло не туда: {body['notified']}"
     assert theirs not in sent, "оркестратор чужого проекта платформенный баг не чинит"
+
+
+def test_report_bug_request_key_deduplicates_file_and_skips_duplicate_notify(env, client, monkeypatch):
+    import app.db as dbmod
+    from app.main import manager
+
+    owner_id = _save_owner(dbmod)
+    sent = []
+
+    async def capture(sid, text, *, provenance):
+        assert provenance.origin == "platform"
+        sent.append((sid, text))
+
+    monkeypatch.setattr(manager, "send", capture)
+    payload = {
+        "title": "Duplicate timeout retry",
+        "description": "- Location: app/x.py:1\n- Error: ReadTimeout",
+        "reporter": "worker-9",
+        "scope": SCOPE,
+        "request_key": "bug-idem-42",
+    }
+    first = client.post("/api/report_bug", json=payload, headers={"Idempotency-Key": "bug-idem-42"})
+    second = client.post("/api/report_bug", json=payload, headers={"Idempotency-Key": "bug-idem-42"})
+    assert first.status_code == 200 and second.status_code == 200
+    body1, body2 = first.json(), second.json()
+
+    assert body1["record_id"] == body2["record_id"]
+    assert body1["path"] == body2["path"]
+    assert not body1.get("deduplicated")
+    assert body2["deduplicated"] is True
+    assert len(sent) == 1 and sent[0][0] == owner_id
+    records_dir = env / "state" / "orchestra" / "bug-inbox" / "records"
+    assert len(list(records_dir.glob("*.md"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_report_bug_decouples_slow_notification_from_http_response(env, monkeypatch):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import app.db as dbmod
+    import app.routes.system as sysmod
+    from app.main import manager
+
+    owner_id = _save_owner(dbmod)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    delivered = []
+
+    async def slow_send(sid, text, *, provenance):
+        assert provenance.origin == "platform"
+        started.set()
+        await release.wait()
+        delivered.append((sid, text))
+
+    monkeypatch.setattr(manager, "send", slow_send)
+    monkeypatch.setattr(sysmod, "BUG_NOTIFY_INLINE_TIMEOUT_S", 0.05)
+
+    request = SimpleNamespace(
+        headers={"idempotency-key": "slow-notify-key"},
+        json=AsyncMock(return_value={
+            "title": "Slow notify decoupling",
+            "description": "- Location: app/x.py:2\n- Error: stall",
+            "reporter": "worker-10",
+            "scope": SCOPE,
+            "request_key": "slow-notify-key",
+        }),
+    )
+
+    t0 = time.monotonic()
+    body = await sysmod.report_bug_endpoint(request)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 1.0, f"HTTP response stalled waiting on slow send: {elapsed:.2f}s"
+    assert body["notified"] == "queued"
+    assert body["record_id"]
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    assert delivered == []
+
+    release.set()
+    for _ in range(50):
+        if delivered:
+            break
+        await asyncio.sleep(0.01)
+    assert len(delivered) == 1 and delivered[0][0] == owner_id
+

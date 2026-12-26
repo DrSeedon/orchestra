@@ -543,3 +543,134 @@ async def test_load_job_target_retries_bg_get_job_and_finish_progress_skips_read
     assert app_db.bg_get_job(job_id)["status"] == "triggered"
     assert "[Background job completed]" in _delivered_text(session)
 
+
+@pytest.mark.asyncio
+async def test_bg_create_idempotency_dedup_conflict_and_scope_isolation(
+    isolated_db, tmp_path, monkeypatch,
+):
+    import threading
+    from types import SimpleNamespace
+    from starlette.requests import Request
+    from app.routes import bg as bg_routes
+
+    work_a = tmp_path / "scope-a"
+    work_b = tmp_path / "scope-b"
+    work_a.mkdir()
+    work_b.mkdir()
+    for sid, name, scope in (
+        ("s-a", "worker-a", str(work_a)),
+        ("s-b", "worker-b", str(work_b)),
+    ):
+        app_db.save_session({
+            "id": sid, "name": name, "scope": scope, "cwd": scope,
+            "model": "gpt-6.2-sol", "system_prompt": "", "status": "idle",
+            "session_id": None, "cost_usd": 0, "worktree_path": scope,
+            "branch": "", "is_orchestrator": False, "color": "",
+            "created_at": datetime.now(timezone.utc).isoformat(), "finished_at": None,
+        })
+
+    by_key = {("worker-a", str(work_a)): SimpleNamespace(id="s-a"),
+              ("worker-b", str(work_b)): SimpleNamespace(id="s-b")}
+    monkeypatch.setattr(bg_routes.manager, "get_by_name", lambda n, s: by_key.get((n, s)))
+
+    started = []
+    monkeypatch.setattr(bg_jobs.bg_manager, "_start_task", lambda *args, **kw: started.append(args))
+
+    # Track get_session calls & verify offloading off the event loop thread.
+    main_tid = threading.get_ident()
+    get_session_threads = []
+    real_get_session = app_db.get_session
+
+    def spy_get_session(sid):
+        get_session_threads.append(threading.get_ident())
+        return real_get_session(sid)
+
+    monkeypatch.setattr(app_db, "get_session", spy_get_session)
+    monkeypatch.setattr(bg_jobs, "get_session", spy_get_session)
+
+    req_a = bg_routes.BgJobCreateRequest(
+        type="run", config={"command": "echo ok"}, message="done",
+        target_name="worker-a", target_scope=str(work_a), created_by="orch",
+        request_key="idem-key-1",
+    )
+    http_req = Request({"type": "http", "headers": [(b"idempotency-key", b"idem-key-1")]})
+
+    # Concurrent replays with the same key must create exactly one job and spawn once.
+    r1, r2 = await asyncio.gather(
+        bg_routes.bg_job_create(req_a, http_req),
+        bg_routes.bg_job_create(req_a, http_req),
+    )
+    assert r1["id"] == r2["id"]
+    assert len(started) == 1
+    assert any(r.get("deduplicated") is True for r in (r1, r2))
+    # Each HTTP call did at most one get_session lookup, and all ran off the main event-loop thread.
+    assert len(get_session_threads) == 2
+    assert all(tid != main_tid for tid in get_session_threads)
+
+    # Mutating internal runtime keys (_process, _progress) must not break idempotency matching.
+    app_db.bg_record_process(r1["id"], {"pid": 99999, "out": "/tmp/a.out", "rc": "/tmp/a.rc"})
+    r3 = await bg_routes.bg_job_create(req_a, http_req)
+    assert r3["id"] == r1["id"]
+    assert r3["deduplicated"] is True
+    assert len(started) == 1
+
+    # Same key + different payload in same scope -> 409 IDEMPOTENCY_CONFLICT.
+    req_conflict = bg_routes.BgJobCreateRequest(
+        type="run", config={"command": "echo DIFFERENT"}, message="done",
+        target_name="worker-a", target_scope=str(work_a), created_by="orch",
+        request_key="idem-key-1",
+    )
+    conflict_resp = await bg_routes.bg_job_create(req_conflict, http_req)
+    assert conflict_resp.status_code == 409
+    assert json.loads(conflict_resp.body)["error"] == "IDEMPOTENCY_CONFLICT"
+    assert len(started) == 1
+
+    # Same key in a DIFFERENT scope -> isolated, creates a new job cleanly.
+    req_b = bg_routes.BgJobCreateRequest(
+        type="run", config={"command": "echo other-scope"}, message="done",
+        target_name="worker-b", target_scope=str(work_b), created_by="orch",
+        request_key="idem-key-1",
+    )
+    r_b = await bg_routes.bg_job_create(req_b, http_req)
+    assert r_b["id"] != r1["id"]
+    assert not r_b.get("deduplicated")
+    assert len(started) == 2
+
+
+@pytest.mark.asyncio
+async def test_bg_list_and_cancel_offload_db_to_worker_thread(isolated_db, monkeypatch):
+    import threading
+    from app.routes import bg as bg_routes
+
+    _save_active_job("bg-offload-1", job_type="timer", config={"delay_seconds": 60})
+    main_tid = threading.get_ident()
+    seen_threads: dict[str, int] = {}
+
+    real_get_jobs = app_db.bg_get_jobs
+    real_get_job = bg_jobs.bg_get_job
+    real_cancel_job = bg_jobs.bg_cancel_job
+
+    def spy_get_jobs(*a, **kw):
+        seen_threads["bg_get_jobs"] = threading.get_ident()
+        return real_get_jobs(*a, **kw)
+
+    def spy_get_job(*a, **kw):
+        seen_threads["bg_get_job"] = threading.get_ident()
+        return real_get_job(*a, **kw)
+
+    def spy_cancel_job(*a, **kw):
+        seen_threads["bg_cancel_job"] = threading.get_ident()
+        return real_cancel_job(*a, **kw)
+
+    monkeypatch.setattr(app_db, "bg_get_jobs", spy_get_jobs)
+    monkeypatch.setattr(bg_jobs, "bg_get_job", spy_get_job)
+    monkeypatch.setattr(bg_jobs, "bg_cancel_job", spy_cancel_job)
+
+    jobs = await bg_routes.bg_job_list(scope="/scope/lock")
+    assert any(j["id"] == "bg-offload-1" for j in jobs)
+    cancel_res = await bg_routes.bg_job_cancel("bg-offload-1")
+    assert cancel_res == {"ok": True}
+    assert set(seen_threads) == {"bg_get_jobs", "bg_get_job", "bg_cancel_job"}
+    assert all(tid != main_tid for tid in seen_threads.values())
+
+
