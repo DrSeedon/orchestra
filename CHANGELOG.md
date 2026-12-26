@@ -6,6 +6,13 @@
 
 ## Unreleased
 
+- **Fixed** Verification report parsing (`app/goal_pytest.py`) now accepts pytest 9
+  `SubtestReport` events during the active `"call"` phase without prematurely ending
+  the parent test or marking clean subtest suites as `candidate_inconclusive`. It
+  observes unmutated outcomes with `tryfirst=True` to match `session.testsfailed`,
+  keeps nodes with any failing subtest in `FAILED` (never `PASSED`), and fails closed
+  on non-boolean or out-of-phase `subtest` records.
+
 - **Fixed** Keyed sends now look up matching session names without loading and
   sorting every archived prompt. Receipt status reads run off the event loop.
 

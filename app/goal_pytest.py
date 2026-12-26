@@ -52,8 +52,9 @@ def _project_modules_local(root: Path, sources: list[Path]) -> bool:
 
 
 class _Reporter:
-    def __init__(self, stream):
+    def __init__(self, stream, subtest_type=()):
         self.stream = stream
+        self.subtest_type = subtest_type
         self.count = 0
         self.size = 0
         self.finished = None
@@ -69,7 +70,8 @@ class _Reporter:
 
     def _record(self, report, when):
         self.write(nodeid=report.nodeid, when=when, outcome=report.outcome,
-                   fspath=report.fspath, xfail=hasattr(report, "wasxfail"))
+                   fspath=report.fspath, xfail=hasattr(report, "wasxfail"),
+                   subtest=bool(self.subtest_type and isinstance(report, self.subtest_type)))
 
     def pytest_collectreport(self, report):
         self._record(report, "collect")
@@ -98,9 +100,18 @@ def _main() -> int:
 
     # The parent directory is private to this run. No report hint in argv or
     # the environment survives into plugins, conftests or child processes.
+    subtest_type = getattr(pytest, "SubtestReport", ())
+
+    class _HookReporter(_Reporter):
+        # Observe report.outcome before terminal plugins mutate a passing parent
+        # report containing failed native subtests (matching session.testsfailed).
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_logreport(self, report):
+            super().pytest_runtest_logreport(report)
+
     fd = os.open(root.parent / _REPORT, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w", encoding="ascii") as stream:
-        reporter = _Reporter(stream)
+        reporter = _HookReporter(stream, subtest_type=subtest_type)
         sys.path[:0] = map(str, sources)
         bindir = str(Path(sys.executable).parent)
         if os.environ["PATH"].split(os.pathsep, 1)[0] != bindir:
@@ -154,10 +165,13 @@ def _read(stream, root, code):
             )}
 
         node, when, outcome, path = (row[k] for k in ("nodeid", "when", "outcome", "fspath"))
+        subtest = row.get("subtest", False)
         if (not isinstance(node, str) or path != node.partition("::")[0]
                 or Path(path).is_absolute() or ".." in Path(path).parts
                 or outcome not in ("passed", "failed", "skipped")
-                or type(row["xfail"]) is not bool):
+                or type(row["xfail"]) is not bool
+                or type(subtest) is not bool
+                or (subtest and when != "call")):
             return None
         errors += outcome == "failed"
         if when == "collect":
@@ -166,11 +180,15 @@ def _read(stream, root, code):
         elif when == "setup" and node not in active:
             active[node] = "call" if outcome == "passed" else "teardown"
         elif when == "call" and active.get(node) == "call":
-            active[node] = "teardown"
-            if outcome == "failed":
-                failed.add(node)
-            elif outcome == "passed" and not row["xfail"]:
-                passed.add(node)
+            if subtest:
+                if outcome == "failed":
+                    failed.add(node)
+            else:
+                active[node] = "teardown"
+                if outcome == "failed":
+                    failed.add(node)
+                elif outcome == "passed" and not row["xfail"] and node not in failed:
+                    passed.add(node)
         elif when == "teardown" and active.pop(node, None) == "teardown":
             finished += 1
         else:

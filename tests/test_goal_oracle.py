@@ -596,3 +596,192 @@ def test_symlink_chain_traversal_escape_fails_closed(tmp_path, monkeypatch):
     dest.mkdir()
     with pytest.raises(oracle._Refusal, match="snapshot_failed"):
         oracle._export(str(repo), tree, dest)
+
+
+def _run_goal_pytest_export(tmp_path: Path, code: str, *, test_name: str = "test_sub.py"):
+    import shlex
+    import sys
+    from app import goal_pytest
+
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / test_name).write_text(code)
+    cmd = shlex.join([sys.executable, "-I", "-B", "-S", goal_pytest.__file__, "-q", test_name])
+    res = oracle.runner.run_command(cmd, str(root), timeout=15)
+    report = goal_pytest.read_report(root, res["exit_code"])
+    return res, report
+
+
+def test_unittest_subtests_red_green_in_evaluate_candidate(create):
+    subtest_code = """import unittest
+from feature import value
+
+class FeatureTest(unittest.TestCase):
+    def test_values(self):
+        for expected in (2, 2):
+            with self.subTest(expected=expected):
+                self.assertEqual(value, expected)
+"""
+    request = create(existing=True, base="value = 1", new="value = 2", test=subtest_code)
+    result = oracle.evaluate_candidate(**request)
+    assert result == {
+        "worker_head": request["worker_head"], "base_sha": request["acceptance"]["base_sha"],
+        "status": "passed", "reason": "", "provenance": "pinned",
+        "candidate_status": "passed", "base_status": "failed", "exit_code": 0,
+        "base_exit_code": 1, "evidence": "red_green",
+    }
+
+
+@pytest.mark.parametrize(("code", "node", "expected_exit", "expected_passed", "expected_failed"), [
+    (
+        """import unittest
+class T(unittest.TestCase):
+    def test_mix(self):
+        with self.subTest(i=1):
+            self.assertEqual(1, 2)
+        with self.subTest(i=2):
+            self.assertEqual(2, 2)
+""",
+        "test_sub.py::T::test_mix", 1, set(), {"test_sub.py::T::test_mix"},
+    ),
+    (
+        """import unittest
+class T(unittest.TestCase):
+    def test_skip(self):
+        with self.subTest(i=1):
+            self.skipTest("ignored")
+        with self.subTest(i=2):
+            self.assertTrue(True)
+""",
+        "test_sub.py::T::test_skip", 0, {"test_sub.py::T::test_skip"}, set(),
+    ),
+    (
+        """def test_native_mix(subtests):
+    with subtests.test(i=1):
+        assert 1 == 2
+    with subtests.test(i=2):
+        assert 2 == 2
+""",
+        "test_sub.py::test_native_mix", 1, set(), {"test_sub.py::test_native_mix"},
+    ),
+    (
+        """import pytest
+def test_native_skip_xfail(subtests):
+    with subtests.test(i=1):
+        pytest.skip("ignored")
+    with subtests.test(i=2):
+        pytest.xfail("expected")
+    with subtests.test(i=3):
+        assert True
+""",
+        "test_sub.py::test_native_skip_xfail", 0, {"test_sub.py::test_native_skip_xfail"}, set(),
+    ),
+    (
+        """import unittest
+class T(unittest.TestCase):
+    def test_all_fail(self):
+        for i in (1, 2):
+            with self.subTest(i=i):
+                self.assertEqual(i, 99)
+""",
+        "test_sub.py::T::test_all_fail", 1, set(), {"test_sub.py::T::test_all_fail"},
+    ),
+    (
+        """import unittest
+class T(unittest.TestCase):
+    def test_parent_fail(self):
+        with self.subTest(i=1):
+            self.assertTrue(True)
+        raise RuntimeError("boom")
+""",
+        "test_sub.py::T::test_parent_fail", 1, set(), {"test_sub.py::T::test_parent_fail"},
+    ),
+])
+def test_goal_pytest_subtest_outcomes(tmp_path, code, node, expected_exit, expected_passed, expected_failed):
+    res, report = _run_goal_pytest_export(tmp_path, code)
+    assert res["exit_code"] == expected_exit, res["output"]
+    assert report is not None
+    assert report["PASSED"] == expected_passed
+    assert report["FAILED"] == expected_failed
+    assert node in (report["PASSED"] | report["FAILED"])
+
+
+def test_goal_pytest_rejects_malformed_and_out_of_phase_subtests(tmp_path):
+    import io
+    import json
+    from app import goal_pytest
+
+    root = tmp_path.resolve()
+    node = "test_a.py::test_one"
+    base = dict(nodeid=node, fspath="test_a.py", xfail=False)
+
+    def parse(rows, *, code=0, failed=0, collected=1):
+        summary = dict(records=len(rows), exit_code=code, collected=collected,
+                       failed=failed, stopped=False, root=str(root))
+        payload = "".join(json.dumps(r) + "\n" for r in [*rows, summary])
+        return goal_pytest._read(io.StringIO(payload), root, code)
+
+    # Legacy rows without the "subtest" field remain accepted.
+    legacy = parse([
+        {**base, "when": "setup", "outcome": "passed"},
+        {**base, "when": "call", "outcome": "passed"},
+        {**base, "when": "teardown", "outcome": "passed"},
+    ])
+    assert legacy == {"PASSED": {node}, "FAILED": set(), "collection": set()}
+
+    bad_cases = [
+        # Non-bool subtest values
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed", "subtest": 1},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed", "subtest": "true"},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed", "subtest": None},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        # subtest=True outside "call" phase
+        ([{**base, "when": "collect", "outcome": "passed", "subtest": True},
+          {**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        ([{**base, "when": "setup", "outcome": "passed", "subtest": True},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed", "subtest": True}], 0, 0),
+        # subtest=True before setup
+        ([{**base, "when": "call", "outcome": "passed", "subtest": True},
+          {**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        # subtest=True after parent call (during teardown phase)
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed", "subtest": True},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        # subtest=True after teardown
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed", "subtest": True}], 0, 0),
+        # Missing closing parent call
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "passed", "subtest": True},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        # Failing subtest claiming exit_code=0 or failed=0
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "failed", "subtest": True},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 0, 0),
+        ([{**base, "when": "setup", "outcome": "passed"},
+          {**base, "when": "call", "outcome": "failed", "subtest": True},
+          {**base, "when": "call", "outcome": "passed"},
+          {**base, "when": "teardown", "outcome": "passed"}], 1, 0),
+    ]
+    for rows, code, failed in bad_cases:
+        assert parse(rows, code=code, failed=failed) is None
