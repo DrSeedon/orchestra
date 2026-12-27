@@ -82,7 +82,8 @@ def record_delivery_failure(connection, row, *, initial: bool = False,
     A revision identifies a failed attempt, so retrying the same delivery id can
     fail loudly again while recovery of the same attempt stays idempotent.
     """
-    if not initial and row["source_principal"] == "http:unkeyed":
+    source_principal = row["source_principal"] if "source_principal" in row.keys() else ""
+    if not initial and source_principal == "http:unkeyed":
         # The legacy client has no receipt URL. Make failure visible in the
         # target chat even if the submitting process disconnected long ago.
         error = json.loads(row["error_json"] or "{}")
@@ -98,7 +99,7 @@ def record_delivery_failure(connection, row, *, initial: bool = False,
         )
         return
     if row["origin"] != "agent":
-        if not initial and row["source_principal"] == BACKGROUND_FAILURE_PRINCIPAL:
+        if not initial and source_principal == BACKGROUND_FAILURE_PRINCIPAL:
             # No recursive wake or ambiguous resubmission. Keep the parent able
             # to inspect the failed notice even if dispatch cleared its chat log.
             connection.execute(
