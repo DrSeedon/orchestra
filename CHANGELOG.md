@@ -9,6 +9,7 @@
 - **Fixed** Reattached turns wait for session storage before logging. Queued messages retry after a stale steer even when the previous listener has exited.
 
 - **Fixed** Session logs now preserve event order. Workflows can confirm the final reply even when storage is slow, and sessions report completion only after the turn is saved.
+- **Fixed** Sending to a busy session now returns after durable acceptance while live steering continues at the next safe tool boundary. Authenticated local handoffs can retry with a delivery ID and inspect their own receipts.
 
 - **Fixed** Workflows wait for workers to finish their own background jobs and confirm the final reply after a wakeup. Unrelated messages and jobs from other sessions still invalidate the result.
 - **Fixed** Antigravity ACP waits for fresh Orchestra tool schemas after a restart or reconnect. If registration fails, it retries before sending the prompt and preserves turns already in progress. Other ACP peers no longer wait for Antigravity’s schema files.

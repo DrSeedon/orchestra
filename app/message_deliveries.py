@@ -82,6 +82,21 @@ def record_delivery_failure(connection, row, *, initial: bool = False,
     A revision identifies a failed attempt, so retrying the same delivery id can
     fail loudly again while recovery of the same attempt stays idempotent.
     """
+    if not initial and row["source_principal"] == "http:unkeyed":
+        # The legacy client has no receipt URL. Make failure visible in the
+        # target chat even if the submitting process disconnected long ago.
+        error = json.loads(row["error_json"] or "{}")
+        event_id = f"send-failed:{row['delivery_id']}:{row['updated_at']}"
+        connection.execute(
+            """INSERT INTO logs (session_id, ts, type, content, event_id, origin, origin_detail)
+               SELECT id, ?, 'warning', ?, ?, 'platform', ? FROM sessions
+               WHERE id=? AND NOT EXISTS (SELECT 1 FROM logs WHERE event_id=?)""",
+            (row["updated_at"], f"Message delivery {row['delivery_id']} {row['state']}: "
+             f"{error.get('message', '')}", event_id,
+             MessageProvenance("platform", ("Orchestra",), "undelivered").to_storage()[1],
+             row["target_session_id"], event_id),
+        )
+        return
     if row["origin"] != "agent":
         if not initial and row["source_principal"] == BACKGROUND_FAILURE_PRINCIPAL:
             # No recursive wake or ambiguous resubmission. Keep the parent able
@@ -447,6 +462,7 @@ def accept_message_delivery_now(
     quota_wait=None,
     cron_job_id: str | None = None,
     chat_logged: bool = False,
+    notify_worker: bool = False,
 ) -> tuple[dict, int]:
     """Commit one receipt, then best-effort wake its target runner.
 
@@ -548,6 +564,14 @@ def accept_message_delivery_now(
                     now, now,
                 ),
             )
+            if notify_worker:
+                # Arm once, atomically with the first acceptance. A retry after
+                # the worker replied must never re-arm a consumed subscription.
+                connection.execute(
+                    "INSERT INTO kv(key, value) VALUES(?, '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (f"kesha_notify:{target_session_id}",),
+                )
             from app import timers
             if not chat_logged and timers.is_owner_reply(provenance):
                 timers.cancel_for_owner_reply(target_name, target_scope, _connection=connection)
@@ -990,6 +1014,8 @@ def mark_message_delivery_unknown(delivery_id: str, error: BaseException, *, orp
         row = connection.execute(
             "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,)
         ).fetchone()
+        if row["source_principal"] == "http:unkeyed":
+            record_delivery_failure(connection, row)
         return _resource(row)
 
 
@@ -1799,6 +1825,17 @@ def ensure_target_runner(target_session_id: str, manager=None) -> None:
     task = asyncio.create_task(run_target_message_deliveries(target_session_id, manager=manager))
     _target_runner_tasks[target_session_id] = task
     task.add_done_callback(_observe_target_runner)
+
+
+async def allow_immediate_dispatch(target_session_id: str) -> None:
+    """Let a ready steer reach the backend before legacy HTTP success (also in soft drain).
+
+    A slow or locked submission belongs to the runner. asyncio.wait neither
+    cancels it on timeout nor rethrows its post-acceptance delivery error.
+    """
+    runner = _target_runner_tasks.get(target_session_id)
+    if runner is not None:
+        await asyncio.wait({runner}, timeout=0.05)
 
 
 def resume_queued_message_deliveries() -> None:

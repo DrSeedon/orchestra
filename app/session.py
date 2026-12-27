@@ -1907,6 +1907,30 @@ class AgentSession:
                 "handoff_recovery_required: operator recovery is required before sends"
             )
 
+    def _check_provider_cooldown(self) -> None:
+        if self.backend_type == "antigravity" and not self.model.startswith("hub-"):
+            from app.models import antigravity_account_for_model
+            from app.provider_safety import get_antigravity_cooldown
+
+            account_id = antigravity_account_for_model(self.model)
+            cooldown = (
+                get_antigravity_cooldown(account_id=account_id) if account_id
+                else get_antigravity_cooldown()
+            )
+            if cooldown is not None:
+                self._session_limit_hit = True
+                self._log("error", cooldown["message"])
+                raise RuntimeError(cooldown["message"])
+
+    def preflight_live_steer(self) -> None:
+        """Check the live snapshot without waiting behind a provider submission.
+
+        No new-turn quota applies here. The durable runner rechecks these gates,
+        generation and (if the turn ended in the meantime) new-turn admission.
+        """
+        self._check_delivery_preflight()
+        self._check_provider_cooldown()
+
     def accepts_delivery_during_acp_submission(self) -> bool:
         if (self.backend_type != "antigravity" or self.status != AgentStatus.RUNNING
                 or not self.loaded or self.needs_switch):
@@ -2277,19 +2301,7 @@ class AgentSession:
             if provenance.subtype != "server_error_retry":
                 self._session_limit_hit = False
 
-            if self.backend_type == "antigravity" and not self.model.startswith("hub-"):
-                from app.models import antigravity_account_for_model
-                from app.provider_safety import get_antigravity_cooldown
-
-                account_id = antigravity_account_for_model(self.model)
-                cooldown = (
-                    get_antigravity_cooldown(account_id=account_id) if account_id
-                    else get_antigravity_cooldown()
-                )
-                if cooldown is not None:
-                    self._session_limit_hit = True
-                    self._log("error", cooldown["message"])
-                    raise RuntimeError(cooldown["message"])
+            self._check_provider_cooldown()
 
             capabilities = get_runtime(self.backend_type).capabilities
             if self._turns.codex_turn_settling():

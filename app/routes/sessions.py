@@ -1730,6 +1730,80 @@ async def _enqueue_for_busy_session(target, name, req, provenance):
     return queue_id
 
 
+def _with_reply_hint(name: str, message: str) -> str:
+    if "reply_kesha.py" in message:
+        return message
+    _orchestra_root = Path(__file__).resolve().parents[2]
+    _reply_hint = (
+        "\n\n[Инструкция ответа Кеше: автопуш ходов для оркестраторов отключён. "
+        "Когда будет готов итоговый результат именно по ЭТОМУ запросу Кеши, "
+        "отправь Кеше СТРОГО ОДИН финальный ответ командой:\n"
+        f"{_orchestra_root / '.venv/bin/python'} {_orchestra_root / 'scripts/reply_kesha.py'} "
+        f"--sender {name} --message \"<итоговый ответ>\"\n"
+        "НЕ отправляй в Кешу промежуточные статусы («запустил воркера») и ответы "
+        "на личные сообщения владельца из TG-топиков.]"
+    )
+    return message + _reply_hint
+
+
+def _direct_loopback(request: Request) -> bool:
+    host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
+    return (
+        host in {"127.0.0.1", "::1", "localhost"}
+        and not request.headers.get("x-forwarded-for")
+        and not request.headers.get("x-real-ip")
+    )
+
+
+def _keyed_handoff(request: Request | None) -> str:
+    """Only explicit bridge headers can authenticate a receipt without MCP."""
+    from app.auth import check_internal_token
+
+    if (request is None or not _direct_loopback(request)
+            or request.headers.get("x-orchestra-session-id")
+            or request.headers.get("x-orchestra-mcp-proof")
+            or not check_internal_token(request.headers.get("authorization", ""))):
+        return ""
+    if request.headers.get("x-orchestra-kesha-worker", "").strip() == "1":
+        return "kesha_worker"
+    if request.headers.get("x-orchestra-kesha-handoff", "").strip() == "1":
+        return "kesha_handoff"
+    return ""
+
+
+async def _send_unkeyed(target, message, *, provenance, message_kind=None):
+    """Keep the legacy response while a durable runner owns slow live steers."""
+    from app import message_deliveries
+    from app.restart_drain import _session_generation
+
+    if getattr(target, "is_busy", False) is True:
+        if target.needs_switch:
+            # Busy workers cannot switch. Preserve lifecycle quarantine errors.
+            await manager._auto_switch_before_delivery(target)
+        if target.is_busy:
+            if manager.sessions.get(target.id) is not target:
+                raise KeyError(f"session not found: {target.id}")
+            target.preflight_live_steer()
+            # No await between the snapshot and the receipt commit. A runner
+            # already waiting on a tool boundary may hold both session locks.
+            resource, status = message_deliveries.accept_message_delivery_now(
+                delivery_id=str(uuid.uuid4()), source_principal="http:unkeyed",
+                source_scope=target.scope, target_session_id=target.id,
+                target_name=target.name, target_scope=target.scope,
+                target_task_id=target.task_id or "", target_generation=_session_generation(target),
+                message=message, rendered_message=message, message_kind=message_kind,
+                provenance=provenance,
+            )
+            if status != 202:
+                raise RuntimeError(resource["error"]["message"])
+            await message_deliveries.allow_immediate_dispatch(target.id)
+            return
+    return await manager.send(
+        target.id, message, provenance=provenance,
+        **({"message_kind": message_kind} if message_kind else {}),
+    )
+
+
 @router.post("/api/sessions/{name}/send")
 async def send_message(name: str, req: SendRequest, request: Request = None):
     try:
@@ -1786,16 +1860,20 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     _origin_host = (urlparse(_origin_ref).hostname or "").lower() if _origin_ref else ""
                     if _sec_site == "same-origin" or _origin_host in {"127.0.0.1", "localhost", "::1"}:
                         operator = True
+            handoff = _keyed_handoff(request) if not run and not operator else ""
             if operator:
                 source_id = ""
                 source = None
+            elif handoff:
+                if req.sender is not None:
+                    return keyed_auth_required()
             elif not source or not (run or check_mcp_proof(source_id, proof)):
                 return keyed_auth_required(
                     "keyed delivery requires a valid MCP proof", include_ok=True,
                 )
-            if not operator and req.sender is not None and req.sender != source["name"]:
+            if source and req.sender is not None and req.sender != source["name"]:
                 return keyed_auth_required()
-            if not operator and req.scope != source["scope"]:
+            if source and req.scope != source["scope"]:
                 return keyed_auth_required()
             source_is_orchestrator = bool(
                 source and (
@@ -1827,20 +1905,28 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
             source_name = source["name"] if source else ""
             source_scope = source["scope"] if source else req.scope
             source_task_id = (source.get("task_id") or "") if source else ""
-            rendered = req.message if operator else f"[from:{source_name}] {req.message}"
-            provenance = MessageProvenance(
-                origin="user" if operator else "agent",
-                senders=("user" if operator else source_name,),
-                subtype="direct_message", ref=delivery_id,
-            )
-            if operator:
+            if handoff:
+                source_principal = f"internal:{handoff}"
+                rendered = _with_reply_hint(name, req.message)
+                provenance = MessageProvenance("user", ("kesha",), handoff, delivery_id)
+            else:
+                rendered = req.message if operator else f"[from:{source_name}] {req.message}"
+                provenance = MessageProvenance(
+                    origin="user" if operator else "agent",
+                    senders=("user" if operator else source_name,),
+                    subtype="direct_message", ref=delivery_id,
+                )
+            if operator or handoff:
                 from app.owner_activity import note_owner_activity
 
                 note_owner_activity("dashboard_send")
 
             existing = await run_in_threadpool(message_deliveries._row, delivery_id)
             if existing is not None:
-                if not operator and existing["source_session_id"] != source_id:
+                if handoff:
+                    if existing["source_principal"] != source_principal:
+                        return keyed_auth_required()
+                elif not operator and existing["source_session_id"] != source_id:
                     return keyed_auth_required()
                 if name != existing["target_name"]:
                     conflict, conflict_status = message_deliveries._conflict(delivery_id)
@@ -1917,7 +2003,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                         },
                         status_code=404,
                     )
-                if not source_is_orchestrator and not operator:
+                if not source_is_orchestrator and not operator and not handoff:
                     return keyed_auth_required(
                         "cross-project target requires an orchestrator proof",
                     )
@@ -1944,6 +2030,8 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     },
                     status_code=404,
                 )
+            if handoff == "kesha_handoff" and not target.is_orchestrator:
+                return keyed_auth_required("handoff requires an orchestrator target")
             async with _keyed_delivery_preflight(target.id) as quota_wait:
                 target_generation = (
                     f"session={target.id}|task={getattr(target, 'task_id', '')}|"
@@ -1968,6 +2056,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     wake=req.wake,
                     provenance=provenance,
                     quota_wait=quota_wait,
+                    notify_worker=handoff == "kesha_worker" and not target.is_orchestrator,
                 )
             return JSONResponse(resource, status_code=status_code)
         if request is not None:
@@ -2029,12 +2118,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
             kesha_handoff = False
             bridge_handoff = False
             if not operator and request is not None:
-                _client_host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
-                _is_loopback = (
-                    _client_host in {"127.0.0.1", "::1", "localhost"}
-                    and not request.headers.get("x-forwarded-for")
-                    and not request.headers.get("x-real-ip")
-                )
+                _is_loopback = _direct_loopback(request)
                 _is_kesha_worker = (
                     req.channel == "kesha_worker"
                     or request.headers.get("x-orchestra-kesha-worker", "").strip() == "1"
@@ -2110,18 +2194,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 if _target_sid and _is_kesha_worker and not _target_is_orch:
                     from app.db import kv_set as _kv_set
                     await asyncio.to_thread(_kv_set, f"kesha_notify:{_target_sid}", "1")
-                if "reply_kesha.py" not in (req.message or ""):
-                    _orchestra_root = Path(__file__).resolve().parents[2]
-                    _reply_hint = (
-                        "\n\n[Инструкция ответа Кеше: автопуш ходов для оркестраторов отключён. "
-                        "Когда будет готов итоговый результат именно по ЭТОМУ запросу Кеши, "
-                        "отправь Кеше СТРОГО ОДИН финальный ответ командой:\n"
-                        f"{_orchestra_root / '.venv/bin/python'} {_orchestra_root / 'scripts/reply_kesha.py'} "
-                        f"--sender {name} --message \"<итоговый ответ>\"\n"
-                        "НЕ отправляй в Кешу промежуточные статусы («запустил воркера») и ответы "
-                        "на личные сообщения владельца из TG-топиков.]"
-                    )
-                    req = req.model_copy(update={"message": (req.message or "") + _reply_hint})
+                req = req.model_copy(update={"message": _with_reply_hint(name, req.message)})
                 provenance = MessageProvenance(
                     origin="user",
                     senders=("kesha",),
@@ -2369,8 +2442,8 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     origin="agent", senders=(req.sender,),
                     subtype="fan_summary", ref=reducer_fan,
                 )
-                await manager.send(
-                    session.id, body, provenance=provenance,
+                await _send_unkeyed(
+                    session, body, provenance=provenance,
                     **({"message_kind": req.message_kind} if req.message_kind else {}),
                 )
                 # Гасим ПОСЛЕ доставки: сбой между пометкой и отправкой уничтожил бы
@@ -2408,8 +2481,8 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                             origin="platform", senders=("Orchestra",),
                             subtype="fan_manifest", ref=str(fan_id or ""),
                         )
-                        await manager.send(
-                            target.id, fan_barrier.manifest_text(fan_id),
+                        await _send_unkeyed(
+                            target, fan_barrier.manifest_text(fan_id),
                             provenance=provenance,
                         )
                 return {"ok": True, "buffered": not released,
@@ -2423,8 +2496,8 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
         # когда сообщение написано, а не только от кого (28.08). Раньше метку получал
         # только он сам, и в ленте нельзя было отличить свежий отчёт от вчерашнего.
         msg = add_user_message_time_prefix(msg)
-        send_result = await manager.send(
-            session.id, msg, provenance=provenance,
+        send_result = await _send_unkeyed(
+            session, msg, provenance=provenance,
             **({"message_kind": req.message_kind} if req.message_kind else {}),
         )
         pn = session.parent_name or ""
@@ -2552,7 +2625,6 @@ async def get_message_delivery_status(delivery_id: str, request: Request = None)
 def _message_delivery_status(delivery_id: str, request: Request | None):
     from app import message_deliveries
     from app.auth import validate_session
-    from app.mcp_proof import check_mcp_proof
 
     if request is None:
         return keyed_auth_required()
@@ -2567,10 +2639,13 @@ def _message_delivery_status(delivery_id: str, request: Request | None):
             return JSONResponse({"error": "not found"}, status_code=404)
         return message_deliveries._resource(row, acceptance="ALREADY_ACCEPTED")
 
+    from app.mcp_proof import check_mcp_proof
+
+    handoff = _keyed_handoff(request)
     source_id = request.headers.get("x-orchestra-session-id", "").strip()
     proof = request.headers.get("x-orchestra-mcp-proof", "")
     source = get_session_row(source_id) if source_id else None
-    if not source or not check_mcp_proof(source_id, proof):
+    if not handoff and (not source or not check_mcp_proof(source_id, proof)):
         return keyed_auth_required()
     try:
         validated_id = message_deliveries._validate_id(delivery_id)
@@ -2579,7 +2654,10 @@ def _message_delivery_status(delivery_id: str, request: Request | None):
     row = message_deliveries._row(validated_id)
     if row is None:
         return JSONResponse({"error": "not found"}, status_code=404)
-    if row["source_session_id"] != source_id:
+    if handoff:
+        if row["source_principal"] != f"internal:{handoff}":
+            return keyed_auth_required()
+    elif row["source_session_id"] != source_id:
         return keyed_auth_required()
     return message_deliveries._resource(row, acceptance="ALREADY_ACCEPTED")
 
