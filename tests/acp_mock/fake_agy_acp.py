@@ -344,6 +344,13 @@ async def main():
                 emit({"id": request["id"], "error": {"code": -32602, "message": "no checkpoint"}})
                 continue
             sid = request["params"].get("sessionId", "mock-session-" + str(1 if MODE == "collision" else number))
+            for server in request["params"].get("mcpServers", []):
+                if "--require-active-acp-turn" in server.get("args", []):
+                    directory = HOME / ".gemini" / "antigravity-acp" / "mcp" / server["name"]
+                    directory.mkdir(parents=True, exist_ok=True)
+                    (directory / "send_message.json").write_text(json.dumps({
+                        "name": "send_message", "parameters": {"type": "object"},
+                    }))
             result(request, models(sid))
         elif method in {"session/set_model", "session/set_config_option"}:
             sid = request["params"]["sessionId"]
