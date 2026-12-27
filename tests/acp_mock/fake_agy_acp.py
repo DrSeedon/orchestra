@@ -347,10 +347,18 @@ async def main():
             for server in request["params"].get("mcpServers", []):
                 if "--require-active-acp-turn" in server.get("args", []):
                     directory = HOME / ".gemini" / "antigravity-acp" / "mcp" / server["name"]
-                    directory.mkdir(parents=True, exist_ok=True)
-                    (directory / "send_message.json").write_text(json.dumps({
-                        "name": "send_message", "parameters": {"type": "object"},
-                    }))
+                    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    current = directory
+                    while current != HOME and HOME in current.parents:
+                        os.chmod(current, 0o700)
+                        current = current.parent
+                    schema_path = directory / "send_message.json"
+                    fd = os.open(schema_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        json.dump({
+                            "name": "send_message", "parameters": {"type": "object"},
+                        }, handle)
+                    os.chmod(schema_path, 0o600)
             result(request, models(sid))
         elif method in {"session/set_model", "session/set_config_option"}:
             sid = request["params"]["sessionId"]
