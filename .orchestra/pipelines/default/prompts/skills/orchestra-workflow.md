@@ -19,11 +19,11 @@ Use `script` for inline Python. Run trusted code only. Keep paths within the pro
 
 Top-level `await` works. Primitives, `args`, `RUN_ID`, `SCOPE`, `CWD`, `RESULTS_PATH`, `WorkflowResult`, `WorkflowError` and `SchemaValidationError` are globals or imports from `orchestra_wf`.
 
-Triplet and Quartet require designated studio projects even on direct owner orders. Use distinct families, at most one Gemini per council.
+`hubopus` and `hubsonnet` require designated studio projects even on direct owner orders. Outside designated studio projects, Triplet and Quartet councils may use an admitted dedicated Claude Opus 5.6 profile configured in private `<overlay-context>` for the Opus 5.6 leg instead of `hubopus`. Use distinct families, at most one Gemini per council.
 - **Triplet:** `["hubastra", "hubopus", "hubneon"]`
 - **Quartet:** `["hubastra", "hubopus", "hubneon", "hubgrok"]`
 
-`hubopus` runs Opus 5.6 at `high` by default via Direct Relay. Both councils default to Mode C unless a mode is specified. No 3–5-round free-form chats.
+`hubopus` runs Opus 5.6 at `high` by default via Direct Relay (replace with the admitted dedicated Claude Opus 5.6 profile outside designated studio projects). Both councils default to Mode C unless a mode is specified. No 3–5-round free-form chats.
 
 ## Mode A — 1 blind round
 

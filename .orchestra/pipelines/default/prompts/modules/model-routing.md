@@ -61,10 +61,10 @@ Forbidden Hub routes include `hubcarbon`, `hubhaiku`, `hubargon`,
 
 ### Triplet & Quartet councils (owner decisions, 2026-12-13 / 2026-12-14 / 2026-12-18)
 
-- **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + `hubopus` (Opus 5.6 via Direct Relay) + `hubneon` (Gemini 4 Neon).
-- **Quartet (4 distinct families):** `hubastra` + `hubopus` + `hubneon` + `hubgrok`.
+- **Triplet (3 distinct families):** `hubastra` (GPT-6.3 Astra) + Claude Opus 5.6 leg (`hubopus` via Direct Relay in designated studio projects, or an admitted dedicated Claude Opus 5.6 profile configured in private `<overlay-context>`) + `hubneon` (Gemini 4 Neon).
+- **Quartet (4 distinct families):** `hubastra` + Claude Opus 5.6 leg + `hubneon` + `hubgrok`.
 - **No family duplication:** use at most one Gemini in any council, across all variants and routes.
-- Run these councils only in designated studio projects. Report any blocker, including missing studio access, disabled Direct Relay, `deny_hub` or quota.
+- Do not restrict Triplet/Quartet councils solely to designated studio projects when an isolated/dedicated Claude Opus 5.6 profile is admitted in `<overlay-context>`. `hubopus`/`hubsonnet` themselves remain limited to designated studio projects, Direct Relay, `deny_hub` and quota checks. Report any blocker when no admitted Claude Opus 5.6 route is available, or for disabled Direct Relay, `deny_hub` or quota.
 - **Standard runner (`owner decision, 2026-12-14`):** run all Triplet and Quartet councils via `workflow_run` (not manual one-by-one `spawn_worker` calls) and load the `orchestra-workflow` skill first.
   - **Mode C (3-round Red-Team council)** is the default whenever a Triplet or Quartet is requested without an explicit mode, including high-stakes decisions in complex architecture, data science or game design. Start with blind proposals from every selected member. Run Anonymous Cross-Critique and freeze one hybrid within round two. If none is defensible, report the gap and stop. Reassign reviewers as adversaries of the frozen hybrid. Each reports new evidenced defects or returns exactly `NO_NEW_DEFECTS_FOUND`. Stop after round three.
   - **Mode A (1 round, blind)** when asked for blind review or independent parallel coverage of different files, modules or areas.
@@ -97,7 +97,7 @@ automatic retry loops and dreaming remain blocked. Do not use sleep or polling l
 | Gemini (`gemini-weekly` / `gemini-5h`) | `agy-neon` (`medium` effort) | Default for orchestrators and Kesha (local Antigravity OAuth Neon is orchestrator-only). |
 | Gemini | `agy-helium-medium` / `agy-helium` (High) | **Do not use for ordinary workers** (use Hub `hubneon`/`hubhelium`/`hubsol` instead). Allowed only as a rare non-Hub fallback for native video/voice when Hub is unavailable. `quota_gate` blocks worker use at `gemini-5h >= 60%` to reserve 40% for orchestrators and the owner. |
 | Gemini | `agy-flash` | Bounded local classification and extraction (blocked at `gemini-5h >= 60%`). |
-| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` / `agy-opus` | Targeted single-worker use for non-Hub tasks (secrets, `deny_hub`, or Hub unavailable) and complex writing, proposals, UI/UX or hard bugs only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
+| 3P (`3p-weekly` / `3p-5h`) | `agy-sonnet` / `agy-opus` | **Fallback only** — targeted single-worker use when a task must stay on local Antigravity OAuth (secrets, `deny_hub`, or Hub unavailable) or when no admitted Claude Opus 5.6 route is available (never chosen by inertia over an admitted Claude Opus 5.6 route for councils, complex writing, proposals, UI/UX or hard bugs), only while both `3p-5h < 70%` and `3p-weekly < 70%` (no swarms). |
 
 The 3P quota is independent of Gemini. Use fresh observations for both weekly and
 5-hour windows. Local Carbon and retired legacy Gemini routes are disabled. Antigravity xhigh

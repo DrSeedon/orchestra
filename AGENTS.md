@@ -103,8 +103,9 @@ as needed. Add a descriptive entry in `.orchestra/kb/README.md` for each new top
   active concurrently across all dispatches.
   `hubluna` and `hub-*terra*` are forbidden.
 - Keep credentials, tokens and `.env` secrets out of Hub prompts, relay traffic
-  and transfers; use `agy-sonnet` (`3p < 70%`) when a task must stay off Hub
-  (secrets, `deny_hub`, or Hub unavailable) or for targeted single-worker work.
+  and transfers; use `agy-sonnet` (`3p < 70%`) as fallback only when a task must
+  stay on local Antigravity OAuth (secrets, `deny_hub`, or Hub unavailable) or
+  when no admitted Claude Opus 5.6 route is available (never by inertia).
   `astra` routes to `gpt-6.3-astra`. Native `localAudio` on `astra` and
   `hubastra` uses Codex CLI `v0.177.3`. Argon and Carbon are out of rotation.
   Use `hubneon` as the primary Hub Gemini route and `hubhelium` (High) as the
