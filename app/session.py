@@ -2448,6 +2448,9 @@ class AgentSession:
                                     and self._backend is backend and not backend.active_turn_id
                                     and (self._listen_task is None or self._listen_task.done())):
                                 self._finish_failed_running_turn("Codex refused steer without a live listener")
+                                # The delivery runner rechecks IDLE once on deferral.
+                                # No listener remains to wake it after the commit.
+                                await self._flush_turn_logs()
                         if deferred is None:
                             raise
                     # The FIFO accepts only direct deferrals without exception chaining.
@@ -4940,7 +4943,7 @@ class AgentSession:
             exc = task.exception()
         except asyncio.CancelledError:
             return
-        if task is not self._listen_task or self._finishing_log is not None:
+        if task is not self._listen_task or getattr(self, "_finishing_log", None) is not None:
             return
         if (
             self.status == AgentStatus.RUNNING
@@ -5030,7 +5033,7 @@ class AgentSession:
                 backend = None
             self._persist()
 
-            if self._turns.pending_native_segment:
+            if was_running and self._turns.pending_native_segment:
                 # The SDK already returned its result. No more terminal event
                 # will arrive to release wait_for_turn_completion().
                 self._auto_continue_count = 0
@@ -5073,7 +5076,8 @@ class AgentSession:
                     "interrupt requested; native compact outcome is unresolved"
                     if unresolved else "interrupted"
                 ))
-                await self._flush_turn_logs()
+                if getattr(self, "_acp_log_tail", None) is not None:
+                    await self._flush_turn_logs()
                 self._persist()
                 self._turns.publish_turn_finished()
 
@@ -7964,7 +7968,8 @@ class AgentSession:
                 if interrupted:
                     self._log("status", "⏹️ stopped (server shutdown)")
                 await self._disconnect_backend(shutdown=True)
-            await self._await_log_futures()
+            if getattr(self, "_log_futures", None):
+                await self._await_log_futures()
         finally:
             self._stopping = False
         self._hibernated = False
@@ -8066,7 +8071,9 @@ class AgentSession:
 
     def _queue_journal_write(self, write: Callable[[], Awaitable]) -> asyncio.Task:
         """Reserve a FIFO slot synchronously, before any producer can yield."""
-        previous = self._acp_log_tail
+        # A reattached turn can emit events while the first session INSERT
+        # is still in the pool. Its logs need that parent row to exist.
+        previous = self._acp_log_tail or self._persist_task
 
         async def ordered():
             if previous is not None and not previous.get_loop().is_closed():

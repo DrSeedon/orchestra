@@ -4,6 +4,7 @@ Turn generation, auto-report, and turn-end processing.
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -1178,11 +1179,14 @@ class TurnManager:
                 f" sync_changed_files={meta.get('sync_changed_files', 0)}"
                 f" duration_ms={meta.get('turn_duration_ms')}"
             )
+        # Only the ordered journal consumes this flag. A synchronous log
+        # adapter can forward **kwargs straight to db.add_log.
+        terminal_kw = {"terminal": True} if "terminal" in inspect.signature(s._log).parameters else {}
         s._log(
             "status",
             f"turn ended ({sr}, {nt} turns, {cost_summary} {ctx_s}){measurements}",
             event_id=event_id,
-            terminal=True,
+            **terminal_kw,
         )
         # This internal signal identifies the matching provider ACK. The compact
         # reader waits for its journal commit before adopting the new session.
@@ -1608,6 +1612,7 @@ class TurnManager:
                     if (s._backend is backend and not backend.active_turn_id
                             and (s._listen_task is None or s._listen_task.done())):
                         s._finish_failed_running_turn("Codex refused held steer without a live listener")
+                        await s._flush_turn_logs()
                     return None
             await run_write(mailbox.release_claim, [m["id"] for m in held])
             if not isinstance(error, Exception):

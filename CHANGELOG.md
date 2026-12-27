@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Reattached turns wait for session storage before logging. Queued messages retry after a stale steer even when the previous listener has exited.
+
 - **Fixed** Session logs now preserve event order. Workflows can confirm the final reply even when storage is slow, and sessions report completion only after the turn is saved.
 
 - **Fixed** Workflows wait for workers to finish their own background jobs and confirm the final reply after a wakeup. Unrelated messages and jobs from other sessions still invalidate the result.
