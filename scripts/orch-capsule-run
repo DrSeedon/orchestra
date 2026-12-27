@@ -14,6 +14,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,57 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from uuid import uuid4
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _candidate_venv_python(repo_root: Path) -> Path | None:
+    """Locate the repository (or linked-worktree common root) virtualenv Python."""
+    candidates = [repo_root / ".venv" / "bin" / "python"]
+    git_entry = repo_root / ".git"
+    if git_entry.is_file():
+        try:
+            first = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.startswith("gitdir:"):
+                gitdir = Path(first.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (repo_root / gitdir).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    common_root = (gitdir / rel).resolve().parent
+                    if common_root != repo_root:
+                        candidates.append(common_root / ".venv" / "bin" / "python")
+        except (OSError, IndexError):
+            pass
+    for venv_python in candidates:
+        if venv_python.is_file() and os.access(venv_python, os.X_OK):
+            return venv_python
+    return None
+
+
+def _maybe_reexec_venv(repo_root: Path) -> None:
+    """Re-exec under the repo virtualenv when invoked via a Python lacking httpx."""
+    if os.environ.get("ORCH_CAPSULE_VENV_REEXEC") == "1":
+        return
+    if importlib.util.find_spec("httpx") is not None:
+        return
+    venv_python = _candidate_venv_python(repo_root)
+    if venv_python is None:
+        return
+    try:
+        if Path(sys.prefix).resolve() == venv_python.parent.parent.resolve():
+            return
+    except OSError:
+        pass
+    os.environ["ORCH_CAPSULE_VENV_REEXEC"] = "1"
+    os.execv(
+        str(venv_python),
+        [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+    )
+
+
+if __name__ == "__main__":
+    _maybe_reexec_venv(REPO_ROOT)
+
 DEFAULT_SKILLCACHE_CONFIG = REPO_ROOT / "data" / "skillcache.json"
 DEFAULT_ORCHESTRA_DB = REPO_ROOT / "data" / "orchestra.db"
 DEFAULT_ENV_FILE = REPO_ROOT / ".env"

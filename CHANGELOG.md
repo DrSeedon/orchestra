@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** `scripts/orch-capsule-run` now re-execs under the repository `.venv/bin/python` (or linked-worktree common root) when launched from a Python missing `httpx`, preserving symlink-resolved paths, arguments, and an `ORCH_CAPSULE_VENV_REEXEC` loop guard.
+
 - **Fixed** Reattached turns wait for session storage before logging. Queued messages retry after a stale steer even when the previous listener has exited.
 
 - **Fixed** Session logs now preserve event order. Workflows can confirm the final reply even when storage is slow, and sessions report completion only after the turn is saved.
