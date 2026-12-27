@@ -2088,12 +2088,27 @@ function _initPollingVisibility() {
         for (const timer of _pollTimers.values()) clearTimeout(timer);
         _pollTimers.clear();
     };
+    let resuming = false;
+    const resume = () => {
+        if (!_pollCanRun() || resuming) return;
+        resuming = true;
+        queueMicrotask(() => { resuming = false; });
+        _pollFailures.clear();
+        // A pre-sleep fetch can still own the poller until its timeout fires.
+        if (refreshInProgress && currentScope) void refreshSessions({force: true});
+        if (_chatLoading && $('#chat')?.dataset.offlineSnapshot === '1' && selectedAgent && currentScope) {
+            void _showChatFor(selectedAgent, currentScope, {preserveExisting: true});
+        }
+        _pollWakeAll();
+        if (!_modelsLoaded) void loadModels();
+        if (typeof _usageError !== 'undefined' && _usageError) void fetchUsage();
+    };
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) pause();
-        else _pollWakeAll();
+        else resume();
     });
     window.addEventListener('offline', pause);
-    window.addEventListener('online', _pollWakeAll);
+    window.addEventListener('online', resume);
 }
 
 function scheduleRefresh() {
@@ -2145,8 +2160,10 @@ function _closeEventSource() {
 
 function connectSSE(fromHistoryLoad) {
     if (_chatLoading && !fromHistoryLoad) return;
+    const reconnectErrors = fromHistoryLoad ? 0 : _sseErrorCount;
     _closeEventSource();
     if (!selectedAgent || !currentScope || !_chatSnapshotReady) return;
+    _sseErrorCount = reconnectErrors;
     const targetAgent = selectedAgent;
     const targetScope = currentScope;
     const targetGeneration = _chatLoadGeneration;
@@ -2248,6 +2265,14 @@ function connectSSE(fromHistoryLoad) {
         if (eventSource !== source) return;
         _sseErrorCount = 0;
         if (typeof Connection?.ok === 'function') Connection.ok(url);
+        // Healthy streams can reconnect frequently behind a proxy. Only
+        // supersede the normal poll schedule if session data actually stalled.
+        if (reconnectErrors && _pollCanRun() && Connection.state?.phase !== 'recovering'
+            && (_pollFailures.has('sessions') || Connection.state?.stale?.has('sessions')
+                || Connection.state?.failures?.has('/api/sessions') || Connection.state?.failures?.has('/api/stats'))) {
+            _pollNoteSuccess('sessions');
+            void refreshSessions({force: true});
+        }
         try { window._retryOfflineQueues?.(); } catch {}
         if (window._hasActiveRestartPendingBanner?.()) void checkPendingRestart();
     };
@@ -8678,7 +8703,7 @@ async function refreshSessions(opts = {}) {
             if (!eventSource) connectSSE();
         }
     } catch (e) {
-        if (e.name !== 'AbortError') {
+        if (e.name !== 'AbortError' && !signal.aborted && gen === _refreshGeneration) {
             console.warn('refresh error:', e);
             _restoreSessionsSnapshot(capturedScope, e);
         }
@@ -9065,6 +9090,11 @@ function _restoreSessionsSnapshot(scope, error) {
 // первый кандидат на откат.
 const _API_TIMEOUT_MS = 5000;
 const _API_ATTEMPTS = 3;
+// Secondary reads get one jittered retry. Reserve room for session polling
+// even when all three panels are waiting for responses.
+const _PANEL_TIMEOUTS = new Map([
+    ['/api/models', 4000], ['/api/projects', 3500], ['/api/usage', 7000], ['/api/usage/quota-map', 5000],
+]);
 // #197: канал юзера рвёт не передачу, а УСТАНОВКУ соединения — `conn=0.000000s`, `code=000`,
 // висит 8-12 с. Замер: 12 попыток, 10 прошли, 2 умерли наглухо (~17%). Отсюда два следствия,
 // оба противоположные тому, что подсказывает слово «медленный канал»:
@@ -9087,7 +9117,8 @@ const _apiGetQueue = [];
 
 function _apiPermitAvailable(priority) {
     return _apiActiveGets < (
-        priority === 'critical' ? _API_MAX_CONCURRENT_GETS : _API_MAX_BACKGROUND_GETS
+        priority === 'critical' ? _API_MAX_CONCURRENT_GETS
+            : priority === 'panel' ? _API_MAX_BACKGROUND_GETS - 1 : _API_MAX_BACKGROUND_GETS
     );
 }
 
@@ -9166,13 +9197,16 @@ function _fetchQuotaMapShared() {
 // это фатально — `refreshInProgress` снимается в finally, который при зависании не
 // наступает никогда, и список сессий больше не обновляется до перезагрузки страницы.
 // Свой бюджет — параметром timeoutMs, а не собственным signal: одна ручка вместо двух.
-// Повторяем ТОЛЬКО GET и только обрыв: 4xx/5xx — это ответ сервера, повтор его не изменит,
-// а не-GET повторять нельзя, он не идемпотентен. Свой timeoutMs = вызывающий заявил, что
-// запрос долгий по своей природе (агрегация usage) — такой бюджет он и получает, без повторов.
+// Retry interrupted reads only. Secondary panels also retry transient gateway
+// errors within their own budget. Mutations never enter this retry path.
 async function api(url, opts = {}) {
+    const isHead = opts.method?.toUpperCase() === 'HEAD';
     const isGet = !opts.method || opts.method.toUpperCase() === 'GET';
-    const priority = opts.priority === 'critical' ? 'critical' : 'normal';
-    const attempts = (isGet && opts.timeoutMs === undefined) ? _API_ATTEMPTS : 1;
+    const panelTimeout = (isGet || isHead) && _PANEL_TIMEOUTS.get(String(url).split('?')[0]);
+    const priority = opts.priority === 'critical' ? 'critical' : panelTimeout ? 'panel' : 'normal';
+    const attempts = panelTimeout ? 2 : (isGet && opts.timeoutMs === undefined) ? _API_ATTEMPTS : 1;
+    const timeoutMs = panelTimeout ? Math.min(panelTimeout, opts.timeoutMs ?? Infinity)
+        : opts.timeoutMs ?? (isGet ? _API_TIMEOUT_MS : _API_MUTATION_TIMEOUT_MS);
     const pollKey = opts.pollKey;
     const onResponse = opts.onResponse;
     const requestOpts = {...opts};
@@ -9197,7 +9231,7 @@ async function api(url, opts = {}) {
         let observation;
         try {
             try {
-                const timeout = AbortSignal.timeout(opts.timeoutMs ?? (isGet ? _API_TIMEOUT_MS : _API_MUTATION_TIMEOUT_MS));
+                const timeout = AbortSignal.timeout(timeoutMs);
                 const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
                 const headers = { 'Content-Type': 'application/json' };
                 // Check after GET admission on each attempt, including both list refresh paths.
@@ -9210,7 +9244,7 @@ async function api(url, opts = {}) {
                 const resp = await fetch(url, { headers, ...requestOpts, signal });
                 observation = Connection.observe(resp, url);
                 onResponse?.(resp);
-                if (resp.status === 304) {
+                if (resp.status === 304 || (isHead && resp.ok)) {
                     data = null;
                 } else if (!resp.ok) {
                     const text = await resp.text();
@@ -9261,9 +9295,13 @@ async function api(url, opts = {}) {
         if (opts.signal?.aborted) throw error;
         const broken = error.name === 'TimeoutError' || error.name === 'TypeError';
         const transient = broken || (Number(error.status) >= 500 && Number(error.status) < 600);
-        if (!broken || attempt >= attempts) {
+        const retryable = broken || (panelTimeout && [502, 503, 504].includes(error.status));
+        if (!retryable || attempt >= attempts) {
             if (observation?.stale) throw error;
             if (transient) _pollNoteFailure(pollKey, error);
+            // The panel renders its own error. Auth, generation and restart
+            // signals were already handled by observe()/restartFromBody().
+            if (panelTimeout) throw error;
             if (broken && attempts > 1) {
                 // Background polls report 1 logical slow failure so Connection's SLOW_FAILS_TO_WARN
                 // suppresses single-poll hiccups instead of flashing the top banner every time.

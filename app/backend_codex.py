@@ -2136,16 +2136,18 @@ class CodexBackend(JsonRpcStdioTransport):
         else:
             log_arg = None
 
+        has_turn_end = any(ev.type == "turn_end" for ev in events)
+        checkpoint = None
+        if (self._has_db_session and self.app_session_id and not self._detached
+                and turn_ref == self._active_runner_turn_id and not has_turn_end
+                and seq > self._last_durable_seq):
+            checkpoint = (self.app_session_id, self._build_attachment_payload(after_seq=seq))
+
         receipt_status = "committed"
         receipt_written = False
         try:
-            receipt = await asyncio.to_thread(
-                db.commit_runtime_event_receipt,
-                turn_ref,
-                seq,
-                event_id,
-                payload_hash,
-                log_arg,
+            receipt = await db.commit_runner_frame(
+                turn_ref, seq, event_id, payload_hash, log_arg, checkpoint,
             )
             receipt_status = str(receipt.get("status") or "committed")
             receipt_written = receipt_status in ("committed", "duplicate")
@@ -2163,7 +2165,6 @@ class CodexBackend(JsonRpcStdioTransport):
             for ev in committed_events:
                 ev.metadata["rt_committed"] = True
 
-        has_turn_end = any(ev.type == "turn_end" for ev in events)
         frame_sha = runner_meta.get("sha256")
         if (has_turn_end and receipt_written and turn_ref == self._active_runner_turn_id
                 and raw_message.get("method") == "turn/completed" and isinstance(frame_sha, str)):
@@ -2176,12 +2177,13 @@ class CodexBackend(JsonRpcStdioTransport):
                         await asyncio.to_thread(self._complete_runner_codex_steers_sync, native_tid)
         if self._last_durable_seq > prev_durable and not self._detached:
             if not has_turn_end:
-                self._notify_attachment(
-                    "upsert",
-                    turn_ref=turn_ref,
-                    phase="active",
-                    payload=self._build_attachment_payload(after_seq=self._last_durable_seq),
-                )
+                if checkpoint is None:
+                    self._notify_attachment(
+                        "upsert",
+                        turn_ref=turn_ref,
+                        phase="active",
+                        payload=self._build_attachment_payload(after_seq=self._last_durable_seq),
+                    )
                 if self._remote_proc is not None:
                     with suppress(Exception):
                         await self._remote_proc.ack(self._last_durable_seq, turn_id=turn_ref)

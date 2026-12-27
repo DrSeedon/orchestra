@@ -7,6 +7,7 @@
 ## Unreleased
 
 - **Fixed** Resumed ACP session checks (`session/open` and other read-only `bind_session(..., resume=True)` calls without a new credential) now validate existing bindings via a read-only SQLite lookup without acquiring `BEGIN IMMEDIATE`, retry transient lock/busy errors with bounded rollback backoff when a write is required, and keep ACP mux v1 connections open with a JSON-RPC error frame on `sqlite3.Error` instead of dropping the Unix socket.
+- **Fixed** Streaming writes no longer block the dashboard, and slow secondary panels no longer interrupt live chat or session updates.
 
 - **Fixed** Cancelled connections and overlapping cleanup could close reused file descriptors, interrupting task creation and other concurrent operations.
 

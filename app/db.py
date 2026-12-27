@@ -12,7 +12,8 @@ import random
 import re
 import sqlite3
 import time
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -4719,6 +4720,81 @@ def _insert_runtime_log_in_tx(
     return int(cur.lastrowid)
 
 
+# One thread owns one connection. SQLite serializes writers anyway, and opening
+# the database and loading its schema for every token can swamp the HTTP pool.
+_receipt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="runtime-receipts")
+_receipt_db: sqlite3.Connection | None = None
+_receipt_identity: tuple[Path, int, int] | None = None
+
+
+def _close_receipt_db():
+    global _receipt_db, _receipt_identity
+    if _receipt_db is not None:
+        _receipt_db.close()
+        _receipt_db = None
+        _receipt_identity = None
+
+
+async def close_receipt_writer():
+    # Order close after any already submitted commits, on their owning thread.
+    await asyncio.get_running_loop().run_in_executor(_receipt_executor, _close_receipt_db)
+
+
+@contextmanager
+def _receipt_transaction(path: Path):
+    """Only called on the receipt executor. Never retain a failed transaction."""
+    global _receipt_db, _receipt_identity
+    try:
+        if _receipt_db is not None:
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                _close_receipt_db()
+            else:
+                if _receipt_identity != (path, st.st_dev, st.st_ino):
+                    _close_receipt_db()
+        if _receipt_db is None:
+            _receipt_db = _conn(path)
+            st = path.stat()
+            _receipt_identity = (path, st.st_dev, st.st_ino)
+        yield _receipt_db
+        _receipt_db.commit()
+    except BaseException:
+        _close_receipt_db()  # rolls back the outstanding transaction
+        raise
+
+
+async def commit_runner_frame(turn_ref, seq, event_id, payload_hash, logs, checkpoint):
+    """Await the durable receipt and matching active checkpoint before ACK."""
+    return await asyncio.get_running_loop().run_in_executor(
+        _receipt_executor, _commit_runner_frame, DB_PATH, turn_ref, seq, event_id,
+        payload_hash, logs, checkpoint,
+    )
+
+
+def _commit_runner_frame(path, turn_ref, seq, event_id, payload_hash, logs, checkpoint):
+    def write():
+        with _receipt_transaction(path) as connection:
+            result = commit_runtime_event_receipt(
+                turn_ref, seq, event_id, payload_hash, logs, connection=connection,
+            )
+            if checkpoint is not None:
+                session_id, payload = checkpoint
+                # A concurrent detach, clear or new turn owns its row. Never
+                # recreate it or overwrite a later checkpoint from replay.
+                connection.execute(
+                    """UPDATE runtime_attachments SET payload_json=?, updated_at=?
+                       WHERE session_id=? AND runtime_kind='runner_jsonrpc'
+                         AND turn_ref=? AND phase='active'
+                         AND COALESCE(json_extract(payload_json, '$.after_seq'), 0) < ?""",
+                    (json.dumps(payload, ensure_ascii=False), datetime.now(timezone.utc).isoformat(),
+                     session_id, turn_ref, seq),
+                )
+            return result
+
+    return _run_sqlite_write_with_lock_retry(write)
+
+
 def commit_runtime_event_receipt(
     turn_ref: str,
     seq: int,
@@ -4727,6 +4803,7 @@ def commit_runtime_event_receipt(
     log_kwargs: dict | list[dict] | None = None,
     *,
     path: Path | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict:
     """Atomically commit a runtime event receipt (and optional log row(s)) in one SQLite transaction.
 
@@ -4745,7 +4822,7 @@ def commit_runtime_event_receipt(
     def _op() -> dict:
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.isoformat()
-        with _conn(path) as c:
+        with (nullcontext(connection) if connection is not None else _conn(path)) as c:
             c.execute("BEGIN IMMEDIATE")
             existing = c.execute(
                 """SELECT event_id, payload_hash
@@ -4805,4 +4882,4 @@ def commit_runtime_event_receipt(
                 result["log_ids"] = log_ids
             return result
 
-    return _run_sqlite_write_with_lock_retry(_op)
+    return _op() if connection is not None else _run_sqlite_write_with_lock_retry(_op)

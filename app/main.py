@@ -581,8 +581,11 @@ async def _shutdown_runtime(
     snapshot_task: asyncio.Task,
     bridge_task: asyncio.Task,
 ) -> None:
+    from app.routes import system
+
     startup_tasks = {
         task for task in (
+            system._dashboard_refresh,
             restart_inbox_drain,
             _message_failure_notice_recovery,
             _file_failure_notice_recovery,
@@ -639,6 +642,8 @@ async def _shutdown_runtime(
 
     restart_guard.note_shutdown_phase("session_handoff", "SessionManager.shutdown_all")
     await _shutdown_acp_sessions()
+    from app.db import close_receipt_writer
+    await close_receipt_writer()
     restart_guard.note_shutdown_phase(
         "application_teardown_complete",
         "post_lifespan_runtime",
@@ -1093,7 +1098,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             from app.models import antigravity_account_for_model as _antigravity_account_for_model
 
             acp_token = request.headers.get(ACP_MCP_TOKEN_HEADER, "")
-            source = get_session(sid)
+            source = await asyncio.to_thread(get_session, sid)
             source_model = str((source or {}).get("model") or "")
             if acp_token or (source and (
                 source_model.startswith("antigravity/") or _antigravity_account_for_model(source_model)
@@ -1146,7 +1151,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not requires_auth(path, method):
             return await call_next(request)
         token = request.cookies.get("session")
-        if token and validate_session(token):
+        if token and await asyncio.to_thread(validate_session, token):
             return await call_next(request)
         if path.startswith("/api/"):
             return JSONResponse({"error": "unauthorized"}, status_code=401)

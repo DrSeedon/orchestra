@@ -244,6 +244,10 @@ def _build_path_map() -> dict[str, str]:
 
 @router.get("/api/projects")
 async def list_projects():
+    return await asyncio.to_thread(_list_projects)
+
+
+def _list_projects():
     projects_dir = Path.home() / ".claude" / "projects"
     if not projects_dir.is_dir():
         return []
@@ -618,20 +622,27 @@ async def remove_profile(name: str):
 
 @router.get("/api/models")
 async def list_models(response: Response):
+    return await asyncio.to_thread(_list_models, response)
+
+
+def _list_models(response: Response):
     # Версию фронта отдаём ЗАГОЛОВКОМ, а не полем в теле: heartbeat дёргает этот маршрут
     # раз в 3 с и читает только статус — разбирать ради одного значения несколько
     # килобайт JSON незачем. Тело маршрута при этом не меняется, старый клиент цел.
     response.headers["X-Orchestra-Build"] = build_id()
     from app.provider_accounts import get_provider_account, sanitized_accounts, sanitized_scope_policies
     from app.hub_relay import is_hub_direct_enabled
-    from app.models import HUB_EFFORT_OVERRIDES, model_display_snapshot
+    from app.models import HUB_EFFORT_OVERRIDES, MODEL_SPECS, model_display_snapshot
 
     display = model_display_snapshot()
     models = []
-    for mid, name in MODELS.items():
-        if not display.flags[mid]["dashboard"]:
-            continue  # #366: hidden by the user on the catalog screen
-        spec = get_model_spec(mid)
+    # A catalog refresh can replace the registry while this worker reads
+    # account metadata. Defer newly registered IDs to the next snapshot.
+    specs = MODEL_SPECS.copy()
+    for mid, name in tuple(MODELS.items()):
+        spec = specs.get(mid)
+        if spec is None or mid not in display.flags or not display.flags[mid]["dashboard"]:
+            continue
         if spec.runtime == "harness":
             try:
                 validate_harness_model_spec(spec)
@@ -701,7 +712,7 @@ def _account_model_metadata(spec, account) -> dict:
 async def head_models():
     """Heartbeat'у нужны только статус и версия сборки — тело GET'а он выбрасывает.
     Тот же заголовок, что у GET: без него баннер обновления замолчит, не сломавшись."""
-    return Response(status_code=200, headers={"X-Orchestra-Build": build_id()})
+    return Response(status_code=200, headers={"X-Orchestra-Build": await asyncio.to_thread(build_id)})
 
 
 @router.post("/api/models/refresh")
@@ -2508,12 +2519,15 @@ async def _dashboard_profile_usage(
     required: str,
     force: bool,
     include_expired: bool = False,
+    *,
+    cache_only: bool = False,
 ) -> tuple[dict, UsageProfiles]:
-    await _refresh_dashboard_profiles(force=force, required=required)
+    if not cache_only:
+        await _refresh_dashboard_profiles(force=force, required=required)
     if not required and is_owner_mode():
-        await _load_profile_history(UsageProfiles())
+        await _load_profile_history(await asyncio.to_thread(UsageProfiles))
     # Check eligibility and auth homes again after all I/O, including history.
-    profiles = UsageProfiles()
+    profiles = await asyncio.to_thread(UsageProfiles)
     result = {"quota_profiles": [], "isolated_antigravity_observed_at": None}
     for family in FAMILIES:
         key = f"isolated_{family}"
@@ -2546,12 +2560,15 @@ async def _get_usage_data(
     projection: Literal["full", "header", "card"] = "full",
     force_refresh: bool = False,
     required_provider: str = "",
+    cache_only: bool = False,
 ) -> dict:
     now = time.time()
-    claude_disabled = is_provider_disabled("claude")
-    codex_disabled = is_provider_disabled("codex")
-    grok_disabled = is_provider_disabled("grok")
-    if not required_provider and not is_provider_disabled("harness"):
+
+    disabled = await asyncio.to_thread(list_disabled_providers)
+    claude_disabled = "claude" in disabled
+    codex_disabled = "codex" in disabled
+    grok_disabled = "grok" in disabled
+    if not cache_only and not required_provider and "harness" not in disabled:
         await _maybe_refresh_openrouter_reconciliation()
 
     anthropic_data = None
@@ -2559,7 +2576,7 @@ async def _get_usage_data(
     skip_anthropic_refresh = bool(required_provider) and required_provider != "anthropic"
     if claude_disabled:
         anthropic_data = None
-    elif skip_anthropic_refresh:
+    elif cache_only or skip_anthropic_refresh:
         anthropic_data = _usage_cache["data"]
     elif (
         not force_refresh
@@ -2610,7 +2627,7 @@ async def _get_usage_data(
     }
     if codex_disabled:
         codex_data = None
-    elif skip_codex_refresh:
+    elif cache_only or skip_codex_refresh:
         codex_data = _codex_usage_cache["data"]
     elif (
         not force_refresh
@@ -2646,7 +2663,7 @@ async def _get_usage_data(
     skip_grok_refresh = bool(required_provider) and required_provider != "grok"
     if grok_disabled:
         grok_data = None
-    elif skip_grok_refresh:
+    elif cache_only or skip_grok_refresh:
         grok_data = _grok_usage_cache["data"]
     elif (
         not force_refresh
@@ -2693,16 +2710,19 @@ async def _get_usage_data(
     if not grok_disabled and required_provider == "grok" and not grok_fetched:
         raise RuntimeError("fresh Grok usage is unavailable")
 
-    if projection == "card":
+    if cache_only:
+        profile_fields, profiles = await _dashboard_profile_usage("", False, cache_only=True)
+    elif projection == "card":
         profile_fields, profiles = await _dashboard_profile_usage(required_provider, force_refresh, True)
     else:
         profile_fields, profiles = await _dashboard_profile_usage(required_provider, force_refresh)
 
     if not claude_disabled:
         anthropic_data = _latest_claude_data(anthropic_data)
-    if anthropic_data is not None:
+    if anthropic_data is not None and not cache_only:
         _usage_cache["data"] = anthropic_data
-    agy_disabled = is_provider_disabled("antigravity")
+    agy_disabled = ("antigravity" in disabled if cache_only
+                    else await asyncio.to_thread(is_provider_disabled, "antigravity"))
     agy = None if agy_disabled else _antigravity_usage_cache.get("data")
     agy_5h = None if agy_disabled else _antigravity_usage_cache.get("five_hour")
     from app.backend_antigravity import QUOTA_KEYS
@@ -2819,6 +2839,30 @@ def _quota_headroom(anthropic: dict | None) -> dict | None:
     return result
 
 
+_dashboard_refresh: asyncio.Task | None = None
+_dashboard_refresh_started = 0.0
+
+
+async def _refresh_dashboard_usage() -> None:
+    try:
+        await _refresh_antigravity_usage()
+        # Populate provider caches with their existing TTLs and failure cooldowns.
+        # The card projection skips billing, which each HTTP response reads fresh.
+        await _get_usage_data(projection="card")
+    except Exception:
+        logger.exception("Dashboard provider refresh failed")
+
+
+def _schedule_dashboard_usage() -> None:
+    global _dashboard_refresh, _dashboard_refresh_started
+    loop = asyncio.get_running_loop()
+    if _dashboard_refresh is not None and _dashboard_refresh.get_loop() is loop:
+        if not _dashboard_refresh.done() or loop.time() - _dashboard_refresh_started < 10:
+            return
+    _dashboard_refresh_started = loop.time()
+    _dashboard_refresh = loop.create_task(_refresh_dashboard_usage())
+
+
 @router.get("/api/usage")
 async def get_usage(force_refresh: bool = False, request: Request = None, response: Response = None):
     """The dashboard header opts out of per-session rows. Details are the default."""
@@ -2826,13 +2870,21 @@ async def get_usage(force_refresh: bool = False, request: Request = None, respon
         response.headers.add_vary_header("X-Usage-Projection")
     if not is_owner_mode():
         return None
-    await _refresh_antigravity_usage(force_refresh=force_refresh)
     header = request is not None and request.headers.get("X-Usage-Projection") == "header"
-    data = await _get_usage_data(projection="header") if header else await _get_usage_data()
+    if request is not None and not force_refresh:
+        _schedule_dashboard_usage()
+        data = await _get_usage_data(projection="header" if header else "full", cache_only=True)
+    else:
+        await _refresh_antigravity_usage(force_refresh=force_refresh)
+        data = await _get_usage_data(projection="header") if header else await _get_usage_data()
+    return await asyncio.to_thread(_usage_response, data, tuple(manager.sessions.values()))
+
+
+def _usage_response(data, sessions):
     from app.harness.gemini_web import pool_usage
     from app.quota_gate import quota_policy
 
-    observation = await asyncio.to_thread(_quota_observation_from_cache)
+    observation = _quota_observation_from_cache()
     agy_status = {
         key: {"state": decision.state, "headroom_pp": _antigravity_headroom(decision)}
         for _, _, key, _, decision in _antigravity_quota_decisions(
@@ -2841,7 +2893,7 @@ async def get_usage(force_refresh: bool = False, request: Request = None, respon
             activity_by_provider=observation.get("activity_by_provider"),
         )
     } if not is_provider_disabled("antigravity") else {}
-    return {**data, "gemini_web": pool_usage(manager.sessions.values()),
+    return {**data, "gemini_web": pool_usage(sessions),
             "antigravity_gate": agy_status}
 
 
@@ -4561,7 +4613,7 @@ async def acp_mcp_turn_active(session_id: str, token: str, *, proof_verified: bo
     client = None
     try:
         async with asyncio.timeout(CONTROL_TIMEOUT):
-            session = get_session(session_id)
+            session = await asyncio.to_thread(get_session, session_id)
             if session is None:
                 return False
             if not use_external_mux_for_model(session.get("model") or ""):

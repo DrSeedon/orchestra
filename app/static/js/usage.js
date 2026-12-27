@@ -1410,7 +1410,7 @@ async function fetchUsage({manual = false} = {}) {
     _usageLastFetchStartedAt = Date.now();
     const header = Promise.resolve().then(async () => {
         try {
-            // Provider refresh owns the long timeout and must precede the cache-only map.
+            // The header precedes its quota map. api() caps individual panel attempts.
             const data = await api('/api/usage', {
                 timeoutMs: 30000,
                 headers: {'X-Usage-Projection': 'header'},
@@ -1433,7 +1433,7 @@ async function fetchUsage({manual = false} = {}) {
             console.error(`Usage fetch failed: ${detail}`);
             _restoreUsageSnapshot();
             if (_usageData && (manual || !_usageEverSucceeded || _usageConsecutiveFails >= 2)) {
-                Connection.stale('usage', _usageLastSuccessAt);
+                Connection.stale('usage', _usageLastSuccessAt, {manual});
             }
         }
         _invalidateQuotaMap();
@@ -1464,10 +1464,8 @@ async function fetchUsage({manual = false} = {}) {
 }
 
 function initUsageBar() {
-    // Сперва снимок, потом сеть: полоса заполнена с первого кадра, а свежий ответ её
-    // молча заменит. Обратный порядок показывал пустоту ровно на время запроса — на
-    // канале юзера это 2-6 с, а при провале навсегда.
-    _restoreUsageSnapshot();
+    // Prefer the network on startup. A failed request restores its own snapshot.
+    if (navigator.onLine === false) _restoreUsageSnapshot();
     renderUsageBar();
     fetchUsage();
     const bar = document.getElementById('usage-bar');

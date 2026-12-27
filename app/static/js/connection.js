@@ -468,17 +468,21 @@ window.Connection = (() => {
         slowCounts.delete(p);
         state.lastOkAt = Date.now();
         state.failures.delete(p);
-        if (pendingTransient) {
-            // Any healthy server response during the grace window proves the hiccup was transient.
-            state.failures.clear();
-            clearPendingTransient();
-        }
+        // A late response from another panel cannot confirm the failed
+        // stream or snapshot. Its own successful read cancels the warning.
+        if (pendingTransient && !state.failures.size) clearPendingTransient();
         if (state.phase === 'degraded' && state.reason !== 'restart_failed') {
             if (!state.failures.size && !state.stale.size) {
                 set('online', {reason: '', path: '', message: ''});
             } else {
                 _scheduleDegradedSelfHeal();
             }
+        }
+        if (wasDown && state.phase === 'offline' && !restartPending
+            && !state.failures.size && !state.stale.size && p.startsWith('/api/sessions')) {
+            wasDown = false;
+            reconnecting = false;
+            set('online', {reason: '', path: '', message: ''});
         }
         if (wasDown && !restartPending && state.phase !== 'restarting') {
             reconnecting = false;
@@ -556,8 +560,10 @@ window.Connection = (() => {
             drain.observedAt = parsedDrain.observedAt;
             try { window.onOrchestraDrainHeader?.(parsedDrain); } catch {}
         } else if (
-            (restarting === '0' || changed)
-            && (drain.seenHeader || Boolean(window._hasActiveRestartPendingBanner?.()))
+            // Absence can end a header-announced drain. If only the stats
+            // body reported it, an unrelated reply cannot disprove it.
+            (restarting === '0' && drain.seenHeader)
+            || (changed && (drain.seenHeader || window._hasActiveRestartPendingBanner?.()))
         ) {
             drain.seenHeader = false;
             drain.state = 'open';
@@ -609,7 +615,10 @@ window.Connection = (() => {
         startReconnect();
     }
 
-    function stale(key, ts) {
+    function stale(key, ts, {manual = false} = {}) {
+        // A manual refresh deserves immediate feedback. Background usage
+        // failures have a timestamp and warning on the panel itself.
+        if (key === 'usage' && !manual) return;
         state.stale.set(key, ts);
         if (!['restarting', 'recovering', 'offline'].includes(state.phase)) {
             set('degraded', {reason: 'stale'});
@@ -621,6 +630,7 @@ window.Connection = (() => {
         state.failures.delete(`/api/${key}`);
         state.failures.delete(`recovery/${key}`);
         if (key === 'sessions') {
+            state.stale.delete('usage'); // the panel keeps its own error and age
             state.failures.delete('/api/stats');
             state.failures.delete('recovery/stats');
         }
@@ -643,6 +653,11 @@ window.Connection = (() => {
             try { window._retryOfflineQueues?.(); } catch {}
             const restartBtn = document.getElementById('restart-btn');
             if (restartBtn) { restartBtn.disabled = false; restartBtn.textContent = '⟳'; }
+            // Secondary panels have independent freshness indicators. A slow
+            // provider must not hold the chat in recovery.
+            for (const refresh of [() => loadModels(), () => fetchUsage(), () => window.QuotaPanel?.fetch?.()]) {
+                void Promise.resolve().then(refresh).catch(error => console.warn('Panel refresh:', error));
+            }
             // Defer invocation as well as awaiting: one synchronous renderer error
             // must not prevent the other surfaces from recovering.
             const refreshes = [
@@ -658,10 +673,7 @@ window.Connection = (() => {
                 ['sessions', () => refreshSessions({force: true})],
                 ['restart_pending', () => typeof checkPendingRestart === 'function' ? checkPendingRestart() : null],
                 ['orchestrators', () => loadOrchestrators()],
-                ['models', () => loadModels()],
                 ['files', () => refreshOpenFolders()],
-                ['usage', () => fetchUsage()],
-                ['quota', () => window.QuotaPanel?.fetch?.()],
             ];
             const results = await Promise.allSettled(
                 refreshes.map(([, refresh]) => Promise.resolve().then(refresh)),
@@ -685,9 +697,11 @@ window.Connection = (() => {
                 scheduleSelfHeal = true;
                 return;
             }
-            const flash = reason === 'restart'
-                ? T('Orchestra restarted · data updated')
-                : T('Connection restored · data updated');
+            if (reason !== 'restart') {
+                set('online', {reason: '', path: '', message: '', flash: ''});
+                return;
+            }
+            const flash = T('Orchestra restarted · data updated');
             set('online', {reason: '', path: '', flash});
             state.flashTimer = setTimeout(() => {
                 state.flash = '';
@@ -739,15 +753,18 @@ window.Connection = (() => {
             if (response.status < 502) {
                 _pollNoteSuccess('heartbeat');
                 ok('/api/models');
+                if (response.ok && !restartPending && !recovering && !drain.seenHeader
+                    && window._hasActiveRestartPendingBanner?.() && typeof checkPendingRestart === 'function') {
+                    void checkPendingRestart();
+                }
             } else {
+                // A failed build probe alone says nothing about a live chat.
                 _pollNoteFailure('heartbeat', {name: 'TypeError'});
-                fail('/api/models', {name: 'TypeError', status: response.status});
             }
         } catch (error) {
             if (sequence < lastSettledHeartbeat) return;
             lastSettledHeartbeat = sequence;
             _pollNoteFailure('heartbeat', error);
-            if (error.name !== 'AbortError') fail('/api/models', error);
         }
     }
 
