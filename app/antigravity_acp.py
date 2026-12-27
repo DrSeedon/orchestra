@@ -548,6 +548,7 @@ class AcpProfile:
         self.client_request_handlers = {}
         self.mux_leases = {}
         self.mux_config_hashes = {}
+        self._native_mcp_catalog = True  # Require discovery until the peer identifies itself.
         self._mcp_catalogs: dict[str, _McpCatalog] = {}
         self.mux_idle_tasks = {}
         self.orchestra_mcp_revision = None
@@ -985,6 +986,15 @@ class AcpProfile:
                 if initialized.get("protocolVersion") not in ((1, 2) if self.relay_spec is not None else (1,)):
                     raise AcpError("Unsupported ACP protocol version")
                 self.capabilities = initialized.get("agentCapabilities") or {}
+                # Schema files are an Antigravity convention. ACP mcpCapabilities
+                # describes transports and is absent on some native relay versions.
+                info = initialized.get("agentInfo")
+                meta = self.capabilities.get("_meta")
+                self._native_mcp_catalog = (
+                    use_par_server
+                    or (isinstance(info, dict) and info.get("name") == "Antigravity ACP Server")
+                    or (isinstance(meta, dict) and "antigravity" in meta)
+                )
                 methods = initialized.get("authMethods") or []
                 if methods:
                     stage = "authenticate"
@@ -1132,7 +1142,7 @@ class AcpProfile:
         if setup:
             for index, server in enumerate(params.get("mcpServers") or ()):
                 name = server.get("name", "")
-                if (re.fullmatch(r"orchestra_[0-9a-f]{12}", name)
+                if (self._native_mcp_catalog and re.fullmatch(r"orchestra_[0-9a-f]{12}", name)
                         and "--require-active-acp-turn" in server.get("args", ())):
                     catalog = await asyncio.to_thread(_McpCatalog, self.home, name)
                     previous = self._mcp_catalogs.get(params.get("sessionId"))

@@ -6,7 +6,7 @@
 
 ## Unreleased
 
-- **Fixed** ACP waits for fresh Orchestra tool schemas after a restart or reconnect. If registration fails, it retries before sending the prompt and preserves turns already in progress.
+- **Fixed** Antigravity ACP waits for fresh Orchestra tool schemas after a restart or reconnect. If registration fails, it retries before sending the prompt and preserves turns already in progress. Other ACP peers no longer wait for Antigravity’s schema files.
 - **Fixed** Large delivery queues and archived sessions could stall API requests during background checks. Topic updates now read only session metadata and use the pending-delivery index. Mailbox recovery skips archived recipients until they reopen.
 - **Fixed** New worker reports reach their parent without scanning prior messages. Retries still check the parent’s history to prevent duplicate delivery.
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -57,6 +58,49 @@ async def attach(owner, method="session/resume", servers=None):
         params["sessionId"] = SID
     await owner.request(method, params)
     owner.mux_config_hashes[SID] = b"prepared"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [
+    {"agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.25"}},
+    {"agentCapabilities": {"_meta": {"antigravity": {"tier": True}}}},
+])
+async def test_catalog_follows_initialized_peer_across_restarts(tmp_path, monkeypatch, native):
+    """Same command and registration, different ACP implementations."""
+    monkeypatch.setattr("app.native_requests.profile_epoch", lambda home: "offline")
+    monkeypatch.setattr("app.backend_antigravity.relay_cli_environment", lambda home, spec: {"HOME": str(home)})
+    binary = tmp_path / "peer"
+    binary.write_text(f"#!{sys.executable}\n" + """
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    result = json.loads(Path("hello").read_text()) if method == "initialize" else {}
+    if method == "session/prompt":
+        with Path("submitted").open("a") as out:
+            print(method, file=out)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+""")
+    binary.chmod(0o700)
+    owner = acp.AcpProfile(tmp_path, relay_spec={"binary_path": str(binary), "gateway_url": "offline"})
+    owner.mcp_ready_timeout = 0
+    hello = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}}}
+    for count, fields in enumerate((native, {}), 1):
+        (tmp_path / "hello").write_text(json.dumps({**hello, **fields}))
+        try:
+            await owner.start()
+            await attach(owner)
+            if fields:
+                with pytest.raises(acp.AcpMcpNotReady):
+                    await owner.request("session/prompt", PARAMS)
+                assert not (tmp_path / "submitted").exists()
+                await attach(owner)
+                publish(owner.home)
+            await asyncio.wait_for(owner.request("session/prompt", PARAMS), 2)
+            assert (tmp_path / "submitted").read_text().splitlines() == ["session/prompt"] * count
+        finally:
+            await owner.close("restart")
 
 
 @pytest.mark.asyncio
@@ -142,7 +186,6 @@ async def test_foreign_stdio_session_does_not_require_orchestra(peer):
 
 def test_stdio_catalog_loads_without_optional_skill_and_job_helpers():
     import subprocess
-    import sys
 
     code = """
 import asyncio, sys
