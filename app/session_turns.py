@@ -500,6 +500,8 @@ class TurnManager:
         self._job_failure_handled = False
         self._reported_runtime_errors.clear()
         self.pending_native_segment = 0
+        self.s._finishing_log = None
+        self.s._turn_log_start = self.s._log_write_generation
         self.s._turn_gen += 1
         self.s._turn_finished_event.clear()
 
@@ -841,6 +843,8 @@ class TurnManager:
                 )
 
     def handle_turn_end(self, event: AgentEvent) -> None:
+        from app.live_broker import broker
+
         s = self.s
         s._cancel_checklist_reminder()
         meta = event.metadata
@@ -1089,7 +1093,12 @@ class TurnManager:
                 expected_gen = s._turn_gen
                 s._auto_continue_count = 0
                 s._log("status", f"{sr} ({nt} turns) during drain — parking auto-continue durably")
-                self.finish_turn_status()
+
+                def finish_parked():
+                    broker.clear_live(s.id)
+                    self.finish_turn_status()
+
+                s._after_journal(finish_parked)
                 provenance = MessageProvenance(
                     origin="system", senders=("system",), subtype="turn_limit_continue",
                 )
@@ -1113,15 +1122,13 @@ class TurnManager:
                 self.pending_native_segment = s._auto_continue_count
                 s._log("status", f"{sr} ({nt} turns), auto-continuing "
                                  f"({s._auto_continue_count}/{s.AUTO_CONTINUE_MAX})")
+                s._after_journal(lambda: broker.clear_live(s.id))
                 s._spawn_bg(s._auto_continue(s._turn_gen, native_segment=self.pending_native_segment))
                 return
         else:
             s._auto_continue_count = 0
 
         _kesha_summary = str(meta.get("assistant_text") or getattr(s, "_last_text_output", "") or "")
-        s._spawn_bg(_push_kesha_inbox_if_subscribed(
-            s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
-        ))
         server_error_retry = None
         job_failure = not ok and self._handle_job_failure(sr, model_error)
         if (not ok and not job_failure and not request_too_large
@@ -1175,19 +1182,31 @@ class TurnManager:
             "status",
             f"turn ended ({sr}, {nt} turns, {cost_summary} {ctx_s}){measurements}",
             event_id=event_id,
+            terminal=True,
         )
+        # This internal signal identifies the matching provider ACK. The compact
+        # reader waits for its journal commit before adopting the new session.
+        if s._compact_ack_event is not None and s._turn_gen == s._compact_ack_gen:
+            s._compact_ack_event.set()
 
-        self.finish_turn_status()
-        self.after_turn_idle_actions(
-            live_pct,
-            allow_auto_report=server_error_retry is None and not job_failure,
-            allow_precompact=(
-                allow_context_compaction and context_known and not context_deferred
-            ),
-            subscription_limited=subscription_limited,
-        )
-        if server_error_retry is not None:
-            s._spawn_bg(s._retry_after_server_error(*server_error_retry))
+        def finish():
+            broker.clear_live(s.id)
+            s._spawn_bg(_push_kesha_inbox_if_subscribed(
+                s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
+            ))
+            self.finish_turn_status()
+            self.after_turn_idle_actions(
+                live_pct,
+                allow_auto_report=server_error_retry is None and not job_failure,
+                allow_precompact=(
+                    allow_context_compaction and context_known and not context_deferred
+                ),
+                subscription_limited=subscription_limited,
+            )
+            if server_error_retry is not None:
+                s._spawn_bg(s._retry_after_server_error(*server_error_retry))
+
+        s._after_journal(finish)
 
     async def recover_failed_turn_steers(self, turn_id: str) -> int:
         """Requeue steers of a turn that ended without success; idempotent.
@@ -1263,9 +1282,6 @@ class TurnManager:
             from app.limit_wake import schedule_wake_auto
 
             s._spawn_bg(schedule_wake_auto())
-        if s._compact_ack_event is not None and s._turn_gen == s._compact_ack_gen:
-            s._compact_ack_event.set()
-
         if allow_precompact:
             self.schedule_context_compaction(live_pct)
         s._spawn_bg(s._notify_scope_idle())

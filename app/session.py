@@ -230,7 +230,6 @@ logger = logging.getLogger(__name__)
 PERSIST_RETRIES = 3
 PERSIST_RETRY_DELAY = 0.2  # seconds; ×1, ×2 between the bounded retries
 
-_HANDOFF_LOG_RETRY_BUDGET_S = 6.0
 # Ожидание уже поставленных в пул записей журнала. Ограничено: зависший пул или «застрявший»
 # в множестве фьючерс обязан дать предупреждение, а не мёртвую платформу (V-1020).
 _LOG_FUTURES_DRAIN_BUDGET_S = 10.0
@@ -722,12 +721,17 @@ class AgentSession:
     _heartbeat_task: Optional[asyncio.Task] = field(default=None, repr=False)
     _background_tasks: set = field(default_factory=set, repr=False)
     _log_futures: set = field(default_factory=set, repr=False)
-    _acp_log_tail: object = field(default=None, repr=False)
+    # Originally ACP-only. All runtimes share this session-local commit chain.
+    _acp_log_tail: asyncio.Future | None = field(default=None, repr=False)
+    _finishing_log: asyncio.Future | None = field(default=None, repr=False)
+    _clock_write: asyncio.Future | None = field(default=None, repr=False)
+    _turn_log_start: int = field(default=0, repr=False)
+    _retried_log_writes: int = field(default=0, repr=False)
     _acp_log_event_id: str = field(default="", repr=False)
     _log_write_generation: int = field(default=0, repr=False)
     _log_write_failure_generation: int = field(default=0, repr=False)
     _log_write_failure: str = field(default="", repr=False)
-    _failed_log_writes: dict[int, tuple[Callable | None, str]] = field(
+    _failed_log_writes: dict[int, str] = field(
         default_factory=dict, repr=False,
     )
     _last_context: dict = field(default_factory=empty_context, repr=False)
@@ -1159,10 +1163,30 @@ class AgentSession:
             return
         from app import checklists
 
+        # set_clock takes BEGIN IMMEDIATE. Even the timeout path must be
+        # able to leave RUNNING while another connection holds the writer.
+        update = partial(checklists.set_clock, self.id, self.task_id, working,
+                         now=datetime.now(timezone.utc))
+
+        def save_clock():
+            try:
+                update()
+            except Exception as error:
+                logger.warning("[%s] checklist clock update failed: %s", self.name, err_text(error))
+
         try:
-            checklists.set_clock(self.id, self.task_id, working)
-        except Exception as error:
-            logger.warning("[%s] checklist clock update failed: %s", self.name, err_text(error))
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            save_clock()
+        else:
+            previous = self._clock_write
+
+            async def ordered_clock():
+                if previous is not None and not previous.done():
+                    await asyncio.wait((previous,))
+                await loop.run_in_executor(_db_executor(), save_clock)
+
+            self._clock_write = loop.create_task(ordered_clock())
 
     def __post_init__(self) -> None:
         # Systems over state (ECS): cost/turn/hibernate methods live in systems,
@@ -1827,8 +1851,7 @@ class AgentSession:
         self._persist_task = None
         self._persist_dirty = False
         await self._disconnect_backend()
-        if self.backend_type == "antigravity":
-            await self._await_log_futures()
+        await self._await_log_futures()
         self._listen_task = None
         self._heartbeat_task = None
         self._hibernate_task = None
@@ -2146,6 +2169,12 @@ class AgentSession:
         while True:
             await self._lifecycle_lock.acquire()
             try:
+                # The provider has already ended this turn, but RUNNING stays
+                # visible until its journal commits. Don't steer into that gap.
+                if self._finishing_log is not None and self.status == AgentStatus.RUNNING:
+                    await self._flush_turn_logs()
+                    if self.status == AgentStatus.INTERRUPTED:
+                        raise DeliveryDeferred("previous turn journal did not commit")
                 self._check_persistent_deadline()
                 ensure_hub_worker_allowed(self.model, **hub_worker_context(self))
             except BaseException:
@@ -2880,9 +2909,7 @@ class AgentSession:
                     )
                 self._turns.sync_backend_shell_policy()
             except Exception:
-                self.status = AgentStatus.IDLE
-                self._persist()
-                self._turns.publish_turn_finished()
+                await self._finish_idle()
                 raise
 
             # Claude transcripts are local files. A DB row can outlive that file (old
@@ -3012,9 +3039,7 @@ class AgentSession:
                 if delivery is not None and (dispatch_started or (acp_receipt and delivery.dispatched)):
                     await delivery.mark_unknown(error)
                 if self.status == AgentStatus.RUNNING and (not acp_receipt or self._turn_gen == receipt_turn_gen):
-                    self.status = AgentStatus.IDLE
-                    self._persist()
-                    self._turns.publish_turn_finished()
+                    await self._finish_idle()
                 raise
             if held or self._mailbox_held_after_stop:
                 await self._turns.complete_mailbox_held_after_stop(held, backend)
@@ -3255,37 +3280,10 @@ class AgentSession:
     async def _drain_handoff_log_writes(self) -> dict:
         await self._drain_persist()
         await self._await_log_futures()
-        retried = 0
-        deadline = time.monotonic() + _HANDOFF_LOG_RETRY_BUDGET_S
-        for generation, (operation, previous_failure) in tuple(
-            self._failed_log_writes.items()
-        ):
-            if operation is None:
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            future = asyncio.get_running_loop().run_in_executor(_db_executor(), operation)
-            try:
-                await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
-            except TimeoutError:
-                self._failed_log_writes[generation] = (
-                    None,
-                    f"retry deadline exceeded after {_HANDOFF_LOG_RETRY_BUDGET_S}s; "
-                    f"previous failure: {previous_failure}",
-                )
-            except Exception as error:
-                self._failed_log_writes[generation] = (None, err_text(error))
-            else:
-                retried += 1
-                self._failed_log_writes.pop(generation, None)
-        if self._failed_log_writes:
-            generation = max(self._failed_log_writes)
-            self._log_write_failure_generation = generation
-            self._log_write_failure = self._failed_log_writes[generation][1]
-        else:
-            self._log_write_failure_generation = 0
-            self._log_write_failure = ""
+        # Lock retries happen in place. Retrying here would append an old
+        # row after newer events (possibly even after the terminal marker).
+        retried = getattr(self, "_retried_log_writes", 0)
+        self._retried_log_writes = 0
         if self._log_write_failure_generation:
             raise RuntimeError(
                 "handoff_log_persistence_failed: "
@@ -3736,13 +3734,23 @@ class AgentSession:
         if self.status != AgentStatus.RUNNING:
             return
         self._turn_start = 0
-        self.status = AgentStatus.IDLE
         if listener_failure:
             self._log_unexpected_turn_end(reason)
         else:
             self._log("error", reason)
+        self._after_journal(lambda: self._publish_failed_turn(reason))
+
+    def _publish_idle(self) -> None:
+        self.status = AgentStatus.IDLE
         self._persist()
         self._turns.publish_turn_finished()
+
+    async def _finish_idle(self) -> None:
+        self._after_journal(self._publish_idle)
+        await self._flush_turn_logs()
+
+    def _publish_failed_turn(self, reason: str) -> None:
+        self._publish_idle()
         self._turns.report_abnormal_end(reason)
         try:
             from app import mailbox
@@ -3801,6 +3809,10 @@ class AgentSession:
                     if event.type == "turn_end":
                         await self._turns.settle_turn_mailbox(event)
                     self._handle_event(event)
+                    if event.type == "turn_end":
+                        await self._flush_turn_logs()
+                        if self.status == AgentStatus.INTERRUPTED:
+                            return
                     consecutive_failures = 0
                 # Persistent streams may return without error when the upstream closes.
                 # During shutdown/restart this is normal — don't spam the user
@@ -3821,6 +3833,8 @@ class AgentSession:
                 consecutive_failures += 1
                 logger.debug("[%s] listener stream closed (attempt %d)", self.name, consecutive_failures)
             except asyncio.CancelledError:
+                if not getattr(self, "_stopping", False):
+                    await self._flush_turn_logs()
                 logger.info(f"[{self.name}] persistent event loop cancelled")
                 return
             except Exception as error:
@@ -3974,25 +3988,6 @@ class AgentSession:
                         backend,
                         RuntimeError(str(event.metadata["reader_failure"])),
                     )
-                if self.backend_type == "antigravity" and event.type == "turn_end" and self._acp_log_tail is not None:
-                    # Foreground ACP journal barrier: final state cannot overtake its
-                    # ordered completed text/tool records on the shared executor.
-                    # Never abort a completed turn_end on slow or locked SQLite flush.
-                    try:
-                        async with asyncio.timeout(15):
-                            await asyncio.shield(self._acp_log_tail)
-                    except TimeoutError:
-                        logger.warning(
-                            "[%s] ACP journal barrier timed out after 15s on turn_end; proceeding without failing turn",
-                            self.name,
-                        )
-                    except sqlite3.OperationalError as exc:
-                        if not _is_locked_database_error(exc):
-                            raise
-                        logger.warning(
-                            "[%s] ACP journal barrier hit transient SQLite lock (%s) on turn_end; proceeding without failing turn",
-                            self.name, exc,
-                        )
                 if event.type == "turn_end":
                     await self._turns.settle_turn_mailbox(event)
                     if self._turn_gen != my_gen:
@@ -4035,14 +4030,19 @@ class AgentSession:
                             )
                             break
                 if event.type == "turn_end":
+                    # Retain telemetry results across the journal wait. Completed
+                    # futures are removed from the live set by their callbacks.
+                    writes = self._log_futures.copy()
+                    await self._flush_turn_logs()
+                    if self._turn_gen != my_gen or self.status == AgentStatus.INTERRUPTED:
+                        break
                     continuing = bool(self._turns.pending_native_segment)
                     if getattr(backend, "has_pending_step_ack", False):
-                        pending_writes = list(self._log_futures)
+                        writes.update(self._log_futures)
                         commit_ok = True
-                        if pending_writes:
-                            results = await asyncio.gather(*pending_writes, return_exceptions=True)
-                            if any(isinstance(r, BaseException) for r in results):
-                                commit_ok = False
+                        if writes:
+                            done, pending_writes = await asyncio.wait(writes, timeout=_LOG_FUTURES_DRAIN_BUDGET_S)
+                            commit_ok = not pending_writes and not any(f.cancelled() or f.exception() for f in done)
                         runner_commit_ok = runner_commit_ok and commit_ok
                         if commit_ok and self._turn_gen == my_gen and self._backend is backend:
                             ack_fn = getattr(backend, "ack_committed_step", None)
@@ -4076,6 +4076,9 @@ class AgentSession:
                 or (cancelled and self.backend_type == "codex" and self._backend is backend
                     and backend_survives(self))
             )
+            if (not preserve_turn and not self._stopping and self._turn_gen == my_gen
+                    and self.status == AgentStatus.RUNNING):
+                await self._flush_turn_logs()
             if preserve_turn:
                 self._detached_listener = asyncio.current_task()
             elif not self._stopping and self.status == AgentStatus.RUNNING and self._turn_gen == my_gen:
@@ -4095,10 +4098,13 @@ class AgentSession:
                 ):
                     self._finish_failed_running_turn(failure_reason, listener_failure=True)
                 else:
-                    self.status = AgentStatus.IDLE
-                    self._persist()
                     if not cancelled:
                         self._log_unexpected_turn_end(failure_reason)
+                        await self._flush_turn_logs()
+                    if self._turn_gen != my_gen or self.status != AgentStatus.RUNNING:
+                        return
+                    self.status = AgentStatus.IDLE
+                    self._persist()
                     if (not cancelled and self._turn_gen == my_gen
                             and self._backend is backend and self._has_stale_codex_turn()):
                         await self._discard_stale_codex_backend()
@@ -4188,12 +4194,14 @@ class AgentSession:
                 )
                 return
             self._auto_continue_count += 1
-            self.status = AgentStatus.IDLE
-            self._persist()
             detail = f"{tools} tools" if reason == "tool_limit" else f"{elapsed:.0f}s"
             self._log("status", f"{reason} ({detail}), auto-continuing "
                                f"({self._auto_continue_count}/{self.AUTO_CONTINUE_MAX})")
-            self._spawn_bg(self._auto_continue(turn_gen))
+            await self._flush_turn_logs()
+            if self._turn_gen == turn_gen and self.status == AgentStatus.RUNNING:
+                self.status = AgentStatus.IDLE
+                self._persist()
+                self._spawn_bg(self._auto_continue(turn_gen))
 
 
     def _wake_durable_message_deliveries(self) -> None:
@@ -4236,8 +4244,6 @@ class AgentSession:
             broker.end_live(self.id, "thinking_stream")
         elif event.type == "tool_result":
             broker.end_live(self.id, "tool_stream", str(meta.get("tool_use_id") or ""))
-        elif event.type == "turn_end":
-            broker.clear_live(self.id)
         elif event.type == "subagent_start" and meta.get("task_type") == "local_bash":
             if self._output_tails is None:
                 from app.task_output_tail import TaskOutputTails
@@ -4364,10 +4370,14 @@ class AgentSession:
                 self._log("error", "⏳ subscription limit — ждём сброса квоты. НЕ ретраим")
                 if self._turns.pending_native_segment:
                     self._auto_continue_count = 0
-                    self._turns.finish_turn_status()
-                    self._turns.after_turn_idle_actions(
-                        0, allow_precompact=False, subscription_limited=True,
-                    )
+
+                    def finish_rejected():
+                        self._turns.finish_turn_status()
+                        self._turns.after_turn_idle_actions(
+                            0, allow_precompact=False, subscription_limited=True,
+                        )
+
+                    self._after_journal(finish_rejected)
         elif event.type == "thinking":
             if not rt_committed:
                 self._log("thinking", event.content, event_id=acp_event_id)
@@ -4907,9 +4917,7 @@ class AgentSession:
                 self._pending_owner_initiated_turn |= owner_initiated
                 self._pending_acp_provenance[0:0] = acp_inputs
                 self._pending_owner_texts[0:0] = owner_texts
-                self.status = AgentStatus.IDLE
-                self._persist()
-                self._turns.publish_turn_finished()
+                await self._finish_idle()
                 try:
                     await self._park_pending_messages("drain")
                 except Exception as park_error:
@@ -4923,9 +4931,7 @@ class AgentSession:
                 self._pending_owner_initiated_turn |= owner_initiated
                 self._pending_acp_provenance[0:0] = acp_inputs
                 self._pending_owner_texts[0:0] = owner_texts
-                self.status = AgentStatus.IDLE
-                self._persist()
-                self._turns.publish_turn_finished()
+                await self._finish_idle()
         finally:
             self._lifecycle_lock.release()
 
@@ -4934,7 +4940,7 @@ class AgentSession:
             exc = task.exception()
         except asyncio.CancelledError:
             return
-        if task is not self._listen_task:
+        if task is not self._listen_task or self._finishing_log is not None:
             return
         if (
             self.status == AgentStatus.RUNNING
@@ -5028,7 +5034,8 @@ class AgentSession:
                 # The SDK already returned its result. No more terminal event
                 # will arrive to release wait_for_turn_completion().
                 self._auto_continue_count = 0
-                self._turns.finish_turn_status()
+                self._after_journal(self._turns.finish_turn_status)
+                await self._flush_turn_logs()
                 return
 
             if backend:
@@ -5066,6 +5073,7 @@ class AgentSession:
                     "interrupt requested; native compact outcome is unresolved"
                     if unresolved else "interrupted"
                 ))
+                await self._flush_turn_logs()
                 self._persist()
                 self._turns.publish_turn_finished()
 
@@ -5823,7 +5831,9 @@ class AgentSession:
                     logger.warning("Compact rollback disconnect failed")
             self._cancel_checklist_reminder()
             self._turn_start = 0
-            self.status = pre_compact_status if direct_claude else AgentStatus.IDLE
+            await self._flush_turn_logs()
+            if self.status != AgentStatus.INTERRUPTED:
+                self.status = pre_compact_status if direct_claude else AgentStatus.IDLE
             self.session_id = pre_compact_session_id
             self._last_context = dict(pre_compact_context)
             if claude_result is not None:
@@ -6360,7 +6370,8 @@ class AgentSession:
                         target._cost.update_context_from_turn(event.metadata, event.usage)
                     else:
                         self._handle_event(event)
-                        if not ack_event.is_set():
+                        await self._flush_turn_logs()
+                        if not ack_event.is_set() or self.status == AgentStatus.INTERRUPTED:
                             raise _CompactRecoveryRejected("ack_not_settled")
                     if target.session_id != native_id:
                         raise _CompactRecoveryRejected("ack_session_id_mismatch")
@@ -6373,6 +6384,9 @@ class AgentSession:
             try:
                 if not private_ack:
                     await asyncio.wait_for(ack_event.wait(), timeout=ack_timeout)
+                    await self._flush_turn_logs()
+                    if self.status == AgentStatus.INTERRUPTED:
+                        raise _CompactRecoveryRejected("ack_journal_failed")
             except asyncio.TimeoutError:
                 self._log("error", f"compact ack turn did not complete ({ack_timeout:.0f}s)")
                 # stop the still-running ack turn so it can't interleave with the next send
@@ -6380,9 +6394,7 @@ class AgentSession:
                 self.session_id = pre_compact_session_id
                 if self.backend_type == "antigravity":
                     self._last_context = dict(pre_compact_context)
-                self.status = AgentStatus.IDLE
-                self._persist()
-                self._turns.publish_turn_finished()
+                await self._finish_idle()
                 return {"ok": False, "error": "ack turn did not complete", "before_pct": before_pct}
             ack_oversized = not target._last_turn_ok and target._last_stop_reason == REQUEST_TOO_LARGE
             shadow_ack = (target._last_turn_ok is True and not self._manually_interrupted
@@ -6407,9 +6419,7 @@ class AgentSession:
                 self._log("error", error)
                 await self._disconnect_backend()
                 self.session_id = pre_compact_session_id
-                self.status = AgentStatus.IDLE
-                self._persist()
-                self._turns.publish_turn_finished()
+                await self._finish_idle()
                 return {"ok": False, "error": error, "before_pct": before_pct}
             # DeferredContext keeps the previous session's usage until the API refresh.
             # Replace it before releasing compaction or persisting the new session id.
@@ -6450,7 +6460,7 @@ class AgentSession:
                     snapshot = target._to_db_dict()
                     snapshot.update(last_summary=_bounded_summary(summary), history_import_source=None,
                                     session_id_history=json.dumps(history))
-                    commit = asyncio.create_task(db.run_write(persist_claude_ack, snapshot))
+                    commit = self._queue_journal_write(partial(db.run_write, persist_claude_ack, snapshot))
                     try:
                         await asyncio.shield(commit)
                     except asyncio.CancelledError:
@@ -6477,6 +6487,7 @@ class AgentSession:
                 # verified ACK and commit the complete handoff before retiring the
                 # previous lease. Cancellation after this point cannot undo it.
                 log_ack()
+                await self._flush_turn_logs()
                 publish_compact()
                 ack_committed = True
                 await asyncio.shield(self._drain_persist())
@@ -6507,7 +6518,9 @@ class AgentSession:
                     logger.warning("Deferred compact acknowledgement disconnect failed")
                 self._cancel_checklist_reminder()
                 self._turn_start = 0
-                self.status = pre_compact_status
+                await self._flush_turn_logs()
+                if self.status != AgentStatus.INTERRUPTED:
+                    self.status = pre_compact_status
                 self._turns.publish_turn_finished()
             self.last_summary = _bounded_summary(summary)
             self._persist()
@@ -6635,10 +6648,13 @@ class AgentSession:
         """An old automatic attempt cannot finish a newer or manually stopped turn."""
         if generation != (self._turn_gen, self._turn_start_cancel_gen):
             return False
-        self.status = AgentStatus.IDLE
-        self._persist()
-        self._turns.publish_turn_finished()
-        self._turns.report_abnormal_end("automatic continuation failed")
+
+        def finish():
+            if generation == (self._turn_gen, self._turn_start_cancel_gen):
+                self._publish_idle()
+                self._turns.report_abnormal_end("automatic continuation failed")
+
+        self._after_journal(finish)
         return True
 
     async def _rate_limit_retry(self, delay: int, expected_turn_gen: int) -> None:
@@ -6672,9 +6688,7 @@ class AgentSession:
             except Exception as park_error:
                 logger.warning(f"[{self.name}] drain park of rate-limit retry failed: {park_error}")
                 self._queue_drain_fact("rate-limit-retry", "повтор после rate limit срезан")
-            self.status = AgentStatus.IDLE
-            self._persist()
-            self._turns.publish_turn_finished()
+            await self._finish_idle()
         except Exception as e:
             logger.warning(f"[{self.name}] rate-limit retry failed: {e}")
             self._finish_failed_continuation(generation)
@@ -6725,9 +6739,7 @@ class AgentSession:
                 self._queue_drain_fact(
                     "server-error-retry", "повтор после сбоя апстрима срезан",
                 )
-            self.status = AgentStatus.IDLE
-            self._persist()
-            self._turns.publish_turn_finished()
+            await self._finish_idle()
         except Exception as e:
             logger.warning(f"[{self.name}] server-error retry failed: {e}")
             self._finish_failed_continuation(generation)
@@ -6766,9 +6778,7 @@ class AgentSession:
                     "auto-continue", "автопродолжение после лимита ходов срезано",
                 )
             self._auto_continue_count = 0
-            self.status = AgentStatus.IDLE
-            self._persist()
-            self._turns.publish_turn_finished()
+            await self._finish_idle()
         except Exception as e:
             logger.warning(f"[{self.name}] auto-continue failed: {e}")
             self._finish_failed_continuation(generation)
@@ -7954,6 +7964,7 @@ class AgentSession:
                 if interrupted:
                     self._log("status", "⏹️ stopped (server shutdown)")
                 await self._disconnect_backend(shutdown=True)
+            await self._await_log_futures()
         finally:
             self._stopping = False
         self._hibernated = False
@@ -8025,8 +8036,12 @@ class AgentSession:
                 await asyncio.sleep(PERSIST_RETRY_DELAY * failures)
 
     async def _drain_persist(self) -> None:
-        if self._persist_task and not self._persist_task.done():
-            await asyncio.gather(self._persist_task, return_exceptions=True)
+        if self._finishing_log is not None:
+            # The terminal callback schedules the idle snapshot.
+            await self._flush_turn_logs()
+        pending = [task for task in (self._persist_task, self._clock_write) if task and not task.done()]
+        if pending:
+            await asyncio.wait(pending)
 
     def _submit_db_write(self, operation, *args, **kwargs) -> None:
         """Run non-critical telemetry outside the event loop and surface failures."""
@@ -8049,6 +8064,69 @@ class AgentSession:
 
         future.add_done_callback(completed)
 
+    def _queue_journal_write(self, write: Callable[[], Awaitable]) -> asyncio.Task:
+        """Reserve a FIFO slot synchronously, before any producer can yield."""
+        previous = self._acp_log_tail
+
+        async def ordered():
+            if previous is not None and not previous.get_loop().is_closed():
+                # A failed row is recorded by its callback. Keep processing later
+                # rows, and never occupy a pool thread waiting for its predecessor.
+                await asyncio.wait((previous,))
+            return await write()
+
+        task = asyncio.create_task(ordered())
+        self._acp_log_tail = task
+        self._log_futures.add(task)
+        task.add_done_callback(self._log_futures.discard)
+        return task
+
+    def _after_journal(self, finish: Callable[[], None]) -> None:
+        """Publish only for the turn that queued this snapshot of the journal."""
+        tail = self._acp_log_tail
+        if tail is None:
+            finish()
+            return
+        generation, status = self._turn_gen, self.status
+        self._finishing_log = tail
+
+        def committed(done):
+            if self._finishing_log is done:
+                self._finishing_log = None
+            if self._turn_gen != generation or self.status != status or self._stopping:
+                return
+            if done.cancelled():
+                # Event-loop shutdown cancels every remaining task. Do not start
+                # a new persist task during teardown.
+                return
+            if done.exception() is not None:
+                self._interrupt_journal()
+                return
+            finish()
+
+        tail.add_done_callback(committed)
+
+    def _interrupt_journal(self) -> None:
+        # A failed or wedged writer cannot certify a successful turn. Release
+        # lifecycle waiters without advertising idle or launching continuations.
+        self._last_turn_ok = False
+        self.status = AgentStatus.INTERRUPTED
+        self._persist()
+        self._turns.publish_turn_finished()
+
+    async def _flush_turn_logs(self) -> None:
+        """Wait for the captured tail and its callbacks, never cancel a writer."""
+        tail = self._acp_log_tail
+        if tail is None:
+            return
+        generation = self._turn_gen
+        _, pending = await asyncio.wait((tail,), timeout=_LOG_FUTURES_DRAIN_BUDGET_S)
+        if not pending and not tail.cancelled():
+            tail.exception()  # Observe failures even for a backend-supplied tail.
+        if (pending or tail.cancelled()) and self._turn_gen == generation and self.status == AgentStatus.RUNNING:
+            logger.error("[%s] turn journal flush %s", self.name, "timed out" if pending else "cancelled")
+            self._interrupt_journal()
+
     def _log(
         self,
         type: str,
@@ -8060,8 +8138,9 @@ class AgentSession:
         tool_name: str | None = None,
         tool_is_error: bool | None = None,
         tool_raw_input=None,
+        terminal: bool = False,
     ) -> None:
-        # Fire-and-forget on dedicated DB pool — keeps event loop non-blocking for log-heavy turns (B22: no stale item_id)
+        # Capture event time and metadata at emission, before any executor work.
         args = (self.id, datetime.now(timezone.utc), type, content, event_id)
         lineage = {}
         invocation = getattr(self, "_skillcache_invocation_id", None)
@@ -8081,43 +8160,36 @@ class AgentSession:
                 **lineage,
                 **({"tool_raw_input":tool_raw_input} if tool_raw_input is not None else {}),
             )
-        if self.backend_type == "antigravity":
-            previous=self._acp_log_tail
-            async def ordered_write():
-                if previous is not None:
-                    try:
-                        await asyncio.shield(previous)
-                    except Exception:
-                        pass  # A failed record must not poison later journal writes.
-                return await asyncio.get_running_loop().run_in_executor(_db_executor(),operation)
-            future=asyncio.create_task(ordered_write())
-            self._acp_log_tail=future
-        else:
-            future = asyncio.get_event_loop().run_in_executor(_db_executor(), operation)
+        start = self._turn_log_start
+
+        async def write():
+            if terminal and self._log_write_failure_generation > start:
+                raise RuntimeError("incomplete turn journal")
+            loop = asyncio.get_running_loop()
+            try:
+                return await loop.run_in_executor(_db_executor(), operation)
+            except sqlite3.OperationalError as error:
+                if not _is_locked_database_error(error):
+                    raise
+                result = await loop.run_in_executor(_db_executor(), operation)
+                self._retried_log_writes += 1
+                return result
+
+        future = self._queue_journal_write(write)
         self._log_write_generation += 1
         generation = self._log_write_generation
-        self._log_futures.add(future)
 
         def completed(done) -> None:
             # Тот же способ, что у _submit_db_write выше: result() ОБЯЗАН быть забран.
             # Без него asyncio печатает своё «Future exception was never retrieved» —
             # без имени агента, без типа записи и без её содержимого (#167).
-            self._log_futures.discard(done)
-            if done.cancelled():
-                if self.backend_type == "antigravity":
-                    self._log_write_failure = "ACP journal write cancelled"
-                    self._failed_log_writes[generation] = (None, self._log_write_failure)
-                return
             try:
                 done.result()
-            except Exception as error:
+            except (asyncio.CancelledError, Exception) as error:
                 if generation >= self._log_write_failure_generation:
                     self._log_write_failure_generation = generation
                     self._log_write_failure = err_text(error)
-                self._failed_log_writes[generation] = (
-                    operation if _is_locked_database_error(error) else None,
-                    err_text(error),
-                )
+                self._failed_log_writes[generation] = err_text(error)
                 # logs висят на sessions(id) ON DELETE CASCADE: у записи для мёртвой
                 # сессии нет дома by design, восстанавливать нечего. Но потеря обязана
                 # быть ВИДНОЙ — иначе следующий FK-сбой по другой причине (битая

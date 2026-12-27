@@ -157,9 +157,7 @@ class HibernateManager:
                             s._log("error", f"zombie detected: {silence:.0f}s silence, auto-recovering")
                             if s._backend:
                                 await s._disconnect_backend()
-                            s.status = AgentStatus.IDLE
-                            s._persist()
-                            s._turns.publish_turn_finished()
+                            await s._finish_idle()
                             if s._pending_messages:
                                 s._spawn_bg(s._flush_pending())
                         elif capabilities.event_stream == "per_turn":
@@ -175,9 +173,7 @@ class HibernateManager:
                         elif s._backend is None:
                             logger.error(f"[{s.name}] heartbeat: zombie detected ({silence:.0f}s silence, backend=dead)")
                             s._log("error", f"zombie detected: {silence:.0f}s silence, auto-recovering")
-                            s.status = AgentStatus.IDLE
-                            s._persist()
-                            s._turns.publish_turn_finished()
+                            await s._finish_idle()
                             if s._pending_messages:
                                 s._spawn_bg(s._flush_pending())
                         else:
@@ -214,12 +210,7 @@ class HibernateManager:
                         logger.error(f"[{s.name}] heartbeat reconnect failed: {err_text(e)}")
                         s._log("error", f"heartbeat reconnect failed: {err_text(e)}")
                         s._backend = None
-                        s.status = AgentStatus.IDLE
-                        s._persist()
-                        # Every RUNNING→IDLE publishes: switch/merge park on that event
-                        # inside the session lock, and a missed publish holds the lock
-                        # until the process restarts.
-                        s._turns.publish_turn_finished()
+                        await s._finish_idle()
             except asyncio.CancelledError:
                 logger.info(f"[{s.name}] heartbeat cancelled")
                 return

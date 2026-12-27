@@ -919,11 +919,8 @@ async def _drain_pending_session_writes() -> None:
             pending.extend(fut for fut in list(log_futures) if not fut.done())
     if not pending:
         return
-    try:
-        async with asyncio.timeout(1.0):
-            await asyncio.gather(*pending, return_exceptions=True)
-    except (TimeoutError, Exception):
-        pass
+    # This observer must never cancel a session's in-flight journal commit.
+    await asyncio.wait(pending, timeout=1.0)
 
 
 async def sync_antigravity_limit_wakes(agents: list[dict] | None = None) -> int:

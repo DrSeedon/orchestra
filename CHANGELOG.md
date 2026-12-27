@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Session logs now preserve event order. Workflows can confirm the final reply even when storage is slow, and sessions report completion only after the turn is saved.
+
 - **Fixed** Workflows wait for workers to finish their own background jobs and confirm the final reply after a wakeup. Unrelated messages and jobs from other sessions still invalidate the result.
 - **Fixed** Antigravity ACP waits for fresh Orchestra tool schemas after a restart or reconnect. If registration fails, it retries before sending the prompt and preserves turns already in progress. Other ACP peers no longer wait for Antigravity’s schema files.
 - **Fixed** Large delivery queues and archived sessions could stall API requests during background checks. Topic updates now read only session metadata and use the pending-delivery index. Mailbox recovery skips archived recipients until they reopen.
