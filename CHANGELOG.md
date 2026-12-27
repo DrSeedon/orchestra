@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Claude sessions now report Orchestra MCP startup failures and retry a failed connection once without replaying the turn.
+
 - **Fixed** Direct file path scans in `scripts/secret_scan.py` now respect `--public`,
   `--secrets-only`, and repository public scope instead of ignoring flags and running
   only provider regexes. Paths are scanned with Layer 1/Layer 2 dictionary rules,

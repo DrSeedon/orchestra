@@ -12,6 +12,7 @@ import pytest
 from claude_agent_sdk import (
     AssistantMessage,
     ResultMessage,
+    SystemMessage,
     TextBlock,
     ToolUseBlock,
 )
@@ -29,6 +30,106 @@ from app.runtime_history import (
 
 def _backend():
     return ClaudeBackend(model="claude-sonnet-5-5[1m]", cwd="/tmp")
+
+
+@pytest.mark.parametrize("resume", [None, "session"])
+def test_init_reports_orchestra_failure_even_with_unchanged_session_id(resume):
+    backend = ClaudeBackend(
+        model="claude-sonnet-5-5[1m]", cwd="/tmp", resume_session_id=resume,
+        mcp_servers={"orchestra": {"command": "python"}},
+    )
+    events = backend._convert(SystemMessage(subtype="init", data={
+        "session_id": "session",
+        "mcp_servers": [{"name": "orchestra", "status": "failed", "error": "private detail"}],
+    }))
+    assert backend.session_id == "session"
+    assert [e.metadata.get("session_id") for e in events if "session_id" in e.metadata] == (
+        [] if resume else ["session"]
+    )
+    assert any(e.type == "status" and "orchestra" in e.content and "failed" in e.content
+               for e in events)
+    assert "private detail" not in repr(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [True, False])
+async def test_failed_orchestra_reconnects_once_without_blocking_stream(fails, caplog):
+    backend = _backend()
+    backend._mcp_servers = {"orchestra": {"command": "python"}}
+    release = asyncio.Event()
+
+    async def reconnect(name):
+        await release.wait()
+        if fails:
+            raise RuntimeError("private detail")
+
+    async def messages():
+        for _ in range(2):
+            yield SystemMessage(subtype="init", data={
+                "mcp_servers": [{"name": "orchestra", "status": "failed"}],
+            })
+        yield AssistantMessage(content=[TextBlock(text="still streaming")], model=backend.model)
+        release.set()
+        await asyncio.sleep(0)
+
+    client = SimpleNamespace(receive_messages=messages, reconnect_mcp_server=AsyncMock(side_effect=reconnect))
+    backend._client = client
+    async with asyncio.timeout(2):
+        events = [event async for event in backend.events()]
+    assert events[-1].content == "still streaming"
+    client.reconnect_mcp_server.assert_awaited_once_with("orchestra")
+    assert "private detail" not in caplog.text
+    assert ("reconnect failed" in caplog.text) == fails
+
+
+@pytest.mark.asyncio
+async def test_closing_claude_stream_cancels_pending_orchestra_reconnect():
+    backend = _backend()
+    backend._mcp_servers = {"orchestra": {"command": "python"}}
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def reconnect(name):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def messages():
+        yield SystemMessage(subtype="init", data={
+            "mcp_servers": [{"name": "orchestra", "status": "failed"}],
+        })
+
+    backend._client = SimpleNamespace(receive_messages=messages, reconnect_mcp_server=reconnect)
+    stream = backend.events()
+    async with asyncio.timeout(2):
+        await anext(stream)
+        await started.wait()
+        await stream.aclose()
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
+async def test_orchestra_reconnect_ignores_non_failures_and_unmanaged_servers():
+    backend = _backend()
+    backend._mcp_servers = {"orchestra": {"command": "python"}}
+
+    async def messages():
+        for servers in (None, {}, [None], [{"name": "external", "status": "failed"}],
+                        *([{"name": "orchestra", "status": s}]
+                          for s in ("connected", "pending", "needs-auth", "disabled", {}))):
+            yield SystemMessage(subtype="init", data={"mcp_servers": servers})
+        backend._mcp_servers = {}
+        yield SystemMessage(subtype="init", data={
+            "mcp_servers": [{"name": "orchestra", "status": "failed"}],
+        })
+
+    client = SimpleNamespace(receive_messages=messages, reconnect_mcp_server=AsyncMock())
+    backend._client = client
+    events = [event async for event in backend.events()]
+    assert len(events) == 2  # needs-auth and disabled are reported without a retry
+    client.reconnect_mcp_server.assert_not_called()
 
 
 def _history():

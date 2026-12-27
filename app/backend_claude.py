@@ -2110,11 +2110,34 @@ class ClaudeBackend:
         await self._client.query(message)
 
     async def events(self) -> AsyncIterator[AgentEvent]:
-        if not self._client:
+        client = self._client
+        if not client:
             return
-        async for msg in self._client.receive_messages():
-            for event in self._convert(msg):
-                yield event
+        # A persistent CLI can report the same failure on every turn. Retry once
+        # on this stream without blocking message delivery or replaying the turn.
+        retry = None
+        try:
+            async for msg in client.receive_messages():
+                for event in self._convert(msg):
+                    if (retry is None and event.type == "status"
+                            and event.metadata.get("orchestra_mcp_status") == "failed"):
+                        retry = asyncio.create_task(self._reconnect_orchestra_mcp(client))
+                    yield event
+        finally:
+            if retry is not None:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
+
+    async def _reconnect_orchestra_mcp(self, client: ClaudeSDKClient) -> None:
+        try:
+            async with asyncio.timeout(_CLAUDE_STARTUP_TIMEOUT):
+                await client.reconnect_mcp_server("orchestra")
+        except Exception as exc:
+            # SDK error messages may include private server configuration.
+            logger.warning("Claude orchestra MCP reconnect failed (%s): %s",
+                           self._mcp_config_key, type(exc).__name__)
+        else:
+            logger.info("Claude orchestra MCP reconnect acknowledged (%s)", self._mcp_config_key)
 
     async def interrupt(self) -> bool:
         """Interrupt the active turn, returning whether the CLI acknowledged it.
@@ -2748,13 +2771,28 @@ class ClaudeBackend:
         if (isinstance(msg, SystemMessage)
                 and not isinstance(msg, (TaskStartedMessage, TaskProgressMessage, TaskNotificationMessage))
                 and getattr(msg, "subtype", "") == "init"):
-            init_session_id = (getattr(msg, "data", None) or {}).get("session_id")
+            data = msg.data if isinstance(msg.data, dict) else {}
+            init_session_id = data.get("session_id")
             if init_session_id and init_session_id != self._session_id:
                 self._session_id = init_session_id
                 events.append(AgentEvent(
                     "status", f"claude session={init_session_id}",
                     metadata={"session_id": init_session_id},
                 ))
+            servers = data.get("mcp_servers")
+            if ("orchestra" in self._mcp_servers and not self._validation_profile
+                    and isinstance(servers, list)):
+                for server in servers:
+                    if not isinstance(server, dict) or server.get("name") != "orchestra":
+                        continue
+                    status = server.get("status")
+                    if status in ("failed", "needs-auth", "disabled"):
+                        logger.warning("Claude orchestra MCP %s (%s)", status, self._mcp_config_key)
+                        events.append(AgentEvent(
+                            "status", f"Claude orchestra MCP {status}",
+                            metadata={"orchestra_mcp_status": status},
+                        ))
+                    break
 
         if (isinstance(msg, SystemMessage)
                 and not isinstance(msg, (TaskStartedMessage, TaskProgressMessage, TaskNotificationMessage))
