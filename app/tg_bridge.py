@@ -34,7 +34,9 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.types import LinkPreviewOptions
 from telegramify_markdown import convert as md_convert
 
+from app.async_fds import uses_libuv
 from app.errtext import err_text
+from app.http_connector import UvloopConnector, client_session
 from app.events import MessageProvenance
 from app.status_policy import is_internal_telemetry_status
 from app.tasks import spawn_supervised
@@ -6264,7 +6266,7 @@ async def start_bridge(manager):
         import aiohttp as _aio
         for _attempt in range(10):
             try:
-                async with _aio.ClientSession() as _s:
+                async with client_session() as _s:
                     async with _s.get(local_api, timeout=_aio.ClientTimeout(total=2)):
                         pass
                 break
@@ -6289,6 +6291,8 @@ async def start_bridge(manager):
     else:
         bot = Bot(token=token, default=DefaultBotProperties(parse_mode=None))
 
+    if uses_libuv():
+        bot.session._connector_type = UvloopConnector
     _tasks.append(asyncio.create_task(_safe_polling()))
     _tasks.append(asyncio.create_task(_deferred_startup()))
     _tasks.append(asyncio.create_task(_live_limits_loop()))
@@ -6323,7 +6327,7 @@ async def _bot_api_health_loop(local_api: str):
     while True:
         await asyncio.sleep(120)
         try:
-            async with _aio.ClientSession() as s:
+            async with client_session() as s:
                 async with s.get(local_api, timeout=_aio.ClientTimeout(total=5)) as r:
                     if r.status < 500:
                         if fails >= alert_threshold:

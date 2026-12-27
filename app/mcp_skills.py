@@ -65,8 +65,8 @@ def _open_directory(parts: tuple[str, ...], parent_fd: int | None = None) -> Ite
     try:
         for part in parts:
             child = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
+            previous, fd = fd, child
+            os.close(previous)
         yield fd
     finally:
         os.close(fd)

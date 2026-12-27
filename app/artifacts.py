@@ -189,9 +189,9 @@ def _authorized_source(source_path: str, allowed_roots: tuple[str, ...]) -> tupl
                         os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
                         dir_fd=parent_fd,
                     )
-                    if parent_fd != root_fd:
-                        os.close(parent_fd)
-                    parent_fd = child_fd
+                    previous, parent_fd = parent_fd, child_fd
+                    if previous != root_fd:
+                        os.close(previous)
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(relative.parts[-1], flags, dir_fd=parent_fd)
             finally:

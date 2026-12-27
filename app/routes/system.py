@@ -4134,8 +4134,8 @@ def _open_private_path(path: Path) -> int:
                     pass
                 _sync_fd(fd)
                 child_fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child_fd
+            previous, fd = fd, child_fd
+            os.close(previous)
         os.fchmod(fd, 0o700)
         return fd
     except BaseException:

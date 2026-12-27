@@ -3093,8 +3093,15 @@ class AcpMux:
         self.path = home / SOCKET_NAME
         self.server = None
         self.connections = {}
+        self._lifecycle = asyncio.Lock()
 
     async def start(self):
+        async with self._lifecycle:
+            if self.server is not None:
+                raise AcpError("ACP mux listener already active")
+            await self._start()
+
+    async def _start(self):
         self.policy.validate_home(self.home)
         _directory(self.home)
         # Python 3.12 does not unlink Unix server sockets on close. Binding a
@@ -3164,6 +3171,10 @@ class AcpMux:
         return True
 
     async def close(self):
+        async with self._lifecycle:
+            await self._close()
+
+    async def _close(self):
         if self.server is None:
             return
         self.begin_drain()

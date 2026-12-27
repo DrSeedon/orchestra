@@ -1569,9 +1569,10 @@ class CodexBackend(JsonRpcStdioTransport):
                     # since the spawn, and keeping ours open would stop it from ever seeing EOF.
                     # Closing them AFTER wiring also means a failed wiring leaves them in hand,
                     # so the CLI dies on EOF instead of hanging on a pipe nobody reads.
-                    os.close(child_stdin)
-                    os.close(child_stdout)
-                    child_stdin = child_stdout = None
+                    fd, child_stdin = child_stdin, None
+                    os.close(fd)
+                    fd, child_stdout = child_stdout, None
+                    os.close(fd)
             self._reader_task = asyncio.create_task(self._read_stdout())
             self._stderr_task = asyncio.create_task(self._drain_stderr())
             metadata_only_resume = self._history_import is None and bool(self._thread_id)

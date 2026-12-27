@@ -105,8 +105,8 @@ def workspace_directory(path: Path, *, create: bool = False, mode: int = 0o777, 
             final = index == len(parts) - 1
             child = _open_directory(fd, name, mount=_mount_id(fd) if final else None,
                                     create=create, mode=mode, repair=final and repair)
-            os.close(fd)
-            fd = child
+            previous, fd = fd, child
+            os.close(previous)
         yield fd
     finally:
         os.close(fd)
@@ -124,8 +124,8 @@ def workspace_subdirectory(root: int, relative: Path, *, create: bool = False,
         for name in relative.parts:
             child = _open_directory(fd, name, mount=mount, create=create, mode=mode,
                                     repair=repair, preserve_mode=preserve_mode)
-            os.close(fd)
-            fd = child
+            previous, fd = fd, child
+            os.close(previous)
         yield fd
     finally:
         os.close(fd)

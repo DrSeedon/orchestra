@@ -362,8 +362,8 @@ def _helper_main(args: argparse.Namespace) -> int:
         selector.register(args.progress_fd, selectors.EVENT_READ, "progress")
         if ready_fd is not None:
             os.write(ready_fd, b"READY\n")
-            os.close(ready_fd)
-            ready_fd = None
+            fd, ready_fd = ready_fd, None
+            os.close(fd)
         while True:
             timeout = None
             if cleanup_deadline is not None:

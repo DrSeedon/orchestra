@@ -6468,3 +6468,79 @@ class TestSubOrchestratorNoTgTopics:
         assert tb.bot.create_forum_topic.await_args.kwargs["name"] == "new-root-orch"
         assert saved
         assert all(name not in {"orchestra-cto", "producer-yama", "producer-fresh", "bench-master"} for name, _ in started_streams)
+
+
+def test_cancelled_probe_cannot_close_reused_lock_fd(tmp_path, monkeypatch):
+    """Cancel during uvloop's socket handoff, before connection_made returns."""
+    import fcntl
+    import os
+    import socket
+    import uvloop
+    from app import tg_bridge
+
+    async def probe(listener):
+        loop = asyncio.get_running_loop()
+        connect = loop.create_connection
+        sockets = []
+
+        async def interrupt(*args, **kwargs):
+            sockets.append(kwargs["sock"])
+            loop.call_soon(asyncio.current_task().cancel)
+            return await connect(*args, **kwargs)
+
+        intervals = []
+
+        async def skip_interval(delay):
+            intervals.append(delay)
+            assert intervals == [120]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "create_connection", interrupt)
+            patch.setattr(tg_bridge, "asyncio", SimpleNamespace(sleep=skip_interval))
+            url = "http://%s:%d/" % listener.getsockname()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(tg_bridge._bot_api_health_loop(url))
+
+        sock, = sockets
+        with (tmp_path / "lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # Simulate finalization after another thread opened the lock.
+            stale = sock.fileno()
+            sock.close()
+            assert stale == -1
+            assert os.path.samestat(os.fstat(lock.fileno()), (tmp_path / "lock").stat())
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        uvloop.run(probe(listener))
+
+
+def test_uvloop_client_accepts_response_and_reports_connect_failure():
+    import aiohttp
+    import socket
+    import uvloop
+    from app.http_connector import client_session
+
+    async def serve(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def probe():
+        async with client_session(timeout=aiohttp.ClientTimeout(total=2)) as client:
+            async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+                url = "http://%s:%d/" % server.sockets[0].getsockname()
+                async with client.get(url) as response:
+                    assert response.status == 204
+            with socket.socket() as offline:
+                offline.bind(("127.0.0.1", 0))
+                with pytest.raises(aiohttp.ClientConnectorError):
+                    await client.get("http://%s:%d/" % offline.getsockname())
+
+    uvloop.run(probe())

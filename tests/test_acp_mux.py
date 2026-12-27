@@ -504,3 +504,21 @@ def test_cache_history_failure_keeps_owner_timing_and_terminal(home, monkeypatch
     second = estimation_connection(home, owner, "native").account({})
     assert first["accuracy"] == second["accuracy"] == "estimated"
     assert not first["warm_cache"] and second["warm_cache"]
+
+
+@pytest.mark.asyncio
+async def test_mux_concurrent_shutdown_releases_listener_lock_once(home, monkeypatch):
+    mux = acp_mux.AcpMux(home)
+    await mux.start()
+    wait_closed = mux.server.wait_closed
+
+    async def delayed_close():
+        await asyncio.sleep(0)
+        await wait_closed()
+
+    monkeypatch.setattr(mux.server, "wait_closed", delayed_close)
+    await asyncio.gather(mux.close(), mux.close())
+    assert not mux.path.exists()
+    replacement = acp_mux.AcpMux(home)
+    await replacement.start()
+    await replacement.close()

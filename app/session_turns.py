@@ -2035,8 +2035,9 @@ async def _push_kesha_inbox_if_subscribed(
     )
     try:
         import aiohttp
+        from app.http_connector import client_session
         timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as client:
+        async with client_session(timeout=timeout) as client:
             async with client.post(
                 inbox_url,
                 json={"sender": session_name, "message": body_msg},

@@ -438,3 +438,47 @@ async def test_269_restart_header_is_on_the_refusal_itself():
 
 
 # ------------------------------------- T9: new tools and prompt land on the NEXT turn
+
+
+def test_uvloop_owns_pipe_descriptors_during_teardown():
+    import uvloop
+    from app.backend_jsonrpc import JsonRpcStdioTransport
+
+    async def probe():
+        backend = JsonRpcStdioTransport()
+        child_in, child_out, write_fd, read_fd = backend.new_child_pipes()
+        try:
+            await backend.attach_owned_pipes(write_fd, read_fd, limit=1024)
+            os.write(child_out, b"reply")
+            assert await asyncio.wait_for(backend._out.readexactly(5), 1) == b"reply"
+            backend._in.write(b"request")
+            await backend._in.drain()
+            await asyncio.sleep(0)
+            os.set_blocking(child_in, False)
+            assert os.read(child_in, 7) == b"request"
+            pipes = [transport.get_extra_info("pipe") for transport in
+                     (backend._owned_read_transport, backend._owned_writer.transport)]
+            await backend.teardown_owned_pipes()
+            await asyncio.sleep(0)
+            # libuv closes the integer itself. A subsequent FileIO.close must
+            # never close a descriptor another thread could already have opened.
+            assert all(pipe.closed and not pipe.closefd for pipe in pipes)
+        finally:
+            os.close(child_in)
+            os.close(child_out)
+
+    uvloop.run(probe())
+
+
+@pytest.mark.asyncio
+async def test_inherited_pipe_transport_cannot_claim_old_numbers_again():
+    from app.backend_claude import InheritedFdTransport
+    from claude_agent_sdk import CLIConnectionError
+
+    read_fd, write_fd = os.pipe()
+    transport = InheritedFdTransport(write_fd, read_fd)
+    await transport.connect()
+    await transport.close()
+    await asyncio.sleep(0)
+    with pytest.raises(CLIConnectionError):
+        await transport.connect()

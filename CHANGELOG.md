@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Cancelled connections and overlapping cleanup could close reused file descriptors, interrupting task creation and other concurrent operations.
+
 - **Fixed** Claude sessions now report Orchestra MCP startup failures and retry a failed connection once without replaying the turn.
 
 - **Fixed** Direct file path scans in `scripts/secret_scan.py` now respect `--public`,

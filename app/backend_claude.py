@@ -45,6 +45,7 @@ try:
 except ImportError:  # Older SDKs do not expose rate-limit events.
     RateLimitEvent = None
 
+from app.async_fds import open_owned_pipes
 from app.errtext import err_text
 from app.events import AgentEvent
 from app.runtime_history import (
@@ -142,6 +143,7 @@ class InheritedFdTransport(Transport):
     def __init__(self, fd_in: int, fd_out: int) -> None:
         self._fd_in = fd_in
         self._fd_out = fd_out
+        self._read_transport = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._ready = False
@@ -149,16 +151,13 @@ class InheritedFdTransport(Transport):
     async def connect(self) -> None:
         if self._ready:
             return
-        loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader(limit=self._LIMIT)
-        await loop.connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(self._fd_out, "rb", 0)
+        if self._fd_in is None:
+            raise CLIConnectionError("Inherited pipe descriptors have already been consumed")
+        fd_in, fd_out = self._fd_in, self._fd_out
+        self._fd_in = self._fd_out = None
+        self._reader, self._writer, self._read_transport = await open_owned_pipes(
+            fd_in, fd_out, self._LIMIT
         )
-        transport, protocol = await loop.connect_write_pipe(
-            asyncio.streams.FlowControlMixin, os.fdopen(self._fd_in, "wb", 0)
-        )
-        self._reader = reader
-        self._writer = asyncio.StreamWriter(transport, protocol, reader, loop)
         self._ready = True
 
     async def write(self, data: str) -> None:
@@ -187,6 +186,9 @@ class InheritedFdTransport(Transport):
         if self._writer is not None:
             self._writer.close()
             self._writer = None
+        if self._read_transport is not None:
+            self._read_transport.close()
+            self._read_transport = None
         self._reader = None
 
     def is_ready(self) -> bool:

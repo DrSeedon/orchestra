@@ -253,14 +253,14 @@ def _directory(*, create: bool = False):
             if component == "..":
                 raise ValueError("invalid shadow store path")
             child = os.open(component, _DIR_FLAGS, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
+            previous, descriptor = descriptor, child
+            os.close(previous)
         if create:
             with suppress(FileExistsError):
                 os.mkdir("compact_shadow", 0o700, dir_fd=descriptor)
         child = os.open("compact_shadow", _DIR_FLAGS, dir_fd=descriptor)
-        os.close(descriptor)
-        descriptor = child
+        previous, descriptor = descriptor, child
+        os.close(previous)
         if not _private(os.fstat(descriptor), 0o700):
             raise ValueError("unsafe shadow store directory")
         yield descriptor

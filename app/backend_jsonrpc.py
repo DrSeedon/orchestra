@@ -17,6 +17,8 @@ import json
 import os
 from typing import Any, Optional
 
+from app.async_fds import open_owned_pipes
+
 
 class JsonRpcStdioTransport:
     #: имя рантайма в тексте ошибок — единственное, чем отличались тела методов
@@ -107,25 +109,9 @@ class JsonRpcStdioTransport:
         number straight to its next internal descriptor, and the transport reads a
         different file (measured in #237 — `fd 13` came back as `/dev/null`).
         """
-        loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader(limit=limit)
-        read_file = os.fdopen(fd_out, "rb", 0)
-        read_transport = None
-        try:
-            read_transport, _read_protocol = await loop.connect_read_pipe(
-                lambda: asyncio.StreamReaderProtocol(reader), read_file
-            )
-            write_transport, protocol = await loop.connect_write_pipe(
-                asyncio.streams.FlowControlMixin, os.fdopen(fd_in, "wb", 0)
-            )
-        except BaseException:
-            # Close through whoever owns it now, not by descriptor number.
-            with contextlib.suppress(Exception):
-                read_transport.close() if read_transport is not None else read_file.close()
-            raise
-        self._owned_reader = reader
-        self._owned_writer = asyncio.StreamWriter(write_transport, protocol, reader, loop)
-        self._owned_read_transport = read_transport
+        self._owned_reader, self._owned_writer, self._owned_read_transport = await open_owned_pipes(
+            fd_in, fd_out, limit
+        )
 
     async def teardown_owned_pipes(self) -> None:
         """Close both ends of this generation's transport.
