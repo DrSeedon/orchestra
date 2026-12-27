@@ -2092,15 +2092,15 @@ function _initPollingVisibility() {
     const resume = () => {
         if (!_pollCanRun() || resuming) return;
         resuming = true;
-        queueMicrotask(() => { resuming = false; });
+        Promise.resolve().then(() => { resuming = false; });
         _pollFailures.clear();
         // A pre-sleep fetch can still own the poller until its timeout fires.
-        if (refreshInProgress && currentScope) void refreshSessions({force: true});
-        if (_chatLoading && $('#chat')?.dataset.offlineSnapshot === '1' && selectedAgent && currentScope) {
+        if (currentScope && refreshInProgress) void refreshSessions({force: true});
+        if (selectedAgent && currentScope && _chatLoading && $('#chat')?.dataset.offlineSnapshot === '1') {
             void _showChatFor(selectedAgent, currentScope, {preserveExisting: true});
         }
         _pollWakeAll();
-        if (!_modelsLoaded) void loadModels();
+        if (typeof _modelsLoaded !== 'undefined' && !_modelsLoaded) void loadModels();
         if (typeof _usageError !== 'undefined' && _usageError) void fetchUsage();
     };
     document.addEventListener('visibilitychange', () => {
@@ -2146,7 +2146,7 @@ let _chatLoading = false;
 // SSE reconnects on error — server may restart mid-session, don't lose the log stream
 let _sseErrorCount = 0;
 
-function _closeEventSource() {
+function _closeEventSource({reconnect = false} = {}) {
     clearTimeout(_notifyArmTimer);
     _notifyLiveArmed = false;
     clearTimeout(_chatReconnectTimer);
@@ -2155,15 +2155,15 @@ function _closeEventSource() {
         eventSource.close();
         eventSource = null;
     }
-    _sseErrorCount = 0;
+    if (!reconnect) _sseErrorCount = 0;
+    return _sseErrorCount;
 }
 
 function connectSSE(fromHistoryLoad) {
     if (_chatLoading && !fromHistoryLoad) return;
-    const reconnectErrors = fromHistoryLoad ? 0 : _sseErrorCount;
-    _closeEventSource();
-    if (!selectedAgent || !currentScope || !_chatSnapshotReady) return;
-    _sseErrorCount = reconnectErrors;
+    const ready = selectedAgent && currentScope && _chatSnapshotReady;
+    const reconnectErrors = _closeEventSource({reconnect: ready && !fromHistoryLoad});
+    if (!ready) return;
     const targetAgent = selectedAgent;
     const targetScope = currentScope;
     const targetGeneration = _chatLoadGeneration;

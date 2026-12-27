@@ -34,6 +34,15 @@ window.Connection = (() => {
     let heartbeatSequence = 0;
     let lastSettledHeartbeat = 0;
 
+    // Keep heartbeat transport diagnostics without letting a build probe
+    // hold the chat offline or keep a resolved stream warning alive.
+    function firstFailure() {
+        for (const [path, entry] of state.failures) {
+            if (!entry.probe) return path;
+        }
+        return '';
+    }
+
     function _clearDegradedHealTimer() {
         if (degradedHealTimer) {
             clearTimeout(degradedHealTimer);
@@ -45,7 +54,7 @@ window.Connection = (() => {
         degradedHealTimer = null;
         if (recovering || restartPending || state.phase === 'restarting' || state.phase === 'offline') return;
         if (state.phase !== 'degraded' || state.reason === 'restart_failed') return;
-        if (!state.failures.size && !state.stale.size) {
+        if (!firstFailure() && !state.stale.size) {
             set('online', {reason: '', path: '', message: ''});
             return;
         }
@@ -110,7 +119,7 @@ window.Connection = (() => {
                     if (!entry || entry.at < healStartedAt) state.failures.delete(key);
                 }
             }
-            if (!state.failures.size && !state.stale.size) {
+            if (!firstFailure() && !state.stale.size) {
                 set('online', {reason: '', path: '', message: ''});
             }
         });
@@ -118,7 +127,7 @@ window.Connection = (() => {
 
     function _scheduleDegradedSelfHeal() {
         if (recovering || restartPending || state.phase !== 'degraded' || state.reason === 'restart_failed') return;
-        if (!state.failures.size && !state.stale.size) return;
+        if (!firstFailure() && !state.stale.size) return;
         const elapsed = Date.now() - lastDegradedHealAt;
         if (elapsed >= DEGRADED_HEAL_COOLDOWN_MS) {
             _runDegradedSelfHeal();
@@ -451,7 +460,7 @@ window.Connection = (() => {
             transientBannerTimer = setTimeout(() => {
                 const pending = pendingTransient;
                 clearPendingTransient();
-                if (!pending || !state.failures.size) return;
+                if (!pending || !firstFailure()) return;
                 if (pending.hardDown) {
                     wasDown = true;
                     consecutiveFailures += 1;
@@ -470,16 +479,16 @@ window.Connection = (() => {
         state.failures.delete(p);
         // A late response from another panel cannot confirm the failed
         // stream or snapshot. Its own successful read cancels the warning.
-        if (pendingTransient && !state.failures.size) clearPendingTransient();
+        if (pendingTransient && !firstFailure()) clearPendingTransient();
         if (state.phase === 'degraded' && state.reason !== 'restart_failed') {
-            if (!state.failures.size && !state.stale.size) {
+            if (!firstFailure() && !state.stale.size) {
                 set('online', {reason: '', path: '', message: ''});
             } else {
                 _scheduleDegradedSelfHeal();
             }
         }
         if (wasDown && state.phase === 'offline' && !restartPending
-            && !state.failures.size && !state.stale.size && p.startsWith('/api/sessions')) {
+            && !firstFailure() && !state.stale.size && p.startsWith('/api/sessions')) {
             wasDown = false;
             reconnecting = false;
             set('online', {reason: '', path: '', message: ''});
@@ -635,7 +644,7 @@ window.Connection = (() => {
             state.failures.delete('recovery/stats');
         }
         if (state.phase === 'degraded' && state.reason !== 'restart_failed'
-            && !state.failures.size && !state.stale.size) {
+            && !firstFailure() && !state.stale.size) {
             set('online', {reason: '', path: '', message: ''});
         } else render();
     }
@@ -653,10 +662,20 @@ window.Connection = (() => {
             try { window._retryOfflineQueues?.(); } catch {}
             const restartBtn = document.getElementById('restart-btn');
             if (restartBtn) { restartBtn.disabled = false; restartBtn.textContent = '⟳'; }
-            // Secondary panels have independent freshness indicators. A slow
-            // provider must not hold the chat in recovery.
-            for (const refresh of [() => loadModels(), () => fetchUsage(), () => window.QuotaPanel?.fetch?.()]) {
-                void Promise.resolve().then(refresh).catch(error => console.warn('Panel refresh:', error));
+            // Panels handle transport failures locally. Include unexpected
+            // errors already known when primary recovery finishes, without
+            // waiting on slow providers or letting late results change phase.
+            const panelErrors = new Map();
+            for (const [name, refresh] of [
+                ['models', () => loadModels()],
+                ['usage', () => fetchUsage()],
+                ['quota', () => window.QuotaPanel?.fetch?.()],
+            ]) {
+                state.failures.delete(`recovery/${name}`);
+                void Promise.resolve().then(refresh).catch(error => {
+                    console.warn('Panel refresh:', error);
+                    panelErrors.set(name, error);
+                });
             }
             // Defer invocation as well as awaiting: one synchronous renderer error
             // must not prevent the other surfaces from recovering.
@@ -679,19 +698,22 @@ window.Connection = (() => {
                 refreshes.map(([, refresh]) => Promise.resolve().then(refresh)),
             );
             const errors = [];
+            function recordError(name, error) {
+                state.failures.set(`recovery/${name}`, {error, at: Date.now()});
+                errors.push(`${name}: ${String(error)}`);
+            }
             results.forEach((result, index) => {
-                const key = `recovery/${refreshes[index][0]}`;
-                if (result.status === 'rejected') {
-                    state.failures.set(key, {error: result.reason, at: Date.now()});
-                    errors.push(`${refreshes[index][0]}: ${String(result.reason)}`);
-                } else state.failures.delete(key);
+                const name = refreshes[index][0];
+                if (result.status === 'rejected') recordError(name, result.reason);
+                else state.failures.delete(`recovery/${name}`);
             });
+            for (const [name, error] of panelErrors) recordError(name, error);
             wasDown = false;
-            if (state.failures.size || state.stale.size) {
+            if (firstFailure() || state.stale.size) {
                 lastDegradedHealAt = Date.now();
                 set('degraded', {
                     reason: 'partial_recovery',
-                    path: state.failures.keys().next().value || '',
+                    path: firstFailure(),
                     message: errors.length ? T('Failed to update: {errors}', {errors: errors.join('; ')}) : '',
                 });
                 scheduleSelfHeal = true;
@@ -765,6 +787,9 @@ window.Connection = (() => {
             if (sequence < lastSettledHeartbeat) return;
             lastSettledHeartbeat = sequence;
             _pollNoteFailure('heartbeat', error);
+            if (error.name === 'TypeError') {
+                state.failures.set('/api/models', {error, at: Date.now(), probe: true});
+            }
         }
     }
 

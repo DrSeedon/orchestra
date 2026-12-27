@@ -2564,13 +2564,19 @@ async def _get_usage_data(
 ) -> dict:
     now = time.time()
 
-    disabled = await asyncio.to_thread(list_disabled_providers)
-    claude_disabled = "claude" in disabled
-    codex_disabled = "codex" in disabled
-    grok_disabled = "grok" in disabled
-    if not cache_only and not required_provider and "harness" not in disabled:
+    # Read one consistent set of flags for a cache-only response. Live probes
+    # recheck admission individually since earlier probes can take seconds.
+    disabled = await asyncio.to_thread(list_disabled_providers) if cache_only else None
+
+    async def blocked(provider: str) -> bool:
+        if disabled is not None:
+            return provider in disabled
+        return await asyncio.to_thread(is_provider_disabled, provider)
+
+    if not cache_only and not required_provider and not await blocked("harness"):
         await _maybe_refresh_openrouter_reconciliation()
 
+    claude_disabled = await blocked("claude")
     anthropic_data = None
     anthropic_fetched = False
     skip_anthropic_refresh = bool(required_provider) and required_provider != "anthropic"
@@ -2621,6 +2627,7 @@ async def _get_usage_data(
             _usage_cache["ts"] = now
             _save_usage_cache()
 
+    codex_disabled = await blocked("codex")
     codex_fetched = False
     skip_codex_refresh = bool(required_provider) and required_provider not in {
         "codex", "codex_spark",
@@ -2658,6 +2665,7 @@ async def _get_usage_data(
     if not codex_disabled and required_provider in {"codex", "codex_spark"} and not codex_fetched:
         raise RuntimeError("fresh Codex usage is unavailable")
 
+    grok_disabled = await blocked("grok")
     grok_data = None
     grok_fetched = False
     skip_grok_refresh = bool(required_provider) and required_provider != "grok"
@@ -2721,8 +2729,7 @@ async def _get_usage_data(
         anthropic_data = _latest_claude_data(anthropic_data)
     if anthropic_data is not None and not cache_only:
         _usage_cache["data"] = anthropic_data
-    agy_disabled = ("antigravity" in disabled if cache_only
-                    else await asyncio.to_thread(is_provider_disabled, "antigravity"))
+    agy_disabled = await blocked("antigravity")
     agy = None if agy_disabled else _antigravity_usage_cache.get("data")
     agy_5h = None if agy_disabled else _antigravity_usage_cache.get("five_hour")
     from app.backend_antigravity import QUOTA_KEYS
@@ -2750,9 +2757,12 @@ async def _get_usage_data(
 
     def read_local_usage():
         cooldown = None if agy_disabled else get_antigravity_cooldown()
+        skip_harness = required_provider or (
+            "harness" in disabled if disabled is not None else is_provider_disabled("harness")
+        )
         fields = {
-            "openrouter": None if required_provider or is_provider_disabled("harness") else _get_openrouter_usage(),
-            "disabled_providers": list_disabled_providers(),
+            "openrouter": None if skip_harness else _get_openrouter_usage(),
+            "disabled_providers": disabled if disabled is not None else list_disabled_providers(),
             "quota_headroom": None if claude_disabled else _quota_headroom(anthropic_data),
             "orchestra": None,
             "voice_cost_usd": None,
@@ -2841,6 +2851,7 @@ def _quota_headroom(anthropic: dict | None) -> dict | None:
 
 _dashboard_refresh: asyncio.Task | None = None
 _dashboard_refresh_started = 0.0
+_dashboard_refresh_enabled: frozenset[str] = frozenset()
 
 
 async def _refresh_dashboard_usage() -> None:
@@ -2853,14 +2864,29 @@ async def _refresh_dashboard_usage() -> None:
         logger.exception("Dashboard provider refresh failed")
 
 
-def _schedule_dashboard_usage() -> None:
-    global _dashboard_refresh, _dashboard_refresh_started
+async def _schedule_dashboard_usage() -> None:
+    global _dashboard_refresh, _dashboard_refresh_started, _dashboard_refresh_enabled
+    caches = {"claude": _usage_cache, "codex": _codex_usage_cache, "grok": _grok_usage_cache}
+    disabled = await asyncio.to_thread(list_disabled_providers)
+    enabled = frozenset(caches).difference(disabled)
     loop = asyncio.get_running_loop()
+    newly_enabled = enabled
     if _dashboard_refresh is not None and _dashboard_refresh.get_loop() is loop:
-        if not _dashboard_refresh.done() or loop.time() - _dashboard_refresh_started < 10:
+        newly_enabled = enabled - _dashboard_refresh_enabled
+        # Remember a disable even during a flight that may skip that provider.
+        _dashboard_refresh_enabled &= enabled
+        if not _dashboard_refresh.done():
             return
+        if not newly_enabled and loop.time() - _dashboard_refresh_started < 10:
+            return
+    _dashboard_refresh_enabled = enabled
     _dashboard_refresh_started = loop.time()
     _dashboard_refresh = loop.create_task(_refresh_dashboard_usage())
+    # A timestamped observation, even an expired one, is immediately usable.
+    # Give a cold start or re-enabled provider a bounded chance to populate
+    # its first snapshot. A timeout must not cancel the shared refresh.
+    if newly_enabled and all(not caches[name].get("ts") for name in newly_enabled):
+        await asyncio.wait({_dashboard_refresh}, timeout=0.25)
 
 
 @router.get("/api/usage")
@@ -2872,7 +2898,7 @@ async def get_usage(force_refresh: bool = False, request: Request = None, respon
         return None
     header = request is not None and request.headers.get("X-Usage-Projection") == "header"
     if request is not None and not force_refresh:
-        _schedule_dashboard_usage()
+        await _schedule_dashboard_usage()
         data = await _get_usage_data(projection="header" if header else "full", cache_only=True)
     else:
         await _refresh_antigravity_usage(force_refresh=force_refresh)
@@ -2884,6 +2910,9 @@ def _usage_response(data, sessions):
     from app.harness.gemini_web import pool_usage
     from app.quota_gate import quota_policy
 
+    pool = pool_usage(sessions)
+    if is_provider_disabled("antigravity"):
+        return {**data, "gemini_web": pool, "antigravity_gate": {}}
     observation = _quota_observation_from_cache()
     agy_status = {
         key: {"state": decision.state, "headroom_pp": _antigravity_headroom(decision)}
@@ -2892,9 +2921,8 @@ def _usage_response(data, sessions):
             now=time.time(), policy=quota_policy(),
             activity_by_provider=observation.get("activity_by_provider"),
         )
-    } if not is_provider_disabled("antigravity") else {}
-    return {**data, "gemini_web": pool_usage(sessions),
-            "antigravity_gate": agy_status}
+    }
+    return {**data, "gemini_web": pool, "antigravity_gate": agy_status}
 
 
 @router.post("/api/usage/antigravity/refresh")
