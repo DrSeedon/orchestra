@@ -35,7 +35,6 @@ from pydantic import AnyUrl
 # Единственный владелец правила «ошибка обязана назвать себя». Модуль на голой
 # stdlib — этот процесс запускается как СКРИПТ (runtime_env: python mcp_stdio.py)
 # и ничего больше из app/ не тянет.
-from app import bg_progress, mcp_skills
 from app.cross_repo import cross_repo_note as _cross_repo_note
 from app.errtext import err_text
 from app.harness_guards import LOOP_DETECT_ENABLED, LOOP_WARN_STREAK, LoopDetector, fingerprint, mcp_guard_hint
@@ -406,6 +405,8 @@ class OrchestraMCP(FastMCP):
                     await _require_active_acp_turn(timeout=1.5)
                 except Exception:
                     return resources
+            from app import mcp_skills
+
             resources.extend(
                 Resource(uri=AnyUrl(f"skill://{skill['name']}"), name=skill["name"],
                          description=skill["description"], mimeType="text/markdown")
@@ -720,10 +721,23 @@ async def _require_active_acp_turn(*, timeout: float = 5) -> None:
 @mcp.tool()
 async def skill_search(query: str = "") -> list[dict[str, str]]:
     """Find skills by name or description."""
+    from app import mcp_skills
+
     return mcp_skills.search(SCOPE, query)
 
 
-def _get_skill(name: str) -> mcp_skills.Skill:
+def __getattr__(name: str):
+    # Preserve the module attribute used by embedded skill consumers.
+    if name == "mcp_skills":
+        from app import mcp_skills
+
+        return mcp_skills
+    raise AttributeError(name)
+
+
+def _get_skill(name: str) -> "mcp_skills.Skill":
+    from app import mcp_skills
+
     try:
         return mcp_skills.get(SCOPE, name)
     except ValueError as exc:
@@ -736,6 +750,8 @@ def _get_skill(name: str) -> mcp_skills.Skill:
 async def skill_get(name: str) -> dict:
     """Read a skill and list its reference and script paths."""
     skill = _get_skill(name)
+    from app import mcp_skills
+
     mcp_skills.record_usage(skill.name, worker=WORKER_NAME, role=ROLE, session_id=SESSION_ID, scope=SCOPE)
     return {**skill.summary(), "text": skill.text, "files": skill.files()}
 
@@ -753,6 +769,8 @@ async def skill_papercut(
     Use for outdated paths, broken flags, or missing gotchas inside a skill — never wakes
     Orchestra-orchestrator (use report_bug for Orchestra platform defects instead).
     """
+    from app import mcp_skills
+
     try:
         entry = mcp_skills.record_papercut(
             skill,
@@ -4512,6 +4530,8 @@ async def bg_create(type: str, message: str = "", target: str = "",
 @mcp.tool()
 async def bg_list() -> str:
     """List active background jobs in your project."""
+    from app import bg_progress
+
     jobs = await _api("GET", "/api/bg/jobs", params={"scope": SCOPE})
     if not isinstance(jobs, list):
         raise ApiToolError(

@@ -24,7 +24,7 @@ from app.acp_mux_client import (
     MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
 from app.antigravity_acp import (
-    REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpRelayOAuthError, AcpShutdown, acp_stop_reason, is_acp_error_banner,
+    REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpMcpNotReady, AcpRelayOAuthError, AcpShutdown, acp_stop_reason, is_acp_error_banner,
     is_compact_recovery_session, native_session_params, orchestra_mcp_revision, request_prompt,
 )
 from app.antigravity_auth import (
@@ -2735,9 +2735,10 @@ class AntigravityBackend:
             exc.code == "relay_oauth" or (exc.code == "relay_stale" and exc.submission == "none")
         )
 
-    def _local_mcp_rejection(self, exc):
-        return (self._relay_spec is None and isinstance(exc, MuxRefused)
-                and exc.code == "mcp_stale" and exc.submission == "none")
+    def _mcp_rejection(self, exc):
+        return isinstance(exc, AcpMcpNotReady) or (
+            isinstance(exc, MuxRefused) and exc.code == "mcp_stale" and exc.submission == "none"
+        )
 
     async def _run(self, message, *, explicit=False, event_id="", origin="interactive", initial_entry=None):
         # Re-enter the normal setup path only after the old turn slot, grant,
@@ -3304,7 +3305,7 @@ class AntigravityBackend:
                             result = prompt_task.result()
                             cancelled_step = True
                         except Exception as step_exc:
-                            if self._relay_rejection(step_exc) or self._local_mcp_rejection(step_exc):
+                            if self._relay_rejection(step_exc) or self._mcp_rejection(step_exc):
                                 # An unwritten batch is still pending during lease refresh.
                                 raise
                             err = step_exc if isinstance(step_exc, AcpError) else AcpError("ACP submission failed")
@@ -3462,7 +3463,7 @@ class AntigravityBackend:
             if relay_failure and not external:
                 await self._owner.recycle_relay_oauth(exc.generation)
             # A compact ACK must never replay after its one-shot admission callback.
-            if (not compact_ack and (relay_failure or self._local_mcp_rejection(exc))
+            if (not compact_ack and (relay_failure or self._mcp_rejection(exc))
                     and not retry and not step_index and not self._interrupted
                     and not self._detached and not self._assistant_reply
                     and not self._turn_thinking_chars and not self._turn_tool_calls and not self._tools.states):
@@ -3629,7 +3630,7 @@ class AntigravityBackend:
                 try:
                     result = await self._mux.set_model(self.session_id, self.model, self.effort)
                 except MuxRefused as exc:
-                    if not self._local_mcp_rejection(exc):
+                    if not self._mcp_rejection(exc):
                         raise
                     await self._disconnect_mux()
                     await self._prepare_mux()

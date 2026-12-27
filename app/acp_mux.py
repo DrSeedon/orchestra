@@ -35,7 +35,7 @@ from app.acp_mux_policy import ProfilePolicy, oauth_policy, verify_relay_boundar
 from app.backend_antigravity import _QuotaTurn, _acp_usage_snapshot, _context_reset, _cumulative_value, _observe_usage_step
 from app.antigravity_acp import (
     AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
-    AcpMcpRefreshBusy, AcpSessionError, cached_profile, get_profile, _timeout_seconds,
+    AcpMcpNotReady, AcpMcpRefreshBusy, AcpSessionError, cached_profile, get_profile, _timeout_seconds,
     mcp_config_hash, native_session_params, orchestra_mcp_revision, request_prompt, select_model,
 )
 from app.native_requests import (
@@ -1726,6 +1726,7 @@ class StepRun:
                     "cancelled" if (self.cancel_requested and not intent) or deadline_cancelled else
                     "uncertain_session" if self.unsettled_step or str(exc) == "uncertain_session" else
                     "relay_oauth" if self.policy.is_hub_relay and isinstance(exc, AcpRelayOAuthError) else
+                    "mcp_stale" if isinstance(exc, AcpMcpNotReady) and not intent else
                     "refused")
             submission = "written" if self.submitted.is_set() else "possible" if intent else "none"
             if deadline_cancelled:

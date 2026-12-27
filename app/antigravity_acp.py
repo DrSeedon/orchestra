@@ -23,6 +23,7 @@ import random
 import re
 import signal
 import sqlite3
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -228,6 +229,73 @@ def _validate_envelope(message, size):
 
 class AcpSessionError(AcpError):
     """Refused operation, with no corruption of the shared profile transport."""
+
+
+class AcpMcpNotReady(AcpSessionError):
+    """The native peer has not registered this session's tools. No prompt written."""
+
+
+class _McpCatalog:
+    """Evidence from the consumer of tools/list, independent of the HTTP grant.
+
+    Antigravity can ACK resume after its preload deadline and publish the
+    schemas later. The profile directory survives process restarts, so a
+    pre-existing file (or another session's file) cannot establish readiness.
+    """
+
+    def __init__(self, home, server):
+        self.directory = home / ".gemini" / "antigravity-acp" / "mcp" / server
+        self.before = dict(self._schemas())
+        self.witness = None
+        self.stale = False
+
+    def _schemas(self):
+        try:
+            with os.scandir(self.directory) as entries:
+                for entry in entries:
+                    if not re.fullmatch(r"[a-z][a-z0-9_]*\.json", entry.name):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        yield Path(entry.path), (info.st_ino, info.st_mtime_ns, info.st_size)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise AcpMcpNotReady("Cannot inspect the native Orchestra MCP catalog") from None
+
+    def published(self):
+        if self.stale:
+            return False
+        for path, stamp in self._schemas():
+            if stamp == self.before.get(path) or not 0 < stamp[-1] <= 1024 * 1024:
+                continue
+            if (path, stamp) == self.witness:
+                return True
+            try:
+                tool = json.loads(path.read_bytes())
+            except (OSError, ValueError, RecursionError):
+                continue  # The peer may still be writing this file.
+            if (isinstance(tool, dict) and tool.get("name") == path.stem
+                    and isinstance(tool.get("parameters"), dict)):
+                self.witness = path, stamp
+                return True
+        return False
+
+    def rejected(self, update):
+        from app.acp_tools import display_content
+
+        output, _ = display_content(update)
+        match = re.match(rf'^unknown tool: "mcp_{self.directory.name}_([a-z][a-z0-9_]*)"', output)
+        # A guessed or deferred tool is not evidence that the server drifted.
+        if not match or len(match[1]) > 128:
+            return False
+        try:
+            return (self.directory / f"{match[1]}.json").is_file()
+        except OSError:
+            return False
 
 
 class AcpMcpRefreshBusy(AcpSessionError):
@@ -464,6 +532,7 @@ def auto_approve_enabled() -> bool:
 
 class AcpProfile:
     request_timeout = 20.0
+    mcp_ready_timeout = 45.0
     prompt_cancel_timeout = 2.5
 
     def __init__(self, home: Path, *, relay_spec: dict | None = None, account_id: str | None = None):
@@ -479,6 +548,7 @@ class AcpProfile:
         self.client_request_handlers = {}
         self.mux_leases = {}
         self.mux_config_hashes = {}
+        self._mcp_catalogs: dict[str, _McpCatalog] = {}
         self.mux_idle_tasks = {}
         self.orchestra_mcp_revision = None
         self._client_tasks = set()
@@ -784,6 +854,7 @@ class AcpProfile:
                 self.models.clear()
                 self.model_states.clear()
                 self.mux_config_hashes.clear()
+                self._mcp_catalogs.clear()
                 self.cost_totals.clear()
                 self.usage_totals.clear()
                 self.accounting_gaps.clear()
@@ -1056,7 +1127,23 @@ class AcpProfile:
 
     async def request(self, method, params, *, timeout=None, before_write=None, on_written=None,
                       prompt_deadline=None, steered=False):
-        if method in {"session/new", "session/load", "session/resume"}:
+        setup = method in {"session/new", "session/load", "session/resume"}
+        catalog = None
+        if setup:
+            for index, server in enumerate(params.get("mcpServers") or ()):
+                name = server.get("name", "")
+                if (re.fullmatch(r"orchestra_[0-9a-f]{12}", name)
+                        and "--require-active-acp-turn" in server.get("args", ())):
+                    catalog = await asyncio.to_thread(_McpCatalog, self.home, name)
+                    previous = self._mcp_catalogs.get(params.get("sessionId"))
+                    if previous is not None and previous.stale:
+                        # An identical resume can reuse a failed native mount.
+                        # Refresh only that descriptor, preserving its grant and name.
+                        servers = list(params["mcpServers"])
+                        refresh = {"name": "ORCHESTRA_ACP_REFRESH", "value": uuid.uuid4().hex}
+                        servers[index] = {**server, "env": [*server.get("env", ()), refresh]}
+                        params = {**params, "mcpServers": servers}
+                    break
             # ACP filters built-ins before tool dispatch, even with auto-approval.
             # Reapply on resume to override pre-policy sidecar metadata.
             meta = params.get("_meta") or {}
@@ -1104,10 +1191,26 @@ class AcpProfile:
                              else get_antigravity_cooldown(account_id=self.account_id))
             ) is not None:
                 raise AcpQuotaCooldownError(message=cooldown["message"], until_ts=cooldown["until"])
+            if catalog is not None and (catalog.stale or self._mcp_catalogs.get(sid) is not catalog):
+                raise AcpMcpNotReady("Orchestra MCP registration changed before prompt submission")
             if before_write is not None:
                 await before_write()
 
         try:
+            # Wait outside the shared setup and write locks. Sibling sessions
+            # and cancellation must remain usable while discovery is pending.
+            if prompt and (catalog := self._mcp_catalogs.get(sid)) is not None:
+                deadline = self.loop.time() + self.mcp_ready_timeout
+                while not await asyncio.to_thread(catalog.published):
+                    if self.failure or generation != self.transport_generation:
+                        raise self._transport_error()
+                    if self._mcp_catalogs.get(sid) is not catalog:
+                        raise AcpMcpNotReady("Orchestra MCP registration changed before prompt submission")
+                    if catalog.stale or catalog.witness or self.loop.time() >= deadline:
+                        catalog.stale = True
+                        self.mux_config_hashes.pop(sid, None)
+                        raise AcpMcpNotReady("Orchestra MCP catalog unavailable before prompt submission")
+                    await asyncio.sleep(0.1)
             # Pace only prompt writes. Cancellation, client responses and setup RPCs
             # can still write while a prompt waits for its start time.
             async with (self._prompt_start_lock if start_interval else nullcontext()):
@@ -1122,7 +1225,16 @@ class AcpProfile:
                         on_written=on_written, on_started=mark_started,
                     )
                     if not prompt:
-                        return await asyncio.shield(future)
+                        result = await asyncio.shield(future)
+                        if setup and generation == self.transport_generation:
+                            attached = result.get("sessionId", sid)
+                            if (isinstance(attached, str) and attached and (not sid or sid == attached)
+                                    and (method != "session/new" or attached not in self.sessions)):
+                                if catalog is None:
+                                    self._mcp_catalogs.pop(attached, None)
+                                else:
+                                    self._mcp_catalogs[attached] = catalog
+                        return result
             hard_deadline = (prompt_deadline if prompt_deadline is not None
                              else self.loop.time() + self.prompt_max_timeout)
             idle_timeout = self.prompt_idle_timeout
@@ -1217,6 +1329,13 @@ class AcpProfile:
             return
         status = update.get("status")
         if status in TERMINAL_TOOL_STATUSES:
+            catalog = self._mcp_catalogs.get(sid)
+            if status == "failed" and catalog is not None and catalog.rejected(update):
+                # The current turn may already have side effects. Preserve its
+                # result and re-register on the next unwritten prompt only.
+                catalog.stale = True
+                self.mux_config_hashes.pop(sid, None)
+                logger.warning("ACP rejected a registered Orchestra MCP tool sid_hash=%s", _sid_hash(sid))
             open_set = self._open_tools.get(sid)
             if open_set is not None:
                 open_set.discard(tid)
@@ -1540,6 +1659,7 @@ class AcpProfile:
             self.permission_handlers.pop(sid, None)
             self.model_states.pop(sid, None)
             self.mux_config_hashes.pop(sid, None)
+            self._mcp_catalogs.pop(sid, None)
             self.session_locks.pop(sid, None)
             self.cost_totals.pop(sid, None)
             self.usage_totals.pop(sid, None)

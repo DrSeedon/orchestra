@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** ACP waits for fresh Orchestra tool schemas after a restart or reconnect. If registration fails, it retries before sending the prompt and preserves turns already in progress.
+
 - **Fixed** Dashboard usage refreshes now honor provider switches and can populate cold caches on the first request. Reconnecting chat reports recovery errors while slow panels continue loading independently.
 
 - **Fixed** Resumed ACP session checks (`session/open` and other read-only `bind_session(..., resume=True)` calls without a new credential) now validate existing bindings via a read-only SQLite lookup without acquiring `BEGIN IMMEDIATE`, retry transient lock/busy errors with bounded rollback backoff when a write is required, and keep ACP mux v1 connections open with a JSON-RPC error frame on `sqlite3.Error` instead of dropping the Unix socket.
