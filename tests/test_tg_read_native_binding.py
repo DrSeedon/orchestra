@@ -266,3 +266,181 @@ async def test_shutdown_cancels_wait_and_startup_obeys_window(native, tmp_path, 
     await reads.startup()
     await settle()
     assert bindings() == {EVENT: (ack, ack, 0)}
+
+
+async def test_bind_session_resume_skips_write_lock_when_valid_binding_exists(tmp_path, monkeypatch):
+    import sqlite3
+    from app import native_requests
+
+    db_path = tmp_path / "bindings.db"
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    monkeypatch.setattr(db, "SQLITE_BUSY_TIMEOUT_MS", 150)
+    monkeypatch.setattr(native_requests, "_schema_initialized", set())
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    epoch = native_requests.profile_epoch(home)
+    owner = SimpleNamespace(home=home, epoch=epoch)
+    native_requests.bind_session(owner, "native-1", "app-1")
+
+    conn_calls = []
+    real_conn = db._conn
+
+    def track_conn(*args, **kwargs):
+        conn_calls.append((args, kwargs))
+        return real_conn(*args, **kwargs)
+
+    monkeypatch.setattr(db, "_conn", track_conn)
+
+    locker = sqlite3.connect(str(db_path), timeout=0.1, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        native_requests.bind_session(owner, "native-1", "app-1", resume=True)
+        assert conn_calls == []
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+
+async def test_bind_session_resume_rejects_mismatched_binding_and_unbound(tmp_path, monkeypatch):
+    import sqlite3
+    from app import native_requests
+
+    db_path = tmp_path / "bindings.db"
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    monkeypatch.setattr(db, "SQLITE_BUSY_TIMEOUT_MS", 150)
+    monkeypatch.setattr(native_requests, "_schema_initialized", set())
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    epoch = native_requests.profile_epoch(home)
+    owner = SimpleNamespace(home=home, epoch=epoch)
+    native_requests.bind_session(owner, "native-1", "app-1")
+
+    # Under an exclusive lock, mismatched owner on resume must still be rejected.
+    locker = sqlite3.connect(str(db_path), timeout=0.1, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(ValueError, match="Stale or foreign"):
+            native_requests.bind_session(owner, "native-1", "other-app", resume=True)
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    # require_unbound=True must still reject an existing binding even with resume=True.
+    with pytest.raises(ValueError, match="Stale or foreign"):
+        native_requests.bind_session(owner, "native-1", "app-1", resume=True, require_unbound=True)
+
+    # Unbound resume must still fail closed.
+    with pytest.raises(ValueError, match="Unbound ACP resume"):
+        native_requests.bind_session(owner, "missing-native", "app-1", resume=True)
+
+
+async def test_bind_session_retries_transient_write_lock_on_insert(tmp_path, monkeypatch):
+    import sqlite3
+    from app import native_requests
+
+    db_path = tmp_path / "bindings.db"
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    monkeypatch.setattr(native_requests, "_schema_initialized", set())
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    epoch = native_requests.profile_epoch(home)
+    owner = SimpleNamespace(home=home, epoch=epoch)
+
+    real_conn = db._conn
+    attempts = {"count": 0}
+    rollbacks = {"count": 0}
+
+    class FlakyConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self._in_tx = False
+
+        @property
+        def in_transaction(self):
+            return self._in_tx or self._inner.in_transaction
+
+        def execute(self, sql, *args, **kwargs):
+            if sql == "BEGIN IMMEDIATE":
+                attempts["count"] += 1
+                if attempts["count"] <= 2:
+                    self._in_tx = True
+                    raise sqlite3.OperationalError("database is locked")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def rollback(self):
+            rollbacks["count"] += 1
+            self._in_tx = False
+            if self._inner.in_transaction:
+                self._inner.rollback()
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(db, "_conn", lambda *a, **kw: FlakyConn(real_conn(*a, **kw)))
+    monkeypatch.setattr(native_requests, "_BIND_WRITE_BACKOFF_S", 0.001, raising=False)
+
+    native_requests.bind_session(owner, "native-retry", "app-retry")
+    assert attempts["count"] == 3
+    assert rollbacks["count"] == 2
+    with real_conn() as c:
+        row = c.execute(
+            "SELECT owner_id, epoch FROM acp_session_bindings WHERE native_id=?",
+            ("native-retry",),
+        ).fetchone()
+    assert tuple(row) == ("app-retry", epoch)
+
+
+async def test_bind_session_does_not_retry_non_lock_operational_error(tmp_path, monkeypatch):
+    import sqlite3
+    from app import native_requests
+
+    db_path = tmp_path / "bindings.db"
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    monkeypatch.setattr(native_requests, "_schema_initialized", set())
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    epoch = native_requests.profile_epoch(home)
+    owner = SimpleNamespace(home=home, epoch=epoch)
+
+    real_conn = db._conn
+    attempts = {"count": 0}
+
+    class BrokenConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def in_transaction(self):
+            return self._inner.in_transaction
+
+        def execute(self, sql, *args, **kwargs):
+            if sql == "BEGIN IMMEDIATE":
+                attempts["count"] += 1
+                raise sqlite3.OperationalError("disk I/O error")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def rollback(self):
+            if self._inner.in_transaction:
+                self._inner.rollback()
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(db, "_conn", lambda *a, **kw: BrokenConn(real_conn(*a, **kw)))
+    monkeypatch.setattr(native_requests, "_BIND_WRITE_BACKOFF_S", 0.001, raising=False)
+
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        native_requests.bind_session(owner, "native-broken", "app-broken")
+    assert attempts["count"] == 1

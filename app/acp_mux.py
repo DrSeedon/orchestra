@@ -3018,7 +3018,9 @@ class Connection:
                     else:
                         raise AcpSessionError("Unsupported ACP mux operation")
                     self.send({"id": rpc_id, "result": result})
-                except (AcpError, OSError, KeyError, RuntimeError, ValueError):
+                except _FRAME_ERRORS as exc:
+                    safe_method = method[:64] if isinstance(method, str) else "request"
+                    logger.warning("ACP mux %s refused (%s)", safe_method, type(exc).__name__)
                     self.send({"id": rpc_id, "error": "ACP request refused; check provider and session state"})
                 if self.closed_session or self.writer.is_closing():
                     break

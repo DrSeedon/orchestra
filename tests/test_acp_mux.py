@@ -522,3 +522,36 @@ async def test_mux_concurrent_shutdown_releases_listener_lock_once(home, monkeyp
     replacement = acp_mux.AcpMux(home)
     await replacement.start()
     await replacement.close()
+
+
+@pytest.mark.asyncio
+async def test_mux_v1_sqlite_error_returns_error_and_keeps_connection_alive(home, monkeypatch, caplog):
+    import sqlite3
+
+    calls = []
+
+    async def fake_open(self, params):
+        calls.append(params.get("sessionId"))
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked secret-token-value")
+        return {"sessionId": params.get("sessionId"), "audio": False}
+
+    monkeypatch.setattr(acp_mux.Connection, "open", fake_open)
+    mux = acp_mux.AcpMux(home)
+    await mux.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(mux.path)
+        send(writer, 1, "session/open", origin="telegram", sessionId="s1", cwd=str(home), token="a" * 64)
+        first = await message(reader)
+        assert first["id"] == 1 and "error" in first
+        assert "secret-token-value" not in caplog.text
+
+        send(writer, 2, "session/open", origin="telegram", sessionId="s2", cwd=str(home), token="a" * 64)
+        second = await message(reader)
+        assert second == {"id": 2, "result": {"sessionId": "s2", "audio": False}}
+        assert calls == ["s1", "s2"]
+
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await mux.close()

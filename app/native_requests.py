@@ -143,20 +143,64 @@ def orchestra_mcp_name(app_id, token, *, replacement=False):
     return "orchestra_" + hashlib.sha256(seed.encode()).hexdigest()[:12]
 
 
+_BIND_WRITE_ATTEMPTS = 4
+_BIND_WRITE_BACKOFF_S = 0.05
+
+
+def _read_session_binding_ro(
+    path: Path,
+    key: str,
+    native_id: str,
+) -> tuple[str | None, str | None] | None:
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(_ro_uri(path, immutable=False), uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT owner_id, epoch FROM acp_session_bindings WHERE profile_key=? AND native_id=?",
+                (key, native_id),
+            ).fetchone()
+            return (row[0], row[1]) if row is not None else None
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return None
+
+
 def bind_session(owner,native_id,app_id,resume=False,*,require_unbound=False,mcp_credential=None):
     schema()
     if profile_epoch(owner.home)!=owner.epoch:raise ValueError("ACP profile epoch changed; explicit new profile required")
     if not app_id:return  # Backend-only synthetic clients have no UI callbacks.
     key=profile_key(owner.home)
-    with db._conn() as c:
-        c.execute("BEGIN IMMEDIATE")
-        row=c.execute("SELECT * FROM acp_session_bindings WHERE profile_key=? AND native_id=?",(key,native_id)).fetchone()
-        if row and (require_unbound or row["epoch"]!=owner.epoch or row["owner_id"]!=app_id):raise ValueError("Stale or foreign ACP session binding")
-        if resume and row is None:raise ValueError("Unbound ACP resume requires explicit new session")
-        c.execute("INSERT OR IGNORE INTO acp_session_bindings VALUES (?,?,?,?)",(key,native_id,app_id,owner.epoch))
-        if mcp_credential is not None:
-            c.execute("INSERT INTO acp_mcp_credentials VALUES (?,?,?,0,?)",
-                      (key, native_id, mcp_credential.token, mcp_credential.replacement))
+    if resume and not require_unbound and mcp_credential is None:
+        existing = _read_session_binding_ro(Path(db.DB_PATH).resolve(), key, native_id)
+        if existing is not None:
+            existing_owner, existing_epoch = existing
+            if existing_epoch != owner.epoch or existing_owner != app_id:
+                raise ValueError("Stale or foreign ACP session binding")
+            return
+    for attempt in range(_BIND_WRITE_ATTEMPTS):
+        try:
+            with db._conn() as c:
+                try:
+                    c.execute("BEGIN IMMEDIATE")
+                    row=c.execute("SELECT * FROM acp_session_bindings WHERE profile_key=? AND native_id=?",(key,native_id)).fetchone()
+                    if row and (require_unbound or row["epoch"]!=owner.epoch or row["owner_id"]!=app_id):raise ValueError("Stale or foreign ACP session binding")
+                    if resume and row is None:raise ValueError("Unbound ACP resume requires explicit new session")
+                    c.execute("INSERT OR IGNORE INTO acp_session_bindings VALUES (?,?,?,?)",(key,native_id,app_id,owner.epoch))
+                    if mcp_credential is not None:
+                        c.execute("INSERT INTO acp_mcp_credentials VALUES (?,?,?,0,?)",
+                                  (key, native_id, mcp_credential.token, mcp_credential.replacement))
+                    return
+                except sqlite3.OperationalError:
+                    if c.in_transaction:
+                        c.rollback()
+                    raise
+        except sqlite3.OperationalError as exc:
+            if not db.is_sqlite_lock_error(exc) or attempt + 1 >= _BIND_WRITE_ATTEMPTS:
+                raise
+            time.sleep(_BIND_WRITE_BACKOFF_S * (2 ** attempt))
 
 
 def acp_mcp_credential(owner, native_id, app_id):
