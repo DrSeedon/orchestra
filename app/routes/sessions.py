@@ -1730,16 +1730,36 @@ async def _enqueue_for_busy_session(target, name, req, provenance):
     return queue_id
 
 
+def _extract_kesha_reply_chat_id(message: str) -> str | None:
+    # Consume one horizontal separator. Any extra spaces are handled by split().
+    header = re.match(r"^\[KESHA_HANDOFF[^\S\r\n]([^\[\]\r\n]+)\]", message.lstrip())
+    if not header:
+        return None
+    chat_id = None
+    for token in header.group(1).split():
+        key, sep, value = token.partition("=")
+        if not sep or not key:  # Reject a split value such as reply_chat_id=111 222.
+            return None
+        if key == "reply_chat_id":
+            if chat_id is not None or not re.fullmatch(r"-?\d{1,20}", value):
+                return None
+            chat_id = value
+    return chat_id
+
+
 def _with_reply_hint(name: str, message: str) -> str:
     if "reply_kesha.py" in message:
         return message
+    chat_id = _extract_kesha_reply_chat_id(message)
+    chat_arg = f" --chat-id {chat_id}" if chat_id is not None else ""
     _orchestra_root = Path(__file__).resolve().parents[2]
     _reply_hint = (
         "\n\n[Инструкция ответа Кеше: автопуш ходов для оркестраторов отключён. "
         "Когда будет готов итоговый результат именно по ЭТОМУ запросу Кеши, "
         "отправь Кеше СТРОГО ОДИН финальный ответ командой:\n"
         f"{_orchestra_root / '.venv/bin/python'} {_orchestra_root / 'scripts/reply_kesha.py'} "
-        f"--sender {name} --message \"<итоговый ответ>\"\n"
+        f"--sender {name}{chat_arg} --message \"<итоговый ответ>\"\n"
+        "(При необходимости явного адресата можно добавить --to <alias|id|all>.) "
         "НЕ отправляй в Кешу промежуточные статусы («запустил воркера») и ответы "
         "на личные сообщения владельца из TG-топиков.]"
     )
@@ -1926,6 +1946,9 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 if handoff:
                     if existing["source_principal"] != source_principal:
                         return keyed_auth_required()
+                    # The receipt hashes the rendered hint too. Keep retries stable across hint changes.
+                    if existing["message"] == req.message:
+                        rendered = existing["rendered_message"]
                 elif not operator and existing["source_session_id"] != source_id:
                     return keyed_auth_required()
                 if name != existing["target_name"]:
@@ -2128,6 +2151,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     or request.headers.get("x-orchestra-kesha-handoff", "").strip() == "1"
                     or _is_kesha_worker
                     or req.message.lstrip().startswith("[от Кеши]")
+                    or req.message.lstrip().startswith("[KESHA_HANDOFF")
                 )
                 _has_bridge_signal = (
                     not _has_kesha_signal
