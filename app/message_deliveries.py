@@ -1635,14 +1635,20 @@ async def notify_message_delivery_failure(delivery_id: str, manager=None) -> Non
             _failure_notice_tasks.pop(delivery_id, None)
 
 
-async def recover_message_delivery_failure_notices(manager=None) -> int:
+def _pending_failure_notices():
     with db._conn() as connection:
         _ensure_failure_notice_schema(connection)
         _backfill_failure_notices(connection)
-        rows = connection.execute(
+        return connection.execute(
             "SELECT delivery_id FROM message_delivery_failure_notices "
             "WHERE delivered_at IS NULL ORDER BY created_at"
         ).fetchall()
+
+
+async def recover_message_delivery_failure_notices(manager=None, *, offload=False) -> int:
+    # Startup and periodic recovery own fresh connections. Direct callers may
+    # instead own a thread-bound database, so keep their original affinity.
+    rows = await asyncio.to_thread(_pending_failure_notices) if offload else _pending_failure_notices()
     sent = 0
     for row in rows:
         try:
@@ -2029,6 +2035,14 @@ def fail_deliveries_to_archived_targets(target_session_id: str | None = None) ->
         return sum(fail_pending_target(connection, row[0], "session_archived") for row in rows)
 
 
+def _waiting_targets():
+    with db._conn() as connection:
+        return connection.execute(
+            "SELECT target_session_id, MIN(updated_at) AS since FROM message_deliveries "
+            "WHERE state='WAITING_NEXT_TURN' GROUP BY target_session_id"
+        ).fetchall()
+
+
 async def _wake_idle_waiting_targets(manager) -> int:
     from app import mailbox
     from app.restart_drain import is_draining
@@ -2037,11 +2051,9 @@ async def _wake_idle_waiting_targets(manager) -> int:
     if is_draining(manager):
         return 0
 
-    with db._conn() as connection:
-        rows = connection.execute(
-            "SELECT target_session_id, MIN(updated_at) AS since FROM message_deliveries "
-            "WHERE state='WAITING_NEXT_TURN' GROUP BY target_session_id"
-        ).fetchall()
+    rows = await asyncio.to_thread(_waiting_targets)
+    if is_draining(manager):
+        return 0
     sessions = []
     for row in rows:
         if (_age_seconds(row["since"]) < STUCK_WAKE_AFTER_SECONDS
@@ -2057,7 +2069,10 @@ async def _wake_idle_waiting_targets(manager) -> int:
     # (CLI or service restart): only the mailbox remembers those rows (02.11).
     get_by_name = getattr(manager, "get_by_name", None)
     if callable(get_by_name):
-        for recipient, scope in mailbox.stale_turn_end_hold_recipients(STUCK_WAKE_AFTER_SECONDS):
+        held = await asyncio.to_thread(mailbox.stale_turn_end_hold_recipients, STUCK_WAKE_AFTER_SECONDS)
+        if is_draining(manager):
+            return 0
+        for recipient, scope in held:
             found = get_by_name(recipient, scope)
             if found is None:
                 continue
@@ -2125,6 +2140,26 @@ def _warn_long_stuck() -> int:
     return fresh
 
 
+def _runnable_targets():
+    with db._conn() as connection:
+        return [row[0] for row in connection.execute(
+            "SELECT DISTINCT target_session_id FROM message_deliveries WHERE state IN ('QUEUED','PREPARING')"
+        )]
+
+
+def _retire_archived_notices():
+    with db._conn() as connection:
+        # Отправитель в архиве уже не прочтёт отказ; без этого запись жила бы вечно и
+        # шумела бы предупреждением каждую минуту.
+        connection.execute(
+            """UPDATE message_delivery_failure_notices SET delivered_at=?
+               WHERE delivered_at IS NULL AND NOT EXISTS (
+                   SELECT 1 FROM sessions s
+                   WHERE s.id=source_session_id AND s.status!='archived')""",
+            (_now(),),
+        )
+
+
 async def sweep_stuck_deliveries(manager=None) -> dict:
     if manager is None:
         from app.deps import manager as manager
@@ -2138,25 +2173,15 @@ async def sweep_stuck_deliveries(manager=None) -> dict:
     from app.restart_drain import is_draining
 
     if not is_draining(manager):
-        with db._conn() as connection:
-            targets = [row[0] for row in connection.execute(
-                "SELECT DISTINCT target_session_id FROM message_deliveries WHERE state IN ('QUEUED','PREPARING')"
-            )]
+        targets = await asyncio.to_thread(_runnable_targets)
+        if is_draining(manager):
+            targets = []
         for target in targets:
             ensure_target_runner(target)
             result["runners"] += 1
     result["warned"] = await asyncio.to_thread(_warn_long_stuck)
-    with db._conn() as connection:
-        # Отправитель в архиве уже не прочтёт отказ; без этого запись жила бы вечно и
-        # шумела бы предупреждением каждую минуту.
-        connection.execute(
-            """UPDATE message_delivery_failure_notices SET delivered_at=?
-               WHERE delivered_at IS NULL AND NOT EXISTS (
-                   SELECT 1 FROM sessions s
-                   WHERE s.id=source_session_id AND s.status!='archived')""",
-            (_now(),),
-        )
-    result["notices"] = await recover_message_delivery_failure_notices(manager)
+    await db.run_write(_retire_archived_notices)
+    result["notices"] = await recover_message_delivery_failure_notices(manager, offload=True)
     return result
 
 

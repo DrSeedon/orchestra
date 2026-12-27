@@ -7,6 +7,8 @@
 ## Unreleased
 
 - **Fixed** ACP waits for fresh Orchestra tool schemas after a restart or reconnect. If registration fails, it retries before sending the prompt and preserves turns already in progress.
+- **Fixed** Large delivery queues and archived sessions could stall API requests during background checks. Topic updates now read only session metadata and use the pending-delivery index. Mailbox recovery skips archived recipients until they reopen.
+- **Fixed** New worker reports reach their parent without scanning prior messages. Retries still check the parent’s history to prevent duplicate delivery.
 
 - **Fixed** Dashboard usage refreshes now honor provider switches and can populate cold caches on the first request. Reconnecting chat reports recovery errors while slow panels continue loading independently.
 

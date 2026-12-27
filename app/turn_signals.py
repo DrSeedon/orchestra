@@ -79,8 +79,8 @@ def record(
     turn_ok: bool, stop_reason: str, summary: str,
 ) -> int | None:
     """Persist the fact. Returns the row id, or None when this turn is already recorded."""
-    ensure_schema()
     with db._conn() as connection:
+        connection.executescript(_DDL)
         cursor = connection.execute(
             """INSERT OR IGNORE INTO turn_signals
                (signal_key, worker_session_id, worker_name, scope, turn_ok,
@@ -90,6 +90,17 @@ def record(
              stop_reason or "", summary or "", time.time()),
         )
         return int(cursor.lastrowid) if cursor.rowcount else None
+
+
+async def record_and_deliver(manager, **signal) -> None:
+    """Commit a new signal and claim it before yielding to the sweeper."""
+    signal_id = record(**signal)
+    if signal_id is None:
+        return
+    logger.info("Auto-report: %s recorded as turn signal %s", signal["worker_name"], signal_id)
+    # This AUTOINCREMENT id did not exist before record() and we have not
+    # yielded since. Only a later recovery can encounter an earlier send.
+    await _deliver(manager, [dict(signal, id=signal_id)], first_send=True)
 
 
 def _backoff(attempts: int) -> float:
@@ -240,10 +251,13 @@ def _already_in_parent_log(parent_id: str, signal_id: int) -> bool:
 
 async def deliver_due(manager, only_ids: list[int] | None = None) -> int:
     """Send every due pending signal; one message per parent. Returns rows delivered."""
+    return await _deliver(manager, _due(only_ids), first_send=False)
+
+
+async def _deliver(manager, rows: list[dict], *, first_send: bool) -> int:
     from app import report_holds
 
     report_holds.ensure_runner(manager)
-    rows = _due(only_ids)
     if not rows:
         return 0
     claimed = {row["id"] for row in rows}
@@ -264,7 +278,12 @@ async def deliver_due(manager, only_ids: list[int] | None = None) -> int:
             groups.setdefault(parent.id, (parent, []))[1].append(row)
         for parent, group in groups.values():
             ids = [row["id"] for row in group]
-            fresh = [row for row in group if not _already_in_parent_log(parent.id, row["id"])]
+            # A cold history lookup can read every log row for the parent.
+            # Keep the signal claimed while the worker checks for a prior send.
+            fresh = group if first_send else [
+                row for row in group
+                if not await asyncio.to_thread(_already_in_parent_log, parent.id, row["id"])
+            ]
             stale = [row["id"] for row in group if row not in fresh]
             if stale:
                 _finish(stale, "delivered", "found in parent log")

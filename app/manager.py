@@ -3125,17 +3125,13 @@ class SessionManager:
                 worker_id = row["id"] if row else ""
             if not worker_id:
                 return
-            signal_id = turn_signals.record(
-                key=turn_signals.make_key(worker_session, worker_name),
+            await turn_signals.record_and_deliver(
+                self, key=turn_signals.make_key(worker_session, worker_name),
                 worker_session_id=worker_id, worker_name=worker_name,
                 scope=worker_scope, turn_ok=turn_ok,
                 stop_reason=stop_reason,
                 summary="\n".join(last_texts[-3:]) if last_texts else "(no output)",
             )
-            if signal_id is None:
-                return
-            logger.info(f"Auto-report: {worker_name} recorded as turn signal {signal_id}")
-            await turn_signals.deliver_due(self, [signal_id])
         return _on_worker_idle
 
     def _make_quota_blocked_callback(self, scope: str):

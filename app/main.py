@@ -275,7 +275,7 @@ def schedule_message_failure_notice_recovery() -> None:
     from app.message_deliveries import recover_message_delivery_failure_notices
 
     _message_failure_notice_recovery = asyncio.create_task(
-        recover_message_delivery_failure_notices(manager)
+        recover_message_delivery_failure_notices(manager, offload=True)
     )
     _message_failure_notice_recovery.add_done_callback(_log_message_failure_notice_recovery)
 

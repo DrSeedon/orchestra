@@ -188,19 +188,32 @@ async def wake_recipient(recipient, scope, *, manager=None, coalesce_delay_s=0.0
     return await asyncio.shield(task)
 
 
+def _pending_event_addresses():
+    # Keep archived events durable for a later reopen. Checking eligibility in
+    # this lookup avoids a second connection for each dead address every tick.
+    with db._conn() as connection:
+        return connection.execute(
+            """SELECT DISTINCT m.recipient, m.scope, s.id AS active_id
+               FROM mailbox m LEFT JOIN sessions s
+                 ON s.name=m.recipient AND s.scope=rtrim(m.scope,'/') AND s.status!='archived'
+               WHERE m.delivered_at IS NULL
+                 AND json_extract(m.origin_detail, '$.subtype') IN ('timer', 'approval', 'inbox_event')"""
+        ).fetchall()
+
+
 async def recover_event_wakes(manager):
     """Retry durable timer/approval/external events after restart or a failed wake."""
     from app.restart_drain import is_draining
 
     if is_draining(manager):
         return
-    with db._conn() as connection:
-        rows = connection.execute(
-            """SELECT DISTINCT recipient, scope FROM mailbox WHERE delivered_at IS NULL
-               AND json_extract(origin_detail, '$.subtype') IN ('timer', 'approval', 'inbox_event')"""
-        ).fetchall()
+    rows = await asyncio.to_thread(_pending_event_addresses)
+    if not rows or is_draining(manager):
+        return
+    live = {(s.name, s.scope) for s in manager.sessions.values()}
     await asyncio.gather(*(wake_recipient(row["recipient"], row["scope"], manager=manager)
-                           for row in rows))
+                           for row in rows if row["active_id"] is not None
+                           or (row["recipient"], row["scope"].rstrip("/")) in live))
 
 
 async def stop_wakes():

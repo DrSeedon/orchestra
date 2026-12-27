@@ -3597,6 +3597,21 @@ def _session_uses_primary_topic(session: dict) -> bool:
     )
 
 
+def _topic_sessions(names: tuple[str, ...]) -> list[dict]:
+    from app.db import get_all_sessions
+
+    # Keep providers with the older session-list API usable. Check the
+    # signature up front so an internal TypeError cannot trigger a wider read.
+    from inspect import signature
+
+    params = signature(get_all_sessions).parameters
+    if "topic_names" in params:
+        return get_all_sessions(include_archived=True, topic_names=names)
+    if "include_archived" in params:
+        return get_all_sessions(include_archived=True)
+    return get_all_sessions()
+
+
 def _stale_sub_orchestrator_topics(
     sessions: list[dict],
     enabled_names: set[str],
@@ -3609,16 +3624,9 @@ def _stale_sub_orchestrator_topics(
     topics = config.get("topics") or {}
     if not topics:
         return []
-    from app.db import get_all_sessions
-
-    try:
-        candidates = get_all_sessions(include_archived=True)
-    except TypeError:
-        candidates = sessions
-
     stale: list[str] = []
     seen: set[str] = set()
-    for session in candidates:
+    for session in sessions:
         name = session.get("name")
         if not name or name in seen or name in enabled_names or name not in topics:
             continue
@@ -3922,19 +3930,11 @@ def _any_running_in_scope(scope: str) -> bool:
     return False
 
 
-def _waiting_scopes() -> set[str] | None:
+def _durable_waiting_scopes() -> set[str] | None:
     from app import mailbox, quota_queue
 
     waiting = set()
     available = True
-    if _manager:
-        waiting.update(
-            session.scope for session in _manager.sessions.values()
-            if session.scope and (
-                getattr(getattr(session, "status", None), "value", None) == "waiting"
-                or bool(getattr(session, "_pending_messages", None))
-            )
-        )
     for helper in (
         mailbox.pending_owner_scopes,
         quota_queue.waiting_scopes,
@@ -3946,6 +3946,28 @@ def _waiting_scopes() -> set[str] | None:
             available = False
             logger.warning("TG waiting-status read failed: %s", error)
     return waiting if available else None
+
+
+def _with_runtime_waits(waiting: set[str] | None) -> set[str] | None:
+    if waiting is None:
+        return None
+    if _manager:
+        waiting.update(
+            session.scope for session in _manager.sessions.values()
+            if session.scope and (
+                getattr(getattr(session, "status", None), "value", None) == "waiting"
+                or bool(getattr(session, "_pending_messages", None))
+            )
+        )
+    return waiting
+
+
+def _waiting_scopes() -> set[str] | None:
+    return _with_runtime_waits(_durable_waiting_scopes())
+
+
+async def _read_waiting_scopes() -> set[str] | None:
+    return _with_runtime_waits(await asyncio.to_thread(_durable_waiting_scopes))
 
 
 def _workflow_waiting_scopes() -> set[str]:
@@ -3972,8 +3994,8 @@ def _workflow_waiting_scopes() -> set[str]:
     return scopes
 
 
-def _scope_is_waiting(scope: str) -> bool | None:
-    waiting = _waiting_scopes()
+async def _scope_is_waiting(scope: str) -> bool | None:
+    waiting = await _read_waiting_scopes()
     return None if waiting is None else bool(scope and scope in waiting)
 
 
@@ -4018,7 +4040,9 @@ async def _on_session_scope_running(s) -> None:
 async def _sync_all_topic_statuses(*, stabilize: bool = False):
     if not _manager or not bot:
         return
-    waiting_scopes = _waiting_scopes()
+    waiting_scopes = await _read_waiting_scopes()
+    if not _manager or not bot:
+        return
     for s in list(_manager.sessions.values()):
         if not s.is_orchestrator:
             continue
@@ -4230,8 +4254,10 @@ async def _topic_status_worker(orch_name: str) -> None:
             if _topic_status_desired.get(orch_name) != desired:
                 continue
             scope = _topic_status_scope(orch_name)
+            actual_waiting = await _scope_is_waiting(scope) if scope else is_waiting
+            if _topic_status_desired.get(orch_name) != desired:
+                continue
             actual_running = _any_running_in_scope(scope) if scope else is_running
-            actual_waiting = _scope_is_waiting(scope) if scope else is_waiting
             if actual_waiting is None:
                 actual_waiting = is_waiting
             if scope and (actual_running, actual_waiting) != (is_running, is_waiting):
@@ -4254,8 +4280,10 @@ async def _topic_status_worker(orch_name: str) -> None:
                 if _topic_status_desired.get(orch_name) != desired:
                     continue
                 scope = _topic_status_scope(orch_name)
+                actual_waiting = await _scope_is_waiting(scope) if scope else is_waiting
+                if _topic_status_desired.get(orch_name) != desired:
+                    continue
                 actual_running = _any_running_in_scope(scope) if scope else is_running
-                actual_waiting = _scope_is_waiting(scope) if scope else is_waiting
                 if actual_waiting is None:
                     actual_waiting = is_waiting
                 if scope and (actual_running, actual_waiting) != (is_running, is_waiting):
@@ -4575,13 +4603,15 @@ async def _ensure_mirror_topic(name: str, mirror: dict) -> None:
 async def ensure_topics():
     if not bot or not config["group_id"] or not _manager:
         return
-    from app.db import get_all_sessions
-    sessions = get_all_sessions()
+    candidates = await asyncio.to_thread(_topic_sessions, tuple(config["topics"]))
+    if not bot or not _manager:
+        return
+    sessions = [s for s in candidates if s.get("status", "") not in ("archived", None)]
     orchs = [s for s in sessions if _session_uses_primary_topic(s)]
     enabled_names = {s["name"] for s in orchs}
     await _sync_primary_streams(sessions)
 
-    stale_sub_orchs = _stale_sub_orchestrator_topics(sessions, enabled_names)
+    stale_sub_orchs = _stale_sub_orchestrator_topics(candidates, enabled_names)
     if stale_sub_orchs:
         outcome = await remove_topics_for_orchs(stale_sub_orchs)
         logger.info(

@@ -150,11 +150,16 @@ async def _admission_allows(model: str):
     return decision.state != "blocked", decision
 
 
+# SQLite needs the literal partial-index predicate to use
+# idx_message_deliveries_pending_source even for this narrower state.
+_WAITING_QUOTA = "state IN ('WAITING_QUOTA','QUEUED') AND state='WAITING_QUOTA'"
+
+
 def _waiting_rows(table: str, session_column: str) -> list[dict]:
     with db._conn() as connection:
         rows = connection.execute(
             f"SELECT delivery_id, {session_column} AS session_id, error_json, origin, origin_detail "
-            f"FROM {table} WHERE state='WAITING_QUOTA' ORDER BY created_at",
+            f"FROM {table} WHERE {_WAITING_QUOTA} ORDER BY created_at",
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -163,8 +168,8 @@ def waiting_scopes() -> set[str]:
     """Scopes with a durable owner/agent delivery still held by the quota gate."""
     with db._conn() as connection:
         rows = connection.execute(
-            """SELECT target_scope AS scope FROM message_deliveries
-                 WHERE state='WAITING_QUOTA'
+            f"""SELECT target_scope AS scope FROM message_deliveries
+                 WHERE {_WAITING_QUOTA}
                UNION
                SELECT scope FROM initial_deliveries
                  WHERE state='WAITING_QUOTA'""",

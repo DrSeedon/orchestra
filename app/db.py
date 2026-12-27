@@ -78,7 +78,10 @@ def _conn(path: Path | None = None) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={busy_ms}")
-        conn.execute("PRAGMA journal_mode=WAL")
+        # WAL persists in the file. Check the actual database on each open so
+        # new or replaced files are initialized without caching path identity.
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(f"PRAGMA wal_autocheckpoint={SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
         conn.execute("PRAGMA foreign_keys=ON")
@@ -1297,8 +1300,26 @@ def delete_profile(name: str) -> None:
         c.execute("DELETE FROM profiles WHERE name = ?", (name,))
 
 
-def get_all_sessions(scope: str | None = None, include_archived: bool = False) -> list[dict]:
+def get_all_sessions(
+    scope: str | None = None, include_archived: bool = False, *,
+    topic_names: tuple[str, ...] | None = None,
+) -> list[dict]:
+    """With topic_names, project topic metadata and restrict archives to configured names."""
     with _conn() as c:
+        if topic_names is not None:
+            # Both arms use covering indexes. Filter rowids before reading the
+            # wide session records, and keep prompts out of the ORDER BY sorter.
+            rows = c.execute(
+                """SELECT name, scope, model, role, tg_topic, status FROM sessions
+                   WHERE rowid IN (
+                       SELECT rowid FROM sessions WHERE status != 'archived'
+                       UNION
+                       SELECT rowid FROM sessions WHERE name IN (SELECT value FROM json_each(?))
+                   ) AND (? IS NULL OR scope = ?)
+                   ORDER BY created_at DESC""",
+                (json.dumps(topic_names if include_archived else ()), scope or None, scope),
+            )
+            return [dict(row) for row in rows]
         archived_filter = "" if include_archived else " AND status != 'archived'"
         if scope:
             rows = c.execute(
