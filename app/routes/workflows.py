@@ -177,7 +177,18 @@ def receipt(run, delivery_id, target_id=None):
         raise PermissionError("unrelated delivery")
     resource = (message_deliveries._resource(row, acceptance="ALREADY_ACCEPTED") if row
                 else initial_deliveries._resource(initial))
-    return dict(resource, user_log_id=(row or initial)["user_log_id"],
+    anchor = (row or initial)["user_log_id"]
+    # SSE history carries the current session status even on earlier turn ends.
+    # Let the SDK distinguish intermediate ends on replay and reconnect.
+    if anchor:
+        with db._conn() as connection:
+            wait_id = connection.execute("""
+                SELECT MAX(id) FROM logs WHERE session_id=? AND id>?
+                   AND type='status' AND content='waiting for bg jobs'
+            """, (session_id, anchor)).fetchone()[0]
+        if wait_id:
+            resource["background_wait_log_id"] = wait_id
+    return dict(resource, user_log_id=anchor,
                 candidate_result_required=bool(worker.get("assignment")),
                 restart_pending=runs.restart_pending(session_id))
 

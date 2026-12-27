@@ -439,14 +439,24 @@ class WorkflowAgent:
                     text = ""
             return _submitted(receipt)
 
+        def waiting_for_job(receipt, status=None):
+            nonlocal baseline, text, ended_at
+            # Live status covers a wait marker still being written. On replay
+            # the session may already be idle after a later turn.
+            if status == "waiting" or receipt.get("background_wait_log_id", 0) > ended_at:
+                baseline, text, ended_at = ended_at, "", None
+                return True
+            return False
+
         async def logged_reply(through):
             logs = await _api("GET", self.path + "/logs", params=dict(scope=SCOPE, after_id=baseline))
             return next((row["content"] for row in reversed(logs)
                          if row["type"] == "text" and baseline < row.get("id", through) <= through), "")
 
         while True:
-            submitted = submission(await _api("GET", path))
-            if submitted and ended_at is not None and ended_at > baseline:
+            final = await _api("GET", path)
+            submitted = submission(final)
+            if submitted and ended_at is not None and ended_at > baseline and not waiting_for_job(final):
                 break
             try:
                 params = dict(scope=SCOPE, after_id=self.cursor, delivery_id=delivery_id, limit=1000)
@@ -471,11 +481,11 @@ class WorkflowAgent:
                         content = event.get("content", "")
                         if kind == "__delivery":
                             submitted = submission(event)
-                        # A restart notice begins a new output window. Never reuse
-                        # pre-cut progress as the resumed worker's final answer.
+                        # The server verifies job ownership before issuing proof.
+                        # Never reuse progress from before recovery or a job wake.
                         if kind == "user_message" and row_id:
                             detail = event.get("origin_detail") or {}
-                            if detail.get("subtype") in RESTART_INPUTS:
+                            if event.get("origin") == "background_task" or detail.get("subtype") in RESTART_INPUTS:
                                 baseline, text, ended_at = row_id, "", None
                         if kind == "text":
                             text, text_id = content, row_id
@@ -506,6 +516,9 @@ class WorkflowAgent:
                             self.turns[-1].text = text
                             raise WorkflowError(content or "worker failed")
                         if submitted and ended_at is not None and ended_at > baseline:
+                            final = await _api("GET", path)
+                            if waiting_for_job(final, status):
+                                continue
                             break
                     else:
                         raise httpx.RemoteProtocolError("workflow event stream interrupted")
@@ -514,7 +527,6 @@ class WorkflowAgent:
                 disconnected = disconnected or time.monotonic()
                 await _backoff(disconnected, attempt, error)
                 attempt += 1
-        final = await _api("GET", path)
         if final.get("restart_pending"):
             raise WorkflowError("interrupted_by_restart")
         if not submission(final) or ended_at <= baseline:

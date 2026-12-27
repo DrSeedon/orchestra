@@ -489,13 +489,14 @@ async def bg_job_create(req: BgJobCreateRequest, request: Request = None):
         op_name="_load_bg_create_context",
     )
     from app.antigravity_acp import is_consumer_model
-    creator_session_id = ""
+    from app.mcp_proof import check_mcp_proof, PROOF_HEADER
+    proof = request.headers.get(PROOF_HEADER, "") if request else ""
+    # created_by is caller-supplied. Keep the authenticated creator independent
+    # of the requested target, including for non-consumer workflow workers.
+    creator_session_id = caller_session_id if check_mcp_proof(caller_session_id, proof) else ""
     if is_consumer_model(target.get("model")):
-        from app.mcp_proof import check_mcp_proof, PROOF_HEADER
-        proof = request.headers.get(PROOF_HEADER, "") if request else ""
-        if caller_session_id != session_id or not check_mcp_proof(caller_session_id, proof):
+        if creator_session_id != session_id:
             return JSONResponse({"error": "antigravity_owned_job_proof_required"}, status_code=403)
-        creator_session_id = caller_session_id
     if resolve_local_run:
         if caller_session and not caller_session.get("is_orchestrator"):
             config["agent_workload"] = True
@@ -508,11 +509,8 @@ async def bg_job_create(req: BgJobCreateRequest, request: Request = None):
     config.pop("review_receipt_id", None)
     review_check = None
     if review_job:
-        from app.mcp_proof import check_mcp_proof, PROOF_HEADER
-        proof = request.headers.get(PROOF_HEADER, "") if request else ""
         if (
-            caller_session_id != session_id
-            or not check_mcp_proof(caller_session_id, proof)
+            creator_session_id != session_id
             or target.get("role") not in {"worker", "full-cycle"}
             or target.get("is_orchestrator")
         ):

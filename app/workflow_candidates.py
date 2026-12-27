@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import uuid
 
 from app import db
 from app.session_state import RESTART_INPUTS
@@ -74,6 +75,81 @@ def assignment(connection, run, worker):
                 task_revision=task["task_revision"], contract_sha256=contract_sha256(task))
 
 
+_JOB_STATES = {
+    "completed": {"triggering", "triggered"},  # notification precedes finish_trigger
+    "failed": {"failed"},
+    "timed_out": {"expired"},
+    "expired": {"expired"},
+    "interrupted": {"failed", "cancelled"},
+}
+
+
+def _legacy_creation(connection, worker, anchor, wake, job):
+    # Older jobs have only a caller-supplied creator name. Require the actual
+    # bg_create tool result in this session. A deduplicated request can return
+    # a job created by a different caller in the same scope.
+    prefix = "Background job created: "
+    for row in connection.execute("""
+        SELECT r.content FROM logs r
+         WHERE r.session_id=? AND r.id>? AND r.id<?
+           AND r.type='tool_result' AND r.tool_name='mcp__orchestra__bg_create'
+           AND r.tool_is_error=0 AND r.tool_use_id<>''
+           AND EXISTS (SELECT 1 FROM logs t WHERE t.session_id=r.session_id AND t.type='tool'
+                        AND t.tool_name=r.tool_name AND t.tool_use_id=r.tool_use_id
+                        AND t.id>? AND t.id<r.id)
+    """, (worker["session_id"], anchor["id"], wake["id"], anchor["id"])):
+        if not row[0].startswith(prefix):
+            continue
+        try:
+            receipt = json.loads(row[0][len(prefix):])
+        except ValueError:
+            continue
+        if (isinstance(receipt, dict) and not receipt.get("deduplicated") and receipt.get("status") == "active"
+                and receipt.get("id") == job["id"] and receipt.get("type") == job["type"]
+                and receipt.get("target_name") == worker["name"]
+                and receipt.get("target_scope") == worker["scope"]):
+            return True
+    return False
+
+
+def _own_job_wake(connection, worker, anchor, wake, detail):
+    jid, outcome = detail.get("ref"), detail.get("subtype")
+    if (wake["origin"] != "background_task" or not isinstance(jid, str) or not jid
+            or not isinstance(outcome, str) or outcome not in _JOB_STATES
+            or detail != {"ref": jid, "senders": [jid], "subtype": outcome}):
+        return False
+    if not wake["event_id"]:
+        # A soft drain parks the input as a durable delivery. Its log loses
+        # the direct event ID, so require the exact submitted parking receipt.
+        from app.restart_drain import NS_DRAIN
+
+        delivery_id = str(uuid.uuid5(NS_DRAIN, f"bg:{jid}:{outcome}"))
+        if not connection.execute("""
+            SELECT 1 FROM message_deliveries WHERE delivery_id=? AND user_log_id=?
+               AND source_principal='platform:drain-park' AND state='SUBMITTED'
+               AND target_session_id=? AND target_scope=? AND target_task_id=?
+               AND origin='background_task' AND origin_detail=? AND message_kind='background_task'
+        """, (delivery_id, wake["id"], worker["session_id"], worker["scope"],
+              worker["assignment"]["task_id"], wake["origin_detail"])).fetchone():
+            return False
+    elif wake["event_id"] != f"bgjob:v1:{jid}:{outcome}":
+        return False
+    job = connection.execute("""
+        SELECT id,type,status,config FROM bg_jobs
+         WHERE id=? AND target_session_id=? AND target_name=? AND target_scope=?
+           AND created_by_name=? AND created_at>? AND created_at<=?
+    """, (jid, worker["session_id"], worker["name"], worker["scope"],
+          worker["name"], anchor["ts"], wake["ts"])).fetchone()
+    if not job or job["status"] not in _JOB_STATES[outcome]:
+        return False
+    config = json.loads(job["config"])
+    if not isinstance(config, dict):
+        return False
+    if "_creator_session_id" in config:
+        return config["_creator_session_id"] == worker["session_id"]
+    return _legacy_creation(connection, worker, anchor, wake, job)
+
+
 def _reply_digest(connection, run, worker, delivery_id):
     from app.workflow_sdk import (
         SUCCESS_REASONS, TURN_END, is_acp_error_banner, is_request_too_large,
@@ -95,25 +171,40 @@ def _reply_digest(connection, run, worker, delivery_id):
     if not delivery or not delivery[0]:
         raise ValueError("workflow delivery not submitted")
 
-    # Mirror the SDK's last assistant text in the submitted turn. A later input
-    # cannot supply that turn's answer. Recovery starts a fresh output window.
-    anchored = False
+    # A job can steer a running turn or wake the worker after a successful
+    # intermediate end. Neither case may reuse earlier progress as the answer.
+    anchor = None
+    consumed = set()
     text = ""
     ended = False
+    waiting = False
     for row in connection.execute("""
-        SELECT id,type,content,origin_detail FROM logs WHERE session_id=? AND id>=?
-           AND (type IN ('user_message','text') OR (type='status' AND content LIKE 'turn ended (%'))
+        SELECT id,ts,type,content,origin,origin_detail,event_id FROM logs WHERE session_id=? AND id>=?
+           AND (type IN ('user_message','text') OR (type='status' AND
+                (content LIKE 'turn ended (%' OR content='waiting for bg jobs')))
          ORDER BY id
     """, (sid, delivery[0])):
         if row["id"] == delivery[0]:
-            anchored = row["type"] == "user_message"
+            if row["type"] == "user_message":
+                anchor = row
             continue
-        if ended:
-            raise ValueError("workflow turn superseded")
         if row["type"] == "user_message":
-            if json.loads(row["origin_detail"]).get("subtype") not in RESTART_INPUTS:
+            detail = json.loads(row["origin_detail"])
+            if not isinstance(detail, dict) or not anchor:
                 raise ValueError("workflow input changed")
+            if _own_job_wake(connection, worker, anchor, row, detail):
+                if detail["ref"] in consumed:
+                    raise ValueError("workflow turn superseded")
+                consumed.add(detail["ref"])
+            elif (ended or row["origin"] in {"agent", "background_task"}
+                  or not isinstance(detail.get("subtype"), str) or detail["subtype"] not in RESTART_INPUTS):
+                raise ValueError("workflow turn superseded")
+            ended = waiting = False
             text = ""
+        elif row["type"] == "status" and row["content"] == "waiting for bg jobs":
+            waiting = True
+        elif ended:
+            raise ValueError("workflow turn superseded")
         elif row["type"] == "text":
             text = row["content"]
         else:
@@ -121,7 +212,8 @@ def _reply_digest(connection, run, worker, delivery_id):
             if not terminal or terminal[1] not in SUCCESS_REASONS:
                 raise ValueError("workflow turn failed")
             ended = True
-    if not anchored or not ended or not text.strip() or is_request_too_large(banner=text) or is_acp_error_banner(text):
+    if (not anchor or waiting or not ended or not text.strip()
+            or is_request_too_large(banner=text) or is_acp_error_banner(text)):
         raise ValueError("no successful workflow reply")
     return hashlib.sha256(text.encode()).hexdigest()
 
