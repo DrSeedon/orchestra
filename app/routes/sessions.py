@@ -4168,6 +4168,7 @@ async def execute_merge_session(
                     ),
                     commit_receipt=commit_receipt,
                     acceptance_note=str(req.get("acceptance_note") or ""),
+                    proof=req.get("proof"),
                 )
             except Exception as e:
                 git_ms = max(0, round((time.perf_counter() - git_started) * 1000))

@@ -1659,7 +1659,9 @@ def _strip_leading_task_refs(summary: str) -> str:
     return _HEADER_TASK_REFS_RE.sub("", summary, count=1).lstrip()
 
 
-def _build_squash_message(branch: str, messages: list[str], acceptance_note: str = "") -> str:
+def _build_squash_message(
+    branch: str, messages: list[str], acceptance_note: str = "", *, proof: dict | None = None,
+) -> str:
     """Build squash commit message with task refs prefix and message list.
 
     Squash merge collapses N worker commits into one clean main-branch commit.
@@ -1673,8 +1675,20 @@ def _build_squash_message(branch: str, messages: list[str], acceptance_note: str
         if numeric not in all_refs:
             all_refs.append(numeric)
 
-    if acceptance_note.strip():
-        summary = acceptance_note.strip().splitlines()[0]
+    note = acceptance_note.strip()
+    if note:
+        note = note.splitlines()[0]
+    # A pinned test can be green on both trees. Only the submitted independent
+    # result warrants red_green. Keep other acceptance claims out of the title.
+    stamp = ""
+    if proof:
+        label = proof["check_status"]
+        if proof["independent"]:
+            label = f"{proof['provenance']} {proof['reason']}"
+        stamp = f"[proof: {label}] "
+    note_in_body = bool(proof and not proof["independent"])
+    if note and not note_in_body:
+        summary = note
     elif messages:
         summary = messages[-1]
     else:
@@ -1682,7 +1696,9 @@ def _build_squash_message(branch: str, messages: list[str], acceptance_note: str
     summary = _strip_leading_task_refs(summary)
 
     prefix = ", ".join(all_refs) + ": " if all_refs else ""
-    header = f"{prefix}{summary}"
+    header = f"{prefix}{stamp}{summary}"
+    if note and note_in_body:
+        header += f"\n\nAcceptance note: {note}"
 
     body_lines = "\n".join(f"- {m}" for m in messages)
     if len(messages) > 1:
@@ -1697,8 +1713,11 @@ def _validated_squash_message(
     primary_task_ref: str,
     operation_id: str = "",
     acceptance_note: str = "",
+    proof: dict | None = None,
 ) -> str:
-    message = _build_squash_message(branch, messages, acceptance_note)
+    message = _build_squash_message(
+        branch, messages, acceptance_note, **({"proof": proof} if proof else {}),
+    )
     expected_refs = candidate_refs or ([primary_task_ref] if primary_task_ref else [])
     if not candidate_refs and primary_task_ref:
         message = f"{primary_task_ref if primary_task_ref.startswith('V-') else '#' + primary_task_ref}: {message}"
@@ -2007,9 +2026,11 @@ def merge_worktree_to_main(
     resolve_refs: Callable[[list[str]], list[str]] | None = None,
     commit_receipt: Callable[[dict], dict] | None = None,
     acceptance_note: str = "",
+    proof: dict | None = None,
 ) -> MergeOutcome:
     wt = Path(worktree_path).absolute()
     repo = _resolve_repo(str(wt), repo_path)
+    proof_kwargs = {"proof": proof} if proof else {}
 
     result = None
     worker_head = ""
@@ -2144,6 +2165,7 @@ def merge_worktree_to_main(
                             worker_branch or "worker",
                             _get_commit_messages(str(repo), worker_head, target_branch),
                             acceptance_note,
+                            **proof_kwargs,
                         ),
                         include_public=include_public,
                     )
@@ -2245,6 +2267,7 @@ def merge_worktree_to_main(
                                     primary_task_ref,
                                     operation_id,
                                     acceptance_note,
+                                    proof,
                                 )
                             except (RuntimeError, ValueError) as e:
                                 result = {"ok": False, "error": str(e)}
@@ -2377,7 +2400,7 @@ def merge_worktree_to_main(
                                 commit_msg = (
                                     prepared_squash_message
                                     or _build_squash_message(
-                                        branch, messages, acceptance_note,
+                                        branch, messages, acceptance_note, **proof_kwargs,
                                     )
                                 )
                                 reflog_msg = f"merge: {commit_msg.splitlines()[0]}" if commit_msg else f"merge: {branch}"

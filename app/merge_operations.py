@@ -2432,7 +2432,7 @@ async def _run_operation(operation_id: str) -> None:
                                 "accepted_task_run_id": (
                                     decision.get("task_run_id", "") if record["accepted_task_id"] else None
                                 ),
-                                **({"goal": oracle} if source == "goal_v2" else {}),
+                                **({"goal": oracle, "proof": acceptance} if source == "goal_v2" else {}),
                             } if "task_outcome" in admission else {}),
                             "operation_id": operation_id,
                             "target": str(target.get("branch") or ""),

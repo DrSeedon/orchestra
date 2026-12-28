@@ -79,7 +79,7 @@ Either roster; high-stakes architecture, data science, or game design decisions.
 
 1. **Blind.** Same brief in parallel: independent approach, assumptions, checks.
 2. **Anonymous Cross-Critique + hybrid.** Relay proposals as in B. Require evidenced critiques and a hybrid merging compatible parts, resolving conflicts, and listing acceptance checks. Plan synthesis upfront; freeze one hybrid without another turn. If none is defensible, close handles, report the gap, stop.
-3. **Red-Team.** Adversaries review frozen hybrid + brief in parallel. Cite decision, evidence/reproducible counterexample, impact, and check/mitigation per new material defect. Else return exactly `NO_NEW_DEFECTS_FOUND` (never invent defects). Close handles, stop; report findings, open assumptions, missing reviews.
+3. **Red-Team.** Adversaries review frozen hybrid + brief in parallel. Report coverage and all new evidenced defects with severity, impact and check. Flag gaps. Return exactly `NO_NEW_DEFECTS_FOUND` only with full coverage and no defects. Coordinator prioritizes, reports gaps, closes handles and stops.
 
 Example: a forecasting hybrid combining a time split and rolling features can fail red-team if feature `t` reads `t+1`, breaching the cutoff.
 

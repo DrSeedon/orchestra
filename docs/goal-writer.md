@@ -41,6 +41,11 @@ Selectors such as `tests/test_example.py::test_case` pin the file. The writer
 does not execute the command, infer paths from shell scripts or confer a
 verification result. A missing test at the base is never proof of a change.
 
+Pinned tests that import numeric limits from unpinned product code can falsely
+earn `pinned` + `red_green` when only the limit changes. Use a literal in the
+pinned test so the unchanged measurement still fails (`candidate_failed`), or
+list the limits file in `acceptance_manifest` so edits trigger `oracle_input_mutated`.
+
 Repeat the same delivery ID or task request key and inputs after a lost
 response. Git movement does not change the stored baseline. Contract edits
 advance the revision and keep the original base. Changing selected paths

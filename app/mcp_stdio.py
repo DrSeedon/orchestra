@@ -3363,6 +3363,8 @@ def _compact_merge_result(result: dict[str, Any]) -> dict[str, Any]:
         compact["acceptance"] = {
             "check_status": acceptance["check_status"],
             "reason": acceptance.get("reason", ""),
+            **{key: acceptance[key] for key in ("provenance", "independent", "receipt_id")
+               if key in acceptance},
         }
     compact["test_gate"] = gate(test)
     compact["mutation_gate"] = gate(mutation)

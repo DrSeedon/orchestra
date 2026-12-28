@@ -8,8 +8,9 @@
 ### Choosing evidence
 - **T1 code** — With the v2 writer enabled, orchestrators can opt in at `task_create` or new-task `spawn_worker` (`task_update` for existing tasks). Pass flat `accept_criterion`, literal `accept_command` with explicit test paths and `accept_env="default"`. Otherwise use legacy `auto_task_acceptance_command` on spawn or `acceptance_command` on tasks.
 - For executable v2 goals, `verify_task` defaults to advisory. Only the parent orchestrator submits a direct child's clean commit via `verify_task(worker=name, submit=True)`. If pending, read `verify_task(operation_id=...)` on wake without polling. Allow one submission plus at most two fixes. Stop and escalate if the same failure repeats.
+- For risky or measurable T1 work (billing, migrations, auth, recovery, benchmarks), put numeric limits directly in the parent's pinned test as literals or list the limits file in `acceptance_manifest`. Never import limits from editable product code. Keep small routine fixes lightweight.
 - Claim verification only for a current submission with independently pinned `red_green` evidence. Author-only tests (`author_tested`) and checks already green on the base (`invariant`) cannot prove a change.
-- **T2 artifact** — Show a preview first. A v2 `accept_criterion` alone declares the goal. Record objective checks and the artifact digest. Claim delivery only when the target confirms those bytes. Neither preview nor delivery proves quality.
+- **T2 artifact** — Show a preview first. For measurable visual or 3D work, put numeric limits in `accept_criterion`. A v2 criterion alone declares the goal. Record objective checks and the artifact digest. Claim delivery only when the target confirms those bytes. Neither preview nor delivery proves quality.
 - **T3 quick copilot** — Answer directly without a goal or verification loop.
 
 ### Worker assignment, WIP gate & archival
