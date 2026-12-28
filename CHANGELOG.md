@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** MCP timer, approval and outbox listings now return JSON arrays for empty, single-item and multi-item results.
+
 - **Changed** Goal merges show proof in squash subjects and compact receipts. Review guidance covers pinned limits, disclosure of changed checks and reporting all evidenced defects with coverage.
 
 - **Fixed** Codex now reports oversized requests (HTTP 413) with recovery steps and stops automatic retries and scheduled compaction until recovery.

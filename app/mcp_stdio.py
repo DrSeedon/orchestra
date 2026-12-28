@@ -179,9 +179,8 @@ READ_ONLY_MCP_TOOLS = frozenset({
 }) | _META_ORCHESTRA_TOOLS
 
 # Bound native lists/objects after FastMCP has rendered their final text blocks.
-_BOUNDED_STRUCTURED_TOOLS = frozenset({
-    "list_timers", "list_approvals", "list_pending_deliveries", "outbox_list", "skill_search",
-})
+_RECORD_LIST_TOOLS = frozenset({"list_timers", "list_approvals", "outbox_list"})
+_BOUNDED_STRUCTURED_TOOLS = _RECORD_LIST_TOOLS | {"list_pending_deliveries", "skill_search"}
 
 REDUCER_MCP_TOOLS = frozenset({
     "send_message",
@@ -289,13 +288,15 @@ def _root_exception(exc: BaseException) -> BaseException:
 
 
 def _result_from_content(content: list[Any]) -> Any:
-    if len(content) != 1 or not isinstance(content[0], TextContent):
-        return None
-    text = content[0].text
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        return text
+    values = []
+    for item in content:
+        if not isinstance(item, TextContent):
+            return None
+        try:
+            values.append(json.loads(item.text))
+        except (json.JSONDecodeError, TypeError):
+            values.append(item.text)
+    return values[0] if len(values) == 1 else values
 
 
 def _present_bounded_output(text: str, *, preview_header: str = "") -> str:
@@ -364,6 +365,13 @@ class OrchestraMCP(FastMCP):
 
     async def list_tools(self):
         tools = await super().list_tools()
+        # Clients validate the final envelope, including receipts for archived lists.
+        for tool in tools:
+            schema = tool.outputSchema
+            if tool.name in _RECORD_LIST_TOOLS and schema is not None:
+                rows = schema["properties"]["result"]
+                receipt = {"type": "object", "required": ["result_id", "next_cursor", "complete"]}
+                tool.outputSchema = {**schema, "properties": {"result": {"anyOf": [rows, receipt]}}}
         offered = self._offered_names({tool.name for tool in tools}) - _META_ORCHESTRA_TOOLS
         if ROLE in NARROW_TOOL_ROLES or os.environ.get("ORCHESTRA_MCP_COMPACT", "1") != "1":
             return [tool for tool in tools if tool.name in offered]
@@ -387,7 +395,7 @@ class OrchestraMCP(FastMCP):
                 continue
             if tool.name in descriptions:
                 tool = tool.model_copy(update={"description": descriptions[tool.name]})
-            if tool.name in _TIMER_TOOLS or tool.name in {"spawn_worker", "task_create", "task_update"}:
+            if tool.name in _TIMER_TOOLS or tool.name in {"spawn_worker", "merge_worker", "task_create", "task_update"}:
                 # Omit generated labels in the 16 KB compact catalog. Keep
                 # every argument, type, default and validation constraint.
                 tool = tool.model_copy(deep=True)
@@ -638,9 +646,6 @@ class OrchestraMCP(FastMCP):
         if name in _BOUNDED_STRUCTURED_TOOLS:
             text_size = sum(len(item.text) for item in content) + max(0, len(content) - 1)
             over_text_budget = text_size > MCP_OUTPUT_MAX_CHARS
-            if over_text_budget and not isinstance(converted, tuple):
-                # FastMCP returns bare list annotations as one JSON block per record.
-                result = [json.loads(item.text) for item in content]
             serialized = (
                 json.dumps(result, ensure_ascii=False, indent=2) if over_text_budget
                 else json.dumps(result, ensure_ascii=False, separators=(",", ":"))
@@ -648,6 +653,9 @@ class OrchestraMCP(FastMCP):
             if len(serialized) > MCP_OUTPUT_MAX_CHARS:
                 presented = _present_bounded_output(serialized)
                 return mcp_tool_result(result=json.loads(presented), text=presented)
+            if name in _RECORD_LIST_TOOLS:
+                # FastMCP still emits one text block per item, including none for [].
+                return mcp_tool_result(result=result, text=serialized)
 
         return CallToolResult(
             content=list(content),
@@ -4633,7 +4641,7 @@ async def set_timer(body: str, idempotency_key: str, kind: str = "follow_up", de
 
 
 @mcp.tool()
-async def list_timers() -> list:
+async def list_timers() -> list[dict[str, Any]]:
     """Inspect this agent's durable timers and their fire/cancellation state."""
     return await _api("GET","/api/timers",params={"recipient":WORKER_NAME,"scope":SCOPE})
 
@@ -4656,7 +4664,7 @@ async def request_approval(action: str, summary: str, payload: dict | None = Non
 
 
 @mcp.tool()
-async def list_approvals() -> list:
+async def list_approvals() -> list[dict[str, Any]]:
     """Inspect this agent's deferred approval cards."""
     return await _api("GET","/api/approvals",params={"recipient":WORKER_NAME,"scope":SCOPE})
 
@@ -4668,7 +4676,7 @@ async def cancel_approval(approval_id: str) -> dict:
 
 
 @mcp.tool()
-async def outbox_list(limit: int = 100) -> list:
+async def outbox_list(limit: int = 100) -> list[dict[str, Any]]:
     """Inspect this agent's durable outbound queue and dispatch results."""
     return await _api("GET","/api/outbox",params={"recipient":WORKER_NAME,"scope":SCOPE,"limit":limit})
 

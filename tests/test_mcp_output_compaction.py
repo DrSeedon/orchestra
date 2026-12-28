@@ -187,14 +187,14 @@ async def test_formatted_tools_preserve_short_text_and_paginate_long_text(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("name", "path", "bare_list"), [
+@pytest.mark.parametrize(("name", "path", "array_text"), [
     ("skill_search", None, False),
     ("list_timers", "/api/timers", True),
     ("list_approvals", "/api/approvals", True),
     ("list_pending_deliveries", "/api/pending-deliveries", False),
     ("outbox_list", "/api/outbox", True),
 ])
-async def test_native_list_tools_keep_short_mcp_shape_and_archive_long_json(monkeypatch, name, path, bare_list):
+async def test_native_list_tools_keep_short_mcp_shape_and_archive_long_json(monkeypatch, name, path, array_text):
     row = {"description": 'café "example" \\'}
     records = [row]
     payload = {"deliveries": records} if name == "list_pending_deliveries" else records
@@ -205,11 +205,12 @@ async def test_native_list_tools_keep_short_mcp_shape_and_archive_long_json(monk
 
     short_result = await _call(name)
     assert not short_result.isError
-    assert short_result.structuredContent == {"result": row if bare_list else payload, "error": None}
-    blocks = [payload] if isinstance(payload, dict) else records
-    assert [block.text for block in short_result.content] == [
-        json.dumps(block, ensure_ascii=False, indent=2) for block in blocks
-    ]
+    assert short_result.structuredContent == {"result": payload, "error": None}
+    if array_text:
+        expected = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+    else:
+        expected = json.dumps(row if name == "skill_search" else payload, ensure_ascii=False, indent=2)
+    assert [block.text for block in short_result.content] == [expected]
 
     records.extend({"description": f"{index} " + row["description"] * 500} for index in range(5))
     long_result = await _call("orchestra_tool_call", {"tool": name})
