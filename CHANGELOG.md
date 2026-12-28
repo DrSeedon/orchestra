@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Codex now reports oversized requests (HTTP 413) with recovery steps and stops automatic retries and scheduled compaction until recovery.
+
 - **Added** Kesha handoff replies can return to the originating chat or use an explicit recipient. Replies without routing options still go to the primary owner.
 
 - **Fixed** `scripts/orch-capsule-run` now re-execs under the repository `.venv/bin/python` (or linked-worktree common root) when launched from a Python missing `httpx`, preserving symlink-resolved paths, arguments, and an `ORCH_CAPSULE_VENV_REEXEC` loop guard.

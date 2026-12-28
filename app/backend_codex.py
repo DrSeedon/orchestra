@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncIterator, Callable, Optional
 
+from app.antigravity_acp import REQUEST_TOO_LARGE, is_request_too_large
 from app.codex_speed import CODEX_FAST_ALLOWANCE, CODEX_FAST_API_MULTIPLIER, CodexSpeed
 from app.runtime_process_group import RuntimeProcessGroup
 from app.backend_jsonrpc import (
@@ -617,6 +618,14 @@ def _orchestra_full_mcp_tools() -> tuple[str, ...]:
     # resolve_merge_operation and send_chart were absent only because their registrations
     # postdated the deleted static allowlist; neither omission expressed an access policy.
     return tuple(sorted(registered - _ORCHESTRA_MCP_TOOL_EXCLUSIONS))
+
+
+def _is_codex_request_too_large(error: object) -> bool:
+    """Codex may put the HTTP status only inside a tagged transport error."""
+    if is_request_too_large(error=error):
+        return True
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    return isinstance(info, dict) and any(is_request_too_large(error=v) for v in info.values())
 
 
 class CodexProtocolError(RuntimeError):
@@ -2806,17 +2815,20 @@ class CodexBackend(JsonRpcStdioTransport):
                 self._seen_compact_items.add(item_id)
         elif method == "error":
             err_payload = params.get("error") or {}
-            banned_cls = self._classify_route_error(err_payload)
+            model_error = self._classify_route_error(err_payload)
             op.error = {**err_payload, "willRetry": params.get("willRetry")}
             op.times.setdefault("error", round(time.monotonic() - op.started_at, 3))
-            if banned_cls == "credentials" or params.get("willRetry") is not True:
+            if model_error in ("credentials", REQUEST_TOO_LARGE) or params.get("willRetry") is not True:
                 self._fail_compact_operation(op, "error")
         elif method == "turn/completed":
             turn = params.get("turn") or {}
             status = turn.get("status")
             op.terminal = status if status in ("completed", "failed", "interrupted") else "unsupported"
             op.remote_outcome = op.terminal
-            if turn.get("error") and not op.error:
+            # A retryable transport warning can precede a definitive size rejection.
+            if turn.get("error") and (not op.error or (
+                not op.future.done() and _is_codex_request_too_large(turn["error"])
+            )):
                 op.error = dict(turn["error"])
                 self._classify_route_error(op.error)
             op.times.setdefault("terminal", round(time.monotonic() - op.started_at, 3))
@@ -2860,7 +2872,11 @@ class CodexBackend(JsonRpcStdioTransport):
     def _fail_compact_operation(op: _CompactOperation, status: str) -> None:
         if op.future.done():
             return
-        detail = sanitize_sensitive_text(str(op.error.get("message") or ""))
+        # Preserve a structured-only 413 across the exception boundary without its body.
+        if _is_codex_request_too_large(op.error):
+            detail = "HTTP 413"
+        else:
+            detail = sanitize_sensitive_text(str(op.error.get("message") or ""))
         error = RuntimeError(f"Codex compact {status}" + (f": {detail}" if detail else ""))
         op.future.set_exception(error)
 
@@ -2919,6 +2935,10 @@ class CodexBackend(JsonRpcStdioTransport):
             model_error = self._classify_route_error(error)
             if is_permanent_ban and self.is_alive:
                 asyncio.create_task(self.disconnect())
+            if model_error == REQUEST_TOO_LARGE:
+                # The terminal owns the single session diagnosis, even on willRetry.
+                self._turn_compaction = None
+                return []
             quota_exhausted = error.get("codexErrorInfo") in (
                 "usageLimitExceeded", "sessionBudgetExceeded",
             )
@@ -3456,6 +3476,8 @@ class CodexBackend(JsonRpcStdioTransport):
                 "interrupted": "interrupted",
                 "failed": "error",
             }.get(status, status)
+            if model_error == REQUEST_TOO_LARGE:
+                stop_reason = REQUEST_TOO_LARGE
 
         totals = self._accounting_totals(usage if isinstance(usage, dict) else turn.get("usage")) or {}
         if totals:
@@ -3544,14 +3566,13 @@ class CodexBackend(JsonRpcStdioTransport):
                     f"Deferred interrupt ended with native status {status!r}",
                     {"model_error": "error"},
                 ))
-        if not ok and (error.get("message") or error.get("codexErrorInfo") in (
+        quota_exhausted = not ok and error.get("codexErrorInfo") in (
             "usageLimitExceeded", "sessionBudgetExceeded",
-        )):
+        )
+        if not ok and model_error != REQUEST_TOO_LARGE and (error.get("message") or quota_exhausted):
             events.append(AgentEvent("error", error.get("message") or "Codex quota exhausted", {
                 "model_error": model_error,
-                "codex_quota_exhausted": error.get("codexErrorInfo") in (
-                    "usageLimitExceeded", "sessionBudgetExceeded",
-                ),
+                "codex_quota_exhausted": quota_exhausted,
                 "provider_turn_id": turn_id,
             }))
         if measured is None:
@@ -3714,6 +3735,8 @@ class CodexBackend(JsonRpcStdioTransport):
                 return "credentials"
         elif classify_and_trip_if_banned("codex", payload=error, account_id=account_id) == "credentials":
             return "credentials"
+        if _is_codex_request_too_large(error):
+            return REQUEST_TOO_LARGE
         info = error.get("codexErrorInfo")
         if isinstance(info, dict) and any(key in info for key in (
             "httpConnectionFailed",

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app import agentic_compact, background_turns, db, temp_rules, timers, worker_templates
+from app.antigravity_acp import is_request_too_large as is_provider_request_too_large
 from app.codex_speed import CodexSpeed, codex_speed_view
 from app.events import AgentEvent, InjectedMessage, MessageProvenance
 from app.models import (
@@ -5357,11 +5358,16 @@ class AgentSession:
             raise
         except Exception as exc:
             detail = err_text(exc)
-            self._log("error", f"native Codex compact failed: {detail}")
+            oversized = is_provider_request_too_large(error=exc) or is_provider_request_too_large(error=detail)
+            if oversized:
+                detail = self._record_request_too_large()
+            else:
+                self._log("error", f"native Codex compact failed: {detail}")
             return {
                 "ok": False,
                 "mode": "native",
                 "error": detail,
+                **({"request_too_large": True} if oversized else {}),
                 "before_pct": before_pct,
                 "thread_id": self.session_id,
                 "compact_diagnostics": getattr(exc, "compact_diagnostics", {}),
