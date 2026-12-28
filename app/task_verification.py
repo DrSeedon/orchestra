@@ -153,7 +153,7 @@ def _contract(subject):
     return contract
 
 
-def _candidate(worker):
+def _candidate_git(worker):
     path = worker["worktree_path"]
     env = bounded_git_env(path)
     # No inherited service environment, ambient Git configuration or optional index writes.
@@ -170,17 +170,44 @@ def _candidate(worker):
             raise Refused("candidate_unavailable")
         return p.stdout.decode().strip()
 
-    common, head, tree = git("rev-parse", "--path-format=absolute", "--git-common-dir",
-                             "HEAD", "HEAD^{tree}").splitlines()
+    return git
+
+
+def _identity(worker, git):
+    common, head, tree, branch = git(
+        "rev-parse", "--path-format=absolute", "--git-common-dir",
+        "HEAD", "HEAD^{tree}", "--symbolic-full-name", "HEAD",
+    ).splitlines()
     expected = worker["spawn_git_common_dir"] or str(Path(worker["scope"]) / ".git")
     if (Path(common).resolve() != Path(expected).resolve()
             or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head)
             or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", tree)
-            or git("symbolic-ref", "HEAD") != "refs/heads/" + worker["branch"]
-            or git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
-            or git("rev-parse", "HEAD") != head):
+            or branch != "refs/heads/" + worker["branch"]):
         raise Refused("clean_committed_candidate_required")
     return head, tree
+
+
+def _require_clean(git):
+    if git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+        raise Refused("clean_committed_candidate_required")
+
+
+def _candidate(worker):
+    git = _candidate_git(worker)
+    candidate = _identity(worker, git)
+    _require_clean(git)
+    if git("rev-parse", "HEAD") != candidate[0]:
+        raise Refused("clean_committed_candidate_required")
+    return candidate
+
+
+def _recheck_candidate(worker, candidate):
+    # An unchanged HEAD and index cannot rule out unstaged or untracked edits
+    # while waiting for the lock. Recheck cleanliness, then pin all refs at once.
+    git = _candidate_git(worker)
+    _require_clean(git)
+    if _identity(worker, git) != candidate:
+        raise Refused("verification_stale")
 
 
 def _check_snapshot(receipt, tree, fields):
@@ -191,9 +218,8 @@ def _check_snapshot(receipt, tree, fields):
         raise Refused("verification_stale")
 
 
-def _snapshot(subject, receipt=None):
-    contract = _contract(subject)
-    head, tree = _candidate(subject.worker)
+def _snapshot(subject, contract, candidate, receipt=None):
+    head, tree = candidate
     fields = dict(
         scope=subject.run["scope"], task_id=subject.worker["task_id"],
         task_run_id=subject.run["receipt_id"], task_stable_id=subject.task["stable_id"],
@@ -204,7 +230,7 @@ def _snapshot(subject, receipt=None):
     )
     if receipt:
         _check_snapshot(receipt, tree, fields)
-    return contract, tree, fields
+    return tree, fields
 
 
 def _public(row, *, cached=False, stale=False):
@@ -219,11 +245,23 @@ def _public(row, *, cached=False, stale=False):
 def _admit(actor_id, worker, submit, retry_of=""):
     if not _enabled():
         raise Refused("verification_disabled")
+    with db._conn() as conn:
+        initial = _assignment(conn, actor_id, worker=worker, submit=submit)
+    candidate = _candidate(initial.worker)
     with active_runtime().operation(), db._conn() as conn:
         subject = _assignment(conn, actor_id, worker=worker, submit=submit)
-        _, tree, fields = _snapshot(subject)
+        # A refresh may have projected a title edit. It must not switch the
+        # assignment or acceptance contract beneath this worktree probe.
+        if (not subject.same_binding(initial)
+                or subject.task["acceptance_command"] != initial.task["acceptance_command"]
+                or json.loads(subject.task["acceptance_oracle_json"] or "{}")
+                != json.loads(initial.task["acceptance_oracle_json"] or "{}")):
+            raise Refused("assignment_changed")
+        tree, fields = _snapshot(subject, _contract(subject), candidate)
         mode = "gate_verify" if submit else "advisory_check"
         operation_id = uuid4().hex
+        if not retry_of:
+            _recheck_candidate(subject.worker, candidate)
         conn.execute("BEGIN IMMEDIATE")
         if subject != _assignment(conn, actor_id, worker=worker, submit=submit):
             raise Refused("assignment_changed")
@@ -234,8 +272,7 @@ def _admit(actor_id, worker, submit, retry_of=""):
                     or (submit and source["requested_by_session_id"] != actor_id)):
                 raise Refused("verification_retry_unavailable")
             _check_snapshot(source, tree, fields)
-            if _candidate(subject.worker) != (fields["worker_head"], tree):
-                raise Refused("verification_stale")
+            _recheck_candidate(subject.worker, candidate)
         saved = db.review_receipt_reserve(dict(
             **fields, receipt_id=operation_id, runtime="oracle", reviewer_model="",
             model_source="unknown", task_source=subject.run["task_source"],
@@ -273,16 +310,21 @@ def read(actor_id, operation_id):
         row = _operation(conn, operation_id)
         subject = _assignment(conn, actor_id, receipt=row)
         try:
-            _snapshot(subject, row)
+            contract = _contract(subject)
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
             return _public(row, stale=True)
-        return _public(row)
+    try:
+        _snapshot(subject, contract, _candidate(subject.worker), row)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+        return _public(row, stale=True)
+    return _public(row)
 
 
 def _current(conn, row):
     subject = _assignment(conn, row["requested_by_session_id"], receipt=row,
                           submit=row["verification_kind"] == "gate_verify")
-    contract, _, _ = _snapshot(subject, row)
+    contract = _contract(subject)
+    _snapshot(subject, contract, _candidate(subject.worker), row)
     return subject, contract
 
 

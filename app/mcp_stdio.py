@@ -20,7 +20,7 @@ import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Literal
@@ -1035,6 +1035,8 @@ _KEYED_POST_SEND_RETRY_ERRORS = (
     httpx.WriteError,
     httpx.CloseError,
 )
+_VERIFICATION_PATH = "/api/task-verifications"
+_VERIFICATION_DISCONNECTS = (*_KEYED_POST_SEND_RETRY_ERRORS, httpx.ReadTimeout, httpx.WriteTimeout)
 _TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 _CLASS2_SEND_RE = re.compile(r"^/api/sessions/[^/]+/send$")
 _CLASS2_INITIAL_DELIVERY_RE = re.compile(
@@ -1224,7 +1226,7 @@ async def _api(method: str, path: str, *, retry_on_restart: bool = True, **kwarg
             request_id=request_id,
             details={"method": method, "path": path},
         )
-    t = kwargs.pop("timeout", 30)
+    t = kwargs.pop("timeout", 60 if method == "POST" and path == _VERIFICATION_PATH else 30)
     json_payload = kwargs.get("json")
     params_payload = kwargs.get("params")
     is_keyed = _is_keyed_mutation(method, path, json_payload, idempotency_key)
@@ -4048,6 +4050,31 @@ async def worker_wip(name: str, base_ref: str = "") -> str:
     return _present_bounded_output("\n".join(parts), preview_header=preview_header + header)
 
 
+async def _post_verification(payload: dict):
+    # Receipt replay is specific to the current assignment and clean commit.
+    # Keep this recovery separate from the generic keyed mutation retry loop.
+    for attempt in range(2):
+        try:
+            return await _api("POST", _VERIFICATION_PATH, json=payload)
+        except _VERIFICATION_DISCONNECTS as exc:
+            error = _transport_error("POST", _VERIFICATION_PATH, exc, uuid.uuid4().hex)
+        except ApiToolError as exc:
+            if exc.status is not None or exc.code not in {"transport_timeout", "transport_error", "connect_error"}:
+                raise
+            if not attempt and (exc.details.get("request_not_sent") or exc.code == "connect_error"
+                                or (exc.code == "transport_error" and not exc.outcome_unknown)):
+                raise
+            error = exc
+        if attempt:
+            raise replace(
+                error, outcome_unknown=True, retryable=False,
+                message=f"{error.message} Verification outcome unknown. Repeat the same verify_task call "
+                        "on the same clean commit. It is idempotent and retrieves any pending operation_id "
+                        "without creating a duplicate.",
+            ) from error
+        await asyncio.sleep(_retry_backoff_delay_s(0, _RETRY_BASE_DELAY_S))
+
+
 @mcp.tool()
 async def verify_task(worker: str = "", operation_id: str = "", submit: bool = False) -> str:
     """Check your current clean commit, or a direct child's commit as its orchestrator.
@@ -4060,20 +4087,18 @@ async def verify_task(worker: str = "", operation_id: str = "", submit: bool = F
     operation_id="retry:<original id>" and the same worker and submit arguments.
     For a gate retry the parent supplies worker="<child>" and submit=True.
     """
+    payload = {"worker": worker, "submit": submit}
     if operation_id.startswith("retry:"):
         retry_of = operation_id.removeprefix("retry:")
         if not re.fullmatch("[a-f0-9]{32}", retry_of):
             raise ToolError("Retry verification with retry:<original operation_id>.")
-        result = await _api("POST", "/api/task-verifications",
-                            json={"worker": worker, "submit": submit, "retry_of": retry_of})
+        payload["retry_of"] = retry_of
     elif operation_id:
         if worker or submit or not re.fullmatch("[a-f0-9]{32}", operation_id):
             raise ToolError("Read verification with a valid operation_id alone.")
-        result = await _api("GET", f"/api/task-verifications/{operation_id}")
-    else:
-        result = await _api("POST", "/api/task-verifications",
-                            json={"worker": worker, "submit": submit})
-    return json.dumps(result, sort_keys=True)
+        result = await _api("GET", f"{_VERIFICATION_PATH}/{operation_id}")
+        return json.dumps(result, sort_keys=True)
+    return json.dumps(await _post_verification(payload), sort_keys=True)
 
 
 @mcp.tool()

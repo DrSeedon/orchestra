@@ -10,6 +10,8 @@
 
 - **Changed** Goal merges show proof in squash subjects and compact receipts. Review guidance covers pinned limits, disclosure of changed checks and reporting all evidenced defects with coverage.
 
+- **Fixed** `verify_task` now recovers pending operation IDs after a timeout or disconnect and holds the task lock for fewer Git checks.
+
 - **Fixed** Codex now reports oversized requests (HTTP 413) with recovery steps and stops automatic retries and scheduled compaction until recovery.
 
 - **Added** Kesha handoff replies can return to the originating chat or use an explicit recipient. Replies without routing options still go to the primary owner.
