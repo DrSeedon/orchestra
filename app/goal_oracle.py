@@ -38,8 +38,16 @@ _GIT_ENV = {
 }
 
 
+_MAX_MUTATED_PATHS = 20
+
+
 class _Refusal(Exception):
-    """Fixed diagnostics only. Never return command text, paths or tool output."""
+    """Fixed diagnostics only, except validated mutated_paths on oracle_input_mutated."""
+
+    def __init__(self, reason: str, mutated_paths: Iterable[str] = ()):
+        super().__init__(reason)
+        self.reason = reason
+        self.mutated_paths: tuple[str, ...] = tuple(sorted({p for p in mutated_paths if p}))
 
 
 def _oid(value: object) -> str:
@@ -387,7 +395,11 @@ def _snapshots(repo: str, head: str, contract: dict) -> tuple[_Tree, _Tree, goal
         selection = goal_writer.selection(repo, head, contract)
     except ValueError as exc:
         if str(exc) in {"oracle_input_mutated", "missing_candidate_test"}:
-            raise _Refusal(str(exc)) from exc
+            raise _Refusal(
+                str(exc),
+                mutated_paths=getattr(exc, "mutated_paths", ())
+                if str(exc) == "oracle_input_mutated" else (),
+            ) from exc
         raise _Refusal("invalid_contract") from exc
 
     keep_paths = (
@@ -401,13 +413,16 @@ def _snapshots(repo: str, head: str, contract: dict) -> tuple[_Tree, _Tree, goal
     sparse_filter = _sparse_filter(repo, refs=(base, head), keep_paths=keep_paths)
     old = _tree(repo, base, sparse_filter=sparse_filter)
     candidate = _tree(repo, head, sparse_filter=sparse_filter)
+    mutated_pins: set[str] = set()
     for name, blob in pins.items():
         if name not in old or old[name][0] not in _REGULAR or old[name][1] != blob:
             raise _Refusal("invalid_contract")
         if name in selection.modified:
             old[name] = candidate[name]
         elif candidate.get(name) != old[name]:
-            raise _Refusal("oracle_input_mutated")
+            mutated_pins.add(name)
+    if mutated_pins:
+        raise _Refusal("oracle_input_mutated", mutated_paths=sorted(mutated_pins))
     for name in selection.added:
         if name in old or any(p.startswith(name + "/") for p in old):
             raise _Refusal("invalid_contract")
@@ -608,7 +623,9 @@ def evaluate_candidate(
     try:
         _evaluate(contract, worktree_path, timeout, out)
     except _Refusal as exc:
-        out["reason"] = str(exc)
+        out["reason"] = exc.reason
+        if exc.reason == "oracle_input_mutated" and exc.mutated_paths:
+            out["mutated_paths"] = list(exc.mutated_paths)[:_MAX_MUTATED_PATHS]
     except (ImportError, OSError, subprocess.SubprocessError, ValueError, TypeError, OverflowError):
         out["reason"] = "snapshot_failed"
     return out

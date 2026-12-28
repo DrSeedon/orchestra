@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import os
 from pathlib import Path, PurePosixPath
@@ -202,6 +203,14 @@ class TestSelection:
         return "pinned" if self.targets else "unknown"
 
 
+class OracleInputMutatedError(ValueError):
+    """Raised when pinned, support, or ancestor config inputs change."""
+
+    def __init__(self, mutated_paths: Iterable[str] = ()):
+        super().__init__("oracle_input_mutated")
+        self.mutated_paths: tuple[str, ...] = tuple(sorted({p for p in mutated_paths if p}))
+
+
 def selection(repo: str, head: str, contract: dict) -> TestSelection:
     """Reconstruct proof eligibility from immutable inputs at evaluation and admission."""
     configs = set()
@@ -227,6 +236,7 @@ def selection(repo: str, head: str, contract: dict) -> TestSelection:
     # gate runs under a transaction and must never export blobs or run tests.
     delta = _git(repo, "diff-tree", "-r", "--raw", "--no-commit-id", "--no-renames",
                  "-z", contract["base_sha"], head, "--").split("\0")
+    mutated: set[str] = set()
     for index in range(0, len(delta) - 1, 2):
         before, after, *_ = delta[index].removeprefix(":").split()
         name = delta[index + 1]
@@ -234,14 +244,19 @@ def selection(repo: str, head: str, contract: dict) -> TestSelection:
         if name in pins:
             if (contract["required"] is not False or name not in targets or not _test_file(path)
                     or before != after or after not in {"100644", "100755"}):
-                raise ValueError("oracle_input_mutated")
-            modified.add(name)
+                mutated.add(name)
+            else:
+                modified.add(name)
         elif (_support_file(path, support) or (path.name in _CONFIG and path.parent in ancestors)):
-            raise ValueError("oracle_input_mutated")
+            mutated.add(name)
         elif is_target(name):
             if before != "000000" or after not in {"100644", "100755"}:
-                raise ValueError("missing_candidate_test")
+                if not mutated:
+                    raise ValueError("missing_candidate_test")
+                continue
             added.add(name)
+    if mutated:
+        raise OracleInputMutatedError(mutated)
     return TestSelection(targets | added, added, modified)
 
 

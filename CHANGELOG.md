@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Changed** Goals v2 verification receipts now surface up to 20 sorted, deduplicated, strictly validated repo-relative `mutated_paths` when failing with `reason="oracle_input_mutated"` (pinned inputs, non-test helpers, or ancestor config files).
+
 - **Fixed** MCP timer, approval and outbox listings now return JSON arrays for empty, single-item and multi-item results.
 
 - **Changed** Goal merges show proof in squash subjects and compact receipts. Review guidance covers pinned limits, disclosure of changed checks and reporting all evidenced defects with coverage.

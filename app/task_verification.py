@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from app import db, mailbox, task_store, work_review
@@ -410,6 +410,22 @@ def submitted_gate(*, scope: str, task_stable_id: str, task_run_id: str,
     }
 
 
+_MAX_MUTATED_PATHS = 20
+_MAX_MUTATED_PATH_LEN = 240
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _is_safe_mutated_path(value: object) -> bool:
+    if not isinstance(value, str) or not value or len(value) > _MAX_MUTATED_PATH_LEN:
+        return False
+    if value.startswith(("/", "~")) or "\\" in value or _CONTROL_CHARS_RE.search(value):
+        return False
+    path = PurePosixPath(value)
+    if path.is_absolute() or path.as_posix() != value:
+        return False
+    return bool(path.parts) and all(part not in {"", ".", ".."} for part in path.parts)
+
+
 def _result(raw, row):
     # Do not persist command text, paths, exception strings or arbitrary engine output.
     statuses = {"passed", "failed", "inconclusive"}
@@ -434,6 +450,15 @@ def _result(raw, row):
         if code is not None and (type(code) is not int or not -255 <= code <= 255):
             raise Refused("invalid_oracle_result")
         result[key] = code
+    if "mutated_paths" in raw and raw["mutated_paths"] is not None:
+        if result["reason"] != "oracle_input_mutated":
+            raise Refused("invalid_oracle_result")
+        raw_paths = raw["mutated_paths"]
+        if not isinstance(raw_paths, list) or len(raw_paths) > _MAX_MUTATED_PATHS:
+            raise Refused("invalid_oracle_result")
+        if any(not _is_safe_mutated_path(item) for item in raw_paths):
+            raise Refused("invalid_oracle_result")
+        result["mutated_paths"] = sorted(set(raw_paths))
     return result
 
 
