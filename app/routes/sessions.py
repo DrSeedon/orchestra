@@ -360,6 +360,7 @@ class CreateSessionRequest(GoalFields):
 
 
 class SendRequest(BaseModel):
+    chat_id: StrictInt | None = None
     channel: Literal["", "dashboard", "kesha", "kesha_worker", "bridge"] = ""
     message: str
     scope: str
@@ -1786,16 +1787,22 @@ def _extract_kesha_reply_chat_id(message: str) -> str | None:
 def _with_reply_hint(name: str, message: str) -> str:
     if "reply_kesha.py" in message:
         return message
-    chat_id = _extract_kesha_reply_chat_id(message)
+    return _render_reply_hint(name, message, _extract_kesha_reply_chat_id(message))
+
+
+def _render_reply_hint(name: str, message: str, chat_id: str | None, delivery_id: str = "") -> str:
     chat_arg = f" --chat-id {chat_id}" if chat_id is not None else ""
+    correlation = f" --handoff-id {delivery_id}" if delivery_id else ""
+    routing = (f"Сохрани привязку ответа{correlation}{chat_arg}. " if delivery_id else
+               "(При необходимости явного адресата можно добавить --to <alias|id|all>.) ")
     _orchestra_root = Path(__file__).resolve().parents[2]
     _reply_hint = (
         "\n\n[Инструкция ответа Кеше: автопуш ходов для оркестраторов отключён. "
         "Когда будет готов итоговый результат именно по ЭТОМУ запросу Кеши, "
         "отправь Кеше СТРОГО ОДИН финальный ответ командой:\n"
         f"{_orchestra_root / '.venv/bin/python'} {_orchestra_root / 'scripts/reply_kesha.py'} "
-        f"--sender {name}{chat_arg} --message \"<итоговый ответ>\"\n"
-        "(При необходимости явного адресата можно добавить --to <alias|id|all>.) "
+        f"--sender {name}{chat_arg} --message \"<итоговый ответ>\"{correlation}\n"
+        f"{routing}"
         "НЕ отправляй в Кешу промежуточные статусы («запустил воркера») и ответы "
         "на личные сообщения владельца из TG-топиков.]"
     )
@@ -1806,8 +1813,9 @@ def _direct_loopback(request: Request) -> bool:
     host = (getattr(getattr(request, "client", None), "host", "") or "").strip()
     return (
         host in {"127.0.0.1", "::1", "localhost"}
-        and not request.headers.get("x-forwarded-for")
-        and not request.headers.get("x-real-ip")
+        and not any(header in request.headers for header in (
+            "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
+        ))
     )
 
 
@@ -1862,6 +1870,17 @@ async def _send_unkeyed(target, message, *, provenance, message_kind=None):
 @router.post("/api/sessions/{name}/send")
 async def send_message(name: str, req: SendRequest, request: Request = None):
     try:
+        if req.message_kind == "kesha_reply_ack":
+            from app import message_deliveries
+
+            if _keyed_handoff(request) != "kesha_handoff" or req.sender or req.message:
+                return JSONResponse({"error": "internal handoff ack required"}, status_code=403)
+            if not await run_session_db(
+                message_deliveries.acknowledge_handoff, req.delivery_id, req.chat_id, name,
+            ):
+                return JSONResponse({"error": "handoff binding mismatch"}, status_code=409)
+            return {"ok": True}
+
         # Normalize before receipt hashing so retries via either spelling agree.
         if req.interrupt and not req.message_kind:
             req = req.model_copy(update={"message_kind": "urgent"})
@@ -1960,9 +1979,19 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
             source_name = source["name"] if source else ""
             source_scope = source["scope"] if source else req.scope
             source_task_id = (source.get("task_id") or "") if source else ""
+            reply_chat_id = None
             if handoff:
                 source_principal = f"internal:{handoff}"
-                rendered = _with_reply_hint(name, req.message)
+                if handoff == "kesha_handoff":
+                    raw_chat = _extract_kesha_reply_chat_id(req.message)
+                    if raw_chat and raw_chat.isascii() and 0 < int(raw_chat) < 2**63:
+                        reply_chat_id = int(raw_chat)
+                    rendered = _render_reply_hint(
+                        name, req.message, str(reply_chat_id) if reply_chat_id else None,
+                        delivery_id if reply_chat_id else "",
+                    )
+                else:
+                    rendered = _with_reply_hint(name, req.message)
                 provenance = MessageProvenance("user", ("kesha",), handoff, delivery_id)
             else:
                 rendered = req.message if operator else f"[from:{source_name}] {req.message}"
@@ -1989,7 +2018,8 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                 if name != existing["target_name"]:
                     conflict, conflict_status = message_deliveries._conflict(delivery_id)
                     return JSONResponse(conflict, status_code=conflict_status)
-                if existing["state"] == "FAILED_BEFORE_SUBMIT":
+                if (existing["state"] == "FAILED_BEFORE_SUBMIT"
+                        and existing["source_principal"] != message_deliveries.HANDOFF_PRINCIPAL):
                     async with _keyed_delivery_preflight(existing["target_session_id"]) as quota_wait:
                         resource, status_code = (
                             await message_deliveries.accept_message_delivery(
@@ -2114,6 +2144,7 @@ async def send_message(name: str, req: SendRequest, request: Request = None):
                     wake=req.wake,
                     provenance=provenance,
                     quota_wait=quota_wait,
+                    reply_chat_id=reply_chat_id,
                     notify_worker=handoff == "kesha_worker" and not target.is_orchestrator,
                 )
             return JSONResponse(resource, status_code=status_code)

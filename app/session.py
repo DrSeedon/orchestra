@@ -2004,7 +2004,9 @@ class AgentSession:
         # queued, deferred or held for a turn end leaves the timer armed.
         if not compact_ack:
             self._note_next_precompact_activity()
-        self._turns.bump_turn_gen()
+        self._turns.bump_turn_gen(continuing=auto_continuation or getattr(
+            input_provenance, "subtype", "",
+        ) in {"rate_limit_retry", "server_error_retry"})
         if not owner_initiated:
             self._turns.track_job_inputs(batch_inputs or (input_provenance,))
         self._turns.begin_turn_shell_policy(
@@ -2401,6 +2403,7 @@ class AgentSession:
                             message = await delivery.coalesce_owner_inputs(self, message)
                         injected, fact_keys = self._attach_pending_facts(message)
                         self._exclude_skillcache_turn("steered")
+                        steer_generation = self._turn_gen
                         mark_running_steer = getattr(delivery, "mark_running_steer", None)
                         if self.backend_type == "antigravity":
                             steer_payload = InjectedMessage(injected, provenance, message_event_id)
@@ -2431,6 +2434,8 @@ class AgentSession:
                                 else None
                             ),
                         )
+                        if provenance.subtype == "kesha_handoff" and steer_generation == self._turn_gen:
+                            self._turns.track_handoff(delivery.delivery_id)
                         self._ack_pending_facts(fact_keys)
                         if self.backend_type == "codex":
                             self._log("status", "message steered into active Codex turn")
@@ -3042,6 +3047,8 @@ class AgentSession:
                             else None
                         ),
                     )
+                    if provenance.subtype == "kesha_handoff" and receipt_turn_gen == self._turn_gen:
+                        self._turns.track_handoff(delivery.delivery_id)
                     if allow_running_delivery:
                         self._spawn_bg(watch_turn_start(self, delivery.delivery_id))
             except asyncio.CancelledError as error:
@@ -4633,6 +4640,7 @@ class AgentSession:
                     self._rate_limit_retries += 1
                     delay = self.RATE_LIMIT_DELAY * self._rate_limit_retries
                     self._log("status", f"⏳ rate limit (Anthropic сервер) — повтор через {delay}s ({self._rate_limit_retries}/{self.RATE_LIMIT_MAX_RETRIES})")
+                    self._turns.rate_retry_pending = True
                     self._spawn_bg(self._rate_limit_retry(delay, self._turn_gen))
                 else:
                     self._log("error", f"rate limit — gave up after {self.RATE_LIMIT_MAX_RETRIES} retries")

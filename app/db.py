@@ -582,7 +582,14 @@ def _ensure_merge_recovery_index(connection: sqlite3.Connection) -> None:
     )
 
 
-def _ensure_message_delivery_indexes(connection: sqlite3.Connection) -> None:
+def _ensure_message_delivery_schema(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(message_deliveries)")}
+    for name, kind in (
+        ("reply_chat_id", "INTEGER"), ("handoff_notice_claimed_at", "TEXT"),
+        ("handoff_settled_at", "TEXT"), ("handoff_settlement_kind", "TEXT"),
+    ):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE message_deliveries ADD COLUMN {name} {kind}")
     connection.execute(
         """CREATE INDEX IF NOT EXISTS idx_message_deliveries_unknown_target
            ON message_deliveries(target_session_id)
@@ -704,7 +711,7 @@ def init_db(path: Path | None = None) -> None:
             _ensure_skillcache_schema(connection)
             _ensure_dashboard_sessions_schema(connection)
             _ensure_merge_recovery_index(connection)
-            _ensure_message_delivery_indexes(connection)
+            _ensure_message_delivery_schema(connection)
             _ensure_runtime_attachments_schema(connection)
             _ensure_bg_jobs_idempotency_schema(connection)
             ensure_workflow_candidates(connection)
@@ -728,7 +735,7 @@ def init_db(path: Path | None = None) -> None:
         _ensure_tool_raw_input_schema(connection)
         _ensure_skillcache_schema(connection)
         _ensure_dashboard_sessions_schema(connection)
-        _ensure_message_delivery_indexes(connection)
+        _ensure_message_delivery_schema(connection)
         _ensure_runtime_attachments_schema(connection)
         _ensure_bg_jobs_idempotency_schema(connection)
         ensure_workflow_candidates(connection)

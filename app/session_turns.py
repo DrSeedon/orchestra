@@ -471,6 +471,9 @@ class TurnManager:
         self._cache_bust = CacheBustDetector()
         self._turn_mailbox_lock = asyncio.Lock()
         self._job_inputs: tuple[MessageProvenance, ...] = ()
+        self._handoff_ids: set[str] = set()
+        self._handoff_failed = False
+        self.rate_retry_pending = False
         self._job_failure_handled = False
         self._reported_runtime_errors: set[str] = set()
         # A persistent stream can span all five retries in one turn generation.
@@ -564,9 +567,32 @@ class TurnManager:
             s._auto_report_task.cancel()
         s._auto_report_task = None
 
-    def bump_turn_gen(self) -> None:
+    def track_handoff(self, delivery_id: str) -> None:
+        # ACP can publish a terminal event while send() awaits submission.
+        if self._handoff_failed:
+            from app.message_deliveries import schedule_handoff_failure
+
+            schedule_handoff_failure(delivery_id, "SUBMITTED")
+        else:
+            self._handoff_ids.add(delivery_id)
+
+    def _fail_handoffs(self) -> None:
+        if self.s._manually_interrupted and not self.s._stopping:
+            return
+        from app.message_deliveries import schedule_handoff_failure
+
+        self._handoff_failed = True
+        for key in self._handoff_ids:
+            schedule_handoff_failure(key, "SUBMITTED")
+        self._handoff_ids.clear()
+
+    def bump_turn_gen(self, *, continuing=False) -> None:
         """Новый ход начался. Авто-отчёт прошлого хода НЕ отменяется: это уже факт, он
         записывается и доставляется durable (`turn_signals`), новый ход его не стирает."""
+        if not continuing:
+            self._handoff_ids.clear()
+        self._handoff_failed = False
+        self.rate_retry_pending = False
         self._job_inputs = ()
         self._job_failure_handled = False
         self._reported_runtime_errors.clear()
@@ -878,6 +904,7 @@ class TurnManager:
         self._cache_bust = CacheBustDetector()
         s._last_turn_ok = False
         s._last_stop_reason = reason
+        self._fail_handoffs()
         if not self._handle_job_failure(reason):
             self.fire_auto_report(include_owner_initiated=True)
 
@@ -1279,6 +1306,10 @@ class TurnManager:
             s._compact_ack_event.set()
 
         def finish():
+            if ok:
+                self._handoff_ids.clear()
+            elif server_error_retry is None and not self.rate_retry_pending:
+                self._fail_handoffs()
             broker.clear_live(s.id)
             s._spawn_bg(_push_kesha_inbox_if_subscribed(
                 s.id, s.name, s.scope, ok=ok, stop_reason=sr, summary_text=_kesha_summary,
@@ -1534,10 +1565,14 @@ class TurnManager:
         if recovered_delivery_ids:
             from app import message_deliveries
 
-            await self.write_turn_mailbox(
+            generation = s._turn_gen
+            handoffs = await self.write_turn_mailbox(
                 message_deliveries.complete_recovered_mailbox_delivery,
                 ids, recovered_delivery_ids, route=route,
             )
+            if generation == s._turn_gen:
+                for key in handoffs:
+                    self.track_handoff(key)
             wake = getattr(s, "_wake_durable_message_deliveries", None)
             if callable(wake):
                 wake()

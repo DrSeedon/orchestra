@@ -36,6 +36,90 @@ _stopping_loops: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
 _accept_locks = WeakValueDictionary()
 _accept_tasks: set[asyncio.Task] = set()
 _failure_notice_tasks: dict[str, asyncio.Task] = {}
+_handoff_tasks: set[asyncio.Task] = set()
+HANDOFF_PRINCIPAL = "internal:kesha_handoff"
+
+
+def acknowledge_handoff(delivery_id: str, chat_id: int | None, target_name: str) -> bool:
+    """A real reply wins even if a failure POST is already in flight."""
+    if type(chat_id) is not int or not 0 < chat_id < 2**63:
+        return False
+    with db._conn() as connection:
+        return connection.execute(
+            """UPDATE message_deliveries
+               SET handoff_settled_at=CASE WHEN handoff_settlement_kind='replied'
+                                           THEN handoff_settled_at ELSE ? END,
+                   handoff_settlement_kind='replied'
+               WHERE delivery_id=? AND source_principal=? AND reply_chat_id=? AND target_name=?""",
+            (_now(), delivery_id, HANDOFF_PRINCIPAL, chat_id, target_name),
+        ).rowcount == 1
+
+
+def _claim_handoff_failure(key, state):
+    # Serialize with the originating failure transaction, even if it runs on a
+    # DB worker. A rollback or a recovered steer leaves no eligible receipt.
+    with db._conn() as connection:
+        return connection.execute(
+            """UPDATE message_deliveries SET handoff_notice_claimed_at=?
+               WHERE delivery_id=? AND state=? AND source_principal=? AND reply_chat_id>0
+                 AND handoff_settled_at IS NULL AND handoff_notice_claimed_at IS NULL
+               RETURNING delivery_id, target_name, reply_chat_id, state""",
+            (_now(), key, state, HANDOFF_PRINCIPAL),
+        ).fetchone()
+
+
+def _settle_handoff_failure(key, kind):
+    with db._conn() as connection:
+        connection.execute(
+            """UPDATE message_deliveries SET handoff_settled_at=?, handoff_settlement_kind=?
+               WHERE delivery_id=? AND handoff_settled_at IS NULL""", (_now(), kind, key),
+        )
+
+
+async def _notify_handoff_failure(key, state):
+    from app import kesha_handoff_callback
+
+    async def still_pending():
+        current = await db.run_session_db(_row, key)
+        return current and current["state"] == state and current["handoff_settled_at"] is None
+
+    try:
+        row = await db.run_session_db(_claim_handoff_failure, key, state)
+        if row is not None:
+            kind = await kesha_handoff_callback.notify(row, still_pending=still_pending)
+            if kind:
+                await db.run_session_db(_settle_handoff_failure, key, kind)
+    except Exception as exc:
+        logger.error("Handoff %s failure notice failed (%s)", key, type(exc).__name__)
+
+
+def schedule_handoff_failure(key: str, state: str) -> None:
+    from app import kesha_handoff_callback
+
+    if not kesha_handoff_callback.enabled():
+        logger.debug("Handoff %s failure callbacks disabled", key)
+        return
+
+    def start():
+        task = asyncio.create_task(_notify_handoff_failure(key, state))
+        _handoff_tasks.add(task)
+        task.add_done_callback(_handoff_tasks.discard)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        # Archive and cancellation can commit on a DB worker. Use the existing
+        # delivery loop without running any HTTP in the transaction.
+        owner = sweeper_task()
+        if owner is not None and owner.get_loop().is_running():
+            try:
+                owner.get_loop().call_soon_threadsafe(start)
+                return
+            except RuntimeError:
+                pass  # The loop closed during shutdown.
+        logger.error("Handoff %s failure notice has no active delivery loop", key)
+    else:
+        start()
 
 
 class _TargetDeliveryLocks(WeakValueDictionary):
@@ -58,6 +142,10 @@ def report_receipt_accepted(result: object) -> bool:
             "QUEUED", "PREPARING", "DISPATCHING", "WAITING_QUOTA", "WAITING_NEXT_TURN", "SUBMITTED",
         }
     return not result.get("error")
+
+
+class _DispatchClaimLost(RuntimeError):
+    """Another caller has moved the receipt past PREPARING."""
 
 
 class TargetTaskChangedError(RuntimeError):
@@ -112,6 +200,9 @@ def record_delivery_failure(connection, row, *, initial: bool = False,
     fail loudly again while recovery of the same attempt stays idempotent.
     """
     source_principal = row["source_principal"] if "source_principal" in row.keys() else ""
+    if (not initial and not adopt_legacy and source_principal == HANDOFF_PRINCIPAL
+            and row["state"] == "FAILED_BEFORE_SUBMIT" and row["reply_chat_id"]):
+        schedule_handoff_failure(row["delivery_id"], row["state"])
     if not initial and source_principal == "http:unkeyed":
         # The legacy client has no receipt URL. Make failure visible in the
         # target chat even if the submitting process disconnected long ago.
@@ -482,6 +573,7 @@ def _commit_message_delivery(
     cron_job_id: str | None = None,
     chat_logged: bool = False,
     notify_worker: bool = False,
+    reply_chat_id: int | None = None,
 ) -> tuple[dict, int, bool]:
     """Commit one receipt. Return wake intent without touching the event loop.
 
@@ -489,6 +581,10 @@ def _commit_message_delivery(
     но сразу в `WAITING_QUOTA`, и runner его не трогает, пока `quota_queue` не отпустит.
     """
     delivery_id = _validate_id(delivery_id)
+    if reply_chat_id is not None and (
+        source_principal != HANDOFF_PRINCIPAL or type(reply_chat_id) is not int or not 0 < reply_chat_id < 2**63
+    ):
+        raise ValueError("invalid handoff binding")
     origin, origin_detail = provenance.to_storage()
     payload_hash = _payload_hash(
         source_session_id=source_session_id,
@@ -521,7 +617,9 @@ def _commit_message_delivery(
             if existing["payload_hash"] != payload_hash:
                 connection.rollback()
                 return (*_conflict(delivery_id), False)
-            if existing["state"] == "FAILED_BEFORE_SUBMIT" and not TargetUnavailable.is_terminal(existing):
+            if (existing["state"] == "FAILED_BEFORE_SUBMIT"
+                    and existing["source_principal"] != HANDOFF_PRINCIPAL
+                    and not TargetUnavailable.is_terminal(existing)):
                 connection.execute(
                     """UPDATE message_deliveries
                        SET state=?, error_json=?, updated_at=?
@@ -563,15 +661,15 @@ def _commit_message_delivery(
                     source_name, source_scope, source_task_id, target_session_id,
                     target_name, target_scope, target_task_id, target_generation,
                     message, rendered_message, message_kind, wake, payload_hash,
-                    origin, origin_detail,
+                    origin, origin_detail, reply_chat_id,
                     state, error_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     delivery_id, SCHEMA_VERSION, source_session_id, source_principal,
                     source_name, source_scope, source_task_id, target_session_id,
                     target_name, target_scope, target_task_id, target_generation,
                     message, rendered_message, message_kind, int(bool(wake)), payload_hash,
-                    origin, origin_detail,
+                    origin, origin_detail, reply_chat_id,
                     "WAITING_QUOTA" if quota_wait is not None else "QUEUED",
                     json.dumps(wait_error(quota_wait, delivery_id=delivery_id), ensure_ascii=False)
                     if quota_wait is not None
@@ -778,6 +876,8 @@ def _update_state(delivery_id: str, state: str, *, provider_ref: str | None = No
         ).fetchone()
         if row is None:
             raise KeyError(f"message delivery not found: {delivery_id}")
+        if row["source_principal"] == HANDOFF_PRINCIPAL and row["state"] == "FAILED_BEFORE_SUBMIT":
+            return _resource(row, connection=connection)
         if (
             state in {"FAILED_BEFORE_SUBMIT", "DELIVERY_UNKNOWN_ORPHANED"}
             and row["state"] == state
@@ -785,8 +885,6 @@ def _update_state(delivery_id: str, state: str, *, provider_ref: str | None = No
         ):
             record_delivery_failure(connection, row, adopt_legacy=True)
             return _resource(row, connection=connection)
-        if state == "DISPATCHING" and row["state"] != "PREPARING":
-            raise RuntimeError(f"message delivery {delivery_id} cannot dispatch")
         values = (provider_ref, json.dumps(error, ensure_ascii=False) if error else None,
                   _now(), delivery_id)
         connection.execute(
@@ -804,7 +902,20 @@ def _update_state(delivery_id: str, state: str, *, provider_ref: str | None = No
 
 
 def mark_message_delivery_dispatching(delivery_id: str) -> dict:
-    return _update_state(_validate_id(delivery_id), "DISPATCHING")
+    delivery_id = _validate_id(delivery_id)
+    with db._conn() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        claimed = connection.execute(
+            """UPDATE message_deliveries
+               SET state='DISPATCHING', provider_ref=NULL, error_json=NULL, updated_at=?
+               WHERE delivery_id=? AND state='PREPARING'""", (_now(), delivery_id),
+        )
+        if claimed.rowcount != 1:
+            raise _DispatchClaimLost(f"message delivery {delivery_id} cannot dispatch")
+        row = connection.execute(
+            "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,),
+        ).fetchone()
+        return _resource(row, connection=connection)
 
 
 def mark_message_delivery_submitted(delivery_id: str, provider_ref: str | None = None) -> dict:
@@ -1129,8 +1240,7 @@ def hold_message_delivery_for_turn_end(delivery_id: str) -> bool:
             return False
         provenance = MessageProvenance.from_storage(row["origin"], row["origin_detail"])
         sender = row["source_name"] or ", ".join(provenance.senders)
-        # Cron sends its rendered body (the source is the raw command output).
-        body = row["rendered_message"] if _is_cron_delivery(row, provenance) else row["message"]
+        body = _delivery_body_for_recovery(row, provenance)
         connection.execute(
             """INSERT INTO mailbox (
                    recipient, scope, sender, body, origin, origin_detail, created_at
@@ -1385,6 +1495,12 @@ def _is_cron_delivery(row, provenance: MessageProvenance | None = None) -> bool:
     )
 
 
+def _delivery_body_for_recovery(row, provenance):
+    if row["source_principal"] == HANDOFF_PRINCIPAL or _is_cron_delivery(row, provenance):
+        return row["rendered_message"]
+    return row["message"]
+
+
 _STEER_RECOVERY_PENDING = "steer_recovery_pending:"
 _STEER_RECOVERY_DONE = "steer_recovery:"
 
@@ -1525,7 +1641,7 @@ def _requeue_failed_turn(connection, target_session_id: str, provider_ref: str) 
                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 row["target_name"], row["target_scope"], sender,
-                row["message"], row["origin"],
+                _delivery_body_for_recovery(row, provenance), row["origin"],
                 json.dumps({
                     "senders": [sender],
                     "subtype": "direct_message_recovery",
@@ -1545,7 +1661,7 @@ def _requeue_failed_turn(connection, target_session_id: str, provider_ref: str) 
 
 def complete_recovered_mailbox_delivery(
     mailbox_ids: list[int], delivery_ids: list[str], *, route=None,
-) -> None:
+) -> list[str]:
     """Commit mailbox acknowledgement and recovered receipt completion together.
 
     `route` is `AgentSession.send`'s result for the redelivery. The receipt then
@@ -1555,7 +1671,7 @@ def complete_recovered_mailbox_delivery(
     turn. An unknown route stores no turn instead of the previous, finished one.
     """
     if not mailbox_ids:
-        return
+        return []
     kind, turn, backed_up = route if route else (None, None, False)
     provider_ref = None
     if turn:
@@ -1570,13 +1686,16 @@ def complete_recovered_mailbox_delivery(
         )
         if delivery_ids:
             placeholders = ",".join("?" * len(delivery_ids))
-            connection.execute(
+            submitted = connection.execute(
                 f"""UPDATE message_deliveries
                     SET state='SUBMITTED', provider_ref=?, updated_at=?
                     WHERE delivery_id IN ({placeholders})
-                      AND state='WAITING_NEXT_TURN'""",
+                      AND state='WAITING_NEXT_TURN'
+                    RETURNING delivery_id, reply_chat_id""",
                 (provider_ref, datetime.now(timezone.utc).isoformat(), *delivery_ids),
             )
+            return [row["delivery_id"] for row in submitted if row["reply_chat_id"]]
+    return []
 
 
 def targets_with_uncertain_delivery(target_ids: list[str] | None = None) -> set[str]:
@@ -1708,6 +1827,9 @@ async def _deliver_receipt(row, manager):
                 "fan parent wake submitted: fan=%s target=%s delivery_id=%s",
                 intercepted["fan_id"], row["target_name"], delivery_id,
             )
+    except _DispatchClaimLost:
+        # The losing runner must not mark the winner's submission as failed.
+        return
     except asyncio.CancelledError as error:
         from app.restart_drain import is_draining
 
@@ -1996,7 +2118,7 @@ def ensure_waiting_next_turn_mailbox_copies(target_session_id: str) -> int:
             if exists:
                 continue
             provenance = MessageProvenance.from_storage(row["origin"],row["origin_detail"])
-            body = row["rendered_message"] if _is_cron_delivery(row, provenance) else row["message"]
+            body = _delivery_body_for_recovery(row, provenance)
             mailbox.enqueue_event(row["target_name"],row["target_scope"],row["source_name"],
                 body, provenance=MessageProvenance(
                     provenance.origin, provenance.senders, "direct_message_recovery",row["delivery_id"]),

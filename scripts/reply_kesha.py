@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import argparse
-import json
+import hashlib
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
+from urllib.parse import quote
+from uuid import UUID
+
+import httpx
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.kesha_handoff_callback import DEFAULT_INBOX, accepted, loopback_url
 
 ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 
@@ -29,17 +36,31 @@ def _load_env_value(key: str) -> str:
     return ""
 
 
-def _inbox_url() -> str:
-    url = (_load_env_value("KESHA_INBOX_URL") or "http://127.0.0.1:18081/inbox").rstrip("/")
-    if not url.endswith("/inbox"):
-        url += "/inbox"
-    return url
+def _ack_reply(client, sender, key, chat_id):
+    """The inbox already accepted the answer. An ack failure must not resend it."""
+    try:
+        token = _load_env_value("INTERNAL_TOKEN")
+        if not token:
+            raise ValueError("missing internal credentials")
+        base = loopback_url(_load_env_value("ORCHESTRA_URL") or "http://127.0.0.1:8888", inbox=False)
+        response = client.post(
+            base.join(f"/api/sessions/{quote(sender, safe='')}/send"),
+            headers={"Authorization": f"Bearer {token}", "X-Orchestra-Kesha-Handoff": "1"},
+            json={"message_kind": "kesha_reply_ack", "delivery_id": key,
+                  "chat_id": chat_id, "message": "", "scope": ""},
+            timeout=3,
+        )
+        if not accepted(response):
+            print(f"warning: reply ack failed (HTTP {response.status_code})", file=sys.stderr)
+    except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL) as exc:
+        print(f"warning: reply ack failed ({type(exc).__name__})", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send a message to Kesha's HTTP inbox")
-    parser.add_argument("--sender", required=True, help="Sender agent name (e.g. University-orchestrator)")
+    parser.add_argument("--sender", required=True, help="Sender agent name")
     parser.add_argument("--message", default="", help="Reply text (or pipe via stdin)")
+    parser.add_argument("--handoff-id", help="Receipt UUID for a correlated reply")
     parser.add_argument("--chat-id", default=None, help='Forward <id> or all as JSON "chat_id"')
     parser.add_argument("--to", default=None, help='Forward <alias|id|all> as JSON "target"')
     args = parser.parse_args(argv)
@@ -72,33 +93,38 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         payload_obj["target"] = target
 
+    if args.handoff_id is not None:
+        chat_id = payload_obj.get("chat_id")
+        if type(chat_id) is not int or not 0 < chat_id < 2**63 or args.to is not None:
+            print("error: --handoff-id requires one positive --chat-id without --to", file=sys.stderr)
+            return 2
+        try:
+            key = str(UUID(args.handoff_id))
+        except ValueError:
+            print("error: --handoff-id must be a UUID", file=sys.stderr)
+            return 2
+        digest = hashlib.sha256(f"{chat_id}\n{message}".encode()).hexdigest()[:16]
+        payload_obj["event_id"] = f"kesha-reply:{key}:{digest}"
+
     token = _load_env_value("KESHA_INBOX_TOKEN") or _load_env_value("INTERNAL_TOKEN")
     if not token:
         print("error: INTERNAL_TOKEN / KESHA_INBOX_TOKEN not found", file=sys.stderr)
         return 1
 
-    url = _inbox_url()
-    payload = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            print(f"OK {resp.status}: {body}")
+        url = loopback_url(_load_env_value("KESHA_INBOX_URL")
+                           or _load_env_value("ORCHESTRA_KESHA_INBOX_URL") or DEFAULT_INBOX)
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=10) as client:
+            response = client.post(url, json=payload_obj, headers={"Authorization": f"Bearer {token}"})
+            if not response.is_success or (args.handoff_id is not None and not accepted(response)):
+                print(f"HTTP {response.status_code}: {response.text}", file=sys.stderr)
+                return 1
+            if args.handoff_id is not None:
+                _ack_reply(client, args.sender, key, chat_id)
+            print(f"OK {response.status_code}: {response.text}")
             return 0
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        print(f"HTTP {exc.code}: {body}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+    except (ValueError, httpx.HTTPError, httpx.InvalidURL) as exc:
+        print(f"ERROR: {type(exc).__name__}", file=sys.stderr)
         return 1
 
 
