@@ -53,6 +53,7 @@ class Peer(ReplayProcess):
             self.frame(id=self.prompts[0]["id"], result={"stopReason": "cancelled"})
         elif method == PROMPT:
             if self.hold_first and len(self.prompts) == 1:
+                self.update("agent_thought_chunk", "working")
                 return
             if self.rejects:
                 self.rejects -= 1

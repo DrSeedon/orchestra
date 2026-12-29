@@ -34,7 +34,7 @@ from app.acp_mux_client import MAX_FRAME, MAX_TEXT_BLOCK, MCP_REVISION_FEATURE, 
 from app.acp_mux_policy import ProfilePolicy, oauth_policy, verify_relay_boundary
 from app.backend_antigravity import _QuotaTurn, _acp_usage_snapshot, _context_reset, _cumulative_value, _observe_usage_step
 from app.antigravity_acp import (
-    AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
+    EXECUTION_UPDATES, AcpCancelledAfterDeadline, AcpError, AcpQuotaCooldownError, AcpRPCRejected, AcpRelayOAuthError,
     AcpMcpNotReady, AcpMcpRefreshBusy, AcpSessionError, cached_profile, get_profile, _timeout_seconds,
     mcp_config_hash, native_session_params, orchestra_mcp_revision, request_prompt, select_model,
 )
@@ -1094,8 +1094,12 @@ class StepRun:
         self.submitted = asyncio.Event()
         self.intent = False
         self.ready_to_write_passed = False
+        # A Stop. A soft cancel for a queued steer is tracked apart from it: that
+        # one never revokes permissions and never stands in for a later Stop.
         self.cancel_requested = False
         self.cancel_sent = False
+        self.soft_cancel = False
+        self.executing = False
         self.tool_settle_at = 0.0
         self.started_mono = time.monotonic()
         self.usage_steps = []
@@ -1228,6 +1232,8 @@ class StepRun:
 
     def on_update(self, update: dict) -> None:
         kind = update.get("sessionUpdate")
+        if kind in EXECUTION_UPDATES and self.ready_to_write_passed:
+            self.executing = True
         if kind == "agent_thought_chunk":
             text = (update.get("content") or {}).get("text")
             if isinstance(text, str):
@@ -1534,7 +1540,14 @@ class StepRun:
             "pendingPermissions": perms,
             "graceRemainingS": grace_rem,
             "instanceId": _INSTANCE_ID,
+            **self.prompt_state(),
         }
+
+    def prompt_state(self) -> dict:
+        if self.terminal is not None:
+            return {"executing": False, "openTools": []}
+        state = self.owner.prompt_state(self.session_id)
+        return {**state, "executing": self.executing or state["executing"]}
 
     def ack(self, through_seq: int | None) -> tuple[bool, bool]:
         """Acknowledge committed seq; release terminal run once fully acked."""
@@ -1847,6 +1860,8 @@ class Connection:
         self.step = {}
         self.unsettled_step = False
         self.cancel_requested = False
+        self.soft_cancel = False
+        self.write_intent = False
         self.ready_to_write = False
         self.setup = None
         self.owner = None
@@ -1952,6 +1967,7 @@ class Connection:
             self.pending.pop(rpc_id, None)
 
     async def open(self, params):
+        self._admit()
         if not self.policy.allow_kesha:
             raise AcpSessionError("ACP mux rejects Kesha v1 clients in this mode")
         if self.origin is not None or params.get("origin") not in ("telegram", "owned_reminder"):
@@ -1967,7 +1983,9 @@ class Connection:
         self.owner_id, self.cwd, self.servers = owner_id, cwd, servers
         owner = cached_profile(self.home)
         if sid is not None:
-            bind_session(owner or get_profile(self.home), sid, owner_id, resume=True)
+            if owner is None:
+                await asyncio.to_thread(profile_epoch, self.home)
+            await asyncio.to_thread(bind_session, owner or get_profile(self.home), sid, owner_id, resume=True)
         self.session_id, self.origin = sid, params["origin"]
         self.audio_allowed = bool(owner and not owner.failure
                                   and owner.capabilities.get("promptCapabilities", {}).get("audio") is True)
@@ -1978,6 +1996,9 @@ class Connection:
             raise AcpSessionError("Local ACP fallback is disabled in external mux mode")
         sid, owner_id = self.session_id, self.owner_id
         cwd = self.cwd
+        if cached_profile(self.home) is None:
+            # Profile construction is loop-affine, but first epoch creation can write.
+            await asyncio.to_thread(profile_epoch, self.home)
         owner = self.owner = get_profile(self.home, relay_spec=self.policy.relay_spec)
         lock = owner.session_lock(sid) if self.version == 2 and sid is not None else nullcontext()
         async with lock, owner._setup_lock:
@@ -1985,11 +2006,11 @@ class Connection:
                 self._check_v2_ready(owner)
                 _attach_late_terminal_hook(owner)
             if sid is not None:
-                bind_session(owner, sid, owner_id, resume=True)
+                await asyncio.to_thread(bind_session, owner, sid, owner_id, resume=True)
                 if sid in owner.mux_leases:
                     raise AcpSessionError("ACP session busy")
             if self.version == 2:
-                credential = acp_mcp_credential(owner, sid, owner_id)
+                credential = await asyncio.to_thread(acp_mcp_credential, owner, sid, owner_id)
                 servers, self.mcp_name = _orchestra_mcp_servers(
                     self.servers, owner_id, credential.token, replacement=credential.replacement,
                 )
@@ -2039,8 +2060,9 @@ class Connection:
                     sid = result.get("sessionId")
                     if not isinstance(sid, str) or not sid or len(sid) > 256 or sid in owner.sessions:
                         raise AcpSessionError("ACP new session identity invalid")
-                    bind_session(owner, sid, owner_id, require_unbound=True,
-                                 mcp_credential=credential)
+                    await asyncio.to_thread(
+                        bind_session, owner, sid, owner_id, require_unbound=True, mcp_credential=credential,
+                    )
                     owner.usage_totals[sid] = dict.fromkeys(
                         ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens"), 0)
                     owner.usage_totals[sid].update(duration_seconds=0, num_turns=0)
@@ -2076,7 +2098,7 @@ class Connection:
                 self.allow_legacy_proof = not credential.replacement and (
                     credential.legacy_proof or self.mcp_name is None
                 ) and (
-                    acp_legacy_proof_available(owner, sid, owner_id)
+                    await asyncio.to_thread(acp_legacy_proof_available, owner, sid, owner_id)
                 )
                 owner.orchestra_mcp_registrations[sid] = (owner_id, credential.token)
                 self.grant_token = credential.token
@@ -2135,9 +2157,14 @@ class Connection:
         """Report deltas for this native step. A resumed unknown baseline stays unknown."""
         return _compute_accounting(self, result, reported=reported)
 
+    def _v1_error(self, rpc_id, error, *, code="refused", submission="none", **fields):
+        """v1 clients read the `error` text. `code` and `submission` are additions beside it."""
+        self.send({"id": rpc_id, "error": error, "code": code, "submission": submission, **fields})
+
     async def run_prompt(self, rpc_id, params):
         sid, owner = self.session_id, self.owner
         started = time.monotonic()
+        phase = "invalid_prompt"
 
         def timing():
             return {
@@ -2145,9 +2172,13 @@ class Connection:
                 "duration_basis": "turn",
             }
 
-        def send_error(error):
-            # Preserve the existing string error protocol for deployed clients.
-            self.send({"id": rpc_id, "error": error, "accounting": timing()})
+        def send_error(error, code):
+            submission = "written" if self.submitted.is_set() else "possible" if self.write_intent else "none"
+            self._v1_error(rpc_id, error, code=code, submission=submission, accounting=timing())
+
+        async def before_write():
+            await self.before_prompt_write()
+            self.write_intent = True
 
         try:
             model = params.get("model")
@@ -2170,11 +2201,14 @@ class Connection:
             event = params.get("turnId")
             if not isinstance(event, str) or not re.fullmatch(r"[a-f0-9]{32}", event):
                 raise AcpSessionError("ACP requires a one-use turn ticket")
+            phase = "refused"
             await self.before_prompt_write()
             _reserve_turn(self.home, event, params["origin"], owner=self.owner_id, sid=sid)
             if owner is None:
+                phase = "startup_failed"
                 await self.attach()
                 sid, owner = self.session_id, self.owner
+                phase = "refused"
             if not model.startswith("gemini-") or owner.capabilities.get("promptCapabilities", {}).get("audio") is not True:
                 blocks = [block for block in blocks if block["type"] != "audio"]
             logger.info("ACP mux origin=%s model=%s sid_hash=%s", params["origin"], model,
@@ -2203,7 +2237,7 @@ class Connection:
                 try:
                     result = await request_prompt(
                         owner, {"sessionId": sid, "prompt": blocks}, relay=False,
-                        before_write=self.before_prompt_write, on_written=self.prompt_written,
+                        before_write=before_write, on_written=self.prompt_written,
                     )
                 finally:
                     _record_activity(standalone=self.standalone)
@@ -2213,28 +2247,29 @@ class Connection:
             if owner and self.submitted.is_set() and owner.transport_generation == self.prompt_generation:
                 owner.uncertain_sessions.add(sid)
             if not self.disconnected:
-                send_error("ACP turn interrupted")
+                send_error("ACP turn interrupted", "interrupted")
             raise
         except Exception as exc:
             from app.antigravity_acp import AcpQuotaCooldownError
             from app.provider_safety import get_antigravity_cooldown
 
             if isinstance(exc, AcpQuotaCooldownError):
-                send_error(str(exc))
+                send_error(str(exc), "quota_stop")
                 return
             if isinstance(exc, AcpSessionError) and "антибан-стоп" in str(exc):
-                send_error(str(exc))
+                send_error(str(exc), "quota_stop")
                 return
             if (cd := get_antigravity_cooldown()) is not None:
-                send_error(cd["message"])
+                send_error(cd["message"], "quota_stop")
                 return
             if isinstance(exc, AcpMuxQuotaStop):
-                send_error(f"Antigravity: антибан-стоп по окну {exc.window}. Сработал порог 95% квоты.")
+                send_error(f"Antigravity: антибан-стоп по окну {exc.window}. Сработал порог 95% квоты.", "quota_stop")
                 return
             if not isinstance(exc, AcpError):
                 logger.error("ACP mux prompt failure (%s)", type(exc).__name__)
             uncertain = str(exc) == "uncertain_session" or bool(owner and sid in owner.uncertain_sessions)
-            send_error("uncertain_session" if uncertain else "ACP turn refused or interrupted; no prompt replay")
+            send_error("uncertain_session" if uncertain else "ACP turn refused or interrupted; no prompt replay",
+                       "uncertain_session" if uncertain else phase)
         finally:
             if self.quota_turn:
                 self.quota_turn.close()
@@ -2363,7 +2398,10 @@ class Connection:
                 if (not self._lease_current() or old_sid not in owner.mux_idle_tasks
                         or old_sid in owner.mux_leases or old_sid in owner.uncertain_sessions):
                     raise AcpSessionError("ACP session unavailable")
-                bind_session(owner, old_sid, self.app_session_id, resume=True)
+                await asyncio.to_thread(bind_session, owner, old_sid, self.app_session_id, resume=True)
+                if (not self._lease_current() or old_sid not in owner.mux_idle_tasks
+                        or old_sid in owner.mux_leases or old_sid in owner.uncertain_sessions):
+                    raise AcpSessionError("ACP session unavailable")
                 await owner.release_session(old_sid)
             return {}
         self._require_lease(params)
@@ -2404,6 +2442,7 @@ class Connection:
         global _mux_turn_gen
         _mux_turn_gen += 1
         self.submitted.clear()
+        self.write_intent = False
         self.cancel_sent = False
         self.cancel_requested = False
         self.tool_settle_at = 0.0
@@ -2415,6 +2454,7 @@ class Connection:
         self.submitted.clear()
         self.cancel_sent = False
         self.cancel_requested = False
+        self.soft_cancel = False
         self.tool_settle_at = 0.0
         self.active_run = run
         run.task = asyncio.create_task(run.execute(params, model, effort))
@@ -2437,7 +2477,7 @@ class Connection:
 
     def _admit(self):
         if self.mux is not None and self.mux.draining:
-            raise AcpSessionError("ACP mux is draining")
+            raise _MuxRpcError("ACP mux is draining", code="draining")
 
     async def _v2_setup(self, rpc_id, method, operation):
         try:
@@ -2532,6 +2572,7 @@ class Connection:
         self.unsettled_step = run.unsettled_step
         self.cancel_requested = run.cancel_requested
         self.cancel_sent = run.cancel_sent
+        self.soft_cancel = run.soft_cancel
         self.last_turn_at = run.last_turn_at
         if run.submitted.is_set():
             self.submitted.set()
@@ -2584,6 +2625,7 @@ class Connection:
                 **({"mcpRevision": run.mcp_revision} if run.mcp_revision is not None else {}),
                 "instanceId": _INSTANCE_ID,
                 "capabilities": run.owner.capabilities if run.owner else {},
+                **run.prompt_state(),
                 "pendingPermissions": [
                     {"requestKey": p.request_key, "deadline": p.deadline, "epoch": p.epoch}
                     for p in live_perms
@@ -2756,12 +2798,10 @@ class Connection:
 
                 def ready():
                     if (run.task.done() or asyncio.get_running_loop().time() < run.tool_settle_at
-                            or not self._lease_current() or self._peer_gone()):
+                            or not self._lease_current() or self._peer_gone()
+                            or not run.prompt_state()["executing"]):
                         return False
-                    self.cancel_requested = self.cancel_sent = True
-                    run.cancel_requested = run.cancel_sent = True
-                    run.cancel_pending_permissions()
-                    self._cancel_callbacks()
+                    self.soft_cancel = run.soft_cancel = True
                     return True
 
                 sent = await self.owner.cancel_prompt_at_tool_boundary(self.session_id, ready)
@@ -2804,7 +2844,7 @@ class Connection:
             steered = params.get("steered", False)
             origin = _identity(params.get("origin"))
             if not isinstance(steered, bool) or (steered and (
-                logical_id != self.step.get("logicalTurnId") or not self.cancel_requested
+                logical_id != self.step.get("logicalTurnId") or not (self.soft_cancel or self.cancel_requested)
             )):
                 raise AcpSessionError("Invalid ACP steer step")
             if step_id == self.step.get("stepId") or (not steered and logical_id == self.step.get("logicalTurnId")):
@@ -3011,7 +3051,7 @@ class Connection:
                         owner = cached_profile(self.home)
                         if owner is not None and self.session_id is not None:
                             async with owner._setup_lock:
-                                bind_session(owner, self.session_id, self.owner_id, resume=True)
+                                await asyncio.to_thread(bind_session, owner, self.session_id, self.owner_id, resume=True)
                                 if owner.mux_leases.get(self.session_id) in (None, self):
                                     await owner.release_session(self.session_id)
                         self.closed_session = True
@@ -3022,7 +3062,8 @@ class Connection:
                 except _FRAME_ERRORS as exc:
                     safe_method = method[:64] if isinstance(method, str) else "request"
                     logger.warning("ACP mux %s refused (%s)", safe_method, type(exc).__name__)
-                    self.send({"id": rpc_id, "error": "ACP request refused; check provider and session state"})
+                    self._v1_error(rpc_id, "ACP request refused; check provider and session state",
+                                   code=exc.code if isinstance(exc, _MuxRpcError) else "refused")
                 if self.closed_session or self.writer.is_closing():
                     break
         except (OSError, ValueError, TypeError, AttributeError):

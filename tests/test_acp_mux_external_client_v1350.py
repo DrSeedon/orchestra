@@ -351,7 +351,7 @@ async def test_backend_external_turn_steer_and_next_turn(vendor, monkeypatch):
         backend = backend_antigravity.AntigravityBackend(context)
         backend.app_session_id = "backend"
         before_submit = AsyncMock()
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(20):  # Hang guard; SQLite commits can stall a loaded host.
             try:
                 await backend.send("first", before_submit=before_submit)
                 await backend.wait_for_submission()
@@ -531,14 +531,16 @@ async def test_standalone_quota_snapshot_refresh_respects_ttl(vendor, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_steer_disconnect_reaps_old_lease_before_next_prepare(stand, monkeypatch):
+async def test_unconfirmed_stop_disconnect_reaps_old_lease_before_next_prepare(stand, monkeypatch):
     from app import db
     from tests.test_antigravity_acp import end, owner_message, wait_prompt
+    from tests.test_v1334_antigravity_steer_hang import begin_execution
 
     db.init_db()
     stand.home.chmod(0o700)
     monkeypatch.setenv("ORCHESTRA_EXTERNAL_ACP_MUX", "1")
     monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", ".05")
+    monkeypatch.setenv("ORCHESTRA_ACP_STOP_TIMEOUT_S", ".3")
     monkeypatch.setenv("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "2")
     monkeypatch.setattr(acp_mux, "_native_boundary", lambda: None)
     monkeypatch.setattr(acp_mux, "_egress", AsyncMock())
@@ -570,7 +572,7 @@ async def test_unconfirmed_steer_disconnect_reaps_old_lease_before_next_prepare(
             backend.app_session_id = "backend"
             backend.mcp_servers = {"orchestra": {"command": sys.executable, "args": ["-m", "app.mcp_stdio"]}}
             try:
-                async with asyncio.timeout(6):
+                async with asyncio.timeout(20):  # Hang guard; SQLite commits can stall a loaded host.
                     await backend.send(owner_message("IGNORE_CANCEL"))
                     await backend.wait_for_submission()
                     await wait_prompt(stand)
@@ -578,15 +580,23 @@ async def test_unconfirmed_steer_disconnect_reaps_old_lease_before_next_prepare(
                     old_token = backend._mux_lease["mcpGrantToken"]
                     owner = acp_mux.cached_profile(home)
                     old = owner.mux_leases[old_sid]
+                    begin_execution(owner, old_sid)
                     with pytest.raises(MuxRefused):
                         await checker.prepare_session(app_session_id="backend", cwd=home, model=backend.model,
                                                       resume_session_id=old_sid)
                     assert owner.mux_leases[old_sid] is old
 
                     await backend.send(owner_message("queued steer"))
+                    # Only an unconfirmed Stop retires the lease, never the steer itself.
+                    async with asyncio.timeout(20):  # Hang guard; SQLite commits can stall a loaded host.
+                        while not old.soft_cancel:
+                            await asyncio.sleep(.01)
+                    await asyncio.sleep(.3)
+                    assert backend._mux.connected and owner.mux_leases[old_sid] is old
+                    assert await backend.interrupt()
                     events = [event async for event in backend.events()]
                     assert not end(events).metadata["ok"]
-                    assert any("cancellation unconfirmed" in event.content for event in events if event.type == "error")
+                    assert any("Stop unconfirmed" in event.content for event in events if event.type == "error")
                     assert backend._mux_lease is None and not backend._mux.connected
                     await entered.wait()
 

@@ -44,6 +44,7 @@ UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 BRAIN = re.compile(UUID, re.IGNORECASE)
 CONVERSATION = re.compile(rf"({UUID})\.db(?:-wal|-shm|-journal)?", re.IGNORECASE)
 ACP_LOG = re.compile(r"acp-server-[0-9]{8}_[0-9]{6}-([1-9][0-9]*)\.log")
+PROJECT_HOMES_DIRNAME = "antigravity-project-homes"  # app/acp_mux_policy.py
 PROTECTED = {"antigravity-oauth-token", "settings.json", "config.json", "jetski_state.pbtxt"}
 
 
@@ -83,6 +84,20 @@ def _default_secondary_acp_homes(user_home: Path | None = None) -> list[Path]:
     return candidates
 
 
+def _bound_project_homes(db_path: Path) -> list[Path]:
+    """Per-project relay homes recorded by the app, even if a project is no longer enrolled."""
+    if not db_path.is_file():
+        return []
+    try:
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+            rows = db.execute("SELECT home FROM acp_profile_homes ORDER BY home").fetchall()
+    except sqlite3.Error as error:
+        if "no such table" not in str(error):  # Expected until the app binds a session.
+            print(f"project ACP homes skipped: {error}")
+        return []
+    return [home for (value,) in rows if (home := Path(value)).parent.name == PROJECT_HOMES_DIRNAME]
+
+
 def _discover_acp_homes(
     db_path: Path,
     *,
@@ -110,6 +125,7 @@ def _discover_acp_homes(
                 optional_candidates.append(Path(item))
     if include_default_secondary:
         optional_candidates.extend(_default_secondary_acp_homes(user_home=user_home))
+    optional_candidates.extend(_bound_project_homes(db_path))
 
     for candidate in optional_candidates:
         if not candidate.is_absolute() or candidate.is_symlink():

@@ -8,6 +8,7 @@
 
 - **Fixed** Telegram preserves buffered messages and albums on graceful restart, reports unfinished attachments, and avoids duplicate sends after uncertain delivery.
 
+- **Fixed** Antigravity follow-ups wait for the running prompt instead of failing the turn when a cancel goes unanswered. Permission requests keep working meanwhile, Stop reaches prompts that have not started, and draining or lost ACP brokers report whether anything was submitted. Hub relay projects can opt in to separate ACP homes with `ORCHESTRA_ACP_ISOLATED_PROJECTS` (off by default).
 - **Fixed** Antigravity ACP recognizes refreshed MCP tools in suffixed directories so prompts recover after a preload timeout.
 - **Changed** Deepgram Nova-3 voice transcription now defaults to `language=ru` instead of `language=multi` to prevent wrong-script output on short Russian voice messages.
 

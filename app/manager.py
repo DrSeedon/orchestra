@@ -2054,15 +2054,14 @@ class SessionManager:
         if retired_backend is not None and getattr(session, "backend_type", "") == "antigravity":
             await retired_backend.release()
         elif getattr(session, "backend_type", "") == "antigravity" and session.session_id:
-            from app.backend_antigravity import canonical_profile
+            from app.acp_mux_policy import mux_home_for_session
             from app.antigravity_acp import cached_profile
-            from app.hub_relay import direct_backend_type, relay_cli_spec
-            profile_home = (
-                Path(relay_cli_spec("antigravity")["relay_home"]).resolve()
-                if direct_backend_type(getattr(session, "model", "") or "") == "antigravity"
-                else canonical_profile(session.profile)
-            )
-            owner = cached_profile(profile_home)
+            try:
+                owner = cached_profile(await asyncio.to_thread(mux_home_for_session, session))
+            except ValueError as error:
+                # The row is already archived. A removed account or profile has no live owner.
+                logger.warning("ACP home unavailable during archive of %s: %s", session_id, error)
+                owner = None
             if owner is not None:
                 await owner.release_session(session.session_id)
         session.cancel_persistent_timer()

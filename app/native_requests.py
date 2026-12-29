@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
@@ -157,6 +158,7 @@ def _read_session_binding_ro(
     try:
         conn = sqlite3.connect(_ro_uri(path, immutable=False), uri=True, timeout=1.0)
         try:
+            conn.execute("PRAGMA query_only=ON")
             row = conn.execute(
                 "SELECT owner_id, epoch FROM acp_session_bindings WHERE profile_key=? AND native_id=?",
                 (key, native_id),
@@ -166,6 +168,13 @@ def _read_session_binding_ro(
             conn.close()
     except sqlite3.OperationalError:
         return None
+
+
+def _check_write_epoch(connection, key, epoch):
+    # The profile may have rotated while BEGIN IMMEDIATE waited.
+    row = connection.execute("SELECT epoch FROM acp_profile_epochs WHERE profile_key=?", (key,)).fetchone()
+    if row is not None and row[0] != epoch:
+        raise ValueError("ACP profile epoch changed; explicit new profile required")
 
 
 def bind_session(owner,native_id,app_id,resume=False,*,require_unbound=False,mcp_credential=None):
@@ -185,10 +194,15 @@ def bind_session(owner,native_id,app_id,resume=False,*,require_unbound=False,mcp
             with db._conn() as c:
                 try:
                     c.execute("BEGIN IMMEDIATE")
+                    _check_write_epoch(c, key, owner.epoch)
                     row=c.execute("SELECT * FROM acp_session_bindings WHERE profile_key=? AND native_id=?",(key,native_id)).fetchone()
                     if row and (require_unbound or row["epoch"]!=owner.epoch or row["owner_id"]!=app_id):raise ValueError("Stale or foreign ACP session binding")
                     if resume and row is None:raise ValueError("Unbound ACP resume requires explicit new session")
                     c.execute("INSERT OR IGNORE INTO acp_session_bindings VALUES (?,?,?,?)",(key,native_id,app_id,owner.epoch))
+                    # Not a column of acp_session_bindings: a mux daemon from another
+                    # release shares this database and inserts bindings by position.
+                    c.execute("CREATE TABLE IF NOT EXISTS acp_profile_homes (profile_key TEXT PRIMARY KEY, home TEXT NOT NULL)")
+                    c.execute("INSERT OR IGNORE INTO acp_profile_homes VALUES (?,?)",(key,str(owner.home.resolve())))
                     if mcp_credential is not None:
                         c.execute("INSERT INTO acp_mcp_credentials VALUES (?,?,?,0,?)",
                                   (key, native_id, mcp_credential.token, mcp_credential.replacement))
@@ -203,23 +217,70 @@ def bind_session(owner,native_id,app_id,resume=False,*,require_unbound=False,mcp
             time.sleep(_BIND_WRITE_BACKOFF_S * (2 ** attempt))
 
 
+def bound_session_home(native_id, app_id="", *, known=()):
+    """Home that owns an existing native session, or None if it cannot be established.
+
+    `known` homes also match bindings written before homes were recorded.
+    """
+    path = Path(db.DB_PATH).resolve()
+    if not native_id or not path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(_ro_uri(path), uri=True, timeout=1)) as c:
+            keys = c.execute(
+                """SELECT DISTINCT profile_key FROM acp_session_bindings
+                   WHERE native_id=? AND (?='' OR owner_id=?) LIMIT 2""", (native_id, app_id, app_id),
+            ).fetchall()
+            if len(keys) != 1:
+                return None
+            key = keys[0][0]
+            for home in known:
+                if profile_key(home) == key:
+                    return home
+            row = c.execute("SELECT home FROM acp_profile_homes WHERE profile_key=?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return Path(row[0]) if row is not None and profile_key(Path(row[0])) == key else None
+
+
 def acp_mcp_credential(owner, native_id, app_id):
     """Use the same credential for a native identity across both ACP transports."""
-    if native_id is None:
-        schema()
-        with db._conn() as c:
-            prior = c.execute("SELECT 1 FROM acp_session_bindings WHERE owner_id=? LIMIT 1", (app_id,)).fetchone()
-        # A quarantined native session can still have a mounted MCP server. Give
-        # its replacement a distinct name as well as a distinct credential.
-        return AcpMcpCredential(secrets.token_hex(32), replacement=prior is not None)
-    bind_session(owner, native_id, app_id, resume=True)
+    schema()
     key = profile_key(owner.home)
+    if native_id is not None:
+        bind_session(owner, native_id, app_id, resume=True)
+
+    def lookup(c):
+        row = c.execute(
+            """SELECT token, legacy_proof, replacement FROM acp_mcp_credentials
+               WHERE profile_key=? AND native_id=?""", (key, native_id),
+        ).fetchone()
+        if row is not None:
+            return AcpMcpCredential(row[0], bool(row[1]), bool(row[2]))
+
+    with closing(sqlite3.connect(_ro_uri(Path(db.DB_PATH).resolve()), uri=True, timeout=1)) as c:
+        c.execute("PRAGMA query_only=ON")
+        if native_id is None:
+            prior = c.execute("SELECT 1 FROM acp_session_bindings WHERE owner_id=? LIMIT 1", (app_id,)).fetchone()
+            # A quarantined native session can still have a mounted MCP server.
+            return AcpMcpCredential(secrets.token_hex(32), replacement=prior is not None)
+        existing = lookup(c)
+        if existing is not None:
+            return existing
+
+    # Legacy binding without a token. Recheck ownership after waiting for the
+    # writer, and always return the winner of concurrent initialization.
     with db._conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        _check_write_epoch(c, key, owner.epoch)
+        if app_id and not c.execute(
+            """SELECT 1 FROM acp_session_bindings WHERE profile_key=? AND native_id=?
+               AND owner_id=? AND epoch=?""", (key, native_id, app_id, owner.epoch),
+        ).fetchone():
+            raise ValueError("Stale or foreign ACP session binding")
         c.execute("INSERT OR IGNORE INTO acp_mcp_credentials VALUES (?,?,?,1,0)",
                   (key, native_id, secrets.token_hex(32)))
-        row = c.execute("""SELECT token, legacy_proof, replacement FROM acp_mcp_credentials
-                           WHERE profile_key=? AND native_id=?""", (key, native_id)).fetchone()
-        return AcpMcpCredential(row["token"], bool(row["legacy_proof"]), bool(row["replacement"]))
+        return lookup(c)
 
 
 def acp_legacy_proof_available(owner, native_id, app_id):

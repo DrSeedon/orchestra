@@ -25,7 +25,6 @@ FRAME_LIMIT = 1024 * 1024
 SID = "replay-session"
 MODEL = "gemini-4-carbon-medium"
 STREAM_FAILURE = "ACP stream ended/invalid; operator recovery required"
-STEER_FAILURE = "ACP steer cancellation unconfirmed"
 QUOTA_DETAIL = "Individual quota reached. Resets in 1h 15m."
 
 
@@ -292,6 +291,13 @@ async def replay_case(case, rows, tmp_path, monkeypatch):
                     await backend.send(message("Steer sample."))
                     cancel = await process.expect("session/cancel")
                     assert "id" not in cancel and cancel["params"] == {"sessionId": SID}
+                    # Unanswered past its budget: the turn is still observed, not failed.
+                    await asyncio.sleep(.2)
+                    assert not backend._task.done() and not owner.uncertain_sessions
+                    process.feed({"frame": {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}}})
+                    follow_up = await process.expect("session/prompt")
+                    assert follow_up["params"]["prompt"] == [{"type": "text", "text": "Steer sample."}]
+                    process.feed({"frame": {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}})
                 elif action == "explicit_retry":
                     turns.append(await collect_turn(backend))
                     assert [m["method"] for m in process.writes] == ["session/new", "session/prompt"]
@@ -309,7 +315,7 @@ async def replay_case(case, rows, tmp_path, monkeypatch):
         events = turns[-1]
         methods = [m["method"] for m in process.writes]
         assert methods == ["session/new", "session/prompt"] + (
-            ["session/prompt"] if case == "empty" else ["session/cancel"] if case == "steer" else []
+            ["session/prompt"] if case == "empty" else ["session/cancel", "session/prompt"] if case == "steer" else []
         )
         assert owner.active_turn_count == 0
         assert not owner.listeners and not owner.permission_handlers
@@ -347,13 +353,10 @@ async def replay_case(case, rows, tmp_path, monkeypatch):
             assert_end(events, ok=True, reason="end_turn", text="")
             assert owner.terminals == ["end_turn"] and not owner.rpc_errors
         elif case == "steer":
-            assert_protocol(events, STEER_FAILURE, text="Partial reply.")
-            with pytest.raises(acp.AcpSessionError, match="^" + STEER_FAILURE + "$"):
-                await backend.wait_for_submission()
-            assert owner.uncertain_sessions == {SID}
-            assert owner._quarantined_slots == {SID}
-            assert owner._late_prompts == {2: SID}
-            assert not owner.terminals and not owner.rpc_errors
+            assert_end(events, ok=True, reason="end_turn", text="Partial reply.")
+            await backend.wait_for_submission()
+            assert not owner._late_prompts
+            assert owner.terminals == ["end_turn", "end_turn"] and not owner.rpc_errors
         elif case == "quota":
             assert_end(events, ok=False, reason="antigravity_cooldown", text="",
                        model_error="antigravity_cooldown")
@@ -416,7 +419,7 @@ async def replay_case(case, rows, tmp_path, monkeypatch):
 
         if case not in {"malformed_json", "invalid_notification", "oversized"}:
             assert not owner.failure and backend.is_alive
-        if case not in {"steer", "malformed_json", "invalid_notification", "oversized"}:
+        if case not in {"malformed_json", "invalid_notification", "oversized"}:
             assert not owner.uncertain_sessions and not owner._quarantined_slots
     finally:
         if backend._task is not None and not backend._task.done():

@@ -1,11 +1,20 @@
 """V-1334 continuation recovery over the offline ACP stdio transport."""
 
 import asyncio
+import json
 
 import pytest
 
 from app.native_voice import format_native_voice_tag
 from tests.test_antigravity_acp import end, owner_message, stand, turn, wait_prompt  # noqa: F401
+
+
+def begin_execution(owner, sid):
+    """Deliver the first thought of a silent prompt. A soft cancel waits for such a sign."""
+    owner.process.stdout.feed_data((json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk",
+                                     "content": {"type": "text", "text": "."}},
+    }}) + "\n").encode())
 
 
 @pytest.mark.asyncio
@@ -27,6 +36,8 @@ async def test_two_steers_then_silent_prompt_releases_turn_without_stop(stand, t
             await backend.send(owner_message(message))
             await backend.wait_for_submission()
             await wait_prompt(stand, i)
+            if message != "STEER_SILENT":
+                begin_execution(owner, backend.session_id)
         events = [event async for event in backend.events()]
         await backend._task
 
@@ -65,6 +76,7 @@ async def test_steer_with_provider_activity_uses_normal_idle_watchdog(stand):
     async with asyncio.timeout(2):
         await backend.send(owner_message("BLOCK"))
         await wait_prompt(stand)
+        begin_execution(owner, backend.session_id)
         await backend.send(owner_message("STEER_ACTIVITY_PAUSE"))
         await backend.wait_for_submission()
         events = [event async for event in backend.events()]
@@ -74,24 +86,25 @@ async def test_steer_with_provider_activity_uses_normal_idle_watchdog(stand):
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_steer_cancel_settles_both_queued_submissions(stand, monkeypatch):
-    monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", ".25")
+async def test_unconfirmed_steer_cancel_keeps_both_submissions_queued(stand, monkeypatch):
+    monkeypatch.setenv("ORCHESTRA_ACP_STEER_CANCEL_TIMEOUT_S", ".05")
+    monkeypatch.setenv("ORCHESTRA_ACP_STOP_TIMEOUT_S", ".3")
     backend = stand.backend()
     await backend.connect()
-    backend._owner.prompt_idle_timeout = 4
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(20):
         await backend.send(owner_message("IGNORE_CANCEL"))
         await wait_prompt(stand)
+        begin_execution(backend._owner, backend.session_id)
         await backend.send(owner_message("queued voice"))
         first = backend._submission
         while not any(row["method"] == "session/cancel" for row in stand.trace()):
             await asyncio.sleep(.01)
         await backend.send(owner_message("queued followup"))
         second = backend._submission
-        events = [event async for event in backend.events()]
+        await asyncio.sleep(.3)
+        assert not first.done() and not second.done() and not backend._task.done()
+        assert backend.session_id not in backend._owner.uncertain_sessions
+        assert await backend.interrupt()
         results = await asyncio.gather(first, second, return_exceptions=True)
-
-    assert not end(events).metadata["ok"]
-    assert [str(error) for error in results] == ["ACP steer cancellation unconfirmed"] * 2
-    assert backend.session_id in backend._owner.uncertain_sessions
+    assert all(isinstance(error, Exception) for error in results)
     assert [row["text"] for row in stand.trace() if row["method"] == "prompt_start"] == ["IGNORE_CANCEL"]

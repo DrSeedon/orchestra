@@ -27,6 +27,7 @@ import sqlite3
 import stat
 import sys
 import uuid
+import weakref
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -571,6 +572,55 @@ def native_session_params(cwd, servers, app_session_id: str | None, *, compact_a
 _owners: dict[Path, "AcpProfile"] = {}
 
 
+class _ProviderPacing:
+    """Turn capacity and prompt-start spacing for one provider account.
+
+    Homes isolate projects from each other, not from the provider: every home on
+    the same route and account draws from the same limits.
+    """
+
+    def __init__(self, loop, max_turns: int):
+        self.loop = loop
+        self.max_turns = max_turns
+        self.semaphore = asyncio.Semaphore(max_turns) if max_turns else None
+        self.start_lock = asyncio.Lock()
+        self.next_start = 0.0
+        self.quarantined = 0
+
+
+# Weak: the limits live exactly as long as some profile uses them.
+_pacing: "weakref.WeakValueDictionary[tuple, _ProviderPacing]" = weakref.WeakValueDictionary()
+
+
+def _provider_pacing(home: Path, relay_spec, account_id, max_turns: int) -> _ProviderPacing:
+    if relay_spec is not None:
+        key = ("relay", str(relay_spec.get("gateway_url") or relay_spec.get("relay_home") or home))
+    elif account_id is not None:
+        key = ("account", account_id)
+    else:
+        key = ("oauth", str(home))
+    loop = asyncio.get_running_loop()
+    pacing = _pacing.get(key)
+    if pacing is None or pacing.loop is not loop or pacing.max_turns != max_turns:
+        pacing = _pacing[key] = _ProviderPacing(loop, max_turns)
+    return pacing
+
+
+# Updates that only a running agent emits. Echoes, titles, command lists, usage
+# and trailing tool updates can precede or outlive the prompt they arrive with.
+EXECUTION_UPDATES = frozenset({"agent_message_chunk", "agent_thought_chunk", "tool_call"})
+
+
+@dataclass(eq=False)
+class _PromptExecution:
+    """Whether the agent began one written prompt, and a Stop it may have missed."""
+
+    generation: str
+    started: bool = False
+    settled: bool = False
+    stop_requested: bool = False
+
+
 def cached_profile(home: Path):
     return _owners.get(Path(home).resolve())
 
@@ -628,6 +678,9 @@ class AcpProfile:
         # Isolated provider account (data/provider_accounts.json): own auth_home,
         # own latch/cooldown/egress pin; never the personal profile or a mux.
         self.account_id = account_id
+        from app.acp_mux_policy import is_project_home
+        # A home serving one project may be terminated to prove that a Stop took effect.
+        self.isolated_project = relay_spec is not None and is_project_home(home)
         from app.native_requests import profile_epoch
         self.epoch = profile_epoch(home)
         self.transport_generation = uuid.uuid4().hex
@@ -652,18 +705,20 @@ class AcpProfile:
         self.steer_first_response_timeout = _timeout_seconds("ORCHESTRA_ACP_STEER_FIRST_RESPONSE_TIMEOUT_S", 180)
         self._prompt_deadlines: dict[str, tuple[asyncio.Timeout, float, bool]] = {}
         self._open_tools: dict[str, set[str]] = {}
+        self._executions: dict[str, _PromptExecution] = {}
+        self._stop_tasks = set()
         self._late_terminal_callbacks: list = []
         try:
             max_turns = max(0, int(os.environ.get("ANTIGRAVITY_MAX_CONCURRENT_TURNS", "0")))
         except ValueError:
             max_turns = 0
         self.max_concurrent_turns = max_turns
-        self.turn_semaphore = asyncio.Semaphore(max_turns) if max_turns else None
+        self._pacing = _provider_pacing(home, relay_spec, account_id, max_turns)
+        self.turn_semaphore = self._pacing.semaphore
         self.active_turn_count = 0
         self.active_orchestra_mcp_sessions: dict[str, str] = {}
         self.orchestra_mcp_registrations: dict[str, tuple[str, str]] = {}
-        self._prompt_start_lock = asyncio.Lock()
-        self._next_prompt_start = 0.0
+        self._prompt_start_lock = self._pacing.start_lock
         interval = os.environ.get("ANTIGRAVITY_PROMPT_START_INTERVAL")
         default_interval = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else 0.30
         try:
@@ -745,10 +800,11 @@ class AcpProfile:
             # Keep the capacity reservation until a terminal reply or transport exit.
             if sid in self.uncertain_sessions and sid not in self._quarantined_slots and not self.failure:
                 self._quarantined_slots.add(sid)
+                self._pacing.quarantined += 1
             else:
                 self._release_turn_slot()
             if (not self.active_turn_count and not self.failure and self.max_concurrent_turns
-                    and len(self._quarantined_slots) == self.max_concurrent_turns):
+                    and self._quarantined_slots and self._pacing.quarantined == self.max_concurrent_turns):
                 await self.close("ACP profile idle with all slots quarantined")
 
     def quarantine_session(self, sid):
@@ -777,6 +833,11 @@ class AcpProfile:
     def _release_turn_slot(self):
         if self.turn_semaphore is not None:
             self.turn_semaphore.release()
+
+    def _release_quarantined_slot(self, sid):
+        self._quarantined_slots.remove(sid)
+        self._pacing.quarantined -= 1
+        self._release_turn_slot()
 
     def session_lock(self, session_id: str) -> asyncio.Lock:
         lock = self.session_locks.get(session_id)
@@ -952,6 +1013,7 @@ class AcpProfile:
                 self.uncertain_sessions.clear()
                 self._late_prompts.clear()
                 self._open_tools.clear()
+                self._executions.clear()
                 self.recovery_cleanup_needed = False
                 self._client_request_ids.clear()
                 self._client_responses.clear()
@@ -977,6 +1039,9 @@ class AcpProfile:
                     target_bin = executable or self.relay_spec["binary_path"]
                     use_par_server = Path(target_bin).name.endswith(".par")
                     if use_par_server:
+                        if self.isolated_project:
+                            # This server has no --gemini-dir and could share state between projects.
+                            raise AcpError("Isolated ACP project home requires a binary with --gemini-dir")
                         cmd = [target_bin]
                         if sys.platform == "linux":
                             cmd.append("--uid=")
@@ -1145,11 +1210,48 @@ class AcpProfile:
                 on_written()
 
     async def notify(self, method, params):
+        if method == "session/cancel" and (execution := self._executions.get(params.get("sessionId"))):
+            # The agent ignores a cancel for a prompt it has not begun. Remember an
+            # explicit Stop and repeat it on the first sign of execution.
+            execution.stop_requested = not execution.started
         await self._write({"jsonrpc": "2.0", "method": method, "params": params})
 
+    def prompt_state(self, sid) -> dict:
+        """Execution evidence for a client that joins a running prompt."""
+        execution = self._executions.get(sid)
+        return {"executing": bool(execution and execution.started and not execution.settled),
+                "openTools": sorted(self._open_tools.get(sid, ()))}
+
+    def _note_execution(self, sid):
+        execution = self._executions.get(sid) if isinstance(sid, str) else None
+        if execution is None or execution.started or execution.settled or execution.generation != self.transport_generation:
+            return
+        execution.started = True
+        note = getattr(self.permission_handlers.get(sid), "note_execution", None)
+        if note is not None:
+            note()
+        if execution.stop_requested:
+            execution.stop_requested = False
+            task = asyncio.create_task(self._repeat_stop(sid))
+            self._stop_tasks.add(task)
+            task.add_done_callback(self._stop_tasks.discard)
+
+    async def _repeat_stop(self, sid):
+        logger.info("ACP repeating Stop after prompt start sid_hash=%s", _sid_hash(sid))
+        try:
+            async with asyncio.timeout(2):
+                await self.notify("session/cancel", {"sessionId": sid})
+        except (TimeoutError, AcpError, OSError) as exc:
+            logger.warning("ACP repeated Stop could not be written (%s)", type(exc).__name__)
+
     async def cancel_prompt_at_tool_boundary(self, sid, ready):
+        """Soft-cancel a prompt the agent is executing. False means nothing was sent."""
         async def before_write():
-            if self._open_tools.get(sid) or not ready():
+            # The cancel is session-scoped and unacknowledged: before execution it
+            # is lost, and it must never reach a successor of this prompt.
+            execution = self._executions.get(sid)
+            if (execution is not None and (execution.settled or not execution.started)
+                    or self._open_tools.get(sid) or not ready()):
                 raise _SoftCancelDeferred
 
         try:
@@ -1310,6 +1412,7 @@ class AcpProfile:
         self._pending_methods[request_id] = method
         self._pending_steered[request_id] = bool(prompt and steered)
         generation = self.transport_generation
+        execution = _PromptExecution(generation)
         start_interval = self._prompt_start_interval if prompt else 0.0
         started = False
 
@@ -1319,8 +1422,10 @@ class AcpProfile:
             if prompt:
                 self._started_prompts[future] = sid
                 self._open_tools.pop(sid, None)
+                # The reader can run during stdin.drain(), so install this first.
+                self._executions[sid] = execution
             if start_interval:
-                self._next_prompt_start = self.loop.time() + start_interval + random.uniform(0, start_interval / 3)
+                self._pacing.next_start = self.loop.time() + start_interval + random.uniform(0, start_interval / 3)
 
         async def prepare_prompt():
             from app.models import is_provider_disabled
@@ -1365,7 +1470,7 @@ class AcpProfile:
             # Pace only prompt writes. Cancellation, client responses and setup RPCs
             # can still write while a prompt waits for its start time.
             async with (self._prompt_start_lock if start_interval else nullcontext()):
-                delay = self._next_prompt_start - self.loop.time() if start_interval else 0
+                delay = self._pacing.next_start - self.loop.time() if start_interval else 0
                 if delay > 0:
                     if retry and retry.rejection and not self._can_retry_steer(sid, retry, delay):
                         raise retry.rejection
@@ -1466,6 +1571,8 @@ class AcpProfile:
             if prompt:
                 self._prompt_deadlines.pop(sid, None)
                 self._open_tools.pop(sid, None)
+                # An unsettled prompt can still start. Its Stop must survive this waiter.
+                execution.settled = request_id not in self._late_prompts
             self._pending.pop(request_id, None)
             self._pending_sessions.pop(request_id, None)
             self._pending_methods.pop(request_id, None)
@@ -1513,6 +1620,9 @@ class AcpProfile:
         if method in ("session/update", "session/request_permission", "session/error", "error"):
             self._steer_retries.pop(sid, None)
         self._track_open_tool(sid, method, params)
+        update = params.get("update")
+        if method == "session/update" and isinstance(update, dict) and update.get("sessionUpdate") in EXECUTION_UPDATES:
+            self._note_execution(sid)
         active = self._prompt_deadlines.get(sid)
         if active is not None:
             watchdog, hard_deadline, waiting_for_first_response = active
@@ -1520,7 +1630,6 @@ class AcpProfile:
                 return
             if waiting_for_first_response:
                 # Echoes, usage and configuration updates can arrive while inference is stalled.
-                update = params.get("update")
                 if method != "session/request_permission" and not (
                     method == "session/update" and isinstance(update, dict)
                     and update.get("sessionUpdate") in {
@@ -1587,6 +1696,7 @@ class AcpProfile:
                                 await self._write({"jsonrpc":"2.0","id":message["id"],"result":{"outcome":{"outcome":"cancelled"}}})
                                 continue
                             self._client_request_ids[identity]=digest
+                            self._note_execution(params.get("sessionId"))
                             task=asyncio.create_task(self._permission(message["id"],params))
                             self._client_tasks.add(task)
                             task.add_done_callback(self._client_tasks.discard)
@@ -1616,6 +1726,7 @@ class AcpProfile:
                     late = self._late_prompts.get(message.get("id"))
                     if late is not None:
                         self._late_prompts.pop(message.get("id"))
+                        self._executions.pop(late, None)
                         if "error" in message:
                             from app import backend_antigravity as backend
                             from app.provider_safety import parse_antigravity_quota_cooldown, trip_antigravity_cooldown
@@ -1642,8 +1753,7 @@ class AcpProfile:
                                 )
                         self.uncertain_sessions.discard(late)
                         if late in self._quarantined_slots:
-                            self._quarantined_slots.remove(late)
-                            self._release_turn_slot()
+                            self._release_quarantined_slot(late)
                         self._notify_late_terminal(late, generation=self.transport_generation)
                         continue
                     future = self._pending.get(message.get("id"))
@@ -1821,8 +1931,7 @@ class AcpProfile:
             if not self.failure and caps.get("close") is not None:
                 await self.request("session/close", {"sessionId": sid}, timeout=2)
                 if sid in self._quarantined_slots:
-                    self._quarantined_slots.remove(sid)
-                    self._release_turn_slot()
+                    self._release_quarantined_slot(sid)
         except AcpError:
             # Optional close refusal cannot resurrect an already archived app
             # session. Remaining native memory is bounded by profile exit.
@@ -1840,6 +1949,8 @@ class AcpProfile:
             self.usage_totals.pop(sid, None)
             self.accounting_gaps.pop(sid, None)
             self._open_tools.pop(sid, None)
+            if sid not in self._late_prompts.values():
+                self._executions.pop(sid, None)
             if sid not in self._quarantined_slots:
                 self.uncertain_sessions.discard(sid)
             self.models = set().union(*(self.published_models(v) for v in self.model_states.values()))
@@ -1872,6 +1983,7 @@ class AcpProfile:
             self.active_orchestra_mcp_sessions = {}
             self.orchestra_mcp_registrations.clear()
         self._open_tools.clear()
+        self._executions.clear()
         for task in tuple(self.mux_idle_tasks.values()):
             if task is not asyncio.current_task():
                 task.cancel()
@@ -1886,7 +1998,7 @@ class AcpProfile:
         await asyncio.shield(self._cleanup_task)
 
     async def _cleanup(self):
-        tasks = [t for t in (self._reader, self._stderr, *self._client_tasks) if t]
+        tasks = [t for t in (self._reader, self._stderr, *self._client_tasks, *self._stop_tasks) if t]
         for task in tasks:
             task.cancel()
         try:
@@ -1910,9 +2022,8 @@ class AcpProfile:
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
                 self._lock_fd = None
-            for _ in self._quarantined_slots:
-                self._release_turn_slot()
-            self._quarantined_slots.clear()
+            for sid in tuple(self._quarantined_slots):
+                self._release_quarantined_slot(sid)
 
 
 async def request_prompt(owner, params, *, relay: bool, **kwargs):

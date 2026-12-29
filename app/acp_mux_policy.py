@@ -8,6 +8,11 @@ Single source of truth for:
   provider-account sessions to their own `auth_home` and OAuth sessions to
   `canonical_profile(profile)` for both `AntigravityBackend` and
   `app/routes/system.py:acp_mcp_turn_active`.
+- `ORCHESTRA_ACP_ISOLATED_PROJECTS`: comma-separated project roots whose Hub relay
+  sessions get their own home next to `relay_home` (default empty: shared home).
+  A session already bound to a home keeps it, so changing the list never strands a
+  conversation. Personal OAuth stays on its one token owner. The dedicated hub mux
+  serves only `relay_home`, so an isolated project fails closed while it is enabled.
 - Isolated provider accounts (`data/provider_accounts.json`) never use an external
   mux: no per-account mux daemon exists and the shared personal mux socket must
   never carry another account's traffic.
@@ -22,8 +27,10 @@ Starlette, or Uvicorn.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from collections.abc import Iterable
@@ -39,6 +46,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 STATE_DB_FILENAME = ".acp-mux-state.db"
 SAFETY_FILENAME = ".acp-mux-safety.json"
+PROJECT_HOMES_DIRNAME = "antigravity-project-homes"  # Also in scripts/vps_retention.py.
 
 
 def _env_truthy(name: str, default: str = "0") -> bool:
@@ -97,25 +105,49 @@ def relay_home_path(*, relay_spec: dict | None = None) -> Path:
     return Path(relay_spec["relay_home"]).resolve()
 
 
-def _extract_model_and_profile(row_or_session: Any) -> tuple[str, str]:
-    if isinstance(row_or_session, dict):
-        model = str(row_or_session.get("model") or "")
-        profile = str(row_or_session.get("profile") or "")
-        return model, profile
-    model = str(getattr(row_or_session, "model", "") or "")
-    profile = str(getattr(row_or_session, "profile", "") or "")
-    return model, profile
+def _field(row_or_session: Any, name: str) -> str:
+    value = (row_or_session.get(name) if isinstance(row_or_session, dict)
+             else getattr(row_or_session, name, ""))
+    return value if isinstance(value, str) else ""
 
 
-def mux_home_for_session(row_or_session: Any) -> Path:
+def isolated_projects() -> frozenset[Path]:
+    """Return project roots enrolled in per-project relay homes (default: none)."""
+    raw = os.environ.get("ORCHESTRA_ACP_ISOLATED_PROJECTS", "")
+    roots = set()
+    for item in filter(None, (part.strip() for part in raw.split(","))):
+        path = Path(item).expanduser()
+        if not path.is_absolute():
+            raise ValueError("ORCHESTRA_ACP_ISOLATED_PROJECTS requires comma-separated absolute paths")
+        roots.add(path.resolve())
+    return frozenset(roots)
+
+
+def is_project_home(home: Path) -> bool:
+    return Path(home).parent.name == PROJECT_HOMES_DIRNAME
+
+
+def _relay_home_for_project(base: Path, project: str) -> Path:
+    if not project:
+        return base
+    root = Path(project).expanduser().resolve()
+    if root not in isolated_projects():
+        return base
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", root.name).strip(".-")[:40] or "project"
+    digest = hashlib.sha256(str(root).encode()).hexdigest()[:12]
+    return base.parent / PROJECT_HOMES_DIRNAME / f"{slug}-{digest}"
+
+
+def mux_home_for_session(row_or_session: Any, *, project: str | None = None) -> Path:
     """Single source of truth mapping a session/row/context to its ACP mux home.
 
     - Hub Gemini sessions (`direct_backend_type(model) == "antigravity"`):
-      `Path(relay_cli_spec("antigravity")["relay_home"]).resolve()`
+      the home already bound to the native session, else the isolated home of an
+      enrolled `project` (default: the row's `scope`), else the shared `relay_home`
     - Personal OAuth Antigravity sessions:
       `canonical_profile(profile)`
     """
-    model, profile = _extract_model_and_profile(row_or_session)
+    model, profile = _field(row_or_session, "model"), _field(row_or_session, "profile")
     account_id = isolated_account_for_model(model)
     if account_id:
         # Never fall back to the personal home: a removed/invalid/non-Antigravity
@@ -125,7 +157,16 @@ def mux_home_for_session(row_or_session: Any) -> Path:
         account = require_provider_account(account_id, provider="antigravity")
         return Path(account.auth_home).resolve()
     if is_hub_antigravity_model(model):
-        return relay_home_path()
+        from app.native_requests import bound_session_home
+
+        base = relay_home_path()
+        native_id = _field(row_or_session, "session_id") or _field(row_or_session, "resume_session_id")
+        bound = bound_session_home(native_id, _field(row_or_session, "id"), known=(base,))
+        if bound is not None and (
+            bound == base or (is_project_home(bound) and bound.parent.parent == base.parent)
+        ):
+            return bound
+        return _relay_home_for_project(base, _field(row_or_session, "scope") if project is None else project)
     from app.backend_antigravity import canonical_profile
 
     return canonical_profile(profile)
@@ -404,7 +445,6 @@ def migrate_relay_acp_state(
     (`0o600`, WAL, `busy_timeout=30000`), syncing `acp_profile_epochs` so existing
     resumed Hub Gemini sessions never fail with `Unbound ACP resume` or stale epoch.
     """
-    import hashlib
     import sqlite3
     from urllib.parse import quote
 

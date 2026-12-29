@@ -23,13 +23,17 @@ def external_acp_mux_enabled() -> bool:
     return os.environ.get("ORCHESTRA_EXTERNAL_ACP_MUX", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
+class MuxConnectionLost(AcpSessionError):
+    """The socket is gone, and its lease with it. A written request has an unknown outcome."""
+
+
 class MuxRefused(AcpSessionError):
     def __init__(self, error):
         code = error.get("code") if isinstance(error, dict) else None
         self.code = (
             code
             if code in ("cancelled", "uncertain_session", "quota_stop", "unknown_step", "busy",
-                        "relay_oauth", "relay_stale", "mcp_revision", "mcp_busy", "mcp_stale", "mcp_resume")
+                        "relay_oauth", "relay_stale", "mcp_revision", "mcp_busy", "mcp_stale", "mcp_resume", "draining")
             else "refused"
         )
         submission = error.get("submission") if isinstance(error, dict) else None
@@ -127,7 +131,7 @@ class AcpMuxClient:
     async def _send(self, frame):
         writer = self._writer
         if not self.connected:
-            raise AcpSessionError("ACP mux connection lost")
+            raise MuxConnectionLost("ACP mux connection lost")
         data = (json.dumps(frame, ensure_ascii=False) + "\n").encode()
         if len(data) > MAX_FRAME:
             raise AcpSessionError("ACP mux frame exceeds capacity")
@@ -137,7 +141,7 @@ class AcpMuxClient:
                 await writer.drain()
         except (OSError, TimeoutError):
             writer.transport.abort()
-            raise AcpSessionError("ACP mux write failed; outcome may be unknown") from None
+            raise MuxConnectionLost("ACP mux write failed; outcome may be unknown") from None
 
     async def _rpc(self, method, *, timeout=CONTROL_TIMEOUT, **params):
         self._next_id += 1
@@ -149,7 +153,7 @@ class AcpMuxClient:
                 await self._send({"id": rpc_id, "method": method, "params": params})
                 frame = await response
             if frame is None:
-                raise AcpSessionError("ACP mux connection lost; outcome may be unknown")
+                raise MuxConnectionLost("ACP mux connection lost; outcome may be unknown")
             if "error" in frame:
                 raise MuxRefused(frame["error"])
             if not isinstance(frame.get("result"), dict):
@@ -157,7 +161,7 @@ class AcpMuxClient:
             return frame["result"]
         except TimeoutError:
             await self.disconnect()
-            raise AcpSessionError("ACP mux response timed out; outcome may be unknown") from None
+            raise MuxConnectionLost("ACP mux response timed out; outcome may be unknown") from None
         except asyncio.CancelledError:
             # Abandoning a setup RPC can strand a native lease. Close this socket.
             await self.disconnect()

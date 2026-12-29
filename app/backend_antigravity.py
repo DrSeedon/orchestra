@@ -21,10 +21,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.acp_mux_client import (
-    MAX_TEXT_BLOCK, AcpMuxClient, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
+    MAX_TEXT_BLOCK, AcpMuxClient, MuxConnectionLost, MuxRefused, MuxTurnEnd, MuxUpdate, external_acp_mux_enabled,
 )
 from app.antigravity_acp import (
-    REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpMcpNotReady, AcpRelayOAuthError, AcpShutdown, acp_stop_reason, is_acp_error_banner,
+    EXECUTION_UPDATES, REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpMcpNotReady, AcpRelayOAuthError, AcpShutdown, acp_stop_reason, is_acp_error_banner,
     _sid_hash, is_compact_recovery_session, native_session_params, orchestra_mcp_revision, request_prompt,
 )
 from app.antigravity_auth import (
@@ -1263,6 +1263,9 @@ async def probe_antigravity_quota(*, allow_external: bool = False) -> tuple[dict
     home = canonical_profile()
     if is_provider_disabled("antigravity") or not _has_cached_credentials(home):
         return None
+    from app.native_requests import profile_epoch
+
+    await asyncio.to_thread(profile_epoch, home)
     owner = get_profile(home)
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     isolated_home: Path | None = None
@@ -1466,7 +1469,17 @@ def _steer_cancel_settle_s() -> float:
     return seconds if math.isfinite(seconds) and seconds > 0 else 20.0
 
 
+def _stop_settle_s() -> float:
+    """Bound an explicit Stop. Session callers abandon interrupt() after ten seconds."""
+    try:
+        seconds = float(os.environ.get("ORCHESTRA_ACP_STOP_TIMEOUT_S", "8"))
+    except ValueError:
+        return 8.0
+    return min(seconds, 9.0) if math.isfinite(seconds) and seconds > 0 else 8.0
+
+
 DEFAULT_ACP_DETACH_GRACE_S = 120.0
+ATTACHMENT_SUBMIT_TIMEOUT_S = 8.0
 MAX_ACP_DETACH_GRACE_S = 300.0
 
 
@@ -1598,32 +1611,28 @@ class AntigravityBackend:
     def set_attachment_hook(self, hook) -> None:
         self._attachment_hook = hook
 
-    def _notify_attachment(self, action: str, *, turn_ref: str, phase: str, payload: dict) -> None:
-        hook = getattr(self, "_attachment_hook", None)
-        if callable(hook):
-            try:
-                hook(
-                    action,
-                    runtime_kind="acp_mux",
-                    turn_ref=turn_ref,
-                    phase=phase,
-                    payload=payload,
-                )
-            except Exception as exc:
-                logger.warning("ACP attachment hook %s failed: %s", action, exc)
-            return
-        if not self.app_session_id or not turn_ref:
-            return
+    def _notify_attachment(self, action: str, *, turn_ref: str, phase: str, payload: dict):
+        """Record a restart checkpoint. An awaitable result is its commit receipt."""
         try:
-            from app.db import runtime_attachment_delete, runtime_attachment_upsert
+            hook = getattr(self, "_attachment_hook", None)
+            if callable(hook):
+                return hook(action, runtime_kind="acp_mux", turn_ref=turn_ref, phase=phase, payload=payload)
+            if not self.app_session_id or not turn_ref:
+                return None
+            from app import db
 
-            if action == "upsert":
-                runtime_attachment_upsert(self.app_session_id, "acp_mux", turn_ref, phase, payload)
-            elif action == "clear":
-                runtime_attachment_delete(self.app_session_id, turn_ref=turn_ref)
-        except sqlite3.OperationalError:
-            # Isolated backend unit tests may not have initialized the DB schema.
-            pass
+            return db.queue_runtime_attachment(self.app_session_id, action, "acp_mux", turn_ref, phase, payload)
+        except Exception as exc:
+            if phase == "submitting":
+                raise  # Never write a prompt whose checkpoint failed.
+            logger.warning("ACP attachment %s failed: %s", action, exc)
+        return None
+
+    async def _finish_attachment(self, action: str, **kwargs):
+        try:
+            done = self._notify_attachment(action, **kwargs)
+            if done is not None:
+                await asyncio.shield(done)
         except Exception as exc:
             logger.warning("ACP attachment %s failed: %s", action, exc)
 
@@ -1718,7 +1727,7 @@ class AntigravityBackend:
                 logger.warning("ACP step/ack failed for step=%s: %s", eff_step_id, exc)
                 return False
         if eff_turn_ref:
-            self._notify_attachment(
+            await self._finish_attachment(
                 "clear",
                 turn_ref=eff_turn_ref,
                 phase="completed",
@@ -1790,21 +1799,22 @@ class AntigravityBackend:
 
     async def connect(self):
         from app.acp_mux_policy import hub_acp_mux_enabled
+        from app.antigravity_acp import cached_profile, get_profile
+        from app.native_requests import profile_epoch
 
+        # Isolated accounts always use an in-process owner on their own home.
+        if not self._isolated_account:
+            use_mux = hub_acp_mux_enabled() if self._relay_spec else external_acp_mux_enabled()
+            if use_mux:
+                if self._mux is None:
+                    self._mux = AcpMuxClient(self.home)
+                return
+        if cached_profile(self.home) is None:
+            await asyncio.to_thread(profile_epoch, self.home)
         if self._isolated_account:
-            # No per-account mux exists and the shared personal mux socket must never
-            # carry another account: always the direct in-process owner on auth_home.
-            from app.antigravity_acp import get_profile
-
             self._owner = get_profile(self.home, account_id=self._isolated_account)
-            return
-        use_mux = hub_acp_mux_enabled() if self._relay_spec else external_acp_mux_enabled()
-        if use_mux:
-            if self._mux is None:
-                self._mux = AcpMuxClient(self.home)
-            return
-        from app.antigravity_acp import get_profile
-        self._owner = get_profile(self.home, relay_spec=self._relay_spec)
+        else:
+            self._owner = get_profile(self.home, relay_spec=self._relay_spec)
 
     def _conversation_key(self):
         return self.session_id, self.model, self._generation
@@ -2068,6 +2078,8 @@ class AntigravityBackend:
             for state in tools.states.values():
                 if state.get("status") not in TERMINAL_TOOL_STATUSES:
                     yield state
+        for tool_id in getattr(self, "_reattached_tools", ()):
+            yield {"toolCallId": tool_id}  # Opened before the frames this client replays.
 
     def _has_open_tool(self) -> bool:
         return next(self._open_tool_states(), None) is not None
@@ -2102,6 +2114,144 @@ class AntigravityBackend:
         self._post_tool_phase_event = asyncio.Event()
         self._tool_settle_seconds = _timeout_seconds("ORCHESTRA_ACP_TOOL_BATCH_SETTLE_MS", 400) / 1000
         self._tool_settle_at = 0.0
+        # One gate per native prompt. Armed as its write is authorized, so frames
+        # still arriving from the previous prompt cannot open it.
+        self._execution = asyncio.Event()
+        self._execution_armed = False
+        self._reattached_tools = set()
+
+    def note_execution(self) -> None:
+        """The agent has begun the current prompt, so a soft cancel can reach it."""
+        if getattr(self, "_execution_armed", False):
+            self._execution.set()
+
+    def _seed_execution(self, state: dict, after_seq: int) -> None:
+        """Restore what a reattached prompt was already doing before this client joined."""
+        self._execution_armed = True
+        executing = state.get("executing")
+        if not isinstance(executing, bool):  # A mux from an earlier release.
+            executing = bool(after_seq or state.get("lastSeq") or state.get("pendingPermissions"))
+        if executing:
+            self._execution.set()
+        self._reattached_tools = {tool for tool in state.get("openTools") or () if isinstance(tool, str)}
+        if self._reattached_tools:
+            self._tool_idle_event.clear()
+        elif not self._has_open_tool():
+            self._tool_idle_event.set()
+
+    async def _observe_step(self, prompt_task, step_id, *, external, drain_timeout, prompt_max_timeout,
+                            written=None):
+        """Wait for a prompt to settle, soft-cancelling it once if a steer is queued.
+
+        Returns the native result and whether the cancel was sent. An unanswered soft
+        cancel is not a failure: the prompt may still be working, so the steer stays
+        queued until it settles. The transport, session and permissions are kept.
+        """
+        loop = asyncio.get_running_loop()
+        if not self._steer_queue:
+            steer_waiter = asyncio.create_task(self._steer_event.wait())
+            try:
+                await asyncio.wait({prompt_task, steer_waiter}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                steer_waiter.cancel()
+                await asyncio.gather(steer_waiter, return_exceptions=True)
+        if self._steer_queue and written is not None and not prompt_task.done() and not written.done():
+            await asyncio.wait({prompt_task, written}, return_when=asyncio.FIRST_COMPLETED)
+        now = loop.time()
+        started_at = written.result() if written is not None and written.done() else now
+        deadline = min(now + drain_timeout, started_at + prompt_max_timeout)
+        steered, not_before = False, 0.0
+        while self._steer_queue and await self._wait_for_steer_boundary(prompt_task, deadline, not_before):
+            sent = await self._soft_cancel(prompt_task, step_id, deadline, external=external)
+            if sent is None:
+                not_before = loop.time() + self._tool_settle_seconds
+                continue
+            steered = sent
+            if steered:
+                await asyncio.wait({prompt_task}, timeout=_steer_cancel_settle_s())
+                if not prompt_task.done():
+                    # Never repeated: a session-scoped cancel could hit the next prompt.
+                    logger.info("ACP soft cancel unanswered; steer waits for the running prompt session=%s",
+                                _sid_hash(self.session_id))
+            break
+        return await asyncio.shield(prompt_task), steered
+
+    async def _soft_cancel(self, prompt_task, step_id, deadline, *, external) -> bool | None:
+        """Return True if sent, None if the prompt is not at a safe point, False if it is over."""
+        from app.antigravity_acp import AcpError
+
+        loop = asyncio.get_running_loop()
+
+        def ready():
+            return not (prompt_task.done() or self._has_open_tool()
+                        or loop.time() < self._tool_settle_at or loop.time() >= deadline)
+
+        try:
+            if external:
+                ack = await self._mux.cancel_turn(self.session_id, step_id, soft=True)
+                return None if ack.get("deferred") is True else ack.get("submitted") is True
+            async with asyncio.timeout(_steer_cancel_settle_s()):
+                return await self._owner.cancel_prompt_at_tool_boundary(self.session_id, ready) or None
+        except TimeoutError:
+            return True  # The write may have gone out. Treat it as sent, so it is not repeated.
+        except (AcpError, OSError):
+            return False  # The prompt itself reports a lost transport.
+
+    async def _stop_step(self, prompt_task, step_id, *, external, started=True, written=None) -> None:
+        """Settle a prompt after an explicit Stop, or say that the Stop is unconfirmed.
+
+        The ACP owner repeats a Stop that arrived before the agent began the prompt.
+        """
+        from app.native_requests import cancel_turn
+
+        cancel_turn(self._mux if external else self._owner, self._turn_id)
+        await asyncio.sleep(0)
+        if prompt_task.done():
+            return
+        if not started:
+            prompt_task.cancel()
+            await asyncio.gather(prompt_task, return_exceptions=True)
+            return
+        shutdown = self._shutdown_task is self._task and self._task is not None
+        try:
+            async with asyncio.timeout(2 if shutdown else _stop_settle_s()):
+                # Write-lock or pipe backpressure must not use up the whole bound.
+                async with asyncio.timeout(2):
+                    if external:
+                        await self._mux.cancel_turn(self.session_id, step_id)
+                    else:
+                        await self._owner.notify("session/cancel", {"sessionId": self.session_id})
+                await asyncio.wait({prompt_task})
+        except (Exception, asyncio.CancelledError):
+            pass
+        if prompt_task.done():
+            return
+        if external:
+            await self._disconnect_mux()
+        elif written is not None and not written.done():
+            # An unconfirmed pipe write can block all sessions.
+            await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
+        elif getattr(self._owner, "isolated_project", False):
+            # Only this project uses the child. Its exit proves the prompt has stopped.
+            await self._owner.close("Stop unconfirmed; terminated this project's ACP child")
+            return
+        else:
+            self._owner.quarantine_session(self.session_id)
+        if not shutdown:
+            self._queue.put_nowait(AgentEvent(
+                "error",
+                "Stop unconfirmed: the agent did not acknowledge it, and its last operation may still be running.",
+                metadata={"stop_unconfirmed": True},
+            ))
+
+    def _report_undelivered(self, result) -> None:
+        """A late soft cancel for the previous prompt can consume its successor unstarted."""
+        if result.get("stopReason") == "cancelled" and not self._execution.is_set():
+            self._queue.put_nowait(AgentEvent(
+                "error",
+                "Follow-up not delivered: the agent cancelled it before starting. Send it again if you still need it.",
+                metadata={"steer_undelivered": True},
+            ))
 
     async def _wait_for_steer_boundary(self, prompt_task, deadline, not_before):
         loop = asyncio.get_running_loop()
@@ -2110,7 +2260,9 @@ class AntigravityBackend:
             if now >= deadline:
                 break
             ready_at = max(not_before, self._tool_settle_at)
-            if self._has_open_tool():
+            if not self._execution.is_set():
+                event, timeout = self._execution, deadline - now
+            elif self._has_open_tool():
                 event = self._tool_idle_event
                 timeout = deadline - now
             elif now >= ready_at:
@@ -2343,6 +2495,8 @@ class AntigravityBackend:
                 self._queue.put_nowait(ev)
 
         kind=update.get("sessionUpdate");content=update.get("content") or {}
+        if kind in EXECUTION_UPDATES:
+            self.note_execution()
         if kind in {"agent_message_chunk","agent_thought_chunk"} and content.get("type")=="text":
             text=content.get("text")
             if not isinstance(text,str):return
@@ -2397,6 +2551,7 @@ class AntigravityBackend:
                 amount=_cumulative_value(cost.get("amount"),integer=False)
                 if amount is not None and self._owner is not None:self._cost_total=amount
         elif kind in {"tool_call","tool_call_update"}:
+            getattr(self, "_reattached_tools", set()).discard(update.get("toolCallId"))
             self._reply_start = len(self._assistant_reply)
             if kind == "tool_call":
                 self._turn_tool_calls = int(getattr(self, "_turn_tool_calls", 0) or 0) + 1
@@ -2675,6 +2830,7 @@ class AntigravityBackend:
         parsed = native_requests.validate_payload(params)
         if params.get("epoch") != self._mux_lease["epoch"]:
             return None
+        self.note_execution()
         if auto_approve_enabled() and parsed["kind"] == "permission":
             for kind in ("allow_once", "allow_always"):
                 for option in parsed["options"]:
@@ -2711,9 +2867,39 @@ class AntigravityBackend:
             else:
                 framed_blocks.append(block)
         use_seq = bool(getattr(self._mux, "minor", 0) >= 1)
+
+        checkpoint = use_seq and acp_detach_grace_seconds() > 0.0
+
+        async def _mux_before_write():
+            # Shared by initial prompts and steers after reattachment. The mux denies
+            # the write unless this returns within ten seconds, so one shorter limit
+            # covers both the restart checkpoint and the delivery claims.
+            if checkpoint and self._active_turn_ref != step_id:
+                raise RuntimeError("Stale ACP submission")
+            try:
+                async with asyncio.timeout(ATTACHMENT_SUBMIT_TIMEOUT_S):
+                    if checkpoint:
+                        done = self._notify_attachment(
+                            "upsert", turn_ref=step_id, phase="submitting",
+                            payload=self._build_attachment_payload(
+                                step_id=step_id, logical_turn_id=logical_id, after_seq=0,
+                            ),
+                        )
+                        if done is not None:
+                            await done
+                        if self._active_turn_ref != step_id or getattr(self, "_detached", False):
+                            raise RuntimeError("Stale ACP submission")
+                    await before_write()
+            except (TimeoutError, asyncio.CancelledError):
+                # A timed-out SQLite worker may still commit. Order cleanup
+                # behind it without delaying the negative authorization.
+                if checkpoint:
+                    self._notify_attachment("clear", turn_ref=step_id, phase="cleared", payload={})
+                raise
+
         async with aclosing(self._mux.prompt_turn(
             session_id=self.session_id, logical_turn_id=logical_id, step_id=step_id, blocks=framed_blocks,
-            model=self.model, effort=self.effort, steered=steered, origin=origin, before_write=before_write,
+            model=self.model, effort=self.effort, steered=steered, origin=origin, before_write=_mux_before_write,
             on_submitted=on_written, on_permission=self._mux_permission, include_seq=use_seq,
         )) as stream:
             async for event in stream:
@@ -2805,6 +2991,7 @@ class AntigravityBackend:
         compact_ack = self._compact_ack
         step_index = 0
         batch_ref = initial_batch
+        batch_started = False
         try:
             cooldown = self._active_cooldown()
             if cooldown is not None:
@@ -2838,7 +3025,7 @@ class AntigravityBackend:
             if not external and explicit and (recovering or self._owner.recovery_cleanup_needed):
                 async with self._owner._setup_lock:
                     if self.session_id:
-                        bind_session(self._owner, self.session_id, self.app_session_id, resume=True)
+                        await asyncio.to_thread(bind_session, self._owner, self.session_id, self.app_session_id, resume=True)
                     # A fallback can leave an old native request quarantined while a
                     # sibling runs. Retire that transport on the next idle explicit turn.
                     if not self._owner.active_turn_count and not self._owner.failure:
@@ -2850,7 +3037,7 @@ class AntigravityBackend:
                 # grant only after the previous generation has been retired.
                 async with self._owner._setup_lock:
                     if self.session_id:
-                        bind_session(self._owner, self.session_id, self.app_session_id, resume=True)
+                        await asyncio.to_thread(bind_session, self._owner, self.session_id, self.app_session_id, resume=True)
                     busy = self._owner.active_turn_count > 0
                     if not self._isolated_account:
                         from app.acp_mux import _mux_prompts
@@ -2889,10 +3076,10 @@ class AntigravityBackend:
                     for setup_attempt in range(2):
                         try:
                             async with self._owner._setup_lock:
-                                if self._owner.epoch!=profile_epoch(self.home):
+                                if self._owner.epoch != await asyncio.to_thread(profile_epoch, self.home):
                                     raise AcpSessionError("ACP profile epoch changed; explicit recovery required")
                                 if self.session_id:
-                                    bind_session(self._owner,self.session_id,self.app_session_id,resume=True)
+                                    await asyncio.to_thread(bind_session, self._owner, self.session_id, self.app_session_id, resume=True)
                                 await self._verify_turn_egress(verify_provider_egress)
                                 if revision is not None and revision != self._owner.orchestra_mcp_revision:
                                     raise AcpMcpRefreshBusy("Orchestra MCP revision changed during ACP setup")
@@ -2906,7 +3093,8 @@ class AntigravityBackend:
                                 # until resume would incorrectly enroll the SID as a legacy client.
                                 if has_orchestra_mcp or (compact_ack and self.app_session_id):
                                     credential_sid = None if replace_session else self.session_id or None
-                                    credential = acp_mcp_credential(
+                                    credential = await asyncio.to_thread(
+                                        acp_mcp_credential,
                                         self._owner, credential_sid, self.app_session_id,
                                     )
                                     mcp_token = credential.token
@@ -2950,7 +3138,7 @@ class AntigravityBackend:
                                     if method == "session/new":
                                         if replace_session:
                                             if has_orchestra_mcp and credential_sid is not None:
-                                                credential = acp_mcp_credential(self._owner, None, self.app_session_id)
+                                                credential = await asyncio.to_thread(acp_mcp_credential, self._owner, None, self.app_session_id)
                                                 mcp_token = credential.token
                                                 self._secrets.append(mcp_token)
                                                 params["mcpServers"] = self._acp_mcp_servers(mcp_token, replacement=credential.replacement)
@@ -2979,7 +3167,8 @@ class AntigravityBackend:
                                         raise AcpError("ACP resumed session ID mismatch")
                                     if replace_session and self.session_id in self._owner.uncertain_sessions:
                                         self._owner.recovery_cleanup_needed = True
-                                    bind_session(
+                                    await asyncio.to_thread(
+                                        bind_session,
                                         self._owner, session_id, self.app_session_id, resume=method != "session/new",
                                         require_unbound=method == "session/new",
                                         mcp_credential=credential if method == "session/new" else None,
@@ -3114,7 +3303,7 @@ class AntigravityBackend:
                                 cb = item.get("before_submit")
                                 if cb is not None:
                                     await cb()
-                            batch_started = True
+                            batch_started = self._execution_armed = True
 
                         def _batch_on_written(items=batch_ref):
                             if batch_written.done():
@@ -3142,42 +3331,13 @@ class AntigravityBackend:
                         # The mux ledger keys steps by app session and step ID, across generations.
                         step_id = f"{self._turn_id}:{step_index + int(retry)}"
                         if external:
-                            self._has_db_session = self._refresh_has_db_session()
+                            self._has_db_session = await asyncio.to_thread(self._refresh_has_db_session)
                             self._active_step_id = step_id
                             self._active_turn_ref = step_id
                             self._active_logical_turn_id = mux_logical_id
                             self._last_durable_seq = 0
                             self._last_seen_seq = 0
                             self._segment_start_seq = None
-                            if getattr(self._mux, "minor", 0) >= 1 and acp_detach_grace_seconds() > 0.0:
-                                self._notify_attachment(
-                                    "upsert",
-                                    turn_ref=step_id,
-                                    phase="submitting",
-                                    payload=self._build_attachment_payload(
-                                        step_id=step_id,
-                                        logical_turn_id=mux_logical_id,
-                                        after_seq=0,
-                                    ),
-                                )
-
-                            async def _mux_before_write(
-                                _inner=_batch_before_write,
-                                _sid=step_id,
-                                _lid=mux_logical_id,
-                            ):
-                                if getattr(self._mux, "minor", 0) >= 1 and acp_detach_grace_seconds() > 0.0:
-                                    self._notify_attachment(
-                                        "upsert",
-                                        turn_ref=_sid,
-                                        phase="submitting",
-                                        payload=self._build_attachment_payload(
-                                            step_id=_sid,
-                                            logical_turn_id=_lid,
-                                            after_seq=0,
-                                        ),
-                                    )
-                                await _inner()
 
                             def _mux_on_written(
                                 _inner=_batch_on_written,
@@ -3199,7 +3359,7 @@ class AntigravityBackend:
 
                             prompt = self._mux_prompt(blocks, mux_logical_id, step_id, steered,
                                                       current_batch[0].get("origin", origin),
-                                                      _mux_before_write, _mux_on_written)
+                                                      _batch_before_write, _mux_on_written)
                         else:
                             prompt = request_prompt(
                                 self._owner, {"sessionId": self.session_id, "prompt": blocks},
@@ -3207,63 +3367,15 @@ class AntigravityBackend:
                                 before_write=_batch_before_write, on_written=_batch_on_written,
                                 steered=steered)
                         prompt_task = asyncio.create_task(prompt)
-                        steered = False
+                        after_soft_cancel, steered = steered, False
                         cancelled_step = False
                         try:
-                            if not self._steer_queue:
-                                steer_waiter = asyncio.create_task(self._steer_event.wait())
-                                try:
-                                    await asyncio.wait({prompt_task, steer_waiter}, return_when=asyncio.FIRST_COMPLETED)
-                                finally:
-                                    if not steer_waiter.done():
-                                        steer_waiter.cancel()
-                                    await asyncio.gather(steer_waiter, return_exceptions=True)
-
-                            if self._steer_queue and not prompt_task.done() and not batch_written.done():
-                                await asyncio.wait({prompt_task, batch_written}, return_when=asyncio.FIRST_COMPLETED)
-
-                            deadline = loop.time()
-                            if batch_written.done():
-                                deadline = min(deadline + drain_timeout, batch_written.result() + prompt_max_timeout)
-                            not_before = 0.0
-                            while self._steer_queue and await self._wait_for_steer_boundary(prompt_task, deadline, not_before):
-                                from app.native_requests import cancel_turn
-
-                                def ready():
-                                    if (prompt_task.done() or self._has_open_tool()
-                                            or loop.time() < self._tool_settle_at or loop.time() >= deadline):
-                                        return False
-                                    self._flush_segment()
-                                    cancel_turn(self._owner, self._turn_id)
-                                    return True
-
-                                try:
-                                    async with asyncio.timeout(_steer_cancel_settle_s()):
-                                        if external:
-                                            ack = await self._mux.cancel_turn(self.session_id, step_id, soft=True)
-                                            if ack.get("deferred") is True:
-                                                not_before = loop.time() + self._tool_settle_seconds
-                                                continue
-                                            steered = ack.get("submitted") is True
-                                            if steered:
-                                                self._flush_segment()
-                                                cancel_turn(self._mux, self._turn_id)
-                                        else:
-                                            if not await self._owner.cancel_prompt_at_tool_boundary(self.session_id, ready):
-                                                not_before = loop.time() + self._tool_settle_seconds
-                                                continue
-                                            steered = True
-                                        await asyncio.shield(prompt_task)
-                                except Exception as exc:
-                                    if external:
-                                        await self._disconnect_mux()
-                                    elif not prompt_task.done():
-                                        self._owner.quarantine_session(self.session_id)
-                                    if isinstance(exc, TimeoutError):
-                                        raise AcpSessionError("ACP steer cancellation unconfirmed") from None
-                                    raise
-                                break
-                            result = await asyncio.shield(prompt_task)
+                            result, steered = await self._observe_step(
+                                prompt_task, step_id, external=external, written=batch_written,
+                                drain_timeout=drain_timeout, prompt_max_timeout=prompt_max_timeout,
+                            )
+                            if after_soft_cancel:
+                                self._report_undelivered(result)
                         except asyncio.CancelledError:
                             if self._detached:
                                 self._accepting_steer = False
@@ -3273,31 +3385,8 @@ class AntigravityBackend:
                                 raise
                             self._interrupted = True
                             self._accepting_steer = False
-                            from app.native_requests import cancel_turn
-                            cancel_turn(self._mux if external else self._owner, self._turn_id)
-                            await asyncio.sleep(0)
-                            if not prompt_task.done() and not batch_started:
-                                prompt_task.cancel()
-                                await asyncio.gather(prompt_task, return_exceptions=True)
-                            elif not prompt_task.done():
-                                try:
-                                    # Cancellation must also bound a write-lock/backpressure
-                                    # wait; a queued cancel notification cannot hang forever.
-                                    async with asyncio.timeout(2):
-                                        if external:
-                                            await self._mux.cancel_turn(self.session_id, step_id)
-                                        else:
-                                            await self._owner.notify("session/cancel", {"sessionId": self.session_id})
-                                        await asyncio.shield(prompt_task)
-                                except (Exception, asyncio.CancelledError):
-                                    if not prompt_task.done():
-                                        if external:
-                                            await self._disconnect_mux()
-                                        elif not batch_written.done():
-                                            # An unconfirmed pipe write can block all sessions.
-                                            await self._owner.close("ACP transport write stalled; outcome unknown, no replay")
-                                        else:
-                                            self._owner.quarantine_session(self.session_id)
+                            await self._stop_step(prompt_task, step_id, external=external,
+                                                  started=batch_started, written=batch_written)
                             for item in batch_ref:
                                 fut = item.get("future")
                                 if fut is not None:
@@ -3369,6 +3458,8 @@ class AntigravityBackend:
                         if external and getattr(self._mux, "minor", 0) >= 1:
                             self._pending_step_ack = (step_id, self._last_seen_seq, step_id)
                         if self._steer_queue:
+                            from app.native_requests import cancel_turn
+                            cancel_turn(self._mux if external else self._owner, self._turn_id)
                             if external and getattr(self._mux, "minor", 0) >= 1:
                                 await self._commit_trailing_segment(step_id)
                                 await self.ack_committed_step(step_id, self._last_seen_seq)
@@ -3433,7 +3524,7 @@ class AntigravityBackend:
             self._settle_submission(cancel_err)
             self._fail_pending_steers(cancel_err)
             if external and self._active_turn_ref:
-                self._notify_attachment(
+                await self._finish_attachment(
                     "clear",
                     turn_ref=self._active_turn_ref,
                     phase="cancelled",
@@ -3488,7 +3579,9 @@ class AntigravityBackend:
                     if item.get("future") is not None and item["future"].done() else item
                     for item in batch_ref
                 ]
-            if external and (self._mux_lease is None or isinstance(exc, MuxRefused)):
+            # Only a lease that carried an authorized write can still be worth keeping.
+            if external and (self._mux_lease is None or not batch_started
+                             or isinstance(exc, (MuxRefused, MuxConnectionLost))):
                 await self._disconnect_mux()
             raw_exc = str(exc)
             is_quota, until_ts, reset_s = parse_antigravity_quota_cooldown(raw_exc, model=self._quota_model)
@@ -3528,7 +3621,7 @@ class AntigravityBackend:
             self._settle_submission(acp_err)
             self._fail_pending_steers(acp_err)
             if external and self._active_turn_ref and not self._detached:
-                self._notify_attachment(
+                await self._finish_attachment(
                     "clear",
                     turn_ref=self._active_turn_ref,
                     phase="cleared",
@@ -3694,7 +3787,7 @@ class AntigravityBackend:
         self._detached = True
         self._accepting_steer = False
         if self._active_turn_ref and self._active_step_id:
-            self._notify_attachment(
+            await self._finish_attachment(
                 "upsert",
                 turn_ref=self._active_turn_ref,
                 phase="detached",
@@ -3830,7 +3923,7 @@ class AntigravityBackend:
                 if (expected_instance_id and mux_instance_id and expected_instance_id != mux_instance_id)
                 else "not_in_list_active"
             )
-            self._notify_attachment(
+            await self._finish_attachment(
                 "clear",
                 turn_ref=turn_ref,
                 phase="cleared",
@@ -3863,6 +3956,7 @@ class AntigravityBackend:
         self._steer_queue = []
         self._steer_event = asyncio.Event()
         self._reset_tool_step(0)
+        self._seed_execution(match, effective_after_seq)
         self._accepting_steer = run_state != "terminal" and not needs_revision
         self._segment = None
         self._segment_start_seq = None
@@ -3875,7 +3969,7 @@ class AntigravityBackend:
         self._pending_step_ack = None
         self._reattach_gap = False
         self._last_reattach_error = None
-        self._has_db_session = self._refresh_has_db_session()
+        self._has_db_session = await asyncio.to_thread(self._refresh_has_db_session)
         self._turn_started_ts = time.time()
         self._explicit_compact = False
 
@@ -3903,6 +3997,7 @@ class AntigravityBackend:
             self._mux.epoch = self._mux_lease["epoch"]
             self._mux.transport_generation = self._mux_lease["generation"]
             self._instructions_sent = True
+            self._seed_execution(params, effective_after_seq)
             if needs_revision:
                 # The existing step can finish or be stopped on a legacy/stale mux.
                 # Defer new inputs to a later turn until they can get a fresh lease.
@@ -3942,7 +4037,7 @@ class AntigravityBackend:
                 await asyncio.gather(self._task, return_exceptions=True)
             await self._disconnect_mux()
             if isinstance(err, MuxRefused) and err.code == "unknown_step":
-                self._notify_attachment(
+                await self._finish_attachment(
                     "clear",
                     turn_ref=turn_ref,
                     phase="cleared",
@@ -4058,38 +4153,10 @@ class AntigravityBackend:
             steered = False
             cancelled_step = False
             try:
-                if not self._steer_queue:
-                    steer_waiter = asyncio.create_task(self._steer_event.wait())
-                    try:
-                        await asyncio.wait({prompt_task, steer_waiter}, return_when=asyncio.FIRST_COMPLETED)
-                    finally:
-                        if not steer_waiter.done():
-                            steer_waiter.cancel()
-                        await asyncio.gather(steer_waiter, return_exceptions=True)
-
-                deadline = loop.time() + min(drain_timeout, prompt_max_timeout)
-                not_before = 0.0
-                while self._steer_queue and await self._wait_for_steer_boundary(prompt_task, deadline, not_before):
-                    from app.native_requests import cancel_turn
-
-                    try:
-                        async with asyncio.timeout(_steer_cancel_settle_s()):
-                            ack = await self._mux.cancel_turn(self.session_id, step_id, soft=True)
-                            if ack.get("deferred") is True:
-                                not_before = loop.time() + self._tool_settle_seconds
-                                continue
-                            steered = ack.get("submitted") is True
-                            if steered:
-                                await self._commit_trailing_segment(turn_ref)
-                                cancel_turn(self._mux, self._turn_id)
-                            await asyncio.shield(prompt_task)
-                    except Exception as exc:
-                        await self._disconnect_mux()
-                        if isinstance(exc, TimeoutError):
-                            raise AcpSessionError("ACP steer cancellation unconfirmed") from None
-                        raise
-                    break
-                result = await asyncio.shield(prompt_task)
+                result, steered = await self._observe_step(
+                    prompt_task, step_id, external=True,
+                    drain_timeout=drain_timeout, prompt_max_timeout=prompt_max_timeout,
+                )
             except asyncio.CancelledError:
                 if self._detached:
                     self._accepting_steer = False
@@ -4099,18 +4166,7 @@ class AntigravityBackend:
                     raise
                 self._interrupted = True
                 self._accepting_steer = False
-                from app.native_requests import cancel_turn
-
-                cancel_turn(self._mux, self._turn_id)
-                await asyncio.sleep(0)
-                if not prompt_task.done():
-                    try:
-                        async with asyncio.timeout(2):
-                            await self._mux.cancel_turn(self.session_id, step_id)
-                            await asyncio.shield(prompt_task)
-                    except (Exception, asyncio.CancelledError):
-                        if not prompt_task.done():
-                            await self._disconnect_mux()
+                await self._stop_step(prompt_task, step_id, external=True)
                 if not prompt_task.done() or prompt_task.cancelled() or prompt_task.exception() is not None:
                     raise
                 result = prompt_task.result()
@@ -4132,6 +4188,8 @@ class AntigravityBackend:
                     step_index = 1
             mux_logical_id = logical_turn_id if steered else uuid.uuid4().hex
             while self._steer_queue:
+                from app.native_requests import cancel_turn
+                cancel_turn(self._mux, self._turn_id)
                 await self.ack_committed_step(self._active_step_id, self._last_seen_seq)
                 current_batch = list(self._steer_queue)
                 self._steer_queue.clear()
@@ -4151,6 +4209,7 @@ class AntigravityBackend:
 
                 self._reported_usage = None
                 batch_ref = current_batch
+                batch_started = False
                 batch_written = loop.create_future()
                 self._active_step_id = next_step_id
                 self._active_turn_ref = next_step_id
@@ -4159,34 +4218,13 @@ class AntigravityBackend:
                 self._last_seen_seq = 0
                 self._segment_start_seq = None
 
-                if acp_detach_grace_seconds() > 0.0:
-                    self._notify_attachment(
-                        "upsert",
-                        turn_ref=next_step_id,
-                        phase="submitting",
-                        payload=self._build_attachment_payload(
-                            step_id=next_step_id,
-                            logical_turn_id=mux_logical_id,
-                            after_seq=0,
-                        ),
-                    )
-
-                async def _steer_before_write(items=batch_ref, _sid=next_step_id, _lid=mux_logical_id):
-                    if acp_detach_grace_seconds() > 0.0:
-                        self._notify_attachment(
-                            "upsert",
-                            turn_ref=_sid,
-                            phase="submitting",
-                            payload=self._build_attachment_payload(
-                                step_id=_sid,
-                                logical_turn_id=_lid,
-                                after_seq=0,
-                            ),
-                        )
+                async def _steer_before_write(items=batch_ref):
+                    nonlocal batch_started
                     for item in items:
                         cb = item.get("before_submit")
                         if cb is not None:
                             await cb()
+                    batch_started = self._execution_armed = True
 
                 def _steer_on_written(items=batch_ref, _sid=next_step_id, _lid=mux_logical_id):
                     if batch_written.done():
@@ -4230,44 +4268,20 @@ class AntigravityBackend:
                         _steer_on_written,
                     )
                 )
-                steered = False
+                after_soft_cancel, steered = steered, False
                 try:
-                    if not self._steer_queue:
-                        steer_waiter = asyncio.create_task(self._steer_event.wait())
-                        try:
-                            await asyncio.wait({prompt_task, steer_waiter}, return_when=asyncio.FIRST_COMPLETED)
-                        finally:
-                            if not steer_waiter.done():
-                                steer_waiter.cancel()
-                            await asyncio.gather(steer_waiter, return_exceptions=True)
-
-                    if self._steer_queue and not prompt_task.done() and not batch_written.done():
-                        await asyncio.wait({prompt_task, batch_written}, return_when=asyncio.FIRST_COMPLETED)
-
-                    deadline = loop.time() + min(drain_timeout, prompt_max_timeout)
-                    not_before = 0.0
-                    while self._steer_queue and await self._wait_for_steer_boundary(prompt_task, deadline, not_before):
-                        from app.native_requests import cancel_turn
-
-                        async with asyncio.timeout(_steer_cancel_settle_s()):
-                            ack = await self._mux.cancel_turn(self.session_id, next_step_id, soft=True)
-                            if ack.get("deferred") is True:
-                                not_before = loop.time() + self._tool_settle_seconds
-                                continue
-                            steered = ack.get("submitted") is True
-                            if steered:
-                                await self._commit_trailing_segment(next_step_id)
-                                cancel_turn(self._mux, self._turn_id)
-                            await asyncio.shield(prompt_task)
-                        break
-                    step_res = await asyncio.shield(prompt_task)
+                    step_res, steered = await self._observe_step(
+                        prompt_task, next_step_id, external=True, written=batch_written,
+                        drain_timeout=drain_timeout, prompt_max_timeout=prompt_max_timeout,
+                    )
+                    if after_soft_cancel:
+                        self._report_undelivered(step_res)
                 except asyncio.CancelledError:
-                    if self._detached:
-                        self._accepting_steer = False
-                        if not prompt_task.done():
-                            prompt_task.cancel()
-                            await asyncio.gather(prompt_task, return_exceptions=True)
-                        raise
+                    self._accepting_steer = False
+                    if not self._detached:
+                        self._interrupted = True
+                        await self._stop_step(prompt_task, next_step_id, external=True,
+                                              started=batch_started, written=batch_written)
                     raise
                 except Exception as step_exc:
                     err = step_exc if isinstance(step_exc, AcpError) else AcpError("ACP steer submission failed")
@@ -4336,7 +4350,7 @@ class AntigravityBackend:
             self._settle_submission(cancel_err)
             self._fail_pending_steers(cancel_err)
             if self._active_turn_ref:
-                self._notify_attachment(
+                await self._finish_attachment(
                     "clear",
                     turn_ref=self._active_turn_ref,
                     phase="cancelled",
@@ -4369,7 +4383,7 @@ class AntigravityBackend:
         except Exception as exc:
             self._accepting_steer = False
             self._last_reattach_error = exc
-            if self._mux_lease is None or isinstance(exc, MuxRefused):
+            if self._mux_lease is None or isinstance(exc, (MuxRefused, MuxConnectionLost)):
                 await self._disconnect_mux()
             acp_err = exc if isinstance(exc, AcpError) else AcpError("ACP reattach failed")
             self._log_acp_failure(acp_err, external=True)
