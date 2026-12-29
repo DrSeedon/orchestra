@@ -370,6 +370,7 @@ CREATE TABLE sessions (
                 effort_pinned INTEGER NOT NULL DEFAULT 0,
                 persistent_deadline_at REAL,
                 codex_speed TEXT NOT NULL DEFAULT 'standard',
+                pulse_run_id TEXT,
                 UNIQUE(name, scope)
             );
 
@@ -602,7 +603,8 @@ CREATE TABLE turn_usage (
                 tool_intervals_missing INTEGER,
                 source_records_json TEXT NOT NULL DEFAULT '[]',
                 codex_speed TEXT,
-                runtime_turn_ref TEXT
+                runtime_turn_ref TEXT,
+                pulse_run_id TEXT
             );
 
 CREATE TABLE claude_history_usage_messages (
@@ -994,3 +996,27 @@ CREATE TRIGGER IF NOT EXISTS tg_read_inbox_late_update
 CREATE INDEX IF NOT EXISTS idx_tg_read_answer
  ON tg_read_deliveries(session_id, chat_id, topic_id, ack_id)
  WHERE log_id=ack_id AND source='log:'||log_id AND complete=1 AND first_msg_id>0;
+
+CREATE TABLE IF NOT EXISTS pulse_policy (
+ project_id TEXT PRIMARY KEY, approved_scope TEXT NOT NULL, binding_rev INTEGER NOT NULL DEFAULT 1,
+ target_session_id TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'watch' CHECK(mode IN ('watch','drive')),
+ state TEXT NOT NULL DEFAULT 'disabled' CHECK(state IN ('disabled','shadow','paused')),
+ paused_by TEXT CHECK(paused_by IN ('owner','stop','breaker')), pause_reason TEXT NOT NULL DEFAULT '',
+ generation INTEGER NOT NULL DEFAULT 1, config_json TEXT NOT NULL DEFAULT '{}',
+ next_probe_at TEXT, wake_not_before TEXT, backoff_level INTEGER NOT NULL DEFAULT 0, lease_until TEXT,
+ cursor_json TEXT NOT NULL DEFAULT '{}', pending_json TEXT NOT NULL DEFAULT '[]',
+ no_progress_streak INTEGER NOT NULL DEFAULT 0, source_errors_json TEXT NOT NULL DEFAULT '{}',
+ stale_projection_streak INTEGER NOT NULL DEFAULT 0, last_credited_at TEXT, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pulse_due ON pulse_policy(state,next_probe_at);
+CREATE TABLE IF NOT EXISTS pulse_runs (
+ id TEXT PRIMARY KEY, project_id TEXT NOT NULL, generation INTEGER NOT NULL, decision_seq INTEGER NOT NULL,
+ state TEXT NOT NULL, signal_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, started_at TEXT,
+ settle_by TEXT, settled_at TEXT, outcome TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}',
+ UNIQUE(project_id,generation,decision_seq)
+);
+CREATE TABLE IF NOT EXISTS pulse_evidence (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, objective_id TEXT NOT NULL,
+ milestone_id TEXT NOT NULL, source TEXT NOT NULL, evidence_id TEXT NOT NULL, run_id TEXT NOT NULL,
+ observed_at TEXT NOT NULL, UNIQUE(project_id,objective_id,milestone_id), UNIQUE(project_id,source,evidence_id)
+);

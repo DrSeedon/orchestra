@@ -999,6 +999,8 @@ async def lifespan(app: FastAPI):
                 if always_on_tasks:
                     await asyncio.gather(*always_on_tasks, return_exceptions=True)
                 from app.mailbox import stop_wakes
+                from app.pulse import stop_probes
+                await stop_probes()
                 await stop_wakes()
         quota_release_task.cancel()
         await asyncio.gather(quota_release_task, return_exceptions=True)
@@ -1046,11 +1048,13 @@ app.include_router(attention_router)
 app.include_router(temp_rules_router)
 app.include_router(owner_activity_router)
 app.include_router(skillcache_router)
+from app.routes.pulse import router as pulse_router
 from app.routes.timers import router as timers_router
 from app.routes.inbox import router as inbox_router
 from app.routes.outbox import router as outbox_router
 from app.routes.approvals import router as approvals_router
 from app.routes.dreaming import router as dreaming_router
+app.include_router(pulse_router)
 app.include_router(timers_router)
 app.include_router(inbox_router)
 app.include_router(outbox_router)
@@ -1153,6 +1157,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = request.cookies.get("session")
         if token and await asyncio.to_thread(validate_session, token):
             return await call_next(request)
+        if path.startswith("/api/pulse/"):
+            return JSONResponse({"detail": "pulse_owner_required"}, status_code=403)
         if path.startswith("/api/"):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         return RedirectResponse("/login", status_code=302)

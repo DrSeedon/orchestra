@@ -1,4 +1,5 @@
 """Durable outbound queue, pacing, quiet hours, retries and a said ledger."""
+from contextlib import nullcontext
 import hashlib
 import ipaddress
 import os
@@ -18,7 +19,7 @@ from app.always_on import seconds, start_loop
 
 def enqueue(recipient, scope, channel, target, body, *, urgent=False,
             min_interval_seconds=None, quiet_start_hour=None, quiet_end_hour=None,
-            timezone_name="UTC", dedupe_key="", dedupe_window_seconds=86400, max_attempts=5):
+            timezone_name="UTC", dedupe_key="", dedupe_window_seconds=86400, max_attempts=5, _connection=None):
     if channel not in {"telegram", "webhook", "dashboard"}:
         raise ValueError("unsupported outbox channel")
     if not target or not body.strip():
@@ -40,7 +41,7 @@ def enqueue(recipient, scope, channel, target, body, *, urgent=False,
     window = seconds(dedupe_window_seconds)
     fingerprint = hashlib.sha256(" ".join(body.split()).encode()).hexdigest()
     now, message_id = time.time(), uuid4().hex
-    with db._conn() as c:
+    with (nullcontext(_connection) if _connection is not None else db._conn()) as c:
         c.execute("""INSERT INTO outbox_messages
             (id,recipient,scope,channel,target,body,urgent,min_interval_seconds,quiet_start_hour,
              quiet_end_hour,timezone_name,dedupe_key,content_fingerprint,dedupe_window_seconds,

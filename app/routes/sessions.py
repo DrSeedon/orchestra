@@ -2988,6 +2988,8 @@ async def clear_session(name: str, req: ScopeRequest):
 
 @router.post("/api/sessions/{name}/interrupt")
 async def interrupt_session(name: str, req: ScopeRequest):
+    from app.pulse import stop_target
+    await run_write(stop_target, name, req.scope)
     found = manager.get_by_name(name, req.scope)
     if not found or not found.loaded:
         return JSONResponse({"error": "agent not running"}, status_code=404)

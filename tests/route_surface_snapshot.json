@@ -445,6 +445,42 @@
   ]
  ],
  [
+  "/api/pulse/{project_id}",
+  [
+   "GET"
+  ]
+ ],
+ [
+  "/api/pulse/{project_id}",
+  [
+   "PUT"
+  ]
+ ],
+ [
+  "/api/pulse/{project_id}/accept",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/pulse/{project_id}/approve-task",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/pulse/{project_id}/pause",
+  [
+   "POST"
+  ]
+ ],
+ [
+  "/api/pulse/{project_id}/resume",
+  [
+   "POST"
+  ]
+ ],
+ [
   "/api/report_bug",
   [
    "GET"

@@ -5272,7 +5272,10 @@ function _renderOrchestrators(allOrchs, fromNetwork = false) {
             || orchData[0];
         if (!window.OrchestraLogLocate?.initial?.(match)) selectOrchestrator(match.name, match.scope);
     }
-    if (fromNetwork) _prefetchUpdatedChats(previous, fresh);
+    if (fromNetwork) {
+        _prefetchUpdatedChats(previous, fresh);
+        void refreshPulse(currentScope);
+    }
 }
 
 async function _loadOrchestratorsNow() {
@@ -7406,6 +7409,52 @@ async function _loadChatFor(name, scope, options) {
     }
 }
 
+let pulseRequest = 0;
+let pulseRefreshAt = 0;
+
+async function refreshPulse(scope, force = false) {
+    const card = document.getElementById('pulse-card');
+    if (!card || (!force && Date.now() < pulseRefreshAt)) return;
+    const request = ++pulseRequest;
+    pulseRefreshAt = Date.now() + 60000;
+    if (force) card.hidden = true;
+    if (!scope) return;
+    try {
+        const data = await api('/api/pulse/current?scope=' + encodeURIComponent(scope), {
+            cache: 'no-store', timeoutMs: 5000,
+        });
+        if (scope !== currentScope || request !== pulseRequest) return;
+        card.hidden = !data || data.state === 'disabled';
+        if (card.hidden) return;
+        const next = data.next_probe_at ? new Date(data.next_probe_at).toLocaleString() : '—';
+        card.querySelector('span').textContent = data.state + ' · ' + data.mode;
+        const detail = card.querySelector('div');
+        detail.textContent = ['Next probe ' + next, data.would_wakes_24h + ' would wake in 24h',
+            data.pause_reason].filter(Boolean).join(' · ');
+        const button = card.querySelector('button');
+        const paused = data.state === 'paused';
+        button.disabled = data.pause_reason === 'binding_mismatch';
+        button.textContent = button.disabled ? 'Reauthorize project' : paused ? 'Resume' : 'Pause';
+        button.onclick = async () => {
+            button.disabled = true;
+            try {
+                const {token} = await api('/api/native-requests/csrf', {cache: 'no-store'});
+                if (scope !== currentScope || request !== pulseRequest) return;
+                await api('/api/pulse/' + encodeURIComponent(data.project_id) + (paused ? '/resume' : '/pause'),
+                    {method: 'POST', headers: {'X-CSRF-Token': token}});
+                if (scope === currentScope) await refreshPulse(scope, true);
+            } catch {
+                if (scope === currentScope && request === pulseRequest) {
+                    detail.textContent = 'Pulse update failed. Refresh and retry.';
+                    button.disabled = false;
+                }
+            }
+        };
+    } catch {
+        if (request === pulseRequest) card.hidden = true;
+    }
+}
+
 async function onOrchestratorChange(event, agent = null) {
     saveDraft();
     if (currentScope && selectedAgent && _chatSnapshotReady && _chatFollow && _chatAtBottom()) {
@@ -7434,6 +7483,7 @@ async function onOrchestratorChange(event, agent = null) {
     // Dispatch the primary GET before presence, sidebar work and optional panels.
     _showChatFor(selectedAgent, currentScope);
     $('#agent-list')?.replaceChildren();
+    void refreshPulse(currentScope, true);
     window.OrchestraOwnerActivity?.setScope(currentScope);
     window.OrchestraOwnerActivity?.noteActivity('dashboard_nav');
     updateAgentInfo(null);

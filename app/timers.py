@@ -241,6 +241,8 @@ class TimerScheduler:
         await mailbox.recover_event_wakes(self.manager)
         from app.approvals import sweep_expired_approvals
         await sweep_expired_approvals(manager=self.manager)
+        from app.pulse import sweep
+        await sweep(self.manager)
 
     def start(self):
         return start_loop("native-timers", self.tick, 1.0)

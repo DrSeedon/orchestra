@@ -484,6 +484,10 @@ def _ensure_always_on_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE tg_read_deliveries ADD COLUMN owner_epoch TEXT NOT NULL DEFAULT ''")
     if delivery_columns and "attempt_state" not in delivery_columns:
         connection.execute("ALTER TABLE tg_read_deliveries ADD COLUMN attempt_state TEXT NOT NULL DEFAULT 'legacy'")
+    for table in ("sessions", "turn_usage"):
+        columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        if columns and "pulse_run_id" not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN pulse_run_id TEXT")
     # The fresh schema owns the definitions. Execute complete statements separately
     # so this helper never commits the caller's transaction via executescript().
     schema = Path(__file__).with_name("schema.sql").read_text()
@@ -1212,6 +1216,14 @@ def change_scope(session_id: str, old_scope: str, new_scope: str, new_cwd: str) 
         )
         if cur.rowcount == 0:
             return {"error": f"session no longer in scope '{old_scope}' (stale or concurrent move)"}
+
+        # A move away and back between probes must still require reauthorization.
+        if old_scope.rstrip("/") != new_scope.rstrip("/"):
+            c.execute("""UPDATE pulse_policy SET state='paused', paused_by='breaker',
+                         pause_reason='binding_mismatch',generation=generation+1,
+                         lease_until=NULL,next_probe_at=NULL,updated_at=?
+                         WHERE target_session_id=? AND state='shadow'""",
+                      (datetime.now(timezone.utc).isoformat(), session_id))
 
         tm_migrated = False
         if not target_project:

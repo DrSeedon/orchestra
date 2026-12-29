@@ -5786,6 +5786,34 @@ def _format_model_switch_error(error: str) -> str:
     return text
 
 
+_PULSE_COMMAND = re.compile(r"^/pulse(?:@([a-zA-Z0-9_]+))?(?:\s+(.*))?$", re.I | re.S)
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}), F.text,
+            lambda msg: _PULSE_COMMAND.fullmatch(msg.text.strip()) is not None)
+async def handle_pulse(msg: types.Message):
+    from app.main import mutating_admission_open
+    from app.pulse import chat_command
+
+    match = _PULSE_COMMAND.fullmatch(msg.text.strip())
+    if not match or await _is_addressed_to_other_bot(match[1]):
+        return
+    if not await _is_primary_group_owner(msg):
+        return await _reply_command_safe(msg, "Pulse requires the primary group owner.")
+    topic = getattr(msg, "message_thread_id", None)
+    names = [name for name, tid in config.get("topics", {}).items() if tid == topic]
+    if not topic or len(names) != 1:
+        return await _reply_command_safe(msg, "Select a project topic for Pulse.")
+    command = " ".join((match[2] or "").lower().split())
+    if command != "status" and not mutating_admission_open():
+        return await _reply_command_safe(msg, "Restart in progress. Retry after startup.")
+    try:
+        answer = await asyncio.to_thread(chat_command, names[0], command)
+    except ValueError as exc:
+        answer = str(exc)
+    await _reply_command_safe(msg, answer)
+
+
 @dp.message(
     F.chat.type.in_({"group", "supergroup"}),
     F.text,
