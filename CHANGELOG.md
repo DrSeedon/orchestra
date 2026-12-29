@@ -7,6 +7,7 @@
 ## Unreleased
 
 - **Fixed** Antigravity ACP recognizes refreshed MCP tools in suffixed directories so prompts recover after a preload timeout.
+- **Changed** Deepgram Nova-3 voice transcription now defaults to `language=ru` instead of `language=multi` to prevent wrong-script output on short Russian voice messages.
 
 - **Fixed** Dashboard chat sends each Enter or Send immediately and keeps rapid follow-ups in separate bubbles.
 

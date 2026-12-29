@@ -53,7 +53,7 @@ async def test_deepgram_word_confidence_reaches_transcript_and_cache(
         str(audio), "tg-confidence-voice", session_name="orch", scope="/scope",
     ) == (expected, None)
     assert calls == [
-        "https://api.deepgram.com/v1/listen?model=nova-3&language=multi"
+        "https://api.deepgram.com/v1/listen?model=nova-3&language=ru"
         "&smart_format=true&profanity_filter=false&diarize=true"
     ]
     assert costs == [{
@@ -255,3 +255,36 @@ def test_multispeaker_missing_ids_keep_all_words_without_inventing_speakers():
     assert transcription._format_transcript(alternative) == (
         "[Спикер 1]: Ну да?\n[Спикер 2]: Конечно нет."
     )
+
+
+@pytest.mark.asyncio
+async def test_deepgram_request_uses_russian_language(tmp_path, monkeypatch):
+    audio = tmp_path / "short-ru.oga"
+    audio.write_bytes(b"offline-short-ru-audio")
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+    monkeypatch.setattr(transcription, "_transcription_cache", {})
+    monkeypatch.setattr(transcription, "_save_transcription_cache", lambda cache: None)
+    monkeypatch.setattr(transcription, "voice_cost_add", lambda **kwargs: None)
+    urls = []
+
+    async def fake_post(self, url, **kwargs):
+        urls.append(url)
+        return httpx.Response(
+            200,
+            json={
+                "metadata": {"duration": 1.0},
+                "results": {
+                    "channels": [{"alternatives": [{"transcript": "Привет"}]}],
+                },
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    assert await transcription.transcribe_audio(str(audio)) == ("Привет", None)
+    assert urls == [
+        "https://api.deepgram.com/v1/listen?model=nova-3&language=ru"
+        "&smart_format=true&profanity_filter=false&diarize=true"
+    ]
+    assert "language=ru" in urls[0]
+    assert "language=multi" not in urls[0]

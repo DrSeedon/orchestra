@@ -140,7 +140,7 @@ async def transcribe_audio(
                 verify=_DEEPGRAM_SSL_CONTEXT,
             ) as client:
                 response = await client.post(
-                    "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true&profanity_filter=false&diarize=true",
+                    "https://api.deepgram.com/v1/listen?model=nova-3&language=ru&smart_format=true&profanity_filter=false&diarize=true",
                     headers={
                         "Authorization": f"Token {api_key}",
                         "Content-Type": content_type,
