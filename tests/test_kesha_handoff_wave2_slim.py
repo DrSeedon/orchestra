@@ -134,6 +134,11 @@ async def test_authoritative_hint_even_with_untrusted_body(live):
     assert f"--handoff-id {key}" in suffix and "--chat-id 17" in suffix
     assert "42" not in suffix.replace(key, "").split(" --sender ")[-1]
     assert row["reply_chat_id"] == 17
+    with db._conn() as conn:
+        assert len(conn.execute("PRAGMA table_info(message_deliveries)").fetchall()) == 26
+        assert conn.execute(
+            "SELECT reply_chat_id FROM message_delivery_handoffs WHERE delivery_id=?", (key,),
+        ).fetchone()[0] == 17
 
 
 @pytest.mark.asyncio

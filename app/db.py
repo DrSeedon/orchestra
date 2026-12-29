@@ -583,13 +583,15 @@ def _ensure_merge_recovery_index(connection: sqlite3.Connection) -> None:
 
 
 def _ensure_message_delivery_schema(connection: sqlite3.Connection) -> None:
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(message_deliveries)")}
-    for name, kind in (
-        ("reply_chat_id", "INTEGER"), ("handoff_notice_claimed_at", "TEXT"),
-        ("handoff_settled_at", "TEXT"), ("handoff_settlement_kind", "TEXT"),
-    ):
-        if name not in columns:
-            connection.execute(f"ALTER TABLE message_deliveries ADD COLUMN {name} {kind}")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS message_delivery_handoffs (
+               delivery_id TEXT PRIMARY KEY,
+               reply_chat_id INTEGER,
+               handoff_notice_claimed_at TEXT,
+               handoff_settled_at TEXT,
+               handoff_settlement_kind TEXT
+           )"""
+    )
     connection.execute(
         """CREATE INDEX IF NOT EXISTS idx_message_deliveries_unknown_target
            ON message_deliveries(target_session_id)

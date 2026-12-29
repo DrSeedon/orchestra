@@ -200,6 +200,14 @@ CREATE TABLE message_deliveries (
                 updated_at TEXT NOT NULL
             );
 
+CREATE TABLE IF NOT EXISTS message_delivery_handoffs (
+                delivery_id TEXT PRIMARY KEY,
+                reply_chat_id INTEGER,
+                handoff_notice_claimed_at TEXT,
+                handoff_settled_at TEXT,
+                handoff_settlement_kind TEXT
+            );
+
 CREATE TABLE message_delivery_failure_notices (
                 delivery_id TEXT PRIMARY KEY,
                 source_session_id TEXT NOT NULL,

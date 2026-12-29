@@ -577,7 +577,7 @@ class TurnManager:
             self._handoff_ids.add(delivery_id)
 
     def _fail_handoffs(self) -> None:
-        if self.s._manually_interrupted and not self.s._stopping:
+        if getattr(self.s, "_manually_interrupted", False) and not getattr(self.s, "_stopping", False):
             return
         from app.message_deliveries import schedule_handoff_failure
 
@@ -1565,12 +1565,12 @@ class TurnManager:
         if recovered_delivery_ids:
             from app import message_deliveries
 
-            generation = s._turn_gen
+            generation = getattr(s, "_turn_gen", None)
             handoffs = await self.write_turn_mailbox(
                 message_deliveries.complete_recovered_mailbox_delivery,
                 ids, recovered_delivery_ids, route=route,
             )
-            if generation == s._turn_gen:
+            if generation == getattr(s, "_turn_gen", None):
                 for key in handoffs:
                     self.track_handoff(key)
             wake = getattr(s, "_wake_durable_message_deliveries", None)

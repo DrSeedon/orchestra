@@ -45,13 +45,18 @@ def acknowledge_handoff(delivery_id: str, chat_id: int | None, target_name: str)
     if type(chat_id) is not int or not 0 < chat_id < 2**63:
         return False
     with db._conn() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         return connection.execute(
-            """UPDATE message_deliveries
+            """UPDATE message_delivery_handoffs
                SET handoff_settled_at=CASE WHEN handoff_settlement_kind='replied'
                                            THEN handoff_settled_at ELSE ? END,
                    handoff_settlement_kind='replied'
-               WHERE delivery_id=? AND source_principal=? AND reply_chat_id=? AND target_name=?""",
-            (_now(), delivery_id, HANDOFF_PRINCIPAL, chat_id, target_name),
+               WHERE delivery_id=? AND reply_chat_id=? AND EXISTS (
+                   SELECT 1 FROM message_deliveries d
+                   WHERE d.delivery_id=message_delivery_handoffs.delivery_id
+                     AND d.source_principal=? AND d.target_name=?
+               )""",
+            (_now(), delivery_id, chat_id, HANDOFF_PRINCIPAL, target_name),
         ).rowcount == 1
 
 
@@ -59,19 +64,27 @@ def _claim_handoff_failure(key, state):
     # Serialize with the originating failure transaction, even if it runs on a
     # DB worker. A rollback or a recovered steer leaves no eligible receipt.
     with db._conn() as connection:
-        return connection.execute(
-            """UPDATE message_deliveries SET handoff_notice_claimed_at=?
-               WHERE delivery_id=? AND state=? AND source_principal=? AND reply_chat_id>0
-                 AND handoff_settled_at IS NULL AND handoff_notice_claimed_at IS NULL
-               RETURNING delivery_id, target_name, reply_chat_id, state""",
-            (_now(), key, state, HANDOFF_PRINCIPAL),
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            """SELECT d.delivery_id, d.target_name, h.reply_chat_id, d.state
+               FROM message_deliveries d JOIN message_delivery_handoffs h USING (delivery_id)
+               WHERE d.delivery_id=? AND d.state=? AND d.source_principal=? AND h.reply_chat_id>0
+                 AND h.handoff_settled_at IS NULL AND h.handoff_notice_claimed_at IS NULL""",
+            (key, state, HANDOFF_PRINCIPAL),
         ).fetchone()
+        if row is not None:
+            connection.execute(
+                "UPDATE message_delivery_handoffs SET handoff_notice_claimed_at=? WHERE delivery_id=?",
+                (_now(), key),
+            )
+        return row
 
 
 def _settle_handoff_failure(key, kind):
     with db._conn() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute(
-            """UPDATE message_deliveries SET handoff_settled_at=?, handoff_settlement_kind=?
+            """UPDATE message_delivery_handoffs SET handoff_settled_at=?, handoff_settlement_kind=?
                WHERE delivery_id=? AND handoff_settled_at IS NULL""", (_now(), kind, key),
         )
 
@@ -201,7 +214,10 @@ def record_delivery_failure(connection, row, *, initial: bool = False,
     """
     source_principal = row["source_principal"] if "source_principal" in row.keys() else ""
     if (not initial and not adopt_legacy and source_principal == HANDOFF_PRINCIPAL
-            and row["state"] == "FAILED_BEFORE_SUBMIT" and row["reply_chat_id"]):
+            and row["state"] == "FAILED_BEFORE_SUBMIT" and connection.execute(
+                "SELECT 1 FROM message_delivery_handoffs WHERE delivery_id=? AND reply_chat_id>0",
+                (row["delivery_id"],),
+            ).fetchone()):
         schedule_handoff_failure(row["delivery_id"], row["state"])
     if not initial and source_principal == "http:unkeyed":
         # The legacy client has no receipt URL. Make failure visible in the
@@ -507,8 +523,13 @@ def _next_action(
 
 def _row(delivery_id: str) -> sqlite3.Row | None:
     with db._conn() as connection:
+        # sqlite3.Row resolves the first matching name, including on databases
+        # that still have the old inline handoff columns.
         return connection.execute(
-            "SELECT * FROM message_deliveries WHERE delivery_id=?",
+            """SELECT h.reply_chat_id, h.handoff_notice_claimed_at, h.handoff_settled_at,
+                      h.handoff_settlement_kind, d.*
+               FROM message_deliveries d LEFT JOIN message_delivery_handoffs h USING (delivery_id)
+               WHERE d.delivery_id=?""",
             (delivery_id,),
         ).fetchone()
 
@@ -661,15 +682,15 @@ def _commit_message_delivery(
                     source_name, source_scope, source_task_id, target_session_id,
                     target_name, target_scope, target_task_id, target_generation,
                     message, rendered_message, message_kind, wake, payload_hash,
-                    origin, origin_detail, reply_chat_id,
+                    origin, origin_detail,
                     state, error_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     delivery_id, SCHEMA_VERSION, source_session_id, source_principal,
                     source_name, source_scope, source_task_id, target_session_id,
                     target_name, target_scope, target_task_id, target_generation,
                     message, rendered_message, message_kind, int(bool(wake)), payload_hash,
-                    origin, origin_detail, reply_chat_id,
+                    origin, origin_detail,
                     "WAITING_QUOTA" if quota_wait is not None else "QUEUED",
                     json.dumps(wait_error(quota_wait, delivery_id=delivery_id), ensure_ascii=False)
                     if quota_wait is not None
@@ -681,6 +702,11 @@ def _commit_message_delivery(
                     now, now,
                 ),
             )
+            if reply_chat_id is not None:
+                connection.execute(
+                    "INSERT INTO message_delivery_handoffs (delivery_id, reply_chat_id) VALUES (?, ?)",
+                    (delivery_id, reply_chat_id),
+                )
             if notify_worker:
                 # Arm once, atomically with the first acceptance. A retry after
                 # the worker replied must never re-arm a consumed subscription.
@@ -1691,10 +1717,13 @@ def complete_recovered_mailbox_delivery(
                     SET state='SUBMITTED', provider_ref=?, updated_at=?
                     WHERE delivery_id IN ({placeholders})
                       AND state='WAITING_NEXT_TURN'
-                    RETURNING delivery_id, reply_chat_id""",
+                    RETURNING delivery_id, EXISTS (
+                        SELECT 1 FROM message_delivery_handoffs h
+                        WHERE h.delivery_id=message_deliveries.delivery_id AND h.reply_chat_id>0
+                    ) AS is_handoff""",
                 (provider_ref, datetime.now(timezone.utc).isoformat(), *delivery_ids),
             )
-            return [row["delivery_id"] for row in submitted if row["reply_chat_id"]]
+            return [row["delivery_id"] for row in submitted if row["is_handoff"]]
     return []
 
 
