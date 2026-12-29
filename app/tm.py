@@ -2220,85 +2220,83 @@ def api_update_task_if_current(
 def api_list_tasks(project: str = "", status: str = "",
                    assignee: str = "", tags: list[str] | None = None,
                    catalog_scope: str = "") -> dict:
-    with active_runtime().operation():
-        with _conn() as conn:
-            known = own_catalog(catalog_scope) if catalog_scope else catalog()
-            resolved_project, wanted_tags = "", list(tags or [])
-            if project:
-                # Тег покрывает весь проект целиком; локальный id — одно пространство.
-                if known.by_tag(project) is not None:
-                    wanted_tags.append(project)
-                else:
-                    project_row = resolve_project_id(conn, project)
-                    if not project_row:
-                        raise ValueError(f"project '{project}' not found")
-                    resolved_project = project_row["id"]
-            for tag in wanted_tags:
-                if known.by_tag(tag) is None:
-                    raise ValueError(f"unknown project tag '{tag}'")
-            rows = list_tasks(
-                conn, project_id=resolved_project, status=status, assignee=assignee,
-                tags=wanted_tags,
-            )
-            tasks = [
-                {
-                    "par": public_task_ref(t),
-                    "title": t["title"],
-                    "project": t["project_id"],
-                    "tags": task_tags(t),
-                    "source": project_source_label(conn, t["project_id"]),
-                    "price": _fmt_amount(t["price_rub"]),
-                    "status": t["status"],
-                    "assignee": t["assignee"],
-                    "priority": t.get("priority", 2),
-                }
-                for t in rows
-            ]
+    with active_runtime().read_projection() as conn:
+        known = own_catalog(catalog_scope) if catalog_scope else catalog()
+        resolved_project, wanted_tags = "", list(tags or [])
+        if project:
+            # Тег покрывает весь проект целиком; локальный id — одно пространство.
+            if known.by_tag(project) is not None:
+                wanted_tags.append(project)
+            else:
+                project_row = resolve_project_id(conn, project)
+                if not project_row:
+                    raise ValueError(f"project '{project}' not found")
+                resolved_project = project_row["id"]
+        for tag in wanted_tags:
+            if known.by_tag(tag) is None:
+                raise ValueError(f"unknown project tag '{tag}'")
+        rows = list_tasks(
+            conn, project_id=resolved_project, status=status, assignee=assignee,
+            tags=wanted_tags,
+        )
+        tasks = [
+            {
+                "par": public_task_ref(t),
+                "title": t["title"],
+                "project": t["project_id"],
+                "tags": task_tags(t),
+                "source": project_source_label(conn, t["project_id"]),
+                "price": _fmt_amount(t["price_rub"]),
+                "status": t["status"],
+                "assignee": t["assignee"],
+                "priority": t.get("priority", 2),
+            }
+            for t in rows
+        ]
 
-        return {"tasks": tasks, "count": len(tasks)}
+    return {"tasks": tasks, "count": len(tasks)}
 
 
 def api_get_task(par: str, project: str = "") -> dict:
-    with active_runtime().operation():
-        with _conn() as conn:
-            task = resolve_task_ref(conn, par, project)
-            if not task:
-                raise ValueError(f"{par} not found")
+    with active_runtime().read_projection() as conn:
+        task = resolve_task_ref(conn, par, project)
+        if not task:
+            raise ValueError(f"{par} not found")
 
-            task_ref = format_task_ref(conn, task)
-            tags = task_tags(task)
-            source = project_source_label(conn, task["project_id"])
-            run = conn.execute(
-                "SELECT receipt_id FROM review_receipts WHERE subject_kind='task_run' "
-                "AND status='requested' AND task_stable_id=? AND session_id=? AND task_id=?",
-                (task["stable_id"], task["worker_session_id"], task_ref),
-            ).fetchone()
+        task_ref = format_task_ref(conn, task)
+        tags = task_tags(task)
+        source = project_source_label(conn, task["project_id"])
+        run = conn.execute(
+            "SELECT receipt_id FROM review_receipts WHERE subject_kind='task_run' "
+            "AND status='requested' AND task_stable_id=? AND session_id=? AND task_id=?",
+            (task["stable_id"], task["worker_session_id"], task_ref),
+        ).fetchone()
 
-        commits = json.loads(task["git_commits"]) if task["git_commits"] else []
+    commits = json.loads(task["git_commits"]) if task["git_commits"] else []
 
-        return {
-            "id": task['id'], "stable_id": task['stable_id'],
-            "ref_prefix": task['ref_prefix'], "task_revision": task['task_revision'],
-            "task_snapshot_ref": _task_run_refs(task)[1],
-            "acceptance_command": task['acceptance_command'],
-            "acceptance": parse_acceptance_oracle(task['acceptance_oracle_json']),
-            "par": task_ref,
-            **({"task_run_id": run["receipt_id"]} if run else {}),
-            "title": task["title"],
-            "description": task["description"],
-            "project": task["project_id"],
-            "tags": tags,
-            "source": source,
-            "price_rub": task["price_rub"],
-            "status": task["status"],
-            "assignee": task["assignee"],
-            "priority": task.get("priority", 2),
-            "created_at": task["created_at"],
-            "completed_at": task["completed_at"],
-            "commits": commits,
-            "sync_revision": task["sync_revision"], "ref_prefix": task["ref_prefix"],
-            "stable_id": task["stable_id"], "task_snapshot_ref": _task_run_refs(task)[1],
-        }
+    return {
+        "id": task['id'], "stable_id": task['stable_id'],
+        "ref_prefix": task['ref_prefix'], "task_revision": task['task_revision'],
+        "task_snapshot_ref": _task_run_refs(task)[1],
+        "acceptance_command": task['acceptance_command'],
+        "acceptance": parse_acceptance_oracle(task['acceptance_oracle_json']),
+        "par": task_ref,
+        **({"task_run_id": run["receipt_id"]} if run else {}),
+        "title": task["title"],
+        "description": task["description"],
+        "project": task["project_id"],
+        "tags": tags,
+        "source": source,
+        "price_rub": task["price_rub"],
+        "status": task["status"],
+        "assignee": task["assignee"],
+        "priority": task.get("priority", 2),
+        "created_at": task["created_at"],
+        "completed_at": task["completed_at"],
+        "commits": commits,
+        "sync_revision": task["sync_revision"], "ref_prefix": task["ref_prefix"],
+        "stable_id": task["stable_id"], "task_snapshot_ref": _task_run_refs(task)[1],
+    }
 
 
 def normalize_task_create_request_key(value: str = "") -> str:

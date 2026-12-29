@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import threading
 import uuid
@@ -160,6 +161,32 @@ def _validate(record: dict, *, allow_v2: bool = False) -> None:
     _bytes(record)
 
 
+def _git_path_mode(path: Path) -> int:
+    """Distinguish absent metadata from unreadable files and unsupported links."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
+    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+        raise ValueError('unsupported Git metadata')
+    return mode
+
+
+def _git_directory(base: Path, value: str) -> Path:
+    if not value or '\n' in value:
+        raise ValueError('invalid Git directory')
+    path = base
+    for part in Path(value).parts:
+        path = path / part
+        if not stat.S_ISDIR(_git_path_mode(path)):
+            raise ValueError('invalid Git directory')
+    return path
+
+
+def _head_oid(value: str) -> str | None:
+    return value if re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', value) else None
+
+
 class TaskStore:
     def __init__(self, root: Path, *, origin: str):
         self.root = Path(root).resolve()
@@ -167,6 +194,7 @@ class TaskStore:
         self.origin = origin
         self._mutex = threading.RLock()
         self._lock_depth = 0
+        self._lock_path: Path | None = None
 
     def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         result = subprocess.run(['git', '-C', str(self.root), *args],
@@ -181,10 +209,10 @@ class TaskStore:
             if self._lock_depth:
                 yield
                 return
-            path = Path(self._git('rev-parse', '--git-path', 'orchestra-tasks.lock').stdout.strip())
-            if not path.is_absolute():
-                path = self.root / path
-            with path.open('a+b') as stream:
+            if self._lock_path is None or not self._lock_path.parent.is_dir():
+                path = self._git('rev-parse', '--git-path', 'orchestra-tasks.lock').stdout.strip()
+                self._lock_path = self.root / path
+            with self._lock_path.open('a+b') as stream:
                 fcntl.flock(stream, fcntl.LOCK_EX)
                 self._lock_depth = 1
                 try:
@@ -193,7 +221,7 @@ class TaskStore:
                     self._lock_depth = 0
                     fcntl.flock(stream, fcntl.LOCK_UN)
 
-    def _ready(self):
+    def _check_schema_version(self):
         marker = self.root / 'task-store.json'
         if marker.is_symlink() or not marker.is_file():
             raise TaskConflict('task repository is not initialized')
@@ -204,6 +232,9 @@ class TaskStore:
             raise TaskConflict(
                 f'task repository schema {version} is not supported; this build reads '
                 f'schema_version {SCHEMA_VERSION} — migrate the store or update the code')
+
+    def _ready(self):
+        self._check_schema_version()
         if self._git('ls-files', '-u').stdout:
             raise TaskConflict('task repository has unresolved Git conflicts')
         if self._git('status', '--porcelain', '--untracked-files=all', '--', 'projects').stdout:
@@ -220,6 +251,58 @@ class TaskStore:
     @property
     def head(self) -> str:
         return self._git('rev-parse', 'HEAD').stdout.strip()
+
+    def read_head_fast(self) -> str | None:
+        """Read a files-backend HEAD, deferring unfamiliar layouts to Git."""
+        try:
+            gitdir = self.root / '.git'
+            if stat.S_ISREG(_git_path_mode(gitdir)):
+                marker = gitdir.read_text().removesuffix('\n')
+                if not marker.startswith('gitdir: '):
+                    return None
+                gitdir = _git_directory(self.root, marker[len('gitdir: '):])
+            common = gitdir
+            pointer = gitdir / 'commondir'
+            if _git_path_mode(pointer):
+                common = _git_directory(gitdir, pointer.read_text().removesuffix('\n'))
+            if _git_path_mode(common / 'reftable'):
+                return None
+
+            head = gitdir / 'HEAD'
+            if not stat.S_ISREG(_git_path_mode(head)):
+                return None
+            value = head.read_text().removesuffix('\n')
+            if not value.startswith('ref:'):
+                return _head_oid(value)
+            ref = value[4:].lstrip(' \t')
+            parts = ref.split('/')
+            if (not ref.startswith('refs/') or '..' in ref or '@{' in ref or ref.endswith('.')
+                    or re.search(r'[\x00-\x20\x7f~^:?*\[\\]', ref)
+                    or any(not part or part.startswith('.') or part.endswith('.lock') for part in parts)):
+                return None
+
+            for base in (gitdir, common) if common != gitdir else (gitdir,):
+                path = base
+                for part in parts:
+                    path = path / part
+                    if not _git_path_mode(path):
+                        break
+                else:
+                    # A malformed loose ref must never expose an older packed value.
+                    return _head_oid(path.read_text().removesuffix('\n'))
+
+            packed = common / 'packed-refs'
+            if stat.S_ISREG(_git_path_mode(packed)):
+                with packed.open() as stream:
+                    for line in stream:
+                        if line.startswith(('#', '^')):
+                            continue
+                        oid, _, name = line.removesuffix('\n').partition(' ')
+                        if name == ref:
+                            return _head_oid(oid)
+        except (OSError, ValueError):
+            return None
+        return None
 
     def _path(self, record: dict) -> Path:
         return self.root / 'projects' / _project(record['project_id']) / 'tasks' / (record['id'] + '.json')

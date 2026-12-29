@@ -23,6 +23,28 @@ class TaskRuntime:
         self._operation = threading.local()
 
     @contextmanager
+    def read_projection(self):
+        """Use the last committed projection when its Git head is still current."""
+        if getattr(self._operation, 'depth', 0) > 0:
+            with db._conn(self.database) as conn:
+                yield conn
+            return
+
+        self.store._check_schema_version()
+        head = self.store.read_head_fast()
+        if head:
+            with db._conn(self.database) as conn:
+                meta = conn.execute('SELECT git_head FROM task_projection_meta WHERE singleton=1').fetchone()
+                if meta and meta[0] == head:
+                    yield conn
+                    return
+
+        # Close the speculative connection before taking the writer lock.
+        with self.operation():
+            with db._conn(self.database) as conn:
+                yield conn
+
+    @contextmanager
     def operation(self):
         # One lock order for every task operation: Git owner, then SQLite writer.
         with self.store._lock():
