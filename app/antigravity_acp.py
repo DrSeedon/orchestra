@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 from collections import OrderedDict
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -245,23 +245,59 @@ class _McpCatalog:
     """
 
     def __init__(self, home, server):
-        self.directory = home / ".gemini" / "antigravity-acp" / "mcp" / server
-        self.before = dict(self._schemas())
+        self.root = home / ".gemini" / "antigravity-acp" / "mcp"
+        self.server = server
+        self._mount = re.compile(rf"{re.escape(server)}(?:_[0-9a-f]{{8}})?")
+        self.before = {path: stamp for path, stamp, _ in self._schemas()}
         self.witness = None
         self.stale = False
 
-    def _schemas(self):
+    @staticmethod
+    @contextmanager
+    def _directory(name, parent=None):
+        # Pin both levels so a rename between stat and open cannot redirect a read.
+        fd = None
         try:
-            with os.scandir(self.directory) as entries:
-                for entry in entries:
-                    if not re.fullmatch(r"[a-z][a-z0-9_]*\.json", entry.name):
+            if stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        try:
+            yield fd
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _mount_schemas(self, root, name, target):
+        with self._directory(name, root) as directory:
+            if directory is None:
+                return
+            filenames = (target.name,) if target else os.listdir(directory)
+            for filename in filenames:
+                if not re.fullmatch(r"[a-z][a-z0-9_]*\.json", filename):
+                    continue
+                try:
+                    info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    stamp = info.st_ino, info.st_mtime_ns, info.st_size
+                    yield self.root / name / filename, stamp, directory
+
+    def _schemas(self, target=None):
+        """Scan all native mounts, or check a single known path on a warm turn."""
+        try:
+            with self._directory(self.root) as root:
+                if root is None:
+                    return
+                names = (target.parent.name,) if target else os.listdir(root)
+                for name in names:
+                    if not self._mount.fullmatch(name):
                         continue
                     try:
-                        info = entry.stat(follow_symlinks=False)
+                        yield from self._mount_schemas(root, name, target)
                     except FileNotFoundError:
                         continue
-                    if stat.S_ISREG(info.st_mode):
-                        yield Path(entry.path), (info.st_ino, info.st_mtime_ns, info.st_size)
         except FileNotFoundError:
             return
         except OSError:
@@ -270,15 +306,29 @@ class _McpCatalog:
     def published(self):
         if self.stale:
             return False
-        for path, stamp in self._schemas():
+        if self.witness:
+            for path, stamp, _ in self._schemas(self.witness[0]):
+                if (path, stamp) == self.witness:
+                    return True
+        for path, stamp, directory in self._schemas():
             if stamp == self.before.get(path) or not 0 < stamp[-1] <= 1024 * 1024:
                 continue
-            if (path, stamp) == self.witness:
-                return True
             try:
-                tool = json.loads(path.read_bytes())
-            except (OSError, ValueError, RecursionError):
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, "rb") as schema:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or (info.st_ino, info.st_mtime_ns, info.st_size) != stamp:
+                        continue
+                    data = schema.read(info.st_size + 1)
+                    if len(data) != info.st_size:
+                        continue
+                    tool = json.loads(data)
+            except (ValueError, RecursionError):
                 continue  # The peer may still be writing this file.
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ELOOP):
+                    continue
+                raise AcpMcpNotReady("Cannot inspect the native Orchestra MCP catalog") from None
             if (isinstance(tool, dict) and tool.get("name") == path.stem
                     and isinstance(tool.get("parameters"), dict)):
                 self.witness = path, stamp
@@ -289,13 +339,18 @@ class _McpCatalog:
         from app.acp_tools import display_content
 
         output, _ = display_content(update)
-        match = re.match(rf'^unknown tool: "mcp_{self.directory.name}_([a-z][a-z0-9_]*)"', output)
+        mounted = self.witness[0].parent.name if self.witness else self.server
+        match = re.match(
+            rf'^unknown tool: "mcp_({re.escape(mounted)}|{re.escape(self.server)})_([a-z][a-z0-9_]{{0,127}})"',
+            output,
+        )
         # A guessed or deferred tool is not evidence that the server drifted.
-        if not match or len(match[1]) > 128:
+        if not match:
             return False
         try:
-            return (self.directory / f"{match[1]}.json").is_file()
-        except OSError:
+            path = self.root / match[1] / f"{match[2]}.json"
+            return next(self._schemas(path), None) is not None
+        except AcpMcpNotReady:
             return False
 
 

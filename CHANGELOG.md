@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Antigravity ACP recognizes refreshed MCP tools in suffixed directories so prompts recover after a preload timeout.
+
 - **Fixed** Dashboard chat sends each Enter or Send immediately and keeps rapid follow-ups in separate bubbles.
 
 - **Fixed** Dashboard `send_files` cards show Open and Download immediately and keep them available when a delivery receipt is missing or reports an error.
