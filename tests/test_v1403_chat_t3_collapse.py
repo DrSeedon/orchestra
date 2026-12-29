@@ -329,8 +329,8 @@ def test_v1403_sending_user_message_does_not_auto_scroll_when_scrolled_up(dashbo
         after_enter = page.evaluate("() => ({scrollTop: document.querySelector('#chat').scrollTop, scrollHeight: document.querySelector('#chat').scrollHeight})")
         assert abs(after_enter["scrollTop"] - 100) <= 5, f"Enter jumped scrollTop! {after_enter}"
 
-        # 2. Trigger finalizePending + showWaitingIndicator -> scrollTop MUST still stay near 100!
-        page.evaluate("() => finalizePending()")
+        # 2. The waiting indicator now appears on send and must preserve scrollTop.
+        page.wait_for_selector("#waiting-indicator")
         page.wait_for_timeout(100)
         after_waiting = page.evaluate("() => ({scrollTop: document.querySelector('#chat').scrollTop, scrollHeight: document.querySelector('#chat').scrollHeight})")
         assert abs(after_waiting["scrollTop"] - 100) <= 5, f"Waiting indicator jumped scrollTop! {after_waiting}"

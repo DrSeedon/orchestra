@@ -2980,11 +2980,9 @@ def test_chat_transient_state_has_one_complete_reset_owner(
 ):
     page = _open_chat_snapshot_page(dashboard_browser)
     state = page.evaluate("""() => {
-        localMessages.add('local');
-        pendingUserMsgs = ['pending'];
-        pendingBubble = document.createElement('div');
-        _finalizedBubble = document.createElement('div');
-        uiDebounceTimer = setTimeout(() => {}, 60000);
+        _showLocalMessage('local');
+        _showLocalMessage('local');
+        const beforeReset = localMessages.size;
         streamBubble = document.createElement('div');
         streamContent = 'stream';
         streamPending = 'pending-stream';
@@ -2994,11 +2992,8 @@ def test_chat_transient_state_has_one_complete_reset_owner(
         _codexThinkingKey = 'thinking';
         resetChatTransientState();
         return {
+            beforeReset,
             local: localMessages.size,
-            pending: pendingUserMsgs.length,
-            pendingBubble: pendingBubble === null,
-            finalizedBubble: _finalizedBubble === null,
-            debounce: uiDebounceTimer === null,
             streamBubble: streamBubble === null,
             streamContent,
             streamPending,
@@ -3010,11 +3005,8 @@ def test_chat_transient_state_has_one_complete_reset_owner(
     page.close()
 
     assert state == {
+        "beforeReset": 2,
         "local": 0,
-        "pending": 0,
-        "pendingBubble": True,
-        "finalizedBubble": True,
-        "debounce": True,
         "streamBubble": True,
         "streamContent": "",
         "streamPending": "",
@@ -3034,8 +3026,7 @@ def test_user_message_stays_before_agent_entries_arriving_during_stream(
         resetChatTransientState();
         document.querySelector('#chat').replaceChildren();
         addChatEntry('stream', 'AGENT-STREAMING');
-        pendingUserMsgs = ['USER-DURING-STREAM'];
-        showPendingBubble();
+        _showLocalMessage('USER-DURING-STREAM');
     }""")
     page.evaluate("""() => addChatEntry('status', 'AGENT-AFTER-USER')""")
 

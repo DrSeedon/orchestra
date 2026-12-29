@@ -36,11 +36,9 @@ function _newChatLogState() {
         unreadGap: false,
     };
 }
-// localMessages tracks messages sent from this tab so SSE echo doesn't create duplicates
-let localMessages = new Set();
+// One entry per optimistic bubble, including repeated messages with identical text.
+const localMessages = new Set();
 let refreshController = null;
-// UI debounce: rapid-fire messages from the user are batched into one send before the timer fires
-const UI_DEBOUNCE_MS = 2500;
 let scrollAfterLoad = true;
 // Следуем ли за новыми сообщениями. Правило как в мессенджерах: внизу — следуем,
 // ушёл читать выше — не трогаем вообще. Снимается в обработчике scroll.
@@ -2209,27 +2207,8 @@ function connectSSE(fromHistoryLoad) {
             else if (Number.isFinite(l.id)) _wakeStatusRefreshFromStream();
             _refreshContextAfterCompact(targetAgent, l);
             if (l.type === '__session') return;  // рукопожатие: сессию уже сверили выше
-            if (l.type === 'user_message' && typeof _reconcilePendingSendOnEcho === 'function') {
-                _reconcilePendingSendOnEcho(targetScope, targetAgent, l);
-            }
-            if (l.type === 'user_message' && localMessages.size > 0) {
-                const isLocal = localMessages.has(l.content) ||
-                    [...localMessages].some(m => l.content.endsWith(m)) ||
-                    [...localMessages].some(m => l.content.includes(m));
-                if (isLocal) {
-                    const localBubble = (typeof _finalizedBubble !== 'undefined' && _finalizedBubble)
-                        || (typeof pendingBubble !== 'undefined' && pendingBubble);
-                    if (localBubble) _stampChatLogNode(localBubble, l);
-                    for (const m of localMessages) {
-                        if (l.content === m || l.content.endsWith(m) || l.content.includes(m)) {
-                            localMessages.delete(m);
-                            break;
-                        }
-                    }
-                } else {
-                    addChatEntry(l.type, l.content, l.ts, null, l);
-                }
-            } else {
+            if (l.type !== 'user_message' || !_reconcileLocalMessage(l)) {
+                if (l.type === 'user_message') _reconcilePendingSendOnEcho(targetScope, targetAgent, l);
                 addChatEntry(l.type, l.content, l.ts, null, l);
             }
             if (Number.isFinite(l.id)) {
@@ -7031,7 +7010,7 @@ function _canParkChat(chat, entry) {
         && !chat._trimmed && chat._nodeCount <= 16000 && !streamBubble && !_streamDeferredFinal
         && !(typeof _sealedStreamFragments !== 'undefined' && _sealedStreamFragments.length)
         && !_codexLiveThoughts.size && !_pendingCodexToolUpdates.size && !_pendingAcpToolInputs.size
-        && !localMessages.size && !pendingBubble && !chat.querySelector(
+        && !localMessages.size && !chat.querySelector(
             '[id]:not(#load-more-btn), iframe:not(.viz-widget-frame), video, audio, img, [data-live-tool-input], .streaming, '
             + '[data-acp-segment-live="1"], .native-request-card, .tool-running, .sa-clock, '
             + '[data-workflow-run-id], [data-image-restore], button:disabled:not(.trunc-load)');

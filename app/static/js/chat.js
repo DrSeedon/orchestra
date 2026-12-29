@@ -9,13 +9,7 @@
     document.head.appendChild(link);
 })();
 
-// Optimistic UI: show message immediately, debounce actual send so rapid
-// follow-up messages get batched. The server echoes back via SSE which
-// replaces the bubble with the canonical version.
-let pendingUserMsgs = [];
-let pendingBubble = null;
-let uiDebounceTimer = null;
-let chatSendInFlight = false;
+// Only after-turn sends retain the submitted text in the composer until acceptance.
 let _chatAfterTurnDraft = null;
 
 // === Telegram-style offline upload & pending send queues (#V-1470) ===
@@ -656,7 +650,7 @@ window._offlineQueuesSnapshot = function _offlineQueuesSnapshot() {
 
 async function sendChat(options = {}) {
     const speedPending = typeof isCodexSpeedPending === 'function' && isCodexSpeedPending();
-    if (chatSendInFlight || !currentScope || !selectedAgent || speedPending) return;
+    if (!currentScope || !selectedAgent || speedPending) return;
     const afterTurn = Boolean(options.afterTurn);
     const targetName = selectedAgent;
     const targetScope = currentScope;
@@ -664,9 +658,12 @@ async function sendChat(options = {}) {
     const isCurrent = () => generation === _chatViewGeneration
         && targetName === selectedAgent && targetScope === currentScope;
     const input = $('#chat-input');
-    const actionButton = afterTurn ? $('#send-after-turn-btn') : $('#send-btn');
+    const actionButton = afterTurn ? $('#send-after-turn-btn') : null;
     const activeUploads = _activeComposerUploadsFor(targetScope, targetName);
     const inputText = input.value;
+    // Do not resubmit a retained after-turn draft. Independent live sends stay available.
+    if (_chatAfterTurnDraft && (afterTurn || (_chatAfterTurnDraft.targetName === targetName
+        && _chatAfterTurnDraft.targetScope === targetScope && inputText.startsWith(_chatAfterTurnDraft.inputText)))) return;
     const msg = inputText.trim();
     if (!msg && activeUploads.length === 0) return;
 
@@ -694,7 +691,7 @@ async function sendChat(options = {}) {
         return;
     }
 
-    chatSendInFlight = true;
+    let local = null;
     if (actionButton) actionButton.disabled = true;
     let afterTurnDraft = null;
     try {
@@ -708,11 +705,7 @@ async function sendChat(options = {}) {
         if (!afterTurn) {
             input.value = '';
             clearPastePreview();
-            pendingUserMsgs.push(msg);
-            localMessages.add(msg);
-            showPendingBubble();
-            if (uiDebounceTimer) clearTimeout(uiDebounceTimer);
-            uiDebounceTimer = setTimeout(() => finalizePending(), UI_DEBOUNCE_MS);
+            local = _showLocalMessage(msg);
         }
         window.OrchestraOwnerActivity?.noteActivity('dashboard_send', {immediate: true});
         const result = await api(`/api/sessions/${encodeURIComponent(targetName)}/send`, {
@@ -735,25 +728,13 @@ async function sendChat(options = {}) {
             input.value = _voiceRemoveSentPrefix(input.value, inputText);
             if (!input.value) clearPastePreview();
         }
-        if (result?.queued) {
-            if (!afterTurn) {
-                if (uiDebounceTimer) { clearTimeout(uiDebounceTimer); uiDebounceTimer = null; }
-                pendingUserMsgs = [];
-                localMessages.delete(msg);
-                if (pendingBubble) { pendingBubble.remove(); pendingBubble = null; }
-                if (_finalizedBubble) { _finalizedBubble.remove(); _finalizedBubble = null; }
-                removeWaitingIndicator();
-            }
-        }
+        if (result?.queued) _discardLocalMessage(local);
     } catch (e) {
+        // The stream can confirm delivery before the HTTP request fails.
+        if (local?.confirmed) return;
         if (_isTransientSendError(e)) {
             if (!afterTurn) {
-                if (uiDebounceTimer) { clearTimeout(uiDebounceTimer); uiDebounceTimer = null; }
-                localMessages.delete(msg);
-                if (pendingBubble) { pendingBubble.remove(); pendingBubble = null; }
-                if (_finalizedBubble) { _finalizedBubble.remove(); _finalizedBubble = null; }
-                pendingUserMsgs = [];
-                removeWaitingIndicator();
+                _discardLocalMessage(local);
             } else if (isCurrent()) {
                 input.value = _voiceRemoveSentPrefix(input.value, inputText);
                 if (!input.value) clearPastePreview();
@@ -770,15 +751,9 @@ async function sendChat(options = {}) {
             return;
         }
         if (!isCurrent() || e.name === 'TimeoutError') return;
-        if (!afterTurn) {
-            if (uiDebounceTimer) { clearTimeout(uiDebounceTimer); uiDebounceTimer = null; }
-            if (pendingBubble) { const ring = pendingBubble.querySelector('.debounce-ring'); if (ring) ring.remove(); }
-            pendingBubble = null; pendingUserMsgs = []; _finalizedBubble = null;
-            removeWaitingIndicator();
-        }
+        if (localMessages.delete(local) && !localMessages.size) removeWaitingIndicator();
         addChatEntry(e.name === 'RestartPendingError' ? 'notification' : 'error', e.message);
     } finally {
-        chatSendInFlight = false;
         if (_chatAfterTurnDraft === afterTurnDraft) _chatAfterTurnDraft = null;
         if (actionButton && isCurrent()) actionButton.disabled = typeof isCodexSpeedPending === 'function' && isCodexSpeedPending();
     }
@@ -812,42 +787,50 @@ function _chatIsCurrentlyAtBottom(chat) {
     return chat.scrollHeight - chat.scrollTop - chat.clientHeight < gap;
 }
 
-function showPendingBubble() {
+function _showLocalMessage(text) {
     const chat = $('#chat');
-    if (!chat) return;
+    if (!chat) return null;
     const wasAtBottom = _chatIsCurrentlyAtBottom(chat);
-    if (!pendingBubble) {
-        _sealLiveStreamForChronologicalEntry(chat);
-        pendingBubble = document.createElement('div');
-        pendingBubble.className = 'chat-user ml-16 px-3 py-2 rounded-lg text-sm break-words';
-        chat.appendChild(pendingBubble);
-    }
-    pendingBubble.textContent = pendingUserMsgs.join('\n');
-    const oldRing = pendingBubble.querySelector('.debounce-ring');
-    if (oldRing) oldRing.remove();
-    const ring = document.createElement('span');
-    ring.className = 'debounce-ring';
-    pendingBubble.appendChild(ring);
-    // V-1403: never jump scroll to bottom when the owner is scrolled up reading history.
+    _sealLiveStreamForChronologicalEntry(chat);
+    const node = document.createElement('div');
+    node.className = 'chat-user ml-16 px-3 py-2 rounded-lg text-sm break-words';
+    node.textContent = text;
+    chat.appendChild(node);
+    const local = {text, node, confirmed: false};
+    localMessages.add(local);
     if (wasAtBottom) {
         chat.scrollTop = chat.scrollHeight;
     } else if (typeof _markChatHasNewBelow === 'function') {
         _markChatHasNewBelow();
     }
+    showWaitingIndicator();
+    return local;
 }
 
-let _finalizedBubble = null;
-function finalizePending() {
-    if (!pendingBubble) return;
-    const ring = pendingBubble.querySelector('.debounce-ring');
-    if (ring) ring.remove();
-    const combined = pendingUserMsgs.join('\n');
-    localMessages.add(combined);
-    _finalizedBubble = pendingBubble;
-    pendingBubble = null;
-    pendingUserMsgs = [];
-    uiDebounceTimer = null;
-    showWaitingIndicator();
+function _discardLocalMessage(local) {
+    if (!localMessages.delete(local)) return;
+    local.node.remove();
+    if (!localMessages.size) removeWaitingIndicator();
+}
+
+function _reconcileLocalMessage(row) {
+    // A replay must not consume another optimistic bubble with the same text.
+    if (row.id != null && _renderedLogIds.has(row.id)) return true;
+    if (!localMessages.size || (row.origin && !['user', 'unknown'].includes(row.origin))
+        || (row.origin_detail?.subtype && row.origin_detail.subtype !== 'dashboard')
+        || _isKeshaIncomingLogRow(row)) return false;
+    // Dashboard logs keep a timestamp in content and expose the submitted body separately.
+    const text = row.display_content ?? row.content;
+    for (const local of localMessages) {
+        if (local.text !== text) continue;
+        localMessages.delete(local);
+        local.confirmed = true;
+        if (local.node.parentNode !== $('#chat')) return false;
+        _stampChatLogNode(local.node, row);
+        if (row.id != null) _renderedLogIds.add(row.id);
+        return true;
+    }
+    return false;
 }
 
 let _voiceRecorder = null;
@@ -3641,12 +3624,6 @@ function _resetCodexActivityState() {
 function resetChatTransientState() {
     _resetChatView();
     liveResetActivity();
-    localMessages.clear();
-    pendingUserMsgs = [];
-    pendingBubble = null;
-    _finalizedBubble = null;
-    if (uiDebounceTimer) clearTimeout(uiDebounceTimer);
-    uiDebounceTimer = null;
     _resetChatFrameState();
     // The previous agent's compaction must not paint the next chat or make its Stop ask.
     applyCompactionState(selectedAgent, null);
@@ -3655,6 +3632,7 @@ function resetChatTransientState() {
 // A fresh snapshot replaces the DOM even on same-agent retry, 304 or tool-view
 // change. Deduplication IDs and result targets belong to that particular frame.
 function _resetChatFrameState() {
+    localMessages.clear();
     if (_streamRafId) cancelAnimationFrame(_streamRafId);
     _streamRafId = null;
     streamBubble = null;

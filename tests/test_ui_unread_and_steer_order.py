@@ -797,9 +797,7 @@ def test_bug2_mid_turn_steer_and_queued_messages_stay_below_live_stream(
             addChatEntry('stream', 'Checking part one of the report...', null, null, {});
 
             // 2. User sends mid-turn steer message #1 (pending bubble) + server queued notice
-            pendingUserMsgs = ['First mid-turn steer'];
-            showPendingBubble();
-            finalizePending();
+            _showLocalMessage('First mid-turn steer');
             addChatEntry(
                 'status',
                 'message accepted and queued until the current tool batch finishes',
