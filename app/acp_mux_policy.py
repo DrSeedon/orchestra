@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -125,6 +126,39 @@ def isolated_projects() -> frozenset[Path]:
 
 def is_project_home(home: Path) -> bool:
     return Path(home).parent.name == PROJECT_HOMES_DIRNAME
+
+
+def isolated_limit(name: str, default: float) -> float:
+    """Zero opts out of a guard. Malformed settings retain the safe default."""
+    try:
+        value = float(os.environ.get("ORCHESTRA_ACP_ISOLATED_" + name, default))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
+
+
+def _proc_text(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def process_rss_mib(pid: int, proc: Path = Path("/proc")) -> float | None:
+    status = _proc_text(proc / str(pid) / "status")
+    match = re.search(r"^VmRSS:\s+(\d+) kB$", status, re.MULTILINE)
+    return int(match[1]) / 1024 if match else None
+
+
+def host_memory_pressure(proc: Path = Path("/proc")) -> tuple[float | None, float | None]:
+    """Used swap percent and memory PSI some avg10, independently optional."""
+    mem = _proc_text(proc / "meminfo")
+    swap = dict(re.findall(r"^Swap(Total|Free):\s+(\d+) kB$", mem, re.MULTILINE))
+    total, free = int(swap.get("Total", 0)), int(swap.get("Free", -1))
+    used = 100 * (total - free) / total if total and 0 <= free <= total else None
+    pressure = _proc_text(proc / "pressure" / "memory")
+    match = re.search(r"^some\s+avg10=(\d+(?:\.\d+)?)(?:\s|$)", pressure, re.MULTILINE)
+    return used, float(match[1]) if match else None
 
 
 def _relay_home_for_project(base: Path, project: str) -> Path:

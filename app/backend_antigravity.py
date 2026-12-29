@@ -1329,10 +1329,10 @@ def _has_cached_credentials(home: Path) -> bool:
 
 
 async def antigravity_readiness(context):
-    from app.acp_mux_policy import hub_acp_mux_enabled, mux_home_for_session
+    from app.acp_mux_policy import hub_acp_mux_enabled, is_project_home, mux_home_for_session
     from app.models import is_provider_disabled
     from app.runtime_registry import RuntimeReadinessResult
-    from app.antigravity_acp import cached_profile
+    from app.antigravity_acp import IDLE_RETIREMENT, cached_profile
     from app.hub_relay import direct_backend_type, relay_cli_spec, relay_underlying_model
 
     if direct_backend_type(context.model) == "antigravity":
@@ -1340,6 +1340,12 @@ async def antigravity_readiness(context):
             return RuntimeReadinessResult(False, False, "Hub provider is disabled")
         spec = relay_cli_spec("antigravity")
         relay_home = mux_home_for_session(context)
+        if is_project_home(relay_home):
+            if hub_acp_mux_enabled():
+                return RuntimeReadinessResult(False, False, "Shared ACP mux cannot serve isolated project homes")
+            binary = Path(spec["binary_path"])
+            if binary.name.endswith(".par") or not binary.is_file():
+                return RuntimeReadinessResult(False, False, "Isolated ACP project requires a binary with --gemini-dir")
         credentials = Path(spec["binary_path"]).is_file() or Path(spec["acp_server_path"]).is_file()
         underlying = relay_underlying_model(context.model)
         if hub_acp_mux_enabled():
@@ -1367,6 +1373,9 @@ async def antigravity_readiness(context):
                 failure or ("" if available else "Hub ACP mux catalog is not ready"),
             )
         owner = cached_profile(relay_home)
+        if owner and owner.failure == IDLE_RETIREMENT:
+            # A planned retirement leaves the same readiness as a cold home.
+            owner = None
         if owner and owner.failure and owner._permanent_failure:
             return RuntimeReadinessResult(False, False, owner.failure)
         available = bool(owner and underlying in owner.models) if owner and owner.models else credentials

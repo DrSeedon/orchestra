@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Added** Isolated Antigravity projects recycle idle ACP processes and limit new starts under host memory pressure.
+
 - **Fixed** Telegram preserves buffered messages and albums on graceful restart, reports unfinished attachments, and avoids duplicate sends after uncertain delivery.
 
 - **Fixed** Antigravity follow-ups wait for the running prompt instead of failing the turn when a cancel goes unanswered. Permission requests keep working meanwhile, Stop reaches prompts that have not started, and draining or lost ACP brokers report whether anything was submitted. Hub relay projects can opt in to separate ACP homes with `ORCHESTRA_ACP_ISOLATED_PROJECTS` (off by default).

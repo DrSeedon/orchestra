@@ -86,6 +86,7 @@ class BackendBuildContext:
 class RuntimeReadinessContext:
     model: str
     profile: str = ""
+    scope: str = ""
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
-from collections import OrderedDict
+from collections import OrderedDict, UserDict
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 import errno
@@ -29,6 +29,9 @@ import sys
 import uuid
 import weakref
 from pathlib import Path
+from time import monotonic
+
+from app import acp_mux_policy
 
 logger = logging.getLogger(__name__)
 
@@ -570,6 +573,101 @@ def native_session_params(cwd, servers, app_session_id: str | None, *, compact_a
 
 
 _owners: dict[Path, "AcpProfile"] = {}
+IDLE_RETIREMENT = "ACP isolated child retired while idle"
+_ISOLATED_SWEEP_S = 30
+_isolated_reaper: asyncio.Task | None = None
+_isolated_spawn_lock = asyncio.Lock()
+_last_pressure = (None, None)
+
+
+class _ProjectLeases(UserDict):
+    """Lease transfers, detach and final release all restart the idle clock."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.owner.last_activity_at = monotonic()
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self.owner.last_activity_at = monotonic()
+
+
+def _live_isolated():
+    return [owner for owner in _owners.values() if owner.isolated_project and owner.child_alive()]
+
+
+def isolated_profile_stats() -> dict:
+    """In-process diagnostics. Never expose a home path or project name."""
+    profiles = [
+        {
+            "profile_hash": _sid_hash(str(owner.home)),
+            "live": owner.child_alive(),
+            "idle_seconds": owner.idle_seconds(),
+            "rss_mib": owner.rss_mib(),
+            "evictions": owner.idle_evictions,
+            "recycles": owner.memory_recycles,
+        }
+        for owner in _owners.values() if owner.isolated_project
+    ]
+    return {
+        "profiles": profiles,
+        "live": sum(p["live"] for p in profiles),
+        "evictions": sum(p["evictions"] for p in profiles),
+        "recycles": sum(p["recycles"] for p in profiles),
+        "swap_used_pct": _last_pressure[0],
+        "psi_some10": _last_pressure[1],
+    }
+
+
+async def sweep_isolated_profiles():
+    ttl = acp_mux_policy.isolated_limit("IDLE_TTL_S", 1800)
+    limit = acp_mux_policy.isolated_limit("RSS_RECYCLE_MIB", 1228)
+    if not ttl and not limit:
+        return
+    for owner in _live_isolated():
+        if not owner.is_safely_idle():
+            continue
+        rss = owner.rss_mib()
+        if limit and rss is not None and rss >= limit:
+            await owner.recycle_idle("rss", rss)
+        elif ttl and owner.idle_seconds() >= ttl:
+            await owner.recycle_idle("ttl", rss)
+
+
+async def _reap_isolated():
+    while _live_isolated():
+        await asyncio.sleep(_ISOLATED_SWEEP_S)
+        try:
+            await sweep_isolated_profiles()
+        except Exception as exc:
+            logger.warning("ACP isolated sweep failed error=%s", type(exc).__name__)
+
+
+async def _admit_isolated_spawn():
+    """Called under the spawn lock, held until the new child is visible."""
+    global _last_pressure
+    max_swap = acp_mux_policy.isolated_limit("MAX_SWAP_PCT", 75)
+    max_psi = acp_mux_policy.isolated_limit("MAX_PSI_SOME10", 25)
+    if not max_swap and not max_psi:
+        return
+    while True:
+        swap, psi = _last_pressure = acp_mux_policy.host_memory_pressure()
+        if not ((max_swap and swap is not None and swap > max_swap)
+                or (max_psi and psi is not None and psi > max_psi)):
+            return
+        live = _live_isolated()
+        if not live:
+            return  # The first project may start even on a pressured host.
+        oldest = min((o for o in live if o.is_safely_idle()), key=lambda o: o.last_activity_at, default=None)
+        logger.warning("ACP isolated pressure swap_used_pct=%s psi_some10=%s action=%s",
+                       swap, psi, "recycle" if oldest else "refuse")
+        if oldest is None:
+            raise AcpError(f"Isolated ACP start refused under memory pressure (swap={swap}%, PSI some10={psi})")
+        await oldest.recycle_idle("pressure", oldest.rss_mib())
 
 
 class _ProviderPacing:
@@ -652,7 +750,19 @@ def get_profile(home: Path, *, relay_spec: dict | None = None, account_id: str |
 
 
 async def shutdown_profiles():
-    owners = list(_owners.values())
+    global _isolated_reaper, _isolated_spawn_lock, _last_pressure
+    # Include any child whose create_subprocess_exec is still in flight. Once
+    # latched, a queued start cannot restart the reaper during teardown.
+    async with _isolated_spawn_lock:
+        owners = list(_owners.values())
+        for owner in owners:
+            if owner.isolated_project:
+                owner._shutdown = True
+        if _isolated_reaper is not None:
+            _isolated_reaper.cancel()
+            await asyncio.gather(_isolated_reaper, return_exceptions=True)
+            _isolated_reaper = None
+        _last_pressure = (None, None)
     # App shutdown is the only automatic registry reset. Sessions never evict owners.
     for owner in owners:
         # Set the cause before close wakes waiters. An earlier failure keeps
@@ -661,6 +771,7 @@ async def shutdown_profiles():
             owner._shutdown = True
         await owner.close("ACP application shutdown")
     _owners.clear()
+    _isolated_spawn_lock = asyncio.Lock()
 
 
 def auto_approve_enabled() -> bool:
@@ -678,15 +789,17 @@ class AcpProfile:
         # Isolated provider account (data/provider_accounts.json): own auth_home,
         # own latch/cooldown/egress pin; never the personal profile or a mux.
         self.account_id = account_id
-        from app.acp_mux_policy import is_project_home
         # A home serving one project may be terminated to prove that a Stop took effect.
-        self.isolated_project = relay_spec is not None and is_project_home(home)
+        self.isolated_project = relay_spec is not None and acp_mux_policy.is_project_home(home)
+        self.last_activity_at = monotonic()
+        self.idle_evictions = self.memory_recycles = 0
+        self._waiting_turns = 0
         from app.native_requests import profile_epoch
         self.epoch = profile_epoch(home)
         self.transport_generation = uuid.uuid4().hex
         self.permission_handlers = {}
         self.client_request_handlers = {}
-        self.mux_leases = {}
+        self.mux_leases = _ProjectLeases(self) if self.isolated_project else {}
         self.mux_config_hashes = {}
         self._native_mcp_catalog = True  # Require discovery until the peer identifies itself.
         self._mcp_catalogs: dict[str, _McpCatalog] = {}
@@ -760,6 +873,44 @@ class AcpProfile:
         self.failure = ""
         self._shutdown = False
 
+    def child_alive(self) -> bool:
+        return self.process is not None and self.process.returncode is None
+
+    def rss_mib(self) -> float | None:
+        if self.child_alive():
+            return acp_mux_policy.process_rss_mib(self.process.pid)
+        return None
+
+    def idle_seconds(self) -> float:
+        return max(0.0, monotonic() - self.last_activity_at)
+
+    def is_safely_idle(self) -> bool:
+        # Detached runs retain a lease. An idle native session alone can resume.
+        return not (
+            self.failure or self._shutdown or self._start_lock.locked() or self._setup_lock.locked()
+            or self._write_lock.locked() or any(lock.locked() for lock in self.session_locks.values())
+            or self.active_turn_count or self._waiting_turns or self.active_orchestra_mcp_sessions
+            or self.listeners or self._pending or self._started_prompts or self._relay_prompts
+            or self._prompt_deadlines or self._open_tools or self.permission_handlers
+            or self.client_request_handlers or self._client_tasks or self._stop_tasks
+            or self.mux_leases or self.mux_idle_tasks or self._late_prompts
+            or self.uncertain_sessions or self._quarantined_slots
+            or any(not execution.settled for execution in self._executions.values())
+        )
+
+    async def recycle_idle(self, reason: str, rss: float | None):
+        # No suspension between the safety check and close latching failure.
+        # Concurrent starts wait for the shielded cleanup before replacing pipes.
+        if not self.isolated_project or not self.child_alive() or not self.is_safely_idle():
+            return
+        logger.info("ACP isolated recycle reason=%s profile_hash=%s rss_mib=%s idle_seconds=%.1f",
+                    reason, _sid_hash(str(self.home)), rss, self.idle_seconds())
+        await self.close(IDLE_RETIREMENT)
+        if reason == "ttl":
+            self.idle_evictions += 1
+        else:
+            self.memory_recycles += 1
+
     def _transport_error(self):
         if self._shutdown:
             return AcpShutdown(self.failure)
@@ -770,11 +921,14 @@ class AcpProfile:
         app_session_id = getattr(backend, "app_session_id", "")
         if self.turn_semaphore is not None:
             scoped = bool(app_session_id or getattr(backend, "owner_id", ""))
+            self._waiting_turns += 1
             try:
                 async with asyncio.timeout(self.prompt_max_timeout if scoped else self.request_timeout):
                     await self.turn_semaphore.acquire()
             except TimeoutError:
                 raise AcpSessionError("ACP prompt capacity busy/uncertain; no submission") from None
+            finally:
+                self._waiting_turns -= 1
 
         grants = self.active_orchestra_mcp_sessions
         if app_session_id in grants:
@@ -791,9 +945,11 @@ class AcpProfile:
             grants[app_session_id] = registration[1]
 
         self.active_turn_count += 1
+        self.last_activity_at = monotonic()
         try:
             yield authorize_mcp
         finally:
+            self.last_activity_at = monotonic()
             self.active_turn_count -= 1
             grants.pop(app_session_id, None)
             sid = backend.session_id
@@ -983,6 +1139,7 @@ class AcpProfile:
         self.orchestra_mcp_revision = revision
 
     async def start(self, *, before_spawn=None, executable=None):
+        global _isolated_reaper
         from app import backend_antigravity as backend
         async with self._start_lock:
             if self._shutdown:
@@ -1122,14 +1279,22 @@ class AcpProfile:
                 if getattr(self, "_isolate_worker_cgroup", True):
                     from app.agent_cgroups import acp_worker_process_options
                     spawn_options = acp_worker_process_options()
-                self.process = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    cwd=str(self.home), env=env,
-                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE, start_new_session=True,
-                    limit=_STDIO_LIMIT,
-                    **spawn_options,
-                )
+                async with _isolated_spawn_lock if self.isolated_project else nullcontext():
+                    if self.isolated_project:
+                        if self._shutdown:
+                            raise self._transport_error()
+                        await _admit_isolated_spawn()
+                    self.process = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=str(self.home), env=env,
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE, start_new_session=True,
+                        limit=_STDIO_LIMIT,
+                        **spawn_options,
+                    )
+                    self.last_activity_at = monotonic()
+                    if self.isolated_project and (_isolated_reaper is None or _isolated_reaper.done()):
+                        _isolated_reaper = asyncio.create_task(_reap_isolated())
                 stage = "initialize"
                 self._reader = asyncio.create_task(self._read())
                 self._stderr = asyncio.create_task(self._drain_stderr())
@@ -1420,6 +1585,7 @@ class AcpProfile:
             nonlocal started
             started = True
             if prompt:
+                self.last_activity_at = monotonic()
                 self._started_prompts[future] = sid
                 self._open_tools.pop(sid, None)
                 # The reader can run during stdin.drain(), so install this first.
@@ -1569,6 +1735,7 @@ class AcpProfile:
             raise AcpError(self.failure) from None
         finally:
             if prompt:
+                self.last_activity_at = monotonic()
                 self._prompt_deadlines.pop(sid, None)
                 self._open_tools.pop(sid, None)
                 # An unsettled prompt can still start. Its Stop must survive this waiter.
@@ -1615,6 +1782,7 @@ class AcpProfile:
     def _note_prompt_activity(self, sid, method, params):
         if not isinstance(sid, str):
             return
+        self.last_activity_at = monotonic()
         # Revoke before listener filtering, permission deduplication or even
         # watchdog installation (the reader can run during stdin.drain()).
         if method in ("session/update", "session/request_permission", "session/error", "error"):
@@ -1725,6 +1893,7 @@ class AcpProfile:
                 else:
                     late = self._late_prompts.get(message.get("id"))
                     if late is not None:
+                        self.last_activity_at = monotonic()
                         self._late_prompts.pop(message.get("id"))
                         self._executions.pop(late, None)
                         if "error" in message:
@@ -1911,6 +2080,8 @@ class AcpProfile:
         except Exception:
             if rid:native_requests.finish(rid,"unknown")
             await self.close("ACP native response failed; operator recovery required")
+        finally:
+            self.last_activity_at = monotonic()
 
     def _prune_client_requests(self):
         # Completed FIFO entries are evictable. At most 16 in-flight requests
