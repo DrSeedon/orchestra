@@ -11,6 +11,7 @@ import asyncio
 import builtins
 from collections import OrderedDict
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
@@ -315,9 +316,40 @@ class AcpRPCRejected(AcpSessionError):
 
     terminal_confirmed = True
 
-    def __init__(self, code=None):
+    def __init__(self, code=None, *, method=None):
         super().__init__("ACP RPC rejected; operator recovery required")
         self.code = code
+        self.method = method
+
+
+@dataclass
+class _SteerRetry:
+    generation: str
+    deadline: float | None = None
+    rejection: AcpRPCRejected | None = None
+
+
+def _steer_retry_settings() -> tuple[int, float]:
+    try:
+        retries = int(os.environ.get("ORCHESTRA_ACP_STEER_REJECT_RETRIES", "3"))
+    except ValueError:
+        retries = 3
+    try:
+        delay = float(os.environ.get("ORCHESTRA_ACP_STEER_REJECT_BACKOFF_S", "1.5"))
+    except ValueError:
+        delay = 1.5
+    return min(10, max(0, retries)), delay if math.isfinite(delay) and delay >= 0 else 1.5
+
+
+def _quota_rpc_summary(code, reset_seconds):
+    """Keep the quota event's JSON shape without copying vendor prose or data."""
+    message = "Individual quota reached."
+    if reset_seconds:
+        hours, remainder = divmod(reset_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        duration = " ".join(f"{n}{unit}" for n, unit in ((hours, "h"), (minutes, "m"), (seconds, "s")) if n)
+        message += f" Resets in {duration}."
+    return json.dumps({"code": code, "message": message})
 
 
 class AcpRelayOAuthError(AcpRPCRejected):
@@ -599,6 +631,9 @@ class AcpProfile:
         self._next_id = 0
         self._pending = {}
         self._pending_sessions = {}
+        self._pending_methods = {}
+        self._pending_steered = {}
+        self._steer_retries: dict[str, _SteerRetry] = {}
         self._started_prompts: dict[asyncio.Future, str] = {}
         self._late_prompts = {}
         self.listeners = {}
@@ -1046,6 +1081,9 @@ class AcpProfile:
                 raise self._transport_error()
             if on_started is not None:
                 on_started()
+            if message.get("method") == "session/cancel":
+                # A newer steer or interrupt can land during retry backoff.
+                self._steer_retries.pop(message.get("params", {}).get("sessionId"), None)
             process.stdin.write(payload)
             await process.stdin.drain()
             if on_written is not None:
@@ -1111,7 +1149,7 @@ class AcpProfile:
                 )
                 if not poisoned or (updates.text.strip() and not is_relay_oauth_poisoned_error(updates.text)):
                     updates.flush()
-                if not poisoned:
+                if not poisoned or isinstance(exc, AcpRelayOAuthError):
                     raise
                 raise AcpRelayOAuthError(generation) from None
             if acp_stop_reason(result) == REQUEST_TOO_LARGE:
@@ -1137,6 +1175,50 @@ class AcpProfile:
 
     async def request(self, method, params, *, timeout=None, before_write=None, on_written=None,
                       prompt_deadline=None, steered=False):
+        sid = params.get("sessionId")
+        if not (steered and method == "session/prompt" and isinstance(sid, str) and sid):
+            return await self._request_once(
+                method, params, timeout=timeout, before_write=before_write, on_written=on_written,
+                prompt_deadline=prompt_deadline,
+            )
+
+        # A session owns one live prompt. Only a definitive refusal of the
+        # written RPC can be retried, within its original deadline and grant.
+        retries, base_delay = _steer_retry_settings()
+        retry = _SteerRetry(self.transport_generation, prompt_deadline)
+        self._steer_retries[sid] = retry
+        try:
+            for attempt in range(retries + 1):
+                try:
+                    return await self._request_once(
+                        method, params, timeout=timeout, before_write=before_write if not attempt else None,
+                        on_written=on_written if not attempt else None, prompt_deadline=retry.deadline, retry=retry,
+                    )
+                except AcpRPCRejected as exc:
+                    delay = base_delay * 2**attempt
+                    if (type(exc) is not AcpRPCRejected or exc is not retry.rejection
+                            or exc.code in (413, -32600, -32601, -32602) or attempt >= retries
+                            or not self._can_retry_steer(sid, retry, delay)):
+                        raise
+                    logger.warning(
+                        "ACP steer retry attempt=%d max_retries=%d delay_s=%s method=%s rpc_code=%s sid_hash=%s relay=%s",
+                        attempt + 1, retries, delay, method, exc.code, _sid_hash(sid), self.relay_spec is not None,
+                    )
+                    await asyncio.sleep(delay)
+                    if not self._can_retry_steer(sid, retry):
+                        raise
+        finally:
+            if self._steer_retries.get(sid) is retry:
+                self._steer_retries.pop(sid)
+
+    def _can_retry_steer(self, sid, retry, delay=0):
+        return (self._steer_retries.get(sid) is retry and not self.failure
+                and not self._shutdown and not self._permanent_failure
+                and retry.generation == self.transport_generation and sid not in self.uncertain_sessions
+                and self.loop.time() + delay < retry.deadline)
+
+    async def _request_once(self, method, params, *, timeout, before_write, on_written, prompt_deadline, retry=None):
+        steered = retry is not None
         setup = method in {"session/new", "session/load", "session/resume"}
         catalog = None
         if setup:
@@ -1170,6 +1252,8 @@ class AcpProfile:
         if isinstance(sid, str) and sid:
             self._pending_sessions[request_id] = sid
         prompt = method == "session/prompt" and isinstance(sid, str)
+        self._pending_methods[request_id] = method
+        self._pending_steered[request_id] = bool(prompt and steered)
         generation = self.transport_generation
         start_interval = self._prompt_start_interval if prompt else 0.0
         started = False
@@ -1203,6 +1287,8 @@ class AcpProfile:
                 raise AcpQuotaCooldownError(message=cooldown["message"], until_ts=cooldown["until"])
             if catalog is not None and (catalog.stale or self._mcp_catalogs.get(sid) is not catalog):
                 raise AcpMcpNotReady("Orchestra MCP registration changed before prompt submission")
+            if retry and retry.rejection and not self._can_retry_steer(sid, retry):
+                raise retry.rejection
             if before_write is not None:
                 await before_write()
 
@@ -1226,6 +1312,8 @@ class AcpProfile:
             async with (self._prompt_start_lock if start_interval else nullcontext()):
                 delay = self._next_prompt_start - self.loop.time() if start_interval else 0
                 if delay > 0:
+                    if retry and retry.rejection and not self._can_retry_steer(sid, retry, delay):
+                        raise retry.rejection
                     await asyncio.sleep(delay)
                 duration = self.request_timeout if timeout is None else timeout
                 async with asyncio.timeout(duration):
@@ -1254,7 +1342,13 @@ class AcpProfile:
             initial_deadline = hard_deadline if has_open_tool else min(hard_deadline, self.loop.time() + idle_timeout)
             async with asyncio.timeout_at(initial_deadline) as watchdog:
                 self._prompt_deadlines[sid] = (watchdog, hard_deadline, steered and not has_open_tool)
-                return await asyncio.shield(future)
+                try:
+                    return await asyncio.shield(future)
+                except AcpRPCRejected as exc:
+                    if retry:
+                        retry.deadline = hard_deadline
+                        retry.rejection = exc
+                    raise
         except AcpSessionError:
             raise
         except AcpError:
@@ -1319,6 +1413,8 @@ class AcpProfile:
                 self._open_tools.pop(sid, None)
             self._pending.pop(request_id, None)
             self._pending_sessions.pop(request_id, None)
+            self._pending_methods.pop(request_id, None)
+            self._pending_steered.pop(request_id, None)
             self._started_prompts.pop(future, None)
             if not future.done():
                 future.cancel()
@@ -1357,6 +1453,10 @@ class AcpProfile:
     def _note_prompt_activity(self, sid, method, params):
         if not isinstance(sid, str):
             return
+        # Revoke before listener filtering, permission deduplication or even
+        # watchdog installation (the reader can run during stdin.drain()).
+        if method in ("session/update", "session/request_permission", "session/error", "error"):
+            self._steer_retries.pop(sid, None)
         self._track_open_tool(sid, method, params)
         active = self._prompt_deadlines.get(sid)
         if active is not None:
@@ -1407,7 +1507,7 @@ class AcpProfile:
                 phase = "dispatch"
                 if "method" in message:
                     method, params = message["method"], message.get("params", {})
-                    if isinstance(params, dict) and method.startswith("session/"):
+                    if isinstance(params, dict) and (method.startswith("session/") or method == "error"):
                         self._note_prompt_activity(params.get("sessionId"), method, params)
                     if "id" in message:
                         # No filesystem/terminal capability advertised. Permission
@@ -1499,6 +1599,13 @@ class AcpProfile:
                         from app import backend_antigravity as backend
                         from app.provider_safety import parse_antigravity_quota_cooldown, trip_antigravity_cooldown
                         error = message["error"]
+                        request_id = message["id"]
+                        req_sid = self._pending_sessions.get(request_id)
+                        method = self._pending_methods.get(request_id)
+                        code = error.get("code") if isinstance(error, dict) else None
+                        # The mux and cancellation diagnostics may print this value.
+                        if type(code) is not int or not -(2**31) <= code < 2**31:
+                            code = None
                         banned = self.relay_spec is None and backend._is_account_disabled_payload(error)
                         if banned:
                             self._permanent_failure = True
@@ -1509,14 +1616,10 @@ class AcpProfile:
                             refusal = AcpAccountDisabledError("ACP account disabled; operator recovery required")
                         elif is_request_too_large(error=error):
                             # Preserve only the HTTP classification across RPC sanitization.
-                            refusal = AcpRPCRejected(413)
+                            code = 413
+                            refusal = AcpRPCRejected(code, method=method)
                         else:
                             raw_err = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
-                            code = error.get("code") if isinstance(error, dict) else None
-                            # The mux and cancellation diagnostics may print this value.
-                            if type(code) is not int or not -(2**31) <= code < 2**31:
-                                code = None
-                            req_sid = self._pending_sessions.get(message.get("id"))
                             req_model = (
                                 (self.model_states.get(req_sid) or {}).get("current")
                                 if req_sid and self.account_id is None else None
@@ -1534,10 +1637,10 @@ class AcpProfile:
                                     message=info["message"],
                                     until_ts=info["until"],
                                     reset_seconds=reset_s,
-                                    raw_error=raw_err[:300],
+                                    raw_error=_quota_rpc_summary(code, reset_s),
                                 )
                             else:
-                                refusal = AcpRPCRejected(code)
+                                refusal = AcpRPCRejected(code, method=method)
                                 if self.relay_spec is not None:
                                     # A vendor error update can precede a generic RPC refusal.
                                     listener = self.listeners.get(req_sid)
@@ -1545,6 +1648,13 @@ class AcpProfile:
                                                else is_relay_oauth_poisoned_error(raw_err))
                                     if matches:
                                         refusal = AcpRelayOAuthError(self.transport_generation)
+                        refusal.method = method
+                        refusal.rpc_code = code
+                        logger.warning(
+                            "ACP RPC rejected method=%s rpc_code=%s kind=%s sid_hash=%s req_id=%s steered=%s relay=%s",
+                            method, code, type(refusal).__name__, _sid_hash(req_sid), request_id,
+                            self._pending_steered.get(request_id, False), self.relay_spec is not None,
+                        )
                         future.set_exception(refusal)
                         if banned:
                             await self.close("ACP confirmed account-disabled/Terms-of-Service refusal")

@@ -25,7 +25,7 @@ from app.acp_mux_client import (
 )
 from app.antigravity_acp import (
     REQUEST_TOO_LARGE, TERMINAL_TOOL_STATUSES, AcpMcpNotReady, AcpRelayOAuthError, AcpShutdown, acp_stop_reason, is_acp_error_banner,
-    is_compact_recovery_session, native_session_params, orchestra_mcp_revision, request_prompt,
+    _sid_hash, is_compact_recovery_session, native_session_params, orchestra_mcp_revision, request_prompt,
 )
 from app.antigravity_auth import (
     TOKEN_RELATIVE_PATH,
@@ -2735,6 +2735,15 @@ class AntigravityBackend:
             exc.code == "relay_oauth" or (exc.code == "relay_stale" and exc.submission == "none")
         )
 
+    def _log_acp_failure(self, exc, *, external):
+        code = getattr(exc, "rpc_code", getattr(exc, "code", None))
+        logger.warning(
+            "ACP turn failed session=%s exc_type=%s method=%s rpc_code=%s external=%s relay=%s",
+            _sid_hash(self.session_id or self.app_session_id), type(exc).__name__,
+            getattr(exc, "method", None), code if type(code) is int else None,
+            external, self._relay_spec is not None,
+        )
+
     def _mcp_rejection(self, exc):
         return isinstance(exc, AcpMcpNotReady) or (
             isinstance(exc, MuxRefused) and exc.code == "mcp_stale" and exc.submission == "none"
@@ -3440,6 +3449,7 @@ class AntigravityBackend:
                 usage=usage, terminal=last_measured_terminal))
         except AcpQuotaCooldownError as exc:
             self._accepting_steer = False
+            self._log_acp_failure(exc, external=external)
             self._settle_submission(exc)
             self._fail_pending_steers(exc)
             self._queue.put_nowait(
@@ -3514,6 +3524,7 @@ class AntigravityBackend:
                 )
                 return
             acp_err = exc if isinstance(exc, AcpError) else AcpError("ACP submission failed")
+            self._log_acp_failure(acp_err, external=external)
             self._settle_submission(acp_err)
             self._fail_pending_steers(acp_err)
             if external and self._active_turn_ref and not self._detached:
@@ -4361,6 +4372,7 @@ class AntigravityBackend:
             if self._mux_lease is None or isinstance(exc, MuxRefused):
                 await self._disconnect_mux()
             acp_err = exc if isinstance(exc, AcpError) else AcpError("ACP reattach failed")
+            self._log_acp_failure(acp_err, external=True)
             self._fail_pending_steers(acp_err)
             reason = str(exc) if isinstance(exc, AcpError) else type(exc).__name__
             self._queue.put_nowait(AgentEvent("error", "Antigravity ACP reattach failure: " + reason[:280]))
