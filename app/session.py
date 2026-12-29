@@ -10,7 +10,6 @@ import math
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -146,6 +145,7 @@ def _save_persisted_prompt_state(
     native_session_id: str,
     prompt: str,
     template_hash: str,
+    retry_busy: bool = False,
 ) -> None:
     if not app_session_id or not prompt:
         return
@@ -166,8 +166,9 @@ def _save_persisted_prompt_state(
             f"session_prompt_state:{app_session_id}",
             json.dumps(payload, separators=(",", ":")),
         )
-    except Exception:
-        pass
+    except Exception as error:
+        if retry_busy and db.is_sqlite_lock_error(error):
+            raise
 
 
 def _clear_persisted_prompt_state(app_session_id: str) -> None:
@@ -408,13 +409,6 @@ def _preserved_tail(
         parts.append(block)
         used += len(block)
     return "\n\n".join(reversed(parts))
-
-
-def _is_locked_database_error(error: BaseException) -> bool:
-    return (
-        isinstance(error, sqlite3.OperationalError)
-        and "locked" in str(error).lower()
-    )
 
 
 _HANDOFF_STAGING_ROOT = (
@@ -789,6 +783,8 @@ class AgentSession:
     )
     # Пара поколений хода: устаревший ретрай/автопродолжение сверяет обе и не стреляет.
     _turn_gen: int = field(default=0, repr=False)
+    _last_owner_stop_at: str = field(default="", repr=False)
+    _journal_interrupted_gen: int = field(default=-1, repr=False)
     _turn_error_gen: int = field(default=-1, repr=False)
     _stopping: bool = field(default=False, repr=False)
     # (task, turn generation) of the last per-turn listener that finished; lets its
@@ -1341,32 +1337,21 @@ class AgentSession:
         turn_ref: str,
         phase: str,
         payload: dict,
-    ) -> None:
-        """Persist or clear this session's runtime attachment row for restart reattach."""
-        try:
-            from app.db import runtime_attachment_delete, runtime_attachment_upsert
-
-            if action == "upsert":
-                runtime_attachment_upsert(self.id, runtime_kind, turn_ref, phase, payload)
-                ws_id = str((payload or {}).get("ws_id") or "")
-                native_sid = str((payload or {}).get("native_session_id") or "")
-                if runtime_kind == "hub" and ws_id and not self.session_id:
-                    self.session_id = ws_id
-                    self._persist()
-                elif runtime_kind == "acp_mux" and native_sid and not self.session_id:
-                    self.session_id = native_sid
-                    self._persist()
-                elif runtime_kind == "runner_jsonrpc":
-                    runner_native = str(
-                        (payload or {}).get("thread_id") or (payload or {}).get("session_id") or ""
-                    )
-                    if runner_native and not self.session_id:
-                        self.session_id = runner_native
-                        self._persist()
-            elif action == "clear":
-                runtime_attachment_delete(self.id, turn_ref=turn_ref or None)
-        except Exception as exc:
-            logger.warning("[%s] runtime_attachment %s failed: %s", self.name, action, exc)
+    ) -> asyncio.Future | None:
+        """Queue this session's restart checkpoint in notification order."""
+        if action not in ("upsert", "clear"):
+            return None
+        done = db.queue_runtime_attachment(self.id, action, runtime_kind, turn_ref, phase, payload)
+        if action == "upsert" and not self.session_id:
+            native_sid = {
+                "hub": payload.get("ws_id"),
+                "acp_mux": payload.get("native_session_id"),
+                "runner_jsonrpc": payload.get("thread_id") or payload.get("session_id"),
+            }.get(runtime_kind)
+            if native_sid:
+                self.session_id = str(native_sid)
+                self._persist()
+        return done
 
     async def reattach_turn(
         self,
@@ -1382,8 +1367,6 @@ class AgentSession:
         completion or clean non-submission. Never calls `_start_turn_state` (reattach is
         not a new provider start).
         """
-        from app.db import runtime_attachment_delete, runtime_attachment_upsert
-
         if not isinstance(attachment, dict):
             return {"reattached": False, "status": "invalid_attachment", "session_id": self.id}
         att_sid = str(attachment.get("session_id") or "")
@@ -1579,8 +1562,8 @@ class AgentSession:
                         },
                     }
                     try:
-                        runtime_attachment_upsert(
-                            self.id,
+                        await db.queue_runtime_attachment(
+                            self.id, "upsert",
                             runtime_kind,
                             turn_ref,
                             str(
@@ -1608,7 +1591,7 @@ class AgentSession:
                 code = str(result.get("code") or "")
                 if status in ("not_submitted", "absent", "stale"):
                     try:
-                        runtime_attachment_delete(self.id, turn_ref=turn_ref)
+                        await db.queue_runtime_attachment(self.id, "clear", runtime_kind, turn_ref, "", {})
                     except Exception as exc:
                         logger.warning("[%s] attachment cleanup failed: %s", self.name, exc)
                     return {
@@ -1623,8 +1606,8 @@ class AgentSession:
                     reason = str(result.get("reason") or "submission outcome unverified")
                     updated_payload = {**payload, "reason": reason}
                     try:
-                        runtime_attachment_upsert(
-                            self.id,
+                        await db.queue_runtime_attachment(
+                            self.id, "upsert",
                             runtime_kind,
                             turn_ref,
                             "unknown_submission",
@@ -2165,6 +2148,7 @@ class AgentSession:
         from app.antigravity_acp import ensure_interactive_input
         ensure_interactive_input(self.model, provenance, target_session=self)
         owner_initiated = _is_owner_direct_message(provenance)
+        queued_at = time.time()
         message_event_id = message.event_id if isinstance(message, InjectedMessage) else ""
         message = message.text if isinstance(message, InjectedMessage) else message
         original_user_message = message
@@ -2410,6 +2394,11 @@ class AgentSession:
                             )
                             if flushed is None:
                                 raise DeliveryDeferred("Codex turn is settling; queue this message")
+                        from app.message_deliveries import MessageDeliveryContext
+
+                        if (self.backend_type == "antigravity" and owner_initiated
+                                and isinstance(delivery, MessageDeliveryContext)):
+                            message = await delivery.coalesce_owner_inputs(self, message)
                         injected, fact_keys = self._attach_pending_facts(message)
                         self._exclude_skillcache_turn("steered")
                         mark_running_steer = getattr(delivery, "mark_running_steer", None)
@@ -2425,7 +2414,10 @@ class AgentSession:
                                 await self._lifecycle_lock.acquire()
                             dispatch_started = delivery.dispatched
                         else:
-                            await delivery.before_submit()
+                            if isinstance(delivery, MessageDeliveryContext):
+                                await delivery.claim_native_steer()
+                            else:
+                                await delivery.before_submit()
                             if callable(mark_running_steer):
                                 mark_running_steer()
                             dispatch_started = True
@@ -2517,6 +2509,8 @@ class AgentSession:
                         return
                 mailbox_id = None
                 durable_acp_steer = False
+                wait = self._turns.owner_queued(queued_at) if owner_initiated and not require_submit else None
+                deferred_ack = False
                 try:
                     backend = await self._ensure_backend()
                     if hold == "flush":
@@ -2540,6 +2534,7 @@ class AgentSession:
                         )
 
                         async def submitted(accepted):
+                            self._turns.owner_settled(wait)
                             if accepted:
                                 await db.run_write(mailbox.mark_delivered, [mailbox_id])
                                 self._ack_pending_facts(fact_keys)
@@ -2552,6 +2547,7 @@ class AgentSession:
                         self._log("status", status)
                         await backend.send(InjectedMessage(injected, provenance, message_event_id))
                         backend.on_submission_settled(submitted)
+                        deferred_ack = True
                         return
                     if (
                         self.backend_type == "codex"
@@ -2621,6 +2617,9 @@ class AgentSession:
                     self._log("status", f"inject failed, queued ({pending} pending)")
                     if self.status != AgentStatus.RUNNING and not self._compacting:
                         self._spawn_bg(self._flush_pending())
+                finally:
+                    if not deferred_ack:
+                        self._turns.owner_settled(wait)
                 return
 
             if self._hibernate_task and not self._hibernate_task.done():
@@ -4005,7 +4004,20 @@ class AgentSession:
                         RuntimeError(str(event.metadata["reader_failure"])),
                     )
                 if event.type == "turn_end":
-                    await self._turns.settle_turn_mailbox(event)
+                    if event.metadata.get("deferred_control"):
+                        # The native interrupt has already completed. Losing this
+                        # event to listener cancellation would publish IDLE without
+                        # accounting usage or observing the pending background job.
+                        settlement = asyncio.create_task(self._turns.settle_turn_mailbox(event))
+                        try:
+                            await asyncio.shield(settlement)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                            await settlement
+                            if self._stopping or self._manually_interrupted:
+                                return
+                    else:
+                        await self._turns.settle_turn_mailbox(event)
                     if self._turn_gen != my_gen:
                         break
                 self._handle_event(event)
@@ -4067,6 +4079,8 @@ class AgentSession:
                                 ack_fn = runner_ack if runner_commit_ok and all(g <= log_generation for g in self._failed_log_writes) else None
                             if callable(ack_fn):
                                 await ack_fn()
+                    if cancelled:
+                        break
         except asyncio.CancelledError:
             cancelled = True
             return
@@ -4137,11 +4151,7 @@ class AgentSession:
             if not cancelled and not preserve_turn and not self._stopping and reattached_ref and self._turn_gen == my_gen:
                 self._reattached_turn_ref = ""
                 try:
-                    from app.db import runtime_attachment_delete, runtime_attachment_get
-
-                    existing_att = runtime_attachment_get(self.id)
-                    if existing_att is not None and existing_att.get("phase") != "unknown_submission":
-                        runtime_attachment_delete(self.id, turn_ref=reattached_ref)
+                    await db.queue_runtime_attachment(self.id, "clear_if_known", "", reattached_ref, "", {})
                 except Exception as exc:
                     logger.warning("[%s] reattached turn attachment cleanup failed: %s", self.name, exc)
             if not self._compacting and not preserve_turn and not self._stopping and not (
@@ -4330,12 +4340,14 @@ class AgentSession:
         self._sync_live_activity(event)
         tool_use_id = str(event.metadata.get("tool_use_id") or "")
         tool_name_for_log = str(event.metadata.get("tool_name") or "")
+        sub_id = event.metadata.get("subagent_id")
+        tool_key = (sub_id, tool_use_id) if sub_id else tool_use_id
         if event.type in {"tool_use", "tool_update"} and tool_use_id:
-            self._tool_names_by_id[tool_use_id] = (
-                event.metadata.get("tool_name") or "unknown"
+            self._tool_names_by_id[tool_key] = (
+                tool_name_for_log or self._tool_names_by_id.get(tool_key, "unknown")
             )
         elif event.type == "tool_result" and tool_use_id:
-            remembered_name = self._tool_names_by_id.pop(tool_use_id, "unknown")
+            remembered_name = self._tool_names_by_id.pop(tool_key, "unknown")
             tool_name = event.metadata.get("tool_name") or remembered_name
             tool_name_for_log = str(tool_name)
             if event.metadata.get("is_error"):
@@ -4352,7 +4364,6 @@ class AgentSession:
         # (ephemeral live nesting under the sub-agent block). NOT persisted — the DB
         # record is subagent_start/end; persisting these too would double-render them
         # (once in the accordion via broker, once in the main flow on reload).
-        sub_id = event.metadata.get("subagent_id")
         if sub_id or event.type == "subagent_start":
             self._exclude_skillcache_turn("subagent")
         if sub_id and event.type in ("tool_use", "tool_result", "text", "thinking"):
@@ -5015,6 +5026,8 @@ class AgentSession:
     async def interrupt(self) -> None:
         async with self._lifecycle_lock:
             self._turn_start_cancel_gen += 1
+            self._last_owner_stop_at = datetime.now(timezone.utc).isoformat()
+            self._turns.clear_owner_wait()
             if self._has_stale_codex_turn():
                 await self._discard_stale_codex_backend()
             was_running = self.status == AgentStatus.RUNNING
@@ -7968,6 +7981,7 @@ class AgentSession:
         return True
 
     async def stop(self) -> None:
+        self._turns.clear_owner_wait()
         self.cancel_persistent_timer()
         # Единственный вызывающий — shutdown_all(), то есть выключение сервера
         # (пользовательский стоп идёт через interrupt()). Поэтому агент, застигнутый
@@ -8023,7 +8037,7 @@ class AgentSession:
                 pending = self._relay_usage_write
                 if pending is not None and not pending.done():
                     await asyncio.wait((pending,))
-                await asyncio.get_running_loop().run_in_executor(_db_executor(), save_session, snapshot)
+                await db.run_session_db(save_session, snapshot)
                 if (
                     self._prompt_injected
                     and self.session_id
@@ -8033,15 +8047,9 @@ class AgentSession:
                     delivered_sid = self.session_id
                     delivered_prompt = self._current_prompt
                     delivered_th = self._template_hash
-                    await asyncio.get_running_loop().run_in_executor(
-                        _db_executor(),
-                        partial(
-                            _save_persisted_prompt_state,
-                            self.id,
-                            native_session_id=delivered_sid,
-                            prompt=delivered_prompt,
-                            template_hash=delivered_th,
-                        ),
+                    await db.run_session_db(
+                        _save_persisted_prompt_state, self.id, native_session_id=delivered_sid,
+                        prompt=delivered_prompt, template_hash=delivered_th, retry_busy=True,
                     )
                     self._delivered_prompt_native_id = delivered_sid
                 failures = 0
@@ -8052,13 +8060,14 @@ class AgentSession:
                 self._persist_dirty = True
                 failures += 1
                 logger.error(f"[{self.name}] persist failed ({failures}/{PERSIST_RETRIES}): {e}")
-                if failures >= PERSIST_RETRIES:
+                if failures >= PERSIST_RETRIES or db.is_sqlite_lock_error(e):
                     # Bounded: `_drain_persist` (compact, shutdown) awaits this task. The
                     # flag stays set, so the next `_persist()` call retries the write.
                     return
                 await asyncio.sleep(PERSIST_RETRY_DELAY * failures)
 
     async def _drain_persist(self) -> None:
+        await db.drain_runtime_attachments(self.id)
         if self._finishing_log is not None:
             # The terminal callback schedules the idle snapshot.
             await self._flush_turn_logs()
@@ -8108,6 +8117,8 @@ class AgentSession:
 
     def _after_journal(self, finish: Callable[[], None]) -> None:
         """Publish only for the turn that queued this snapshot of the journal."""
+        if self._journal_interrupted_gen == self._turn_gen:
+            return
         tail = self._acp_log_tail
         if tail is None:
             finish()
@@ -8118,26 +8129,34 @@ class AgentSession:
         def committed(done):
             if self._finishing_log is done:
                 self._finishing_log = None
-            if self._turn_gen != generation or self.status != status or self._stopping:
+            if (self._turn_gen != generation or self._journal_interrupted_gen == generation
+                    or self.status != status or self._stopping):
                 return
             if done.cancelled():
                 # Event-loop shutdown cancels every remaining task. Do not start
                 # a new persist task during teardown.
                 return
             if done.exception() is not None:
-                self._interrupt_journal()
+                self._interrupt_journal(generation, "turn journal write failed")
                 return
             finish()
 
         tail.add_done_callback(committed)
 
-    def _interrupt_journal(self) -> None:
-        # A failed or wedged writer cannot certify a successful turn. Release
-        # lifecycle waiters without advertising idle or launching continuations.
+    def _interrupt_journal(self, generation: int, reason: str) -> None:
+        # A timeout and a later write error can describe the same lost turn.
+        # Retire its completion callback, but leave the FIFO writer alive.
+        if (generation != self._turn_gen or self._journal_interrupted_gen == generation
+                or self._stopping):
+            return
+        self._journal_interrupted_gen = generation
+        self._finishing_log = None
+        self._cancel_checklist_reminder()
         self._last_turn_ok = False
         self.status = AgentStatus.INTERRUPTED
         self._persist()
         self._turns.publish_turn_finished()
+        self._turns.report_abnormal_end(reason)
 
     async def _flush_turn_logs(self) -> None:
         """Wait for the captured tail and its callbacks, never cancel a writer."""
@@ -8147,10 +8166,12 @@ class AgentSession:
         generation = self._turn_gen
         _, pending = await asyncio.wait((tail,), timeout=_LOG_FUTURES_DRAIN_BUDGET_S)
         if not pending and not tail.cancelled():
-            tail.exception()  # Observe failures even for a backend-supplied tail.
+            if tail.exception() is not None and self.status == AgentStatus.RUNNING:
+                self._interrupt_journal(generation, "turn journal write failed")
         if (pending or tail.cancelled()) and self._turn_gen == generation and self.status == AgentStatus.RUNNING:
-            logger.error("[%s] turn journal flush %s", self.name, "timed out" if pending else "cancelled")
-            self._interrupt_journal()
+            reason = "turn journal flush timed out" if pending else "turn journal flush cancelled"
+            logger.error("[%s] %s", self.name, reason)
+            self._interrupt_journal(generation, reason)
 
     def _log(
         self,
@@ -8190,15 +8211,11 @@ class AgentSession:
         async def write():
             if terminal and self._log_write_failure_generation > start:
                 raise RuntimeError("incomplete turn journal")
-            loop = asyncio.get_running_loop()
-            try:
-                return await loop.run_in_executor(_db_executor(), operation)
-            except sqlite3.OperationalError as error:
-                if not _is_locked_database_error(error):
-                    raise
-                result = await loop.run_in_executor(_db_executor(), operation)
+
+            def retried():
                 self._retried_log_writes += 1
-                return result
+
+            return await db.run_session_db(operation, _journal=True, _on_retry=retried)
 
         future = self._queue_journal_write(write)
         self._log_write_generation += 1
@@ -8223,6 +8240,9 @@ class AgentSession:
                     "[%s] log write lost (%s): %s | %.200s",
                     self.name, type, err_text(error), content,
                 )
+            else:
+                from app.live_broker import broker
+                broker.committed(self.id)
 
         future.add_done_callback(completed)
 
@@ -8388,6 +8408,7 @@ class AgentSession:
             "progress_pct": self.progress_pct,
             "progress_status": self.progress_status,
             "compaction": self.compaction_state(),
+            "pending_tool_wait": self._turns.pending_tool_wait,
             "backend_type": self.backend_type,
             "runtime": self.backend_type,
             **codex_speed_view(self.backend_type, self.model, self.codex_speed),

@@ -64,35 +64,54 @@ def coalesce(payloads: list) -> list:
     return out
 
 
+class Subscription(asyncio.Queue):
+    """The cursor wake survives eviction of any number of ephemeral frames."""
+    def __init__(self):
+        super().__init__(maxsize=_MAXSIZE)
+        self.dirty_generation = 0
+        self.changed = asyncio.Event()
+
+    def mark_dirty(self):
+        self.dirty_generation += 1
+        self.changed.set()
+
+    def offer(self, payload):
+        if self.full():
+            self.get_nowait()
+            self.mark_dirty()
+        self.put_nowait(payload)
+        # Ordinary deltas share the next coalescing tick. Only a cursor
+        # change, overflow or shutdown needs to interrupt that wait.
+        if payload is STREAM_CLOSE:
+            self.changed.set()
+
+
 class LiveBroker:
     def __init__(self) -> None:
-        self._subs: dict[str, set[asyncio.Queue]] = defaultdict(set)
+        self._subs: dict[str, set[Subscription]] = defaultdict(set)
         self._accum: dict[str, str] = {}
         self._accum_ids: dict[str,str] = {}
         self._live: dict[str, dict[tuple[str, str], dict]] = {}
         self._closing = False
 
-    def subscribe(self, session_id: str) -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue(maxsize=_MAXSIZE)
+    def subscribe(self, session_id: str) -> Subscription:
+        q = Subscription()
         if self._closing:
             q.put_nowait(STREAM_CLOSE)
             return q
         # Replay accumulated stream text so reconnecting clients see what they missed
         current = self._accum.get(session_id, "")
         if current:
-            try:
-                q.put_nowait({"type": "stream", "content": current, **({"item_id":self._accum_ids[session_id], "replace":True} if session_id in self._accum_ids else {})})
-            except asyncio.QueueFull:
-                pass
+            replay = {"type": "stream", "content": current}
+            if session_id in self._accum_ids:
+                replay.update(item_id=self._accum_ids[session_id], replace=True)
+            q.offer(replay)
         for item in tuple(self._live.get(session_id, {}).values()):
             replay = {k: v for k, v in item.items() if not k.startswith("_")}
             replay["replace"] = True
             if "_started" in item:
                 replay["elapsed_ms"] = int((time.monotonic() - item["_started"]) * 1000)
-            try:
-                q.put_nowait(replay)
-            except asyncio.QueueFull:
-                pass
+            q.offer(replay)
         self._subs[session_id].add(q)
         return q
 
@@ -119,15 +138,11 @@ class LiveBroker:
         if key is not None:
             payload = self._remember_live(session_id, key, payload)
         for q in tuple(self._subs.get(session_id, ())):  # snapshot — safe if set mutates
-            if q.full():
-                try:
-                    q.get_nowait()  # drop oldest — partials are ephemeral
-                except asyncio.QueueEmpty:
-                    pass
-            try:
-                q.put_nowait(payload)
-            except asyncio.QueueFull:
-                pass
+            q.offer(payload)
+
+    def committed(self, session_id: str) -> None:
+        for q in self._subs.get(session_id, ()):
+            q.mark_dirty()
 
     def _remember_live(self, session_id: str, key: tuple[str, str], payload: dict) -> dict:
         blocks = self._live.setdefault(session_id, {})
@@ -173,15 +188,7 @@ class LiveBroker:
         self._closing = True
         for queues in tuple(self._subs.values()):
             for q in tuple(queues):
-                if q.full():
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    q.put_nowait(STREAM_CLOSE)
-                except asyncio.QueueFull:
-                    pass
+                q.offer(STREAM_CLOSE)
 
 
 broker = LiveBroker()

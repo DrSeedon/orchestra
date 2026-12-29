@@ -1505,35 +1505,40 @@ def _failure_notice(event_id: str) -> dict[str, Any] | None:
 
 async def notify_file_delivery_failure(event_id: str, manager=None) -> None:
     """Deliver one durable sender notice; its stable event id prevents restart duplicates."""
-    with db._conn() as connection:
-        row = connection.execute(
-            "SELECT batch_id FROM tg_file_deliveries WHERE event_id=?",
-            (event_id,),
-        ).fetchone()
-    if row is not None and row["batch_id"]:
-        event_id = row["batch_id"]
-    current = _failure_notice(event_id)
-    if current is None or current["delivered_at"]:
-        return
+    def batch_id():
+        with db._conn() as connection:
+            row = connection.execute(
+                "SELECT batch_id FROM tg_file_deliveries WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+        return row["batch_id"] if row is not None and row["batch_id"] else event_id
+
+    event_id = await db.run_session_db(batch_id)
     existing_task = _failure_notice_tasks.get(event_id)
     if existing_task is not None and not existing_task.done():
         await existing_task
         return
 
     async def deliver() -> None:
-        latest = _failure_notice(event_id)
+        latest = await db.run_session_db(_failure_notice, event_id)
         if latest is None or latest["delivered_at"]:
             return
         notice_event_id = f"file-delivery-failed:{event_id}"
-        with db._conn() as connection:
-            already_logged = db.log_id_for_event(connection, latest["source_session_id"], notice_event_id)
-        if already_logged is not None:
+
+        def already_logged():
+            with db._conn() as connection:
+                return db.log_id_for_event(connection, latest["source_session_id"], notice_event_id) is not None
+
+        def mark_delivered():
             with db._conn() as connection:
                 connection.execute(
                     "UPDATE tg_file_delivery_failure_notices SET delivered_at=? "
                     "WHERE event_id=? AND delivered_at IS NULL",
                     (_now(), event_id),
                 )
+
+        if await db.run_session_db(already_logged):
+            await db.run_session_db(mark_delivered)
             return
         details = json.loads(latest["error_json"])
         text = (
@@ -1558,12 +1563,7 @@ async def notify_file_delivery_failure(event_id: str, manager=None) -> None:
             ),
             provenance=provenance,
         )
-        with db._conn() as connection:
-            connection.execute(
-                "UPDATE tg_file_delivery_failure_notices SET delivered_at=? "
-                "WHERE event_id=? AND delivered_at IS NULL",
-                (_now(), event_id),
-            )
+        await db.run_session_db(mark_delivered)
 
     task = asyncio.create_task(deliver())
     _failure_notice_tasks[event_id] = task
@@ -1574,13 +1574,17 @@ async def notify_file_delivery_failure(event_id: str, manager=None) -> None:
             _failure_notice_tasks.pop(event_id, None)
 
 
-async def recover_file_delivery_failure_notices(manager=None) -> int:
+def _pending_failure_notices():
     with db._conn() as connection:
         _ensure_failure_notice_schema(connection)
-        rows = connection.execute(
+        return connection.execute(
             "SELECT event_id FROM tg_file_delivery_failure_notices "
             "WHERE delivered_at IS NULL ORDER BY created_at"
         ).fetchall()
+
+
+async def recover_file_delivery_failure_notices(manager=None) -> int:
+    rows = await db.run_session_db(_pending_failure_notices)
     sent = 0
     for row in rows:
         try:

@@ -12,9 +12,11 @@ import random
 import re
 import sqlite3
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -55,6 +57,7 @@ SQLITE_BUSY_TIMEOUT_MS = 30000
 # standalone/CLI/test connections remain bounded.
 SQLITE_WAL_AUTOCHECKPOINT_PAGES = 16384
 _worker_busy_ms = ContextVar("worker_busy_ms", default=None)
+_journal_retry_owned = ContextVar("journal_retry_owned", default=False)
 
 
 def is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -100,20 +103,45 @@ def wal_checkpoint_passive(path: Path | None = None) -> tuple[int, int, int]:
         return (int(row[0]), int(row[1]), int(row[2]))
 
 
-async def run_write(operation, /, *args, **kwargs):
+@contextmanager
+def no_busy_wait():
+    """For an immediate, non-yielding claim. On contention use run_session_db."""
+    token = _worker_busy_ms.set(1)
+    try:
+        yield
+    finally:
+        _worker_busy_ms.reset(token)
+
+
+async def run_session_db(operation, /, *args, **kwargs):
+    """Use the existing session pool, including for restart and delivery receipts."""
+    from app.session import _db_executor
+
+    return await run_write(operation, *args, _executor=_db_executor(), **kwargs)
+
+
+async def run_write(operation, /, *args, _executor=None, _on_retry=None, _journal=False, **kwargs):
     """Run one self-contained transaction; never retry a transport or a partial commit."""
     def attempt():
+        # Each attempt runs in a fresh worker context. Keep retry ownership
+        # out of the log metadata and local to this journal operation.
         _worker_busy_ms.set(75)
+        _journal_retry_owned.set(_journal)
         return operation(*args, **kwargs)
 
     deadline = time.monotonic() + SQLITE_BUSY_TIMEOUT_MS / 1000
     delay = 0.05
     while True:
         try:
-            return await asyncio.to_thread(attempt)
+            if _executor is None:
+                return await asyncio.to_thread(attempt)
+            return await asyncio.get_running_loop().run_in_executor(_executor, copy_context().run, attempt)
         except sqlite3.OperationalError as error:
             if not is_sqlite_lock_error(error) or time.monotonic() >= deadline:
                 raise
+            if _on_retry is not None:
+                _on_retry()
+                _on_retry = None
             await asyncio.sleep(delay + random.uniform(0, 0.05))
             delay = min(1.0, delay * 2)
 
@@ -1579,7 +1607,9 @@ def add_log(
             return int(cur.lastrowid)
 
     # A borrower must leave both commit and retry to the enclosing transaction.
-    return _insert_log() if _connection is not None else _run_sqlite_write_with_lock_retry(_insert_log)
+    if _connection is not None or _journal_retry_owned.get():
+        return _insert_log()
+    return _run_sqlite_write_with_lock_retry(_insert_log)
 
 
 def dashboard_voice_enqueue(
@@ -2171,20 +2201,15 @@ def get_last_log_id(session_id: str, conn=None) -> int:
 
 
 def get_logs(session_id: str, after_id: int = 0, limit: int = 5000, conn=None) -> list[dict]:
+    if after_id > 0:
+        return get_logs_forward(session_id, after_id=after_id, limit=limit, conn=conn)
     c = conn or _conn()
     try:
-        if after_id > 0:
-            rows = c.execute(
-                "SELECT * FROM logs WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
-                (session_id, after_id, limit),
-            ).fetchall()
-            return [_decode_log_provenance(dict(r)) for r in rows]
-        else:
-            rows = c.execute(
-                "SELECT * FROM logs WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                (session_id, limit),
-            ).fetchall()
-            return [_decode_log_provenance(dict(r)) for r in reversed(rows)]
+        rows = c.execute(
+            "SELECT * FROM logs WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        return [_decode_log_provenance(dict(r)) for r in reversed(rows)]
     finally:
         if conn is None:
             c.close()
@@ -4574,6 +4599,93 @@ def _format_runtime_attachment_row(row) -> dict:
     return item
 
 
+def _older_checkpoint(new: dict, previous: dict) -> bool:
+    # after_seq is the durable replay cursor. Received frames can be ahead of it.
+    return any(int(new.get(key) or 0) < int(previous.get(key) or 0)
+               for key in ("after_seq", "last_seen_seq"))
+
+
+@dataclass
+class _AttachmentWrite:
+    action: str
+    kind: str
+    turn: str
+    phase: str
+    payload: dict
+    done: asyncio.Future
+
+
+# One drain per session, including across backend replacement. Only the event
+# loop mutates the queue. An abandoned waiter never cancels an in-flight write.
+_attachment_writers: dict[tuple, tuple[deque[_AttachmentWrite], asyncio.Task]] = {}
+
+
+def queue_runtime_attachment(
+    session_id: str, action: str, runtime_kind: str, turn_ref: str, phase: str, payload: dict,
+) -> asyncio.Future:
+    """Return a commit receipt. Only adjacent progress updates share a receipt."""
+    if action not in ("upsert", "clear", "clear_if_known"):
+        raise ValueError("Invalid runtime attachment operation")
+    if not turn_ref:
+        raise ValueError("Runtime attachment requires a turn reference")
+    loop = asyncio.get_running_loop()
+    key = (loop, DB_PATH, session_id)
+    writer = _attachment_writers.get(key)
+    pending = writer[0] if writer else deque()
+    if pending and action == "upsert" and phase == "active":
+        last = pending[-1]
+        if (last.action, last.kind, last.turn, last.phase) == (action, runtime_kind, turn_ref, phase):
+            if not _older_checkpoint(payload, last.payload):
+                last.payload = dict(payload)
+            return last.done
+    done = loop.create_future()
+    pending.append(_AttachmentWrite(action, runtime_kind, turn_ref, phase, dict(payload), done))
+    if writer is None:
+        _attachment_writers[key] = pending, loop.create_task(_drain_attachments(key, pending))
+    return done
+
+
+async def drain_runtime_attachments(session_id: str) -> None:
+    writer = _attachment_writers.get((asyncio.get_running_loop(), DB_PATH, session_id))
+    if writer:
+        await asyncio.shield(writer[1])
+
+
+async def _drain_attachments(key, pending):
+    _, path, session_id = key
+    try:
+        while pending:
+            item = pending.popleft()
+            if item.phase == "submitting" and item.done.cancelled():
+                continue
+            try:
+                if item.action == "upsert":
+                    await run_session_db(
+                        runtime_attachment_upsert, session_id, item.kind, item.turn, item.phase,
+                        item.payload, path=path, checkpoint=True,
+                    )
+                else:
+                    await run_session_db(
+                        runtime_attachment_delete, session_id, turn_ref=item.turn or None,
+                        path=path, preserve_unknown=item.action == "clear_if_known",
+                    )
+            except asyncio.CancelledError:
+                item.done.cancel()
+                raise
+            except Exception as exc:
+                logger.warning("runtime attachment %s failed for %s: %s", item.action, session_id, exc)
+                if not item.done.done():
+                    item.done.set_exception(exc)
+                    item.done.exception()  # Background checkpoints may have no waiter.
+            else:
+                if not item.done.done():
+                    item.done.set_result(None)
+    finally:
+        _attachment_writers.pop(key, None)
+        for item in pending:
+            item.done.cancel()
+
+
 def runtime_attachment_upsert(
     session_id: str,
     runtime_kind: str,
@@ -4582,7 +4694,8 @@ def runtime_attachment_upsert(
     payload: dict | str | None = None,
     *,
     path: Path | None = None,
-) -> dict:
+    checkpoint: bool = False,
+) -> dict | None:
     """Insert or update an active runtime attachment for `session_id`."""
     if not session_id or not runtime_kind or not turn_ref or not phase:
         raise ValueError("session_id, runtime_kind, turn_ref, and phase are required")
@@ -4594,6 +4707,23 @@ def runtime_attachment_upsert(
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     now = datetime.now(timezone.utc).isoformat()
     with _conn(path) as connection:
+        if checkpoint:
+            # Only submission may create or replace a row. Check under the same
+            # writer lock so a stale callback cannot undo a delete or a new turn.
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT runtime_kind, turn_ref, phase, payload_json FROM runtime_attachments WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            same_turn = current and (current["runtime_kind"], current["turn_ref"]) == (runtime_kind, turn_ref)
+            initial = {"acp_mux": "submitting", "runner_jsonrpc": "starting", "hub": "prepared"}.get(runtime_kind)
+            if initial and phase != initial and not same_turn:
+                return None
+            if same_turn:
+                if phase == "submitting" and current["phase"] != "submitting":
+                    raise ValueError("ACP step already submitted")
+                if _older_checkpoint(json.loads(payload_json), json.loads(current["payload_json"])):
+                    return None
         connection.execute(
             """INSERT INTO runtime_attachments
                (session_id, runtime_kind, turn_ref, phase, payload_json, created_at, updated_at)
@@ -4638,14 +4768,16 @@ def runtime_attachment_delete(
     *,
     turn_ref: str | None = None,
     path: Path | None = None,
+    preserve_unknown: bool = False,
 ) -> bool:
     if not session_id:
         return False
     with _conn(path) as connection:
         if turn_ref:
             cur = connection.execute(
-                "DELETE FROM runtime_attachments WHERE session_id = ? AND turn_ref = ?",
-                (session_id, turn_ref),
+                """DELETE FROM runtime_attachments WHERE session_id = ? AND turn_ref = ?
+                   AND (? = 0 OR phase != 'unknown_submission')""",
+                (session_id, turn_ref, preserve_unknown),
             )
         else:
             cur = connection.execute(

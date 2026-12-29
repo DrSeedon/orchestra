@@ -9,10 +9,10 @@ import logging
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from weakref import WeakSet
+from weakref import WeakSet, WeakValueDictionary
 
 from app import db
 from app.errtext import err_text
@@ -33,6 +33,8 @@ _ACP_ENDING = "Antigravity turn is ending; delivery deferred"
 _ACP_DETACHED = "ACP backend detached for web restart"
 _target_runner_tasks: dict[str, asyncio.Task[bool]] = {}
 _stopping_loops: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
+_accept_locks = WeakValueDictionary()
+_accept_tasks: set[asyncio.Task] = set()
 _target_delivery_locks: dict[str, asyncio.Lock] = {}
 _failure_notice_tasks: dict[str, asyncio.Task] = {}
 
@@ -449,7 +451,7 @@ def _is_chat_logged(row) -> bool:
     return isinstance(parsed, dict) and parsed.get("chat_logged") is True
 
 
-def accept_message_delivery_now(
+def _commit_message_delivery(
     *,
     delivery_id: str,
     source_session_id: str | None = None,
@@ -471,8 +473,8 @@ def accept_message_delivery_now(
     cron_job_id: str | None = None,
     chat_logged: bool = False,
     notify_worker: bool = False,
-) -> tuple[dict, int]:
-    """Commit one receipt, then best-effort wake its target runner.
+) -> tuple[dict, int, bool]:
+    """Commit one receipt. Return wake intent without touching the event loop.
 
     `quota_wait` — решение гейта квот, отбившее приёмку: сообщение всё равно принимается,
     но сразу в `WAITING_QUOTA`, и runner его не трогает, пока `quota_queue` не отпустит.
@@ -509,7 +511,7 @@ def accept_message_delivery_now(
         if existing is not None:
             if existing["payload_hash"] != payload_hash:
                 connection.rollback()
-                return _conflict(delivery_id)
+                return (*_conflict(delivery_id), False)
             if existing["state"] == "FAILED_BEFORE_SUBMIT" and not TargetUnavailable.is_terminal(existing):
                 connection.execute(
                     """UPDATE message_deliveries
@@ -529,7 +531,7 @@ def accept_message_delivery_now(
                 retrying = True
             if not retrying:
                 connection.commit()
-                return _resource(existing, acceptance="ALREADY_ACCEPTED"), 202
+                return _resource(existing, acceptance="ALREADY_ACCEPTED"), 202, False
             resource = _resource(
                 existing, acceptance="ALREADY_ACCEPTED", connection=connection,
             )
@@ -599,7 +601,7 @@ def accept_message_delivery_now(
         committed = _row(delivery_id)
         if committed is not None:
             if committed["payload_hash"] != payload_hash:
-                return _conflict(delivery_id)
+                return (*_conflict(delivery_id), False)
             resource = _resource(committed, acceptance="ALREADY_ACCEPTED")
             if retrying:
                 wake_runner = committed["state"] == "PREPARING" and bool(wake)
@@ -611,27 +613,65 @@ def accept_message_delivery_now(
     finally:
         connection.close()
 
+    return resource, 202, wake_runner
+
+
+def _wake_committed(result, kwargs, queued_at):
+    resource, status, wake_runner = result
+    target_session_id = kwargs["target_session_id"]
     if wake_runner:
         try:
             ensure_target_runner(target_session_id)
         except Exception as error:
             logger.warning("message delivery runner wake failed: %s", err_text(error))
-    if resource and resource["delivery_state"] in {"WAITING_QUOTA", "QUEUED"}:
+        from app.deps import manager
+        from app.session import AgentSession, _is_owner_direct_message
+        from app.restart_drain import _session_generation
+
+        target = getattr(manager, "sessions", {}).get(target_session_id)
+        if (isinstance(target, AgentSession) and _is_owner_direct_message(kwargs["provenance"])
+                and kwargs["target_generation"] == _session_generation(target)):
+            target._turns.owner_queued(queued_at, resource["accept_seq"])
+    if status == 202 and resource["delivery_state"] in {"WAITING_QUOTA", "QUEUED"}:
         from app import report_holds
 
         report_holds.ensure_runner()
-    return resource, 202
+    return resource, status
+
+
+def accept_message_delivery_now(**kwargs) -> tuple[dict, int]:
+    """Synchronous receipt for callers which cannot yield during a handoff."""
+    queued_at = time.time()
+    return _wake_committed(_commit_message_delivery(**kwargs), kwargs, queued_at)
 
 
 async def accept_message_delivery(**kwargs) -> tuple[dict, int]:
-    """Async entry point for the same non-yielding receipt transaction."""
-    return accept_message_delivery_now(**kwargs)
+    """Serialize acceptance per target, independent of the provider/runner lock."""
+    queued_at = time.time()
+    key = asyncio.get_running_loop(), kwargs["target_session_id"]
+    lock = _accept_locks.setdefault(key, asyncio.Lock())
+
+    async def accept():
+        async with lock:
+            result = await db.run_session_db(_commit_message_delivery, **kwargs)
+            return _wake_committed(result, kwargs, queued_at)
+
+    # Retain ownership through commit AND both wakeups after an HTTP disconnect.
+    task = asyncio.create_task(accept())
+    _accept_tasks.add(task)
+    task.add_done_callback(_accept_tasks.discard)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        raise
 
 
-def prepare_message_delivery(delivery_id: str) -> dict:
+def prepare_message_delivery(delivery_id: str, *, _connection=None) -> dict:
     delivery_id = _validate_id(delivery_id)
-    with db._conn() as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with (nullcontext(_connection) if _connection is not None else db._conn()) as connection:
+        if _connection is None:
+            connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,)
         ).fetchone()
@@ -717,6 +757,8 @@ def _update_state(delivery_id: str, state: str, *, provider_ref: str | None = No
         ):
             record_delivery_failure(connection, row, adopt_legacy=True)
             return _resource(row, connection=connection)
+        if state == "DISPATCHING" and row["state"] != "PREPARING":
+            raise RuntimeError(f"message delivery {delivery_id} cannot dispatch")
         values = (provider_ref, json.dumps(error, ensure_ascii=False) if error else None,
                   _now(), delivery_id)
         connection.execute(
@@ -734,10 +776,7 @@ def _update_state(delivery_id: str, state: str, *, provider_ref: str | None = No
 
 
 def mark_message_delivery_dispatching(delivery_id: str) -> dict:
-    row = _row(_validate_id(delivery_id))
-    if row is None or row["state"] != "PREPARING":
-        raise RuntimeError(f"message delivery {delivery_id} cannot dispatch")
-    return _update_state(delivery_id, "DISPATCHING")
+    return _update_state(_validate_id(delivery_id), "DISPATCHING")
 
 
 def mark_message_delivery_submitted(delivery_id: str, provider_ref: str | None = None) -> dict:
@@ -851,6 +890,23 @@ def cancel_message_delivery(delivery_id: str, source_session_id: str | None) -> 
         row = connection.execute(
             "SELECT * FROM message_deliveries WHERE delivery_id=?", (delivery_id,),
         ).fetchone()
+        # Cancelling the newest receipt must not hide an earlier live steer.
+        prior = None
+        if cancelled.rowcount:
+            from app.session import _is_owner_direct_message
+
+            for candidate in connection.execute(
+                """SELECT accept_seq, origin, origin_detail FROM message_deliveries
+                   WHERE target_session_id=? AND target_generation=? AND accept_seq<?
+                   AND wake=1 AND state IN ('QUEUED','PREPARING','DISPATCHING')
+                   ORDER BY accept_seq DESC""",
+                (row["target_session_id"], row["target_generation"], row["accept_seq"]),
+            ):
+                if _is_owner_direct_message(MessageProvenance.from_storage(
+                    candidate["origin"], candidate["origin_detail"],
+                )):
+                    prior = candidate["accept_seq"]
+                    break
     if row["state"] != "CANCELLED":
         return {
             "ok": False,
@@ -868,6 +924,8 @@ def cancel_message_delivery(delivery_id: str, source_session_id: str | None) -> 
         ensure_target_runner(row["target_session_id"])  # снятое с головы не держит остальных
     except Exception as error:
         logger.warning("runner wake after cancel failed: %s", err_text(error))
+    if cancelled.rowcount:
+        _settle_owner_receipt(row, prior=prior)
     return _resource(row), 200
 
 
@@ -1097,6 +1155,83 @@ def _held_for_turn_end(row) -> bool:
             and row["provider_ref"] == _TURN_END_HOLD_PROVIDER_REF)
 
 
+async def claim_owner_batch(session, generation, *, first_id=None, limit=16):
+    """Claim the live FIFO prefix. Never cross a Stop, quota hold or author change.
+
+    The caller holds the session lock after normal live-steer admission. A
+    PREPARING row still needs admission again if its turn ends before dispatch.
+    """
+    from app.restart_drain import _session_generation
+    from app.session import _is_owner_direct_message
+
+    target = _session_generation(session)
+    sid = session.id
+    stop_at = session._last_owner_stop_at
+
+    def current():
+        return (generation == (session._turn_gen, session._turn_start_cancel_gen)
+                and target == _session_generation(session)
+                and session.status == AgentStatus.RUNNING and not session._manually_interrupted
+                and not session._compacting and not session._finishing_log and not session._stopping)
+
+    def claim():
+        with db._conn() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            head = _next_target_delivery(sid, connection=connection)
+            if (not head or (first_id and head["delivery_id"] != first_id)
+                    or (stop_at and head["created_at"] <= stop_at)):
+                return []
+            origin = MessageProvenance.from_storage(head["origin"], head["origin_detail"])
+            if (not _is_owner_direct_message(origin)
+                    or origin.subtype not in {"dashboard", "http_send", "direct_message", ""}):
+                return []
+            rows = connection.execute(
+                """SELECT * FROM message_deliveries WHERE target_session_id=? AND accept_seq>=?
+                   ORDER BY accept_seq LIMIT ?""", (sid, head["accept_seq"], limit),
+            )
+            batch = []
+            for row in rows:
+                # Only homogeneous direct inputs share the head's live admission.
+                if (row["target_generation"] != target or not row["wake"] or row["message_kind"]
+                        or row["source_session_id"] or row["source_name"]
+                        or row["source_principal"] != head["source_principal"]
+                        or row["origin"] != head["origin"]
+                        or row["state"] != ("PREPARING" if first_id and not batch else "QUEUED")):
+                    break
+                author = MessageProvenance.from_storage(row["origin"], row["origin_detail"])
+                if (author.senders != origin.senders or author.subtype != origin.subtype
+                        or author.orig_subtype != origin.orig_subtype or author.ref not in ("", row["delivery_id"])):
+                    break
+                prepared = prepare_message_delivery(row["delivery_id"], _connection=connection)
+                batch.append({**prepared, "rendered_message": row["rendered_message"]})
+            return batch
+
+    if not current() or limit <= 0:
+        if first_id:
+            raise DeliveryDeferred(_ACP_ENDING)
+        return []
+    batch = await db.run_session_db(claim)
+    # A raced turn end leaves recoverable PREPARING rows for regular admission.
+    if not current():
+        if first_id:
+            raise DeliveryDeferred(_ACP_ENDING)
+        return []
+    return batch
+
+
+def _advance_owner_batch(ids, expected, state, provider_ref=None):
+    """The provider writes one prompt. All its receipt transitions must commit together."""
+    with db._conn() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        changed = connection.executemany(
+            """UPDATE message_deliveries SET state=?, provider_ref=?, updated_at=?, error_json=NULL
+               WHERE delivery_id=? AND state=?""",
+            [(state, provider_ref, _now(), key, expected) for key in ids],
+        )
+        if changed.rowcount != len(ids):
+            raise RuntimeError("owner delivery batch changed before submission")
+
+
 class MessageDeliveryContext:
     allow_running = True
 
@@ -1110,16 +1245,72 @@ class MessageDeliveryContext:
         self.message_kind = message_kind
         self.dispatched = False
         self.steered = False
+        self.batch = []
+        self._batch_target = None
+        self.cancelled_claim = None
+
+    async def coalesce_owner_inputs(self, session, message):
+        generation = session._turn_gen, session._turn_start_cancel_gen
+        claimed = await claim_owner_batch(session, generation, first_id=self.delivery_id)
+        if len(claimed) > 1:
+            self.batch = claimed
+            self._batch_target = session, session._turns.owner_wait_generation()
+            return "\n\n".join([message, *(item["rendered_message"] for item in claimed[1:])])
+        return message
+
+    @property
+    def delivery_ids(self):
+        return [item["delivery_id"] for item in self.batch] or [self.delivery_id]
 
     def mark_running_steer(self) -> None:
         self.steered = True
 
-    async def before_submit(self) -> None:
-        mark_message_delivery_dispatching(self.delivery_id)
+    async def claim_native_steer(self):
+        """Keep uncontended native steers adjacent to their turn check."""
+        try:
+            with db.no_busy_wait():
+                mark_message_delivery_dispatching(self.delivery_id)
+        except sqlite3.OperationalError as error:
+            if not db.is_sqlite_lock_error(error):
+                raise
+            return await self.before_submit()
         self.dispatched = True
 
+    def _check_batch_generation(self):
+        if self._batch_target:
+            session, generation = self._batch_target
+            if (session.status != AgentStatus.RUNNING or session._stopping or session._manually_interrupted
+                    or generation != session._turns.owner_wait_generation()):
+                raise RuntimeError("owner steer stopped before provider write")
+
+    async def before_submit(self) -> None:
+        try:
+            if self.batch:
+                self._check_batch_generation()
+                await db.run_session_db(_advance_owner_batch, self.delivery_ids, "PREPARING", "DISPATCHING")
+                self._check_batch_generation()
+            else:
+                await db.run_session_db(mark_message_delivery_dispatching, self.delivery_id)
+        except asyncio.CancelledError:
+            # Release the ACP ready-to-write deadline immediately. The owning
+            # delivery runner observes this cleanup outside the transport budget.
+            self.cancelled_claim = asyncio.create_task(self._fail_cancelled_claim())
+            raise
+        self.dispatched = True
+
+    async def _fail_cancelled_claim(self):
+        for key in self.delivery_ids:
+            # A late worker checks PREPARING under the same BEGIN IMMEDIATE.
+            await db.run_session_db(
+                mark_message_delivery_failed_before_submit, key,
+                RuntimeError("dispatch cancelled before provider write"),
+            )
+
     async def mark_submitted(self, provider_ref: str | None = None) -> None:
-        if self.steered:
+        if self.batch:
+            ref = f"{_STEERED_PROVIDER_REF_PREFIX}{provider_ref}" if provider_ref else None
+            await db.run_session_db(_advance_owner_batch, self.delivery_ids, "DISPATCHING", "SUBMITTED", ref)
+        elif self.steered:
             mark_message_delivery_steered(self.delivery_id, provider_ref)
         else:
             mark_message_delivery_submitted(self.delivery_id, provider_ref)
@@ -1400,13 +1591,32 @@ def _retire_unavailable_target(session_id: str, *, check_paths: bool) -> bool:
     return False
 
 
+def _settle_owner_receipt(row, manager=None, *, prior=None):
+    if manager is None:
+        from app.deps import manager
+    from app.session import AgentSession
+
+    target = getattr(manager, "sessions", {}).get(row["target_session_id"])
+    if isinstance(target, AgentSession):
+        turns = target._turns
+        turns.receipt_settled(row["accept_seq"], prior)
+
+
 async def run_message_delivery(delivery_id: str, manager=None) -> DeliveryDeferred | None:
     """Return a proven deferral so the FIFO runner can check for a raced turn end."""
     row = _row(_validate_id(delivery_id))
     if row is None:
         raise KeyError(f"message delivery not found: {delivery_id}")
+    try:
+        return await _deliver_receipt(row, manager)
+    finally:
+        _settle_owner_receipt(row, manager)
+
+
+async def _deliver_receipt(row, manager):
     from app import fan_barrier
 
+    delivery_id = row["delivery_id"]
     # Reject retired sessions before fan interception or recording input.
     # The manager rechecks paths under the lock against the actual live owner.
     if _retire_unavailable_target(row["target_session_id"], check_paths=False):
@@ -1443,11 +1653,28 @@ async def run_message_delivery(delivery_id: str, manager=None) -> DeliveryDeferr
         _mark_message_delivery_fan_buffered(delivery_id, intercepted["fan_id"])
         return
     try:
-        await manager.send_message_delivery(
-            row["target_session_id"], row["rendered_message"],
-            delivery=context, target_generation=row["target_generation"],
-            provenance=context.provenance,
-        )
+        try:
+            await manager.send_message_delivery(
+                row["target_session_id"], row["rendered_message"],
+                delivery=context, target_generation=row["target_generation"],
+                provenance=context.provenance,
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            if context.cancelled_claim:
+                await asyncio.shield(context.cancelled_claim)
+                await notify_message_delivery_failure(delivery_id, manager=manager)
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                return
+            for item in context.batch[1:]:
+                if context.dispatched:
+                    await db.run_session_db(mark_message_delivery_unknown, item["delivery_id"], error)
+                elif not isinstance(error, DeliveryDeferred):
+                    await db.run_session_db(mark_message_delivery_failed_before_submit, item["delivery_id"], error)
+            raise
+        finally:
+            if context.batch:
+                _settle_owner_receipt({**row, "accept_seq": context.batch[-1]["accept_seq"]}, manager)
         if intercepted and intercepted["released"]:
             logger.info(
                 "fan parent wake submitted: fan=%s target=%s delivery_id=%s",
@@ -1456,6 +1683,8 @@ async def run_message_delivery(delivery_id: str, manager=None) -> DeliveryDeferr
     except asyncio.CancelledError as error:
         from app.restart_drain import is_draining
 
+        if context.cancelled_claim:
+            raise
         if context.dispatched:
             mark_message_delivery_unknown(delivery_id, error)
         elif asyncio.get_running_loop() in _stopping_loops:
@@ -1602,31 +1831,49 @@ def has_verified_delivery_failure(
     return True
 
 
+async def _notice_db(operation, *args):
+    """Offload file-backed notices. A borrowed in-memory DB is thread-affine."""
+    try:
+        return await db.run_session_db(operation, *args)
+    except sqlite3.ProgrammingError as exc:
+        if "SQLite objects created in a thread" not in str(exc):
+            raise
+        # A caller supplying a private in-memory connection cannot reopen it
+        # in a worker. Never retry a file-backed operation on the event loop.
+        with db._conn() as connection:
+            if any(row[2] for row in connection.execute("PRAGMA database_list")):
+                raise
+        return operation(*args)
+
+
 async def notify_message_delivery_failure(delivery_id: str, manager=None) -> None:
     """Drain one durable failure notice; its stable log event prevents restart duplicates."""
-    current = _failure_notice(delivery_id)
-    if current is None or current["delivered_at"]:
-        return
     existing_task = _failure_notice_tasks.get(delivery_id)
     if existing_task is not None and not existing_task.done():
         await existing_task
         return
 
     async def deliver() -> None:
-        latest = _failure_notice(delivery_id)
+        latest = await _notice_db(_failure_notice, delivery_id)
         if latest is None or latest["delivered_at"]:
             return
         details = json.loads(latest["error_json"])
         event_id = details.get("_notice_event_id") or f"message-delivery-failed:{delivery_id}"
-        with db._conn() as connection:
-            already_logged = db.log_id_for_event(connection, latest["source_session_id"], event_id)
-        if already_logged is not None:
+
+        def already_logged():
+            with db._conn() as connection:
+                return db.log_id_for_event(connection, latest["source_session_id"], event_id) is not None
+
+        def mark_delivered():
             with db._conn() as connection:
                 connection.execute(
                     "UPDATE message_delivery_failure_notices SET delivered_at=? "
                     "WHERE delivery_id=? AND error_json=? AND delivered_at IS NULL",
                     (_now(), delivery_id, latest["error_json"]),
                 )
+
+        if await _notice_db(already_logged):
+            await _notice_db(mark_delivered)
             return
         uncertain = details.get("outcome_unknown") is True
         kind = "Initial task" if details.get("delivery_kind") == "initial" else "Message"
@@ -1650,12 +1897,7 @@ async def notify_message_delivery_failure(delivery_id: str, manager=None) -> Non
             InjectedMessage(text=text, provenance=provenance, event_id=event_id),
             provenance=provenance,
         )
-        with db._conn() as connection:
-            connection.execute(
-                "UPDATE message_delivery_failure_notices SET delivered_at=? "
-                "WHERE delivery_id=? AND error_json=? AND delivered_at IS NULL",
-                (_now(), delivery_id, latest["error_json"]),
-            )
+        await _notice_db(mark_delivered)
 
     task = asyncio.create_task(deliver())
     _failure_notice_tasks[delivery_id] = task
@@ -1677,9 +1919,9 @@ def _pending_failure_notices():
 
 
 async def recover_message_delivery_failure_notices(manager=None, *, offload=False) -> int:
-    # Startup and periodic recovery own fresh connections. Direct callers may
-    # instead own a thread-bound database, so keep their original affinity.
-    rows = await asyncio.to_thread(_pending_failure_notices) if offload else _pending_failure_notices()
+    # Startup and periodic recovery require fresh worker-owned connections.
+    run = db.run_session_db if offload else _notice_db
+    rows = await run(_pending_failure_notices)
     sent = 0
     for row in rows:
         try:

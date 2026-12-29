@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, field
 
 from app.db import (
     run_write,
+    run_session_db,
     get_all_sessions,
     get_logs_forward,
     get_history_logs,
@@ -1225,16 +1226,19 @@ async def get_session_context(name: str, scope: str):
     return await found.get_context()
 
 
+SSE_HEARTBEAT_SECONDS = 15
+
+
 @router.get("/api/sessions/{name}/stream")
 async def stream_session_logs(name: str, scope: str, request: Request, after_id: int = 0, limit: int = 500):
     limit = min(limit, 1000)
     import json
-    session_id = manager.get_session_id(name, scope)
+    session_id = await run_session_db(manager.get_session_id, name, scope)
     if _wrong_workflow_target(request, session_id):
         return JSONResponse({"error": "workflow target changed"}, status_code=403)
     if not session_id:
         return JSONResponse({"error": "not found"}, status_code=404)
-    stored = get_session_row(session_id)
+    stored = await run_session_db(get_session_row, session_id)
 
     def with_status(payload: dict) -> dict:
         # Живую сессию перерешаем на КАЖДОМ событии: на коннекте её может не быть в
@@ -1256,6 +1260,9 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
         if callable(compaction):
             compaction = compaction()
             result["compaction"] = compaction if isinstance(compaction, dict) else None
+        if payload.get("type") == "__session" and isinstance(live_session, AgentSession):
+            result["pending_tool_wait"] = live_session._turns.pending_tool_wait
+            result["server_time"] = time.time()
         if payload.get("type") == "status":
             result["status_hidden"] = is_internal_telemetry_status(
                 str(payload.get("content") or "")
@@ -1263,20 +1270,29 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
         return result
 
     async def event_generator():
-        from app.db import _conn
         from app.live_broker import STREAM_CLOSE, broker, coalesce
         run = _workflow(request)
         delivery_id = request.query_params.get("delivery_id") if run else None
         previous = None
         last_id = after_id
-        c = _conn()
+        loop = asyncio.get_running_loop()
+        last_emission = loop.time()
+
+        def frame(payload):
+            nonlocal last_emission
+            last_emission = loop.time()
+            return f"data: {json.dumps(payload)}\n\n"
+
         q = broker.subscribe(session_id)  # session_id == manager.get_session_id == session.id
         try:
             # Первым делом называем сессию, которую мы разрешили из name+scope. Клиент
             # держит историю по session_id и до этого события знает её лишь по своей карте,
             # которая могла устареть (агента убили и подняли под тем же именем). Правду
             # знает только сервер, и он обязан сказать её ДО первой строки истории.
-            yield f"data: {json.dumps(with_status({'type': '__session', 'session_id': session_id}))}\n\n"
+            identity = {"type": "__session", "session_id": session_id}
+            initial = with_status(identity)
+            last_wait = initial.get("pending_tool_wait")
+            yield frame(initial)
             # initial history first (one-shot) — preserves load-more behavior
             owner_mode = is_owner_mode()
 
@@ -1291,14 +1307,21 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
                 return False
 
             if after_id == 0:
-                for log in get_logs_before(session_id, before_id=2**31 - 1, limit=limit):
+                for log in await run_session_db(get_logs_before, session_id, before_id=2**31 - 1, limit=limit):
                     last_id = log["id"]
                     if _hidden_for_client(log):
                         continue
-                    yield f"data: {json.dumps(with_status(log))}\n\n"
+                    yield frame(with_status(log))
             while True:
                 if await request.is_disconnected():
                     return
+                # Tool boundaries and submissions can be silent in the log.
+                # Reuse the handshake on changes only, never cache wait state in history.
+                live = manager.get(session_id)
+                wait = live._turns.pending_tool_wait if isinstance(live, AgentSession) else None
+                if wait != last_wait:
+                    last_wait = wait
+                    yield frame(with_status({**identity, "pending_tool_wait": wait, "server_time": time.time()}))
                 # 1) drain live partials FIRST (ephemeral, no id) — they always
                 #    precede their final 'text' row, so emit before polling DB.
                 batch = []
@@ -1316,38 +1339,51 @@ async def stream_session_logs(name: str, scope: str, request: Request, after_id:
                 for payload in coalesce(batch):
                     if _hidden_for_client(payload):
                         continue
-                    yield f"data: {json.dumps(with_status(payload))}\n\n"
+                    yield frame(with_status(payload))
                 if closing:
                     return
                 # 2) DB-persisted logs (finals + all other log types)
-                logs = get_logs_forward(session_id, after_id=last_id, limit=5000, conn=c)
+                # Capture before yielding to the reader. A concurrent commit or
+                # overflow must survive this read, even if the queue ends empty.
+                generation = q.dirty_generation
+                q.changed.clear()
+                logs = await run_session_db(get_logs_forward, session_id, after_id=last_id, limit=5000)
                 for log in logs:
                     last_id = log["id"]
                     if _hidden_for_client(log):
                         continue
-                    yield f"data: {json.dumps(with_status(log))}\n\n"
+                    yield frame(with_status(log))
                 if run:
                     from app.routes.workflows import receipt
                     from app.workflow_runs import active
                     try:
-                        active(run["run_id"])
+                        await run_session_db(active, run["run_id"])
                         if delivery_id:
                             if not previous or previous["delivery_state"] != "SUBMITTED":
-                                payload = receipt(run, delivery_id, session_id)
+                                payload = await run_session_db(receipt, run, delivery_id, session_id)
                             else:
                                 payload = previous
                             state = with_status({"type": "__delivery", "delivery_state": payload["delivery_state"],
                                                  "user_log_id": payload["user_log_id"]})
                             if state != previous:
-                                yield f"data: {json.dumps(state)}\n\n"
+                                yield frame(state)
                                 previous = state
                     except (ValueError, KeyError, OSError):
                         return
-                # 3) short poll while active (partials follow quickly), back off when idle
-                await asyncio.sleep(0.1 if (logs or drained) else 0.5)
+                remaining = SSE_HEARTBEAT_SECONDS - (loop.time() - last_emission)
+                if remaining <= 0:
+                    yield frame({"type": "__heartbeat"})
+                    remaining = SSE_HEARTBEAT_SECONDS
+                if generation != q.dirty_generation or not q.empty() or len(logs) == 5000:
+                    continue
+                # Keep a bounded fallback poll for writers outside AgentSession.
+                try:
+                    async with asyncio.timeout(min(remaining, 0.1 if logs or drained else 0.5)):
+                        await q.changed.wait()
+                except TimeoutError:
+                    pass
         finally:
             broker.unsubscribe(session_id, q)
-            c.close()
     return StreamingResponse(event_generator(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -1804,9 +1840,8 @@ async def _send_unkeyed(target, message, *, provenance, message_kind=None):
             if manager.sessions.get(target.id) is not target:
                 raise KeyError(f"session not found: {target.id}")
             target.preflight_live_steer()
-            # No await between the snapshot and the receipt commit. A runner
-            # already waiting on a tool boundary may hold both session locks.
-            resource, status = message_deliveries.accept_message_delivery_now(
+            # The runner rechecks the captured generation under the target lock.
+            resource, status = await message_deliveries.accept_message_delivery(
                 delivery_id=str(uuid.uuid4()), source_principal="http:unkeyed",
                 source_scope=target.scope, target_session_id=target.id,
                 target_name=target.name, target_scope=target.scope,

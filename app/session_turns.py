@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ REQUEST_TOO_LARGE = "request_too_large"
 _RUNTIME_ERROR_CODES = frozenset({
     "error", "protocol", "protocol_error", "rate_limit", "reader_failure", "server_error",
 })
+TOOL_WAIT_WARNING_SECONDS = 60
 STEER_RECOVERY_RETRY_DELAYS = (1.0, 5.0, 30.0)
 # One-second checks for a deferred mailbox batch, beyond the 660 s compact budget.
 MAILBOX_DEFER_POLLS = 900
@@ -475,6 +477,74 @@ class TurnManager:
         # Zero means no continuation is waiting for submission.
         self.pending_native_segment = 0
 
+        # One timer per continuous wait. Tools and receipts remain owned by
+        # AgentSession and the durable delivery FIFO respectively.
+        self._wait_timer: asyncio.TimerHandle | None = None
+        self._wait_generation = None
+        self._waiting_since = 0.0
+        self._direct_waits = 0
+        self.wait_receipt_seq = 0
+
+    def owner_wait_generation(self):
+        from app.restart_drain import _session_generation
+
+        return self.s._turn_gen, self.s._turn_start_cancel_gen, _session_generation(self.s)
+
+    @property
+    def pending_tool_wait(self) -> dict | None:
+        if (not self._wait_timer or self.s.status != AgentStatus.RUNNING
+                or self._wait_generation != self.owner_wait_generation()):
+            return None
+        # This snapshot may also be read by a dashboard worker thread.
+        tools = [name for key, name in self.s._tool_names_by_id.copy().items() if isinstance(key, str)]
+        name = str(tools[0]) if tools else None
+        if name is not None and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9._-]{0,47}", name):
+            name = "tool"
+        return dict(tool_name=name, tool_count=len(tools), waiting_since=self._waiting_since)
+
+    def owner_queued(self, since: float, receipt_seq: int = 0):
+        if self.s.status != AgentStatus.RUNNING or self.s._manually_interrupted:
+            return None
+        if self._wait_generation != self.owner_wait_generation():
+            self.clear_owner_wait()
+        if receipt_seq:
+            self.wait_receipt_seq = receipt_seq
+        else:
+            self._direct_waits += 1
+        if not self._wait_timer:
+            self._waiting_since = since
+            self._wait_generation = self.owner_wait_generation()
+            self._wait_timer = asyncio.get_running_loop().call_later(
+                max(0, since + TOOL_WAIT_WARNING_SECONDS - time.time()), self._warn_owner_wait,
+            )
+        return self._wait_timer
+
+    def _warn_owner_wait(self):
+        wait = self.pending_tool_wait
+        if wait:
+            tool = wait["tool_name"]
+            label = f" ({tool})" if tool else ""
+            self.s._log("warning", f"Сообщение ждёт отправки больше минуты{label}. "
+                        "Выполнение можно остановить вручную.")
+
+    def owner_settled(self, timer):
+        if timer and timer is self._wait_timer:
+            self._direct_waits -= 1
+            if not self._direct_waits and not self.wait_receipt_seq:
+                self.clear_owner_wait()
+
+    def receipt_settled(self, seq, prior=None):
+        if seq == self.wait_receipt_seq:
+            self.wait_receipt_seq = prior or 0
+            if not self._direct_waits and not self.wait_receipt_seq:
+                self.clear_owner_wait()
+
+    def clear_owner_wait(self):
+        if self._wait_timer:
+            self._wait_timer.cancel()
+            self._wait_timer = None
+        self.wait_receipt_seq = self._direct_waits = 0
+
     @contextmanager
     def claim_native_segment(self):
         """A Claude steer may resume a capped turn before the delayed prompt."""
@@ -503,6 +573,8 @@ class TurnManager:
         self.pending_native_segment = 0
         self.s._finishing_log = None
         self.s._turn_log_start = self.s._log_write_generation
+        self.clear_owner_wait()
+        self.s._tool_names_by_id.clear()
         self.s._turn_gen += 1
         self.s._turn_finished_event.clear()
 
@@ -608,6 +680,8 @@ class TurnManager:
         return unattended_shell_policy(bool(getattr(self.s, "_unattended_turn", False)))
 
     def publish_turn_finished(self) -> None:
+        self.clear_owner_wait()
+        self.s._tool_names_by_id.clear()
         self.pending_native_segment = 0
         self.end_turn_shell_policy()
         self.s._turn_finished_event.set()
@@ -707,7 +781,13 @@ class TurnManager:
         if s._manually_interrupted:
             skipped("manual interrupt")
             return
-        if s._pending_messages or s._compacting:
+        # A journal interruption has no automatic continuation to report
+        # later. Preserve queued input and report the failed turn now.
+        journal_failed = (
+            include_owner_initiated and getattr(s, "status", None) == AgentStatus.INTERRUPTED
+            and s._journal_interrupted_gen == s._turn_gen
+        )
+        if (s._pending_messages or s._compacting) and not journal_failed:
             skipped("pending messages" if s._pending_messages else "compacting")
             return
         if s._last_turn_ok and not s._turn_logs:
@@ -734,7 +814,9 @@ class TurnManager:
                 s.name,
                 "done" if s._last_turn_ok else "failed",
                 summary=final_text if isinstance(final_text, str) else None,
-                require_drained_scope=s.scope,
+                # Only a final journal failure can settle with unread input.
+                # It records "failed" and leaves every mailbox row untouched.
+                require_drained_scope=None if journal_failed else s.scope,
             ):
                 fan_id = fan_barrier.fan_id_for_child(s.name, include_released=True)
                 target = fan_barrier.parent_of(fan_id) if fan_id else None
@@ -773,6 +855,7 @@ class TurnManager:
 
         last_texts = s._turn_logs[-5:] if s._turn_logs else []
         stop_reason = s._last_stop_reason
+        turn_ok = s._last_turn_ok
 
         async def _do_report():
             try:
@@ -781,7 +864,7 @@ class TurnManager:
                     s.scope,
                     last_texts,
                     stop_reason,
-                    s._last_turn_ok,
+                    turn_ok,
                 )
             except Exception as e:
                 logger.error(f"Auto-report failed for {s.name}: {e}")
@@ -827,6 +910,7 @@ class TurnManager:
 
     async def settle_turn_mailbox(self, event: AgentEvent) -> None:
         """Settle native steer backups before publishing idle or claiming the next batch."""
+        self.clear_owner_wait()
         event_id = str(event.metadata.get("event_id") or "")
         if not event_id:
             return
@@ -847,6 +931,7 @@ class TurnManager:
         from app.live_broker import broker
 
         s = self.s
+        self.clear_owner_wait()
         s._cancel_checklist_reminder()
         meta = event.metadata
         request_too_large = is_request_too_large(event)
