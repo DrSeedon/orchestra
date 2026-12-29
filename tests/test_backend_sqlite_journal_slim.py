@@ -266,14 +266,78 @@ async def test_wait_ignores_after_turn_and_clears_on_finish(live, monkeypatch):
     assert s.to_dict()["pending_tool_wait"] is None
 
 
-def accept(s, text, generation=None):
-    key = str(uuid4())
-    deliveries.accept_message_delivery_now(
-        delivery_id=key, source_scope=s.scope, target_session_id=s.id, target_name=s.name,
+def owner_delivery(s, text, generation=None):
+    return dict(
+        delivery_id=str(uuid4()), source_scope=s.scope, target_session_id=s.id, target_name=s.name,
         target_scope=s.scope, target_generation=generation or _session_generation(s),
         message=text, rendered_message=text, provenance=OWNER,
     )
-    return key
+
+
+def accept(s, text, generation=None):
+    kwargs = owner_delivery(s, text, generation)
+    deliveries.accept_message_delivery_now(**kwargs)
+    return kwargs["delivery_id"]
+
+
+async def test_accept_allows_immediate_custom_manager_dispatch(live):
+    s, _, _ = live
+    custom = SimpleNamespace(
+        sessions={s.id: s},
+        send_message_delivery=AsyncMock(wraps=routes.manager.send_message_delivery),
+    )
+
+    async def submit(message, *, before_submit):
+        await before_submit()
+
+    s._backend.send.side_effect = submit
+    await deliveries.accept_message_delivery(**owner_delivery(s, "steer"))
+    assert await deliveries.run_target_message_deliveries(s.id, manager=custom)
+    await settle_runner(s)
+    custom.send_message_delivery.assert_awaited_once()
+    s._backend.send.assert_awaited_once()
+    assert [row["state"] for row in receipts(s)] == ["SUBMITTED"]
+
+
+async def test_accept_cancelled_at_commit_wakes_once(live, monkeypatch):
+    s, _, _ = live
+    run_db = db.run_session_db
+    wake = Mock(wraps=deliveries._wake_committed)
+
+    async def cancel_on_commit(operation, **kwargs):
+        result = await run_db(operation, **kwargs)
+        # The commit task finishes before the shielded caller handles cancellation.
+        caller.cancel()
+        return result
+
+    monkeypatch.setattr(db, "run_session_db", cancel_on_commit)
+    monkeypatch.setattr(deliveries, "_wake_committed", wake)
+    monkeypatch.setattr(deliveries, "ensure_target_runner", lambda sid: None)
+    monkeypatch.setattr("app.report_holds.ensure_runner", lambda: None)
+    caller = asyncio.create_task(deliveries.accept_message_delivery(**owner_delivery(s, "steer")))
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    wake.assert_called_once()
+    assert [row["state"] for row in receipts(s)] == ["QUEUED"]
+
+
+async def test_target_delivery_lock_is_local_to_each_loop(monkeypatch):
+    sid = str(uuid4())
+    monkeypatch.setattr(deliveries, "_next_target_delivery", lambda target: None)
+
+    async def contend():
+        # Use the same lock lookup as restart_cli. Contention binds it to this loop.
+        lock = deliveries._target_delivery_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            runner = asyncio.create_task(deliveries.run_target_message_deliveries(sid))
+            await asyncio.sleep(0)
+            blocked = not runner.done()
+        assert await runner
+        assert blocked
+        return lock
+
+    first = await asyncio.to_thread(asyncio.run, contend())
+    assert await contend() is not first
 
 
 async def test_owner_batch_is_ordered_and_stops_at_generation_boundary(live, monkeypatch):

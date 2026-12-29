@@ -35,8 +35,17 @@ _target_runner_tasks: dict[str, asyncio.Task[bool]] = {}
 _stopping_loops: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
 _accept_locks = WeakValueDictionary()
 _accept_tasks: set[asyncio.Task] = set()
-_target_delivery_locks: dict[str, asyncio.Lock] = {}
 _failure_notice_tasks: dict[str, asyncio.Task] = {}
+
+
+class _TargetDeliveryLocks(WeakValueDictionary):
+    """Keep restart_cli and the delivery runner on the same lock within each loop."""
+
+    def setdefault(self, target_session_id: str, default: asyncio.Lock) -> asyncio.Lock:
+        return super().setdefault((asyncio.get_running_loop(), target_session_id), default)
+
+
+_target_delivery_locks = _TargetDeliveryLocks()
 
 
 def report_receipt_accepted(result: object) -> bool:
@@ -653,18 +662,37 @@ async def accept_message_delivery(**kwargs) -> tuple[dict, int]:
 
     async def accept():
         async with lock:
-            result = await db.run_session_db(_commit_message_delivery, **kwargs)
-            return _wake_committed(result, kwargs, queued_at)
+            return await db.run_session_db(_commit_message_delivery, **kwargs)
 
-    # Retain ownership through commit AND both wakeups after an HTTP disconnect.
+    woken = False
+
+    def wake_once(result):
+        nonlocal woken
+        if not woken:
+            woken = True
+            return _wake_committed(result, kwargs, queued_at)
+        return result[:2]
+
+    def wake_after_disconnect(finished):
+        if not finished.cancelled() and finished.exception() is None:
+            try:
+                wake_once(finished.result())
+            except Exception:
+                logger.exception("message delivery wake failed after disconnect")
+
     task = asyncio.create_task(accept())
     _accept_tasks.add(task)
     task.add_done_callback(_accept_tasks.discard)
     try:
-        return await asyncio.shield(task)
+        result = await asyncio.shield(task)
     except asyncio.CancelledError:
-        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        if task.done():
+            wake_after_disconnect(task)
+        else:
+            task.add_done_callback(wake_after_disconnect)
         raise
+    # Let an immediate explicit dispatch acquire the lock before the scheduled runner.
+    return wake_once(result)
 
 
 def prepare_message_delivery(delivery_id: str, *, _connection=None) -> dict:
