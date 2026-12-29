@@ -7414,7 +7414,12 @@ let pulseRefreshAt = 0;
 
 async function refreshPulse(scope, force = false) {
     const card = document.getElementById('pulse-card');
-    if (!card || (!force && Date.now() < pulseRefreshAt)) return;
+    if (!card) return;
+    if (document.body?.dataset?.authEnabled !== 'true') {
+        card.hidden = true;
+        return;
+    }
+    if (!force && Date.now() < pulseRefreshAt) return;
     const request = ++pulseRequest;
     pulseRefreshAt = Date.now() + 60000;
     if (force) card.hidden = true;
@@ -7426,7 +7431,7 @@ async function refreshPulse(scope, force = false) {
         if (scope !== currentScope || request !== pulseRequest) return;
         card.hidden = !data || data.state === 'disabled';
         if (card.hidden) return;
-        const next = data.next_probe_at ? new Date(data.next_probe_at).toLocaleString() : '—';
+        const next = data.next_probe_at ? new Date(data.next_probe_at).toLocaleString(orchLocale()) : '—';
         card.querySelector('span').textContent = data.state + ' · ' + data.mode;
         const detail = card.querySelector('div');
         detail.textContent = ['Next probe ' + next, data.would_wakes_24h + ' would wake in 24h',
