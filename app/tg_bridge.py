@@ -849,7 +849,7 @@ async def _handle_coalesced_media(
     media_group_id = getattr(msg, "media_group_id", None)
     if not media_group_id:
         key = object()
-        _single_downloads[key] = (session.id, msg)
+        _single_downloads[key] = (str(getattr(session, "id", "") or ""), msg)
         try:
             path = await download_coro()
         finally:
@@ -6531,6 +6531,8 @@ def _park_inbound():
     incomplete = {}
 
     def add(sid, msg, content, album=()):
+        if not sid:
+            return
         source = (sid, *_telegram_source(msg))
         if content is None:
             incomplete.setdefault(source, []).append(_message_ids(msg))
@@ -6550,11 +6552,12 @@ def _park_inbound():
     for sid, msg in _single_downloads.values():
         add(sid, msg, None)
     for group in _media_groups.values():
+        sid = str(getattr(group.session, "id", "") or "")
         for msg in group.downloading.values():
-            add(group.session.id, msg, None)
+            add(sid, msg, None)
         if group.items:
             messages, content = _album_content(group.items)
-            add(group.session.id, messages[0], _sender_tag(messages[0]) + content, messages)
+            add(sid, messages[0], _sender_tag(messages[0]) + content, messages)
     messages = []
     for (sid, chat, thread), entries in batches.items():
         entries.sort(key=lambda pair: getattr(pair[0], "message_id", 0) or 0)

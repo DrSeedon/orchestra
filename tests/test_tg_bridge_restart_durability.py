@@ -273,3 +273,63 @@ async def test_ambiguous_part_cannot_be_downgraded_to_safe_rejection():
     await delivery.finish()
     with db._conn() as c:
         assert tuple(c.execute("SELECT complete,attempt_state FROM tg_read_deliveries").fetchone()) == (0, "failed")
+
+
+async def test_coalesced_media_and_shutdown_skip_missing_session_id(monkeypatch):
+    monkeypatch.setattr(tg, "_single_downloads", {})
+    send = AsyncMock()
+    monkeypatch.setattr(tg, "_send_to_agent", send)
+    stub = SimpleNamespace(name="agent", scope="/scope", model="hub-gemini-4-neon")
+
+    # Normal single-media delivery works when session lacks `.id`.
+    await tg._handle_coalesced_media(
+        message(21, caption="hi"),
+        stub,
+        AsyncMock(return_value="voice.ogg"),
+        lambda p: f"[audio: {p}]",
+    )
+    send.assert_awaited_once()
+    assert "[audio: voice.ogg]\nhi" in send.await_args.args[2]
+    assert not tg._single_downloads
+
+    # Shutdown parking skips empty session_id for single and album media without AttributeError.
+    send.reset_mock()
+    ready, started = asyncio.Event(), asyncio.Event()
+    album_ready, album_started = asyncio.Event(), asyncio.Event()
+
+    async def single_download():
+        started.set()
+        await ready.wait()
+        return "single-late.ogg"
+
+    async def album_download():
+        album_started.set()
+        await album_ready.wait()
+        return "album-late.jpg"
+
+    single_task = asyncio.create_task(tg._handle_coalesced_media(message(22), stub, single_download, str))
+    await tg._handle_coalesced_media(
+        message(23, media_group_id="no-id", caption="ready"),
+        stub,
+        AsyncMock(return_value="ready.jpg"),
+        str,
+    )
+    album_task = asyncio.create_task(
+        tg._handle_coalesced_media(
+            message(24, media_group_id="no-id"),
+            stub,
+            album_download,
+            str,
+        )
+    )
+    try:
+        await asyncio.gather(started.wait(), album_started.wait())
+        await stop()
+    finally:
+        ready.set()
+        album_ready.set()
+        await asyncio.gather(single_task, album_task)
+
+    assert not restart_inbox.pending()
+    assert not tg._single_downloads and not tg._media_groups
+    send.assert_not_awaited()
