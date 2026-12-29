@@ -6588,10 +6588,6 @@ function _renderFullToolResult(content, ts, payload, anchor, div, _insertAndFoll
                     : T('✅ Sent to TG · {n} files accepted', {n: info.count});
                 hdr.style.color = info.hasError ? '#ef4444' : '#22c55e';
             }
-            if (!info.hasError && paths.length) {
-                lastTool.querySelectorAll('.sf-file-list, .sf-actions').forEach(el => el.remove());
-                renderSendFilesToolCard(lastTool, paths, {downloads: true});
-            }
             addTimestamp(lastTool, ts);
             return;
         }

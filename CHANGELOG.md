@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **Fixed** Dashboard `send_files` cards show Open and Download immediately and keep them available when a delivery receipt is missing or reports an error.
+
 - **Fixed** Task lookups and listings skip the writer lock and Git subprocesses when SQLite already reflects the current commit.
 - **Fixed** Dashboard tabs no longer return to unread after you view the newest reply. Blank replies, service rows below a reply, unloaded older history, another open window and a page reload no longer restore the badge. New visible replies still mark a tab, and the unread divider keeps its place.
 

@@ -309,7 +309,8 @@ function _sendFilePaths(node) {
     }
 }
 
-function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
+// File actions depend on the local paths. A delivery receipt may arrive late or be absent from history.
+function renderSendFilesToolCard(node, paths) {
     if (!node || !Array.isArray(paths)) return;
     const list = document.createElement('div');
     list.className = 'sf-file-list';
@@ -321,7 +322,7 @@ function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
         row.style.cssText = 'display:flex;align-items:flex-start;gap:7px;flex-wrap:wrap;padding:3px 0';
         if (index >= SEND_FILES_VISIBLE_LIMIT) row.style.display = 'none';
 
-        if (downloads && (_FILE_PREVIEW_IMAGE_RE.test(path) || _isFilePreviewVideoPath(path))) {
+        if (_FILE_PREVIEW_IMAGE_RE.test(path) || _isFilePreviewVideoPath(path)) {
             const rawUrl = _sendFileRawUrl(path);
             const media = createMediaPreview(rawUrl, {
                 className: 'sf-thumb', alt: _sendFileName(path),
@@ -340,10 +341,10 @@ function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
         pathEl.style.cssText = 'font-size:10px;color:var(--ink-ghost);overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
         details.append(name, pathEl);
         row.appendChild(details);
-        if (downloads && (_SEND_FILE_OPENABLE.test(path) || _isSendFilePreviewable(path))) {
+        if (_SEND_FILE_OPENABLE.test(path) || _isSendFilePreviewable(path)) {
             row.appendChild(_sendFileButton(T('🔗 Open'), () => _openSendFile(path)));
         }
-        if (downloads) row.appendChild(_sendFileButton(T('📥 Download'), () => _downloadSendFile(path)));
+        row.appendChild(_sendFileButton(T('📥 Download'), () => _downloadSendFile(path)));
         list.appendChild(row);
         rows.push(row);
     });
@@ -365,7 +366,7 @@ function renderSendFilesToolCard(node, paths, {downloads = false} = {}) {
         list.appendChild(toggle);
     }
     node.appendChild(list);
-    if (downloads) {
+    if (paths.length > 1) {
         const actions = document.createElement('div');
         actions.className = 'sf-actions';
         actions.style.cssText = 'margin-top:4px;display:flex;gap:6px;flex-wrap:wrap';
